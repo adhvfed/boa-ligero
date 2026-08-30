@@ -2489,8 +2489,12 @@ generate_opcodes! {
     Reserved54 => Reserved,
     /// Reserved [`Opcode`].
     Reserved55 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved56 => Reserved,
+    /// Coerce a number or numeric value to a signed 32-bit integer.
+    ///
+    /// - Registers:
+    ///   - Input: src
+    ///   - Output: dst
+    ToInt32 { dst: RegisterOperand, src: RegisterOperand },
     /// Declare `var` type variable during eval declaration instantiation.
     ///
     /// - Operands:
