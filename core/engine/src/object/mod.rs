@@ -37,6 +37,7 @@ mod jsobject;
 mod operations;
 mod property_map;
 mod storage;
+mod weak;
 
 pub mod shape;
 
@@ -45,6 +46,7 @@ pub(crate) use builtins::*;
 pub use datatypes::JsData;
 pub use jsobject::*;
 pub(crate) use storage::ObjectStorage;
+pub use weak::WeakJsObject;
 
 /// Const `constructor`, usually set on prototypes as a key to point to their respective constructor object.
 pub const CONSTRUCTOR: JsString = js_string!("constructor");
