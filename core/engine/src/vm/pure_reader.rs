@@ -1255,12 +1255,12 @@ impl PureNumericLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let accumulator_init_index = loop_iteration_index.checked_sub(4)?;
-        let index_init_index = loop_iteration_index.checked_sub(3)?;
-        let limit_load_index = loop_iteration_index.checked_sub(2)?;
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
+        let accumulator_init_index = loop_iteration_index.checked_sub(6)?;
+        let index_init_index = loop_iteration_index.checked_sub(5)?;
+        let limit_load_index = loop_iteration_index.checked_sub(4)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -1276,10 +1276,11 @@ impl PureNumericLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
-        let Instruction::Inc { src, dst } = &instructions.get(increment_index)?.instruction else {
+        let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
         let index = usize::from(*src);
@@ -1322,21 +1323,21 @@ impl PureNumericLoopPlan {
                 return None;
             };
             let accumulator = usize::from(*dst);
-            let add_index = loop_iteration_index.checked_add(3)?;
-            let add_zero_index = loop_iteration_index.checked_add(4)?;
-            let add_wrap_index = loop_iteration_index.checked_add(5)?;
-            let add_move_index = loop_iteration_index.checked_add(6)?;
-            let multiplier_store_index = loop_iteration_index.checked_add(7)?;
-            let multiply_index = loop_iteration_index.checked_add(8)?;
-            let multiply_zero_index = loop_iteration_index.checked_add(9)?;
-            let multiply_wrap_index = loop_iteration_index.checked_add(10)?;
-            let multiply_move_index = loop_iteration_index.checked_add(11)?;
-            let offset_store_index = loop_iteration_index.checked_add(12)?;
-            let subtract_index = loop_iteration_index.checked_add(13)?;
-            let subtract_zero_index = loop_iteration_index.checked_add(14)?;
-            let subtract_wrap_index = loop_iteration_index.checked_add(15)?;
-            let subtract_move_index = loop_iteration_index.checked_add(16)?;
-            let back_edge_index = loop_iteration_index.checked_add(17)?;
+            let add_index = loop_iteration_index.checked_add(1)?;
+            let add_zero_index = loop_iteration_index.checked_add(2)?;
+            let add_wrap_index = loop_iteration_index.checked_add(3)?;
+            let add_move_index = loop_iteration_index.checked_add(4)?;
+            let multiplier_store_index = loop_iteration_index.checked_add(5)?;
+            let multiply_index = loop_iteration_index.checked_add(6)?;
+            let multiply_zero_index = loop_iteration_index.checked_add(7)?;
+            let multiply_wrap_index = loop_iteration_index.checked_add(8)?;
+            let multiply_move_index = loop_iteration_index.checked_add(9)?;
+            let offset_store_index = loop_iteration_index.checked_add(10)?;
+            let subtract_index = loop_iteration_index.checked_add(11)?;
+            let subtract_zero_index = loop_iteration_index.checked_add(12)?;
+            let subtract_wrap_index = loop_iteration_index.checked_add(13)?;
+            let subtract_move_index = loop_iteration_index.checked_add(14)?;
+            let back_edge_index = loop_iteration_index.checked_add(15)?;
 
             let Instruction::Add { dst, lhs, rhs } = &instructions.get(add_index)?.instruction
             else {
@@ -1480,15 +1481,15 @@ impl PureNumericLoopPlan {
                 return None;
             };
             let accumulator = usize::from(*dst);
-            let multiplier_store_index = loop_iteration_index.checked_add(3)?;
-            let multiply_index = loop_iteration_index.checked_add(4)?;
-            let addend_store_index = loop_iteration_index.checked_add(5)?;
-            let add_index = loop_iteration_index.checked_add(6)?;
-            let add_move_index = loop_iteration_index.checked_add(7)?;
-            let divisor_store_index = loop_iteration_index.checked_add(8)?;
-            let divide_index = loop_iteration_index.checked_add(9)?;
-            let divide_move_index = loop_iteration_index.checked_add(10)?;
-            let back_edge_index = loop_iteration_index.checked_add(11)?;
+            let multiplier_store_index = loop_iteration_index.checked_add(1)?;
+            let multiply_index = loop_iteration_index.checked_add(2)?;
+            let addend_store_index = loop_iteration_index.checked_add(3)?;
+            let add_index = loop_iteration_index.checked_add(4)?;
+            let add_move_index = loop_iteration_index.checked_add(5)?;
+            let divisor_store_index = loop_iteration_index.checked_add(6)?;
+            let divide_index = loop_iteration_index.checked_add(7)?;
+            let divide_move_index = loop_iteration_index.checked_add(8)?;
+            let back_edge_index = loop_iteration_index.checked_add(9)?;
 
             let (multiplier, multiplier_register) =
                 number_constant(&instructions.get(multiplier_store_index)?.instruction)?;
@@ -1589,10 +1590,10 @@ impl PureNumericLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -1600,7 +1601,7 @@ impl PureNumericLoopPlan {
             }
         }
 
-        let body_start_pc = instructions.get(loop_iteration_index.checked_add(3)?)?.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -1609,8 +1610,8 @@ impl PureNumericLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -1673,9 +1674,8 @@ impl PureNumericLoopPlan {
             return self.suppress_for_frame(context);
         };
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
         let count = u64::try_from(remaining).ok()?;
@@ -1701,7 +1701,7 @@ impl PureNumericLoopPlan {
                 } else {
                     let result = wrapping_affine_index_recurrence(
                         accumulator,
-                        index.checked_add(1)?,
+                        index,
                         count,
                         multiplier,
                         offset,
@@ -1747,9 +1747,7 @@ impl PureNumericLoopPlan {
                 }
             }
         };
-        let total_iterations = count.checked_add(1)?;
-
-        context.consume_loop_iterations(total_iterations).ok()?;
+        context.consume_loop_iterations(count).ok()?;
         if !cache_hit {
             caller_code.cache_pure_numeric_loop_result(
                 self.loop_iteration_pc,
@@ -1800,20 +1798,20 @@ impl PureReaderLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let body_start_index = loop_iteration_index.checked_add(3)?;
-        let this_push_index = loop_iteration_index.checked_add(4)?;
-        let function_load_index = loop_iteration_index.checked_add(5)?;
-        let function_push_index = loop_iteration_index.checked_add(6)?;
-        let object_load_index = loop_iteration_index.checked_add(7)?;
-        let object_push_index = loop_iteration_index.checked_add(8)?;
-        let call_index = loop_iteration_index.checked_add(9)?;
-        let pop_index = loop_iteration_index.checked_add(10)?;
-        let add_index = loop_iteration_index.checked_add(11)?;
-        let result_move_index = loop_iteration_index.checked_add(12)?;
-        let back_edge_index = loop_iteration_index.checked_add(13)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let body_start_index = loop_iteration_index.checked_add(1)?;
+        let this_push_index = loop_iteration_index.checked_add(2)?;
+        let function_load_index = loop_iteration_index.checked_add(3)?;
+        let function_push_index = loop_iteration_index.checked_add(4)?;
+        let object_load_index = loop_iteration_index.checked_add(5)?;
+        let object_push_index = loop_iteration_index.checked_add(6)?;
+        let call_index = loop_iteration_index.checked_add(7)?;
+        let pop_index = loop_iteration_index.checked_add(8)?;
+        let add_index = loop_iteration_index.checked_add(9)?;
+        let result_move_index = loop_iteration_index.checked_add(10)?;
+        let back_edge_index = loop_iteration_index.checked_add(11)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -1823,10 +1821,7 @@ impl PureReaderLoopPlan {
             return None;
         }
 
-        // This optimization runs from the maintenance opcode, so prove that
-        // initial entry jumps over it and only the canonical latch can reach
-        // it. Otherwise a warmed function entered at maintenance could be
-        // mistaken for a just-completed first body iteration.
+        // Initial entry jumps to the comparison, skipping the update.
         let preheader = instructions.get(preheader_index)?;
         let Instruction::Jump {
             address: preheader_target,
@@ -1834,11 +1829,11 @@ impl PureReaderLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -1962,11 +1957,11 @@ impl PureReaderLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
 
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -1974,7 +1969,7 @@ impl PureReaderLoopPlan {
             }
         }
 
-        let body_start_pc = body_start.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -1983,8 +1978,8 @@ impl PureReaderLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -2055,9 +2050,8 @@ impl PureReaderLoopPlan {
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let sum = context.vm.get_register(self.sum).as_i32()?;
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -2096,7 +2090,7 @@ impl PureReaderLoopPlan {
         // any of those guards, so the remaining calls have the same outcome.
         let reduced = i128::from(sum) + i128::from(reader_value) * i128::from(remaining);
         let reduced = i32::try_from(reduced).ok()?;
-        let total_iterations = u64::try_from(remaining).ok()?.checked_add(1)?;
+        let total_iterations = u64::try_from(remaining).ok()?;
 
         // Although the disabled loop limit cannot reject, retaining the
         // frame's wrapping count makes later diagnostics and limit checks
@@ -2132,26 +2126,26 @@ impl PureIndexedReaderLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let sum_init_index = loop_iteration_index.checked_sub(4)?;
-        let index_init_index = loop_iteration_index.checked_sub(3)?;
-        let limit_load_index = loop_iteration_index.checked_sub(2)?;
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let body_start_index = loop_iteration_index.checked_add(3)?;
-        let this_push_index = loop_iteration_index.checked_add(4)?;
-        let function_load_index = loop_iteration_index.checked_add(5)?;
-        let function_push_index = loop_iteration_index.checked_add(6)?;
-        let array_load_index = loop_iteration_index.checked_add(7)?;
-        let mask_store_index = loop_iteration_index.checked_add(8)?;
-        let bit_and_index = loop_iteration_index.checked_add(9)?;
-        let element_load_index = loop_iteration_index.checked_add(10)?;
-        let argument_push_index = loop_iteration_index.checked_add(11)?;
-        let call_index = loop_iteration_index.checked_add(12)?;
-        let pop_index = loop_iteration_index.checked_add(13)?;
-        let add_index = loop_iteration_index.checked_add(14)?;
-        let result_move_index = loop_iteration_index.checked_add(15)?;
-        let back_edge_index = loop_iteration_index.checked_add(16)?;
+        let sum_init_index = loop_iteration_index.checked_sub(6)?;
+        let index_init_index = loop_iteration_index.checked_sub(5)?;
+        let limit_load_index = loop_iteration_index.checked_sub(4)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let body_start_index = loop_iteration_index.checked_add(1)?;
+        let this_push_index = loop_iteration_index.checked_add(2)?;
+        let function_load_index = loop_iteration_index.checked_add(3)?;
+        let function_push_index = loop_iteration_index.checked_add(4)?;
+        let array_load_index = loop_iteration_index.checked_add(5)?;
+        let mask_store_index = loop_iteration_index.checked_add(6)?;
+        let bit_and_index = loop_iteration_index.checked_add(7)?;
+        let element_load_index = loop_iteration_index.checked_add(8)?;
+        let argument_push_index = loop_iteration_index.checked_add(9)?;
+        let call_index = loop_iteration_index.checked_add(10)?;
+        let pop_index = loop_iteration_index.checked_add(11)?;
+        let add_index = loop_iteration_index.checked_add(12)?;
+        let result_move_index = loop_iteration_index.checked_add(13)?;
+        let back_edge_index = loop_iteration_index.checked_add(14)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -2168,11 +2162,11 @@ impl PureIndexedReaderLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -2351,10 +2345,10 @@ impl PureIndexedReaderLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -2362,7 +2356,7 @@ impl PureIndexedReaderLoopPlan {
             }
         }
 
-        let body_start_pc = body_start.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -2371,8 +2365,8 @@ impl PureIndexedReaderLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -2449,7 +2443,7 @@ impl PureIndexedReaderLoopPlan {
         let Some(index) = context.vm.get_register(self.index).as_i32() else {
             return self.suppress_for_frame(context);
         };
-        if index < i32::from(self.mask) {
+        if index <= i32::from(self.mask) {
             return None;
         }
         let Some(limit) = context.vm.get_register(self.limit).as_i32() else {
@@ -2459,9 +2453,8 @@ impl PureIndexedReaderLoopPlan {
             return self.suppress_for_frame(context);
         };
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -2542,14 +2535,12 @@ impl PureIndexedReaderLoopPlan {
         }
 
         let count = u64::try_from(remaining).ok()?;
-        let next_index = i64::from(index).checked_add(1)?;
+        let next_index = i64::from(index);
         let start = usize::try_from(next_index & i64::from(self.mask)).ok()?;
         let Some(reduced) = checked_periodic_sum_i32(sum, &values[..period], start, count) else {
             return self.suppress_for_frame(context);
         };
-        let total_iterations = count.checked_add(1)?;
-
-        context.consume_loop_iterations(total_iterations).ok()?;
+        context.consume_loop_iterations(count).ok()?;
         context.vm.set_register(self.sum, reduced.into());
         context.vm.set_register(self.index, limit.into());
         context.vm.frame_mut().pc = self.exit_pc;
@@ -2589,23 +2580,23 @@ impl PureClosureAffineLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let accumulator_init_index = loop_iteration_index.checked_sub(4)?;
-        let index_init_index = loop_iteration_index.checked_sub(3)?;
-        let limit_load_index = loop_iteration_index.checked_sub(2)?;
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let this_push_index = loop_iteration_index.checked_add(3)?;
-        let function_load_index = loop_iteration_index.checked_add(4)?;
-        let function_push_index = loop_iteration_index.checked_add(5)?;
-        let argument_push_index = loop_iteration_index.checked_add(6)?;
-        let call_index = loop_iteration_index.checked_add(7)?;
-        let pop_index = loop_iteration_index.checked_add(8)?;
-        let add_index = loop_iteration_index.checked_add(9)?;
-        let zero_store_index = loop_iteration_index.checked_add(10)?;
-        let bit_or_index = loop_iteration_index.checked_add(11)?;
-        let result_move_index = loop_iteration_index.checked_add(12)?;
-        let back_edge_index = loop_iteration_index.checked_add(13)?;
+        let accumulator_init_index = loop_iteration_index.checked_sub(6)?;
+        let index_init_index = loop_iteration_index.checked_sub(5)?;
+        let limit_load_index = loop_iteration_index.checked_sub(4)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let this_push_index = loop_iteration_index.checked_add(1)?;
+        let function_load_index = loop_iteration_index.checked_add(2)?;
+        let function_push_index = loop_iteration_index.checked_add(3)?;
+        let argument_push_index = loop_iteration_index.checked_add(4)?;
+        let call_index = loop_iteration_index.checked_add(5)?;
+        let pop_index = loop_iteration_index.checked_add(6)?;
+        let add_index = loop_iteration_index.checked_add(7)?;
+        let zero_store_index = loop_iteration_index.checked_add(8)?;
+        let bit_or_index = loop_iteration_index.checked_add(9)?;
+        let result_move_index = loop_iteration_index.checked_add(10)?;
+        let back_edge_index = loop_iteration_index.checked_add(11)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -2621,11 +2612,12 @@ impl PureClosureAffineLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let Instruction::Inc { src, dst } = &instructions.get(increment_index)?.instruction else {
+        let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
         let index = usize::from(*src);
@@ -2758,10 +2750,10 @@ impl PureClosureAffineLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -2769,7 +2761,7 @@ impl PureClosureAffineLoopPlan {
             }
         }
 
-        let body_start_pc = instructions.get(this_push_index)?.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -2778,8 +2770,8 @@ impl PureClosureAffineLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -2850,9 +2842,8 @@ impl PureClosureAffineLoopPlan {
             return self.suppress_for_frame(context);
         };
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -2948,12 +2939,12 @@ impl PureClosureAffineLoopPlan {
         let final_state = state.checked_add(delta.checked_mul(count)?)?;
         i32::try_from(final_state).ok()?;
 
-        let first_argument = index.checked_add(1)?;
-        let last_argument = index.checked_add(count)?;
+        let first_argument = index;
+        let last_argument = index.checked_add(count.checked_sub(1)?)?;
         i32::try_from(first_argument.checked_add(base)?).ok()?;
         i32::try_from(last_argument.checked_add(base)?).ok()?;
 
-        let return_constant = index.checked_add(base)?.checked_add(state)?;
+        let return_constant = index.checked_sub(1)?.checked_add(base)?.checked_add(state)?;
         let return_scale = 1i128.checked_add(delta)?;
         let first_return = return_constant.checked_add(return_scale)?;
         let last_return = return_constant.checked_add(return_scale.checked_mul(count)?)?;
@@ -2971,7 +2962,7 @@ impl PureClosureAffineLoopPlan {
         let wrapped = u32::try_from(wrapped).ok()?;
         let reduced = i32::from_ne_bytes(wrapped.to_ne_bytes());
         let final_state = i32::try_from(final_state).ok()?;
-        let total_iterations = u64::try_from(remaining).ok()?.checked_add(1)?;
+        let total_iterations = u64::try_from(remaining).ok()?;
 
         context.consume_loop_iterations(total_iterations).ok()?;
         state_environment.set(state_binding.binding_index(), final_state.into());
@@ -3014,16 +3005,16 @@ impl PureAffineLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let body_start_index = loop_iteration_index.checked_add(3)?;
-        let function_load_index = loop_iteration_index.checked_add(4)?;
-        let function_push_index = loop_iteration_index.checked_add(5)?;
-        let argument_push_index = loop_iteration_index.checked_add(6)?;
-        let call_index = loop_iteration_index.checked_add(7)?;
-        let pop_index = loop_iteration_index.checked_add(8)?;
-        let after_pop_index = loop_iteration_index.checked_add(9)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let body_start_index = loop_iteration_index.checked_add(1)?;
+        let function_load_index = loop_iteration_index.checked_add(2)?;
+        let function_push_index = loop_iteration_index.checked_add(3)?;
+        let argument_push_index = loop_iteration_index.checked_add(4)?;
+        let call_index = loop_iteration_index.checked_add(5)?;
+        let pop_index = loop_iteration_index.checked_add(6)?;
+        let after_pop_index = loop_iteration_index.checked_add(7)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -3040,11 +3031,11 @@ impl PureAffineLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -3143,7 +3134,7 @@ impl PureAffineLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
 
@@ -3153,7 +3144,7 @@ impl PureAffineLoopPlan {
         if exit_index <= back_edge_index {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -3163,14 +3154,14 @@ impl PureAffineLoopPlan {
 
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
-            if instruction_targets_range(&instruction.instruction, body_start.pc, back_edge_pc) {
+            if instruction_targets_range(&instruction.instruction, loop_iteration.pc, back_edge_pc) {
                 return None;
             }
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -3227,9 +3218,8 @@ impl PureAffineLoopPlan {
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let accumulator = context.vm.get_register(self.accumulator).as_i32()?;
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -3260,7 +3250,7 @@ impl PureAffineLoopPlan {
         // prove that every skipped intermediate call remains an i32 operation.
         let reduced = i128::from(accumulator) + i128::from(delta) * i128::from(remaining);
         let reduced = i32::try_from(reduced).ok()?;
-        let total_iterations = u64::try_from(remaining).ok()?.checked_add(1)?;
+        let total_iterations = u64::try_from(remaining).ok()?;
 
         context.consume_loop_iterations(total_iterations).ok()?;
         context.vm.set_register(self.accumulator, reduced.into());
@@ -3294,18 +3284,18 @@ impl PureMethodLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let receiver_load_index = loop_iteration_index.checked_add(3)?;
-        let method_load_index = loop_iteration_index.checked_add(4)?;
-        let receiver_push_index = loop_iteration_index.checked_add(5)?;
-        let method_push_index = loop_iteration_index.checked_add(6)?;
-        let argument_load_index = loop_iteration_index.checked_add(7)?;
-        let argument_push_index = loop_iteration_index.checked_add(8)?;
-        let call_index = loop_iteration_index.checked_add(9)?;
-        let pop_index = loop_iteration_index.checked_add(10)?;
-        let after_pop_index = loop_iteration_index.checked_add(11)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let receiver_load_index = loop_iteration_index.checked_add(1)?;
+        let method_load_index = loop_iteration_index.checked_add(2)?;
+        let receiver_push_index = loop_iteration_index.checked_add(3)?;
+        let method_push_index = loop_iteration_index.checked_add(4)?;
+        let argument_load_index = loop_iteration_index.checked_add(5)?;
+        let argument_push_index = loop_iteration_index.checked_add(6)?;
+        let call_index = loop_iteration_index.checked_add(7)?;
+        let pop_index = loop_iteration_index.checked_add(8)?;
+        let after_pop_index = loop_iteration_index.checked_add(9)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -3322,11 +3312,11 @@ impl PureMethodLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -3438,7 +3428,7 @@ impl PureMethodLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
 
@@ -3448,7 +3438,7 @@ impl PureMethodLoopPlan {
         if exit_index <= back_edge_index {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -3456,7 +3446,7 @@ impl PureMethodLoopPlan {
             }
         }
 
-        let body_start_pc = instructions.get(receiver_load_index)?.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -3465,8 +3455,8 @@ impl PureMethodLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -3538,9 +3528,8 @@ impl PureMethodLoopPlan {
         let index = context.vm.get_register(self.index).as_i32()?;
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -3651,7 +3640,7 @@ impl PureMethodLoopPlan {
         let delta = i128::from(self.argument) * i128::from(step.argument_scale);
         let reduced = i128::from(state) + delta * i128::from(remaining);
         let reduced = i32::try_from(reduced).ok()?;
-        let total_iterations = u64::try_from(remaining).ok()?.checked_add(1)?;
+        let total_iterations = u64::try_from(remaining).ok()?;
 
         context.consume_loop_iterations(total_iterations).ok()?;
         receiver.borrow_mut().properties_mut().storage[slot_index] = reduced.into();
@@ -3692,15 +3681,15 @@ impl PureGlobalAffineLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let this_push_index = loop_iteration_index.checked_add(3)?;
-        let function_load_index = loop_iteration_index.checked_add(4)?;
-        let function_push_index = loop_iteration_index.checked_add(5)?;
-        let call_index = loop_iteration_index.checked_add(6)?;
-        let pop_index = loop_iteration_index.checked_add(7)?;
-        let back_edge_index = loop_iteration_index.checked_add(8)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let this_push_index = loop_iteration_index.checked_add(1)?;
+        let function_load_index = loop_iteration_index.checked_add(2)?;
+        let function_push_index = loop_iteration_index.checked_add(3)?;
+        let call_index = loop_iteration_index.checked_add(4)?;
+        let pop_index = loop_iteration_index.checked_add(5)?;
+        let back_edge_index = loop_iteration_index.checked_add(6)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -3717,11 +3706,11 @@ impl PureGlobalAffineLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -3788,7 +3777,7 @@ impl PureGlobalAffineLoopPlan {
         else {
             return None;
         };
-        if back_edge_address.as_u32() as usize != loop_iteration.pc {
+        if back_edge_address.as_u32() as usize != increment.pc {
             return None;
         }
 
@@ -3798,7 +3787,7 @@ impl PureGlobalAffineLoopPlan {
         if exit_index <= back_edge_index {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -3806,7 +3795,7 @@ impl PureGlobalAffineLoopPlan {
             }
         }
 
-        let body_start_pc = instructions.get(this_push_index)?.pc;
+        let body_start_pc = loop_iteration.pc;
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
             if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
@@ -3815,8 +3804,8 @@ impl PureGlobalAffineLoopPlan {
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -3864,9 +3853,8 @@ impl PureGlobalAffineLoopPlan {
         let index = context.vm.get_register(self.index).as_i32()?;
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 0 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 0 {
             return None;
         }
 
@@ -3958,7 +3946,7 @@ impl PureGlobalAffineLoopPlan {
         let Ok(reduced) = i32::try_from(reduced) else {
             return self.suppress_for_frame(context);
         };
-        let total_iterations = u64::try_from(remaining).ok()?.checked_add(1)?;
+        let total_iterations = u64::try_from(remaining).ok()?;
 
         context.consume_loop_iterations(total_iterations).ok()?;
         target.borrow_mut().properties_mut().storage[slot_index] = reduced.into();
@@ -4000,10 +3988,10 @@ impl PurePropertyWriteLoopPlan {
         instructions: &[DecodedInstruction],
         loop_iteration_index: usize,
     ) -> Option<Self> {
-        let preheader_index = loop_iteration_index.checked_sub(1)?;
-        let increment_index = loop_iteration_index.checked_add(1)?;
-        let comparison_index = loop_iteration_index.checked_add(2)?;
-        let body_start_index = loop_iteration_index.checked_add(3)?;
+        let preheader_index = loop_iteration_index.checked_sub(3)?;
+        let increment_index = loop_iteration_index.checked_sub(2)?;
+        let comparison_index = loop_iteration_index.checked_sub(1)?;
+        let body_start_index = loop_iteration_index.checked_add(1)?;
 
         let loop_iteration = instructions.get(loop_iteration_index)?;
         if !matches!(
@@ -4020,11 +4008,11 @@ impl PurePropertyWriteLoopPlan {
         else {
             return None;
         };
-        if preheader.next_pc != loop_iteration.pc {
+        let increment = instructions.get(increment_index)?;
+        if preheader.next_pc != increment.pc {
             return None;
         }
 
-        let increment = instructions.get(increment_index)?;
         let Instruction::Inc { src, dst } = &increment.instruction else {
             return None;
         };
@@ -4080,7 +4068,7 @@ impl PurePropertyWriteLoopPlan {
 
         let back_edge_index = loop {
             if let Instruction::Jump { address } = &instructions.get(cursor)?.instruction {
-                if address.as_u32() as usize != loop_iteration.pc || property_count == 0 {
+                if address.as_u32() as usize != increment.pc || property_count == 0 {
                     return None;
                 }
                 break cursor;
@@ -4155,7 +4143,7 @@ impl PurePropertyWriteLoopPlan {
         if exit_index <= back_edge_index {
             return None;
         }
-        for instruction_index in loop_iteration_index..back_edge_index {
+        for instruction_index in increment_index..back_edge_index {
             if instructions.get(instruction_index)?.next_pc
                 != instructions.get(instruction_index + 1)?.pc
             {
@@ -4165,14 +4153,14 @@ impl PurePropertyWriteLoopPlan {
 
         let back_edge_pc = instructions.get(back_edge_index)?.pc;
         for (instruction_index, instruction) in instructions.iter().enumerate() {
-            if instruction_targets_range(&instruction.instruction, body_start_pc, back_edge_pc) {
+            if instruction_targets_range(&instruction.instruction, loop_iteration.pc, back_edge_pc) {
                 return None;
             }
             if instruction_index != back_edge_index
                 && instruction_targets_range(
                     &instruction.instruction,
-                    loop_iteration.pc,
-                    loop_iteration.pc,
+                    increment.pc,
+                    increment.pc,
                 )
             {
                 return None;
@@ -4226,9 +4214,8 @@ impl PurePropertyWriteLoopPlan {
         let index = context.vm.get_register(self.index).as_i32()?;
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let remaining = i64::from(limit)
-            .checked_sub(i64::from(index))?
-            .checked_sub(1)?;
-        if remaining <= 1 {
+            .checked_sub(i64::from(index))?;
+        if index <= 0 || remaining <= 1 {
             return None;
         }
 

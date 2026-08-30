@@ -1,5 +1,8 @@
 use crate::jit::{JitDiagnosticExitKind, JitDiagnosticLimits, JitExitReason, JitThresholds};
-use crate::{Context, JsValue, Module, NativeFunction, Source, js_string};
+use crate::{
+    Context, EngineError, JsValue, Module, NativeFunction, Source, error::RuntimeLimitError,
+    js_string,
+};
 
 fn context(jit: bool, function_entries: u32, loop_backedges: u32) -> Context {
     let mut context = Context::builder().jit(jit).build().expect("context");
@@ -110,6 +113,42 @@ fn boxed_finally_preserves_pending_return_across_an_inner_break() {
         "42,44",
         false,
     );
+}
+
+#[test]
+fn boxed_loops_charge_only_when_entering_the_body() {
+    let scenarios = [
+        ("for (let i = 0; i < 2; ++i) ++hits;", 2, true),
+        ("while (hits < 2) ++hits;", 2, true),
+        ("do { ++hits; } while (hits < 2);", 2, true),
+        ("for (const value of [1, 2]) ++hits;", 2, true),
+        ("for (const key in { a: 1, b: 2 }) ++hits;", 2, true),
+        ("while (false) ++hits;", 0, true),
+        ("do { ++hits; } while (false);", 0, false),
+        ("for (;;) ++hits;", 2, false),
+    ];
+    for (body, limit, completes) in scenarios {
+        let source = format!("var hits = 0; function run() {{ {body} }} run();");
+        for jit in [false, true] {
+            let mut context = context(jit, 1, 1);
+            context.runtime_limits_mut().set_loop_iteration_limit(limit);
+            let result = context.eval(Source::from_bytes(&source));
+            if completes {
+                result.expect(body);
+            } else {
+                assert_eq!(
+                    result.expect_err(body).as_engine(),
+                    Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration)),
+                    "{body}, jit={jit}",
+                );
+            }
+            let hits = context.eval(Source::from_bytes("hits")).unwrap();
+            assert_eq!(hits.as_number(), Some(limit as f64), "{body}, jit={jit}");
+            if jit {
+                assert!(context.jit_stats().unwrap().native_entries > 0, "{body}");
+            }
+        }
+    }
 }
 
 #[test]

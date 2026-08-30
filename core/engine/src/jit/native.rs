@@ -3698,6 +3698,51 @@ impl<'a> NativeCompiler<'a> {
         i32_arithmetic_coercion(&self.instructions, self.current_instruction, instruction)
     }
 
+    /// Prove that the back edge updates the index and that only a successful
+    /// bounds test reaches the loop's iteration charge.
+    fn canonical_for_loop_step(
+        &self,
+        comparison_entry: usize,
+        comparison: usize,
+        index: usize,
+        back_edge_pc: usize,
+    ) -> Option<()> {
+        let (increment_pc, increment_next_pc, Instruction::Inc { src, dst }) =
+            self.instructions.instructions.get(comparison_entry.checked_sub(1)?)?
+        else {
+            return None;
+        };
+        if *increment_pc != back_edge_pc
+            || usize::from(*src) != index
+            || usize::from(*dst) != index
+            || self.instructions.pc_to_index.get(increment_next_pc).copied()
+                != Some(comparison_entry)
+        {
+            return None;
+        }
+
+        let (_, compare_next_pc, _) = self.instructions.instructions.get(comparison)?;
+        let iteration_index = comparison.checked_add(1)?;
+        let (_, _, iteration) = self.instructions.instructions.get(iteration_index)?;
+        if self.instructions.pc_to_index.get(compare_next_pc).copied() != Some(iteration_index)
+            || !matches!(
+                iteration,
+                Instruction::IncrementLoopIteration
+                    | Instruction::PureReaderLoopIteration
+                    | Instruction::PureAffineLoopIteration
+                    | Instruction::PurePropertyWriteLoopIteration
+                    | Instruction::PureMethodLoopIteration
+                    | Instruction::PureGlobalAffineLoopIteration
+                    | Instruction::PureIndexedReaderLoopIteration
+                    | Instruction::PureClosureAffineLoopIteration
+                    | Instruction::PureNumericLoopIteration
+            )
+        {
+            return None;
+        }
+        Some(())
+    }
+
     /// Match the bytecompiler's canonical `sum += reader(object)` loop.
     ///
     /// The caller proof owns the complete call-convention sequence and loop
@@ -3715,17 +3760,17 @@ impl<'a> NativeCompiler<'a> {
             return None;
         }
 
-        let body_start_index = self.current_instruction.checked_add(1)?;
-        let this_push_index = self.current_instruction.checked_add(2)?;
-        let function_load_index = self.current_instruction.checked_add(3)?;
-        let function_push_index = self.current_instruction.checked_add(4)?;
-        let object_load_index = self.current_instruction.checked_add(5)?;
-        let object_push_index = self.current_instruction.checked_add(6)?;
-        let call_index = self.current_instruction.checked_add(7)?;
-        let pop_index = self.current_instruction.checked_add(8)?;
-        let add_index = self.current_instruction.checked_add(9)?;
-        let result_move_index = self.current_instruction.checked_add(10)?;
-        let back_edge_index = self.current_instruction.checked_add(11)?;
+        let body_start_index = self.current_instruction.checked_add(2)?;
+        let this_push_index = self.current_instruction.checked_add(3)?;
+        let function_load_index = self.current_instruction.checked_add(4)?;
+        let function_push_index = self.current_instruction.checked_add(5)?;
+        let object_load_index = self.current_instruction.checked_add(6)?;
+        let object_push_index = self.current_instruction.checked_add(7)?;
+        let call_index = self.current_instruction.checked_add(8)?;
+        let pop_index = self.current_instruction.checked_add(9)?;
+        let add_index = self.current_instruction.checked_add(10)?;
+        let result_move_index = self.current_instruction.checked_add(11)?;
+        let back_edge_index = self.current_instruction.checked_add(12)?;
 
         let (body_pc, _, Instruction::Move { src, dst }) =
             self.instructions.instructions.get(body_start_index)?
@@ -3838,47 +3883,12 @@ impl<'a> NativeCompiler<'a> {
         else {
             return None;
         };
-        let loop_iteration_index = self.current_instruction.checked_sub(2)?;
-        let index_increment_index = self.current_instruction.checked_sub(1)?;
-        let (loop_iteration_pc, loop_iteration_next_pc, loop_iteration) =
-            self.instructions.instructions.get(loop_iteration_index)?;
-        if !matches!(
-            loop_iteration,
-            Instruction::IncrementLoopIteration
-                | Instruction::PureReaderLoopIteration
-                | Instruction::PureAffineLoopIteration
-                | Instruction::PurePropertyWriteLoopIteration
-                | Instruction::PureMethodLoopIteration
-                | Instruction::PureGlobalAffineLoopIteration
-                | Instruction::PureIndexedReaderLoopIteration
-                | Instruction::PureClosureAffineLoopIteration
-                | Instruction::PureNumericLoopIteration
-        ) || self
-            .instructions
-            .pc_to_index
-            .get(loop_iteration_next_pc)
-            .copied()
-            != Some(index_increment_index)
-            || back_edge_address.as_u32() as usize != *loop_iteration_pc
-        {
-            return None;
-        }
-        let (_, increment_next_pc, Instruction::Inc { src, dst }) =
-            self.instructions.instructions.get(index_increment_index)?
-        else {
-            return None;
-        };
-        if usize::from(*src) != index
-            || usize::from(*dst) != index
-            || self
-                .instructions
-                .pc_to_index
-                .get(increment_next_pc)
-                .copied()
-                != Some(self.current_instruction)
-        {
-            return None;
-        }
+        self.canonical_for_loop_step(
+            self.current_instruction,
+            self.current_instruction,
+            index,
+            back_edge_address.as_u32() as usize,
+        )?;
 
         let (_, _, Instruction::JumpIfNotLessThan { address, .. }) = self
             .instructions
@@ -4008,21 +4018,21 @@ impl<'a> NativeCompiler<'a> {
             return None;
         }
 
-        let body_start_index = self.current_instruction.checked_add(1)?;
-        let add_zero_index = self.current_instruction.checked_add(2)?;
-        let add_or_index = self.current_instruction.checked_add(3)?;
-        let add_move_index = self.current_instruction.checked_add(4)?;
-        let multiplier_index = self.current_instruction.checked_add(5)?;
-        let multiply_index = self.current_instruction.checked_add(6)?;
-        let multiply_zero_index = self.current_instruction.checked_add(7)?;
-        let multiply_or_index = self.current_instruction.checked_add(8)?;
-        let multiply_move_index = self.current_instruction.checked_add(9)?;
-        let offset_index = self.current_instruction.checked_add(10)?;
-        let subtract_index = self.current_instruction.checked_add(11)?;
-        let subtract_zero_index = self.current_instruction.checked_add(12)?;
-        let subtract_or_index = self.current_instruction.checked_add(13)?;
-        let subtract_move_index = self.current_instruction.checked_add(14)?;
-        let back_edge_index = self.current_instruction.checked_add(15)?;
+        let body_start_index = self.current_instruction.checked_add(2)?;
+        let add_zero_index = self.current_instruction.checked_add(3)?;
+        let add_or_index = self.current_instruction.checked_add(4)?;
+        let add_move_index = self.current_instruction.checked_add(5)?;
+        let multiplier_index = self.current_instruction.checked_add(6)?;
+        let multiply_index = self.current_instruction.checked_add(7)?;
+        let multiply_zero_index = self.current_instruction.checked_add(8)?;
+        let multiply_or_index = self.current_instruction.checked_add(9)?;
+        let multiply_move_index = self.current_instruction.checked_add(10)?;
+        let offset_index = self.current_instruction.checked_add(11)?;
+        let subtract_index = self.current_instruction.checked_add(12)?;
+        let subtract_zero_index = self.current_instruction.checked_add(13)?;
+        let subtract_or_index = self.current_instruction.checked_add(14)?;
+        let subtract_move_index = self.current_instruction.checked_add(15)?;
+        let back_edge_index = self.current_instruction.checked_add(16)?;
 
         let (_, _, Instruction::Add { dst, lhs, rhs }) =
             self.instructions.instructions.get(body_start_index)?
@@ -4172,47 +4182,12 @@ impl<'a> NativeCompiler<'a> {
                         == Some(self.current_instruction)
             })
             .unwrap_or(self.current_instruction);
-        let loop_iteration_index = comparison_entry_index.checked_sub(2)?;
-        let index_increment_index = comparison_entry_index.checked_sub(1)?;
-        let (loop_iteration_pc, loop_iteration_next_pc, loop_iteration) =
-            self.instructions.instructions.get(loop_iteration_index)?;
-        if !matches!(
-            loop_iteration,
-            Instruction::IncrementLoopIteration
-                | Instruction::PureReaderLoopIteration
-                | Instruction::PureAffineLoopIteration
-                | Instruction::PurePropertyWriteLoopIteration
-                | Instruction::PureMethodLoopIteration
-                | Instruction::PureGlobalAffineLoopIteration
-                | Instruction::PureIndexedReaderLoopIteration
-                | Instruction::PureClosureAffineLoopIteration
-                | Instruction::PureNumericLoopIteration
-        ) || self
-            .instructions
-            .pc_to_index
-            .get(loop_iteration_next_pc)
-            .copied()
-            != Some(index_increment_index)
-            || address.as_u32() as usize != *loop_iteration_pc
-        {
-            return None;
-        }
-        let (_, increment_next_pc, Instruction::Inc { src, dst }) =
-            self.instructions.instructions.get(index_increment_index)?
-        else {
-            return None;
-        };
-        if usize::from(*src) != index
-            || usize::from(*dst) != index
-            || self
-                .instructions
-                .pc_to_index
-                .get(increment_next_pc)
-                .copied()
-                != Some(comparison_entry_index)
-        {
-            return None;
-        }
+        self.canonical_for_loop_step(
+            comparison_entry_index,
+            self.current_instruction,
+            index,
+            address.as_u32() as usize,
+        )?;
 
         let (_, _, Instruction::JumpIfNotLessThan { address, .. }) = self
             .instructions
@@ -4354,14 +4329,14 @@ impl<'a> NativeCompiler<'a> {
         {
             return None;
         }
-        let object_load_index = self.current_instruction.checked_add(1)?;
-        let key_move_index = self.current_instruction.checked_add(2)?;
-        let property_index = self.current_instruction.checked_add(3)?;
-        let add_index = self.current_instruction.checked_add(4)?;
-        let zero_index = self.current_instruction.checked_add(5)?;
-        let bit_or_index = self.current_instruction.checked_add(6)?;
-        let result_move_index = self.current_instruction.checked_add(7)?;
-        let back_edge_index = self.current_instruction.checked_add(8)?;
+        let object_load_index = self.current_instruction.checked_add(2)?;
+        let key_move_index = self.current_instruction.checked_add(3)?;
+        let property_index = self.current_instruction.checked_add(4)?;
+        let add_index = self.current_instruction.checked_add(5)?;
+        let zero_index = self.current_instruction.checked_add(6)?;
+        let bit_or_index = self.current_instruction.checked_add(7)?;
+        let result_move_index = self.current_instruction.checked_add(8)?;
+        let back_edge_index = self.current_instruction.checked_add(9)?;
 
         let (object_pc, _, object_load) = self.instructions.instructions.get(object_load_index)?;
         let Instruction::GetName {
@@ -4465,51 +4440,13 @@ impl<'a> NativeCompiler<'a> {
         else {
             return None;
         };
-        let loop_iteration_index = self.current_instruction.checked_sub(2)?;
-        let index_increment_index = self.current_instruction.checked_sub(1)?;
-        let (loop_iteration_pc, loop_iteration_next_pc, loop_iteration) =
-            self.instructions.instructions.get(loop_iteration_index)?;
-        if !matches!(
-            loop_iteration,
-            Instruction::IncrementLoopIteration
-                | Instruction::PureReaderLoopIteration
-                | Instruction::PureAffineLoopIteration
-                | Instruction::PurePropertyWriteLoopIteration
-                | Instruction::PureMethodLoopIteration
-                | Instruction::PureGlobalAffineLoopIteration
-                | Instruction::PureIndexedReaderLoopIteration
-                | Instruction::PureClosureAffineLoopIteration
-                | Instruction::PureNumericLoopIteration
-        ) || self
-            .instructions
-            .pc_to_index
-            .get(loop_iteration_next_pc)
-            .copied()
-            != Some(index_increment_index)
-            || back_edge_address.as_u32() as usize != *loop_iteration_pc
-        {
-            return None;
-        }
-        let (_, increment_next_pc, increment) =
-            self.instructions.instructions.get(index_increment_index)?;
-        let Instruction::Inc {
-            src: increment_src,
-            dst: increment_dst,
-        } = increment
-        else {
-            return None;
-        };
-        if usize::from(*increment_src) != index
-            || usize::from(*increment_dst) != index
-            || self
-                .instructions
-                .pc_to_index
-                .get(increment_next_pc)
-                .copied()
-                != Some(self.current_instruction)
-        {
-            return None;
-        }
+        self.canonical_for_loop_step(
+            self.current_instruction,
+            self.current_instruction,
+            index,
+            back_edge_address.as_u32() as usize,
+        )?;
+
         for instruction_index in self.current_instruction..back_edge_index {
             let (_, next_pc, _) = self.instructions.instructions.get(instruction_index)?;
             if self.instructions.pc_to_index.get(next_pc).copied()? != instruction_index + 1 {
@@ -4649,10 +4586,10 @@ impl<'a> NativeCompiler<'a> {
         }
 
         let compare_index = self.current_instruction.checked_add(1)?;
-        let object_move_index = self.current_instruction.checked_add(2)?;
-        let key_move_index = self.current_instruction.checked_add(3)?;
-        let property_index = self.current_instruction.checked_add(4)?;
-        let strict_or_other_index = self.current_instruction.checked_add(5)?;
+        let object_move_index = self.current_instruction.checked_add(3)?;
+        let key_move_index = self.current_instruction.checked_add(4)?;
+        let property_index = self.current_instruction.checked_add(5)?;
+        let strict_or_other_index = self.current_instruction.checked_add(6)?;
 
         let (_, _, compare) = self.instructions.instructions.get(compare_index)?;
         let Instruction::JumpIfNotLessThan {
@@ -4811,57 +4748,6 @@ impl<'a> NativeCompiler<'a> {
         // their false path contains only the bytecompiler's loop-maintenance
         // tail; otherwise calls, assignments, or any other user-visible work
         // between the comparison and back-edge would be skipped as well.
-        let loop_iteration_index = self
-            .current_instruction
-            .checked_sub(if object_binding_index.is_some() { 3 } else { 2 })?;
-        let index_increment_index = loop_iteration_index.checked_add(1)?;
-        let (loop_iteration_pc, loop_iteration_next_pc, loop_iteration) =
-            self.instructions.instructions.get(loop_iteration_index)?;
-        if !matches!(
-            loop_iteration,
-            Instruction::IncrementLoopIteration
-                | Instruction::PureReaderLoopIteration
-                | Instruction::PureAffineLoopIteration
-                | Instruction::PurePropertyWriteLoopIteration
-                | Instruction::PureMethodLoopIteration
-                | Instruction::PureGlobalAffineLoopIteration
-                | Instruction::PureIndexedReaderLoopIteration
-                | Instruction::PureClosureAffineLoopIteration
-                | Instruction::PureNumericLoopIteration
-        ) || self
-            .instructions
-            .pc_to_index
-            .get(loop_iteration_next_pc)
-            .copied()
-            != Some(index_increment_index)
-        {
-            return None;
-        }
-        let (_, increment_next_pc, increment) =
-            self.instructions.instructions.get(index_increment_index)?;
-        let Instruction::Inc {
-            src: increment_src,
-            dst: increment_dst,
-        } = increment
-        else {
-            return None;
-        };
-        let increment_successor = if object_binding_index.is_some() {
-            self.current_instruction.checked_sub(1)?
-        } else {
-            self.current_instruction
-        };
-        if usize::from(*increment_src) != index
-            || usize::from(*increment_dst) != index
-            || self
-                .instructions
-                .pc_to_index
-                .get(increment_next_pc)
-                .copied()
-                != Some(increment_successor)
-        {
-            return None;
-        }
         let false_index = self
             .instructions
             .pc_to_index
@@ -4871,9 +4757,17 @@ impl<'a> NativeCompiler<'a> {
         let Instruction::Jump { address: back_edge } = false_instruction else {
             return None;
         };
-        if back_edge.as_u32() as usize != *loop_iteration_pc {
-            return None;
-        }
+        let condition_entry = if object_binding_index.is_some() {
+            self.current_instruction.checked_sub(1)?
+        } else {
+            self.current_instruction
+        };
+        self.canonical_for_loop_step(
+            condition_entry,
+            compare_index,
+            index,
+            back_edge.as_u32() as usize,
+        )?;
 
         if object_binding_index.is_some() {
             let registers = [
