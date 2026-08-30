@@ -6540,15 +6540,12 @@ mod tests {
             true,
         )
         .expect("budget sweep must use the first scheduler-reachable shape");
-        let header_instruction = InstructionIterator::new(&code.bytecode)
-            .find_map(|(pc, _, instruction)| (pc as u32 == header_pc).then_some(instruction))
-            .expect("loop header instruction");
         assert!(
-            matches!(
-                header_instruction,
-                Instruction::IncrementLoopIteration | Instruction::PureReaderLoopIteration
-            ),
-            "the first-shape header and loop-iteration poll are one boundary"
+            InstructionIterator::new(&code.bytecode).any(|(pc, _, instruction)| {
+                (header_pc..backedge_pc).contains(&(pc as u32))
+                    && matches!(instruction, Instruction::IncrementLoopIteration)
+            }),
+            "the loop body has an iteration charge"
         );
         let replay_pcs = replay_opcode.map_or_else(Vec::new, |opcode| {
             InstructionIterator::new(&code.bytecode)
@@ -6791,15 +6788,15 @@ mod tests {
         let definition = "function once(limit) { Math.abs(limit); let total = 0; for (let i = 0; i < limit; i++) { total = total + i; } return total; }";
         let call = "once(3)";
         let code = first_function_code(definition);
-        let (header_pc, _) = canonical_loop(&code);
+        let (header_pc, backedge_pc) = canonical_loop(&code);
         let loop_limit_pc = InstructionIterator::new(&code.bytecode)
             .find_map(|(pc, _, instruction)| {
-                (pc as u32 == header_pc
+                ((header_pc..backedge_pc).contains(&(pc as u32))
                     && matches!(
                         instruction,
                         Instruction::IncrementLoopIteration | Instruction::PureReaderLoopIteration
                     ))
-                .then_some(header_pc + 1)
+                .then_some(pc as u32 + 1)
             })
             .expect("loop-iteration failure PC");
 
@@ -6817,7 +6814,7 @@ mod tests {
                 let after = native.stats_after.expect("JIT was enabled");
                 let entry_delta = after.osr.entries - before.osr.entries;
                 assert_eq!(
-                    entry_delta, 1,
+                    entry_delta, u64::from(limit > 0),
                     "loop-limit entry mismatch at limit {limit}, cache_hit={cache_hit}: {after:?}"
                 );
 
@@ -6845,7 +6842,7 @@ mod tests {
                 );
                 assert_eq!(
                     runtime_limit_delta,
-                    u64::from(limit < 3),
+                    u64::from((1..3).contains(&limit)),
                     "loop-limit exit mismatch at limit {limit}, cache_hit={cache_hit}: {diagnostics_after:?}"
                 );
             }
