@@ -528,7 +528,9 @@ fn loop_use_def(
         | Instruction::StoreDouble { dst, .. } => {
             Ok((Vec::new(), Some(register(usize::from(*dst))?)))
         }
-        Instruction::Move { src, dst } | Instruction::Inc { src, dst } => {
+        Instruction::Move { src, dst }
+        | Instruction::Inc { src, dst }
+        | Instruction::ToInt32 { src, dst } => {
             unary(usize::from(*src), usize::from(*dst))
         }
         Instruction::Add { lhs, rhs, dst }
@@ -917,7 +919,7 @@ fn select_mode(instructions: &DecodedInstructions) -> NativeMode {
     let contains_bitwise = instructions.instructions.iter().any(|(_, _, instruction)| {
         matches!(
             instruction,
-            Instruction::BitOr { .. } | Instruction::BitXor { .. }
+            Instruction::BitOr { .. } | Instruction::BitXor { .. } | Instruction::ToInt32 { .. }
         )
     });
     let bitwise_coercions_are_proven_i32 =
@@ -934,7 +936,7 @@ fn select_mode(instructions: &DecodedInstructions) -> NativeMode {
                                 )
                             })
                         }
-                        Instruction::BitXor { .. } => false,
+                        Instruction::BitXor { .. } | Instruction::ToInt32 { .. } => false,
                         _ => true,
                     },
                 ));
@@ -1194,6 +1196,7 @@ fn register_uses(instruction: &Instruction) -> Vec<usize> {
     match instruction {
         Instruction::Move { src, .. }
         | Instruction::Inc { src, .. }
+        | Instruction::ToInt32 { src, .. }
         | Instruction::PushFromRegister { src }
         | Instruction::SetAccumulator { src } => vec![register(*src)],
         Instruction::Add { lhs, rhs, .. }
@@ -1364,6 +1367,7 @@ fn output_definition(
         | Instruction::Mul { dst, .. }
         | Instruction::BitOr { dst, .. }
         | Instruction::BitXor { dst, .. }
+        | Instruction::ToInt32 { dst, .. }
         | Instruction::Inc { dst, .. }
         | Instruction::PopIntoRegister { dst }
         | Instruction::GetPropertyByName { dst, .. }
@@ -1428,6 +1432,7 @@ fn is_supported(code: &CodeBlock, opcode: crate::vm::Opcode, instruction: &Instr
         | (Opcode::Mul, Instruction::Mul { .. })
         | (Opcode::BitOr, Instruction::BitOr { .. })
         | (Opcode::BitXor, Instruction::BitXor { .. })
+        | (Opcode::ToInt32, Instruction::ToInt32 { .. })
         | (Opcode::StrictEq, Instruction::StrictEq { .. })
         | (Opcode::Inc, Instruction::Inc { .. })
         | (Opcode::Jump, Instruction::Jump { .. })
@@ -1524,6 +1529,7 @@ struct Helpers {
     named_f64_guarded: Helper,
     bit_or_f64: Helper,
     bit_xor_f64: Helper,
+    to_int32_f64: Helper,
     strict_eq: Helper,
     call_ordinary: Helper,
     call_generic: Helper,
@@ -2080,6 +2086,11 @@ impl<'a> NativeCompiler<'a> {
             bit_xor_f64: make(
                 jit_bit_xor_f64 as *const () as usize,
                 &[types::F64, types::F64],
+                types::F64,
+            ),
+            to_int32_f64: make(
+                jit_to_int32_f64 as *const () as usize,
+                &[types::F64],
                 types::F64,
             ),
             strict_eq: make(
@@ -2943,6 +2954,23 @@ impl<'a> NativeCompiler<'a> {
                 bcx.ins().return_(&[status]);
 
                 bcx.switch_to_block(called);
+            }
+            Instruction::ToInt32 { dst, src } => {
+                let Some(value) = self.use_register(bcx, register(*src)) else {
+                    return false;
+                };
+                let result = match self.mode {
+                    NativeMode::I32 => value,
+                    NativeMode::F64 => {
+                        let helper = helpers.to_int32_f64;
+                        let address = bcx.ins().iconst(helpers.ptr, helper.address as i64);
+                        let call = bcx.ins().call_indirect(helper.signature, address, &[value]);
+                        bcx.inst_results(call)[0]
+                    }
+                };
+                if !self.define_register(bcx, register(*dst), result) {
+                    return false;
+                }
             }
             Instruction::BitOr { dst, lhs, rhs } | Instruction::BitXor { dst, lhs, rhs } => {
                 let Some(lhs) = self.use_register(bcx, register(*lhs)) else {
@@ -7300,6 +7328,10 @@ extern "C" fn jit_diagnostic_named_property_i32_guarded(
 
 extern "C" fn jit_bit_or_f64(lhs: f64, rhs: f64) -> f64 {
     f64::from(f64_to_int32(lhs) | f64_to_int32(rhs))
+}
+
+extern "C" fn jit_to_int32_f64(value: f64) -> f64 {
+    f64::from(f64_to_int32(value))
 }
 
 extern "C" fn jit_bit_xor_f64(lhs: f64, rhs: f64) -> f64 {

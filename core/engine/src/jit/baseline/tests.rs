@@ -1,6 +1,6 @@
 use crate::jit::{JitDiagnosticExitKind, JitDiagnosticLimits, JitExitReason, JitThresholds};
 use crate::{
-    Context, EngineError, JsValue, Module, NativeFunction, Source, error::RuntimeLimitError,
+    Context, JsValue, Module, NativeFunction, Source, error::{EngineError, RuntimeLimitError},
     js_string,
 };
 
@@ -149,6 +149,26 @@ fn boxed_loops_charge_only_when_entering_the_body() {
             }
         }
     }
+}
+
+#[test]
+fn int32_coercions_preserve_wraparound_and_observable_conversion() {
+    assert_differential(
+        r#"
+        function asOr(x) { return x | 0; }
+        function asMask(x) { return x & 0xffffffff; }
+        let calls = 0;
+        let object = { valueOf() { ++calls; return 19.5; } };
+        let bigIntError;
+        try { asMask(1n); } catch (error) { bigIntError = error.name; }
+        [
+            asOr(2147483648), asMask(-4294967297), asOr(Infinity),
+            asOr(object), asMask(object), calls, bigIntError,
+        ].join(",")
+        "#,
+        "-2147483648,-1,0,19,19,2,TypeError",
+        false,
+    );
 }
 
 #[test]

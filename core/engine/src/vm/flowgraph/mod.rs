@@ -59,6 +59,7 @@ impl CodeBlock {
                 | Instruction::BitAnd { .. }
                 | Instruction::BitXor { .. }
                 | Instruction::BitNot { .. }
+                | Instruction::ToInt32 { .. }
                 | Instruction::In { .. }
                 | Instruction::Eq { .. }
                 | Instruction::NotEq { .. }
@@ -432,8 +433,7 @@ impl CodeBlock {
                 | Instruction::Reserved52
                 | Instruction::Reserved53
                 | Instruction::Reserved54
-                | Instruction::Reserved55
-                | Instruction::Reserved56 => unreachable!("Reserved opcodes are unreachable"),
+                | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
             }
         }
 

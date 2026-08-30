@@ -4,9 +4,12 @@ use crate::{
 };
 use boa_ast::{
     Expression,
-    expression::operator::{
-        Binary, BinaryInPrivate,
-        binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+    expression::{
+        literal::LiteralKind,
+        operator::{
+            Binary, BinaryInPrivate,
+            binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+        },
     },
 };
 
@@ -19,8 +22,28 @@ impl ByteCompiler<'_> {
                 });
             }
             BinaryOp::Bitwise(op) => {
+                // Arithmetic followed by | 0 is already recognized by the
+                // native wrapping and loop fusions.
+                let fused_arithmetic = matches!(
+                    binary.lhs().flatten(),
+                    Expression::Binary(lhs)
+                        if matches!(lhs.op(), BinaryOp::Arithmetic(
+                            ArithmeticOp::Add | ArithmeticOp::Sub | ArithmeticOp::Mul
+                        ))
+                );
                 self.compile_expr_operand(binary.lhs(), |self_, lhs| {
-                    self_.compile_binary_bitwise(op, binary.rhs(), dst, lhs);
+                    const UINT32_MASK: LiteralKind = LiteralKind::Num(u32::MAX as f64);
+                    if let Expression::Literal(literal) = binary.rhs().flatten()
+                        && match (op, literal.kind()) {
+                            (BitwiseOp::Or, LiteralKind::Int(0)) => !fused_arithmetic,
+                            (BitwiseOp::And, kind) => kind == &UINT32_MASK,
+                            _ => false,
+                        }
+                    {
+                        self_.bytecode.emit_to_int32(dst.variable(), lhs);
+                    } else {
+                        self_.compile_binary_bitwise(op, binary.rhs(), dst, lhs);
+                    }
                 });
             }
             BinaryOp::Relational(op) => {
