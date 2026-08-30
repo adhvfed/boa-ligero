@@ -46,6 +46,7 @@ use icu_datetime::{
     input::{Date, DateTime, Time, TimeZone, UtcOffset},
     options::{Length, TimePrecision},
     preferences::HourCycle as IcuHourCycle,
+    range::DateRangeFormatter,
 };
 use icu_decimal::preferences::NumberingSystem;
 use icu_decimal::provider::DecimalSymbolsV1;
@@ -77,7 +78,7 @@ impl FormatTimeZone {
 }
 
 /// JavaScript `Intl.DateTimeFormat` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, Finalize, JsData)]
 #[boa_gc(unsafe_empty_trace)] // Safety: No traceable types
 #[allow(dead_code)]
 pub(crate) struct DateTimeFormat {
@@ -90,7 +91,9 @@ pub(crate) struct DateTimeFormat {
     format_options: FormatOptions,
     time_zone: FormatTimeZone,
     fieldset: CompositeFieldSet,
+    formatter_preferences: DateTimeFormatterPreferences,
     formatter: DateTimeFormatter<CompositeFieldSet>,
+    range_formatter: Option<DateRangeFormatter<CompositeFieldSet>>,
     bound_format: Option<JsFunction>,
 }
 
@@ -120,6 +123,7 @@ impl IntrinsicObject for DateTimeFormat {
                 Attribute::CONFIGURABLE,
             )
             .method(Self::format_to_parts, js_string!("formatToParts"), 1)
+            .method(Self::format_range, js_string!("formatRange"), 2)
             .method(Self::resolved_options, js_string!("resolvedOptions"), 0)
             .property(
                 JsSymbol::to_string_tag(),
@@ -140,7 +144,7 @@ impl BuiltInObject for DateTimeFormat {
 
 impl BuiltInConstructor for DateTimeFormat {
     const CONSTRUCTOR_ARGUMENTS: usize = 0;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 5;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 6;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 1;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -261,7 +265,7 @@ impl DateTimeFormat {
     ) -> JsResult<JsValue> {
         // 1. Let dtf be the this value.
         // 2. Perform ? RequireInternalSlot(dtf, [[InitializedDateTimeFormat]]).
-        let dtf_object = unwrap_date_time_format(this, context)?;
+        let dtf_object = require_date_time_format(this)?;
 
         let date = args.get_or_undefined(0);
         // 3. If date is undefined, then let x be ! Call(%Date.now%, undefined).
@@ -273,10 +277,40 @@ impl DateTimeFormat {
         };
 
         // 5. Return ? FormatDateTimeToParts(dtf, x).
-        let borrowed = dtf_object.borrow();
-        let internals = borrowed.data().clone();
-        drop(borrowed);
-        format_timestamp_to_parts_with_dtf(&internals, x, context)
+        format_timestamp_to_parts_with_dtf(dtf_object.borrow().data(), x, context)
+    }
+
+    /// [`Intl.DateTimeFormat.prototype.formatRange ( startDate, endDate )`][spec].
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.datetimeformat.prototype.formatrange
+    fn format_range(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        let dtf = require_date_time_format(this)?;
+        let start = args.get_or_undefined(0);
+        let end = args.get_or_undefined(1);
+        if start.is_undefined() || end.is_undefined() {
+            return Err(js_error!(TypeError: "both date range endpoints are required"));
+        }
+
+        let start = start.to_number(context)?;
+        let end = end.to_number(context)?;
+        let mut dtf = dtf.borrow_mut();
+        let dtf = dtf.data_mut();
+        let start = zoned_date_time_for_timestamp(dtf, start, context)?;
+        let end = zoned_date_time_for_timestamp(dtf, end, context)?;
+
+        // Range data is loaded only when the range method is called.
+        let formatter = match &mut dtf.range_formatter {
+            Some(formatter) => formatter,
+            slot @ None => slot.insert(
+                DateRangeFormatter::try_new_with_buffer_provider(
+                    context.intl_provider().erased_provider(),
+                    dtf.formatter_preferences,
+                    dtf.fieldset,
+                )
+                .map_err(|e| js_error!(RangeError: "failed to load date range formatter: {}", e))?,
+            ),
+        };
+        Ok(JsString::from(formatter.format(&start, &end).to_string()).into())
     }
 
     fn get_format(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -870,7 +904,9 @@ pub(crate) fn create_date_time_format(
         format_options,
         time_zone,
         fieldset,
+        formatter_preferences,
         formatter,
+        range_formatter: None,
         bound_format: None,
     })
 }
@@ -1199,6 +1235,13 @@ pub(crate) enum FormatDefaults {
     Date,
     Time,
     All,
+}
+
+fn require_date_time_format(value: &JsValue) -> JsResult<JsObject<DateTimeFormat>> {
+    value
+        .as_object()
+        .and_then(|o| o.downcast::<DateTimeFormat>().ok())
+        .ok_or_else(|| js_error!(TypeError: "value was not an initialized `Intl.DateTimeFormat` object"))
 }
 
 /// Abstract operation [`UnwrapDateTimeFormat ( dtf )`][spec].
