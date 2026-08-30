@@ -1,4 +1,7 @@
-use crate::{JsNativeErrorKind, JsObject, TestAction, run_test_actions};
+use crate::{
+    JsNativeErrorKind, JsObject, TestAction, builtins::object::OrdinaryObject,
+    object::WeakJsObject, run_test_actions,
+};
 use indoc::indoc;
 
 #[test]
@@ -98,11 +101,29 @@ fn dense_readonly_indexed_properties_preserve_descriptors_and_transitions() {
 fn weak_js_object_does_not_keep_object_alive() {
     let weak = {
         let object = JsObject::with_null_proto();
-        let weak = object.downgrade();
-        assert!(weak.upgrade().is_some());
+        let weak: WeakJsObject = object.downgrade();
+        assert!(weak.is_upgradable());
         weak
     };
 
+    boa_gc::force_collect();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn weak_js_object_upgrades_with_the_original_type() {
+    let object = JsObject::from_proto_and_data(None, OrdinaryObject)
+        .downcast::<OrdinaryObject>()
+        .unwrap();
+    let weak: WeakJsObject<OrdinaryObject> = object.downgrade();
+    let upgraded: JsObject<OrdinaryObject> = weak.upgrade().unwrap();
+    assert!(JsObject::equals(&object, &upgraded));
+
+    drop(object);
+    boa_gc::force_collect();
+    assert!(weak.is_upgradable());
+
+    drop(upgraded);
     boa_gc::force_collect();
     assert!(weak.upgrade().is_none());
 }
