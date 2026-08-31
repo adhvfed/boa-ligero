@@ -816,6 +816,7 @@ struct VersionedStats {
     es14: Statistics,
     es15: Statistics,
     es16: Statistics,
+    es17: Statistics,
 }
 
 impl<'de> Deserialize<'de> for VersionedStats {
@@ -840,6 +841,8 @@ impl<'de> Deserialize<'de> for VersionedStats {
             es15: Option<Statistics>,
             #[serde(default)]
             es16: Option<Statistics>,
+            #[serde(default)]
+            es17: Option<Statistics>,
         }
 
         let inner = Inner::deserialize(deserializer)?;
@@ -857,10 +860,12 @@ impl<'de> Deserialize<'de> for VersionedStats {
             es14,
             es15,
             es16,
+            es17,
         } = inner;
         let es14 = es14.unwrap_or(es13);
         let es15 = es15.unwrap_or(es14);
         let es16 = es16.unwrap_or(es15);
+        let es17 = es17.unwrap_or(es16);
 
         Ok(Self {
             es5,
@@ -875,6 +880,7 @@ impl<'de> Deserialize<'de> for VersionedStats {
             es14,
             es15,
             es16,
+            es17,
         })
     }
 }
@@ -906,6 +912,7 @@ impl VersionedStats {
             SpecEdition::ES14 => self.es14,
             SpecEdition::ES15 => self.es15,
             SpecEdition::ES16 => self.es16,
+            SpecEdition::ES17 => self.es17,
             SpecEdition::ESNext => return None,
         };
         Some(stats)
@@ -927,6 +934,7 @@ impl VersionedStats {
             SpecEdition::ES14 => &mut self.es14,
             SpecEdition::ES15 => &mut self.es15,
             SpecEdition::ES16 => &mut self.es16,
+            SpecEdition::ES17 => &mut self.es17,
             SpecEdition::ESNext => return None,
         };
         Some(stats)
@@ -950,6 +958,7 @@ impl Add for VersionedStats {
             es14: self.es14 + rhs.es14,
             es15: self.es15 + rhs.es15,
             es16: self.es16 + rhs.es16,
+            es17: self.es17 + rhs.es17,
         }
     }
 }
@@ -968,6 +977,7 @@ impl AddAssign for VersionedStats {
         self.es14 += rhs.es14;
         self.es15 += rhs.es15;
         self.es16 += rhs.es16;
+        self.es17 += rhs.es17;
     }
 }
 
