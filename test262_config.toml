@@ -12,7 +12,6 @@ features = [
     "Intl-enumeration",
     "Intl.DurationFormat",
     "regexp-duplicate-named-groups",
-    "joint-iteration",
 
     ### Pending proposals
 
