@@ -1969,8 +1969,6 @@ generate_opcodes! {
 
     /// Pushes `this` value that is related to the object environment of the given binding
     ///
-    /// - Operands:
-    ///   - index: `IndexOperand`
     /// - Registers:
     ///   - Output: dst
     ThisForObjectEnvironmentName { dst: RegisterOperand },
