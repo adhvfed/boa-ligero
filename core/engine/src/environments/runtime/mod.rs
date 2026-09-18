@@ -652,7 +652,14 @@ impl Context {
                     if obj.has_property(key.clone(), self)? {
                         obj.get(key, self).map(Some)
                     } else if self.vm.frame().code_block.strict() {
-                        Ok(None)
+                        // HasBinding already succeeded. A vanished object property is
+                        // a strict-mode error even when the caller is typeof.
+                        Err(JsNativeError::reference()
+                            .with_message(format!(
+                                "{} is not defined",
+                                locator.name().to_std_string_escaped()
+                            ))
+                            .into())
                     } else {
                         Ok(Some(JsValue::undefined()))
                     }

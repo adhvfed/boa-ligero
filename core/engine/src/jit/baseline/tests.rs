@@ -47,6 +47,47 @@ fn assert_differential(source: &str, expected: &str, osr: bool) -> Context {
 }
 
 #[test]
+fn boxed_with_calls_use_the_resolved_receiver_and_check_binding_presence() {
+    assert_differential(
+        r#"
+        function run() {
+            let checks = 0;
+            let receiver;
+            let proxy = new Proxy({ method() { receiver = this; } }, {
+                has(target, key) {
+                    if (key === "method") ++checks;
+                    return Reflect.has(target, key);
+                }
+            });
+            with (proxy) {
+                method();
+            }
+
+            let vanished = {
+                name: 42,
+                get [Symbol.unscopables]() {
+                    delete this.name;
+                    return null;
+                }
+            };
+            let strictRead;
+            with (vanished) {
+                try {
+                    strictRead = (function () { "use strict"; return typeof name; })();
+                } catch (error) {
+                    strictRead = error.name;
+                }
+            }
+            return [receiver === proxy, checks, strictRead].join(",");
+        }
+        run()
+        "#,
+        "true,2,ReferenceError",
+        false,
+    );
+}
+
+#[test]
 fn boxed_osr_keeps_branches_closures_accessors_and_exception_state() {
     let native = assert_differential(
         r#"
