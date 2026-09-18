@@ -88,6 +88,31 @@ fn boxed_with_calls_use_the_resolved_receiver_and_check_binding_presence() {
 }
 
 #[test]
+fn boxed_finally_preserves_pending_return_across_an_inner_break() {
+    assert_differential(
+        r#"
+        function run(override) {
+            try {
+                return 42;
+            } finally {
+                do {
+                    try {
+                        return 43;
+                    } finally {
+                        if (override) return 44;
+                        break;
+                    }
+                } while (false);
+            }
+        }
+        [run(false), run(true)].join(",")
+        "#,
+        "42,44",
+        false,
+    );
+}
+
+#[test]
 fn boxed_osr_keeps_branches_closures_accessors_and_exception_state() {
     let native = assert_differential(
         r#"
