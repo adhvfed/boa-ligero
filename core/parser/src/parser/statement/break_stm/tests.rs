@@ -213,3 +213,24 @@ fn new_line_block_empty_semicolon_insertion() {
         &mut Interner::default(),
     );
 }
+
+#[test]
+fn contextual_keywords_are_label_identifiers() {
+    for name in ["of", "async", "let", "using"] {
+        let mut interner = Interner::default();
+        let label = interner.get_or_intern(name);
+        check_script_parser(
+            &format!("{name}:{{break {name};}}"),
+            vec![
+                Statement::Labelled(Labelled::new(
+                    stmt_block_break_only(Break::new(Some(label))).into(),
+                    label,
+                ))
+                .into(),
+            ],
+            &mut interner,
+        );
+    }
+    crate::parser::tests::check_invalid_script("'use strict'; let:{break let;}");
+    crate::parser::tests::check_invalid_script("if:{break if;}");
+}

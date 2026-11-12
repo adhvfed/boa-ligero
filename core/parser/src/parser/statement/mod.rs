@@ -202,7 +202,15 @@ where
                     Ok(ast::Statement::Empty)
                 }
                 TokenKind::IdentifierName(_)
-                | TokenKind::Keyword((Keyword::Await | Keyword::Yield, _)) => {
+                | TokenKind::Keyword((
+                    Keyword::Await
+                    | Keyword::Yield
+                    | Keyword::Of
+                    | Keyword::Async
+                    | Keyword::Let
+                    | Keyword::Using,
+                    _,
+                )) => {
                     // Labelled Statement check
                     cursor.set_goal(InputElement::Div);
                     let tok = cursor.peek(1, interner)?;
