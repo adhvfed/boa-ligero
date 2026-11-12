@@ -915,3 +915,31 @@ fn using_element_access_is_not_a_declaration() {
 fn using_of_of_is_identifier_not_declaration() {
     check_valid_scripts(&["var using, of = [[9], [8], [7]]; for (using of of [0, 1, 2]) {}"]);
 }
+
+#[test]
+fn lexical_binding_list_continues_across_line_terminators() {
+    use boa_ast::{StatementListItem, scope::Scope};
+    for source in [
+        "const a=1\n,b=2;\nconst c=3;",
+        "let a=1\r\n, b=2;\nconst c=3;",
+        "const a=x=>x\n/* separator */\n,b=2;\nconst c=3;",
+    ] {
+        let script = Parser::new(Source::from_bytes(source))
+            .parse_script(&Scope::new_global(), &mut Interner::default())
+            .expect("a newline before a continuing comma is not ASI");
+        let statements = script.statements().statements();
+        assert_eq!(statements.len(), 2, "{source}");
+        let StatementListItem::Declaration(first) = &statements[0] else {
+            panic!("expected declaration")
+        };
+        let Declaration::Lexical(first) = &**first else {
+            panic!("expected lexical declaration")
+        };
+        assert_eq!(first.variable_list().as_ref().len(), 2, "{source}");
+    }
+    let source = "for(let a=1\n,b=2; a<b; a++) {}";
+    Parser::new(Source::from_bytes(source))
+        .parse_script(&Scope::new_global(), &mut Interner::default())
+        .expect("loop initializer also continues before a comma");
+    check_invalid_script("const a=1\n,b;");
+}
