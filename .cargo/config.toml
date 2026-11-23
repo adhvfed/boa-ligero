@@ -4,3 +4,9 @@ rustflags = ['-Csymbol-mangling-version=v0']
 
 [env]
 MIRIFLAGS = "-Zmiri-tree-borrows"
+
+# Supply-chain guard: never resolve a crate version published less than 3 days
+# ago. Most hijacked releases are caught and yanked within that window.
+# Needs cargo >= 1.100. Older cargo ignores it with a warning.
+[registry]
+global-min-publish-age = "3 days"
