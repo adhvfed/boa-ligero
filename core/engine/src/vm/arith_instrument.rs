@@ -8,9 +8,7 @@
 //!     --features boa_engine/arith-instrument
 //! ```
 //!
-//! Its purpose is to answer the cheap question from
-//! `planning/js-performance-roadmap/01-measurement-methodology.md`:
-//! *does the adaptive-arithmetic lever (PEP-659-style quickening of generic
+//! Its purpose is to answer one cheap question: *does the adaptive-arithmetic lever (PEP-659-style quickening of generic
 //! Add/Sub/Mul/... to integer fast-path opcodes) actually have work to do on
 //! real workloads?*
 //!

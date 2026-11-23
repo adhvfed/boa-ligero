@@ -40,6 +40,3 @@ matching `file`):
 
 All mirrors were frozen 2026-07-27 against pinned Chrome 145.0.7632.77
 (`frozenWith.chrome` in each manifest).
-
-See `planning/js-performance-roadmap/10-bundle-load-baseline.md` for the
-parse/compile measurements taken against this corpus.
