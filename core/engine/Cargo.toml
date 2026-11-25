@@ -119,7 +119,7 @@ cranelift-native = ["dep:cranelift-native"]
 
 [dependencies]
 tag_ptr.workspace = true
-boa_interner.workspace = true
+boa_interner = { workspace = true, features = ["js-string"] }
 boa_gc = { workspace = true, features = ["thin-vec", "boa_string", "arrayvec"] }
 boa_macros.workspace = true
 boa_ast.workspace = true

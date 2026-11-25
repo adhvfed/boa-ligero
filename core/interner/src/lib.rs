@@ -255,6 +255,9 @@ pub struct Interner {
     utf16_interner: RawInterner<u16>,
     /// Latin1-encodability cache for dynamically-interned strings (all code units ≤ 0xFF).
     latin1_flags: Vec<bool>,
+    /// The `JsString` of each symbol, indexed by `Sym::get() - 1`.
+    #[cfg(feature = "js-string")]
+    js_strings: core::cell::RefCell<Vec<Option<boa_string::JsString>>>,
 }
 
 impl Interner {
@@ -293,6 +296,8 @@ impl Interner {
             utf8_interner: RawInterner::with_capacity(capacity),
             utf16_interner: RawInterner::with_capacity(capacity),
             latin1_flags: Vec::with_capacity(capacity),
+            #[cfg(feature = "js-string")]
+            js_strings: core::cell::RefCell::default(),
         }
     }
 
@@ -578,6 +583,33 @@ impl Interner {
             .get(dynamic_index)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Returns the `JsString` of a symbol.
+    ///
+    /// The string is built on the first call for each symbol. Later calls
+    /// return a clone of it, which only increments a reference count.
+    ///
+    /// # Panics
+    ///
+    /// If the interner cannot resolve the symbol.
+    #[cfg(feature = "js-string")]
+    #[must_use]
+    pub fn js_string(&self, symbol: Sym) -> boa_string::JsString {
+        let index = symbol.get() - 1;
+        if let Some(Some(string)) = self.js_strings.borrow().get(index) {
+            return string.clone();
+        }
+        // The UTF-8 spelling goes into the compact Latin-1 representation
+        // without a temporary buffer. A string with an unpaired surrogate has
+        // no UTF-8 spelling and uses its UTF-16 one.
+        let string: boa_string::JsString = self.resolve_expect(symbol).into_common(true);
+        let mut js_strings = self.js_strings.borrow_mut();
+        if js_strings.len() <= index {
+            js_strings.resize(index + 1, None);
+        }
+        js_strings[index] = Some(string.clone());
+        string
     }
 
     fn get_common(string: JStrRef<'_>) -> Option<Sym> {
