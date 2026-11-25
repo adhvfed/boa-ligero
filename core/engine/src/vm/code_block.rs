@@ -876,6 +876,32 @@ impl CodeBlock {
         panic!("expected function constant at index {index}")
     }
 
+    /// Prints this code block and every function nested in it, depth first, in
+    /// the [`Display`] format.
+    ///
+    /// Compiler and parser changes that should not change behaviour can be
+    /// checked by comparing this text before and after the change.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn display_tree(&self) -> String {
+        let mut out = String::new();
+        let mut nested = Vec::new();
+        self.collect_tree(&mut nested);
+        for code in std::iter::once(self).chain(nested.iter().map(|code| &**code)) {
+            let _ = write!(out, "{code}");
+        }
+        out
+    }
+
+    fn collect_tree(&self, out: &mut Vec<Gc<Self>>) {
+        for constant in &self.constants {
+            if let Constant::Function(code) = constant {
+                out.push(code.clone());
+                code.collect_tree(out);
+            }
+        }
+    }
+
     /// Get the [`Scope`] constant from the [`CodeBlock`].
     ///
     /// # Panics
