@@ -178,7 +178,29 @@ where
     /// This follows iterator semantics in that a `peek(0, false)` followed by a `next(false)` will
     /// return the same value. Note that because a `peek(n, false)` may return a line terminator a
     /// subsequent `next(true)` may not return the same value.
+    #[inline]
     pub(super) fn next(
+        &mut self,
+        skip_line_terminators: bool,
+        interner: &mut Interner,
+    ) -> ParseResult<Option<Token>> {
+        // The parser mostly consumes a token it has already peeked at. Take it
+        // without a call.
+        if self.read_index != self.write_index
+            && let Some(token) = &self.peeked[self.read_index]
+            && !(skip_line_terminators && token.kind() == &TokenKind::LineTerminator)
+        {
+            self.last_linear_pos = token.linear_span().end();
+            let token = self.peeked[self.read_index].take();
+            self.read_index = (self.read_index + 1) % PEEK_BUF_SIZE;
+            return Ok(token);
+        }
+        self.next_slow(skip_line_terminators, interner)
+    }
+
+    /// The part of [`Self::next`] that may need to lex more tokens.
+    #[inline(never)]
+    fn next_slow(
         &mut self,
         skip_line_terminators: bool,
         interner: &mut Interner,
@@ -227,7 +249,29 @@ where
     ///  - `peek(1, false) == \n`
     ///  - `peek(2, true) == None` (End of stream)
     ///  - `peek(2, false) == B`
+    #[inline]
     pub(super) fn peek(
+        &mut self,
+        skip_n: usize,
+        skip_line_terminators: bool,
+        interner: &mut Interner,
+    ) -> ParseResult<Option<&Token>> {
+        // The parser mostly asks for the current token after it is already
+        // lexed. Answer that without a call.
+        if skip_n == 0 && self.read_index != self.write_index {
+            let is_line_terminator = self.peeked[self.read_index]
+                .as_ref()
+                .is_some_and(|token| token.kind() == &TokenKind::LineTerminator);
+            if !(skip_line_terminators && is_line_terminator) {
+                return Ok(self.peeked[self.read_index].as_ref());
+            }
+        }
+        self.peek_slow(skip_n, skip_line_terminators, interner)
+    }
+
+    /// The part of [`Self::peek`] that may need to lex more tokens.
+    #[inline(never)]
+    fn peek_slow(
         &mut self,
         skip_n: usize,
         skip_line_terminators: bool,
