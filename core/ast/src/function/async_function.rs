@@ -2,7 +2,7 @@
 
 use super::{FormalParameterList, FunctionBody};
 use crate::{
-    Declaration, LinearSpan, LinearSpanIgnoreEq, Span, Spanned, block_to_string,
+    Declaration, LinearSpan, LinearSpanIgnoreEq, Span, Spanned,
     expression::{Expression, Identifier},
     join_nodes,
     operations::{ContainsSymbol, contains},
@@ -105,7 +105,7 @@ impl ToIndentedString for AsyncFunctionDeclaration {
             "async function {}({}) {}",
             interner.resolve_expect(self.name.sym()),
             join_nodes(interner, self.parameters.as_ref()),
-            block_to_string(&self.body.statements, interner, indentation)
+            self.body.to_block_string(interner, indentation)
         )
     }
 }
@@ -265,7 +265,7 @@ impl ToIndentedString for AsyncFunctionExpression {
             let _ = write!(buf, " {}", interner.resolve_expect(name.sym()));
         }
         let _ = write!(buf, "({}", join_nodes(interner, self.parameters.as_ref()));
-        if self.body().statements().is_empty() {
+        if !self.body().is_skipped() && self.body().statements().is_empty() {
             buf.push_str(") {}");
         } else {
             let _ = write!(

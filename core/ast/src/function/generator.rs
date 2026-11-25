@@ -1,6 +1,6 @@
 use super::{FormalParameterList, FunctionBody};
 use crate::{
-    Declaration, LinearSpan, LinearSpanIgnoreEq, Span, Spanned, block_to_string,
+    Declaration, LinearSpan, LinearSpanIgnoreEq, Span, Spanned,
     expression::{Expression, Identifier},
     join_nodes,
     operations::{ContainsSymbol, contains},
@@ -103,7 +103,7 @@ impl ToIndentedString for GeneratorDeclaration {
             "function* {}({}) {}",
             interner.resolve_expect(self.name.sym()),
             join_nodes(interner, self.parameters.as_ref()),
-            block_to_string(&self.body.statements, interner, indentation)
+            self.body.to_block_string(interner, indentation)
         )
     }
 }
@@ -266,7 +266,7 @@ impl ToIndentedString for GeneratorExpression {
             buf,
             "({}) {}",
             join_nodes(interner, self.parameters.as_ref()),
-            block_to_string(&self.body.statements, interner, indentation)
+            self.body.to_block_string(interner, indentation)
         );
 
         buf

@@ -1,7 +1,7 @@
 //! Object Expression.
 
 use crate::{
-    LinearPosition, LinearSpan, LinearSpanIgnoreEq, Span, Spanned, block_to_string,
+    LinearPosition, LinearSpan, LinearSpanIgnoreEq, Span, Spanned,
     expression::{
         Expression, Identifier, RESERVED_IDENTIFIERS_STRICT,
         operator::assign::{AssignOp, AssignTarget},
@@ -521,7 +521,7 @@ impl ToIndentedString for ObjectMethodDefinition {
         };
         let name = self.name.to_interned_string(interner);
         let parameters = join_nodes(interner, self.parameters.as_ref());
-        let body = block_to_string(&self.body.statements, interner, indent_n + 1);
+        let body = self.body.to_block_string(interner, indent_n + 1);
         format!("{indentation}{prefix}{name}({parameters}) {body},\n")
     }
 }

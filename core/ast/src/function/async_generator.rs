@@ -5,7 +5,7 @@ use crate::operations::{ContainsSymbol, contains};
 use crate::scope::{FunctionScopes, Scope};
 use crate::visitor::{VisitWith, Visitor, VisitorMut};
 use crate::{
-    Declaration, Spanned, block_to_string,
+    Declaration, Spanned,
     expression::{Expression, Identifier},
     join_nodes,
 };
@@ -106,7 +106,7 @@ impl ToIndentedString for AsyncGeneratorDeclaration {
             "async function* {}({}) {}",
             interner.resolve_expect(self.name.sym()),
             join_nodes(interner, self.parameters.as_ref()),
-            block_to_string(&self.body.statements, interner, indentation)
+            self.body.to_block_string(interner, indentation)
         )
     }
 }
@@ -269,7 +269,7 @@ impl ToIndentedString for AsyncGeneratorExpression {
             buf,
             "({}) {}",
             join_nodes(interner, self.parameters.as_ref()),
-            block_to_string(&self.body.statements, interner, indentation)
+            self.body.to_block_string(interner, indentation)
         );
 
         buf

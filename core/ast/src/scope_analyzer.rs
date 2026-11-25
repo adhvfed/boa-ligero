@@ -14,7 +14,9 @@ use crate::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
         AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
         ClassElementName, ClassExpression, FormalParameterList, FunctionBody, FunctionDeclaration,
-        FunctionExpression, GeneratorDeclaration, GeneratorExpression,
+        FunctionExpression, GeneratorDeclaration, GeneratorExpression, SkippedBodyFlags,
+        SkippedFunctionBody,
+        skipped_body::{LateAnalysis, LateCollect, LateEscapes},
     },
     operations::{
         ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclarationRef, bound_names, contains,
@@ -98,6 +100,20 @@ struct BindingEscapeAnalyzer<'interner> {
 
 impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
     type BreakTy = &'static str;
+
+    // Each name a skipped body may use counts as a use from inside the
+    // function, which marks an outer binding of that name as escaping.
+    fn visit_skipped_function_body_mut(
+        &mut self,
+        node: &'ast mut SkippedFunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        for name in node.identifiers() {
+            let name = name.to_js_string(self.interner);
+            self.scope
+                .access_binding(&name, self.direct_eval || self.with);
+        }
+        ControlFlow::Continue(())
+    }
 
     fn visit_identifier_mut(&mut self, node: &'ast mut Identifier) -> ControlFlow<Self::BreakTy> {
         let name = node.to_js_string(self.interner);
@@ -555,6 +571,13 @@ impl BindingEscapeAnalyzer<'_> {
         scopes: &mut FunctionScopes,
         contains_direct_eval: bool,
     ) -> ControlFlow<&'static str> {
+        if let Some(skipped) = body.skipped_mut() {
+            skipped.analysis.escapes = Some(LateEscapes {
+                scope: self.scope.clone(),
+                direct_eval: self.direct_eval,
+                with: self.with,
+            });
+        }
         let direct_eval_old = self.direct_eval;
         self.direct_eval = contains_direct_eval || self.direct_eval;
         if self.direct_eval {
@@ -593,6 +616,16 @@ struct BindingCollectorVisitor<'interner> {
 
 impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     type BreakTy = &'static str;
+
+    fn visit_skipped_function_body_mut(
+        &mut self,
+        node: &'ast mut SkippedFunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        if self.in_arrow && node.flags().contains(SkippedBodyFlags::THIS) {
+            self.this_scope.escape_this();
+        }
+        ControlFlow::Continue(())
+    }
 
     fn visit_this_mut(
         &mut self,
@@ -1208,6 +1241,16 @@ impl BindingCollectorVisitor<'_> {
         strict: bool,
         arrow: bool,
     ) -> ControlFlow<&'static str> {
+        if let Some(skipped) = body.skipped_mut() {
+            skipped.analysis.collect = Some(LateCollect {
+                scope: self.scope.clone(),
+                this_scope: self.this_scope.clone(),
+                strict: self.strict,
+                eval: self.eval,
+                name,
+                arrow,
+            });
+        }
         let strict = self.strict || strict;
         let old_this_scope = self.this_scope.clone();
         let old_in_arrow = self.in_arrow;
@@ -1288,6 +1331,115 @@ pub(crate) fn optimize_scope_indices_function_constructor(
         // Always force the function scope for the Function constructor.
         true,
     );
+}
+
+/// The scopes of a function whose body was skipped, from the analysis of the
+/// parsed body.
+#[derive(Debug)]
+pub struct LateFunctionScopes {
+    /// The scopes of the function.
+    pub scopes: FunctionScopes,
+    /// The scope that holds the name of a named function expression.
+    pub name_scope: Option<Scope>,
+}
+
+/// Analyzes the scopes of a function whose body was skipped, once the body is
+/// parsed.
+///
+/// `late` is the state the outer analysis saved where the function is, see
+/// [`SkippedFunctionBody::late_analysis`]. Each of the three passes restarts
+/// from it on this function alone, so the scopes come out as if the whole
+/// script had been analysed with the parsed body.
+///
+/// The outer analysis already counted every name and flag of the skipped body
+/// as used, so this changes nothing outside the function. The outer code is
+/// already compiled and depends on that.
+///
+/// # Errors
+///
+/// Any scope or binding errors that happened during the analysis.
+///
+/// # Panics
+///
+/// Panics if the outer analysis did not reach the function, or in debug
+/// builds, if this analysis changes a binding of an outer scope.
+pub fn analyze_late_function(
+    late: &LateAnalysis,
+    parameters: &mut FormalParameterList,
+    body: &mut FunctionBody,
+    contains_direct_eval: bool,
+    interner: &Interner,
+) -> Result<LateFunctionScopes, &'static str> {
+    let collect = late
+        .collect
+        .as_ref()
+        .expect("the binding collector saves its state at a skipped body");
+    let escapes = late
+        .escapes
+        .as_ref()
+        .expect("the escape analyzer saves its state at a skipped body");
+    let index = late
+        .index
+        .expect("the scope index pass saves its state at a skipped body");
+
+    #[cfg(debug_assertions)]
+    let outer_before = collect.scope.outer_bindings_snapshot();
+
+    let mut scopes = FunctionScopes::default();
+    let mut name_scope = None;
+    let strict = body.strict();
+
+    let mut collector = BindingCollectorVisitor {
+        strict: collect.strict,
+        eval: collect.eval,
+        scope: collect.scope.clone(),
+        this_scope: collect.this_scope.clone(),
+        in_arrow: false,
+        interner,
+    };
+    if let ControlFlow::Break(reason) = collector.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        collect.name,
+        &mut name_scope,
+        strict,
+        collect.arrow,
+    ) {
+        return Err(reason);
+    }
+
+    let mut analyzer = BindingEscapeAnalyzer {
+        scope: escapes.scope.clone(),
+        direct_eval: escapes.direct_eval,
+        with: escapes.with,
+        interner,
+    };
+    if let ControlFlow::Break(reason) =
+        analyzer.visit_function_like(parameters, body, &mut scopes, contains_direct_eval)
+    {
+        return Err(reason);
+    }
+    // A function with a direct `eval` always gets a function scope, as in
+    // `visit_function_like` of the other functions.
+    let mut indices = ScopeIndexVisitor { index };
+    let _ = indices.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        &mut name_scope,
+        collect.arrow,
+        contains_direct_eval,
+    );
+
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        outer_before,
+        collect.scope.outer_bindings_snapshot(),
+        "the analysis of a parsed body changes no binding of an outer scope"
+    );
+
+    Ok(LateFunctionScopes { scopes, name_scope })
 }
 
 struct ScopeIndexVisitor {
@@ -1717,6 +1869,9 @@ impl ScopeIndexVisitor {
         arrow: bool,
         force_function_scope: bool,
     ) -> ControlFlow<()> {
+        if let Some(skipped) = body.skipped_mut() {
+            skipped.analysis.index = Some(self.index);
+        }
         let index = self.index;
         if let Some(scope) = name_scope {
             if !scope.all_bindings_local() {
@@ -1993,14 +2148,31 @@ fn function_declaration_instantiation(
     // 8. Let hasParameterExpressions be ContainsExpression of formals.
     let has_parameter_expressions = formals.has_expressions();
 
+    // A skipped body has no declarations yet. The analysis before its first
+    // call only needs the scopes of the parameters, so that the names the
+    // body uses cross the border of the function.
+    let skipped = body.is_skipped();
+
     // 9. Let varNames be the VarDeclaredNames of code.
-    let var_names = var_declared_names(body);
+    let var_names = if skipped {
+        FxHashSet::default()
+    } else {
+        var_declared_names(body)
+    };
 
     // 10. Let varDeclarations be the VarScopedDeclarations of code.
-    let var_declarations = var_scoped_declaration_refs(body);
+    let var_declarations = if skipped {
+        Vec::new()
+    } else {
+        var_scoped_declaration_refs(body)
+    };
 
     // 11. Let lexicalNames be the LexicallyDeclaredNames of code.
-    let lexical_names = lexically_declared_names(body);
+    let lexical_names = if skipped {
+        Vec::new()
+    } else {
+        lexically_declared_names(body)
+    };
 
     // 12. Let functionNames be a new empty List.
     let mut function_names = Vec::new();
@@ -2195,7 +2367,7 @@ fn function_declaration_instantiation(
     // 29. NOTE: Annex B.3.2.1 adds additional steps at this point.
     // 29. If strict is false, then
     #[cfg(feature = "annex-b")]
-    if !strict {
+    if !strict && !skipped {
         // a. For each FunctionDeclaration f that is directly contained in the StatementList
         //    of a Block, CaseClause, or DefaultClause, do
         for f in annex_b_function_declarations_names(body) {
@@ -2249,7 +2421,8 @@ fn function_declaration_instantiation(
     //             1. Perform ! lexEnv.CreateImmutableBinding(dn, true).
     //         ii. Else,
     //             1. Perform ! lexEnv.CreateMutableBinding(dn, false).
-    for statement in body.statements() {
+    let statements = if skipped { &[][..] } else { body.statements() };
+    for statement in statements {
         if let StatementListItem::Declaration(declaration) = statement {
             match declaration.as_ref() {
                 Declaration::ClassDeclaration(class) => {

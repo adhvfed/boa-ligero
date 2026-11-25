@@ -34,6 +34,7 @@ use crate::{
         AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
         ClassExpression, FormalParameter, FormalParameterList, FunctionBody, FunctionDeclaration,
         FunctionExpression, GeneratorDeclaration, GeneratorExpression, PrivateName,
+        SkippedFunctionBody,
     },
     pattern::{ArrayPattern, ArrayPatternElement, ObjectPattern, ObjectPatternElement, Pattern},
     property::PropertyName,
@@ -229,6 +230,16 @@ pub trait Visitor<'ast>: Sized {
     define_visit!(visit_script, Script);
     define_visit!(visit_module, Module);
     define_visit!(visit_function_body, FunctionBody);
+
+    /// Visits a function body that the parser skipped. It holds no syntax
+    /// tree, so by default this visits nothing. A visitor that needs what is
+    /// inside a function body reads the skipped body's identifiers and flags.
+    fn visit_skipped_function_body(
+        &mut self,
+        _node: &'ast SkippedFunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        ControlFlow::Continue(())
+    }
     define_visit!(visit_statement_list, StatementList);
     define_visit!(visit_statement_list_item, StatementListItem);
     define_visit!(visit_statement, Statement);
@@ -454,6 +465,15 @@ pub trait VisitorMut<'ast>: Sized {
     define_visit_mut!(visit_script_mut, Script);
     define_visit_mut!(visit_module_mut, Module);
     define_visit_mut!(visit_function_body_mut, FunctionBody);
+
+    /// Visits a function body that the parser skipped, mutably. It holds no
+    /// syntax tree, so by default this visits nothing.
+    fn visit_skipped_function_body_mut(
+        &mut self,
+        _node: &'ast mut SkippedFunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        ControlFlow::Continue(())
+    }
     define_visit_mut!(visit_statement_list_mut, StatementList);
     define_visit_mut!(visit_statement_list_item_mut, StatementListItem);
     define_visit_mut!(visit_statement_mut, Statement);

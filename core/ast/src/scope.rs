@@ -531,6 +531,43 @@ impl Scope {
     pub fn unique_id(&self) -> u32 {
         self.inner.unique_id
     }
+
+    /// Returns what the analysis decided for every binding of this scope and
+    /// its outer scopes: the flags and index of each binding, the scope's
+    /// index, and whether its `this` escapes.
+    #[cfg(debug_assertions)]
+    pub(crate) fn outer_bindings_snapshot(&self) -> Vec<ScopeSnapshot> {
+        let mut snapshot = Vec::new();
+        let mut current = Some(self);
+        while let Some(scope) = current {
+            snapshot.push(ScopeSnapshot {
+                unique_id: scope.inner.unique_id,
+                index: scope.inner.index.get(),
+                this_escaped: scope.inner.this_escaped.get(),
+                bindings: scope
+                    .inner
+                    .bindings
+                    .borrow()
+                    .iter()
+                    .map(|binding| (binding.index, binding.flags.bits()))
+                    .collect(),
+            });
+            current = scope.outer();
+        }
+        snapshot
+    }
+}
+
+/// What the scope analysis decided for one scope, see
+/// [`Scope::outer_bindings_snapshot`].
+#[cfg(debug_assertions)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct ScopeSnapshot {
+    unique_id: u32,
+    index: u32,
+    this_escaped: bool,
+    /// The index and the flags of each binding.
+    bindings: Vec<(u32, u8)>,
 }
 
 /// Additional state that all Scopes of a single AST share for bookkeeping.

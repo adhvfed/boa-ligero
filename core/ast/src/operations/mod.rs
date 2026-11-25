@@ -25,6 +25,7 @@ use crate::{
         AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
         ClassElementName, ClassExpression, FormalParameterList, FunctionBody, FunctionDeclaration,
         FunctionExpression, GeneratorDeclaration, GeneratorExpression, PrivateFieldDefinition,
+        SkippedBodyFlags, SkippedFunctionBody,
     },
     statement::{
         Block, Catch, LabelledItem, Switch, With,
@@ -393,6 +394,42 @@ where
             }
             ControlFlow::Continue(())
         }
+
+        // The search reaches a skipped body through an arrow function, or
+        // when it starts at a function. The scanner's flags hold every symbol
+        // the search can reach this way. They may be set when the parsed body
+        // would not contain the symbol, so an early error that depends on
+        // them only uses a flag that is exact. The parser makes sure of that,
+        // see `Parser::skip_function_body`.
+        fn visit_skipped_function_body(
+            &mut self,
+            node: &'ast SkippedFunctionBody,
+        ) -> ControlFlow<Self::BreakTy> {
+            let flag = match self.0 {
+                ContainsSymbol::DirectEval => SkippedBodyFlags::DIRECT_EVAL,
+                ContainsSymbol::This => SkippedBodyFlags::THIS,
+                ContainsSymbol::Super
+                | ContainsSymbol::SuperProperty
+                | ContainsSymbol::SuperCall => SkippedBodyFlags::SUPER,
+                ContainsSymbol::NewTarget => SkippedBodyFlags::NEW_TARGET,
+                ContainsSymbol::YieldExpression
+                | ContainsSymbol::AwaitExpression
+                | ContainsSymbol::ClassBody
+                | ContainsSymbol::ClassHeritage
+                | ContainsSymbol::MethodDefinition
+                | ContainsSymbol::EvalOrArguments => {
+                    unreachable!(
+                        "a skipped function body cannot tell if it contains {:?}",
+                        self.0
+                    )
+                }
+            };
+            if node.flags().contains(flag) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
     }
 
     node.visit_with(&mut ContainsVisitor(symbol)).is_break()
@@ -417,6 +454,20 @@ where
 
         fn visit_identifier(&mut self, node: &'ast Identifier) -> ControlFlow<Self::BreakTy> {
             if node.sym() == Sym::ARGUMENTS {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+
+        // Reached through an arrow function. The parser parses an arrow
+        // body at once when the scan finds `arguments` in it, so the flag of
+        // a skipped arrow body is exact.
+        fn visit_skipped_function_body(
+            &mut self,
+            node: &'ast SkippedFunctionBody,
+        ) -> ControlFlow<Self::BreakTy> {
+            if node.flags().contains(SkippedBodyFlags::ARGUMENTS) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -1233,6 +1284,23 @@ struct AllPrivateIdentifiersValidVisitor(Vec<Sym>);
 impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
     type BreakTy = ();
 
+    // A skipped body declares no class, so each private name in it must be
+    // declared by a class around it.
+    fn visit_skipped_function_body(
+        &mut self,
+        node: &'ast SkippedFunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        if node
+            .private_names()
+            .iter()
+            .all(|name| self.0.contains(name))
+        {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
     fn visit_class_expression(
         &mut self,
         node: &'ast ClassExpression,
@@ -1775,6 +1843,11 @@ where
         /// block body of the same shape was already checked, and searching it
         /// again finds the same result.
         fn visit_arrow_body(&mut self, body: &FunctionBody) -> ControlFlow<()> {
+            // A skipped body is a block body, which the full parse that
+            // validates it checks.
+            if body.is_skipped() {
+                return ControlFlow::Continue(());
+            }
             if let [StatementListItem::Statement(statement)] = body.statements()
                 && let Statement::Return(ret) = &**statement
                 && let Some(target) = ret.target()

@@ -118,7 +118,7 @@ impl Spanned for AsyncArrowFunction {
 impl ToIndentedString for AsyncArrowFunction {
     fn to_indented_string(&self, interner: &Interner, indentation: usize) -> String {
         let mut buf = format!("async ({}", join_nodes(interner, self.parameters.as_ref()));
-        if self.body().statements().is_empty() {
+        if !self.body().is_skipped() && self.body().statements().is_empty() {
             buf.push_str(") => {}");
         } else {
             let _ = write!(
