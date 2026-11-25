@@ -119,6 +119,14 @@ where
         self.lexer.module()
     }
 
+    pub(super) const fn saw_private_identifier(&self) -> bool {
+        self.lexer.saw_private_identifier()
+    }
+
+    pub(super) const fn saw_super(&self) -> bool {
+        self.lexer.saw_super()
+    }
+
     pub(super) fn set_module(&mut self, module: bool) {
         self.lexer.set_module(module);
     }

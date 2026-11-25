@@ -127,6 +127,16 @@ where
         self.buffered_lexer.peek(skip_n, false, interner)
     }
 
+    /// Returns `true` if the source read so far had a private name such as `#x`.
+    pub(super) const fn saw_private_identifier(&self) -> bool {
+        self.buffered_lexer.saw_private_identifier()
+    }
+
+    /// Returns `true` if the source read so far had the `super` keyword.
+    pub(super) const fn saw_super(&self) -> bool {
+        self.buffered_lexer.saw_super()
+    }
+
     /// Gets the current strict mode for the cursor.
     pub(super) const fn strict(&self) -> bool {
         self.buffered_lexer.strict()

@@ -443,7 +443,7 @@ where
             // It is a Syntax Error if StatementList Contains super unless the source text containing super is eval
             // code that is being processed by a direct eval.
             // Additional early error rules for super within direct eval are defined in 19.2.1.1.
-            if contains(&body, ContainsSymbol::Super) {
+            if cursor.saw_super() && contains(&body, ContainsSymbol::Super) {
                 return Err(Error::general("invalid super usage", Position::new(1, 1)));
             }
             // It is a Syntax Error if StatementList Contains NewTarget unless the source text containing NewTarget
@@ -459,7 +459,8 @@ where
             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with
             // argument « » is false unless the source text containing ScriptBody is
             // eval code that is being processed by a direct eval.
-            if !all_private_identifiers_valid(&body, Vec::new()) {
+            if cursor.saw_private_identifier() && !all_private_identifiers_valid(&body, Vec::new())
+            {
                 return Err(Error::general(
                     "invalid private identifier usage",
                     Position::new(1, 1),
@@ -564,7 +565,7 @@ where
         }
 
         // It is a Syntax Error if ModuleItemList Contains super.
-        if contains(&module, ContainsSymbol::Super) {
+        if cursor.saw_super() && contains(&module, ContainsSymbol::Super) {
             return Err(Error::general(
                 "module cannot contain `super` on the top-level",
                 Position::new(1, 1),
@@ -590,7 +591,7 @@ where
         })?;
 
         // It is a Syntax Error if AllPrivateIdentifiersValid of ModuleItemList with argument « » is false.
-        if !all_private_identifiers_valid(&module, Vec::new()) {
+        if cursor.saw_private_identifier() && !all_private_identifiers_valid(&module, Vec::new()) {
             return Err(Error::general(
                 "invalid private identifier usage",
                 Position::new(1, 1),
