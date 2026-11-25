@@ -79,11 +79,17 @@ Parsing is the rest, so the work has to remove parsing.
    This removes the main thread's parse, scope analysis and compile for the
    code that is never called, and memory goes down instead of up.
 
-   The scan is cheap enough. Running the lexer over a whole bundle, with the
-   bracket stack deciding between a regular expression and a division and
-   continuing template literals after `}`, retires 23-27% of the instructions
-   that parsing and compiling the bundle does. It lexed all four bundles of
-   the corpus without an error.
+   The scanner is on the `lazy-scan` branch
+   (`Parser::scan_function_body`). On 143,420 function bodies from the page
+   corpus it ends where the parser ends and finds every outer name the
+   parsed body uses. It retires 53-59% of the instructions a full parse of
+   the same bodies does, almost all of it in the lexer. Skipping a body
+   therefore saves about 60% of its parse+compile, and since 56-81% of the
+   bytecode never runs, lazy parsing should cut roughly 30% of parse+compile
+   after the cost of scanning nested bodies again when their outer function
+   is called. On github-repo that is about 11% of the load. Not decoding and
+   interning the values of string literals during the scan is the next
+   saving.
 3. **Cache compiled code across loads**, keyed by a hash of the source, so a
    revisit or a second page of the same site skips the work entirely.
 
