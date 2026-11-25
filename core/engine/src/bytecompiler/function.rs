@@ -24,6 +24,7 @@ pub(crate) struct FunctionCompiler {
     method: bool,
     in_with: bool,
     force_function_scope: bool,
+    lazy_functions: bool,
     name_scope: Option<Scope>,
     spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
@@ -41,6 +42,7 @@ impl FunctionCompiler {
             method: false,
             in_with: false,
             force_function_scope: false,
+            lazy_functions: false,
             name_scope: None,
             spanned_source_text,
             source_path: SourcePath::None,
@@ -111,6 +113,50 @@ impl FunctionCompiler {
         self
     }
 
+    /// Indicate if the functions nested in this one are compiled lazily.
+    pub(crate) const fn lazy_functions(mut self, lazy_functions: bool) -> Self {
+        self.lazy_functions = lazy_functions;
+        self
+    }
+
+    /// Returns a code block that compiles the function the first time a
+    /// function object is created from it.
+    ///
+    /// Most functions in a page's scripts are never created, because the code
+    /// that would create them never runs. The code block holds a shared
+    /// reference to the function's body until then.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_lazily(
+        self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        variable_environment: Scope,
+        lexical_environment: Scope,
+        scopes: &FunctionScopes,
+        contains_direct_eval: bool,
+    ) -> Gc<CodeBlock> {
+        let strict = self.strict || body.strict();
+        let code = CodeBlock::new(self.name.clone(), parameters.length(), strict);
+        let mut flags = code.flags.get() | CodeBlockFlags::LAZY;
+        flags.set(CodeBlockFlags::IS_ASYNC, self.r#async);
+        flags.set(CodeBlockFlags::IS_GENERATOR, self.generator);
+        flags.set(
+            CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
+            !self.arrow && !self.method && !self.r#async && !self.generator,
+        );
+        code.flags.set(flags);
+        *code.lazy_function.borrow_mut() = Some(Box::new(LazyFunction {
+            compiler: self,
+            parameters: parameters.clone(),
+            body: body.clone(),
+            variable_environment,
+            lexical_environment,
+            scopes: scopes.clone(),
+            contains_direct_eval,
+        }));
+        Gc::new(code)
+    }
+
     /// Compile a function statement list and it's parameters into bytecode.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile(
@@ -142,6 +188,7 @@ impl FunctionCompiler {
         );
 
         compiler.length = length;
+        compiler.lazy_functions = self.lazy_functions;
         compiler.code_block_flags.set(
             CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
             !self.arrow && !self.method && !self.r#async && !self.generator,
@@ -228,5 +275,33 @@ impl FunctionCompiler {
         let code = compiler.finish();
 
         Gc::new(code)
+    }
+}
+
+/// What compiling a function later needs: the compiler settings, the
+/// function's AST and the scopes it was analysed in.
+#[derive(Debug, Clone)]
+pub(crate) struct LazyFunction {
+    compiler: FunctionCompiler,
+    parameters: FormalParameterList,
+    body: FunctionBody,
+    variable_environment: Scope,
+    lexical_environment: Scope,
+    scopes: FunctionScopes,
+    contains_direct_eval: bool,
+}
+
+impl LazyFunction {
+    /// Compiles the function.
+    pub(crate) fn compile(self, interner: &mut Interner) -> Gc<CodeBlock> {
+        self.compiler.compile(
+            &self.parameters,
+            &self.body,
+            self.variable_environment,
+            self.lexical_environment,
+            &self.scopes,
+            self.contains_direct_eval,
+            interner,
+        )
     }
 }
