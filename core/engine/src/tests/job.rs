@@ -209,6 +209,67 @@ fn non_blocking_drain_starts_all_detached_jobs_before_stalling() {
 }
 
 #[test]
+fn non_blocking_drain_completes_every_finished_detached_job() {
+    const JOBS: usize = 4;
+
+    let mut context = Context::default();
+    let ready = Arc::new(AtomicBool::new(false));
+    let wakers = Arc::new(Mutex::new(Vec::<Waker>::new()));
+    let completed = Rc::new(Cell::new(0));
+    for _ in 0..JOBS {
+        context.enqueue_job(
+            NativeAsyncJob::from_future(
+                {
+                    let ready = Arc::clone(&ready);
+                    let wakers = Arc::clone(&wakers);
+                    std::future::poll_fn(move |cx| {
+                        if ready.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            wakers
+                                .lock()
+                                .expect("detached future wakers")
+                                .push(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                },
+                {
+                    let completed = Rc::clone(&completed);
+                    move |(), _| {
+                        completed.set(completed.get() + 1);
+                        Ok(JsValue::undefined())
+                    }
+                },
+            )
+            .into(),
+        );
+    }
+
+    assert_eq!(
+        context
+            .run_jobs_until_stalled()
+            .expect("start detached jobs"),
+        JobRunStatus::Pending
+    );
+
+    // Every transport finishes before the embedder drains again, as when
+    // several module fetches complete while the main thread is busy.
+    ready.store(true, Ordering::Release);
+    for waker in wakers.lock().expect("detached future wakers").drain(..) {
+        waker.wake();
+    }
+
+    assert_eq!(
+        context
+            .run_jobs_until_stalled()
+            .expect("complete detached jobs"),
+        JobRunStatus::Complete
+    );
+    assert_eq!(completed.get(), JOBS);
+}
+
+#[test]
 fn non_blocking_drain_stalls_at_future_clock_jobs() {
     let clock = Rc::new(FixedClock::default());
     let mut context = ContextBuilder::default()

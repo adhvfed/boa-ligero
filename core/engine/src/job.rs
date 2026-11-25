@@ -1306,11 +1306,12 @@ impl SimpleJobExecutor {
             } else {
                 None
             };
+            let detached_job_completed = detached_result.is_some();
             if let Some(started) = detached_poll_start {
                 let mut metrics = self.metrics.borrow_mut();
                 metrics.async_polls += 1;
                 metrics.async_poll_time += started.elapsed();
-                metrics.async_completions += usize::from(detached_result.is_some());
+                metrics.async_completions += usize::from(detached_job_completed);
             }
             if let Some(Err(err)) = detached_result {
                 self.clear();
@@ -1409,7 +1410,9 @@ impl SimpleJobExecutor {
                     return Err(err);
                 }
             } else if wait_mode == AsyncWaitMode::UntilStalled {
-                if contextual_deferred || self.immediate_jobs_empty() {
+                // A completed detached job may not be the last one ready, so
+                // only stall once a poll finds none.
+                if contextual_deferred || (self.immediate_jobs_empty() && !detached_job_completed) {
                     future::yield_now().await;
                 }
             } else if wait_mode == AsyncWaitMode::Cooperative
