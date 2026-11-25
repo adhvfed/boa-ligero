@@ -92,6 +92,10 @@ thread_local! {
 ///
 /// assert_eq!(value.as_number(), Some(12.0))
 /// ```
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent engine setting"
+)]
 pub struct Context {
     /// String interner in the context.
     interner: Interner,
@@ -150,6 +154,7 @@ pub struct Context {
     module_loader: Rc<dyn DynModuleLoader>,
 
     optimizer_options: OptimizerOptions,
+    lazy_functions: bool,
     root_shape: RootShape,
 
     /// Unique identifier for each parser instance used during the context lifetime.
@@ -665,6 +670,26 @@ impl Context {
     #[inline]
     pub fn set_optimizer_options(&mut self, optimizer_options: OptimizerOptions) {
         self.optimizer_options = optimizer_options;
+    }
+
+    /// Returns whether functions nested in a script or module are compiled
+    /// the first time a function object is created from them.
+    #[inline]
+    #[must_use]
+    pub const fn lazy_functions(&self) -> bool {
+        self.lazy_functions
+    }
+
+    /// Sets whether functions nested in a script or module are compiled the
+    /// first time a function object is created from them, instead of with
+    /// the script or module. On by default.
+    ///
+    /// Most functions in a page's scripts are never created during a load, so
+    /// compiling lazily skips their compile. Each such function keeps its
+    /// syntax tree until it is compiled.
+    #[inline]
+    pub fn set_lazy_functions(&mut self, lazy_functions: bool) {
+        self.lazy_functions = lazy_functions;
     }
 
     /// Changes the strictness mode of the context.
@@ -1507,6 +1532,7 @@ impl ContextBuilder {
             job_executor,
             module_loader,
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
+            lazy_functions: true,
             root_shape,
             parser_identifier: 0,
             can_block: self.can_block,

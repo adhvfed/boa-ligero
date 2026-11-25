@@ -86,7 +86,7 @@ use thin_vec::ThinVec;
 pub(crate) use declarations::{
     global_declaration_instantiation_context, prepare_eval_declaration_instantiation,
 };
-pub(crate) use function::FunctionCompiler;
+pub(crate) use function::{FunctionCompiler, LazyFunction};
 pub(crate) use jump_control::JumpControlInfo;
 pub(crate) use register::*;
 
@@ -554,6 +554,10 @@ pub struct ByteCompiler<'ctx> {
     /// Whether the function is in a `with` statement.
     pub(crate) in_with: bool,
 
+    /// Whether nested functions are compiled the first time a function object
+    /// is created from them, instead of with this code block.
+    pub(crate) lazy_functions: bool,
+
     /// Used to determine if a we emitted a `CreateUnmappedArgumentsObject` opcode
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
@@ -683,6 +687,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "annex-b")]
             annex_b_function_names: Vec::new(),
             in_with,
+            lazy_functions: false,
             emitted_mapped_arguments_object_opcode: false,
 
             global_lexs: Vec::new(),
@@ -2738,6 +2743,38 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    /// Compiles a function nested in this code block, or defers compiling it
+    /// until a function object is created from it.
+    fn compile_nested_function(
+        &mut self,
+        compiler: FunctionCompiler,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        scopes: &FunctionScopes,
+        contains_direct_eval: bool,
+    ) -> Gc<CodeBlock> {
+        if self.lazy_functions {
+            compiler.compile_lazily(
+                parameters,
+                body,
+                self.variable_scope.clone(),
+                self.lexical_scope.clone(),
+                scopes,
+                contains_direct_eval,
+            )
+        } else {
+            compiler.compile(
+                parameters,
+                body,
+                self.variable_scope.clone(),
+                self.lexical_scope.clone(),
+                scopes,
+                contains_direct_eval,
+                self.interner,
+            )
+        }
+    }
+
     /// Compiles a function AST Node into bytecode, and returns its index into
     /// the `functions` array.
     pub(crate) fn function(&mut self, function: FunctionSpec<'_>) -> u32 {
@@ -2765,7 +2802,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let spanned_source_text = SpannedSourceText::new(self.source_text(), linear_span);
 
-        let code = FunctionCompiler::new(spanned_source_text)
+        let compiler = FunctionCompiler::new(spanned_source_text)
             .name(name)
             .generator(generator)
             .r#async(r#async)
@@ -2774,15 +2811,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
-                parameters,
-                body,
-                self.variable_scope.clone(),
-                self.lexical_scope.clone(),
-                scopes,
-                function.contains_direct_eval,
-                self.interner,
-            );
+            .lazy_functions(self.lazy_functions);
+        let code = self.compile_nested_function(
+            compiler,
+            parameters,
+            body,
+            scopes,
+            function.contains_direct_eval,
+        );
 
         self.push_function_to_constants(code)
     }
@@ -2845,7 +2881,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let spanned_source_text = SpannedSourceText::new(self.source_text(), linear_span);
 
-        let code = FunctionCompiler::new(spanned_source_text)
+        let compiler = FunctionCompiler::new(spanned_source_text)
             .name(name)
             .generator(generator)
             .r#async(r#async)
@@ -2855,15 +2891,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
-                parameters,
-                body,
-                self.variable_scope.clone(),
-                self.lexical_scope.clone(),
-                scopes,
-                function.contains_direct_eval,
-                self.interner,
-            );
+            .lazy_functions(self.lazy_functions);
+        let code = self.compile_nested_function(
+            compiler,
+            parameters,
+            body,
+            scopes,
+            function.contains_direct_eval,
+        );
 
         let index = self.push_function_to_constants(code);
         let dst = self.register_allocator.alloc();
@@ -2895,7 +2930,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let spanned_source_text = SpannedSourceText::new(self.source_text(), linear_span);
 
-        let code = FunctionCompiler::new(spanned_source_text)
+        let compiler = FunctionCompiler::new(spanned_source_text)
             .name(name)
             .generator(generator)
             .r#async(r#async)
@@ -2905,15 +2940,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(function.name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
-                parameters,
-                body,
-                self.variable_scope.clone(),
-                self.lexical_scope.clone(),
-                scopes,
-                function.contains_direct_eval,
-                self.interner,
-            );
+            .lazy_functions(self.lazy_functions);
+        let code = self.compile_nested_function(
+            compiler,
+            parameters,
+            body,
+            scopes,
+            function.contains_direct_eval,
+        );
 
         let index = self.push_function_to_constants(code);
         let dst = self.register_allocator.alloc();
@@ -3112,6 +3146,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_lexs: self.global_lexs.into_boxed_slice(),
             global_fns: self.global_fns.into_boxed_slice(),
             global_vars: self.global_vars.into_boxed_slice(),
+            lazy_function: std::cell::RefCell::new(None),
+            lazy_compiled: std::cell::OnceCell::new(),
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "jit")]
             jit_tiering: Cell::new(crate::vm::JitTieringCache::default()),

@@ -36,7 +36,10 @@ fn main() {
             },
             Ok(script) => match script.codeblock(&mut context) {
                 Err(error) => format!("compile error: {error}\n"),
-                Ok(code) => code.display_tree(),
+                Ok(code) => {
+                    code.compile_lazy_functions(&mut context);
+                    code.display_tree()
+                }
             },
         };
         let out = out_dir.join(format!("{index:04}.txt"));

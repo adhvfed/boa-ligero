@@ -136,6 +136,7 @@ impl Script {
             )?;
 
             let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
+            let lazy_functions = context.lazy_functions();
 
             let mut compiler = ByteCompiler::new(
                 js_string!("<main>"),
@@ -155,6 +156,7 @@ impl Script {
             {
                 compiler.annex_b_function_names = annex_b_function_names;
             }
+            compiler.lazy_functions = lazy_functions;
 
             compiler.global_declaration_instantiation(source);
             compiler.compile_statement_list(source.statements(), true, false);

@@ -8,6 +8,7 @@ use crate::{
         OrdinaryObject,
         function::{OrdinaryFunction, ThisMode},
     },
+    bytecompiler::LazyFunction,
     object::JsObject,
 };
 use bitflags::bitflags;
@@ -15,7 +16,7 @@ use boa_ast::scope::{BindingLocator, Scope};
 use boa_gc::{Finalize, Gc, Trace, empty_trace};
 use itertools::Itertools;
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt::Display,
     fmt::Write as _,
 };
@@ -160,6 +161,10 @@ bitflags! {
         /// If the function requires a function scope.
         const HAS_FUNCTION_SCOPE = 0b1_0000_0000;
 
+        /// The function is compiled the first time a function object is
+        /// created from it. See [`CodeBlock::compiled`].
+        const LAZY = 0b10_0000_0000;
+
         /// Trace instruction execution to `stdout`.
         #[cfg(feature = "trace")]
         const TRACEABLE = 0b1000_0000_0000_0000;
@@ -301,6 +306,14 @@ pub struct CodeBlock {
     /// Bytecode to source code mapping.
     pub(crate) source_info: SourceInfo,
 
+    /// What compiling a lazy function needs, until it is compiled. Holds no
+    /// garbage-collected values.
+    #[unsafe_ignore_trace]
+    pub(crate) lazy_function: RefCell<Option<Box<LazyFunction>>>,
+
+    /// The code of a lazy function, once compiled.
+    pub(crate) lazy_compiled: OnceCell<Gc<CodeBlock>>,
+
     pub(crate) global_lexs: Box<[u32]>,
     pub(crate) global_fns: Box<[GlobalFunctionBinding]>,
     pub(crate) global_vars: Box<[u32]>,
@@ -356,6 +369,8 @@ impl CodeBlock {
                 name,
                 SpannedSourceText::new_empty(),
             ),
+            lazy_function: RefCell::new(None),
+            lazy_compiled: OnceCell::new(),
             global_lexs: Box::default(),
             global_fns: Box::default(),
             global_vars: Box::default(),
@@ -896,8 +911,20 @@ impl CodeBlock {
     fn collect_tree(&self, out: &mut Vec<Gc<Self>>) {
         for constant in &self.constants {
             if let Constant::Function(code) = constant {
+                let code = code.lazy_compiled.get().unwrap_or(code).clone();
                 out.push(code.clone());
                 code.collect_tree(out);
+            }
+        }
+    }
+
+    /// Compiles every lazy function nested in this code block, so that
+    /// [`Self::display_tree`] prints all of them.
+    #[doc(hidden)]
+    pub fn compile_lazy_functions(&self, context: &mut Context) {
+        for constant in &self.constants {
+            if let Constant::Function(code) = constant {
+                compiled_function(code.clone(), context).compile_lazy_functions(context);
             }
         }
     }
@@ -1687,11 +1714,32 @@ impl Display for CodeBlock {
 /// prototype, and will perform a prototype transition change to set the prototype.
 ///
 /// This is slower than direct object template construction that is done in [`create_function_object_fast`].
+/// Returns the compiled code of a function, compiling a lazy function first.
+pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> Gc<CodeBlock> {
+    if !code.flags.get().contains(CodeBlockFlags::LAZY) {
+        return code;
+    }
+    if let Some(compiled) = code.lazy_compiled.get() {
+        return compiled.clone();
+    }
+    let lazy = code
+        .lazy_function
+        .borrow_mut()
+        .take()
+        .expect("a lazy function keeps its inputs until it is compiled");
+    let compiled = lazy.compile(context.interner_mut());
+    if code.lazy_compiled.set(compiled.clone()).is_err() {
+        unreachable!("a lazy function is compiled once");
+    }
+    compiled
+}
+
 pub(crate) fn create_function_object(
     code: Gc<CodeBlock>,
     prototype: JsObject,
     context: &mut Context,
 ) -> JsObject {
+    let code = compiled_function(code, context);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 
@@ -1760,6 +1808,7 @@ pub(crate) fn create_function_object(
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
 pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+    let code = compiled_function(code, context);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 
