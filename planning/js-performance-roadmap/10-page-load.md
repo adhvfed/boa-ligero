@@ -30,15 +30,25 @@ Two more facts decide the plan:
 
 ## Why lazy compilation alone is not enough
 
-Compiling a function on its first call can keep either the function's AST or
-only its source span.
+Ligero measured each way to compile later, on the same pages:
 
-- **Keeping the AST** saves the compile of the functions that never run, about
-  a sixth of parse+compile. The stored ASTs roughly double the memory a script
-  holds, since the AST is 2.5 times the code.
-- **Keeping the source span** and parsing the function again on its first call
-  costs more than it saves. The functions that do run hold about 40% of the
-  bytecode, and parsing them again costs 2.7 times what compiling them did.
+- **Compiling when a function object is first created** saves almost nothing.
+  73-78% of nested functions are created during a load, though only about 20%
+  are called: module-level declarations, object literal methods and class
+  methods are all created as their enclosing code runs. Compile time did not
+  change measurably, and peak memory rose by up to 4% for the stubs and the
+  kept ASTs. The attempt is on the `experiment/lazy-function-objects` branch.
+- **Compiling on the first call and keeping the AST** would skip about 80% of
+  nested compiles, about a sixth of parse+compile, but keeps the AST of every
+  function created and not called. The AST takes 2.5 times the memory of the
+  code it compiles to.
+- **Keeping only the source span and parsing again on the first call** costs
+  more than it saves. The functions that are called cover 50-65% of the
+  nested source text, because a function's span includes its nested
+  functions, and parsing costs about 3 times compiling.
+
+Compiling is about a quarter of the time a load spends getting code ready.
+Parsing is the rest, so the work has to remove parsing.
 
 ## The plan
 
@@ -48,20 +58,26 @@ only its source span.
    and `free` for AST nodes (an arena would remove most of it), and several
    early-error checks still walk the AST separately.
 2. **Parse function bodies lazily.** For a function that is not invoked right
-   away, scan its body without building an AST. The scan must still:
-   - report every early error the specification requires at load,
-   - find the identifiers the body uses from outer scopes, so scope analysis
-     can still tell which outer bindings escape,
-   - note uses of `arguments`, `eval`, `this`, `super` and `new.target`.
+   away, the main thread scans its body with the lexer instead of parsing it:
+   - The scan finds the end of the body. A stack of open brackets tells a
+     regular expression from a division after `)` and `}`.
+   - Every identifier token in the body counts as a use of an outer binding.
+     That marks more outer bindings as escaping than a full parse would, which
+     costs some speed in the outer function but stays correct. A use of
+     `eval`, `arguments`, `this`, `super` or `new.target` is noted the same
+     way.
+   - The early errors in the body are still found before the script runs: a
+     worker thread parses each skipped body with its own interner, and the
+     script waits for those results before it starts.
 
    The function keeps its source span and its outer scopes. On the first call,
    Boa parses the body from the source text it already keeps for
    `Function.prototype.toString`, analyses it against the stored scopes and
-   compiles it. A function wrapped in parentheses is compiled eagerly, since
-   it is usually invoked at once.
+   compiles it. A function wrapped in parentheses is parsed eagerly, since it
+   is usually invoked at once.
 
-   This removes the AST, the scope analysis and the compile for the 55-80% of
-   code that never runs, and memory goes down instead of up.
+   This removes the main thread's parse, scope analysis and compile for the
+   code that is never called, and memory goes down instead of up.
 3. **Cache compiled code across loads**, keyed by a hash of the source, so a
    revisit or a second page of the same site skips the work entirely.
 
