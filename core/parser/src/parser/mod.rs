@@ -1,5 +1,6 @@
 //! Boa parser implementation.
 
+mod body_scan;
 mod cursor;
 mod expression;
 mod statement;
@@ -33,6 +34,8 @@ use rustc_hash::FxHashSet;
 use std::path::Path;
 
 use self::statement::ModuleItemList;
+
+pub use self::body_scan::{BodyScan, BodyScanFlags};
 
 type ScriptParseOutput = (boa_ast::Script, boa_ast::SourceText);
 type ModuleParseOutput = (boa_ast::Module, boa_ast::SourceText);
@@ -280,6 +283,21 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         parser.parse(&mut self.cursor, interner)
     }
 
+    /// Scans the function body that starts at the next token, without
+    /// building its AST.
+    ///
+    /// The next token must be the `{` of the body. After the scan, the parser
+    /// is right after the closing `}`.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the input ends before the body does, if its
+    /// brackets do not match, or on a lexer error. The scan does not find
+    /// early errors.
+    pub fn scan_function_body(&mut self, interner: &mut Interner) -> ParseResult<BodyScan> {
+        body_scan::scan_function_body(&mut self.cursor, interner)
+    }
+
     /// Parses the full input as an [ECMAScript `FormalParameterList`][spec] into the boa AST representation.
     ///
     /// # Errors
@@ -304,6 +322,16 @@ impl<R> Parser<'_, R> {
         R: ReadChar,
     {
         self.cursor.set_strict(true);
+    }
+
+    /// Set the goal symbol of the parser to `Module`.
+    ///
+    /// This makes the code strict and turns off HTML-like comments.
+    pub fn set_module(&mut self)
+    where
+        R: ReadChar,
+    {
+        self.cursor.set_module();
     }
 
     /// Set the parser JSON mode to true.
