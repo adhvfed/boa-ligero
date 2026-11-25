@@ -27,8 +27,8 @@ use crate::{
         FunctionExpression, GeneratorDeclaration, GeneratorExpression, PrivateFieldDefinition,
     },
     statement::{
-        LabelledItem, With,
-        iteration::{ForLoopInitializer, IterableLoopInitializer},
+        Block, Catch, LabelledItem, Switch, With,
+        iteration::{ForInLoop, ForLoop, ForLoopInitializer, ForOfLoop, IterableLoopInitializer},
     },
     visitor::{NodeRef, VisitWith, Visitor},
 };
@@ -98,6 +98,57 @@ where
         fn visit_with(&mut self, node: &'ast With) -> ControlFlow<Self::BreakTy> {
             self.visit_expression(node.expression())?;
             node.statement().visit_with(self)
+        }
+
+        // Blocks, loops, `switch` and `catch` store whether they contain a
+        // direct `eval` when they are built. Reading that answer keeps an
+        // enclosing node from searching the same subtree again.
+
+        fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_catch(&mut self, node: &'ast Catch) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                self.visit_expression(node.val())?;
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.inner.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(
+                    node.target_contains_direct_eval || node.contains_direct_eval,
+                );
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(
+                    node.iterable_contains_direct_eval || node.contains_direct_eval,
+                );
+            }
+            node.visit_with(self)
         }
 
         fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<Self::BreakTy> {
@@ -931,30 +982,21 @@ impl<'ast> Visitor<'ast> for VarDeclaredNamesVisitor<'_> {
         self.visit(node.body())
     }
 
-    fn visit_for_loop(
-        &mut self,
-        node: &'ast crate::statement::ForLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
         if let Some(ForLoopInitializer::Var(node)) = node.init() {
             BoundNamesVisitor(self.0).visit_var_declaration(node)?;
         }
         self.visit(node.body())
     }
 
-    fn visit_for_in_loop(
-        &mut self,
-        node: &'ast crate::statement::ForInLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
         if let IterableLoopInitializer::Var(node) = node.initializer() {
             BoundNamesVisitor(self.0).visit_variable(node)?;
         }
         self.visit(node.body())
     }
 
-    fn visit_for_of_loop(
-        &mut self,
-        node: &'ast crate::statement::ForOfLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
         if let IterableLoopInitializer::Var(node) = node.initializer() {
             BoundNamesVisitor(self.0).visit_variable(node)?;
         }
@@ -965,7 +1007,7 @@ impl<'ast> Visitor<'ast> for VarDeclaredNamesVisitor<'_> {
         self.visit(node.statement())
     }
 
-    fn visit_switch(&mut self, node: &'ast crate::statement::Switch) -> ControlFlow<Self::BreakTy> {
+    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
         for case in node.cases() {
             self.visit(case)?;
         }
@@ -1471,10 +1513,7 @@ where
             }
         }
 
-        fn visit_block(
-            &mut self,
-            node: &'ast crate::statement::Block,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
             let continue_labels = self.continue_labels.take();
             self.visit_statement_list(node.statement_list())?;
             self.continue_labels = continue_labels;
@@ -1547,10 +1586,7 @@ where
             ControlFlow::Continue(())
         }
 
-        fn visit_for_loop(
-            &mut self,
-            node: &'ast crate::statement::ForLoop,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
             let continue_labels = self.continue_labels.take();
             let continue_iteration_labels = self.continue_iteration_labels.clone();
             if let Some(continue_labels) = &continue_labels {
@@ -1565,10 +1601,7 @@ where
             ControlFlow::Continue(())
         }
 
-        fn visit_for_in_loop(
-            &mut self,
-            node: &'ast crate::statement::ForInLoop,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
             let continue_labels = self.continue_labels.take();
             let continue_iteration_labels = self.continue_iteration_labels.clone();
             if let Some(continue_labels) = &continue_labels {
@@ -1583,10 +1616,7 @@ where
             ControlFlow::Continue(())
         }
 
-        fn visit_for_of_loop(
-            &mut self,
-            node: &'ast crate::statement::ForOfLoop,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
             let continue_labels = self.continue_labels.take();
             let continue_iteration_labels = self.continue_iteration_labels.clone();
             if let Some(continue_labels) = &continue_labels {
@@ -1623,10 +1653,7 @@ where
             ControlFlow::Continue(())
         }
 
-        fn visit_switch(
-            &mut self,
-            node: &'ast crate::statement::Switch,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
             let continue_labels = self.continue_labels.take();
             let switch = self.switch;
             self.switch = true;
@@ -2268,10 +2295,7 @@ impl<'ast> Visitor<'ast> for VarScopedDeclarationsVisitor<'_, 'ast> {
         ControlFlow::Continue(())
     }
 
-    fn visit_for_loop(
-        &mut self,
-        node: &'ast crate::statement::ForLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
         if let Some(ForLoopInitializer::Var(v)) = node.init() {
             self.visit(v)?;
         }
@@ -2279,10 +2303,7 @@ impl<'ast> Visitor<'ast> for VarScopedDeclarationsVisitor<'_, 'ast> {
         ControlFlow::Continue(())
     }
 
-    fn visit_for_in_loop(
-        &mut self,
-        node: &'ast crate::statement::ForInLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
         if let IterableLoopInitializer::Var(var) = node.initializer() {
             self.0
                 .push(VarScopedDeclarationRef::VariableDeclaration(var));
@@ -2291,10 +2312,7 @@ impl<'ast> Visitor<'ast> for VarScopedDeclarationsVisitor<'_, 'ast> {
         ControlFlow::Continue(())
     }
 
-    fn visit_for_of_loop(
-        &mut self,
-        node: &'ast crate::statement::ForOfLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
         if let IterableLoopInitializer::Var(var) = node.initializer() {
             self.0
                 .push(VarScopedDeclarationRef::VariableDeclaration(var));
@@ -2308,7 +2326,7 @@ impl<'ast> Visitor<'ast> for VarScopedDeclarationsVisitor<'_, 'ast> {
         ControlFlow::Continue(())
     }
 
-    fn visit_switch(&mut self, node: &'ast crate::statement::Switch) -> ControlFlow<Self::BreakTy> {
+    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
         for case in node.cases() {
             self.visit(case)?;
         }
@@ -2330,7 +2348,7 @@ impl<'ast> Visitor<'ast> for VarScopedDeclarationsVisitor<'_, 'ast> {
         }
     }
 
-    fn visit_catch(&mut self, node: &'ast crate::statement::Catch) -> ControlFlow<Self::BreakTy> {
+    fn visit_catch(&mut self, node: &'ast Catch) -> ControlFlow<Self::BreakTy> {
         self.visit(node.block())?;
         ControlFlow::Continue(())
     }
@@ -2477,7 +2495,7 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
         }
     }
 
-    fn visit_block(&mut self, node: &'ast crate::statement::Block) -> ControlFlow<Self::BreakTy> {
+    fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
         self.visit(node.statement_list())?;
         for statement in node.statement_list().statements() {
             if let StatementListItem::Declaration(declaration) = statement
@@ -2496,7 +2514,7 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
         ControlFlow::Continue(())
     }
 
-    fn visit_switch(&mut self, node: &'ast crate::statement::Switch) -> ControlFlow<Self::BreakTy> {
+    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
         for case in node.cases() {
             self.visit(case)?;
             for statement in case.body().statements() {
@@ -2566,10 +2584,7 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
         self.visit(node.body())
     }
 
-    fn visit_for_loop(
-        &mut self,
-        node: &'ast crate::statement::ForLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
         self.visit(node.body())?;
 
         if let Some(ForLoopInitializer::Lexical(node)) = node.init() {
@@ -2580,10 +2595,7 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
         ControlFlow::Continue(())
     }
 
-    fn visit_for_in_loop(
-        &mut self,
-        node: &'ast crate::statement::ForInLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
         self.visit(node.body())?;
 
         if let IterableLoopInitializer::Let(node) = node.initializer() {
@@ -2604,10 +2616,7 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
         ControlFlow::Continue(())
     }
 
-    fn visit_for_of_loop(
-        &mut self,
-        node: &'ast crate::statement::ForOfLoop,
-    ) -> ControlFlow<Self::BreakTy> {
+    fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
         self.visit(node.body())?;
 
         if let IterableLoopInitializer::Let(node) = node.initializer() {
@@ -2659,7 +2668,7 @@ struct ReturnsValueVisitor;
 impl<'ast> Visitor<'ast> for ReturnsValueVisitor {
     type BreakTy = ();
 
-    fn visit_block(&mut self, node: &'ast crate::statement::Block) -> ControlFlow<Self::BreakTy> {
+    fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
         for statement in node.statement_list().statements() {
             match statement {
                 StatementListItem::Declaration(_) => {}
