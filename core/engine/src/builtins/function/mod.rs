@@ -250,13 +250,17 @@ impl OrdinaryFunction {
     /// skips that step, because the lazy code block keeps the compiled code
     /// as well.
     ///
+    /// A function whose body the parser skipped is parsed first. It is
+    /// optimized like the rest of its script if `context` is the context that
+    /// parsed it.
+    ///
     /// # Panics
     ///
     /// Panics if `function_object` is not an `OrdinaryFunction`, if it is
     /// currently borrowed mutably, or if the interner of the context that
-    /// parsed the function is borrowed mutably.
+    /// parsed the function is borrowed.
     #[must_use]
-    pub fn compile(function_object: &JsObject) -> Gc<CodeBlock> {
+    pub fn compile(function_object: &JsObject, context: &mut Context) -> Gc<CodeBlock> {
         let code = function_object
             .downcast_ref::<Self>()
             .expect("function object must be an ordinary function")
@@ -265,7 +269,7 @@ impl OrdinaryFunction {
         if !code.is_lazy() {
             return code;
         }
-        let code = compiled_function(code);
+        let code = compiled_function(code, Some(context));
         let borrowed = function_object.try_borrow_mut().is_err();
         if !borrowed {
             function_object
@@ -1062,7 +1066,7 @@ pub(crate) fn function_call(
     drop(function);
 
     let code = if code.is_lazy() {
-        OrdinaryFunction::compile(function_object)
+        OrdinaryFunction::compile(function_object, context)
     } else {
         code
     };
@@ -1186,7 +1190,7 @@ fn function_construct(
     drop(function);
 
     let code = if code.is_lazy() {
-        OrdinaryFunction::compile(this_function_object)
+        OrdinaryFunction::compile(this_function_object, context)
     } else {
         code
     };

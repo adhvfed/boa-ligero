@@ -279,11 +279,19 @@ impl Module {
 
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
+        let lazy_parsed = context.lazy_functions();
+        parser.set_lazy_functions(lazy_parsed);
         let (module, source) =
             parser.parse_module_with_source(realm.scope(), &mut context.interner_mut())?;
 
         let source_text = SourceText::new(source);
-        let src = SourceTextModule::new(module, &context.interner(), source_text, path.clone());
+        let src = SourceTextModule::new(
+            module,
+            &context.interner(),
+            source_text,
+            path.clone(),
+            lazy_parsed,
+        );
 
         Ok(Self {
             inner: Gc::new(ModuleRepr {

@@ -54,6 +54,9 @@ struct Inner {
     realm: Realm,
     phase: GcRefCell<ScriptPhase>,
     source_text: SourceText,
+    /// The parser skipped the bodies of nested functions, so they must be
+    /// compiled lazily.
+    lazy_parsed: bool,
     loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
     host_defined: HostDefined,
     path: Option<PathBuf>,
@@ -95,6 +98,8 @@ impl Script {
         if context.is_strict() {
             parser.set_strict();
         }
+        let lazy_parsed = context.lazy_functions();
+        parser.set_lazy_functions(lazy_parsed);
         let scope = context.realm().scope().clone();
         let (mut code, source) =
             parser.parse_script_with_source(&scope, &mut context.interner_mut())?;
@@ -109,6 +114,7 @@ impl Script {
                 realm: realm.unwrap_or_else(|| context.realm().clone()),
                 phase: GcRefCell::new(ScriptPhase::Ast(code)),
                 source_text,
+                lazy_parsed,
                 loaded_modules: GcRefCell::default(),
                 host_defined: HostDefined::default(),
                 path,
@@ -137,7 +143,8 @@ impl Script {
             )?;
 
             let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
-            let lazy_functions = context.lazy_functions().then(|| context.shared_interner());
+            let lazy_functions = (context.lazy_functions() || self.inner.lazy_parsed)
+                .then(|| context.shared_interner());
             let interner = context.interner();
 
             let mut compiler = ByteCompiler::new(

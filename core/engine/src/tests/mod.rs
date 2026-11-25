@@ -12,6 +12,7 @@ mod generators;
 mod iterators;
 mod job;
 mod lazy_functions;
+mod lazy_parsing;
 mod operators;
 mod promise;
 mod spread;

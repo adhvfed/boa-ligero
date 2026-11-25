@@ -76,8 +76,8 @@ fn flowgraph(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             .with_message("expected an ordinary function object")
             .into());
     }
-    let code = OrdinaryFunction::compile(&object);
-    code.compile_lazy_functions();
+    let code = OrdinaryFunction::compile(&object, context);
+    code.compile_lazy_functions(context);
     let mut graph = Graph::new(direction);
     code.to_graph(graph.subgraph(String::default()));
     let result = match format {
@@ -87,7 +87,7 @@ fn flowgraph(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     Ok(JsValue::new(js_string!(result)))
 }
 
-fn bytecode(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+fn bytecode(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let Some(value) = args.first() else {
         return Err(JsNativeError::typ()
             .with_message("expected function argument")
@@ -104,20 +104,24 @@ fn bytecode(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue>
             .with_message("expected an ordinary function object")
             .into());
     }
-    let code = OrdinaryFunction::compile(&object);
+    let code = OrdinaryFunction::compile(&object, context);
 
     println!("{code}");
 
     Ok(JsValue::undefined())
 }
 
-fn set_trace_flag_in_function_object(object: &JsObject, value: bool) -> JsResult<()> {
+fn set_trace_flag_in_function_object(
+    object: &JsObject,
+    value: bool,
+    context: &mut Context,
+) -> JsResult<()> {
     if !object.is::<OrdinaryFunction>() {
         return Err(JsNativeError::typ()
             .with_message("expected an ordinary function object")
             .into());
     }
-    let code = OrdinaryFunction::compile(object);
+    let code = OrdinaryFunction::compile(object, context);
     code.set_traceable(value);
     Ok(())
 }
@@ -135,14 +139,14 @@ fn trace(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVal
 
     let arguments = args.get(2..).unwrap_or(&[]);
 
-    set_trace_flag_in_function_object(&callable, true)?;
+    set_trace_flag_in_function_object(&callable, true, context)?;
     let result = callable.call(this, arguments, context);
-    set_trace_flag_in_function_object(&callable, false)?;
+    set_trace_flag_in_function_object(&callable, false, context)?;
 
     result
 }
 
-fn traceable(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+fn traceable(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let value = args.get_or_undefined(0);
     let traceable = args.get_or_undefined(1).to_boolean();
 
@@ -152,7 +156,7 @@ fn traceable(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue
             .into());
     };
 
-    set_trace_flag_in_function_object(&callable, traceable)?;
+    set_trace_flag_in_function_object(&callable, traceable, context)?;
 
     Ok(value.clone())
 }

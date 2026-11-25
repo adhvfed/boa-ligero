@@ -1,5 +1,5 @@
 use crate::{
-    JsString, SpannedSourceText,
+    Context, JsString, SpannedSourceText,
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
     js_string,
@@ -10,7 +10,9 @@ use crate::{
 };
 use boa_ast::{
     function::{FormalParameterList, FunctionBody},
+    operations::{ContainsSymbol, contains},
     scope::{FunctionScopes, Scope},
+    scope_analyzer::analyze_late_function,
 };
 use boa_gc::Gc;
 use boa_interner::Interner;
@@ -333,20 +335,80 @@ pub(crate) struct LazyFunction {
 }
 
 impl LazyFunction {
+    /// Returns `true` if the parser skipped the body of the function, so
+    /// compiling it parses and analyses the body first.
+    pub(crate) fn parses_body(&self) -> bool {
+        self.body.is_skipped()
+    }
+
     /// Compiles the function.
+    ///
+    /// A skipped body is parsed from the source text first, then analysed
+    /// against the scopes around the function, and optimized like the rest of
+    /// the script was, if `context` holds the interner that parsed it.
     ///
     /// # Panics
     ///
-    /// Panics if the interner is borrowed mutably.
-    pub(crate) fn compile(self) -> Gc<CodeBlock> {
-        let interner = self.interner.borrow();
-        self.compiler.compile(
-            &self.parameters,
-            &self.body,
-            self.variable_environment,
-            self.lexical_environment,
-            &self.scopes,
-            self.contains_direct_eval,
+    /// Panics if the interner is borrowed, or if a skipped body does not
+    /// parse. Before the script ran, its parse validated every skipped body.
+    pub(crate) fn compile(self, context: Option<&mut Context>) -> Gc<CodeBlock> {
+        let Self {
+            mut compiler,
+            mut parameters,
+            body,
+            variable_environment,
+            lexical_environment,
+            mut scopes,
+            mut contains_direct_eval,
+            interner,
+        } = self;
+
+        let body = match body.skipped() {
+            None => body,
+            Some(skipped) => {
+                let source_text = compiler
+                    .spanned_source_text
+                    .whole_code_points()
+                    .expect("a script with skipped function bodies keeps its source text");
+                let mut body = boa_parser::parser::parse_skipped_function_body(
+                    source_text,
+                    skipped,
+                    true,
+                    &mut interner.borrow_mut(),
+                )
+                .expect("the parse of the script validated every skipped function body");
+
+                contains_direct_eval = contains(&parameters, ContainsSymbol::DirectEval)
+                    || contains(&body, ContainsSymbol::DirectEval);
+                let late = analyze_late_function(
+                    skipped.late_analysis(),
+                    &mut parameters,
+                    &mut body,
+                    contains_direct_eval,
+                    &interner.borrow(),
+                )
+                .expect("the scope analysis of a validated function body succeeds");
+                scopes = late.scopes;
+                compiler.name_scope = late.name_scope;
+
+                if let Some(context) = context
+                    && !context.optimizer_options().is_empty()
+                    && Rc::ptr_eq(&context.shared_interner(), &interner)
+                {
+                    context.optimize_statement_list(body.statement_list_mut());
+                }
+                body
+            }
+        };
+
+        let interner = interner.borrow();
+        compiler.compile(
+            &parameters,
+            &body,
+            variable_environment,
+            lexical_environment,
+            &scopes,
+            contains_direct_eval,
             &interner,
         )
     }

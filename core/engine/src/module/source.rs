@@ -273,6 +273,9 @@ impl std::fmt::Debug for SourceTextModule {
 #[derive(Debug)]
 struct ModuleCode {
     has_tla: bool,
+    /// The parser skipped the bodies of nested functions, so they must be
+    /// compiled lazily.
+    lazy_parsed: bool,
     requested_modules: IndexSet<super::ModuleRequest, BuildHasherDefault<FxHasher>>,
     path: Option<PathBuf>,
     import_entries: Vec<ImportEntry>,
@@ -341,6 +344,7 @@ impl SourceTextModule {
         interner: &Interner,
         source_text: SourceText,
         path: Option<PathBuf>,
+        lazy_parsed: bool,
     ) -> Self {
         // 3. Let requestedModules be the ModuleRequests of body.
         let requested_modules = {
@@ -477,6 +481,7 @@ impl SourceTextModule {
             import_meta: GcRefCell::default(),
             code: ModuleCode {
                 has_tla,
+                lazy_parsed,
                 requested_modules,
                 path,
                 import_entries,
@@ -1683,7 +1688,8 @@ impl SourceTextModule {
 
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
         let shared_interner = context.shared_interner();
-        let lazy_functions = context.lazy_functions().then(|| shared_interner.clone());
+        let lazy_functions =
+            (context.lazy_functions() || self.code.lazy_parsed).then(|| shared_interner.clone());
         let interner = shared_interner.borrow();
         let mut compiler = ByteCompiler::new(
             js_string!("<main>"),

@@ -38,6 +38,12 @@ impl SourceText {
     fn is_empty(&self) -> bool {
         self.source_text.is_none()
     }
+
+    /// Returns the whole source text.
+    pub(crate) fn code_points(&self) -> Option<&[u16]> {
+        self.inner()
+            .map(|text| text.get_code_points_from_pos(boa_ast::LinearPosition::new(0)))
+    }
 }
 
 /// Contains pointer to source code and span of the object.
@@ -90,6 +96,11 @@ impl SpannedSourceText {
             true
         };
         span_is_empty || self.source_text.is_empty()
+    }
+
+    /// Returns the whole source text, not only the span.
+    pub(crate) fn whole_code_points(&self) -> Option<&[u16]> {
+        self.source_text.code_points()
     }
 
     /// Gets inner code points.

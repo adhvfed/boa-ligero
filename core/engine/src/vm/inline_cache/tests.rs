@@ -316,12 +316,12 @@ fn set_internal_method() {
     assert_eq!(context.slot().index, slot.index);
 }
 
-fn get_codeblock(value: &JsValue) -> Option<(JsObject, Gc<CodeBlock>)> {
+fn get_codeblock(value: &JsValue, context: &mut Context) -> Option<(JsObject, Gc<CodeBlock>)> {
     let object = value.as_object()?.clone();
     if !object.is::<OrdinaryFunction>() {
         return None;
     }
-    let code = OrdinaryFunction::compile(&object);
+    let code = OrdinaryFunction::compile(&object, context);
 
     Some((object, code))
 }
@@ -330,7 +330,7 @@ fn get_codeblock(value: &JsValue) -> Option<(JsObject, Gc<CodeBlock>)> {
 fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (o) { return o.test; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     assert_eq!(code.ic.len(), 1);
     assert_eq!(code.ic[0].entries.borrow().len(), 0);
@@ -359,7 +359,7 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (o) { o.test = 30; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     assert_eq!(code.ic.len(), 1);
     assert_eq!(code.ic[0].entries.borrow().len(), 0);
@@ -462,7 +462,7 @@ fn getter_that_redefines_itself_seeds_cache_with_lookup_shape() -> JsResult<()> 
 fn test_polymorphic_inline_cache() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (o) { return o.test; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     assert_eq!(code.ic.len(), 1);
     assert_eq!(code.ic[0].entries.borrow().len(), 0);
@@ -500,7 +500,7 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
 fn test_megamorphic_inline_cache() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (o) { return o.test; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     let shapes = vec![
         ObjectInitializer::new(context)
@@ -554,7 +554,7 @@ fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
     // A function that reads `arr[i]`. The compiler emits one `GetPropertyByValue`
     // instruction, so `element_ic` will have exactly one entry.
     let function = context.eval(Source::from_bytes("(function (arr, i) { return arr[i]; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     assert_eq!(code.element_ic.len(), 1);
     // Before any call: IC is unseeded.
@@ -591,7 +591,7 @@ fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
 fn element_ic_get_out_of_bounds_returns_undefined() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (arr, i) { return arr[i]; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
 
     // Warm the IC with an in-bounds access.
     let arr: JsValue = context.eval(Source::from_bytes("[10, 20]"))?;
@@ -621,7 +621,7 @@ fn element_ic_get_out_of_bounds_returns_undefined() -> JsResult<()> {
 fn element_ic_get_shape_miss_falls_back_to_slow_path() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (arr, i) { return arr[i]; })"))?;
-    let (function, _code) = get_codeblock(&function).unwrap();
+    let (function, _code) = get_codeblock(&function, context).unwrap();
 
     // Integer array.
     let int_arr: JsValue = context.eval(Source::from_bytes("[1, 2, 3]"))?;
@@ -653,7 +653,7 @@ fn element_ic_get_non_array_receiver_works() -> JsResult<()> {
     let context = &mut Context::default();
     // This tests an object with numeric string keys — should use generic lookup.
     let function = context.eval(Source::from_bytes("(function (obj, i) { return obj[i]; })"))?;
-    let (function, _code) = get_codeblock(&function).unwrap();
+    let (function, _code) = get_codeblock(&function, context).unwrap();
 
     let obj = ObjectInitializer::new(context)
         .property(js_string!("0"), js_string!("hello"), Attribute::all())
@@ -676,7 +676,7 @@ fn element_ic_get_non_array_receiver_works() -> JsResult<()> {
 fn element_ic_get_sparse_data_deopts_for_accessor() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (obj, i) { return obj[i]; })"))?;
-    let (function, code) = get_codeblock(&function).unwrap();
+    let (function, code) = get_codeblock(&function, context).unwrap();
     let object = context.eval(Source::from_bytes(
         "Object.defineProperties({}, {\
            0: { value: 10, configurable: true },\
@@ -725,7 +725,7 @@ fn element_ic_set_dense_array_seeds_and_hits() -> JsResult<()> {
     let function = context.eval(Source::from_bytes(
         "(function (arr, i, v) { arr[i] = v; return arr[i]; })",
     ))?;
-    let (function, _code) = get_codeblock(&function).unwrap();
+    let (function, _code) = get_codeblock(&function, context).unwrap();
 
     let arr: JsValue = context.eval(Source::from_bytes("[0, 0, 0]"))?;
 

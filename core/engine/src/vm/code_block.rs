@@ -942,10 +942,10 @@ impl CodeBlock {
     /// Compiles every lazy function nested in this code block, so that
     /// [`Self::display_tree`] prints all of them.
     #[doc(hidden)]
-    pub fn compile_lazy_functions(&self) {
+    pub fn compile_lazy_functions(&self, context: &mut Context) {
         for constant in &self.constants {
             if let Constant::Function(code) = constant {
-                compiled_function(code.clone()).compile_lazy_functions();
+                compiled_function(code.clone(), Some(context)).compile_lazy_functions(context);
             }
         }
     }
@@ -1737,7 +1737,10 @@ impl Display for CodeBlock {
 ///
 /// Panics if that interner is borrowed mutably, through
 /// [`Context::interner_mut`].
-pub(crate) fn compiled_function(code: Gc<CodeBlock>) -> Gc<CodeBlock> {
+pub(crate) fn compiled_function(
+    code: Gc<CodeBlock>,
+    context: Option<&mut Context>,
+) -> Gc<CodeBlock> {
     if !code.is_lazy() {
         return code;
     }
@@ -1749,12 +1752,29 @@ pub(crate) fn compiled_function(code: Gc<CodeBlock>) -> Gc<CodeBlock> {
         .borrow_mut()
         .take()
         .expect("a lazy function keeps its inputs until it is compiled");
-    let compiled = lazy.compile();
+
+    // Whether the function needs an environment for its scope or for its own
+    // name depends on its body. Before a skipped body is parsed, the code
+    // block reports the flags of an empty body, and takes the real ones once
+    // compiled. Both are only read from compiled code.
+    let parses_body = lazy.parses_body();
+    let body_dependent = if parses_body {
+        CodeBlockFlags::HAS_FUNCTION_SCOPE | CodeBlockFlags::HAS_BINDING_IDENTIFIER
+    } else {
+        CodeBlockFlags::empty()
+    };
+    let compiled = lazy.compile(context);
     debug_assert_eq!(
-        code.flags.get().difference(CodeBlockFlags::LAZY).bits(),
-        compiled.flags.get().bits(),
+        code.flags
+            .get()
+            .difference(CodeBlockFlags::LAZY | body_dependent)
+            .bits(),
+        compiled.flags.get().difference(body_dependent).bits(),
         "a lazy function reports the flags of its compiled code"
     );
+    if parses_body {
+        code.flags.set(compiled.flags.get() | CodeBlockFlags::LAZY);
+    }
     debug_assert_eq!(code.this_mode, compiled.this_mode);
     debug_assert_eq!(code.length, compiled.length);
     debug_assert_eq!(code.name(), compiled.name());
