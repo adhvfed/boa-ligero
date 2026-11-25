@@ -50,6 +50,39 @@ Ligero measured each way to compile later, on the same pages:
 Compiling is about a quarter of the time a load spends getting code ready.
 Parsing is the rest, so the work has to remove parsing.
 
+## What lazy parsing did on real pages
+
+The `lazy-parse` branch skips nested function bodies with the scanner,
+validates them fully on worker threads before the script runs, and parses
+each body again on its first call. Against fully eager Boa, in Ligero:
+
+| Page | JS thread instructions | Process instructions | JS heap |
+|---|---|---|---|
+| github-repo | -6.6% | +14.8% | -24% |
+| react-dev | -1.6% | +10.3% | -29% |
+| vg-no | -9.1% | +5.4% | -3% |
+| wikipedia-norway | +0.9% | +1.2% | -20% |
+
+`main` already compiles on the first call, which alone saves 4.6% on
+github-repo, so the parsing part adds about 2% there. A main-thread profile
+of github-repo shows why:
+
+- The parse itself shrinks by 59%, but the script then waits for the
+  validation workers for more than half of the eager parse time.
+- The code that runs during a load is 50-65% of the source text, not the
+  19-44% its bytecode share suggests, because a module factory runs while
+  its nested helpers do not. That code is lexed twice: once by the scanner
+  and again by the late parse.
+
+The branch is kept, not merged. Lazy parsing would pay only with a scanner
+that finds early errors itself, so no workers are needed, and with less of
+the loaded code being called. The memory saving is real and can be revisited
+for memory-constrained use.
+
+Inside the eager parse on github-repo's main thread, the lexer is 30%,
+`malloc` and `free` 20%, scope analysis 15%, the interner 8% and the
+early-error walks over the AST 8%.
+
 ## The plan
 
 1. **Keep cutting the parser's constant factors.** Each round so far took
