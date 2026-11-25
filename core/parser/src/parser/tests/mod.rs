@@ -830,3 +830,34 @@ fn invalid_arrow_function() {
     check_invalid_script(r#"(!()=>"#);
     check_invalid_script(r#"!()=>{}"#);
 }
+
+/// `{ a = 1 }` is only valid as an assignment target. It is an early error in
+/// every other place, however deep inside functions and arrow functions.
+#[test]
+fn invalid_cover_initialized_name_in_nested_code() {
+    check_invalid_script("function f() { function g() { ({a = 1}); } }");
+    check_invalid_script("function f() { function g(p = {a = 1}) {} }");
+    check_invalid_script("function f() { return x => y => ({a = 1}); }");
+    check_invalid_script("var f = async () => ({a = 1});");
+    check_invalid_script("var f = () => [({a = 1})];");
+    check_invalid_script("function f() { class C { x = {a = 1}; } }");
+    check_invalid_script("class C { static { ({a = 1}); } }");
+    check_invalid_script("var o = { get g() { return {a = 1}; } };");
+}
+
+#[test]
+fn cover_initialized_name_as_assignment_target() {
+    for js in [
+        "function f() { ({a = 1} = {}); }",
+        "var f = () => ({a = 1} = {});",
+        "var f = async ({a = 1}) => a;",
+        "function f() { return x => ({b: ({a = 1} = {})}); }",
+    ] {
+        assert!(
+            Parser::new(Source::from_bytes(js))
+                .parse_script(&Scope::new_global(), &mut Interner::default())
+                .is_ok(),
+            "{js}"
+        );
+    }
+}

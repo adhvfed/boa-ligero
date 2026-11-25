@@ -1721,6 +1721,12 @@ where
 }
 
 /// Returns `true` if the given node contains a `CoverInitializedName`.
+///
+/// Function bodies are not searched. The parser runs this check on each
+/// function body as it finishes parsing it, so searching them again from every
+/// enclosing function would cost time proportional to the nesting depth. An
+/// arrow function with an expression body (`x => ({ a = 1 })`) is the exception:
+/// its body never goes through that check, so its expression is searched here.
 #[must_use]
 pub fn contains_invalid_object_literal<N>(node: &N) -> bool
 where
@@ -1729,8 +1735,51 @@ where
     #[derive(Debug, Clone)]
     struct ContainsInvalidObjectLiteral {}
 
+    impl ContainsInvalidObjectLiteral {
+        /// Searches the expression of an arrow function's expression body.
+        ///
+        /// The parser stores `x => expr` as a body of one `return expr;`. A
+        /// block body of the same shape was already checked, and searching it
+        /// again finds the same result.
+        fn visit_arrow_body<'ast>(
+            &mut self,
+            body: &'ast crate::function::FunctionBody,
+        ) -> ControlFlow<()> {
+            if let [StatementListItem::Statement(statement)] = body.statements()
+                && let Statement::Return(ret) = &**statement
+                && let Some(target) = ret.target()
+            {
+                self.visit_expression(target)?;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
     impl<'ast> Visitor<'ast> for ContainsInvalidObjectLiteral {
         type BreakTy = ();
+
+        fn visit_function_body(
+            &mut self,
+            _: &'ast crate::function::FunctionBody,
+        ) -> ControlFlow<Self::BreakTy> {
+            ControlFlow::Continue(())
+        }
+
+        fn visit_arrow_function(
+            &mut self,
+            node: &'ast crate::function::ArrowFunction,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())?;
+            self.visit_arrow_body(node.body())
+        }
+
+        fn visit_async_arrow_function(
+            &mut self,
+            node: &'ast crate::function::AsyncArrowFunction,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())?;
+            self.visit_arrow_body(node.body())
+        }
 
         fn visit_object_literal(
             &mut self,
