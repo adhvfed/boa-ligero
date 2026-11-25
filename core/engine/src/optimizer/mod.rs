@@ -64,12 +64,8 @@ impl fmt::Display for OptimizerStatistics {
         writeln!(f, "Optimizer {{")?;
         writeln!(
             f,
-            "    constant folding: {} run(s), {} pass(es) ({} mutating, {} checking)",
-            self.constant_folding_run_count,
-            self.constant_folding_pass_count,
-            self.constant_folding_pass_count
-                .saturating_sub(self.constant_folding_run_count),
-            self.constant_folding_run_count
+            "    constant folding: {} run(s), {} pass(es)",
+            self.constant_folding_run_count, self.constant_folding_pass_count,
         )?;
         writeln!(
             f,
@@ -102,68 +98,57 @@ impl<'context> Optimizer<'context> {
         }
     }
 
-    /// Run the constant folding optimization on an expression.
-    fn run_constant_folding_pass(&mut self, expr: &mut Expression) -> bool {
-        self.statistics.constant_folding_run_count += 1;
-
-        let mut has_changes = false;
-        for _ in 0..Self::MAX_PASS_ITERATIONS {
-            self.statistics.constant_folding_pass_count += 1;
-            let mut walker = Walker::new(|expr| -> PassAction<Expression> {
-                ConstantFolding::fold_expression(expr, self.context)
-            });
-            // NOTE: postoder traversal is optimal for constant folding,
-            // since it evaluates the tree bottom-up.
-            walker.walk_expression_postorder(expr);
-            if !walker.changed() {
-                break;
-            }
-            has_changes = true;
-        }
-        has_changes
-    }
-
-    /// Maximum number of iterations for optimization passes.
-    /// This prevents infinite loops if a pass has a bug that keeps producing changes.
-    const MAX_PASS_ITERATIONS: usize = 10;
-
-    /// Run the strength reduction optimization on an expression.
-    fn run_strength_reduction_pass(&mut self, expr: &mut Expression) -> bool {
-        self.statistics.strength_reduction_run_count += 1;
-
-        let mut has_changes = false;
-        for _ in 0..Self::MAX_PASS_ITERATIONS {
-            self.statistics.strength_reduction_pass_count += 1;
-            let mut walker = Walker::new(|expr| -> PassAction<Expression> {
-                StrengthReduction::reduce_expression(expr)
-            });
-            walker.walk_expression_postorder(expr);
-            if !walker.changed() {
-                break;
-            }
-            has_changes = true;
-        }
-        has_changes
-    }
-
+    /// Runs constant folding and strength reduction on an expression tree in
+    /// one postorder walk.
+    ///
+    /// One walk reaches a fixpoint. Postorder hands every node to the passes
+    /// after its children are final, and each pass leaves the node final too:
+    /// constant folding returns a literal, a child that is already final, or a
+    /// comma whose left side is `undefined`. Strength reduction rewrites `x / 2`
+    /// and `x ** 2` into `*`, which it never rewrites again. Neither pass turns
+    /// a non-literal into a literal or back, so running strength reduction on
+    /// a child before constant folding sees the parent changes nothing.
     fn run_all(&mut self, expr: &mut Expression) {
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::CONSTANT_FOLDING)
-        {
-            self.run_constant_folding_pass(expr);
+        let options = self.context.optimizer_options();
+        let fold = options.contains(OptimizerOptions::CONSTANT_FOLDING);
+        let reduce = options.contains(OptimizerOptions::STRENGTH_REDUCTION);
+        if fold {
+            self.statistics.constant_folding_run_count += 1;
+            self.statistics.constant_folding_pass_count += 1;
         }
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::STRENGTH_REDUCTION)
-        {
-            self.run_strength_reduction_pass(expr);
+        if reduce {
+            self.statistics.strength_reduction_run_count += 1;
+            self.statistics.strength_reduction_pass_count += 1;
         }
+        if !fold && !reduce {
+            return;
+        }
+
+        let context = &mut *self.context;
+        let mut walker = Walker::new(|expr: &mut Expression| -> PassAction<Expression> {
+            let mut action = PassAction::Keep;
+            if fold {
+                match ConstantFolding::fold_expression(expr, context) {
+                    PassAction::Keep => {}
+                    PassAction::Modified => action = PassAction::Modified,
+                    PassAction::Replace(new) => {
+                        *expr = new;
+                        action = PassAction::Modified;
+                    }
+                }
+            }
+            if reduce {
+                match StrengthReduction::reduce_expression(expr) {
+                    PassAction::Keep => {}
+                    PassAction::Modified => action = PassAction::Modified,
+                    PassAction::Replace(new) => return PassAction::Replace(new),
+                }
+            }
+            action
+        });
+        walker.walk_expression_postorder(expr);
     }
 
-    /// Apply optimizations inplace.
     pub(crate) fn apply(&mut self, statement_list: &mut StatementList) -> OptimizerStatistics {
         let _ = self.visit_statement_list_mut(statement_list);
 
