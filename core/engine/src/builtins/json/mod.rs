@@ -264,7 +264,7 @@ impl Json {
 
         // Use parse_script_with_source to get SourceText for span-based source extraction
         let (script, source_text) =
-            parser.parse_script_with_source(&Scope::new_global(), context.interner_mut())?;
+            parser.parse_script_with_source(&Scope::new_global(), &mut context.interner_mut())?;
 
         // Build the source tree from the AST if a reviver is present.
         // This walks the parsed AST and extracts source text from LinearSpan information,
@@ -280,7 +280,8 @@ impl Json {
             });
             expr.and_then(|e| {
                 use boa_ast::visitor::Visitor;
-                let mut visitor = JsonSourceVisitor::new(&source_text, context.interner());
+                let interner = context.interner();
+                let mut visitor = JsonSourceVisitor::new(&source_text, &interner);
                 let _ = visitor.visit_expression(e);
                 visitor.finish()
             })
@@ -293,6 +294,7 @@ impl Json {
             let spanned_source_text = SpannedSourceText::new_source_only(
                 crate::spanned_source_text::SourceText::new(source_text),
             );
+            let interner = context.interner();
             let mut compiler = ByteCompiler::new(
                 js_string!("<json>"),
                 script.strict(),
@@ -301,7 +303,7 @@ impl Json {
                 context.realm().scope().clone(),
                 false,
                 false,
-                context.interner_mut(),
+                &interner,
                 in_with,
                 spanned_source_text,
                 SourcePath::Json,

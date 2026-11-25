@@ -64,7 +64,9 @@ fn main() {
     let mut ctx = Context::default();
 
     let scope = ctx.realm().scope().clone();
-    let mut script = parser.parse_script(&scope, ctx.interner_mut()).unwrap();
+    let mut script = parser
+        .parse_script(&scope, &mut ctx.interner_mut())
+        .unwrap();
 
     let mut visitor = CommutorVisitor::default();
 
@@ -73,5 +75,5 @@ fn main() {
         ControlFlow::Continue(())
     ));
 
-    println!("{}", script.to_interned_string(ctx.interner()));
+    println!("{}", script.to_interned_string(&ctx.interner()));
 }

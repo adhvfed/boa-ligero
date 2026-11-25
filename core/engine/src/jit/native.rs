@@ -6738,7 +6738,10 @@ extern "C" fn jit_pure_reader_range_i32_guarded(
     let Some(object) = argument.as_object() else {
         return JIT_GUARD_FAIL_BIT;
     };
-    let Some(reader_value) = ordinary.codeblock().pure_reader_i32(&object) else {
+    let Some(reader_value) = ordinary
+        .compiled_codeblock()
+        .and_then(|code| code.pure_reader_i32(&object))
+    else {
         return JIT_GUARD_FAIL_BIT;
     };
 

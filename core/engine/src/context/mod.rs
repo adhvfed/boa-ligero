@@ -1,7 +1,12 @@
 //! The ECMAScript context.
 
 use std::any::Any;
-use std::{cell::Cell, path::Path, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, Ref, RefCell, RefMut},
+    path::Path,
+    rc::Rc,
+    time::Instant,
+};
 
 use boa_ast::StatementList;
 use boa_interner::Interner;
@@ -98,7 +103,11 @@ thread_local! {
 )]
 pub struct Context {
     /// String interner in the context.
-    interner: Interner,
+    ///
+    /// A function compiled on its first call keeps a handle to the interner
+    /// of the context that parsed it, because its syntax tree refers to that
+    /// interner's symbols. It may be called from another context.
+    interner: Rc<RefCell<Interner>>,
 
     /// Execute in strict mode,
     strict: bool,
@@ -540,16 +549,32 @@ impl Context {
     }
 
     /// Gets the string interner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interner is borrowed mutably, through
+    /// [`Self::interner_mut`].
     #[inline]
     #[must_use]
-    pub const fn interner(&self) -> &Interner {
-        &self.interner
+    pub fn interner(&self) -> Ref<'_, Interner> {
+        self.interner.borrow()
     }
 
     /// Gets a mutable reference to the string interner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interner is borrowed, which happens while a function of
+    /// this context compiles on its first call from another context.
     #[inline]
-    pub fn interner_mut(&mut self) -> &mut Interner {
-        &mut self.interner
+    pub fn interner_mut(&mut self) -> RefMut<'_, Interner> {
+        self.interner.borrow_mut()
+    }
+
+    /// Returns a handle to the string interner, for compiling functions after
+    /// the script that contains them.
+    pub(crate) fn shared_interner(&self) -> Rc<RefCell<Interner>> {
+        self.interner.clone()
     }
 
     /// Returns the global object.
@@ -1493,7 +1518,7 @@ impl ContextBuilder {
             .unwrap_or_else(|| Rc::new(SimpleJobExecutor::new()));
 
         let mut context = Context {
-            interner: self.interner.unwrap_or_default(),
+            interner: Rc::new(RefCell::new(self.interner.unwrap_or_default())),
             vm,
             #[cfg(feature = "jit")]
             jit_backend: jit_enabled.then(crate::jit::JitBackend::try_new).flatten(),

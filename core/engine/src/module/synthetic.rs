@@ -308,6 +308,7 @@ impl SyntheticModule {
 
         // TODO: A bit of a hack to be able to pass the currently active runnable without an
         // available codeblock to execute.
+        let interner = context.interner();
         let compiler = ByteCompiler::new(
             js_string!("<synthetic>"),
             true,
@@ -316,7 +317,7 @@ impl SyntheticModule {
             module_scope.clone(),
             false,
             false,
-            context.interner_mut(),
+            &interner,
             false,
             // A synthetic module does not contain `SourceText`
             SpannedSourceText::new_empty(),
@@ -336,6 +337,7 @@ impl SyntheticModule {
         module_scope.escape_all_bindings();
 
         let cb = Gc::new(compiler.finish());
+        drop(interner);
 
         let mut envs = EnvironmentStack::new();
         envs.push_module(module_scope);

@@ -1644,9 +1644,9 @@ impl SourceTextModule {
                 // a. Let resolution be module.ResolveExport(e.[[ExportName]]).
                 module_self
                     .resolve_export(
-                        &e.export_name().to_js_string(context.interner()),
+                        &e.export_name().to_js_string(&context.interner()),
                         &mut HashSet::default(),
-                        context.interner(),
+                        &context.interner(),
                     )
                     // b. If resolution is either null or ambiguous, throw a SyntaxError exception.
                     .map_err(|err| match err {
@@ -1682,7 +1682,9 @@ impl SourceTextModule {
         let env = source.scope().clone();
 
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
-        let lazy_functions = context.lazy_functions();
+        let shared_interner = context.shared_interner();
+        let lazy_functions = context.lazy_functions().then(|| shared_interner.clone());
+        let interner = shared_interner.borrow();
         let mut compiler = ByteCompiler::new(
             js_string!("<main>"),
             true,
@@ -1691,7 +1693,7 @@ impl SourceTextModule {
             source.scope().clone(),
             self.code.has_tla,
             false,
-            context.interner_mut(),
+            &interner,
             false,
             spanned_source_text,
             self.code.path.clone().into(),
@@ -1864,6 +1866,7 @@ impl SourceTextModule {
 
             (Gc::new(compiler.finish()), functions)
         };
+        drop(interner);
 
         // 8. Let moduleContext be a new ECMAScript code execution context.
         let mut envs = EnvironmentStack::new();

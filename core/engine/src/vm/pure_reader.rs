@@ -2076,7 +2076,7 @@ impl PureReaderLoopPlan {
         )?;
         let function = function.as_object()?;
         let ordinary = function.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
-        let reader_code = ordinary.codeblock();
+        let reader_code = ordinary.compiled_codeblock()?;
         if !reader_code.is_ordinary()
             || reader_code.is_class_constructor()
             || reader_code.has_binding_identifier()
@@ -2490,7 +2490,9 @@ impl PureIndexedReaderLoopPlan {
         else {
             return self.suppress_for_frame(context);
         };
-        let reader_code = ordinary.codeblock();
+        let Some(reader_code) = ordinary.compiled_codeblock() else {
+            return self.suppress_for_frame(context);
+        };
         if !reader_code.is_ordinary()
             || reader_code.is_class_constructor()
             || reader_code.has_binding_identifier()
@@ -2869,7 +2871,9 @@ impl PureClosureAffineLoopPlan {
         else {
             return self.suppress_for_frame(context);
         };
-        let step_code = ordinary.codeblock();
+        let Some(step_code) = ordinary.compiled_codeblock() else {
+            return self.suppress_for_frame(context);
+        };
         if !step_code.is_ordinary()
             || step_code.is_class_constructor()
             || step_code.has_binding_identifier()
@@ -3237,7 +3241,7 @@ impl PureAffineLoopPlan {
         )?;
         let function = function.as_object()?;
         let ordinary = function.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
-        let step_code = ordinary.codeblock();
+        let step_code = ordinary.compiled_codeblock()?;
         if !step_code.is_ordinary()
             || step_code.is_class_constructor()
             || step_code.has_binding_identifier()
@@ -3593,7 +3597,9 @@ impl PureMethodLoopPlan {
         else {
             return self.suppress_for_frame(context);
         };
-        let step_code = ordinary.codeblock();
+        let Some(step_code) = ordinary.compiled_codeblock() else {
+            return self.suppress_for_frame(context);
+        };
         if !step_code.is_ordinary()
             || step_code.is_class_constructor()
             || step_code.has_binding_identifier()
@@ -3879,7 +3885,9 @@ impl PureGlobalAffineLoopPlan {
         else {
             return self.suppress_for_frame(context);
         };
-        let step_code = ordinary.codeblock();
+        let Some(step_code) = ordinary.compiled_codeblock() else {
+            return self.suppress_for_frame(context);
+        };
         if !step_code.is_ordinary()
             || step_code.is_class_constructor()
             || step_code.has_binding_identifier()

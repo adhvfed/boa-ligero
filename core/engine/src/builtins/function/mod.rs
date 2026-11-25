@@ -34,7 +34,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::IntegerOrInfinity,
-    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock},
+    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, compiled_function},
 };
 use boa_ast::{
     Position, Span, Spanned, StatementList,
@@ -227,9 +227,53 @@ impl OrdinaryFunction {
     }
 
     /// Returns the codeblock of the function.
+    ///
+    /// Before the first call of a function compiled lazily, this is a code
+    /// block without bytecode that reports the function's name, length, flags
+    /// and source text.
     #[must_use]
     pub fn codeblock(&self) -> &CodeBlock {
-        &self.code
+        self.code.compiled_if_ready().unwrap_or(&self.code)
+    }
+
+    /// Returns the compiled code of the function, or `None` before the first
+    /// call of a function compiled lazily.
+    pub(crate) fn compiled_codeblock(&self) -> Option<&CodeBlock> {
+        self.code.compiled_if_ready()
+    }
+
+    /// Returns the compiled code of a function object, compiling it first if
+    /// the function is compiled lazily and was never called.
+    ///
+    /// The function object keeps the compiled code, so later calls do not
+    /// look it up again. A caller that still borrows the function object only
+    /// skips that step, because the lazy code block keeps the compiled code
+    /// as well.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `function_object` is not an `OrdinaryFunction`, if it is
+    /// currently borrowed mutably, or if the interner of the context that
+    /// parsed the function is borrowed mutably.
+    #[must_use]
+    pub fn compile(function_object: &JsObject) -> Gc<CodeBlock> {
+        let code = function_object
+            .downcast_ref::<Self>()
+            .expect("function object must be an ordinary function")
+            .code
+            .clone();
+        if !code.is_lazy() {
+            return code;
+        }
+        let code = compiled_function(code);
+        let borrowed = function_object.try_borrow_mut().is_err();
+        if !borrowed {
+            function_object
+                .downcast_mut::<Self>()
+                .expect("function object must be an ordinary function")
+                .code = code.clone();
+        }
+        code
     }
 
     /// Push a private environment to the function.
@@ -500,7 +544,7 @@ impl BuiltInFunctionObject {
             // 17. Let parameters be ParseText(StringToCodePoints(P), parameterSym).
             // 18. If parameters is a List of errors, throw a SyntaxError exception.
             let parameters = parser
-                .parse_formal_parameters(context.interner_mut(), generator, r#async)
+                .parse_formal_parameters(&mut context.interner_mut(), generator, r#async)
                 .map_err(|e| {
                     JsNativeError::syntax()
                         .with_message(format!("failed to parse function parameters: {e}"))
@@ -549,7 +593,7 @@ impl BuiltInFunctionObject {
             // 19. Let body be ParseText(StringToCodePoints(bodyParseString), bodySym).
             // 20. If body is a List of errors, throw a SyntaxError exception.
             let body = parser
-                .parse_function_body(context.interner_mut(), generator, r#async)
+                .parse_function_body(&mut context.interner_mut(), generator, r#async)
                 .map_err(|e| {
                     JsNativeError::syntax()
                         .with_message(format!("failed to parse function body: {e}"))
@@ -648,7 +692,7 @@ impl BuiltInFunctionObject {
             Span::new(function_span_start, function_span_end),
         );
         if let Err(reason) =
-            function.analyze_scope(strict, context.realm().scope(), context.interner())
+            function.analyze_scope(strict, context.realm().scope(), &context.interner())
         {
             return Err(js_error!(SyntaxError: "failed to analyze function scope: {}", reason));
         }
@@ -669,7 +713,7 @@ impl BuiltInFunctionObject {
                 context.realm().scope().clone(),
                 function.scopes(),
                 function.contains_direct_eval(),
-                context.interner_mut(),
+                &context.interner(),
             );
 
         let saved = context.vm.frame_mut().environments.pop_to_global();
@@ -1017,6 +1061,12 @@ pub(crate) fn function_call(
 
     drop(function);
 
+    let code = if code.is_lazy() {
+        OrdinaryFunction::compile(function_object)
+    } else {
+        code
+    };
+
     let env_fp = environments.len() as u32;
 
     let frame = CallFrame::new(code, script_or_module, environments, realm)
@@ -1134,6 +1184,12 @@ fn function_construct(
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
     drop(function);
+
+    let code = if code.is_lazy() {
+        OrdinaryFunction::compile(this_function_object)
+    } else {
+        code
+    };
 
     let env_fp = environments.len() as u32;
 

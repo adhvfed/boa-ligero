@@ -35,8 +35,9 @@ mod utils;
 
 use std::{
     borrow::{Borrow, BorrowMut},
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::{Deref, DerefMut},
+    rc::Rc,
 };
 
 use crate::{
@@ -554,14 +555,15 @@ pub struct ByteCompiler<'ctx> {
     /// Whether the function is in a `with` statement.
     pub(crate) in_with: bool,
 
-    /// Whether nested functions are compiled the first time a function object
-    /// is created from them, instead of with this code block.
-    pub(crate) lazy_functions: bool,
+    /// When set, nested functions are compiled on their first call instead of
+    /// with this code block. The handle is the interner of [`Self::interner`],
+    /// which compiling them later needs.
+    pub(crate) lazy_functions: Option<Rc<RefCell<Interner>>>,
 
     /// Used to determine if a we emitted a `CreateUnmappedArgumentsObject` opcode
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
-    pub(crate) interner: &'ctx mut Interner,
+    pub(crate) interner: &'ctx Interner,
     spanned_source_text: SpannedSourceText,
 
     pub(crate) global_lexs: Vec<u32>,
@@ -608,7 +610,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         lexical_scope: Scope,
         is_async: bool,
         is_generator: bool,
-        interner: &'ctx mut Interner,
+        interner: &'ctx Interner,
         in_with: bool,
         spanned_source_text: SpannedSourceText,
         source_path: SourcePath,
@@ -687,7 +689,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "annex-b")]
             annex_b_function_names: Vec::new(),
             in_with,
-            lazy_functions: false,
+            lazy_functions: None,
             emitted_mapped_arguments_object_opcode: false,
 
             global_lexs: Vec::new(),
@@ -2753,7 +2755,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
     ) -> Gc<CodeBlock> {
-        if self.lazy_functions {
+        if let Some(interner) = &self.lazy_functions {
             compiler.compile_lazily(
                 parameters,
                 body,
@@ -2761,6 +2763,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.lexical_scope.clone(),
                 scopes,
                 contains_direct_eval,
+                interner.clone(),
             )
         } else {
             compiler.compile(
@@ -2811,7 +2814,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions);
+            .lazy_functions(self.lazy_functions.clone());
         let code = self.compile_nested_function(
             compiler,
             parameters,
@@ -2891,7 +2894,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions);
+            .lazy_functions(self.lazy_functions.clone());
         let code = self.compile_nested_function(
             compiler,
             parameters,
@@ -2940,7 +2943,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(function.name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions);
+            .lazy_functions(self.lazy_functions.clone());
         let code = self.compile_nested_function(
             compiler,
             parameters,
@@ -3146,7 +3149,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_lexs: self.global_lexs.into_boxed_slice(),
             global_fns: self.global_fns.into_boxed_slice(),
             global_vars: self.global_vars.into_boxed_slice(),
-            lazy_function: std::cell::RefCell::new(None),
+            lazy_function: RefCell::new(None),
             lazy_compiled: std::cell::OnceCell::new(),
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "jit")]

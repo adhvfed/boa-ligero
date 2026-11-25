@@ -96,7 +96,8 @@ impl Script {
             parser.set_strict();
         }
         let scope = context.realm().scope().clone();
-        let (mut code, source) = parser.parse_script_with_source(&scope, context.interner_mut())?;
+        let (mut code, source) =
+            parser.parse_script_with_source(&scope, &mut context.interner_mut())?;
         if !context.optimizer_options().is_empty() {
             context.optimize_statement_list(code.statements_mut());
         }
@@ -136,7 +137,8 @@ impl Script {
             )?;
 
             let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
-            let lazy_functions = context.lazy_functions();
+            let lazy_functions = context.lazy_functions().then(|| context.shared_interner());
+            let interner = context.interner();
 
             let mut compiler = ByteCompiler::new(
                 js_string!("<main>"),
@@ -146,7 +148,7 @@ impl Script {
                 self.inner.realm.scope().clone(),
                 false,
                 false,
-                context.interner_mut(),
+                &interner,
                 false,
                 spanned_source_text,
                 self.path().map(Path::to_owned).into(),

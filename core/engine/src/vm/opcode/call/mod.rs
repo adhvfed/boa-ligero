@@ -267,11 +267,14 @@ impl Call {
         let ordinary = object
             .downcast_ref::<OrdinaryFunction>()
             .expect("caller checked the ordinary-function type");
-        let Some(instruction_base) = ordinary.codeblock().emotion_hash_instruction_base() else {
+        let Some(code) = ordinary.compiled_codeblock() else {
+            return Ok(false);
+        };
+        let Some(instruction_base) = code.emotion_hash_instruction_base() else {
             return Ok(false);
         };
         #[cfg(feature = "trace")]
-        if context.vm.trace || ordinary.codeblock().traceable() {
+        if context.vm.trace || code.traceable() {
             return Ok(false);
         }
         if context.has_execution_deadline() {

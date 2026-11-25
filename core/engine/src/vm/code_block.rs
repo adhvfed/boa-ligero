@@ -161,8 +161,8 @@ bitflags! {
         /// If the function requires a function scope.
         const HAS_FUNCTION_SCOPE = 0b1_0000_0000;
 
-        /// The function is compiled the first time a function object is
-        /// created from it. See [`CodeBlock::compiled`].
+        /// The code block holds no bytecode. Its function is compiled on the
+        /// first call or construct, see [`compiled_function`].
         const LAZY = 0b10_0000_0000;
 
         /// Trace instruction execution to `stdout`.
@@ -308,6 +308,9 @@ pub struct CodeBlock {
 
     /// What compiling a lazy function needs, until it is compiled. Holds no
     /// garbage-collected values.
+    ///
+    /// Every function object created from a lazy code block shares its
+    /// compiled code.
     #[unsafe_ignore_trace]
     pub(crate) lazy_function: RefCell<Option<Box<LazyFunction>>>,
 
@@ -408,6 +411,24 @@ impl CodeBlock {
         let mut flags = self.flags.get();
         flags.set(CodeBlockFlags::TRACEABLE, value);
         self.flags.set(flags);
+    }
+
+    /// Returns true if this code block compiles its function on the first
+    /// call, see [`compiled_function`]. Such a code block holds no bytecode,
+    /// but reports the same name, length, flags and source text as the
+    /// compiled code.
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.flags.get().contains(CodeBlockFlags::LAZY)
+    }
+
+    /// Returns the compiled code of a lazy code block, if it was compiled.
+    /// Returns `self` for a code block that is not lazy.
+    pub(crate) fn compiled_if_ready(&self) -> Option<&Self> {
+        if self.is_lazy() {
+            self.lazy_compiled.get().map(|code| &**code)
+        } else {
+            Some(self)
+        }
     }
 
     /// Check if the function is a class constructor.
@@ -921,10 +942,10 @@ impl CodeBlock {
     /// Compiles every lazy function nested in this code block, so that
     /// [`Self::display_tree`] prints all of them.
     #[doc(hidden)]
-    pub fn compile_lazy_functions(&self, context: &mut Context) {
+    pub fn compile_lazy_functions(&self) {
         for constant in &self.constants {
             if let Constant::Function(code) = constant {
-                compiled_function(code.clone(), context).compile_lazy_functions(context);
+                compiled_function(code.clone()).compile_lazy_functions();
             }
         }
     }
@@ -1705,18 +1726,19 @@ impl Display for CodeBlock {
     }
 }
 
-/// Creates a new function object.
+/// Returns the compiled code of a function.
 ///
-/// This is used in cases that the prototype is not known if it's [`None`] or [`Some`].
+/// A lazy code block compiles its function the first time this is called,
+/// and every later call returns the same code block. It compiles with the
+/// interner of the context that parsed the function, so the calling context
+/// does not matter.
 ///
-/// If the prototype given is [`None`] it will use [`create_function_object_fast`]. Otherwise
-/// it will construct the function from template objects that have all the fields except the
-/// prototype, and will perform a prototype transition change to set the prototype.
+/// # Panics
 ///
-/// This is slower than direct object template construction that is done in [`create_function_object_fast`].
-/// Returns the compiled code of a function, compiling a lazy function first.
-pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> Gc<CodeBlock> {
-    if !code.flags.get().contains(CodeBlockFlags::LAZY) {
+/// Panics if that interner is borrowed mutably, through
+/// [`Context::interner_mut`].
+pub(crate) fn compiled_function(code: Gc<CodeBlock>) -> Gc<CodeBlock> {
+    if !code.is_lazy() {
         return code;
     }
     if let Some(compiled) = code.lazy_compiled.get() {
@@ -1727,19 +1749,35 @@ pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> G
         .borrow_mut()
         .take()
         .expect("a lazy function keeps its inputs until it is compiled");
-    let compiled = lazy.compile(context.interner_mut());
+    let compiled = lazy.compile();
+    debug_assert_eq!(
+        code.flags.get().difference(CodeBlockFlags::LAZY).bits(),
+        compiled.flags.get().bits(),
+        "a lazy function reports the flags of its compiled code"
+    );
+    debug_assert_eq!(code.this_mode, compiled.this_mode);
+    debug_assert_eq!(code.length, compiled.length);
+    debug_assert_eq!(code.name(), compiled.name());
     if code.lazy_compiled.set(compiled.clone()).is_err() {
         unreachable!("a lazy function is compiled once");
     }
     compiled
 }
 
+/// Creates a new function object.
+///
+/// This is used in cases that the prototype is not known if it's [`None`] or [`Some`].
+///
+/// If the prototype given is [`None`] it will use [`create_function_object_fast`]. Otherwise
+/// it will construct the function from template objects that have all the fields except the
+/// prototype, and will perform a prototype transition change to set the prototype.
+///
+/// This is slower than direct object template construction that is done in [`create_function_object_fast`].
 pub(crate) fn create_function_object(
     code: Gc<CodeBlock>,
     prototype: JsObject,
     context: &mut Context,
 ) -> JsObject {
-    let code = compiled_function(code, context);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 
@@ -1808,7 +1846,6 @@ pub(crate) fn create_function_object(
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
 pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
-    let code = compiled_function(code, context);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 

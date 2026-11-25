@@ -318,7 +318,10 @@ fn set_internal_method() {
 
 fn get_codeblock(value: &JsValue) -> Option<(JsObject, Gc<CodeBlock>)> {
     let object = value.as_object()?.clone();
-    let code = object.downcast_ref::<OrdinaryFunction>()?.code.clone();
+    if !object.is::<OrdinaryFunction>() {
+        return None;
+    }
+    let code = OrdinaryFunction::compile(&object);
 
     Some((object, code))
 }

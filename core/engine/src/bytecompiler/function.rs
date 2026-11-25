@@ -3,7 +3,10 @@ use crate::{
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
     js_string,
-    vm::{CodeBlock, CodeBlockFlags, source_info::SourcePath},
+    vm::{
+        CodeBlock, CodeBlockFlags,
+        source_info::{SourceInfo, SourceMap, SourcePath},
+    },
 };
 use boa_ast::{
     function::{FormalParameterList, FunctionBody},
@@ -11,6 +14,7 @@ use boa_ast::{
 };
 use boa_gc::Gc;
 use boa_interner::Interner;
+use std::{cell::RefCell, rc::Rc};
 
 /// `FunctionCompiler` is used to compile AST functions to bytecode.
 #[derive(Debug, Clone)]
@@ -24,7 +28,7 @@ pub(crate) struct FunctionCompiler {
     method: bool,
     in_with: bool,
     force_function_scope: bool,
-    lazy_functions: bool,
+    lazy_functions: Option<Rc<RefCell<Interner>>>,
     name_scope: Option<Scope>,
     spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
@@ -42,7 +46,7 @@ impl FunctionCompiler {
             method: false,
             in_with: false,
             force_function_scope: false,
-            lazy_functions: false,
+            lazy_functions: None,
             name_scope: None,
             spanned_source_text,
             source_path: SourcePath::None,
@@ -113,18 +117,63 @@ impl FunctionCompiler {
         self
     }
 
-    /// Indicate if the functions nested in this one are compiled lazily.
-    pub(crate) const fn lazy_functions(mut self, lazy_functions: bool) -> Self {
+    /// Compile the functions nested in this one on their first call, using
+    /// the given interner, which must be the one this function compiles with.
+    pub(crate) fn lazy_functions(mut self, lazy_functions: Option<Rc<RefCell<Interner>>>) -> Self {
         self.lazy_functions = lazy_functions;
         self
     }
 
-    /// Returns a code block that compiles the function the first time a
-    /// function object is created from it.
+    /// Returns the flags and the `[[ThisMode]]` of the compiled function.
     ///
-    /// Most functions in a page's scripts are never created, because the code
-    /// that would create them never runs. The code block holds a shared
-    /// reference to the function's body until then.
+    /// A function compiled later reports these before it is compiled, so they
+    /// depend only on the syntax tree and its scope analysis.
+    fn code_block_flags(
+        &self,
+        body: &FunctionBody,
+        scopes: &FunctionScopes,
+        contains_direct_eval: bool,
+    ) -> (CodeBlockFlags, ThisMode) {
+        let mut flags = CodeBlockFlags::empty();
+        flags.set(CodeBlockFlags::STRICT, self.strict || body.strict());
+        flags.set(CodeBlockFlags::IS_ASYNC, self.r#async);
+        flags.set(CodeBlockFlags::IS_GENERATOR, self.generator);
+        flags.set(
+            CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
+            !self.arrow && !self.method && !self.r#async && !self.generator,
+        );
+
+        if let Some(scope) = &self.name_scope
+            && !scope.all_bindings_local()
+        {
+            flags |= CodeBlockFlags::HAS_BINDING_IDENTIFIER;
+        }
+
+        if contains_direct_eval || !scopes.function_scope().all_bindings_local() {
+            flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+        } else if !self.arrow {
+            flags.set(
+                CodeBlockFlags::HAS_FUNCTION_SCOPE,
+                self.force_function_scope || scopes.requires_function_scope(),
+            );
+        }
+
+        let this_mode = if self.arrow {
+            ThisMode::Lexical
+        } else {
+            ThisMode::Global
+        };
+
+        (flags, this_mode)
+    }
+
+    /// Returns a code block that compiles the function on its first call or
+    /// construct.
+    ///
+    /// Most functions in a page's scripts are never called. Until the first
+    /// call, the code block holds a shared reference to the function's body
+    /// and reports the same name, length, flags and source text as the
+    /// compiled function.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_lazily(
         self,
@@ -134,17 +183,21 @@ impl FunctionCompiler {
         lexical_environment: Scope,
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
+        interner: Rc<RefCell<Interner>>,
     ) -> Gc<CodeBlock> {
-        let strict = self.strict || body.strict();
-        let code = CodeBlock::new(self.name.clone(), parameters.length(), strict);
-        let mut flags = code.flags.get() | CodeBlockFlags::LAZY;
-        flags.set(CodeBlockFlags::IS_ASYNC, self.r#async);
-        flags.set(CodeBlockFlags::IS_GENERATOR, self.generator);
-        flags.set(
-            CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
-            !self.arrow && !self.method && !self.r#async && !self.generator,
+        let (flags, this_mode) = self.code_block_flags(body, scopes, contains_direct_eval);
+        let mut code = CodeBlock::new(
+            self.name.clone(),
+            parameters.length(),
+            flags.contains(CodeBlockFlags::STRICT),
         );
-        code.flags.set(flags);
+        code.flags.set(flags | CodeBlockFlags::LAZY);
+        code.this_mode = this_mode;
+        code.source_info = SourceInfo::new(
+            SourceMap::new(Box::default(), self.source_path.clone()),
+            self.name.clone(),
+            self.spanned_source_text.clone(),
+        );
         *code.lazy_function.borrow_mut() = Some(Box::new(LazyFunction {
             compiler: self,
             parameters: parameters.clone(),
@@ -153,6 +206,7 @@ impl FunctionCompiler {
             lexical_environment,
             scopes: scopes.clone(),
             contains_direct_eval,
+            interner,
         }));
         Gc::new(code)
     }
@@ -167,9 +221,10 @@ impl FunctionCompiler {
         lexical_environment: Scope,
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
-        interner: &mut Interner,
+        interner: &Interner,
     ) -> Gc<CodeBlock> {
-        self.strict = self.strict || body.strict();
+        let (flags, this_mode) = self.code_block_flags(body, scopes, contains_direct_eval);
+        self.strict = flags.contains(CodeBlockFlags::STRICT);
 
         let length = parameters.length();
 
@@ -189,29 +244,13 @@ impl FunctionCompiler {
 
         compiler.length = length;
         compiler.lazy_functions = self.lazy_functions;
-        compiler.code_block_flags.set(
-            CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
-            !self.arrow && !self.method && !self.r#async && !self.generator,
-        );
+        compiler.code_block_flags = flags;
+        compiler.this_mode = this_mode;
 
-        if self.arrow {
-            compiler.this_mode = ThisMode::Lexical;
-        }
-
-        if let Some(scope) = self.name_scope
-            && !scope.all_bindings_local()
+        if flags.contains(CodeBlockFlags::HAS_BINDING_IDENTIFIER)
+            && let Some(scope) = &self.name_scope
         {
-            compiler.code_block_flags |= CodeBlockFlags::HAS_BINDING_IDENTIFIER;
-            let _ = compiler.push_scope(&scope);
-        }
-
-        if contains_direct_eval || !scopes.function_scope().all_bindings_local() {
-            compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
-        } else if !self.arrow {
-            compiler.code_block_flags.set(
-                CodeBlockFlags::HAS_FUNCTION_SCOPE,
-                self.force_function_scope || scopes.requires_function_scope(),
-            );
+            let _ = compiler.push_scope(scope);
         }
 
         if compiler.code_block_flags.has_function_scope() {
@@ -279,7 +318,8 @@ impl FunctionCompiler {
 }
 
 /// What compiling a function later needs: the compiler settings, the
-/// function's AST and the scopes it was analysed in.
+/// function's AST, the scopes it was analysed in, and the interner that
+/// holds the AST's symbols.
 #[derive(Debug, Clone)]
 pub(crate) struct LazyFunction {
     compiler: FunctionCompiler,
@@ -289,11 +329,17 @@ pub(crate) struct LazyFunction {
     lexical_environment: Scope,
     scopes: FunctionScopes,
     contains_direct_eval: bool,
+    interner: Rc<RefCell<Interner>>,
 }
 
 impl LazyFunction {
     /// Compiles the function.
-    pub(crate) fn compile(self, interner: &mut Interner) -> Gc<CodeBlock> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interner is borrowed mutably.
+    pub(crate) fn compile(self) -> Gc<CodeBlock> {
+        let interner = self.interner.borrow();
         self.compiler.compile(
             &self.parameters,
             &self.body,
@@ -301,7 +347,7 @@ impl LazyFunction {
             self.lexical_environment,
             &self.scopes,
             self.contains_direct_eval,
-            interner,
+            &interner,
         )
     }
 }

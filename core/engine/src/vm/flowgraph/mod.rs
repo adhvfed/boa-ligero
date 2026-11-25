@@ -438,7 +438,9 @@ impl CodeBlock {
         }
 
         for constant in &self.constants {
-            if let Constant::Function(function) = constant {
+            if let Constant::Function(function) = constant
+                && let Some(function) = function.compiled_if_ready()
+            {
                 let subgraph = graph.subgraph(String::new());
                 function.to_graph(subgraph);
             }

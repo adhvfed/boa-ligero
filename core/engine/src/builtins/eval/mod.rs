@@ -129,7 +129,7 @@ impl Eval {
         if strict {
             parser.set_strict();
         }
-        let (mut body, source) = parser.parse_eval(direct, context.interner_mut())?;
+        let (mut body, source) = parser.parse_eval(direct, &mut context.interner_mut())?;
 
         // 6. Let inFunction be false.
         // 7. Let inMethod be false.
@@ -278,6 +278,7 @@ impl Eval {
         let source_text = SourceText::new(source);
         let spanned_source_text = SpannedSourceText::new_source_only(source_text);
 
+        let interner = context.interner();
         let mut compiler = ByteCompiler::new(
             js_string!("<eval>"),
             body.strict(),
@@ -286,7 +287,7 @@ impl Eval {
             lexical_scope.clone(),
             false,
             false,
-            context.interner_mut(),
+            &interner,
             in_with,
             spanned_source_text,
             // TODO: Could give more information from previous shadow stack.
@@ -326,6 +327,7 @@ impl Eval {
         compiler.compile_statement_list(body.statements(), true, false);
 
         let code_block = Gc::new(compiler.finish());
+        drop(interner);
 
         // Strict calls don't need extensions, since all strict eval calls push a new
         // function environment before evaluating.

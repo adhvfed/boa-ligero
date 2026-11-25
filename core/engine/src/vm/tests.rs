@@ -204,11 +204,8 @@ fn emotion_hash_summary_preserves_exact_instruction_accounting() {
         let object = function
             .as_object()
             .expect("hash must be a function object");
-        let ordinary = object
-            .downcast_ref::<OrdinaryFunction>()
-            .expect("hash must be ordinary");
-        ordinary
-            .codeblock()
+        assert!(object.is::<OrdinaryFunction>(), "hash must be ordinary");
+        OrdinaryFunction::compile(&object)
             .pure_function_plan
             .set(None)
             .expect("proof cache must be cold before the first call");

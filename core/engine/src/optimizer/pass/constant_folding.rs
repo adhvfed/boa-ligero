@@ -19,7 +19,7 @@ use boa_interner::JStrRef;
 
 fn literal_to_js_value(literal: &Literal, context: &mut Context) -> JsValue {
     match literal.kind() {
-        LiteralKind::String(v) => JsValue::new(v.to_js_string(context.interner())),
+        LiteralKind::String(v) => JsValue::new(v.to_js_string(&context.interner())),
         LiteralKind::Num(v) => JsValue::new(*v),
         LiteralKind::Int(v) => JsValue::new(*v),
         LiteralKind::BigInt(v) => JsValue::new(JsBigInt::new(v.clone())),

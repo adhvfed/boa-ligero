@@ -142,7 +142,7 @@ pub(crate) fn global_declaration_instantiation_context(
             // 2. If replacing the FunctionDeclaration f with a VariableStatement that has F as a BindingIdentifier
             //    would not produce any Early Errors for script, then
             if !lex_names.contains(&f) {
-                let f_string = f.to_js_string(context.interner());
+                let f_string = f.to_js_string(&context.interner());
 
                 // a. If env.HasLexicalDeclaration(F) is false, then
                 if !env.has_lex_binding(&f_string) {
@@ -291,7 +291,7 @@ pub(crate) fn prepare_eval_declaration_instantiation(
                 // 3. Assert: The following loop will terminate.
                 // 4. Repeat, while thisEnv is not varEnv,
                 while this_env.scope_index() != lex_env.scope_index() {
-                    let f = f.to_js_string(context.interner());
+                    let f = f.to_js_string(&context.interner());
 
                     // a. If thisEnv is not an Object Environment Record, then
                     // i. If ! thisEnv.HasBinding(F) is true, then
@@ -311,7 +311,7 @@ pub(crate) fn prepare_eval_declaration_instantiation(
 
                 // 5. If bindingExists is false and varEnv is a Global Environment Record, then
                 let fn_definable = if !binding_exists && var_env.is_global() {
-                    let f = f.to_js_string(context.interner());
+                    let f = f.to_js_string(&context.interner());
 
                     // a. If varEnv.HasLexicalDeclaration(F) is false, then
                     // b. Else,
@@ -335,7 +335,7 @@ pub(crate) fn prepare_eval_declaration_instantiation(
                     if !declared_function_names.contains(&f) {
                         // i. If varEnv is a Global Environment Record, then
                         if var_env.is_global() {
-                            let f = f.to_js_string(context.interner());
+                            let f = f.to_js_string(&context.interner());
 
                             // i. Perform ? varEnv.CreateGlobalVarBinding(F, true).
                             context.create_global_var_binding(f, true)?;
@@ -531,6 +531,7 @@ impl ByteCompiler<'_> {
                 .strict(self.strict())
                 .in_with(self.in_with)
                 .source_path(self.source_path.clone())
+                .lazy_functions(self.lazy_functions.clone())
                 .compile(
                     parameters,
                     body,

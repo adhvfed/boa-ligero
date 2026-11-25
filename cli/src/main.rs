@@ -324,7 +324,7 @@ fn dump<R: ReadChar>(
                 let module = {
                     let _timer = counters.new_timer("Parsing");
                     parser
-                        .parse_module(&scope, context.interner_mut())
+                        .parse_module(&scope, &mut context.interner_mut())
                         .map_err(|e| eyre!("Uncaught SyntaxError: {e}"))?
                 };
                 let _timer = counters.new_timer("AST generation");
@@ -340,7 +340,7 @@ fn dump<R: ReadChar>(
                 let mut script = {
                     let _timer = counters.new_timer("Parsing");
                     parser
-                        .parse_script(&scope, context.interner_mut())
+                        .parse_script(&scope, &mut context.interner_mut())
                         .map_err(|e| eyre!("Uncaught SyntaxError: {e}"))?
                 };
 
@@ -374,6 +374,7 @@ fn generate_flowgraph<R: ReadChar>(
     let code = script
         .codeblock(context)
         .map_err(|e| e.into_erased(context))?;
+    code.compile_lazy_functions();
     let direction = match direction {
         Some(FlowgraphDirection::TopToBottom) | None => Direction::TopToBottom,
         Some(FlowgraphDirection::BottomToTop) => Direction::BottomToTop,

@@ -28,7 +28,8 @@ pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
-        CodeBlockFlags, Constant, Handler, create_function_object, create_function_object_fast,
+        CodeBlockFlags, Constant, Handler, compiled_function, create_function_object,
+        create_function_object_fast,
     },
     completion_record::CompletionRecord,
     inline_cache::{ElementIC, IndexedKind, InlineCache},

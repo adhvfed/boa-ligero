@@ -280,10 +280,10 @@ impl Module {
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
         let (module, source) =
-            parser.parse_module_with_source(realm.scope(), context.interner_mut())?;
+            parser.parse_module_with_source(realm.scope(), &mut context.interner_mut())?;
 
         let source_text = SourceText::new(source);
-        let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
+        let src = SourceTextModule::new(module, &context.interner(), source_text, path.clone());
 
         Ok(Self {
             inner: Gc::new(ModuleRepr {
@@ -699,7 +699,7 @@ impl Module {
             .get_or_insert_with(|| {
                 // a. Let exportedNames be module.GetExportedNames().
                 let exported_names =
-                    self.get_exported_names(&mut Vec::default(), context.interner());
+                    self.get_exported_names(&mut Vec::default(), &context.interner());
 
                 // b. Let unambiguousNames be a new empty List.
                 let unambiguous_names = exported_names
@@ -708,7 +708,7 @@ impl Module {
                     .filter_map(|name| {
                         // i. Let resolution be module.ResolveExport(name).
                         // ii. If resolution is a ResolvedBinding Record, append name to unambiguousNames.
-                        self.resolve_export(&name, &mut HashSet::default(), context.interner())
+                        self.resolve_export(&name, &mut HashSet::default(), &context.interner())
                             .ok()
                             .map(|_| name)
                     })
