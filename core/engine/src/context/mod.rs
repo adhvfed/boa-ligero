@@ -698,7 +698,7 @@ impl Context {
     }
 
     /// Returns whether functions nested in a script or module are compiled
-    /// the first time a function object is created from them.
+    /// the first time they are called or constructed.
     #[inline]
     #[must_use]
     pub const fn lazy_functions(&self) -> bool {
@@ -706,10 +706,10 @@ impl Context {
     }
 
     /// Sets whether functions nested in a script or module are compiled the
-    /// first time a function object is created from them, instead of with
-    /// the script or module. On by default.
+    /// first time they are called or constructed, instead of with the script
+    /// or module. On by default.
     ///
-    /// Most functions in a page's scripts are never created during a load, so
+    /// Most functions in a page's scripts are never called during a load, so
     /// compiling lazily skips their compile. Each such function keeps its
     /// syntax tree until it is compiled.
     #[inline]

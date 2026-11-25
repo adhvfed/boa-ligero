@@ -2746,7 +2746,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     /// Compiles a function nested in this code block, or defers compiling it
-    /// until a function object is created from it.
+    /// until the function is first called or constructed.
     fn compile_nested_function(
         &mut self,
         compiler: FunctionCompiler,
