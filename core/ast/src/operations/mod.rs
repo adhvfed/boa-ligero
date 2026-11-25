@@ -1017,6 +1017,12 @@ impl<'ast> Visitor<'ast> for VarDeclaredNamesVisitor<'_> {
         ControlFlow::Continue(())
     }
 
+    // CaseClause : case Expression : StatementList
+    // The functions in the expression declare nothing in the clause.
+    fn visit_case(&mut self, node: &'ast crate::statement::Case) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.body())
+    }
+
     fn visit_labelled_item(&mut self, node: &'ast LabelledItem) -> ControlFlow<Self::BreakTy> {
         match node {
             LabelledItem::FunctionDeclaration(_) => ControlFlow::Continue(()),
@@ -1909,6 +1915,16 @@ impl<'ast> Visitor<'ast> for LexicallyScopedDeclarationsVisitor<'_, 'ast> {
         // 1. Return TopLevelVarScopedDeclarations of StatementList.
         TopLevelLexicallyScopedDeclarationsVisitor(self.0)
             .visit_statement_list(node.statement_list())
+    }
+
+    // CaseBlock : { CaseClauses DefaultClause CaseClauses }
+    // The declarations of a `switch` are the ones of its clauses. The
+    // expressions in it, and the functions in those, declare nothing in it.
+    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
+        for case in node.cases() {
+            self.visit_statement_list(case.body())?;
+        }
+        ControlFlow::Continue(())
     }
 
     fn visit_export_declaration(
