@@ -55,6 +55,10 @@ bitflags! {
 
         /// The body uses `arguments`.
         const ARGUMENTS = 1 << 5;
+
+        /// The body has the `class` keyword, outside of a property name
+        /// after `.` or `?.`.
+        const CLASS = 1 << 6;
     }
 }
 
@@ -77,6 +81,8 @@ pub struct BodyScan {
     end: Position,
     linear_end: LinearPosition,
     identifiers: Vec<Sym>,
+    private_names: Vec<Sym>,
+    tagged_templates: u32,
     flags: BodyScanFlags,
 }
 
@@ -105,10 +111,32 @@ impl BodyScan {
         &self.identifiers
     }
 
+    /// The private names such as `#x` in the body, sorted and without
+    /// duplicates.
+    #[must_use]
+    pub fn private_names(&self) -> &[Sym] {
+        &self.private_names
+    }
+
     /// What the body contains.
     #[must_use]
     pub const fn flags(&self) -> BodyScanFlags {
         self.flags
+    }
+
+    /// The number of tagged templates in the body, such as ``tag`a` ``.
+    ///
+    /// A template is tagged if an operand comes before it. `yield` and
+    /// `await` count as operators, so a template right after `yield` or
+    /// `await` used as a name is not counted.
+    #[must_use]
+    pub const fn tagged_templates(&self) -> u32 {
+        self.tagged_templates
+    }
+
+    /// Takes the identifiers and the private names out of the scan.
+    pub(in crate::parser) fn into_names(self) -> (Vec<Sym>, Vec<Sym>) {
+        (self.identifiers, self.private_names)
     }
 }
 
@@ -266,6 +294,8 @@ struct Scanner {
     prologue: Prologue,
     flags: BodyScanFlags,
     identifiers: Vec<Sym>,
+    private_names: Vec<Sym>,
+    tagged_templates: u32,
 
     /// The number of non-arrow function bodies open inside the scanned body.
     nested_functions: u32,
@@ -310,10 +340,14 @@ impl Scanner {
             if self.step(&token, newline_before, cursor, interner)? {
                 self.identifiers.sort_unstable();
                 self.identifiers.dedup();
+                self.private_names.sort_unstable();
+                self.private_names.dedup();
                 return Ok(BodyScan {
                     end: token.span().end(),
                     linear_end: token.linear_span().end(),
                     identifiers: self.identifiers,
+                    private_names: self.private_names,
+                    tagged_templates: self.tagged_templates,
                     flags: self.flags,
                 });
             }
@@ -332,6 +366,15 @@ impl Scanner {
 
         if self.prologue != Prologue::Done {
             self.prologue(kind, newline_before, cursor, interner);
+        }
+
+        // A template after an operand is tagged, as in ``tag`a` ``.
+        if matches!(
+            kind,
+            TokenKind::TemplateMiddle(_) | TokenKind::TemplateNoSubstitution(_)
+        ) && self.next == Next::Operator
+        {
+            self.tagged_templates += 1;
         }
 
         let last = std::mem::take(&mut self.last);
@@ -406,13 +449,16 @@ impl Scanner {
                 self.push(Frame::Brace(Brace::Substitution));
                 self.next = Next::Operand;
             }
+            TokenKind::PrivateIdentifier(sym) => {
+                self.private_names.push(*sym);
+                self.next = Next::Operator;
+            }
             TokenKind::BooleanLiteral(_)
             | TokenKind::NullLiteral(_)
             | TokenKind::NumericLiteral(_)
             | TokenKind::StringLiteral(_)
             | TokenKind::TemplateNoSubstitution(_)
-            | TokenKind::RegularExpressionLiteral(_, _)
-            | TokenKind::PrivateIdentifier(_) => self.next = Next::Operator,
+            | TokenKind::RegularExpressionLiteral(_, _) => self.next = Next::Operator,
             TokenKind::EOF | TokenKind::LineTerminator | TokenKind::Comment => {}
         }
 
@@ -489,6 +535,7 @@ impl Scanner {
             }
             Keyword::Class => {
                 self.class_head = Some((self.stack.len(), next == Next::Operand));
+                self.flags |= BodyScanFlags::CLASS;
             }
             _ => {}
         }

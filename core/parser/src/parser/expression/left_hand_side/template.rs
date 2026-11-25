@@ -81,7 +81,7 @@ where
                         raws.into_boxed_slice(),
                         cookeds.into_boxed_slice(),
                         exprs.into_boxed_slice(),
-                        cursor.tagged_template_identifier(),
+                        cursor.tagged_template_identifier(self.start.linear_position()),
                         Span::new(self.start.position(), token.span().end()),
                     ));
                 }

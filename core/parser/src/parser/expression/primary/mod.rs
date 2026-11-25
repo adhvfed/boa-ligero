@@ -330,6 +330,11 @@ where
         let mut expressions = Vec::new();
         let mut tailing_comma = None;
 
+        // A function expression right inside parentheses is usually called at
+        // once, as in `(function () {})()`.
+        let first = cursor.peek(0, interner).or_abrupt()?.linear_span().start();
+        cursor.set_called_at_once(first);
+
         let next = cursor.peek(0, interner).or_abrupt()?;
         let span = match next.kind() {
             TokenKind::Punctuator(Punctuator::CloseParen) => {

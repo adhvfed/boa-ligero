@@ -8,6 +8,7 @@
 //! [spec]: https://tc39.es/ecma262/#sec-async-arrow-function-definitions
 
 use super::arrow_function::ExpressionBody;
+use crate::parser::lazy::{BodyChecks, LazyKind, parse_function_body};
 use crate::{
     error::{Error, ErrorContext, ParseResult},
     lexer::{Error as LexError, TokenKind},
@@ -15,13 +16,12 @@ use crate::{
         AllowIn, AllowYield, Cursor, OrAbrupt, TokenParser,
         expression::{BindingIdentifier, primary::expression_to_formal_parameters},
         function::{FormalParameters, FunctionBody},
-        name_in_lexically_declared_names,
     },
     source::ReadChar,
 };
 use ast::{
     Keyword,
-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+    operations::{ContainsSymbol, contains},
 };
 use boa_ast::{
     self as ast, LinearSpan, Punctuator, Span, Spanned, StatementList,
@@ -166,6 +166,7 @@ impl AsyncArrowFunction {
         call: &Call,
         start_linear_span: LinearSpan,
         async_token_span: Span,
+        called_at_once: bool,
         cursor: &mut Cursor<R>,
         interner: &mut Interner,
     ) -> ParseResult<ast::function::AsyncArrowFunction>
@@ -219,17 +220,20 @@ impl AsyncArrowFunction {
             call.span().start(),
             start_linear_span,
             async_token_span,
+            called_at_once,
             cursor,
             interner,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish<R>(
         self,
         params: FormalParameterList,
         params_start_position: ast::Position,
         start_linear_span: LinearSpan,
         async_token_span: Span,
+        called_at_once: bool,
         cursor: &mut Cursor<R>,
         interner: &mut Interner,
     ) -> ParseResult<ast::function::AsyncArrowFunction>
@@ -239,7 +243,13 @@ impl AsyncArrowFunction {
         cursor.peek_expect_no_lineterminator(0, "async arrow function", interner)?;
         cursor.expect(Punctuator::Arrow, "async arrow function", interner)?;
 
-        let body = AsyncConciseBody::new(self.allow_in).parse(cursor, interner)?;
+        let checks = BodyChecks::default().parameter_names(&params, params_start_position);
+        let body = AsyncConciseBody::new(self.allow_in).parse(
+            cursor,
+            interner,
+            called_at_once,
+            &checks,
+        )?;
 
         if params.has_duplicates() {
             return Err(Error::lex(LexError::Syntax(
@@ -270,12 +280,7 @@ impl AsyncArrowFunction {
             )));
         }
 
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         let linear_pos_end = body.linear_pos_end();
         let linear_span = start_linear_span.union(linear_pos_end);
@@ -301,6 +306,7 @@ where
             cursor.expect((Keyword::Async, false), "async arrow function", interner)?;
         let start_linear_span = async_token.linear_span();
         let async_token_span = async_token.span();
+        let called_at_once = cursor.called_at_once(start_linear_span.start());
         cursor.peek_expect_no_lineterminator(0, "async arrow function", interner)?;
 
         let next_token = cursor.peek(0, interner).or_abrupt()?;
@@ -333,6 +339,7 @@ where
             params_start_position,
             start_linear_span,
             async_token_span,
+            called_at_once,
             cursor,
             interner,
         )
@@ -357,17 +364,28 @@ impl AsyncConciseBody {
     }
 }
 
-impl<R> TokenParser<R> for AsyncConciseBody
-where
-    R: ReadChar,
-{
-    type Output = ast::function::FunctionBody;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+impl AsyncConciseBody {
+    /// Parses the body. A block body may be skipped, see
+    /// [`parse_function_body`], unless the function is `called_at_once`.
+    /// After this, the caller runs `checks` on the body.
+    pub(in crate::parser) fn parse<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+        called_at_once: bool,
+        checks: &BodyChecks,
+    ) -> ParseResult<ast::function::FunctionBody> {
         let body = if let TokenKind::Punctuator(Punctuator::OpenBlock) =
             cursor.peek(0, interner).or_abrupt()?.kind()
         {
-            FunctionBody::new(false, true, "async arrow function").parse(cursor, interner)?
+            parse_function_body(
+                cursor,
+                interner,
+                FunctionBody::new(false, true, "async arrow function"),
+                LazyKind::Arrow,
+                called_at_once,
+                checks,
+            )?
         } else {
             let expression = ExpressionBody::new(self.allow_in, true).parse(cursor, interner)?;
             let span = expression.span();

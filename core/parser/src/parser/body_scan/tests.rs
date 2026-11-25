@@ -264,3 +264,13 @@ fn unbalanced_brackets_are_errors() {
         );
     }
 }
+
+#[test]
+fn tagged_templates() {
+    let count = |body: &str| scan(body).0.tagged_templates();
+    assert_eq!(count("{ tag`a`; }"), 1);
+    assert_eq!(count("{ a.b`x${c}y`; (f)`z`; g()`w`; }"), 3);
+    assert_eq!(count("{ tag`a${tag`b`}`; }"), 2);
+    assert_eq!(count("{ `a`; x = `b${c}`; return `d`; }"), 0);
+    assert_eq!(count("{ return\n`a`; }"), 0);
+}

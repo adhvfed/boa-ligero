@@ -22,7 +22,7 @@ use crate::{
         AllowAwait, AllowDefault, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::BindingIdentifier,
         function::{FormalParameters, FunctionBody},
-        name_in_lexically_declared_names,
+        lazy::{BodyChecks, LazyKind, parse_function_body},
         statement::LexError,
     },
     source::ReadChar,
@@ -31,7 +31,7 @@ use boa_ast::{
     self as ast, Declaration, Keyword, Punctuator, Spanned,
     expression::Identifier,
     function::FormalParameterList,
-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+    operations::{ContainsSymbol, contains},
 };
 use boa_interner::{Interner, Sym};
 
@@ -183,12 +183,24 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     cursor.expect(Punctuator::CloseParen, c.error_context(), interner)?;
 
-    let body = FunctionBody::new(
-        c.body_allow_yield(),
-        c.body_allow_await(),
-        c.error_context(),
-    )
-    .parse(cursor, interner)?;
+    let checks = BodyChecks::default()
+        .parameter_names(&params, params_start_position)
+        .no_super("invalid super usage", params_start_position);
+    let body = parse_function_body(
+        cursor,
+        interner,
+        FunctionBody::new(
+            c.body_allow_yield(),
+            c.body_allow_await(),
+            c.error_context(),
+        ),
+        LazyKind::Declaration,
+        // The script compiles the functions declared in its own statement
+        // list before it runs, so their bodies are needed at once. The fast
+        // paths of the VM and the JIT only see compiled functions.
+        cursor.in_script_statement_list(),
+        &checks,
+    )?;
 
     // If the source text matched by FormalParameters is strict mode code,
     // the Early Error rules for UniqueFormalParameters : FormalParameters are applied.
@@ -228,20 +240,13 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     // It is a Syntax Error if any element of the BoundNames of FormalParameters
     // also occurs in the LexicallyDeclaredNames of FunctionBody.
-    name_in_lexically_declared_names(
-        &bound_names(&params),
-        &lexically_declared_names(&body),
-        params_start_position,
-        interner,
-    )?;
+    // It is a Syntax Error if FunctionBody Contains SuperProperty is true.
+    // It is a Syntax Error if FunctionBody Contains SuperCall is true.
+    checks.run(&body, cursor.saw_super(), interner)?;
 
     // It is a Syntax Error if FormalParameters Contains SuperProperty is true.
-    // It is a Syntax Error if FunctionBody Contains SuperProperty is true.
     // It is a Syntax Error if FormalParameters Contains SuperCall is true.
-    // It is a Syntax Error if FunctionBody Contains SuperCall is true.
-    if cursor.saw_super()
-        && (contains(&body, ContainsSymbol::Super) || contains(&params, ContainsSymbol::Super))
-    {
+    if cursor.saw_super() && contains(&params, ContainsSymbol::Super) {
         return Err(Error::lex(LexError::Syntax(
             "invalid super usage".into(),
             params_start_position,

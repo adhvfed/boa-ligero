@@ -42,7 +42,7 @@ use self::{
     template::TemplateLiteral,
 };
 use crate::source::{ReadChar, UTF8SliceInput};
-use boa_ast::{Keyword, PositionGroup, Punctuator};
+use boa_ast::{Keyword, LinearPosition, PositionGroup, Punctuator};
 use boa_interner::Interner;
 
 pub use self::{
@@ -429,6 +429,17 @@ impl<R> Lexer<R> {
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.cursor.take_source()
+    }
+
+    /// Starts the input at `start` of a larger source text, see
+    /// [`cursor::Cursor::set_start`].
+    pub(crate) fn set_start(&mut self, start: PositionGroup) {
+        self.cursor.set_start(start);
+    }
+
+    /// Returns the source text read so far between two linear positions.
+    pub(crate) fn source_between(&self, start: LinearPosition, end: LinearPosition) -> &[u16] {
+        self.cursor.source_between(start, end)
     }
 }
 

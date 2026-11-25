@@ -301,6 +301,19 @@ where
     /// Note that the last token which causes the parse to finish is not
     /// consumed.
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        cursor.enter_statement_list();
+        let result = self.parse_items(cursor, interner);
+        cursor.leave_statement_list();
+        result
+    }
+}
+
+impl StatementList {
+    fn parse_items<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<(ast::StatementList, Option<Position>)> {
         let mut items = Vec::new();
 
         let global_strict = cursor.strict();

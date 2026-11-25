@@ -17,14 +17,14 @@ use crate::{
         Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::BindingIdentifier,
         function::{FormalParameters, FunctionBody},
-        name_in_lexically_declared_names,
+        lazy::{BodyChecks, LazyKind, parse_function_body},
     },
     source::ReadChar,
 };
 use boa_ast::{
     Keyword, Punctuator, Span, Spanned,
     function::FunctionExpression as FunctionExpressionNode,
-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+    operations::{ContainsSymbol, contains},
 };
 use boa_interner::{Interner, Sym};
 
@@ -82,8 +82,17 @@ where
 
         cursor.expect(Punctuator::CloseParen, "function expression", interner)?;
 
-        let body =
-            FunctionBody::new(false, false, "function expression").parse(cursor, interner)?;
+        let checks = BodyChecks::default()
+            .parameter_names(&params, params_start_position)
+            .no_super("invalid super usage", params_start_position);
+        let body = parse_function_body(
+            cursor,
+            interner,
+            FunctionBody::new(false, false, "function expression"),
+            LazyKind::Expression,
+            cursor.called_at_once(start_linear_span.start()),
+            &checks,
+        )?;
 
         // Early Error: If the source code matching FormalParameters is strict mode code,
         // the Early Error rules for UniqueFormalParameters : FormalParameters are applied.
@@ -127,12 +136,8 @@ where
         // It is a Syntax Error if any element of the BoundNames of FormalParameters
         // also occurs in the LexicallyDeclaredNames of FunctionBody.
         // https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        // It is a Syntax Error if FunctionBody Contains SuperProperty or SuperCall.
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         let span = Some(start_linear_span.union(body.linear_pos_end()));
 
@@ -146,7 +151,7 @@ where
             Span::new(function_token_span_start, body_span_end),
         );
 
-        if cursor.saw_super() && contains(&function, ContainsSymbol::Super) {
+        if cursor.saw_super() && contains(function.parameters(), ContainsSymbol::Super) {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super usage".into(),
                 params_start_position,

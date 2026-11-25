@@ -1,6 +1,7 @@
 //! Cursor implementation for the parser.
 mod buffered_lexer;
 
+use crate::parser::lazy::LazyState;
 use crate::{
     Error,
     lexer::{InputElement, Lexer, Token, TokenKind},
@@ -10,6 +11,7 @@ use crate::{
 use boa_ast::{LinearPosition, PositionGroup, Punctuator, Spanned};
 use boa_interner::Interner;
 use buffered_lexer::BufferedLexer;
+use std::rc::Rc;
 
 /// The result of a peek for a semicolon.
 #[derive(Debug)]
@@ -37,6 +39,25 @@ pub(super) struct Cursor<R> {
 
     /// Tracks the number of tagged templates that are currently being parsed.
     tagged_templates_count: u32,
+
+    /// The value of `tagged_templates_count` up to which identifiers are
+    /// numbered. A parser of a skipped function body numbers its tagged
+    /// templates in the range the parser of the whole text kept for them.
+    tagged_templates_limit: u32,
+
+    /// Skips the bodies of nested functions, see [`crate::parser::lazy`].
+    lazy: Option<Rc<LazyState>>,
+
+    /// The number of statement lists being parsed, one inside the other.
+    statement_lists: u32,
+
+    /// The value of `statement_lists` in the statement list of a script.
+    script_statement_list: Option<u32>,
+
+    /// The start of the token right after a `(` or a unary operator. A
+    /// function expression that starts there is usually called at once, as
+    /// in `(function () {})()` and `!function () {}()`.
+    called_at_once: Option<LinearPosition>,
 }
 
 impl<R> Cursor<R>
@@ -51,7 +72,102 @@ where
             json_parse: false,
             identifier: 0,
             tagged_templates_count: 0,
+            tagged_templates_limit: u32::MAX,
+            lazy: None,
+            statement_lists: 0,
+            script_statement_list: None,
+            called_at_once: None,
         }
+    }
+
+    /// Starts the input at `start` of a larger source text, so that positions
+    /// and spans are the ones of the larger text.
+    ///
+    /// Must be called before anything is read.
+    pub(super) fn set_start(&mut self, start: PositionGroup) {
+        self.buffered_lexer.set_start(start);
+    }
+
+    /// Keeps the identifiers of the next `count` tagged templates for a
+    /// skipped function body, and returns the number of the first one.
+    pub(super) fn reserve_tagged_templates(&mut self, count: u32) -> u32 {
+        let base = self.tagged_templates_count;
+        self.tagged_templates_count = base.saturating_add(count);
+        base
+    }
+
+    /// Numbers the tagged templates from `base`, up to `limit`.
+    pub(super) fn set_tagged_templates(&mut self, base: u32, limit: u32) {
+        self.tagged_templates_count = base;
+        self.tagged_templates_limit = limit;
+    }
+
+    /// Returns the number of tagged templates so far.
+    pub(super) const fn tagged_templates_count(&self) -> u32 {
+        self.tagged_templates_count
+    }
+
+    /// Returns the number up to which tagged templates are numbered.
+    pub(super) const fn tagged_templates_limit(&self) -> u32 {
+        self.tagged_templates_limit
+    }
+
+    /// Returns the source text read so far between two linear positions.
+    pub(super) fn source_between(&self, start: LinearPosition, end: LinearPosition) -> &[u16] {
+        self.buffered_lexer.source_between(start, end)
+    }
+
+    /// Returns `true` if no token after the next `{` was lexed yet.
+    pub(super) fn nothing_buffered_after_open_block(&self) -> bool {
+        self.buffered_lexer.nothing_buffered_after_open_block()
+    }
+
+    /// Returns the state of lazy parsing, if this parser skips function bodies.
+    pub(super) fn lazy(&self) -> Option<&Rc<LazyState>> {
+        self.lazy.as_ref()
+    }
+
+    /// Sets the state of lazy parsing.
+    pub(super) fn set_lazy(&mut self, lazy: Option<Rc<LazyState>>) {
+        self.lazy = lazy;
+    }
+
+    /// Notes that a function expression that starts at `start` is probably
+    /// called at once, because a `(` or a unary operator comes right before.
+    pub(super) fn set_called_at_once(&mut self, start: LinearPosition) {
+        self.called_at_once = Some(start);
+    }
+
+    /// Returns `true` if a function expression that starts at `start` is
+    /// probably called at once, see [`Self::set_called_at_once`].
+    pub(super) fn called_at_once(&self, start: LinearPosition) -> bool {
+        self.called_at_once == Some(start)
+    }
+
+    /// Notes that a statement list starts.
+    pub(super) fn enter_statement_list(&mut self) {
+        self.statement_lists += 1;
+    }
+
+    /// Notes that a statement list ends.
+    pub(super) fn leave_statement_list(&mut self) {
+        self.statement_lists -= 1;
+    }
+
+    /// Notes that the next statement list is the one of a script.
+    pub(super) fn set_next_statement_list_in_script(&mut self) {
+        self.script_statement_list = Some(self.statement_lists + 1);
+    }
+
+    /// Returns `true` if the parser is in the statement list of a script, and
+    /// not in a block or function inside it.
+    pub(super) fn in_script_statement_list(&self) -> bool {
+        self.script_statement_list == Some(self.statement_lists)
+    }
+
+    /// Returns the identifier of this parser.
+    pub(super) const fn identifier(&self) -> u32 {
+        self.identifier
     }
 
     /// Sets the goal symbol of the cursor to `Module`.
@@ -173,12 +289,20 @@ where
         self.identifier = identifier;
     }
 
-    /// Get the identifier for a tagged template.
+    /// Get the identifier for the tagged template that starts at `start`.
     #[inline]
-    pub(super) fn tagged_template_identifier(&mut self) -> u64 {
-        self.tagged_templates_count += 1;
-
+    pub(super) fn tagged_template_identifier(&mut self, start: LinearPosition) -> u64 {
         let identifier = u64::from(self.identifier);
+        if self.tagged_templates_count >= self.tagged_templates_limit {
+            // The scan of this skipped body counted fewer tagged templates,
+            // which happens after `yield` or `await` used as a name. Number
+            // the rest by position. A count never reaches 2^31, so the high
+            // bit keeps these apart from the counted ones.
+            let position = u64::try_from(start.pos()).unwrap_or(u64::MAX) | (1 << 31);
+            return (position << 32) | identifier;
+        }
+
+        self.tagged_templates_count += 1;
         let count = u64::from(self.tagged_templates_count);
 
         (count << 32) | identifier

@@ -99,6 +99,7 @@ where
             }
             TokenKind::Keyword((Keyword::Void, false)) => {
                 cursor.advance(interner);
+                mark_called_at_once(cursor, interner)?;
                 let target = self.parse(cursor, interner)?.try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
@@ -122,6 +123,7 @@ where
             }
             TokenKind::Punctuator(Punctuator::Add) => {
                 cursor.advance(interner);
+                mark_called_at_once(cursor, interner)?;
 
                 let target = self.parse(cursor, interner)?.try_into_expression()?;
                 let target_span_end = target.span().end();
@@ -134,6 +136,7 @@ where
             }
             TokenKind::Punctuator(Punctuator::Sub) => {
                 cursor.advance(interner);
+                mark_called_at_once(cursor, interner)?;
 
                 let target = self.parse(cursor, interner)?.try_into_expression()?;
                 let target_span_end = target.span().end();
@@ -146,6 +149,7 @@ where
             }
             TokenKind::Punctuator(Punctuator::Neg) => {
                 cursor.advance(interner);
+                mark_called_at_once(cursor, interner)?;
 
                 let target = self.parse(cursor, interner)?.try_into_expression()?;
                 let target_span_end = target.span().end();
@@ -158,6 +162,7 @@ where
             }
             TokenKind::Punctuator(Punctuator::Not) => {
                 cursor.advance(interner);
+                mark_called_at_once(cursor, interner)?;
 
                 let target = self.parse(cursor, interner)?.try_into_expression()?;
                 let target_span_end = target.span().end();
@@ -180,4 +185,17 @@ where
             _ => UpdateExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner),
         }
     }
+}
+
+/// Notes that a function expression right after a unary operator is usually
+/// called at once, as in `!function () {}()`.
+fn mark_called_at_once<R: ReadChar>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<()> {
+    if let Some(token) = cursor.peek(0, interner)? {
+        let start = token.linear_span().start();
+        cursor.set_called_at_once(start);
+    }
+    Ok(())
 }

@@ -352,4 +352,33 @@ where
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.lexer.take_source()
     }
+
+    /// Starts the input at `start` of a larger source text, see
+    /// [`Lexer::set_start`].
+    pub(super) fn set_start(&mut self, start: PositionGroup) {
+        self.lexer.set_start(start);
+        self.last_linear_pos = start.linear_position();
+    }
+
+    /// Returns the source text read so far between two linear positions.
+    pub(super) fn source_between(&self, start: LinearPosition, end: LinearPosition) -> &[u16] {
+        self.lexer.source_between(start, end)
+    }
+
+    /// Returns `true` if no token after the next `{` is buffered: the buffer
+    /// holds nothing, or line terminators and then a `{`.
+    pub(super) fn nothing_buffered_after_open_block(&self) -> bool {
+        let mut index = self.read_index;
+        while index != self.write_index {
+            match self.peeked[index].as_ref().map(Token::kind) {
+                Some(TokenKind::LineTerminator) => {}
+                Some(TokenKind::Punctuator(boa_ast::Punctuator::OpenBlock)) => {
+                    return (index + 1) % PEEK_BUF_SIZE == self.write_index;
+                }
+                _ => return false,
+            }
+            index = (index + 1) % PEEK_BUF_SIZE;
+        }
+        true
+    }
 }

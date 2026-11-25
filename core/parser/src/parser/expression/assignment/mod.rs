@@ -13,6 +13,7 @@ mod conditional;
 mod exponentiation;
 mod r#yield;
 
+use crate::parser::lazy::BodyChecks;
 use crate::{
     Error,
     lexer::{Error as LexError, InputElement, TokenKind},
@@ -27,14 +28,13 @@ use crate::{
                 r#yield::YieldExpression,
             },
         },
-        name_in_lexically_declared_names,
     },
     source::ReadChar,
 };
 use boa_ast::{
     Expression, Keyword, Punctuator, Span, Spanned,
     expression::operator::assign::{Assign, AssignOp, AssignTarget},
-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+    operations::{ContainsSymbol, contains},
 };
 use boa_interner::Interner;
 
@@ -167,6 +167,10 @@ where
             let peek_token = cursor.peek(0, interner).or_abrupt()?;
             let position = peek_token.span().start();
             let start_linear_span = peek_token.linear_span();
+            // An arrow function right inside parentheses is usually called at
+            // once, as in `(() => {})()`. The parentheses of its parameters
+            // replace the mark, so read it first.
+            let called_at_once = cursor.called_at_once(start_linear_span.start());
             let lhs = ConditionalExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                 .parse(cursor, interner)?;
 
@@ -184,7 +188,13 @@ where
                     )?;
                     let arrow = cursor.arrow();
                     cursor.set_arrow(true);
-                    let body = ConciseBody::new(self.allow_in).parse(cursor, interner)?;
+                    let checks = BodyChecks::default().parameter_names(&parameters, position);
+                    let body = ConciseBody::new(self.allow_in).parse(
+                        cursor,
+                        interner,
+                        called_at_once,
+                        &checks,
+                    )?;
                     cursor.set_arrow(arrow);
 
                     // Early Error: ArrowFormalParameters are UniqueFormalParameters.
@@ -224,12 +234,7 @@ where
                     // It is a Syntax Error if any element of the BoundNames of ArrowParameters
                     // also occurs in the LexicallyDeclaredNames of ConciseBody.
                     // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
-                    name_in_lexically_declared_names(
-                        &bound_names(&parameters),
-                        &lexically_declared_names(&body),
-                        position,
-                        interner,
-                    )?;
+                    checks.run(&body, cursor.saw_super(), interner)?;
 
                     let linear_pos_end = body.linear_pos_end();
                     let linear_span = start_linear_span.union(linear_pos_end);
@@ -255,7 +260,14 @@ where
                 && matches!(call.function(), Expression::Identifier(ident) if ident.sym() == boa_interner::Sym::ASYNC)
             {
                 return AsyncArrowFunction::new(self.allow_in, self.allow_yield)
-                    .parse_from_call(call, async_linear_span, async_span, cursor, interner)
+                    .parse_from_call(
+                        call,
+                        async_linear_span,
+                        async_span,
+                        called_at_once,
+                        cursor,
+                        interner,
+                    )
                     .map(Into::into);
             }
 

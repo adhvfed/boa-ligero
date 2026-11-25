@@ -109,6 +109,13 @@ where
 
                     cursor.advance(interner);
 
+                    // A function expression after the comma operator is
+                    // usually called at once, as in `a(), function () {}()`.
+                    if let Some(token) = cursor.peek(0, interner)? {
+                        let start = token.linear_span().start();
+                        cursor.set_called_at_once(start);
+                    }
+
                     lhs = Binary::new(
                         Punctuator::Comma
                             .as_binary_op()

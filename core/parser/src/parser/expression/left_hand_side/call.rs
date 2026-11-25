@@ -69,8 +69,17 @@ where
         let token = cursor.peek(0, interner).or_abrupt()?;
 
         let lhs = if token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) {
+            let callee_is_function = matches!(
+                self.first_member_expr.flatten(),
+                ast::Expression::FunctionExpression(_)
+                    | ast::Expression::ArrowFunction(_)
+                    | ast::Expression::AsyncArrowFunction(_)
+                    | ast::Expression::AsyncFunctionExpression(_)
+            );
             let (args, args_span, trailing_comma) =
-                Arguments::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+                Arguments::new(self.allow_yield, self.allow_await)
+                    .called_at_once(callee_is_function)
+                    .parse(cursor, interner)?;
 
             Call::new_with_trailing_comma(self.first_member_expr, args, trailing_comma, args_span)
                 .into()

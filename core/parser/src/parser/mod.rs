@@ -3,6 +3,7 @@
 mod body_scan;
 mod cursor;
 mod expression;
+mod lazy;
 mod statement;
 
 pub(crate) mod function;
@@ -31,11 +32,14 @@ use boa_ast::{
 };
 use boa_interner::{Interner, Sym};
 use rustc_hash::FxHashSet;
-use std::path::Path;
+use std::{path::Path, rc::Rc};
+
+use self::lazy::LazyState;
 
 use self::statement::ModuleItemList;
 
 pub use self::body_scan::{BodyScan, BodyScanFlags};
+pub use self::lazy::parse_skipped_function_body;
 
 type ScriptParseOutput = (boa_ast::Script, boa_ast::SourceText);
 type ModuleParseOutput = (boa_ast::Module, boa_ast::SourceText);
@@ -197,7 +201,8 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         interner: &mut Interner,
     ) -> ParseResult<ScriptParseOutput> {
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
-        let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
+        let result = ScriptParser::new(false).parse(&mut self.cursor, interner);
+        let (mut ast, source) = self.finish_lazy(result)?;
         if let Err(reason) = ast.analyze_scope(scope, interner) {
             return Err(Error::scope_analysis(reason));
         }
@@ -240,7 +245,8 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         R: ReadChar,
     {
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
-        let (mut module, source) = ModuleParser.parse(&mut self.cursor, interner)?;
+        let result = ModuleParser.parse(&mut self.cursor, interner);
+        let (mut module, source) = self.finish_lazy(result)?;
         if let Err(reason) = module.analyze_scope(scope, interner) {
             return Err(Error::scope_analysis(reason));
         }
@@ -322,6 +328,25 @@ impl<R> Parser<'_, R> {
         R: ReadChar,
     {
         self.cursor.set_strict(true);
+    }
+
+    /// Skips the bodies of nested functions in a script or module.
+    ///
+    /// The parser then only scans a nested function's body for where it ends
+    /// and which names it may use. The body is a
+    /// [`SkippedFunctionBody`][boa_ast::function::SkippedFunctionBody], which
+    /// [`parse_skipped_function_body`] parses when the function is first
+    /// called. Functions that are usually called at once, such as one inside
+    /// parentheses, are parsed as usual.
+    ///
+    /// Worker threads parse every skipped body fully, so a script with a
+    /// syntax error in one still fails to parse.
+    pub fn set_lazy_functions(&mut self, lazy_functions: bool)
+    where
+        R: ReadChar,
+    {
+        self.cursor
+            .set_lazy(lazy_functions.then(|| Rc::new(LazyState::validating())));
     }
 
     /// Set the goal symbol of the parser to `Module`.
@@ -407,6 +432,21 @@ where
     }
 }
 
+impl<R: ReadChar> Parser<'_, R> {
+    /// Waits for the validation of the skipped function bodies. An error of
+    /// the parse comes first, then the error of the first skipped body that
+    /// has one.
+    fn finish_lazy<T>(&mut self, result: ParseResult<T>) -> ParseResult<T> {
+        let Some(lazy) = self.cursor.lazy().cloned() else {
+            return result;
+        };
+        let validation = lazy.finish();
+        let output = result?;
+        validation?;
+        Ok(output)
+    }
+}
+
 /// Parses a script body.
 ///
 /// More information:
@@ -439,6 +479,7 @@ where
     type Output = StatementList;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        cursor.set_next_statement_list_in_script();
         let (body, _end) = statement::StatementList::new(
             false,
             false,

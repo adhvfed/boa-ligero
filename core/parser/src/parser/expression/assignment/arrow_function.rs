@@ -8,6 +8,7 @@
 //! [spec]: https://tc39.es/ecma262/#sec-arrow-function-definitions
 
 use super::AssignmentExpression;
+use crate::parser::lazy::{BodyChecks, LazyKind, parse_function_body};
 use crate::{
     error::{Error, ErrorContext, ParseResult},
     lexer::{Error as LexError, TokenKind},
@@ -15,11 +16,9 @@ use crate::{
         AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, TokenParser,
         expression::BindingIdentifier,
         function::{FormalParameters, FunctionBody},
-        name_in_lexically_declared_names,
     },
     source::ReadChar,
 };
-use ast::operations::{bound_names, lexically_declared_names};
 use boa_ast::{
     self as ast, Expression, Punctuator, Span, Spanned, StatementList,
     declaration::Variable,
@@ -67,8 +66,9 @@ where
     type Output = ast::function::ArrowFunction;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let start_linear_span = cursor.peek(0, interner).or_abrupt()?.linear_span();
+        let called_at_once = cursor.called_at_once(start_linear_span.start());
         let next_token = cursor.peek(0, interner).or_abrupt()?;
-        let start_linear_span = next_token.linear_span();
 
         let (params, params_start_position) =
             if next_token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) {
@@ -129,7 +129,9 @@ where
         )?;
         let arrow = cursor.arrow();
         cursor.set_arrow(true);
-        let body = ConciseBody::new(self.allow_in).parse(cursor, interner)?;
+        let checks = BodyChecks::default().parameter_names(&params, params_start_position);
+        let body =
+            ConciseBody::new(self.allow_in).parse(cursor, interner, called_at_once, &checks)?;
         cursor.set_arrow(arrow);
 
         // Early Error: It is a Syntax Error if ConciseBodyContainsUseStrict of ConciseBody is true
@@ -144,12 +146,7 @@ where
         // It is a Syntax Error if any element of the BoundNames of ArrowParameters
         // also occurs in the LexicallyDeclaredNames of ConciseBody.
         // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         let linear_pos_end = body.linear_pos_end();
         let linear_span = start_linear_span.union(linear_pos_end);
@@ -183,17 +180,28 @@ impl ConciseBody {
     }
 }
 
-impl<R> TokenParser<R> for ConciseBody
-where
-    R: ReadChar,
-{
-    type Output = ast::function::FunctionBody;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+impl ConciseBody {
+    /// Parses the body. A block body may be skipped, see
+    /// [`parse_function_body`], unless the function is `called_at_once`.
+    /// After this, the caller runs `checks` on the body.
+    pub(in crate::parser) fn parse<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+        called_at_once: bool,
+        checks: &BodyChecks,
+    ) -> ParseResult<ast::function::FunctionBody> {
         let stmts = if let TokenKind::Punctuator(Punctuator::OpenBlock) =
             cursor.peek(0, interner).or_abrupt()?.kind()
         {
-            FunctionBody::new(false, false, "arrow function").parse(cursor, interner)?
+            parse_function_body(
+                cursor,
+                interner,
+                FunctionBody::new(false, false, "arrow function"),
+                LazyKind::Arrow,
+                called_at_once,
+                checks,
+            )?
         } else {
             let expression = ExpressionBody::new(self.allow_in, false).parse(cursor, interner)?;
             let span = expression.span();

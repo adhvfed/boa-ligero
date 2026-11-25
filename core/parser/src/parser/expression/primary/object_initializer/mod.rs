@@ -20,7 +20,7 @@ use crate::{
         AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::{AssignmentExpression, identifiers::IdentifierReference},
         function::{FormalParameter, FormalParameters, FunctionBody, UniqueFormalParameters},
-        name_in_lexically_declared_names,
+        lazy::{BodyChecks, LazyKind, parse_function_body},
     },
     source::ReadChar,
 };
@@ -36,9 +36,7 @@ use boa_ast::{
         ClassElementName as ClassElementNameNode, FormalParameterList,
         FunctionBody as FunctionBodyAst, PrivateName,
     },
-    operations::{
-        ContainsSymbol, bound_names, contains, has_direct_super_new, lexically_declared_names,
-    },
+    operations::{ContainsSymbol, contains},
     property::{MethodDefinitionKind, PropertyName as PropertyNameNode},
 };
 use boa_interner::{Interner, Sym};
@@ -230,7 +228,7 @@ where
                     };
 
                     // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                    if has_direct_super_new(&params, &body) {
+                    if contains(&params, ContainsSymbol::SuperCall) {
                         return Err(Error::lex(LexError::Syntax(
                             "invalid super call usage".into(),
                             position,
@@ -258,7 +256,7 @@ where
                 };
 
                 // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                if has_direct_super_new(&params, &body) {
+                if contains(&params, ContainsSymbol::SuperCall) {
                     return Err(Error::lex(LexError::Syntax(
                         "invalid super call usage".into(),
                         position,
@@ -294,7 +292,7 @@ where
             };
 
             // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-            if has_direct_super_new(&params, &body) {
+            if contains(&params, ContainsSymbol::SuperCall) {
                 return Err(Error::lex(LexError::Syntax(
                     "invalid super call usage".into(),
                     position,
@@ -365,16 +363,19 @@ where
                     interner,
                 )?;
 
-                let body = FunctionBody::new(false, false, "get method definition")
-                    .parse(cursor, interner)?;
+                let checks =
+                    BodyChecks::default().no_super_call("invalid super call usage", Some(position));
+                let body = parse_function_body(
+                    cursor,
+                    interner,
+                    FunctionBody::new(false, false, "get method definition"),
+                    LazyKind::Declaration,
+                    false,
+                    &checks,
+                )?;
 
                 // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                if has_direct_super_new(&FormalParameterList::default(), &body) {
-                    return Err(Error::lex(LexError::Syntax(
-                        "invalid super call usage".into(),
-                        position,
-                    )));
-                }
+                checks.run(&body, cursor.saw_super(), interner)?;
 
                 Ok(PropertyDefinitionNode::MethodDefinition(
                     ObjectMethodDefinition::new(
@@ -415,8 +416,17 @@ where
                     interner,
                 )?;
 
-                let body = FunctionBody::new(false, false, "set method definition")
-                    .parse(cursor, interner)?;
+                let checks = BodyChecks::default()
+                    .parameter_names(&params, params_start_position)
+                    .no_super_call("invalid super call usage", Some(params_start_position));
+                let body = parse_function_body(
+                    cursor,
+                    interner,
+                    FunctionBody::new(false, false, "set method definition"),
+                    LazyKind::Declaration,
+                    false,
+                    &checks,
+                )?;
 
                 // Catch early error for BindingIdentifier.
                 if body.strict() && contains(&params, ContainsSymbol::EvalOrArguments) {
@@ -440,15 +450,10 @@ where
                 // It is a Syntax Error if any element of the BoundNames of PropertySetParameterList also
                 // occurs in the LexicallyDeclaredNames of FunctionBody.
                 // https://tc39.es/ecma262/#sec-method-definitions-static-semantics-early-errors
-                name_in_lexically_declared_names(
-                    &bound_names(&params),
-                    &lexically_declared_names(&body),
-                    params_start_position,
-                    interner,
-                )?;
+                checks.run(&body, cursor.saw_super(), interner)?;
 
                 // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                if has_direct_super_new(&params, &body) {
+                if contains(&params, ContainsSymbol::SuperCall) {
                     return Err(Error::lex(LexError::Syntax(
                         "invalid super call usage".into(),
                         params_start_position,
@@ -490,8 +495,17 @@ where
                     )));
                 }
 
-                let body =
-                    FunctionBody::new(false, false, "method definition").parse(cursor, interner)?;
+                let checks = BodyChecks::default()
+                    .parameter_names(&params, params_start_position)
+                    .no_super_call("invalid super call usage", Some(params_start_position));
+                let body = parse_function_body(
+                    cursor,
+                    interner,
+                    FunctionBody::new(false, false, "method definition"),
+                    LazyKind::Declaration,
+                    false,
+                    &checks,
+                )?;
 
                 // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                 // and IsSimpleParameterList of UniqueFormalParameters is false.
@@ -505,15 +519,10 @@ where
 
                 // It is a Syntax Error if any element of the BoundNames of FormalParameters also occurs in the
                 // LexicallyDeclaredNames of FunctionBody.
-                name_in_lexically_declared_names(
-                    &bound_names(&params),
-                    &lexically_declared_names(&body),
-                    params_start_position,
-                    interner,
-                )?;
+                checks.run(&body, cursor.saw_super(), interner)?;
 
                 // Early Error: It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                if has_direct_super_new(&params, &body) {
+                if contains(&params, ContainsSymbol::SuperCall) {
                     return Err(Error::lex(LexError::Syntax(
                         "invalid super call usage".into(),
                         params_start_position,
@@ -756,8 +765,17 @@ where
             )));
         }
 
-        let body = FunctionBody::new(true, false, "generator method definition")
-            .parse(cursor, interner)?;
+        let checks = BodyChecks::default()
+            .parameter_names(&params, params_start_position)
+            .no_super_call("invalid super call usage", None);
+        let body = parse_function_body(
+            cursor,
+            interner,
+            FunctionBody::new(true, false, "generator method definition"),
+            LazyKind::Declaration,
+            false,
+            &checks,
+        )?;
 
         let body_start = body.span().start();
 
@@ -772,15 +790,10 @@ where
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters also
         // occurs in the LexicallyDeclaredNames of GeneratorBody.
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         // Early Error: It is a Syntax Error if HasDirectSuper of AsyncMethod is true.
-        if has_direct_super_new(&params, &body) {
+        if contains(&params, ContainsSymbol::SuperCall) {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super call usage".into(),
                 body_start,
@@ -855,8 +868,17 @@ where
             )));
         }
 
-        let body = FunctionBody::new(true, true, "async generator method definition")
-            .parse(cursor, interner)?;
+        let checks = BodyChecks::default()
+            .parameter_names(&params, params_start_position)
+            .no_super_call("invalid super call usage", None);
+        let body = parse_function_body(
+            cursor,
+            interner,
+            FunctionBody::new(true, true, "async generator method definition"),
+            LazyKind::Declaration,
+            false,
+            &checks,
+        )?;
 
         let body_start = body.span().start();
 
@@ -871,15 +893,10 @@ where
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters
         // also occurs in the LexicallyDeclaredNames of AsyncGeneratorBody.
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         // Early Error: It is a Syntax Error if HasDirectSuper of AsyncMethod is true.
-        if has_direct_super_new(&params, &body) {
+        if contains(&params, ContainsSymbol::SuperCall) {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super call usage".into(),
                 body_start,
@@ -930,8 +947,17 @@ where
 
         let params = UniqueFormalParameters::new(false, true).parse(cursor, interner)?;
 
-        let body =
-            FunctionBody::new(true, true, "async method definition").parse(cursor, interner)?;
+        let checks = BodyChecks::default()
+            .parameter_names(&params, params_start_position)
+            .no_super_call("invalid super call usage", None);
+        let body = parse_function_body(
+            cursor,
+            interner,
+            FunctionBody::new(true, true, "async method definition"),
+            LazyKind::Declaration,
+            false,
+            &checks,
+        )?;
 
         let body_start = body.span().start();
 
@@ -946,15 +972,10 @@ where
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters
         // also occurs in the LexicallyDeclaredNames of AsyncFunctionBody.
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        checks.run(&body, cursor.saw_super(), interner)?;
 
         // Early Error: It is a Syntax Error if HasDirectSuper of AsyncMethod is true.
-        if has_direct_super_new(&params, &body) {
+        if contains(&params, ContainsSymbol::SuperCall) {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super call usage".into(),
                 body_start,

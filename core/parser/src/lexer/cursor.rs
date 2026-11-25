@@ -13,6 +13,9 @@ pub(super) struct Cursor<R> {
     strict: bool,
     peeked: [Option<u32>; 4],
     source_collector: SourceText,
+    /// The linear position of the first code unit of the input. It is not
+    /// zero when the input is a part of a larger source text.
+    linear_offset: usize,
     identifier_buffer: String,
 }
 
@@ -32,7 +35,25 @@ impl<R> Cursor<R> {
     /// Gets the current linear position of the cursor in the source code.
     #[inline]
     pub(super) fn linear_pos(&self) -> LinearPosition {
-        self.source_collector.cur_linear_position()
+        LinearPosition::new(self.linear_offset + self.source_collector.cur_linear_position().pos())
+    }
+
+    /// Starts the input at `start` of a larger source text, so that positions
+    /// and spans are the ones of the larger text.
+    ///
+    /// Must be called before anything is read.
+    pub(super) fn set_start(&mut self, start: PositionGroup) {
+        debug_assert_eq!(self.source_collector.cur_linear_position().pos(), 0);
+        self.pos = start.position();
+        self.linear_offset = start.linear_position().pos();
+    }
+
+    /// Returns the source text read so far between two linear positions.
+    pub(super) fn source_between(&self, start: LinearPosition, end: LinearPosition) -> &[u16] {
+        let text = self
+            .source_collector
+            .get_code_points_from_pos(LinearPosition::new(0));
+        &text[start.pos() - self.linear_offset..end.pos() - self.linear_offset]
     }
 
     pub(super) fn take_source(&mut self) -> SourceText {
@@ -87,6 +108,7 @@ impl<R: ReadChar> Cursor<R> {
                 0 => SourceText::default(),
                 len => SourceText::with_capacity(len),
             },
+            linear_offset: 0,
             identifier_buffer: String::new(),
             iter: inner,
         }

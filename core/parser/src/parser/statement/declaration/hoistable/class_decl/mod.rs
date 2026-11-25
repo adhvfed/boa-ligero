@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::parser::lazy::{BodyChecks, LazyKind, parse_function_body};
 use crate::{
     Error,
     lexer::{Error as LexError, TokenKind, token::ContainsEscapeSequence},
@@ -335,7 +336,7 @@ where
                         )));
                     }
                     if contains(m.parameters(), ContainsSymbol::SuperCall)
-                        || contains(m.body(), ContainsSymbol::SuperCall)
+                        || (!m.body().is_skipped() && contains(m.body(), ContainsSymbol::SuperCall))
                     {
                         return Err(Error::lex(LexError::Syntax(
                             "invalid super call usage".into(),
@@ -534,6 +535,13 @@ where
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let token = cursor.peek(0, interner).or_abrupt()?;
+
+        // `ClassBody` checks that a method has no `super(...)`, with the error
+        // at the start of the element. A skipped body is checked by the worker
+        // that parses it.
+        let checks = BodyChecks::default()
+            .no_super_call("invalid super call usage", Some(token.span().start()));
+
         let r#static = match token.kind() {
             TokenKind::Punctuator(Punctuator::Semicolon) => {
                 cursor.advance(interner);
@@ -886,8 +894,14 @@ where
                         cursor.set_strict(true);
                         let params =
                             UniqueFormalParameters::new(false, false).parse(cursor, interner)?;
-                        let body = FunctionBody::new(false, false, "method definition")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "method definition"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
 
                         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                         // and IsSimpleParameterList of UniqueFormalParameters is false.
@@ -937,8 +951,14 @@ where
 
                         let strict = cursor.strict();
                         cursor.set_strict(true);
-                        let body = FunctionBody::new(false, false, "class getter")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "class getter"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
                         cursor.set_strict(strict);
 
                         if r#static && name.literal().map(Identifier::sym) == Some(Sym::PROTOTYPE) {
@@ -989,8 +1009,14 @@ where
                         let params =
                             UniqueFormalParameters::new(false, false).parse(cursor, interner)?;
 
-                        let body = FunctionBody::new(false, false, "method definition")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "method definition"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
 
                         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                         // and IsSimpleParameterList of UniqueFormalParameters is false.
@@ -1030,8 +1056,14 @@ where
                         cursor.set_strict(true);
                         let params =
                             UniqueFormalParameters::new(false, false).parse(cursor, interner)?;
-                        let body = FunctionBody::new(false, false, "method definition")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "method definition"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
 
                         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                         // and IsSimpleParameterList of UniqueFormalParameters is false.
@@ -1117,8 +1149,14 @@ where
                         cursor.set_strict(true);
                         let params =
                             UniqueFormalParameters::new(false, false).parse(cursor, interner)?;
-                        let body = FunctionBody::new(false, false, "method definition")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "method definition"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
 
                         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                         // and IsSimpleParameterList of UniqueFormalParameters is false.
@@ -1208,8 +1246,14 @@ where
                         let params =
                             UniqueFormalParameters::new(false, false).parse(cursor, interner)?;
 
-                        let body = FunctionBody::new(false, false, "method definition")
-                            .parse(cursor, interner)?;
+                        let body = parse_function_body(
+                            cursor,
+                            interner,
+                            FunctionBody::new(false, false, "method definition"),
+                            LazyKind::Declaration,
+                            false,
+                            &checks,
+                        )?;
 
                         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                         // and IsSimpleParameterList of UniqueFormalParameters is false.

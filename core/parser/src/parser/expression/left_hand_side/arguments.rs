@@ -31,6 +31,7 @@ use boa_interner::Interner;
 pub(in crate::parser::expression) struct Arguments {
     allow_yield: AllowYield,
     allow_await: AllowAwait,
+    called_at_once: bool,
 }
 
 impl Arguments {
@@ -43,7 +44,19 @@ impl Arguments {
         Self {
             allow_yield: allow_yield.into(),
             allow_await: allow_await.into(),
+            called_at_once: false,
         }
+    }
+
+    /// Notes that the function expressions passed as arguments are probably
+    /// called at once, because the callee is a function expression too, as
+    /// in the factory of `(function (root, factory) {})(this, function () {})`.
+    pub(in crate::parser::expression) const fn called_at_once(
+        mut self,
+        called_at_once: bool,
+    ) -> Self {
+        self.called_at_once = called_at_once;
+        self
     }
 }
 
@@ -113,6 +126,12 @@ where
                     .into(),
                 );
             } else {
+                if self.called_at_once
+                    && let Some(token) = cursor.peek(0, interner)?
+                {
+                    let start = token.linear_span().start();
+                    cursor.set_called_at_once(start);
+                }
                 args.push(
                     AssignmentExpression::new(true, self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?,

@@ -460,6 +460,16 @@ impl FunctionStatementList {
     pub(in crate::parser) fn parse_full_input(&mut self, parse_full_input: bool) {
         self.parse_full_input = parse_full_input;
     }
+
+    /// Returns `true` if `yield` is an operator in the body.
+    pub(in crate::parser) const fn allow_yield(&self) -> bool {
+        self.allow_yield.0
+    }
+
+    /// Returns `true` if `await` is an operator in the body.
+    pub(in crate::parser) const fn allow_await(&self) -> bool {
+        self.allow_await.0
+    }
 }
 
 impl<R> TokenParser<R> for FunctionStatementList
