@@ -1741,10 +1741,7 @@ where
         /// The parser stores `x => expr` as a body of one `return expr;`. A
         /// block body of the same shape was already checked, and searching it
         /// again finds the same result.
-        fn visit_arrow_body<'ast>(
-            &mut self,
-            body: &'ast crate::function::FunctionBody,
-        ) -> ControlFlow<()> {
+        fn visit_arrow_body(&mut self, body: &FunctionBody) -> ControlFlow<()> {
             if let [StatementListItem::Statement(statement)] = body.statements()
                 && let Statement::Return(ret) = &**statement
                 && let Some(target) = ret.target()
@@ -1758,16 +1755,13 @@ where
     impl<'ast> Visitor<'ast> for ContainsInvalidObjectLiteral {
         type BreakTy = ();
 
-        fn visit_function_body(
-            &mut self,
-            _: &'ast crate::function::FunctionBody,
-        ) -> ControlFlow<Self::BreakTy> {
+        fn visit_function_body(&mut self, _: &'ast FunctionBody) -> ControlFlow<Self::BreakTy> {
             ControlFlow::Continue(())
         }
 
         fn visit_arrow_function(
             &mut self,
-            node: &'ast crate::function::ArrowFunction,
+            node: &'ast ArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
             self.visit_formal_parameter_list(node.parameters())?;
             self.visit_arrow_body(node.body())
@@ -1775,7 +1769,7 @@ where
 
         fn visit_async_arrow_function(
             &mut self,
-            node: &'ast crate::function::AsyncArrowFunction,
+            node: &'ast AsyncArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
             self.visit_formal_parameter_list(node.parameters())?;
             self.visit_arrow_body(node.body())
