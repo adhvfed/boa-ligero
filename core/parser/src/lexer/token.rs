@@ -124,7 +124,7 @@ impl From<BigInt> for Numeric {
 }
 
 /// Represents the type of Token and the data it has inside.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub enum TokenKind {
     /// A boolean literal, which is either `true` or `false`.
     BooleanLiteral((bool, ContainsEscapeSequence)),
@@ -179,6 +179,48 @@ pub enum TokenKind {
 
     /// Indicates a comment, the content isn't stored.
     Comment,
+}
+
+// The parser compares the current token with a constant kind at almost every
+// step. Comparing the variants first lets that comparison inline into one
+// check, while the derived implementation is a call.
+impl PartialEq for TokenKind {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return false;
+        }
+        match (self, other) {
+            (Self::Punctuator(a), Self::Punctuator(b)) => a == b,
+            (Self::Keyword(a), Self::Keyword(b)) => a == b,
+            (Self::IdentifierName(a), Self::IdentifierName(b)) => a == b,
+            (Self::EOF, Self::EOF)
+            | (Self::LineTerminator, Self::LineTerminator)
+            | (Self::Comment, Self::Comment) => true,
+            _ => self.literal_eq(other),
+        }
+    }
+}
+
+impl TokenKind {
+    /// Compares two token kinds of the same literal variant.
+    #[inline(never)]
+    fn literal_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::BooleanLiteral(a), Self::BooleanLiteral(b)) => a == b,
+            (Self::PrivateIdentifier(a), Self::PrivateIdentifier(b)) => a == b,
+            (Self::NullLiteral(a), Self::NullLiteral(b)) => a == b,
+            (Self::NumericLiteral(a), Self::NumericLiteral(b)) => a == b,
+            (Self::StringLiteral(a), Self::StringLiteral(b)) => a == b,
+            (Self::TemplateNoSubstitution(a), Self::TemplateNoSubstitution(b))
+            | (Self::TemplateMiddle(a), Self::TemplateMiddle(b)) => a == b,
+            (
+                Self::RegularExpressionLiteral(body_a, flags_a),
+                Self::RegularExpressionLiteral(body_b, flags_b),
+            ) => body_a == body_b && flags_a == flags_b,
+            _ => false,
+        }
+    }
 }
 
 impl From<bool> for TokenKind {
