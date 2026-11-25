@@ -580,23 +580,10 @@ where
             ));
         }
 
-        // It is a Syntax Error if ContainsDuplicateLabels of ModuleItemList with argument « » is true.
-        // It is a Syntax Error if ContainsUndefinedBreakTarget of ModuleItemList with argument « » is true.
-        // It is a Syntax Error if ContainsUndefinedContinueTarget of ModuleItemList with arguments « » and « » is true.
-        check_labels(&module).map_err(|error| {
-            Error::lex(LexError::Syntax(
-                error.message(interner).into(),
-                Position::new(1, 1),
-            ))
-        })?;
-
-        // It is a Syntax Error if AllPrivateIdentifiersValid of ModuleItemList with argument « » is false.
-        if cursor.saw_private_identifier() && !all_private_identifiers_valid(&module, Vec::new()) {
-            return Err(Error::general(
-                "invalid private identifier usage",
-                Position::new(1, 1),
-            ));
-        }
+        // The labels and the private identifiers of a ModuleItemList are
+        // checked by `ModuleItemList::parse`: the labels per item, since a
+        // label cannot reach into another item, and the private identifiers
+        // once for the whole list.
 
         let source = cursor.take_source();
         Ok((module, source))
