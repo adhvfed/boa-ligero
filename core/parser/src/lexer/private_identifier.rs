@@ -52,16 +52,20 @@ impl<R> Tokenizer<R> for PrivateIdentifier {
         match c {
             '\\' if cursor.peek_char()? == Some(0x0075 /* u */) => {
                 let (name, _) = Identifier::take_identifier_name(cursor, start_pos, c)?;
+                let sym = interner.get_or_intern(name.as_str());
+                cursor.return_identifier_buffer(name);
                 Ok(Token::new_by_position_group(
-                    TokenKind::PrivateIdentifier(interner.get_or_intern(name.as_str())),
+                    TokenKind::PrivateIdentifier(sym),
                     start_pos,
                     cursor.pos_group(),
                 ))
             }
             _ if Identifier::is_identifier_start(c as u32) => {
                 let (name, _) = Identifier::take_identifier_name(cursor, start_pos, c)?;
+                let sym = interner.get_or_intern(name.as_str());
+                cursor.return_identifier_buffer(name);
                 Ok(Token::new_by_position_group(
-                    TokenKind::PrivateIdentifier(interner.get_or_intern(name.as_str())),
+                    TokenKind::PrivateIdentifier(sym),
                     start_pos,
                     cursor.pos_group(),
                 ))

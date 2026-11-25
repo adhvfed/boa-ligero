@@ -143,6 +143,31 @@ pub trait ReadChar {
     ///
     /// Returns an error if the next input in the input is not a valid unicode code point.
     fn next_char(&mut self) -> io::Result<Option<u32>>;
+
+    /// Returns the input not yet read, if the input is a UTF-8 byte slice.
+    ///
+    /// The lexer scans runs of ASCII characters from it instead of decoding
+    /// one character at a time. Other inputs return `None`.
+    #[doc(hidden)]
+    fn remaining_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Skips `n` bytes of the input.
+    ///
+    /// Only called with a length of ASCII bytes taken from
+    /// [`ReadChar::remaining_bytes`].
+    #[doc(hidden)]
+    fn skip_bytes(&mut self, n: usize) {
+        let _ = n;
+    }
+
+    /// Returns an upper bound of the UTF-16 length of the input, or 0 if it is
+    /// not known.
+    #[doc(hidden)]
+    fn utf16_len_hint(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]

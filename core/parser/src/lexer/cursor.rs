@@ -13,6 +13,7 @@ pub(super) struct Cursor<R> {
     strict: bool,
     peeked: [Option<u32>; 4],
     source_collector: SourceText,
+    identifier_buffer: String,
 }
 
 impl<R> Cursor<R> {
@@ -78,13 +79,71 @@ impl<R: ReadChar> Cursor<R> {
     /// Creates a new Lexer cursor.
     pub(super) fn new(inner: R) -> Self {
         Self {
-            iter: inner,
             pos: Position::new(1, 1),
             strict: false,
             module: false,
             peeked: [None; 4],
-            source_collector: SourceText::default(),
+            source_collector: match inner.utf16_len_hint() {
+                0 => SourceText::default(),
+                len => SourceText::with_capacity(len),
+            },
+            identifier_buffer: String::new(),
+            iter: inner,
         }
+    }
+
+    /// Takes the buffer that holds the name of the identifier being lexed.
+    ///
+    /// Reusing one buffer saves an allocation per identifier. Give it back
+    /// with [`Self::return_identifier_buffer`].
+    pub(super) fn take_identifier_buffer(&mut self) -> String {
+        let mut buffer = std::mem::take(&mut self.identifier_buffer);
+        buffer.clear();
+        buffer
+    }
+
+    /// Gives back the buffer from [`Self::take_identifier_buffer`].
+    pub(super) fn return_identifier_buffer(&mut self, buffer: String) {
+        self.identifier_buffer = buffer;
+    }
+
+    /// Consumes the longest run of ASCII characters that satisfy `pred`, and
+    /// passes the run to `each`.
+    ///
+    /// This reads the input as bytes, which is much faster than one
+    /// [`Self::next_char`] per character. It consumes nothing if the input is
+    /// not a byte slice or a character is already peeked. `pred` must reject
+    /// line terminators, because the run only moves the column.
+    #[inline]
+    pub(super) fn take_ascii_run<P, F>(&mut self, pred: P, each: F)
+    where
+        P: Fn(u8) -> bool,
+        F: FnOnce(&[u8]),
+    {
+        if self.peeked[0].is_some() {
+            return;
+        }
+        let Some(bytes) = self.iter.remaining_bytes() else {
+            return;
+        };
+        let len = bytes
+            .iter()
+            .position(|&b| !(b.is_ascii() && pred(b)))
+            .unwrap_or(bytes.len());
+        if len == 0 {
+            return;
+        }
+        let run = &bytes[..len];
+        debug_assert!(
+            !run.contains(&b'\n') && !run.contains(&b'\r'),
+            "an ASCII run cannot contain a line terminator"
+        );
+        each(run);
+        self.source_collector.collect_ascii(run);
+        #[allow(clippy::cast_possible_truncation)]
+        let column = self.pos.column_number() + len as u32;
+        self.pos = Position::new(self.pos.line_number(), column);
+        self.iter.skip_bytes(len);
     }
 
     /// Peeks the next n bytes, the maximum number of peeked bytes is 4 (n <= 4).

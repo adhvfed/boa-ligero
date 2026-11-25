@@ -118,6 +118,10 @@ impl StringLiteral {
         let mut escape_sequence = EscapeSequence::empty();
 
         loop {
+            cursor.take_ascii_run(
+                |b| !matches!(b, b'\'' | b'"' | b'\\' | b'\n' | b'\r'),
+                |run| buf.extend(run.iter().map(|&b| u16::from(b))),
+            );
             let ch_start_pos = cursor.pos();
             let ch = cursor.next_char()?;
 

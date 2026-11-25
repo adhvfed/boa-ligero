@@ -106,6 +106,21 @@ impl ReadChar for UTF8SliceInput<'_> {
 
         Ok(Some(ch))
     }
+
+    #[inline]
+    fn remaining_bytes(&self) -> Option<&[u8]> {
+        Some(&self.input[self.index..])
+    }
+
+    #[inline]
+    fn skip_bytes(&mut self, n: usize) {
+        self.index += n;
+    }
+
+    fn utf16_len_hint(&self) -> usize {
+        // A UTF-8 character never has fewer bytes than UTF-16 code units.
+        self.input.len()
+    }
 }
 
 /// Mask of the value bits of a continuation byte.

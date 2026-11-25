@@ -62,6 +62,13 @@ impl SourceText {
         self.push(cu2);
     }
 
+    /// Collect a run of ASCII characters.
+    #[inline]
+    pub fn collect_ascii(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii(), "only ASCII bytes are single code units");
+        self.source_text.extend(bytes.iter().map(|&b| u16::from(b)));
+    }
+
     #[inline]
     fn push(&mut self, cp: u16) {
         self.source_text.push(cp);

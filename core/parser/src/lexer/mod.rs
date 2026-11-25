@@ -256,6 +256,8 @@ impl<R> Lexer<R> {
 
         // Ignore whitespace
         if is_whitespace(next_ch) {
+            self.cursor
+                .take_ascii_run(|b| b == b' ' || b == b'\t', |_| {});
             loop {
                 start = self.cursor.pos_group();
                 let Some(next) = self.cursor.next_char()? else {

@@ -66,6 +66,14 @@ impl Identifier {
     }
 }
 
+impl Identifier {
+    /// Checks if an ASCII character is an `IdentifierPartChar`.
+    #[inline]
+    const fn is_ascii_identifier_part(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'$' || byte == b'_'
+    }
+}
+
 impl<R> Tokenizer<R> for Identifier {
     fn lex(
         &mut self,
@@ -95,6 +103,7 @@ impl<R> Tokenizer<R> for Identifier {
                 ContainsEscapeSequence(contains_escaped_chars),
             )),
         };
+        cursor.return_identifier_buffer(identifier_name);
 
         Ok(Token::new_by_position_group(
             token_kind,
@@ -114,7 +123,7 @@ impl Identifier {
         R: ReadChar,
     {
         let mut contains_escaped_chars = false;
-        let mut identifier_name = String::with_capacity(16);
+        let mut identifier_name = cursor.take_identifier_buffer();
         if init == '\\' && cursor.next_if(0x75 /* u */)? {
             let ch = StringLiteral::take_unicode_escape_sequence(cursor, start_pos.position())?;
 
@@ -133,6 +142,10 @@ impl Identifier {
         }
 
         loop {
+            cursor.take_ascii_run(Self::is_ascii_identifier_part, |run| {
+                // The run is ASCII, so it is valid UTF-8.
+                identifier_name.push_str(std::str::from_utf8(run).unwrap_or_default());
+            });
             let ch = match cursor.peek_char()? {
                 Some(0x005C /* \ */) if cursor.peek_n(2)?[1] == Some(0x75) /* u */ => {
                     let pos = cursor.pos();
