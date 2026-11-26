@@ -1386,6 +1386,17 @@ fn function_declaration_instantiation(
         scope
     };
 
+    // `env` receives "arguments", the parameters and, without parameter
+    // expressions, the var names. Duplicates make this an upper bound.
+    let var_names_in_env = if has_parameter_expressions {
+        0
+    } else {
+        var_names.len()
+    };
+    env.reserve_bindings(
+        usize::from(arguments_object_needed) + parameter_names.len() + var_names_in_env,
+    );
+
     // 22. If argumentsObjectNeeded is true, then
     //
     // NOTE(HalidOdat): Has been moved up, so "arguments" gets registered as

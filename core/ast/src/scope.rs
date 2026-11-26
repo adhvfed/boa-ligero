@@ -107,7 +107,7 @@ impl Bindings {
         let list = &self.list;
         let hasher = |&position: &u32| list[position as usize].hash;
         if len == Self::LINEAR_SEARCH_LIMIT + 1 {
-            self.table.reserve(len, hasher);
+            self.table.reserve(list.capacity(), hasher);
             for (position, binding) in list.iter().enumerate() {
                 self.table
                     .insert_unique(binding.hash, position as u32, hasher);
@@ -330,6 +330,11 @@ impl Scope {
                 }
             }
         }
+    }
+
+    /// Reserves room for `additional` more bindings.
+    pub(crate) fn reserve_bindings(&self, additional: usize) {
+        self.inner.bindings.borrow_mut().list.reserve(additional);
     }
 
     /// Returns the number of bindings in this scope.
