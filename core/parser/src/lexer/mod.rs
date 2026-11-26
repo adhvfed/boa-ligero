@@ -278,6 +278,14 @@ impl<R> Lexer<R> {
             }
         }
 
+        if let Some(punctuator) = single_char_punctuator(next_ch) {
+            return Ok(Some(Token::new_by_position_group(
+                punctuator.into(),
+                start,
+                self.cursor.pos_group(),
+            )));
+        }
+
         if let Ok(c) = char::try_from(next_ch) {
             let token = match c {
                 '\r' | '\n' | '\u{2028}' | '\u{2029}' => Ok(Token::new_by_position_group(
@@ -287,16 +295,6 @@ impl<R> Lexer<R> {
                 )),
                 '"' | '\'' => StringLiteral::new(c).lex(&mut self.cursor, start, interner),
                 '`' => TemplateLiteral.lex(&mut self.cursor, start, interner),
-                ';' => Ok(Token::new_by_position_group(
-                    Punctuator::Semicolon.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                ':' => Ok(Token::new_by_position_group(
-                    Punctuator::Colon.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
                 '.' => {
                     if self
                         .cursor
@@ -309,41 +307,6 @@ impl<R> Lexer<R> {
                         SpreadLiteral::new().lex(&mut self.cursor, start, interner)
                     }
                 }
-                '(' => Ok(Token::new_by_position_group(
-                    Punctuator::OpenParen.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                ')' => Ok(Token::new_by_position_group(
-                    Punctuator::CloseParen.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                ',' => Ok(Token::new_by_position_group(
-                    Punctuator::Comma.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                '{' => Ok(Token::new_by_position_group(
-                    Punctuator::OpenBlock.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                '}' => Ok(Token::new_by_position_group(
-                    Punctuator::CloseBlock.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                '[' => Ok(Token::new_by_position_group(
-                    Punctuator::OpenBracket.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
-                ']' => Ok(Token::new_by_position_group(
-                    Punctuator::CloseBracket.into(),
-                    start,
-                    self.cursor.pos_group(),
-                )),
                 '#' => {
                     self.saw_private_identifier = true;
                     PrivateIdentifier::new().lex(&mut self.cursor, start, interner)
@@ -456,6 +419,27 @@ pub(crate) enum InputElement {
     RegExp,
     TemplateTail,
     HashbangOrRegExp,
+}
+
+/// Returns the punctuator that `ch` is on its own, if `ch` cannot start a
+/// longer token.
+///
+/// The parser sees these more than any other token, so they skip the
+/// general match on the first character.
+#[inline]
+const fn single_char_punctuator(ch: u32) -> Option<Punctuator> {
+    Some(match ch {
+        0x3B /* ; */ => Punctuator::Semicolon,
+        0x3A /* : */ => Punctuator::Colon,
+        0x28 /* ( */ => Punctuator::OpenParen,
+        0x29 /* ) */ => Punctuator::CloseParen,
+        0x2C /* , */ => Punctuator::Comma,
+        0x7B /* { */ => Punctuator::OpenBlock,
+        0x7D /* } */ => Punctuator::CloseBlock,
+        0x5B /* [ */ => Punctuator::OpenBracket,
+        0x5D /* ] */ => Punctuator::CloseBracket,
+        _ => return None,
+    })
 }
 
 /// Checks if a character is whitespace as per ECMAScript standards.

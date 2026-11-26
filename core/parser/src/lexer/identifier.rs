@@ -33,15 +33,22 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
+    #[inline]
     pub(super) fn is_identifier_start(ch: u32) -> bool {
-        const ID_START: CodePointSetDataBorrowed<'static> = CodePointSetData::new::<IdStart>();
         matches!(
             ch,
             0x0024 /* $ */
                 | 0x0041..=0x005A /* A-Z */
                 | 0x005F /* _ */
                 | 0x0061..=0x007A /* a-z */
-        ) || (ch > 0x007F && ID_START.contains32(ch))
+        ) || (ch > 0x007F && Self::is_non_ascii_identifier_start(ch))
+    }
+
+    /// Checks if a character above U+007F is `IdentifierStart`.
+    #[inline(never)]
+    fn is_non_ascii_identifier_start(ch: u32) -> bool {
+        const ID_START: CodePointSetDataBorrowed<'static> = CodePointSetData::new::<IdStart>();
+        ID_START.contains32(ch)
     }
 
     /// Checks if a character is `IdentifierPart` as per ECMAScript standards.
@@ -50,9 +57,8 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
+    #[inline]
     fn is_identifier_part(ch: u32) -> bool {
-        const ID_CONTINUE: CodePointSetDataBorrowed<'static> =
-            CodePointSetData::new::<IdContinue>();
         matches!(
             ch,
             0x0024 /* $ */
@@ -60,9 +66,15 @@ impl Identifier {
                 | 0x0041..=0x005A /* A-Z */
                 | 0x005F /* _ */
                 | 0x0061..=0x007A /* a-z */
-                | 0x200C /* <ZWNJ> */
-                | 0x200D /* <ZWJ> */
-        ) || (ch > 0x007F && ID_CONTINUE.contains32(ch))
+        ) || (ch > 0x007F && Self::is_non_ascii_identifier_part(ch))
+    }
+
+    /// Checks if a character above U+007F is `IdentifierPart`.
+    #[inline(never)]
+    fn is_non_ascii_identifier_part(ch: u32) -> bool {
+        const ID_CONTINUE: CodePointSetDataBorrowed<'static> =
+            CodePointSetData::new::<IdContinue>();
+        matches!(ch, 0x200C /* <ZWNJ> */ | 0x200D /* <ZWJ> */) || ID_CONTINUE.contains32(ch)
     }
 }
 
