@@ -169,8 +169,16 @@ impl Debug for Scope {
 }
 
 impl Default for Scope {
+    /// Returns an empty global scope.
+    ///
+    /// The parser gives every node that owns a scope this default, and the
+    /// scope analysis replaces it. All defaults of a thread therefore share one
+    /// scope, which nothing adds bindings to.
     fn default() -> Self {
-        Self::new_global()
+        thread_local! {
+            static EMPTY: Scope = Scope::new_global();
+        }
+        EMPTY.with(Clone::clone)
     }
 }
 
