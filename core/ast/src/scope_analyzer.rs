@@ -9,7 +9,10 @@ use crate::operations::annex_b_function_declarations_names;
 use crate::{
     Declaration, Module, Script, StatementListItem, ToJsString,
     declaration::{Binding, ExportDeclaration, LexicalDeclaration, VariableList},
-    expression::{Identifier, literal::ObjectMethodDefinition},
+    expression::{
+        Identifier, NewTarget, SuperCall, access::SuperPropertyAccess,
+        literal::ObjectMethodDefinition,
+    },
     function::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
         AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
@@ -27,7 +30,7 @@ use crate::{
         Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With,
         iteration::{ForLoopInitializer, IterableLoopInitializer},
     },
-    visitor::{NodeRef, NodeRefMut, VisitorMut},
+    visitor::{NodeRef, NodeRefMut, VisitWith, VisitorMut},
 };
 use boa_interner::{Interner, Sym};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -603,6 +606,28 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if self.in_arrow {
             self.this_scope.escape_this();
         }
+        ControlFlow::Continue(())
+    }
+
+    // A function that refers to `super` or `new.target` needs its function
+    // environment. The scope index pass reads this mark instead of searching
+    // the function body.
+
+    fn visit_super_property_access_mut(
+        &mut self,
+        node: &'ast mut SuperPropertyAccess,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.this_scope.mark_super_or_new_target_used();
+        node.visit_with_mut(self)
+    }
+
+    fn visit_super_call_mut(&mut self, node: &'ast mut SuperCall) -> ControlFlow<Self::BreakTy> {
+        self.this_scope.mark_super_or_new_target_used();
+        node.visit_with_mut(self)
+    }
+
+    fn visit_new_target_mut(&mut self, _node: &'ast mut NewTarget) -> ControlFlow<Self::BreakTy> {
+        self.this_scope.mark_super_or_new_target_used();
         ControlFlow::Continue(())
     }
 
@@ -1731,10 +1756,7 @@ impl ScopeIndexVisitor {
         } else if !arrow {
             assert!(scopes.function_scope().is_function());
             scopes.requires_function_scope = scopes.function_scope().escaped_this()
-                || contains(parameters, ContainsSymbol::Super)
-                || contains(body, ContainsSymbol::Super)
-                || contains(parameters, ContainsSymbol::NewTarget)
-                || contains(body, ContainsSymbol::NewTarget);
+                || scopes.function_scope().super_or_new_target_used();
             self.index += u32::from(scopes.requires_function_scope);
         }
 

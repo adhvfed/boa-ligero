@@ -114,6 +114,9 @@ pub(crate) struct Inner {
     function: bool,
     // Has the `this` been accessed/escaped outside the function environment boundary.
     this_escaped: Cell<bool>,
+    // Does the code of this function refer to `super` or `new.target`, directly or
+    // from a nested arrow function.
+    super_or_new_target_used: Cell<bool>,
 
     context: Rc<ScopeContext>,
 }
@@ -131,6 +134,7 @@ impl Scope {
                 binding_map: RefCell::default(),
                 function: true,
                 this_escaped: Cell::new(false),
+                super_or_new_target_used: Cell::new(false),
                 context: Rc::default(),
             }),
         }
@@ -147,6 +151,7 @@ impl Scope {
                 binding_map: RefCell::default(),
                 function,
                 this_escaped: Cell::new(false),
+                super_or_new_target_used: Cell::new(false),
                 context: parent.inner.context.clone(),
                 outer: Some(parent),
             }),
@@ -175,6 +180,14 @@ impl Scope {
     #[must_use]
     pub fn escaped_this(&self) -> bool {
         self.inner.this_escaped.get()
+    }
+
+    /// Does the code of this function refer to `super` or `new.target`.
+    ///
+    /// Nested arrow functions count, other nested functions do not.
+    #[must_use]
+    pub(crate) fn super_or_new_target_used(&self) -> bool {
+        self.inner.super_or_new_target_used.get()
     }
 
     /// Check if the scope has a lexical binding with the given name.
@@ -355,6 +368,12 @@ impl Scope {
     pub(crate) fn escape_this(&self) {
         debug_assert!(self.is_function());
         self.inner.this_escaped.set(true);
+    }
+
+    /// Marks that the code of this function refers to `super` or `new.target`.
+    pub(crate) fn mark_super_or_new_target_used(&self) {
+        debug_assert!(self.is_function());
+        self.inner.super_or_new_target_used.set(true);
     }
 
     /// Creates a mutable binding.

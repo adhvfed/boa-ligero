@@ -861,3 +861,93 @@ fn cover_initialized_name_as_assignment_target() {
         );
     }
 }
+
+/// Parses `js` and returns whether its first statement, a function declaration,
+/// keeps its function scope after scope analysis.
+fn function_declaration_requires_function_scope(js: &str) -> bool {
+    let script = Parser::new(Source::from_bytes(js))
+        .parse_script(&Scope::new_global(), &mut Interner::default())
+        .expect("failed to parse");
+    let Some(StatementListItem::Declaration(declaration)) = script.statements().first() else {
+        panic!("{js}: the first statement is not a declaration");
+    };
+    let Declaration::FunctionDeclaration(function) = declaration.as_ref() else {
+        panic!("{js}: the first statement is not a function declaration");
+    };
+    function.scopes().requires_function_scope()
+}
+
+/// Parses `js` and returns whether the method `m` of the object literal in its
+/// first statement, `var o = { m() {...} }`, keeps its function scope.
+fn object_method_requires_function_scope(js: &str) -> bool {
+    let script = Parser::new(Source::from_bytes(js))
+        .parse_script(&Scope::new_global(), &mut Interner::default())
+        .expect("failed to parse");
+    let Some(StatementListItem::Statement(statement)) = script.statements().first() else {
+        panic!("{js}: the first statement is not a statement");
+    };
+    let Statement::Var(VarDeclaration(list)) = statement.as_ref() else {
+        panic!("{js}: the first statement is not a `var` declaration");
+    };
+    let Some(Expression::ObjectLiteral(object)) = list.as_ref()[0].init() else {
+        panic!("{js}: the variable is not initialized with an object literal");
+    };
+    let Some(PropertyDefinition::MethodDefinition(method)) = object.properties().first() else {
+        panic!("{js}: the first property is not a method");
+    };
+    method.scopes().requires_function_scope()
+}
+
+/// A function that uses `new.target`, itself or from an arrow function, needs its
+/// function scope even when all its bindings are local.
+#[test]
+fn new_target_requires_function_scope() {
+    for js in [
+        "function f() { return new.target; }",
+        "function f(a = new.target) { return a; }",
+        "function f() { return () => new.target; }",
+        "function f(a = () => new.target) { return a; }",
+        "function f() { return () => () => new.target; }",
+        "function f() { return class extends new.target {}; }",
+        "function f() { return { [new.target]: 1 }; }",
+        "function f() { return class { [new.target] = 1; }; }",
+    ] {
+        assert!(function_declaration_requires_function_scope(js), "{js}");
+    }
+    for js in [
+        "function f() { return 1; }",
+        "function f() { return function () { return new.target; }; }",
+        "function f() { function g() { return new.target; } return g; }",
+        "function f() { return { m() { return new.target; } }; }",
+        "function f() { return class { x = new.target; }; }",
+        "function f() { return class { static { new.target; } }; }",
+        "function f() { return class { constructor() { new.target; } }; }",
+    ] {
+        assert!(!function_declaration_requires_function_scope(js), "{js}");
+    }
+}
+
+/// A method that uses `super`, itself or from an arrow function, needs its
+/// function scope even when all its bindings are local.
+#[test]
+fn super_requires_function_scope() {
+    for js in [
+        "var o = { m() { return super.x; } };",
+        "var o = { m(a = super.x) { return a; } };",
+        "var o = { m() { return () => super.x; } };",
+        "var o = { m() { return { [super.k]: 1 }; } };",
+        "var o = { m() { return class extends super.base {}; } };",
+        "var o = { m() { return class { [super.k]() {} }; } };",
+    ] {
+        assert!(object_method_requires_function_scope(js), "{js}");
+    }
+    for js in [
+        "var o = { m() { return 1; } };",
+        "var o = { m() { return { n() { return super.y; } }; } };",
+        "var o = { m() { return class { x = super.z; }; } };",
+        "var o = { m() { return class { #p = super.z; }; } };",
+        "var o = { m() { return class { static { super.z; } }; } };",
+    ] {
+        assert!(!object_method_requires_function_scope(js), "{js}");
+    }
+}
