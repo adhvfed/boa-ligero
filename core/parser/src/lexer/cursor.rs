@@ -14,6 +14,7 @@ pub(super) struct Cursor<R> {
     peeked: [Option<u32>; 4],
     source_collector: SourceText,
     identifier_buffer: String,
+    string_buffer: Vec<u16>,
 }
 
 impl<R> Cursor<R> {
@@ -88,6 +89,7 @@ impl<R: ReadChar> Cursor<R> {
                 len => SourceText::with_capacity(len),
             },
             identifier_buffer: String::new(),
+            string_buffer: Vec::new(),
             iter: inner,
         }
     }
@@ -105,6 +107,22 @@ impl<R: ReadChar> Cursor<R> {
     /// Gives back the buffer from [`Self::take_identifier_buffer`].
     pub(super) fn return_identifier_buffer(&mut self, buffer: String) {
         self.identifier_buffer = buffer;
+    }
+
+    /// Takes the buffer that holds the value of the string literal being
+    /// lexed.
+    ///
+    /// Reusing one buffer saves an allocation per string literal. Give it
+    /// back with [`Self::return_string_buffer`].
+    pub(super) fn take_string_buffer(&mut self) -> Vec<u16> {
+        let mut buffer = std::mem::take(&mut self.string_buffer);
+        buffer.clear();
+        buffer
+    }
+
+    /// Gives back the buffer from [`Self::take_string_buffer`].
+    pub(super) fn return_string_buffer(&mut self, buffer: Vec<u16>) {
+        self.string_buffer = buffer;
     }
 
     /// Consumes the longest run of ASCII characters that satisfy `pred`, and

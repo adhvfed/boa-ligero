@@ -83,8 +83,11 @@ impl<R> Tokenizer<R> for StringLiteral {
             cursor.strict(),
         )?;
 
+        let sym = interner.get_or_intern(&lit[..]);
+        cursor.return_string_buffer(lit);
+
         Ok(Token::new(
-            TokenKind::string_literal(interner.get_or_intern(&lit[..]), escape_sequence),
+            TokenKind::string_literal(sym, escape_sequence),
             span,
             LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
         ))
@@ -114,7 +117,7 @@ impl StringLiteral {
     where
         R: ReadChar,
     {
-        let mut buf = Vec::new();
+        let mut buf = cursor.take_string_buffer();
         let mut escape_sequence = EscapeSequence::empty();
 
         loop {
