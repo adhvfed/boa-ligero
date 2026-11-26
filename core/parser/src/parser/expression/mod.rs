@@ -200,10 +200,23 @@ where
         let current_node =
             BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                 .parse(cursor, interner)?;
-        let FormalParameterListOrExpression::Expression(mut current_node) = current_node else {
+        let FormalParameterListOrExpression::Expression(current_node) = current_node else {
             return Ok(current_node);
         };
+        self.parse_rest(current_node, cursor, interner)
+            .map(Into::into)
+    }
+}
 
+impl ShortCircuitExpression {
+    /// Parses the `&&`, `||` and `??` operators that follow `current_node`,
+    /// the first operand of the expression.
+    fn parse_rest<R: ReadChar>(
+        self,
+        mut current_node: ast::Expression,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<ast::Expression> {
         let mut previous = self.previous;
 
         while let Some(tok) = cursor.peek(0, interner)? {
@@ -271,7 +284,7 @@ where
                 _ => break,
             }
         }
-        Ok(current_node.into())
+        Ok(current_node)
     }
 }
 
@@ -334,6 +347,81 @@ fn binary_operator(kind: &TokenKind, allow_in: AllowIn) -> Option<(u8, BinaryOp)
     Some((precedence, op.expect("Could not get binary operation.")))
 }
 
+/// Returns `true` if a token of this kind may continue an expression from
+/// `||` down to `*`, `/` and `%` after its first operand.
+///
+/// It may return `true` for a token that the parsers then reject, but never
+/// `false` for a token that they would read.
+fn may_continue_short_circuit(kind: &TokenKind) -> bool {
+    match *kind {
+        TokenKind::Punctuator(op) => matches!(
+            op,
+            Punctuator::BoolAnd
+                | Punctuator::BoolOr
+                | Punctuator::Coalesce
+                | Punctuator::Or
+                | Punctuator::Xor
+                | Punctuator::And
+                | Punctuator::Eq
+                | Punctuator::NotEq
+                | Punctuator::StrictEq
+                | Punctuator::StrictNotEq
+                | Punctuator::LessThan
+                | Punctuator::GreaterThan
+                | Punctuator::LessThanOrEq
+                | Punctuator::GreaterThanOrEq
+                | Punctuator::LeftSh
+                | Punctuator::RightSh
+                | Punctuator::URightSh
+                | Punctuator::Add
+                | Punctuator::Sub
+                | Punctuator::Mul
+                | Punctuator::Div
+                | Punctuator::Mod
+        ),
+        TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, _)) => true,
+        _ => false,
+    }
+}
+
+impl ShortCircuitExpression {
+    /// Parses a `ShortCircuitExpression` the same way as [`TokenParser::parse`].
+    ///
+    /// Most operands are not followed by a binary or logical operator. For
+    /// those, this parses the operand and returns it without entering the
+    /// loops of [`BitwiseORExpression`] and of this parser.
+    fn parse_operand_first<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<FormalParameterListOrExpression> {
+        // `#x in y` is only parsed by `BitwiseORExpression`.
+        if self.allow_in.0
+            && cursor
+                .peek(0, interner)?
+                .is_some_and(|tok| matches!(tok.kind(), TokenKind::PrivateIdentifier(_)))
+        {
+            return self.parse(cursor, interner);
+        }
+
+        cursor.set_goal(InputElement::Div);
+        let operand = ExponentiationExpression::new(self.allow_yield, self.allow_await)
+            .parse(cursor, interner)?;
+        let FormalParameterListOrExpression::Expression(operand) = operand else {
+            return Ok(operand);
+        };
+        if !cursor
+            .peek(0, interner)?
+            .is_some_and(|tok| may_continue_short_circuit(tok.kind()))
+        {
+            return Ok(operand.into());
+        }
+        let lhs = BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
+            .parse_rest(BITWISE_OR, MULTIPLICATIVE, operand, cursor, interner)?;
+        self.parse_rest(lhs, cursor, interner).map(Into::into)
+    }
+}
+
 impl BitwiseORExpression {
     /// Creates a new `BitwiseORExpression` parser.
     pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
@@ -371,7 +459,7 @@ impl BitwiseORExpression {
             None
         };
 
-        let mut lhs = if let Some(private_in) = private_in {
+        let lhs = if let Some(private_in) = private_in {
             // `#x in y` is a whole relational expression. No relational
             // operator may follow it.
             max_precedence = RELATIONAL - 1;
@@ -390,6 +478,20 @@ impl BitwiseORExpression {
             lhs
         };
 
+        self.parse_rest(min_precedence, max_precedence, lhs, cursor, interner)
+            .map(Into::into)
+    }
+
+    /// Parses the operators of precedence `min_precedence` to `max_precedence`
+    /// that follow `lhs`, the first operand of the expression.
+    fn parse_rest<R: ReadChar>(
+        self,
+        min_precedence: u8,
+        mut max_precedence: u8,
+        mut lhs: ast::Expression,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<ast::Expression> {
         while let Some(tok) = cursor.peek(0, interner)? {
             if let TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true)) = tok.kind() {
                 // Only a relational expression reads `in` and `instanceof`.
@@ -415,7 +517,7 @@ impl BitwiseORExpression {
             max_precedence = precedence;
         }
 
-        Ok(lhs.into())
+        Ok(lhs)
     }
 
     /// Parses `#x in y` if the next two tokens are `#x` and `in`.
