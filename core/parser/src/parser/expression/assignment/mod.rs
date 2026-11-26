@@ -183,9 +183,8 @@ where
 
             cursor.set_goal(InputElement::Div);
 
-            let peek_token = cursor.peek(0, interner).or_abrupt()?;
-            let position = peek_token.span().start();
-            let start_linear_span = peek_token.linear_span();
+            let (start_linear_span, first_span) = first_spans;
+            let position = first_span.start();
             let lhs = ConditionalExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                 .parse(cursor, interner)?;
 
@@ -279,9 +278,12 @@ where
             }
 
             // Review if we are trying to assign to an invalid left hand side expression.
-            if let Some(tok) = cursor.peek(0, interner)?.cloned() {
-                match tok.kind() {
-                    TokenKind::Punctuator(Punctuator::Assign) => {
+            if let Some(tok) = cursor.peek(0, interner)?
+                && let TokenKind::Punctuator(punctuator) = *tok.kind()
+            {
+                let token_start = tok.span().start();
+                match punctuator {
+                    Punctuator::Assign => {
                         cursor.advance(interner);
                         cursor.set_goal(InputElement::RegExp);
 
@@ -300,11 +302,11 @@ where
                         } else {
                             return Err(Error::lex(LexError::Syntax(
                                 "Invalid left-hand side in assignment".into(),
-                                tok.span().start(),
+                                token_start,
                             )));
                         }
                     }
-                    TokenKind::Punctuator(p) if p.as_assign_op().is_some() => {
+                    p if p.as_assign_op().is_some() => {
                         cursor.advance(interner);
                         if let Some(target) =
                             AssignTarget::from_expression_simple(&lhs, cursor.strict())
@@ -320,7 +322,7 @@ where
                             {
                                 return Err(Error::lex(LexError::Syntax(
                                     "Invalid left-hand side in assignment".into(),
-                                    tok.span().start(),
+                                    token_start,
                                 )));
                             }
 
@@ -336,7 +338,7 @@ where
                         } else {
                             return Err(Error::lex(LexError::Syntax(
                                 "Invalid left-hand side in assignment".into(),
-                                tok.span().start(),
+                                token_start,
                             )));
                         }
                     }

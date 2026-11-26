@@ -120,7 +120,7 @@ where
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let mut lhs = self.call;
 
-        while let Some(token) = cursor.peek(0, interner)?.cloned() {
+        while let Some(token) = cursor.peek(0, interner)? {
             match token.kind() {
                 TokenKind::Punctuator(Punctuator::OpenParen) => {
                     let (args, args_span, trailing_comma) =
