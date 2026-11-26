@@ -40,6 +40,11 @@ pub(super) struct Cursor<R> {
 
     /// Tracks if the parser has built a `CoverInitializedName` such as `{ a = 1 }`.
     saw_cover_initialized_name: bool,
+
+    /// The arguments of the argument lists being parsed, the innermost list
+    /// last. Each list moves its arguments into a slice of the exact length
+    /// when it ends.
+    arguments: Vec<boa_ast::Expression>,
 }
 
 impl<R> Cursor<R>
@@ -55,6 +60,7 @@ where
             identifier: 0,
             tagged_templates_count: 0,
             saw_cover_initialized_name: false,
+            arguments: Vec::new(),
         }
     }
 
@@ -156,6 +162,11 @@ where
     /// Records that the parser has built a `CoverInitializedName`.
     pub(super) fn set_saw_cover_initialized_name(&mut self) {
         self.saw_cover_initialized_name = true;
+    }
+
+    /// Returns the arguments of the argument lists being parsed.
+    pub(super) fn arguments(&mut self) -> &mut Vec<boa_ast::Expression> {
+        &mut self.arguments
     }
 
     /// Gets the current strict mode for the cursor.

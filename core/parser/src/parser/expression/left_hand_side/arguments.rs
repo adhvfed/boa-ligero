@@ -54,15 +54,38 @@ where
     type Output = (Box<[Expression]>, Span, bool);
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let first = cursor.arguments().len();
+        match self.parse_into_buffer(first, cursor, interner) {
+            Ok((span, trailing_comma)) => {
+                let args = cursor.arguments().drain(first..).collect();
+                Ok((args, span, trailing_comma))
+            }
+            Err(err) => {
+                cursor.arguments().truncate(first);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Arguments {
+    /// Parses the arguments and pushes them to [`Cursor::arguments`]. The
+    /// `first` arguments already there belong to the enclosing lists.
+    fn parse_into_buffer<R: ReadChar>(
+        self,
+        first: usize,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<(Span, bool)> {
         let start = cursor
             .expect(Punctuator::OpenParen, "arguments", interner)?
             .span()
             .start();
 
-        let mut args = Vec::new();
         let mut trailing_comma = false;
         let end = loop {
             cursor.set_goal(InputElement::RegExp);
+            let has_arguments = cursor.arguments().len() != first;
             let next_token = cursor.peek(0, interner).or_abrupt()?;
 
             match next_token.kind() {
@@ -74,7 +97,7 @@ where
                 TokenKind::Punctuator(Punctuator::Comma) => {
                     let next_token = cursor.next(interner)?.expect(", token vanished"); // Consume the token.
 
-                    if args.is_empty() {
+                    if !has_arguments {
                         return Err(Error::expected(
                             [String::from("expression")],
                             next_token.to_string(interner),
@@ -89,7 +112,7 @@ where
                     }
                 }
                 _ => {
-                    if !args.is_empty() {
+                    if has_arguments {
                         return Err(Error::expected(
                             [",".to_owned(), ")".to_owned()],
                             next_token.to_string(interner),
@@ -105,7 +128,7 @@ where
                     .parse(cursor, interner)?;
                 let target_span_end = target.span().end();
 
-                args.push(
+                cursor.arguments().push(
                     Spread::new(
                         target,
                         Span::new(spread_token.span().start(), target_span_end),
@@ -113,17 +136,12 @@ where
                     .into(),
                 );
             } else {
-                args.push(
-                    AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                        .parse(cursor, interner)?,
-                );
+                let arg = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+                    .parse(cursor, interner)?;
+                cursor.arguments().push(arg);
             }
         };
         cursor.set_goal(InputElement::Div);
-        Ok((
-            args.into_boxed_slice(),
-            Span::new(start, end),
-            trailing_comma,
-        ))
+        Ok((Span::new(start, end), trailing_comma))
     }
 }
