@@ -180,10 +180,21 @@ impl Default for Scope {
     /// scope analysis replaces it. All defaults of a thread therefore share one
     /// scope, which nothing adds bindings to.
     fn default() -> Self {
-        thread_local! {
-            static EMPTY: Scope = Scope::new_global();
-        }
-        EMPTY.with(Clone::clone)
+        SHARED_EMPTY.with(Clone::clone)
+    }
+}
+
+thread_local! {
+    /// The scope that [`Scope::default`] returns on this thread.
+    static SHARED_EMPTY: Scope = Scope::new_global();
+}
+
+impl Scope {
+    /// Returns `true` if this is the empty scope that every default shares.
+    /// Adding a binding to it would add the binding to every scope that is
+    /// still a default, so the methods that add bindings check this.
+    fn is_shared_empty(&self) -> bool {
+        SHARED_EMPTY.with(|empty| Rc::ptr_eq(&self.inner, &empty.inner))
     }
 }
 
@@ -334,6 +345,10 @@ impl Scope {
 
     /// Reserves room for `additional` more bindings.
     pub(crate) fn reserve_bindings(&self, additional: usize) {
+        debug_assert!(
+            !self.is_shared_empty(),
+            "a binding was added to the shared empty scope"
+        );
         self.inner.bindings.borrow_mut().list.reserve(additional);
     }
 
@@ -495,6 +510,10 @@ impl Scope {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn create_mutable_binding(&self, name: JsString, function_scope: bool) -> BindingLocator {
+        debug_assert!(
+            !self.is_shared_empty(),
+            "a binding was added to the shared empty scope"
+        );
         let hash = name_hash(&name);
         let mut bindings = self.inner.bindings.borrow_mut();
         let binding_index = if let Some(binding) = bindings.get(&name, hash) {
@@ -524,6 +543,10 @@ impl Scope {
     /// Crate an immutable binding.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn create_immutable_binding(&self, name: JsString, strict: bool) {
+        debug_assert!(
+            !self.is_shared_empty(),
+            "a binding was added to the shared empty scope"
+        );
         let hash = name_hash(&name);
         let mut bindings = self.inner.bindings.borrow_mut();
         if bindings.position(&name, hash).is_some() {
