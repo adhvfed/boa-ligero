@@ -151,138 +151,134 @@ where
 
         cursor.set_goal(InputElement::TemplateTail);
 
-        let mut lhs: FormalParameterListOrExpression =
-            if let Some(start) = is_keyword_call(Keyword::Super, cursor, interner)? {
-                cursor.advance(interner);
-                let (args, args_span, _) =
-                    Arguments::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
-                SuperCall::new(args, Span::new(start, args_span.end())).into()
-            } else if let Some(start) = is_keyword_call(Keyword::Import, cursor, interner)? {
-                // Plain `import(...)` call
-                cursor.advance(interner);
-                // `(`
-                cursor.advance(interner);
+        // Only `super(...)`, `import(...)`, `import.defer(...)` and
+        // `import.source(...)` start differently from a member expression.
+        let starts_with_super_or_import = cursor.peek(0, interner)?.is_some_and(|tok| {
+            matches!(
+                tok.kind(),
+                TokenKind::Keyword((Keyword::Super | Keyword::Import, _))
+            )
+        });
 
-                let specifier = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?;
+        let mut lhs: FormalParameterListOrExpression = if !starts_with_super_or_import {
+            self.parse_member_or_call(cursor, interner)?
+        } else if let Some(start) = is_keyword_call(Keyword::Super, cursor, interner)? {
+            cursor.advance(interner);
+            let (args, args_span, _) =
+                Arguments::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+            SuperCall::new(args, Span::new(start, args_span.end())).into()
+        } else if let Some(start) = is_keyword_call(Keyword::Import, cursor, interner)? {
+            // Plain `import(...)` call
+            cursor.advance(interner);
+            // `(`
+            cursor.advance(interner);
 
-                let options =
-                    if cursor
-                        .next_if(TokenKind::Punctuator(Punctuator::Comma), interner)?
-                        .is_some()
-                    {
-                        if cursor.peek(0, interner)?.is_some_and(|t| {
-                            t.kind() == &TokenKind::Punctuator(Punctuator::CloseParen)
-                        }) {
-                            None
-                        } else {
-                            let opts =
-                                AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                                    .parse(cursor, interner)?;
-                            if cursor.peek(0, interner)?.is_some_and(|t| {
-                                t.kind() == &TokenKind::Punctuator(Punctuator::Comma)
-                            }) {
-                                cursor.advance(interner);
-                            }
-                            Some(opts)
-                        }
-                    } else {
-                        None
-                    };
+            let specifier = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+                .parse(cursor, interner)?;
 
-                let end = cursor
-                    .expect(
-                        TokenKind::Punctuator(Punctuator::CloseParen),
-                        "import call",
-                        interner,
-                    )?
-                    .span()
-                    .end();
-
-                CallExpressionTail::new(
-                    self.allow_yield,
-                    self.allow_await,
-                    ImportCall::new(
-                        specifier,
-                        options,
-                        ImportPhase::Evaluation,
-                        Span::new(start, end),
-                    )
-                    .into(),
-                )
-                .parse(cursor, interner)?
-                .into()
-            } else if let Some((start, phase)) = is_import_phase_call(cursor, interner)? {
-                // `import.defer(...)` or `import.source(...)` call
-                // Consume `import`
-                cursor.advance(interner);
-                // Consume `.`
-                cursor.advance(interner);
-                // Consume `defer` or `source`
-                cursor.advance(interner);
-                // Consume `(`
-                cursor.advance(interner);
-
-                let specifier = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?;
-
-                let options =
-                    if cursor
-                        .next_if(TokenKind::Punctuator(Punctuator::Comma), interner)?
-                        .is_some()
-                    {
-                        if cursor.peek(0, interner)?.is_some_and(|t| {
-                            t.kind() == &TokenKind::Punctuator(Punctuator::CloseParen)
-                        }) {
-                            None
-                        } else {
-                            let opts =
-                                AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                                    .parse(cursor, interner)?;
-                            if cursor.peek(0, interner)?.is_some_and(|t| {
-                                t.kind() == &TokenKind::Punctuator(Punctuator::Comma)
-                            }) {
-                                cursor.advance(interner);
-                            }
-                            Some(opts)
-                        }
-                    } else {
-                        None
-                    };
-
-                let end = cursor
-                    .expect(
-                        TokenKind::Punctuator(Punctuator::CloseParen),
-                        "import call",
-                        interner,
-                    )?
-                    .span()
-                    .end();
-
-                CallExpressionTail::new(
-                    self.allow_yield,
-                    self.allow_await,
-                    ImportCall::new(specifier, options, phase, Span::new(start, end)).into(),
-                )
-                .parse(cursor, interner)?
-                .into()
-            } else {
-                let member = MemberExpression::new(self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?;
-                if let Some(tok) = cursor.peek(0, interner)?
-                    && tok.kind() == &TokenKind::Punctuator(Punctuator::OpenParen)
+            let options = if cursor
+                .next_if(TokenKind::Punctuator(Punctuator::Comma), interner)?
+                .is_some()
+            {
+                if cursor
+                    .peek(0, interner)?
+                    .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::CloseParen))
                 {
-                    CallExpression::new(
-                        self.allow_yield,
-                        self.allow_await,
-                        member.try_into_expression()?,
-                    )
-                    .parse(cursor, interner)?
-                    .into()
+                    None
                 } else {
-                    member
+                    let opts = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+                        .parse(cursor, interner)?;
+                    if cursor
+                        .peek(0, interner)?
+                        .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::Comma))
+                    {
+                        cursor.advance(interner);
+                    }
+                    Some(opts)
                 }
+            } else {
+                None
             };
+
+            let end = cursor
+                .expect(
+                    TokenKind::Punctuator(Punctuator::CloseParen),
+                    "import call",
+                    interner,
+                )?
+                .span()
+                .end();
+
+            CallExpressionTail::new(
+                self.allow_yield,
+                self.allow_await,
+                ImportCall::new(
+                    specifier,
+                    options,
+                    ImportPhase::Evaluation,
+                    Span::new(start, end),
+                )
+                .into(),
+            )
+            .parse(cursor, interner)?
+            .into()
+        } else if let Some((start, phase)) = is_import_phase_call(cursor, interner)? {
+            // `import.defer(...)` or `import.source(...)` call
+            // Consume `import`
+            cursor.advance(interner);
+            // Consume `.`
+            cursor.advance(interner);
+            // Consume `defer` or `source`
+            cursor.advance(interner);
+            // Consume `(`
+            cursor.advance(interner);
+
+            let specifier = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+                .parse(cursor, interner)?;
+
+            let options = if cursor
+                .next_if(TokenKind::Punctuator(Punctuator::Comma), interner)?
+                .is_some()
+            {
+                if cursor
+                    .peek(0, interner)?
+                    .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::CloseParen))
+                {
+                    None
+                } else {
+                    let opts = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+                        .parse(cursor, interner)?;
+                    if cursor
+                        .peek(0, interner)?
+                        .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::Comma))
+                    {
+                        cursor.advance(interner);
+                    }
+                    Some(opts)
+                }
+            } else {
+                None
+            };
+
+            let end = cursor
+                .expect(
+                    TokenKind::Punctuator(Punctuator::CloseParen),
+                    "import call",
+                    interner,
+                )?
+                .span()
+                .end();
+
+            CallExpressionTail::new(
+                self.allow_yield,
+                self.allow_await,
+                ImportCall::new(specifier, options, phase, Span::new(start, end)).into(),
+            )
+            .parse(cursor, interner)?
+            .into()
+        } else {
+            self.parse_member_or_call(cursor, interner)?
+        };
 
         if let Some(tok) = cursor.peek(0, interner)?
             && tok.kind() == &TokenKind::Punctuator(Punctuator::Optional)
@@ -297,5 +293,30 @@ where
         }
 
         Ok(lhs)
+    }
+}
+
+impl LeftHandSideExpression {
+    /// Parses a `MemberExpression` and the `CallExpression` it may start.
+    fn parse_member_or_call<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<FormalParameterListOrExpression> {
+        let member =
+            MemberExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+        if let Some(tok) = cursor.peek(0, interner)?
+            && tok.kind() == &TokenKind::Punctuator(Punctuator::OpenParen)
+        {
+            Ok(CallExpression::new(
+                self.allow_yield,
+                self.allow_await,
+                member.try_into_expression()?,
+            )
+            .parse(cursor, interner)?
+            .into())
+        } else {
+            Ok(member)
+        }
     }
 }
