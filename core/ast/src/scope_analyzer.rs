@@ -27,7 +27,7 @@ use crate::{
         var_scoped_declaration_refs,
     },
     property::PropertyName,
-    scope::{FunctionScopes, IdentifierReference, Scope},
+    scope::{FunctionScopes, IdentifierReference, Scope, name_hash},
     statement::{
         Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With,
         iteration::{ForLoopInitializer, IterableLoopInitializer},
@@ -35,6 +35,7 @@ use crate::{
     visitor::{NodeRef, NodeRefMut, VisitWith, VisitorMut},
 };
 use boa_interner::{Interner, Sym};
+use boa_string::JsString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::ControlFlow;
 
@@ -67,6 +68,7 @@ where
         with: false,
         interner,
         created_scopes: CreatedScopes::default(),
+        names: NameCache::default(),
     };
     match visitor.visit(node) {
         ControlFlow::Continue(()) => Ok(visitor.created_scopes),
@@ -123,15 +125,38 @@ struct BindingCollectorVisitor<'interner> {
     with: bool,
     interner: &'interner Interner,
     created_scopes: CreatedScopes,
+    names: NameCache,
+}
+
+/// The string and [`name_hash`] of each name, indexed by symbol.
+///
+/// A name is resolved many times in a script. The cache spares a copy of
+/// the string from the interner and a hash of it for each one.
+#[derive(Default)]
+struct NameCache(Vec<Option<(JsString, u64)>>);
+
+impl NameCache {
+    fn get(&mut self, sym: Sym, interner: &Interner) -> (&JsString, u64) {
+        let index = sym.get() - 1;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, None);
+        }
+        let (name, hash) = self.0[index].get_or_insert_with(|| {
+            let name = interner.js_string(sym);
+            let hash = name_hash(&name);
+            (name, hash)
+        });
+        (name, *hash)
+    }
 }
 
 impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     type BreakTy = &'static str;
 
     fn visit_identifier_mut(&mut self, node: &'ast mut Identifier) -> ControlFlow<Self::BreakTy> {
-        let name = node.to_js_string(self.interner);
+        let (name, hash) = self.names.get(node.sym(), self.interner);
         self.scope
-            .access_binding(&name, self.direct_eval || self.with);
+            .access_binding_with_hash(name, hash, self.direct_eval || self.with);
         ControlFlow::Continue(())
     }
 

@@ -54,7 +54,7 @@ struct Binding {
 /// Hashes a binding name.
 ///
 /// A lookup hashes the name once and reuses the hash in every scope of the chain.
-fn name_hash(name: &JsString) -> u64 {
+pub(crate) fn name_hash(name: &JsString) -> u64 {
     let mut hasher = FxHasher::default();
     name.hash(&mut hasher);
     hasher.finish()
@@ -445,7 +445,11 @@ impl Scope {
     /// - If the binding access crosses a function border, the binding is marked as escaping.
     /// - If the binding access is in an eval or with scope, the binding is marked as escaping.
     pub fn access_binding(&self, name: &JsString, eval_or_with: bool) {
-        let hash = name_hash(name);
+        self.access_binding_with_hash(name, name_hash(name), eval_or_with);
+    }
+
+    /// Like [`Scope::access_binding`], for a name whose [`name_hash`] is known.
+    pub(crate) fn access_binding_with_hash(&self, name: &JsString, hash: u64, eval_or_with: bool) {
         let mut crossed_function_border = false;
         let mut current = self;
         loop {
