@@ -1035,3 +1035,48 @@ fn super_in_functions() {
         );
     }
 }
+
+/// Parses `js` and returns whether all bindings of the function scope of its
+/// first statement, a function declaration, stay local after scope analysis.
+fn function_declaration_bindings_local(js: &str) -> bool {
+    let script = Parser::new(Source::from_bytes(js))
+        .parse_script(&Scope::new_global(), &mut Interner::default())
+        .expect("failed to parse");
+    let Some(StatementListItem::Declaration(declaration)) = script.statements().first() else {
+        panic!("{js}: the first statement is not a declaration");
+    };
+    let Declaration::FunctionDeclaration(function) = declaration.as_ref() else {
+        panic!("{js}: the first statement is not a function declaration");
+    };
+    function.scopes().function_scope().all_bindings_local()
+}
+
+/// A binding escapes its function when a nested function uses it, or when a
+/// direct `eval`, a `with` statement or a mapped `arguments` object can reach it.
+#[test]
+fn function_bindings_escape() {
+    for js in [
+        "function f() { var a = 1; return a; }",
+        "function f(a) { return a; }",
+        "function f() { var a = 1; { let b = a; } return a; }",
+        "function f() { var a = 1; return function () { var a = 2; return a; }; }",
+        "function f(a) { 'use strict'; return arguments[0] + a; }",
+        "function f() { var a = 1; return () => { var b = 2; return b; }; }",
+    ] {
+        assert!(function_declaration_bindings_local(js), "{js}");
+    }
+    for js in [
+        "function f() { var a = 1; return () => a; }",
+        "function f() { var a = 1; return function () { return a; }; }",
+        "function f() { var a = 1; return () => () => a; }",
+        "function f() { var a = 1; eval(''); return a; }",
+        "function f() { var a = 1; { eval(''); } return a; }",
+        "function f() { var a = 1; return () => eval(''); }",
+        "function f(o) { var a = 1; with (o) { a; } }",
+        "function f(a) { return arguments[0] + a; }",
+        "function f() { var a = 1; class C { x = a; } return C; }",
+        "function f() { var a = 1; return { m() { return a; } }; }",
+    ] {
+        assert!(!function_declaration_bindings_local(js), "{js}");
+    }
+}

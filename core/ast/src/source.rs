@@ -6,8 +6,8 @@ use crate::{
     ModuleItemList, StatementList,
     scope::Scope,
     scope_analyzer::{
-        EvalDeclarationBindings, analyze_binding_escapes, collect_bindings,
-        eval_declaration_instantiation_scope, optimize_scope_indices,
+        EvalDeclarationBindings, collect_bindings, eval_declaration_instantiation_scope,
+        optimize_scope_indices,
     },
     visitor::{VisitWith, Visitor, VisitorMut},
 };
@@ -59,7 +59,6 @@ impl Script {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, self.strict(), false, scope, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
         optimize_scope_indices(self, scope);
         Ok(())
     }
@@ -90,9 +89,6 @@ impl Script {
         if let Err(reason) =
             collect_bindings(self, strict, true, lexical_scope, this_scope, interner)
         {
-            return Err(format!("Failed to analyze scope: {reason}"));
-        }
-        if let Err(reason) = analyze_binding_escapes(self, true, lexical_scope.clone(), interner) {
             return Err(format!("Failed to analyze scope: {reason}"));
         }
 
@@ -190,7 +186,6 @@ impl Module {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, true, false, scope, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
         optimize_scope_indices(self, &self.scope.clone());
 
         Ok(())
