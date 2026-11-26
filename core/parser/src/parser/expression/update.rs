@@ -154,8 +154,6 @@ where
         let FormalParameterListOrExpression::Expression(lhs) = lhs else {
             return Ok(lhs);
         };
-        let lhs_span_start = lhs.span().start();
-
         if cursor.peek_is_line_terminator(0, interner)?.unwrap_or(true) {
             return Ok(lhs.into());
         }
@@ -168,6 +166,7 @@ where
                     cursor
                         .next(interner)?
                         .expect("Punctuator::Inc token disappeared");
+                    let lhs_span_start = lhs.span().start();
 
                     // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
                     return (as_simple(&lhs, position, cursor.strict())?).map_or_else(
@@ -191,6 +190,7 @@ where
                     cursor
                         .next(interner)?
                         .expect("Punctuator::Dec token disappeared");
+                    let lhs_span_start = lhs.span().start();
 
                     // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
                     return (as_simple(&lhs, position, cursor.strict())?).map_or_else(

@@ -244,7 +244,6 @@ where
 
                     let token = cursor.next(interner).or_abrupt()?;
 
-                    let lhs_span = lhs.span();
                     let access = match token.kind() {
                         TokenKind::IdentifierName((name, _)) => {
                             SimplePropertyAccess::new(lhs, Identifier::new(*name, token.span()))
@@ -268,12 +267,15 @@ where
                             SimplePropertyAccess::new(lhs, Identifier::new(Sym::NULL, token.span()))
                                 .into()
                         }
-                        TokenKind::PrivateIdentifier(name) => PrivatePropertyAccess::new(
-                            lhs,
-                            PrivateName::new(*name, token.span()),
-                            Span::new(lhs_span.start(), token.span().end()),
-                        )
-                        .into(),
+                        TokenKind::PrivateIdentifier(name) => {
+                            let span = Span::new(lhs.span().start(), token.span().end());
+                            PrivatePropertyAccess::new(
+                                lhs,
+                                PrivateName::new(*name, token.span()),
+                                span,
+                            )
+                            .into()
+                        }
                         _ => {
                             return Err(Error::expected(
                                 ["identifier".to_owned()],

@@ -121,7 +121,6 @@ where
         let mut lhs = self.call;
 
         while let Some(token) = cursor.peek(0, interner)?.cloned() {
-            let lhs_span_start = lhs.span().start();
             match token.kind() {
                 TokenKind::Punctuator(Punctuator::OpenParen) => {
                     let (args, args_span, trailing_comma) =
@@ -157,12 +156,15 @@ where
                             SimplePropertyAccess::new(lhs, Identifier::new(Sym::NULL, token.span()))
                                 .into()
                         }
-                        TokenKind::PrivateIdentifier(name) => PrivatePropertyAccess::new(
-                            lhs,
-                            PrivateName::new(*name, token.span()),
-                            Span::new(lhs_span_start, token.span().end()),
-                        )
-                        .into(),
+                        TokenKind::PrivateIdentifier(name) => {
+                            let span = Span::new(lhs.span().start(), token.span().end());
+                            PrivatePropertyAccess::new(
+                                lhs,
+                                PrivateName::new(*name, token.span()),
+                                span,
+                            )
+                            .into()
+                        }
                         _ => {
                             return Err(Error::expected(
                                 ["identifier".to_owned()],
