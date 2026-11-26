@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
+use boa_ast::scope::Scope;
 use boa_gc::{Finalize, Gc, GcRefCell, Trace};
 use boa_parser::{Parser, Source, source::ReadChar};
 
@@ -57,6 +58,7 @@ struct Inner {
     loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
     host_defined: HostDefined,
     path: Option<PathBuf>,
+    shareable: bool,
 }
 
 impl Script {
@@ -90,19 +92,8 @@ impl Script {
         context: &mut Context,
     ) -> JsResult<Self> {
         let path = src.path().map(Path::to_path_buf);
-        let mut parser = Parser::new(src);
-        parser.set_identifier(context.next_parser_identifier());
-        if context.is_strict() {
-            parser.set_strict();
-        }
         let scope = context.realm().scope().clone();
-        let (mut code, source) =
-            parser.parse_script_with_source(&scope, &mut context.interner_mut())?;
-        if !context.optimizer_options().is_empty() {
-            context.optimize_statement_list(code.statements_mut());
-        }
-
-        let source_text = SourceText::new(source);
+        let (code, source_text) = parse_script(src, &scope, context)?;
 
         Ok(Self {
             inner: Gc::new(Inner {
@@ -112,6 +103,86 @@ impl Script {
                 loaded_modules: GcRefCell::default(),
                 host_defined: HostDefined::default(),
                 path,
+                shareable: false,
+            }),
+        })
+    }
+
+    /// Parses and compiles a script whose compiled code can run in any realm
+    /// of this context, see [`Script::with_realm`].
+    ///
+    /// The script is parsed against a new, empty global scope instead of the
+    /// scope of a realm, so a name the script does not declare is looked up
+    /// on the global object of the realm that runs it. A script that declares
+    /// a global binding is refused, because compiled code would reach that
+    /// binding by its slot in one realm's global environment.
+    ///
+    /// The returned script runs in the current realm.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `SyntaxError` if the source does not parse, and an error if
+    /// the script declares a `var`, `let`, `const`, `class` or function at its
+    /// top level.
+    pub fn parse_shareable<R: ReadChar>(
+        src: Source<'_, R>,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let path = src.path().map(Path::to_path_buf);
+        let scope = Scope::new_global();
+        let (code, source_text) = parse_script(src, &scope, context)?;
+        let statements = code.statements();
+        if !boa_ast::operations::lexically_declared_names(statements).is_empty()
+            || !boa_ast::operations::var_declared_names(statements).is_empty()
+            || !boa_ast::operations::annex_b_function_declarations_names(statements).is_empty()
+        {
+            return Err(crate::JsNativeError::typ()
+                .with_message("a shareable script cannot declare global bindings")
+                .into());
+        }
+        let code = compile_script(&code, &scope, source_text.clone(), path.as_deref(), context)?;
+        Ok(Self {
+            inner: Gc::new(Inner {
+                realm: context.realm().clone(),
+                phase: GcRefCell::new(ScriptPhase::Codeblock(code)),
+                source_text,
+                loaded_modules: GcRefCell::default(),
+                host_defined: HostDefined::default(),
+                path,
+                shareable: true,
+            }),
+        })
+    }
+
+    /// Returns a script that runs the compiled code of this script in `realm`.
+    ///
+    /// Functions and objects that the returned script creates belong to
+    /// `realm`. Both scripts share one code block, so a nested function that
+    /// one realm compiles on its first call is compiled for every realm. The
+    /// returned script has its own loaded modules and host defined field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless this script came from [`Script::parse_shareable`].
+    pub fn with_realm(&self, realm: Realm) -> JsResult<Self> {
+        if !self.inner.shareable {
+            return Err(crate::JsNativeError::typ()
+                .with_message("only a script from Script::parse_shareable can run in another realm")
+                .into());
+        }
+        let phase = match &*self.inner.phase.borrow() {
+            ScriptPhase::Codeblock(code) => ScriptPhase::Codeblock(code.clone()),
+            ScriptPhase::Ast(_) => unreachable!("a shareable script is compiled when it is parsed"),
+        };
+        Ok(Self {
+            inner: Gc::new(Inner {
+                realm,
+                phase: GcRefCell::new(phase),
+                source_text: self.inner.source_text.clone(),
+                loaded_modules: GcRefCell::default(),
+                host_defined: HostDefined::default(),
+                path: self.inner.path.clone(),
+                shareable: true,
             }),
         })
     }
@@ -126,44 +197,13 @@ impl Script {
                 ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
                 ScriptPhase::Ast(source) => source,
             };
-
-            let mut annex_b_function_names = Vec::new();
-
-            global_declaration_instantiation_context(
-                &mut annex_b_function_names,
+            compile_script(
                 source,
                 self.inner.realm.scope(),
+                self.get_source(),
+                self.path(),
                 context,
-            )?;
-
-            let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
-            let lazy_functions = context.lazy_functions().then(|| context.shared_interner());
-            let interner = context.interner();
-
-            let mut compiler = ByteCompiler::new(
-                js_string!("<main>"),
-                source.strict(),
-                false,
-                self.inner.realm.scope().clone(),
-                self.inner.realm.scope().clone(),
-                false,
-                false,
-                &interner,
-                false,
-                spanned_source_text,
-                self.path().map(Path::to_owned).into(),
-            );
-
-            #[cfg(feature = "annex-b")]
-            {
-                compiler.annex_b_function_names = annex_b_function_names;
-            }
-            compiler.lazy_functions = lazy_functions;
-
-            compiler.global_declaration_instantiation(source);
-            compiler.compile_statement_list(source.statements(), true, false);
-
-            Gc::new(compiler.finish())
+            )?
         };
 
         *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
@@ -273,4 +313,64 @@ impl Script {
     pub(super) fn get_source(&self) -> SourceText {
         self.inner.source_text.clone()
     }
+}
+
+/// Parses `src` against `scope` and applies the context's optimizer.
+fn parse_script<R: ReadChar>(
+    src: Source<'_, R>,
+    scope: &Scope,
+    context: &mut Context,
+) -> JsResult<(boa_ast::Script, SourceText)> {
+    let mut parser = Parser::new(src);
+    parser.set_identifier(context.next_parser_identifier());
+    if context.is_strict() {
+        parser.set_strict();
+    }
+    let (mut code, source) = parser.parse_script_with_source(scope, &mut context.interner_mut())?;
+    if !context.optimizer_options().is_empty() {
+        context.optimize_statement_list(code.statements_mut());
+    }
+    Ok((code, SourceText::new(source)))
+}
+
+/// Compiles the top level of `source`, whose global scope is `scope`.
+fn compile_script(
+    source: &boa_ast::Script,
+    scope: &Scope,
+    source_text: SourceText,
+    path: Option<&Path>,
+    context: &mut Context,
+) -> JsResult<Gc<CodeBlock>> {
+    let mut annex_b_function_names = Vec::new();
+
+    global_declaration_instantiation_context(&mut annex_b_function_names, source, scope, context)?;
+
+    let spanned_source_text = SpannedSourceText::new_source_only(source_text);
+    let lazy_functions = context.lazy_functions().then(|| context.shared_interner());
+    let interner = context.interner();
+
+    let mut compiler = ByteCompiler::new(
+        js_string!("<main>"),
+        source.strict(),
+        false,
+        scope.clone(),
+        scope.clone(),
+        false,
+        false,
+        &interner,
+        false,
+        spanned_source_text,
+        path.map(Path::to_owned).into(),
+    );
+
+    #[cfg(feature = "annex-b")]
+    {
+        compiler.annex_b_function_names = annex_b_function_names;
+    }
+    compiler.lazy_functions = lazy_functions;
+
+    compiler.global_declaration_instantiation(source);
+    compiler.compile_statement_list(source.statements(), true, false);
+
+    Ok(Gc::new(compiler.finish()))
 }
