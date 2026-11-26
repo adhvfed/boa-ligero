@@ -613,32 +613,14 @@ impl Interner {
     }
 
     fn get_common(string: JStrRef<'_>) -> Option<Sym> {
-        let (len, first) = match string {
-            JStrRef::Utf8(s) => (s.len(), s.as_bytes().first().map(|&b| u32::from(b))),
-            JStrRef::Utf16(s) => (s.len(), s.first().map(|&u| u32::from(u))),
+        let index = match string {
+            JStrRef::Utf8(s) => common_string_index(s.as_bytes()),
+            JStrRef::Utf16(s) => common_string_index(s),
         };
-        if let Some(first) = first {
-            let may_be_common = COMMON_STRINGS_FIRST_UNITS_BY_LEN
-                .get(len)
-                .is_some_and(|&units| first < 128 && units & (1 << first) != 0);
-            if !may_be_common {
-                return None;
-            }
-        }
-        match string {
-            JStrRef::Utf8(s) => COMMON_STRINGS_UTF8.get_index(s).map(|idx| {
-                // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
-                // In this case, we don't need to worry about overflows because we have a static
-                // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
-                unsafe { Sym::new_unchecked(idx + 1) }
-            }),
-            JStrRef::Utf16(s) => COMMON_STRINGS_UTF16.get_index_of(&s).map(|idx| {
-                // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
-                // In this case, we don't need to worry about overflows because we have a static
-                // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
-                unsafe { Sym::new_unchecked(idx + 1) }
-            }),
-        }
+        // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
+        // In this case, we don't need to worry about overflows because we have a static
+        // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
+        index.map(|idx| unsafe { Sym::new_unchecked(idx + 1) })
     }
 }
 

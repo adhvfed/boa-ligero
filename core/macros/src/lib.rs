@@ -204,19 +204,32 @@ pub fn static_syms(input: TokenStream) -> TokenStream {
     let literals = literals.iter().map(|lit| &lit.literal).collect::<Vec<_>>();
 
     // Every common string is ASCII, so its length is the same in UTF-8 and
-    // in UTF-16, and its first unit fits a 128 bit set.
-    let mut first_units_by_len = Vec::<u128>::new();
-    for literal in &literals {
+    // in UTF-16, and each byte is one code unit.
+    let mut empty_index = None;
+    let mut groups = std::collections::BTreeMap::<(usize, u8), Vec<(Literal, usize)>>::new();
+    for (index, literal) in literals.iter().enumerate() {
         let value = literal.value();
         assert!(value.is_ascii(), "a common string must be ASCII: {value:?}");
-        let Some(&first) = value.as_bytes().first() else {
-            continue;
-        };
-        if first_units_by_len.len() <= value.len() {
-            first_units_by_len.resize(value.len() + 1, 0);
+        match value.as_bytes().first() {
+            None => empty_index = Some(index),
+            Some(&first) => groups
+                .entry((value.len(), first))
+                .or_default()
+                .push((Literal::byte_string(value.as_bytes()), index)),
         }
-        first_units_by_len[value.len()] |= 1 << first;
     }
+    let empty_index = if let Some(index) = empty_index {
+        quote! { Some(#index) }
+    } else {
+        quote! { None }
+    };
+    let arms = groups.iter().map(|(&(len, first), candidates)| {
+        let first = u32::from(first);
+        let candidates = candidates
+            .iter()
+            .map(|(bytes, index)| quote! { (#bytes, #index) });
+        quote! { (#len, #first) => &[#(#candidates),*], }
+    });
 
     let caches = quote! {
         type Set<T> = ::indexmap::IndexSet<T, ::core::hash::BuildHasherDefault<::rustc_hash::FxHasher>>;
@@ -236,14 +249,30 @@ pub fn static_syms(input: TokenStream) -> TokenStream {
             COMMON_STRINGS
         };
 
-        /// For each length, the set of first characters of the non-empty
-        /// common strings of that length, one bit per ASCII character.
+        /// Returns the index of `string` in [`COMMON_STRINGS_UTF8`] and
+        /// [`COMMON_STRINGS_UTF16`], if it is a common string.
         ///
-        /// A string whose length and first character are not in this table
-        /// is not a common string, which saves hashing it.
-        pub(super) static COMMON_STRINGS_FIRST_UNITS_BY_LEN: &[u128] = &[
-            #(#first_units_by_len),*
-        ];
+        /// Nearly every name in a script is not a common string. A match on
+        /// the length and the first code unit rejects those without hashing.
+        #[inline]
+        pub(super) fn common_string_index<T: Copy + Into<u32>>(string: &[T]) -> Option<usize> {
+            let Some(&first) = string.first() else {
+                return #empty_index;
+            };
+            let candidates: &[(&[u8], usize)] = match (string.len(), first.into()) {
+                #(#arms)*
+                _ => return None,
+            };
+            candidates
+                .iter()
+                .find(|(candidate, _)| {
+                    candidate
+                        .iter()
+                        .zip(string)
+                        .all(|(&a, &b)| u32::from(a) == b.into())
+                })
+                .map(|&(_, index)| index)
+        }
 
         /// Ordered set of commonly used static `UTF-16` strings.
         ///
