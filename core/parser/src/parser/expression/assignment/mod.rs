@@ -81,6 +81,19 @@ impl AssignmentExpression {
     }
 }
 
+/// The first token of an [`AssignmentExpression`], as far as it decides
+/// which production to parse.
+#[derive(Clone, Copy)]
+enum FirstToken {
+    /// `yield`, where a `YieldExpression` is allowed.
+    Yield,
+    /// A name that may be the parameter of an arrow function.
+    Name,
+    /// `async` without an escape, which may start an async arrow function.
+    Async,
+    Other,
+}
+
 impl<R> TokenParser<R> for AssignmentExpression
 where
     R: ReadChar,
@@ -91,17 +104,24 @@ where
         crate::parser::maybe_grow_stack(move || {
             cursor.set_goal(InputElement::RegExp);
 
-            let first_token = cursor.peek(0, interner).or_abrupt()?.clone();
+            let first_token = cursor.peek(0, interner).or_abrupt()?;
+            let first_spans = (first_token.linear_span(), first_token.span());
+            let first_kind = match first_token.kind() {
+                TokenKind::Keyword((Keyword::Yield, _)) if self.allow_yield.0 => FirstToken::Yield,
+                TokenKind::IdentifierName(_)
+                | TokenKind::Keyword((Keyword::Yield | Keyword::Await, _)) => FirstToken::Name,
+                TokenKind::Keyword((Keyword::Async, false)) => FirstToken::Async,
+                _ => FirstToken::Other,
+            };
             let mut async_parenthesized_candidate = None;
-            match first_token.kind() {
+            match first_kind {
                 // [+Yield]YieldExpression[?In, ?Await]
-                TokenKind::Keyword((Keyword::Yield, _)) if self.allow_yield.0 => {
+                FirstToken::Yield => {
                     return YieldExpression::new(self.allow_in, self.allow_await)
                         .parse(cursor, interner);
                 }
                 // ArrowFunction[?In, ?Yield, ?Await] -> ArrowParameters[?Yield, ?Await] -> BindingIdentifier[?Yield, ?Await]
-                TokenKind::IdentifierName(_)
-                | TokenKind::Keyword((Keyword::Yield | Keyword::Await, _)) => {
+                FirstToken::Name => {
                     cursor.set_goal(InputElement::Div);
 
                     // Because we already peeked the identifier token, there may be a line terminator before the identifier token.
@@ -124,7 +144,7 @@ where
                     }
                 }
                 //  AsyncArrowFunction[?In, ?Yield, ?Await]
-                TokenKind::Keyword((Keyword::Async, false)) => {
+                FirstToken::Async => {
                     let skip_n = if cursor.peek_is_line_terminator(0, interner).or_abrupt()? {
                         2
                     } else {
@@ -138,8 +158,7 @@ where
                     if no_line_terminator
                         && matches!(peek_1, TokenKind::Punctuator(Punctuator::OpenParen))
                     {
-                        async_parenthesized_candidate =
-                            Some((first_token.linear_span(), first_token.span()));
+                        async_parenthesized_candidate = Some(first_spans);
                     } else if no_line_terminator
                         && matches!(
                             peek_1,
@@ -159,7 +178,7 @@ where
                             .into());
                     }
                 }
-                _ => {}
+                FirstToken::Other => {}
             }
 
             cursor.set_goal(InputElement::Div);
