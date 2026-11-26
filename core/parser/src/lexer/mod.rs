@@ -237,19 +237,27 @@ impl<R> Lexer<R> {
         Ok(())
     }
 
-    /// Retrieves the next token from the lexer.
+    /// Lexes the next token into `out`, or sets `out` to `None` at the end of
+    /// the input.
+    ///
+    /// Writing into the caller's slot saves copying each token through the
+    /// return values of the calls in between.
     ///
     /// # Errors
     ///
     /// Will return `Err` on invalid tokens and invalid reads of the bytes being lexed.
-    // We intentionally don't implement Iterator trait as Result<Option> is cleaner to handle.
-    pub(crate) fn next_no_skip(&mut self, interner: &mut Interner) -> Result<Option<Token>, Error>
+    pub(crate) fn next_no_skip_into(
+        &mut self,
+        out: &mut Option<Token>,
+        interner: &mut Interner,
+    ) -> Result<(), Error>
     where
         R: ReadChar,
     {
         let mut start = self.cursor.pos_group();
         let Some(mut next_ch) = self.cursor.next_char()? else {
-            return Ok(None);
+            *out = None;
+            return Ok(());
         };
 
         // If the goal symbol is HashbangOrRegExp, then we need to check if the next token is a hashbang comment.
@@ -258,7 +266,7 @@ impl<R> Lexer<R> {
             self.set_goal(InputElement::RegExp);
             if next_ch == 0x23 && self.cursor.peek_char()? == Some(0x21) {
                 let _token = HashbangComment.lex(&mut self.cursor, start, interner);
-                return self.next(interner);
+                return self.next_into(out, interner);
             }
         }
 
@@ -269,7 +277,8 @@ impl<R> Lexer<R> {
             loop {
                 start = self.cursor.pos_group();
                 let Some(next) = self.cursor.next_char()? else {
-                    return Ok(None);
+                    *out = None;
+                    return Ok(());
                 };
                 if !is_whitespace(next) {
                     next_ch = next;
@@ -279,11 +288,12 @@ impl<R> Lexer<R> {
         }
 
         if let Some(punctuator) = single_char_punctuator(next_ch) {
-            return Ok(Some(Token::new_by_position_group(
+            *out = Some(Token::new_by_position_group(
                 punctuator.into(),
                 start,
                 self.cursor.pos_group(),
-            )));
+            ));
+            return Ok(());
         }
 
         if let Ok(c) = char::try_from(next_ch) {
@@ -351,7 +361,8 @@ impl<R> Lexer<R> {
                 self.super_positions.push(token.span().start());
             }
 
-            Ok(Some(token))
+            *out = Some(token);
+            Ok(())
         } else {
             Err(Error::syntax(
                 format!(
@@ -375,13 +386,32 @@ impl<R> Lexer<R> {
     where
         R: ReadChar,
     {
-        loop {
-            let Some(next) = self.next_no_skip(interner)? else {
-                return Ok(None);
-            };
+        let mut token = None;
+        self.next_into(&mut token, interner)?;
+        Ok(token)
+    }
 
-            if next.kind() != &TokenKind::Comment {
-                return Ok(Some(next));
+    /// Lexes the next token that is not a comment into `out`, or sets `out`
+    /// to `None` at the end of the input.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` on invalid tokens and invalid reads of the bytes being lexed.
+    pub(crate) fn next_into(
+        &mut self,
+        out: &mut Option<Token>,
+        interner: &mut Interner,
+    ) -> Result<(), Error>
+    where
+        R: ReadChar,
+    {
+        loop {
+            self.next_no_skip_into(out, interner)?;
+            if !out
+                .as_ref()
+                .is_some_and(|token| token.kind() == &TokenKind::Comment)
+            {
+                return Ok(());
             }
         }
     }

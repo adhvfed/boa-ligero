@@ -138,28 +138,24 @@ where
 
         let previous_index = (self.write_index + PEEK_BUF_SIZE - 1) % PEEK_BUF_SIZE;
 
-        if let Some(ref token) = self.peeked[previous_index]
-            && token.kind() == &TokenKind::LineTerminator
-        {
+        let after_line_terminator = self.peeked[previous_index]
+            .as_ref()
+            .is_some_and(|token| token.kind() == &TokenKind::LineTerminator);
+        let slot = &mut self.peeked[self.write_index];
+        if after_line_terminator {
             // We don't want to have multiple contiguous line terminators in the buffer, since
             // they have no meaning.
-            let next = loop {
+            loop {
                 self.lexer.skip_html_close(interner)?;
-                let next = self.lexer.next_no_skip(interner)?;
-                if let Some(ref token) = next {
-                    match token.kind() {
-                        TokenKind::LineTerminator => { /* skip */ }
-                        TokenKind::Comment => self.lexer.skip_html_close(interner)?,
-                        _ => break next,
-                    }
-                } else {
-                    break None;
+                self.lexer.next_no_skip_into(slot, interner)?;
+                match slot.as_ref().map(Token::kind) {
+                    Some(TokenKind::LineTerminator) => { /* skip */ }
+                    Some(TokenKind::Comment) => self.lexer.skip_html_close(interner)?,
+                    _ => break,
                 }
-            };
-
-            self.peeked[self.write_index] = next;
+            }
         } else {
-            self.peeked[self.write_index] = self.lexer.next(interner)?;
+            self.lexer.next_into(slot, interner)?;
         }
 
         self.write_index = (self.write_index + 1) % PEEK_BUF_SIZE;
