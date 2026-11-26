@@ -83,6 +83,28 @@ Inside the eager parse on github-repo's main thread, the lexer is 30%,
 `malloc` and `free` 20%, scope analysis 15%, the interner 8% and the
 early-error walks over the AST 8%.
 
+## Parser constant factors, measured
+
+Parse+compile of the bundle corpus, in retired instructions per run:
+
+| Change | Instructions |
+|---|---|
+| Fewer whole-AST walks: `super` and `eval` searches, escape analysis merged into binding collection | -1.8% to -3.6% |
+| Constant folding per function at its first compile | -1.9% to -2.8% |
+| Lexer and interner: common strings matched without hashing, token ring writes in place, inlined character checks | -10.3% to -11.5% |
+| Expression parser: levels skipped for operands, `ast::Expression` shrunk from 168 to 56 bytes | -18.2% to -19.7% |
+
+Each step kept the bytecode of the 423 page scripts identical and test262
+unchanged. Shrinking the expression node paid more than any parser logic
+change, because every operand is moved and copied through the precedence
+levels.
+
+A release Ligero then spends, on the main thread of github-repo, 18% in JS
+parsing, 3% in compiling, 6% in garbage collection, 21% running JavaScript
+and 29% in CSS style. On react-dev, running JavaScript is 52%. Interpreter
+time is spread over many functions, none above 1% of the main thread.
+`malloc` and `free` are 16-17% of both parsing and the whole main thread.
+
 ## The plan
 
 1. **Keep cutting the parser's constant factors.** Each round so far took
