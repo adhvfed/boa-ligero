@@ -14,6 +14,7 @@ mod job;
 mod lazy_functions;
 mod operators;
 mod promise;
+mod shareable_scripts;
 mod spread;
 mod to_string;
 
