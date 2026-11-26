@@ -146,7 +146,9 @@ where
             Span::new(function_token_span_start, body_span_end),
         );
 
-        if cursor.saw_super() && contains(&function, ContainsSymbol::Super) {
+        if cursor.saw_super_between(params_start_position, body_span_end)
+            && contains(&function, ContainsSymbol::Super)
+        {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super usage".into(),
                 params_start_position,

@@ -7,7 +7,7 @@ use crate::{
     parser::{OrAbrupt, ParseResult},
     source::ReadChar,
 };
-use boa_ast::{LinearPosition, PositionGroup, Punctuator, Spanned};
+use boa_ast::{LinearPosition, Position, PositionGroup, Punctuator, Spanned};
 use boa_interner::Interner;
 use buffered_lexer::BufferedLexer;
 
@@ -137,8 +137,14 @@ where
     }
 
     /// Returns `true` if the source read so far had the `super` keyword.
-    pub(super) const fn saw_super(&self) -> bool {
+    pub(super) fn saw_super(&self) -> bool {
         self.buffered_lexer.saw_super()
+    }
+
+    /// Returns `true` if the source read so far had a `super` keyword that
+    /// starts between `start` and `end`, both included.
+    pub(super) fn saw_super_between(&self, start: Position, end: Position) -> bool {
+        self.buffered_lexer.saw_super_between(start, end)
     }
 
     /// Returns `true` if the parser has built a `CoverInitializedName` such as

@@ -42,7 +42,7 @@ use self::{
     template::TemplateLiteral,
 };
 use crate::source::{ReadChar, UTF8SliceInput};
-use boa_ast::{Keyword, PositionGroup, Punctuator};
+use boa_ast::{Keyword, Position, PositionGroup, Punctuator, Spanned};
 use boa_interner::Interner;
 
 pub use self::{
@@ -68,7 +68,8 @@ pub struct Lexer<R> {
     cursor: Cursor<R>,
     goal_symbol: InputElement,
     saw_private_identifier: bool,
-    saw_super: bool,
+    /// The start of every `super` keyword produced so far, in source order.
+    super_positions: Vec<Position>,
 }
 
 impl<R> Lexer<R> {
@@ -89,8 +90,15 @@ impl<R> Lexer<R> {
     /// Returns `true` if the lexer has produced a `super` keyword.
     ///
     /// Every `super` in the AST comes from such a token.
-    pub(crate) const fn saw_super(&self) -> bool {
-        self.saw_super
+    pub(crate) fn saw_super(&self) -> bool {
+        !self.super_positions.is_empty()
+    }
+
+    /// Returns `true` if the lexer has produced a `super` keyword that starts
+    /// between `start` and `end`, both included.
+    pub(crate) fn saw_super_between(&self, start: Position, end: Position) -> bool {
+        let first = self.super_positions.partition_point(|&p| p < start);
+        self.super_positions.get(first).is_some_and(|&p| p <= end)
     }
 
     /// Gets the goal symbol the lexer is currently using.
@@ -127,7 +135,7 @@ impl<R> Lexer<R> {
             cursor: Cursor::new(reader),
             goal_symbol: InputElement::default(),
             saw_private_identifier: false,
-            saw_super: false,
+            super_positions: Vec::new(),
         }
     }
 
@@ -377,7 +385,7 @@ impl<R> Lexer<R> {
             }?;
 
             if let TokenKind::Keyword((Keyword::Super, _)) = token.kind() {
-                self.saw_super = true;
+                self.super_positions.push(token.span().start());
             }
 
             Ok(Some(token))

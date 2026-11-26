@@ -4,7 +4,7 @@ use crate::{
     parser::ParseResult,
     source::{ReadChar, UTF8SliceInput},
 };
-use boa_ast::{LinearPosition, PositionGroup};
+use boa_ast::{LinearPosition, Position, PositionGroup};
 use boa_interner::Interner;
 
 #[cfg(test)]
@@ -123,8 +123,12 @@ where
         self.lexer.saw_private_identifier()
     }
 
-    pub(super) const fn saw_super(&self) -> bool {
+    pub(super) fn saw_super(&self) -> bool {
         self.lexer.saw_super()
+    }
+
+    pub(super) fn saw_super_between(&self, start: Position, end: Position) -> bool {
+        self.lexer.saw_super_between(start, end)
     }
 
     pub(super) fn set_module(&mut self, module: bool) {

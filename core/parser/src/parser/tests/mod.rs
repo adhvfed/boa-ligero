@@ -995,3 +995,43 @@ fn direct_eval_in_arrow_functions() {
         assert!(!function_declaration_contains_direct_eval(js), "{js}");
     }
 }
+
+/// `super` is an early error in a function that is not a method, also when
+/// other functions and methods surround it.
+#[test]
+fn super_in_functions() {
+    for js in [
+        "function f() { super.x; }",
+        "function f(a = super.x) {}",
+        "function f() { return () => super.x; }",
+        "var f = function () { super.x; };",
+        "var f = function* () { super.x; };",
+        "var f = async function () { super.x; };",
+        "var f = async function* () { super.x; };",
+        "function* g(a = super.x) {}",
+        "async function f() { await super.x; }",
+        "var o = { m() { function f() { super.x; } } };",
+        "var o = { m() { return function () { super.x; }; } };",
+        "function f() { var o = { m() { super.x; } }; function g() { super.y; } }",
+        "function f() {} function g() { super.x; }",
+        "function f() { super(); }",
+        "class C { m() { function f() { super.x; } } }",
+    ] {
+        check_invalid_script(js);
+    }
+    for js in [
+        "var o = { m() { function f() {} return super.x; } };",
+        "var o = { m() { return super.x + (function () { return 1; })(); } };",
+        "var o = { m() { return function () { return { n() { return super.x; } }; }; } };",
+        "function f() { return { m() { return super.x; } }; }",
+        "function f() { return class extends Object { constructor() { super(); } }; }",
+        "function f() {} var o = { m() { super.x; } }; function g() {}",
+    ] {
+        assert!(
+            Parser::new(Source::from_bytes(js))
+                .parse_script(&Scope::new_global(), &mut Interner::default())
+                .is_ok(),
+            "{js}"
+        );
+    }
+}
