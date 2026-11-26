@@ -15,13 +15,15 @@ const MAX_PEEK_SKIP: usize = 3;
 
 /// The fixed size of the buffer used for storing values that are peeked ahead.
 ///
-/// The size is calculated for a worst case scenario, where we want to peek `MAX_PEEK_SKIP` tokens
+/// The size must hold the worst case scenario, where we want to peek `MAX_PEEK_SKIP` tokens
 /// skipping line terminators, and the stream ends just after:
 /// ```text
 /// [\n, B, \n, C, \n, D, \n, E, \n, F, None]
 ///   0  0   1  1   2  2   3  3   4  4  5
 /// ```
-const PEEK_BUF_SIZE: usize = (MAX_PEEK_SKIP + 1) * 2 + 1;
+/// It is rounded up to a power of two, so that moving an index around the
+/// buffer is a mask instead of a division.
+const PEEK_BUF_SIZE: usize = ((MAX_PEEK_SKIP + 1) * 2 + 1).next_power_of_two();
 
 #[derive(Debug)]
 pub(super) struct BufferedLexer<R> {
@@ -39,17 +41,7 @@ where
     fn from(lexer: Lexer<R>) -> Self {
         Self {
             lexer,
-            peeked: [
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-                None::<Token>,
-            ],
+            peeked: [const { None }; PEEK_BUF_SIZE],
             read_index: 0,
             write_index: 0,
             last_linear_pos: LinearPosition::default(),
@@ -144,7 +136,7 @@ where
             "write index went out of bounds"
         );
 
-        let previous_index = self.write_index.checked_sub(1).unwrap_or(PEEK_BUF_SIZE - 1);
+        let previous_index = (self.write_index + PEEK_BUF_SIZE - 1) % PEEK_BUF_SIZE;
 
         if let Some(ref token) = self.peeked[previous_index]
             && token.kind() == &TokenKind::LineTerminator
