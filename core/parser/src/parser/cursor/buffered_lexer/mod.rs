@@ -335,6 +335,40 @@ where
         Ok(res_token)
     }
 
+    /// Peeks the token that follows the next token that is not a line
+    /// terminator, without skipping a line terminator between the two.
+    ///
+    /// This is `peek(1, false)`, or `peek(2, false)` if the next token is a
+    /// line terminator.
+    pub(super) fn peek_following_no_skip(
+        &mut self,
+        interner: &mut Interner,
+    ) -> ParseResult<Option<&Token>> {
+        let mut index = self.read_index;
+        if index == self.write_index {
+            self.fill(interner)?;
+        }
+        if self.peeked[index]
+            .as_ref()
+            .is_some_and(|token| matches!(token.kind(), TokenKind::LineTerminator))
+        {
+            // `fill` coalesces contiguous line terminators, so the following
+            // buffered token is either a real token or end-of-input.
+            index = (index + 1) % PEEK_BUF_SIZE;
+            if index == self.write_index {
+                self.fill(interner)?;
+            }
+        }
+        if self.peeked[index].is_none() {
+            return Ok(None);
+        }
+        index = (index + 1) % PEEK_BUF_SIZE;
+        if index == self.write_index {
+            self.fill(interner)?;
+        }
+        Ok(self.peeked[index].as_ref())
+    }
+
     /// Gets current linear position in the source code.
     #[inline]
     pub(super) fn linear_pos(&self) -> LinearPosition {

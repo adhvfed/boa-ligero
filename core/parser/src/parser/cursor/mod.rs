@@ -137,6 +137,15 @@ where
         self.buffered_lexer.peek(skip_n, false, interner)
     }
 
+    /// Peeks the token that follows the next token, without skipping a line
+    /// terminator between the two.
+    pub(super) fn peek_following_no_skip_line_term(
+        &mut self,
+        interner: &mut Interner,
+    ) -> ParseResult<Option<&Token>> {
+        self.buffered_lexer.peek_following_no_skip(interner)
+    }
+
     /// Returns `true` if the source read so far had a private name such as `#x`.
     pub(super) const fn saw_private_identifier(&self) -> bool {
         self.buffered_lexer.saw_private_identifier()

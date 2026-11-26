@@ -124,14 +124,7 @@ where
                 FirstToken::Name => {
                     cursor.set_goal(InputElement::Div);
 
-                    // Because we already peeked the identifier token, there may be a line terminator before the identifier token.
-                    // In that case we have to skip an additional token on the next peek.
-                    let skip_n = if cursor.peek_is_line_terminator(0, interner).or_abrupt()? {
-                        2
-                    } else {
-                        1
-                    };
-                    if let Some(tok) = cursor.peek_no_skip_line_term(skip_n, interner)?
+                    if let Some(tok) = cursor.peek_following_no_skip_line_term(interner)?
                         && tok.kind() == &TokenKind::Punctuator(Punctuator::Arrow)
                     {
                         return ArrowFunction::new(
