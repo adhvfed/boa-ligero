@@ -93,6 +93,7 @@ Parse+compile of the bundle corpus, in retired instructions per run:
 | Constant folding per function at its first compile | -1.9% to -2.8% |
 | Lexer and interner: common strings matched without hashing, token ring writes in place, inlined character checks | -10.3% to -11.5% |
 | Expression parser: levels skipped for operands, `ast::Expression` shrunk from 168 to 56 bytes | -18.2% to -19.7% |
+| Scope analysis: no scope for empty blocks, one name hash per lookup, linear search in small scopes, scopes numbered without a second walk | -5.2% to -7.0% |
 
 Each step kept the bytecode of the 423 page scripts identical and test262
 unchanged. Shrinking the expression node paid more than any parser logic
