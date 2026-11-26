@@ -140,7 +140,7 @@ where
                             self.allow_await,
                         )
                         .parse(cursor, interner)
-                        .map(Expression::ArrowFunction);
+                        .map(Expression::from);
                     }
                 }
                 //  AsyncArrowFunction[?In, ?Yield, ?Await]
