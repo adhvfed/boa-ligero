@@ -1538,19 +1538,23 @@ fn function_declaration_instantiation(
 
     // 30. If strict is false, then
     // 31. Else,
-    let lex_env = if strict {
-        // a. Let lexEnv be varEnv.
-        var_env
-    } else {
-        // a. Let lexEnv be NewDeclarativeEnvironment(varEnv).
-        // b. NOTE: Non-strict functions use a separate Environment Record for top-level lexical
-        //    declarations so that a direct eval can determine whether any var scoped declarations
-        //    introduced by the eval code conflict with pre-existing top-level lexically scoped declarations.
-        //    This is not needed for strict functions because a strict direct eval always
-        //    places all declarations into a new Environment Record.
-        let lex_env = Scope::new(var_env, false);
-        scopes.lexical_scope = Some(lex_env.clone());
-        lex_env
+    let mut lexical_scope = None;
+    let mut lex_env = || {
+        if strict {
+            // a. Let lexEnv be varEnv.
+            var_env.clone()
+        } else {
+            // a. Let lexEnv be NewDeclarativeEnvironment(varEnv).
+            // b. NOTE: Non-strict functions use a separate Environment Record for top-level lexical
+            //    declarations so that a direct eval can determine whether any var scoped declarations
+            //    introduced by the eval code conflict with pre-existing top-level lexically scoped declarations.
+            //    This is not needed for strict functions because a strict direct eval always
+            //    places all declarations into a new Environment Record.
+            // Most functions declare no lexical names, so the scope is created on the first one.
+            lexical_scope
+                .get_or_insert_with(|| Scope::new(var_env.clone(), false))
+                .clone()
+        }
     };
 
     // 32. Set the LexicalEnvironment of calleeContext to lexEnv.
@@ -1569,13 +1573,13 @@ fn function_declaration_instantiation(
                 Declaration::ClassDeclaration(class) => {
                     for name in bound_names(class.as_ref()) {
                         let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                        drop(lex_env().create_mutable_binding(name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Let(declaration)) => {
                     for name in bound_names(declaration) {
                         let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                        drop(lex_env().create_mutable_binding(name, false));
                     }
                 }
                 Declaration::Lexical(
@@ -1585,7 +1589,7 @@ fn function_declaration_instantiation(
                 ) => {
                     for name in bound_names(declaration) {
                         let name = name.to_js_string(interner);
-                        lex_env.create_immutable_binding(name, true);
+                        lex_env().create_immutable_binding(name, true);
                     }
                 }
                 _ => {}
@@ -1596,11 +1600,7 @@ fn function_declaration_instantiation(
     // 35. Let privateEnv be the PrivateEnvironment of calleeContext.
     // 36. For each Parse Node f of functionsToInitialize, do
 
-    if let Some(lexical_scope) = &scopes.lexical_scope
-        && lexical_scope.num_bindings() == 0
-    {
-        scopes.lexical_scope = None;
-    }
+    scopes.lexical_scope = lexical_scope;
 
     // 37. Return unused.
     scopes
