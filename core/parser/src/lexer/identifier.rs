@@ -33,7 +33,8 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(super) fn is_identifier_start(ch: u32) -> bool {
         matches!(
             ch,
@@ -57,7 +58,8 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn is_identifier_part(ch: u32) -> bool {
         matches!(
             ch,

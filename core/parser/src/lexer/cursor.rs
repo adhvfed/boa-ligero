@@ -260,7 +260,8 @@ impl<R: ReadChar> Cursor<R> {
     }
 
     /// Retrieves the next UTF-8 character.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn next_char(&mut self) -> Result<Option<u32>, Error> {
         // Most characters are ASCII and not a line terminator, so they only
         // move the column. A character that is peeked alone is taken out of
