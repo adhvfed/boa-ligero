@@ -35,8 +35,17 @@ pub use op::*;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binary {
     op: BinaryOp,
-    lhs: Box<Expression>,
-    rhs: Box<Expression>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    operands: Box<Operands>,
+}
+
+/// The two operands of a [`Binary`] expression, kept in one allocation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Clone, Debug, PartialEq)]
+struct Operands {
+    lhs: Expression,
+    rhs: Expression,
 }
 
 impl Binary {
@@ -46,8 +55,7 @@ impl Binary {
     pub fn new(op: BinaryOp, lhs: Expression, rhs: Expression) -> Self {
         Self {
             op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
+            operands: Box::new(Operands { lhs, rhs }),
         }
     }
 
@@ -62,35 +70,38 @@ impl Binary {
     #[inline]
     #[must_use]
     pub const fn lhs(&self) -> &Expression {
-        &self.lhs
+        &self.operands.lhs
     }
 
     /// Gets the right hand side of the binary operation.
     #[inline]
     #[must_use]
     pub const fn rhs(&self) -> &Expression {
-        &self.rhs
+        &self.operands.rhs
     }
 
     /// Gets the left hand side of the binary operation.
     #[inline]
     #[must_use]
     pub fn lhs_mut(&mut self) -> &mut Expression {
-        &mut self.lhs
+        &mut self.operands.lhs
     }
 
     /// Gets the right hand side of the binary operation.
     #[inline]
     #[must_use]
     pub fn rhs_mut(&mut self) -> &mut Expression {
-        &mut self.rhs
+        &mut self.operands.rhs
     }
 }
 
 impl Spanned for Binary {
     #[inline]
     fn span(&self) -> Span {
-        Span::new(self.lhs.span().start(), self.rhs.span().end())
+        Span::new(
+            self.operands.lhs.span().start(),
+            self.operands.rhs.span().end(),
+        )
     }
 }
 
@@ -99,9 +110,9 @@ impl ToInternedString for Binary {
     fn to_interned_string(&self, interner: &Interner) -> String {
         format!(
             "{} {} {}",
-            self.lhs.to_interned_string(interner),
+            self.operands.lhs.to_interned_string(interner),
             self.op,
-            self.rhs.to_interned_string(interner)
+            self.operands.rhs.to_interned_string(interner)
         )
     }
 }
@@ -118,16 +129,16 @@ impl VisitWith for Binary {
     where
         V: Visitor<'a>,
     {
-        visitor.visit_expression(&self.lhs)?;
-        visitor.visit_expression(&self.rhs)
+        visitor.visit_expression(&self.operands.lhs)?;
+        visitor.visit_expression(&self.operands.rhs)
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        visitor.visit_expression_mut(&mut self.lhs)?;
-        visitor.visit_expression_mut(&mut self.rhs)
+        visitor.visit_expression_mut(&mut self.operands.lhs)?;
+        visitor.visit_expression_mut(&mut self.operands.rhs)
     }
 }
 
