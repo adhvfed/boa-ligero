@@ -34,7 +34,7 @@ mod sym;
 #[cfg(test)]
 mod tests;
 
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use raw::RawInterner;
 
 pub use sym::*;
@@ -255,6 +255,11 @@ pub struct Interner {
     utf16_interner: RawInterner<u16>,
     /// Latin1-encodability cache for dynamically-interned strings (all code units ≤ 0xFF).
     latin1_flags: Vec<bool>,
+    /// Holds the other encoding of a string while it is interned, so that
+    /// interning a new string does not allocate.
+    utf8_scratch: String,
+    /// See `utf8_scratch`.
+    utf16_scratch: Vec<u16>,
     /// The `JsString` of each symbol, indexed by `Sym::get() - 1`.
     #[cfg(feature = "js-string")]
     js_strings: core::cell::RefCell<Vec<Option<boa_string::JsString>>>,
@@ -296,6 +301,8 @@ impl Interner {
             utf8_interner: RawInterner::with_capacity(capacity),
             utf16_interner: RawInterner::with_capacity(capacity),
             latin1_flags: Vec::with_capacity(capacity),
+            utf8_scratch: String::new(),
+            utf16_scratch: Vec::new(),
             #[cfg(feature = "js-string")]
             js_strings: core::cell::RefCell::default(),
         }
@@ -394,39 +401,52 @@ impl Interner {
         T: Into<JStrRef<'a>>,
     {
         let string = string.into();
-        self.get(string).unwrap_or_else(|| {
-            let (utf8, utf16) = match string {
-                JStrRef::Utf8(s) => (
-                    Some(Cow::Borrowed(s)),
-                    Cow::Owned(s.encode_utf16().collect()),
-                ),
-                JStrRef::Utf16(s) => (String::from_utf16(s).ok().map(Cow::Owned), Cow::Borrowed(s)),
-            };
+        if let Some(sym) = self.get(string) {
+            return sym;
+        }
 
-            // We need a way to check for the strings that can be interned by `utf16_interner` but
-            // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
-            // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
-            // that the `Sym` corresponding to that string is only available in `utf16_interner`.
-            //
-            // We don't need to worry about matches with `""` inside `get`, because
-            // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
-            let index = if let Some(utf8) = utf8 {
-                self.utf8_interner.intern(utf8.as_bytes())
-            } else {
-                self.utf8_interner.intern_static(b"")
-            };
+        let mut utf8_scratch = core::mem::take(&mut self.utf8_scratch);
+        let mut utf16_scratch = core::mem::take(&mut self.utf16_scratch);
+        utf8_scratch.clear();
+        utf16_scratch.clear();
+        let (utf8, utf16) = match string {
+            JStrRef::Utf8(s) => {
+                utf16_scratch.extend(s.encode_utf16());
+                (Some(s), &utf16_scratch[..])
+            }
+            JStrRef::Utf16(s) => {
+                let is_utf8 = char::decode_utf16(s.iter().copied())
+                    .try_for_each(|c| c.map(|c| utf8_scratch.push(c)))
+                    .is_ok();
+                (is_utf8.then_some(&utf8_scratch[..]), s)
+            }
+        };
+        // We need a way to check for the strings that can be interned by `utf16_interner` but
+        // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
+        // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
+        // that the `Sym` corresponding to that string is only available in `utf16_interner`.
+        //
+        // We don't need to worry about matches with `""` inside `get`, because
+        // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
+        let index = if let Some(utf8) = utf8 {
+            self.utf8_interner.intern(utf8.as_bytes())
+        } else {
+            self.utf8_interner.intern_static(b"")
+        };
 
-            let utf16_index = self.utf16_interner.intern(&utf16);
+        let utf16_index = self.utf16_interner.intern(utf16);
 
-            assert_eq!(index, utf16_index);
+        assert_eq!(index, utf16_index);
 
-            self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
+        self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
 
-            index
-                .checked_add(1 + COMMON_STRINGS_UTF8.len())
-                .and_then(Sym::new)
-                .expect("Cannot intern new string: integer overflow")
-        })
+        self.utf8_scratch = utf8_scratch;
+        self.utf16_scratch = utf16_scratch;
+
+        index
+            .checked_add(1 + COMMON_STRINGS_UTF8.len())
+            .and_then(Sym::new)
+            .expect("Cannot intern new string: integer overflow")
     }
 
     /// Interns the given `'static` string.
