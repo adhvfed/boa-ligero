@@ -467,7 +467,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_block_mut(&mut self, node: &'ast mut Block) -> ControlFlow<Self::BreakTy> {
-        let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
+        let mut scope = block_declaration_instantiation(node, &self.scope, self.interner);
         let direct_eval_old = self.direct_eval;
         self.direct_eval = node.contains_direct_eval || self.direct_eval;
         if let Some(scope) = &mut scope {
@@ -488,7 +488,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
 
     fn visit_switch_mut(&mut self, node: &'ast mut Switch) -> ControlFlow<Self::BreakTy> {
         self.visit_expression_mut(&mut node.val)?;
-        let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
+        let mut scope = block_declaration_instantiation(node, &self.scope, self.interner);
         let direct_eval_old = self.direct_eval;
         self.direct_eval = node.contains_direct_eval || self.direct_eval;
         if let Some(scope) = &mut scope {
@@ -1513,16 +1513,22 @@ fn global_declaration_instantiation(
 /// [spec]: https://tc39.es/ecma262/#sec-blockdeclarationinstantiation
 fn block_declaration_instantiation<'a, N>(
     block: &'a N,
-    scope: Scope,
+    outer: &Scope,
     interner: &Interner,
 ) -> Option<Scope>
 where
     &'a N: Into<NodeRef<'a>>,
 {
-    let scope = Scope::new(scope, false);
-
     // 1. Let declarations be the LexicallyScopedDeclarations of code.
     let declarations = lexically_scoped_declarations(block);
+
+    // Most blocks declare nothing, so their scope is created on the first binding.
+    let mut scope: Option<Scope> = None;
+    let mut block_scope = || {
+        scope
+            .get_or_insert_with(|| Scope::new(outer.clone(), false))
+            .clone()
+    };
 
     // 2. Let privateEnv be the running execution context's PrivateEnvironment.
     // Note: Private environments are currently handled differently.
@@ -1540,7 +1546,7 @@ where
             for dn in bound_names::<'_, VariableList>(d) {
                 // 1. Perform ! env.CreateImmutableBinding(dn, true).
                 let dn = dn.to_js_string(interner);
-                scope.create_immutable_binding(dn, true);
+                block_scope().create_immutable_binding(dn, true);
             }
         }
         // ii. Else,
@@ -1548,6 +1554,8 @@ where
             // a. For each element dn of the BoundNames of d, do
             for dn in d.bound_names() {
                 let dn = dn.to_js_string(interner);
+
+                let scope = block_scope();
 
                 #[cfg(not(feature = "annex-b"))]
                 // 1. Perform ! env.CreateMutableBinding(dn, false). NOTE: This step is replaced in section B.3.2.6.
@@ -1563,11 +1571,7 @@ where
         }
     }
 
-    if scope.num_bindings() > 0 {
-        Some(scope)
-    } else {
-        None
-    }
+    scope
 }
 
 /// `FunctionDeclarationInstantiation ( func, argumentsList )`
