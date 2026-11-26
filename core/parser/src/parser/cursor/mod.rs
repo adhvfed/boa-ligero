@@ -45,6 +45,11 @@ pub(super) struct Cursor<R> {
     /// last. Each list moves its arguments into a slice of the exact length
     /// when it ends.
     arguments: Vec<boa_ast::Expression>,
+
+    /// The items of the statement lists being parsed, the innermost list
+    /// last. Each list moves its items into a slice of the exact length when
+    /// it ends.
+    statement_list_items: Vec<boa_ast::StatementListItem>,
 }
 
 impl<R> Cursor<R>
@@ -61,6 +66,7 @@ where
             tagged_templates_count: 0,
             saw_cover_initialized_name: false,
             arguments: Vec::new(),
+            statement_list_items: Vec::new(),
         }
     }
 
@@ -176,6 +182,11 @@ where
     /// Returns the arguments of the argument lists being parsed.
     pub(super) fn arguments(&mut self) -> &mut Vec<boa_ast::Expression> {
         &mut self.arguments
+    }
+
+    /// Returns the items of the statement lists being parsed.
+    pub(super) fn statement_list_items(&mut self) -> &mut Vec<boa_ast::StatementListItem> {
+        &mut self.statement_list_items
     }
 
     /// Gets the current strict mode for the cursor.

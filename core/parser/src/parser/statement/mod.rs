@@ -51,7 +51,7 @@ use crate::{
     source::ReadChar,
 };
 use ast::{
-    Position,
+    LinearPosition, Position,
     operations::{all_private_identifiers_valid, check_labels, contains_invalid_object_literal},
 };
 use boa_ast::{
@@ -301,8 +301,34 @@ where
     /// Note that the last token which causes the parse to finish is not
     /// consumed.
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
-        let mut items = Vec::new();
+        let first = cursor.statement_list_items().len();
+        match self.parse_into_buffer(cursor, interner) {
+            Ok((linear_pos_end, strict, end_position)) => {
+                let items: Box<[_]> = cursor.statement_list_items().drain(first..).collect();
+                Ok((
+                    ast::StatementList::new(items, linear_pos_end, strict),
+                    end_position,
+                ))
+            }
+            Err(err) => {
+                cursor.statement_list_items().truncate(first);
+                Err(err)
+            }
+        }
+    }
+}
 
+impl StatementList {
+    /// Parses the items and pushes them to [`Cursor::statement_list_items`],
+    /// after the items of the enclosing lists.
+    ///
+    /// Returns the end of the list, whether it is strict, and the end of its
+    /// last token.
+    fn parse_into_buffer<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<(LinearPosition, bool, Option<Position>)> {
         let global_strict = cursor.strict();
         let mut directive_prologues = self.directive_prologues;
         let mut strict = self.strict;
@@ -382,15 +408,12 @@ where
                 }
             }
 
-            items.push(item);
+            cursor.statement_list_items().push(item);
         }
 
         cursor.set_strict(global_strict);
 
-        Ok((
-            ast::StatementList::new(items, linear_pos_end, strict),
-            end_position,
-        ))
+        Ok((linear_pos_end, strict, end_position))
     }
 }
 
