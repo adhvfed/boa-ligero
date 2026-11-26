@@ -36,8 +36,18 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assign {
     op: AssignOp,
-    lhs: Box<AssignTarget>,
-    rhs: Box<Expression>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    operands: Box<Operands>,
+}
+
+/// The target and the value of an [`Assign`] expression, kept in one
+/// allocation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Clone, Debug, PartialEq)]
+struct Operands {
+    lhs: AssignTarget,
+    rhs: Expression,
 }
 
 impl Assign {
@@ -47,8 +57,7 @@ impl Assign {
     pub fn new(op: AssignOp, lhs: AssignTarget, rhs: Expression) -> Self {
         Self {
             op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
+            operands: Box::new(Operands { lhs, rhs }),
         }
     }
 
@@ -63,21 +72,24 @@ impl Assign {
     #[inline]
     #[must_use]
     pub const fn lhs(&self) -> &AssignTarget {
-        &self.lhs
+        &self.operands.lhs
     }
 
     /// Gets the right hand side of the assignment operation.
     #[inline]
     #[must_use]
     pub const fn rhs(&self) -> &Expression {
-        &self.rhs
+        &self.operands.rhs
     }
 }
 
 impl Spanned for Assign {
     #[inline]
     fn span(&self) -> Span {
-        Span::new(self.lhs.span().start(), self.rhs.span().end())
+        Span::new(
+            self.operands.lhs.span().start(),
+            self.operands.rhs.span().end(),
+        )
     }
 }
 
@@ -86,9 +98,9 @@ impl ToInternedString for Assign {
     fn to_interned_string(&self, interner: &Interner) -> String {
         format!(
             "{} {} {}",
-            self.lhs.to_interned_string(interner),
+            self.operands.lhs.to_interned_string(interner),
             self.op,
-            self.rhs.to_interned_string(interner)
+            self.operands.rhs.to_interned_string(interner)
         )
     }
 }
@@ -105,16 +117,16 @@ impl VisitWith for Assign {
     where
         V: Visitor<'a>,
     {
-        visitor.visit_assign_target(&self.lhs)?;
-        visitor.visit_expression(&self.rhs)
+        visitor.visit_assign_target(&self.operands.lhs)?;
+        visitor.visit_expression(&self.operands.rhs)
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        visitor.visit_assign_target_mut(&mut self.lhs)?;
-        visitor.visit_expression_mut(&mut self.rhs)
+        visitor.visit_assign_target_mut(&mut self.operands.lhs)?;
+        visitor.visit_expression_mut(&mut self.operands.rhs)
     }
 }
 

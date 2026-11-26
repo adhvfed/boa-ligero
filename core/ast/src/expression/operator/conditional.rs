@@ -24,9 +24,19 @@ use core::ops::ControlFlow;
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conditional {
-    condition: Box<Expression>,
-    if_true: Box<Expression>,
-    if_false: Box<Expression>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    operands: Box<Operands>,
+}
+
+/// The three operands of a [`Conditional`] expression, kept in one
+/// allocation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Clone, Debug, PartialEq)]
+struct Operands {
+    condition: Expression,
+    if_true: Expression,
+    if_false: Expression,
 }
 
 impl Conditional {
@@ -34,21 +44,21 @@ impl Conditional {
     #[inline]
     #[must_use]
     pub const fn condition(&self) -> &Expression {
-        &self.condition
+        &self.operands.condition
     }
 
     /// Gets the expression returned if `condition` is truthy.
     #[inline]
     #[must_use]
     pub const fn if_true(&self) -> &Expression {
-        &self.if_true
+        &self.operands.if_true
     }
 
     /// Gets the expression returned if `condition` is falsy.
     #[inline]
     #[must_use]
     pub const fn if_false(&self) -> &Expression {
-        &self.if_false
+        &self.operands.if_false
     }
 
     /// Creates a `Conditional` AST Expression.
@@ -56,9 +66,11 @@ impl Conditional {
     #[must_use]
     pub fn new(condition: Expression, if_true: Expression, if_false: Expression) -> Self {
         Self {
-            condition: Box::new(condition),
-            if_true: Box::new(if_true),
-            if_false: Box::new(if_false),
+            operands: Box::new(Operands {
+                condition,
+                if_true,
+                if_false,
+            }),
         }
     }
 }
@@ -66,7 +78,10 @@ impl Conditional {
 impl Spanned for Conditional {
     #[inline]
     fn span(&self) -> Span {
-        Span::new(self.condition.span().start(), self.if_false.span().end())
+        Span::new(
+            self.operands.condition.span().start(),
+            self.operands.if_false.span().end(),
+        )
     }
 }
 
@@ -94,17 +109,17 @@ impl VisitWith for Conditional {
     where
         V: Visitor<'a>,
     {
-        visitor.visit_expression(&self.condition)?;
-        visitor.visit_expression(&self.if_true)?;
-        visitor.visit_expression(&self.if_false)
+        visitor.visit_expression(&self.operands.condition)?;
+        visitor.visit_expression(&self.operands.if_true)?;
+        visitor.visit_expression(&self.operands.if_false)
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        visitor.visit_expression_mut(&mut self.condition)?;
-        visitor.visit_expression_mut(&mut self.if_true)?;
-        visitor.visit_expression_mut(&mut self.if_false)
+        visitor.visit_expression_mut(&mut self.operands.condition)?;
+        visitor.visit_expression_mut(&mut self.operands.if_true)?;
+        visitor.visit_expression_mut(&mut self.operands.if_false)
     }
 }
