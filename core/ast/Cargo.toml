@@ -19,6 +19,7 @@ arbitrary = ["dep:arbitrary", "boa_interner/arbitrary", "num-bigint/arbitrary"]
 boa_interner = { workspace = true, features = ["js-string"] }
 boa_macros.workspace = true
 boa_string.workspace = true
+hashbrown.workspace = true
 rustc-hash = { workspace = true, features = ["std"] }
 bitflags.workspace = true
 num-bigint.workspace = true
