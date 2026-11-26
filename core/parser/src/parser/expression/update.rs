@@ -151,69 +151,44 @@ where
 
         let lhs = LeftHandSideExpression::new(self.allow_yield, self.allow_await)
             .parse(cursor, interner)?;
-        let FormalParameterListOrExpression::Expression(lhs) = lhs else {
-            return Ok(lhs);
-        };
-        if cursor.peek_is_line_terminator(0, interner)?.unwrap_or(true) {
-            return Ok(lhs.into());
-        }
-
-        if let Some(tok) = cursor.peek(0, interner)? {
-            let token_start = tok.span().start();
-            let token_end = tok.span().end();
-            match tok.kind() {
-                TokenKind::Punctuator(Punctuator::Inc) => {
-                    cursor
-                        .next(interner)?
-                        .expect("Punctuator::Inc token disappeared");
-                    let lhs_span_start = lhs.span().start();
-
-                    // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
-                    return (as_simple(&lhs, position, cursor.strict())?).map_or_else(
-                        || {
-                            Err(Error::lex(LexError::Syntax(
-                                "Invalid left-hand side in assignment".into(),
-                                token_start,
-                            )))
-                        },
-                        |target| {
-                            Ok(Update::new(
-                                UpdateOp::IncrementPost,
-                                target,
-                                Span::new(lhs_span_start, token_end),
-                            )
-                            .into())
-                        },
-                    );
-                }
-                TokenKind::Punctuator(Punctuator::Dec) => {
-                    cursor
-                        .next(interner)?
-                        .expect("Punctuator::Dec token disappeared");
-                    let lhs_span_start = lhs.span().start();
-
-                    // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
-                    return (as_simple(&lhs, position, cursor.strict())?).map_or_else(
-                        || {
-                            Err(Error::lex(LexError::Syntax(
-                                "Invalid left-hand side in assignment".into(),
-                                token_start,
-                            )))
-                        },
-                        |target| {
-                            Ok(Update::new(
-                                UpdateOp::DecrementPost,
-                                target,
-                                Span::new(lhs_span_start, token_end),
-                            )
-                            .into())
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        Ok(lhs.into())
+        parse_postfix(lhs, position, cursor, interner)
     }
+}
+
+/// Parses the postfix `++` or `--` that may follow `lhs`, a
+/// `LeftHandSideExpression` that starts at `position`.
+pub(super) fn parse_postfix<R: ReadChar>(
+    lhs: FormalParameterListOrExpression,
+    position: Position,
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<FormalParameterListOrExpression> {
+    let FormalParameterListOrExpression::Expression(lhs) = lhs else {
+        return Ok(lhs);
+    };
+
+    // A line terminator before `++` or `--` ends the expression.
+    let Some(tok) = cursor.peek_no_skip_line_term(0, interner)? else {
+        return Ok(lhs.into());
+    };
+    let op = match tok.kind() {
+        TokenKind::Punctuator(Punctuator::Inc) => UpdateOp::IncrementPost,
+        TokenKind::Punctuator(Punctuator::Dec) => UpdateOp::DecrementPost,
+        _ => return Ok(lhs.into()),
+    };
+    let token_start = tok.span().start();
+    let token_end = tok.span().end();
+    cursor.next(interner)?;
+    let lhs_span_start = lhs.span().start();
+
+    // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
+    (as_simple(&lhs, position, cursor.strict())?).map_or_else(
+        || {
+            Err(Error::lex(LexError::Syntax(
+                "Invalid left-hand side in assignment".into(),
+                token_start,
+            )))
+        },
+        |target| Ok(Update::new(op, target, Span::new(lhs_span_start, token_end)).into()),
+    )
 }

@@ -12,13 +12,15 @@ use crate::{
     parser::{
         AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::{
-            FormalParameterListOrExpression, unary::UnaryExpression, update::UpdateExpression,
+            FormalParameterListOrExpression, LeftHandSideExpression,
+            unary::UnaryExpression,
+            update::{self, UpdateExpression},
         },
     },
     source::ReadChar,
 };
 use boa_ast::{
-    Keyword, Punctuator,
+    Keyword, Punctuator, Spanned,
     expression::operator::{Binary, binary::ArithmeticOp},
 };
 use boa_interner::Interner;
@@ -59,7 +61,8 @@ where
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let next = cursor.peek(0, interner).or_abrupt()?;
-        match next.kind() {
+        let position = next.span().start();
+        let lhs = match next.kind() {
             TokenKind::Keyword((Keyword::Delete | Keyword::Void | Keyword::TypeOf, _))
             | TokenKind::Punctuator(
                 Punctuator::Add | Punctuator::Sub | Punctuator::Not | Punctuator::Neg,
@@ -71,11 +74,16 @@ where
                 return UnaryExpression::new(self.allow_yield, self.allow_await)
                     .parse(cursor, interner);
             }
-            _ => {}
-        }
-
-        let lhs =
-            UpdateExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+            TokenKind::Punctuator(Punctuator::Inc | Punctuator::Dec) => {
+                UpdateExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)?
+            }
+            // An `UpdateExpression` without a prefix operator.
+            _ => {
+                let lhs = LeftHandSideExpression::new(self.allow_yield, self.allow_await)
+                    .parse(cursor, interner)?;
+                update::parse_postfix(lhs, position, cursor, interner)?
+            }
+        };
         let FormalParameterListOrExpression::Expression(lhs) = lhs else {
             return Ok(lhs);
         };
