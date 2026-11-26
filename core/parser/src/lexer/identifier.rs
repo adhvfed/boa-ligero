@@ -143,8 +143,8 @@ impl Identifier {
 
         loop {
             cursor.take_ascii_run(Self::is_ascii_identifier_part, |run| {
-                // The run is ASCII, so it is valid UTF-8.
-                identifier_name.push_str(std::str::from_utf8(run).unwrap_or_default());
+                // SAFETY: The run is ASCII, so the name stays valid UTF-8.
+                unsafe { identifier_name.as_mut_vec() }.extend_from_slice(run);
             });
             let ch = match cursor.peek_char()? {
                 Some(0x005C /* \ */) if cursor.peek_n(2)?[1] == Some(0x75) /* u */ => {
