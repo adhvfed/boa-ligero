@@ -64,8 +64,11 @@ struct GcConfig {
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
-            threshold: 1_048_576,
+            // Start at 8MB, the top of V8's 1-8MB nursery range (SpiderMonkey's
+            // goes up to 16MB). A web page allocates several megabytes while its
+            // scripts start, and a lower start runs a full collection for each
+            // megabyte of that.
+            threshold: 8 * 1_048_576,
             used_space_percentage: 70,
         }
     }
