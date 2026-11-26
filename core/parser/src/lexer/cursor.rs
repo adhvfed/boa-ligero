@@ -242,7 +242,41 @@ impl<R: ReadChar> Cursor<R> {
     }
 
     /// Retrieves the next UTF-8 character.
+    #[inline]
     pub(crate) fn next_char(&mut self) -> Result<Option<u32>, Error> {
+        // Most characters are ASCII and not a line terminator, so they only
+        // move the column. A character that is peeked alone is taken out of
+        // `peeked` without shifting the rest.
+        let ascii = match self.peeked {
+            [Some(c), None, ..] if c < 0x80 => Some(c),
+            [None, ..] => self
+                .iter
+                .remaining_bytes()
+                .and_then(<[u8]>::first)
+                .filter(|b| b.is_ascii())
+                .map(|&b| u32::from(b)),
+            _ => None,
+        };
+        if let Some(c) = ascii
+            && c != 0x0A
+            && c != 0x0D
+        {
+            if self.peeked[0].is_some() {
+                self.peeked[0] = None;
+            } else {
+                self.iter.skip_bytes(1);
+            }
+            self.source_collector.collect_code_point(c);
+            self.next_column();
+            return Ok(Some(c));
+        }
+        self.next_char_slow()
+    }
+
+    /// The part of [`Self::next_char`] that decodes and handles line
+    /// terminators.
+    #[inline(never)]
+    fn next_char_slow(&mut self) -> Result<Option<u32>, Error> {
         let ch = if let Some(c) = self.peeked[0] {
             self.peeked[0] = None;
             self.peeked.rotate_left(1);
