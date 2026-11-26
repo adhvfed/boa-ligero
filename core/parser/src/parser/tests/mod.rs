@@ -951,3 +951,43 @@ fn super_requires_function_scope() {
         assert!(!object_method_requires_function_scope(js), "{js}");
     }
 }
+
+/// Parses `js` and returns whether its first statement, a function declaration,
+/// contains a direct `eval`.
+fn function_declaration_contains_direct_eval(js: &str) -> bool {
+    let script = Parser::new(Source::from_bytes(js))
+        .parse_script(&Scope::new_global(), &mut Interner::default())
+        .expect("failed to parse");
+    let Some(StatementListItem::Declaration(declaration)) = script.statements().first() else {
+        panic!("{js}: the first statement is not a declaration");
+    };
+    let Declaration::FunctionDeclaration(function) = declaration.as_ref() else {
+        panic!("{js}: the first statement is not a function declaration");
+    };
+    function.contains_direct_eval()
+}
+
+/// A direct `eval` inside arrow functions counts for the enclosing function,
+/// however deeply the arrow functions nest.
+#[test]
+fn direct_eval_in_arrow_functions() {
+    for js in [
+        "function f() { return () => eval('a'); }",
+        "function f() { return () => () => eval('a'); }",
+        "function f() { return async () => () => eval('a'); }",
+        "function f() { return (x = eval('a')) => x; }",
+        "function f() { return (x = () => eval('a')) => x; }",
+        "function f() { return () => { { eval('a'); } }; }",
+        "function f() { return [() => 1, () => eval('a')]; }",
+        "function f() { return () => function () { eval('a'); }; }",
+    ] {
+        assert!(function_declaration_contains_direct_eval(js), "{js}");
+    }
+    for js in [
+        "function f() { return () => () => (0, eval)('a'); }",
+        "function f() { return () => () => a; }",
+        "function f() { return () => ({ m() { eval('a'); } }); }",
+    ] {
+        assert!(!function_declaration_contains_direct_eval(js), "{js}");
+    }
+}

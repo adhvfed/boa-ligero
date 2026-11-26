@@ -100,9 +100,9 @@ where
             node.statement().visit_with(self)
         }
 
-        // Blocks, loops, `switch` and `catch` store whether they contain a
-        // direct `eval` when they are built. Reading that answer keeps an
-        // enclosing node from searching the same subtree again.
+        // Functions, blocks, loops, `switch` and `catch` store whether they
+        // contain a direct `eval` when they are built. Reading that answer
+        // keeps an enclosing node from searching the same subtree again.
 
         fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
             if self.0 == ContainsSymbol::DirectEval {
@@ -311,13 +311,15 @@ where
             &mut self,
             node: &'ast ArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
             if ![
                 ContainsSymbol::NewTarget,
                 ContainsSymbol::SuperProperty,
                 ContainsSymbol::SuperCall,
                 ContainsSymbol::Super,
                 ContainsSymbol::This,
-                ContainsSymbol::DirectEval,
             ]
             .contains(&self.0)
             {
@@ -331,13 +333,15 @@ where
             &mut self,
             node: &'ast AsyncArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
             if ![
                 ContainsSymbol::NewTarget,
                 ContainsSymbol::SuperProperty,
                 ContainsSymbol::SuperCall,
                 ContainsSymbol::Super,
                 ContainsSymbol::This,
-                ContainsSymbol::DirectEval,
             ]
             .contains(&self.0)
             {
