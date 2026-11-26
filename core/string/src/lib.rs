@@ -526,6 +526,16 @@ impl JsString {
     pub(crate) const unsafe fn from_ptr(ptr: NonNull<JsStringVTable>) -> Self {
         Self { ptr }
     }
+
+    /// Checks if both strings point to the same data.
+    ///
+    /// Strings that point to the same data are equal. Equal strings can point
+    /// to different data, so `false` does not mean the strings differ.
+    #[inline]
+    #[must_use]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.ptr == other.ptr
+    }
 }
 
 // `&JsStr<'static>` must always be aligned so it can be tagged.

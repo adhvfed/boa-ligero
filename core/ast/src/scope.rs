@@ -81,12 +81,11 @@ impl Bindings {
             return self
                 .list
                 .iter()
-                .position(|binding| binding.hash == hash && binding.name == *name);
+                .position(|binding| binding.is_called(name, hash));
         }
         self.table
             .find(hash, |&position| {
-                let binding = &self.list[position as usize];
-                binding.hash == hash && binding.name == *name
+                self.list[position as usize].is_called(name, hash)
             })
             .map(|&position| position as usize)
     }
@@ -132,6 +131,12 @@ impl PartialEq for Bindings {
 }
 
 impl Binding {
+    /// Checks if this binding is called `name`, whose [`name_hash`] is `hash`.
+    fn is_called(&self, name: &JsString, hash: u64) -> bool {
+        // The interner hands out one string per name, so most matches have the same pointer.
+        self.hash == hash && (JsString::ptr_eq(&self.name, name) || self.name == *name)
+    }
+
     fn is_mutable(&self) -> bool {
         self.flags.is_mutable()
     }
