@@ -613,6 +613,18 @@ impl Interner {
     }
 
     fn get_common(string: JStrRef<'_>) -> Option<Sym> {
+        let (len, first) = match string {
+            JStrRef::Utf8(s) => (s.len(), s.as_bytes().first().map(|&b| u32::from(b))),
+            JStrRef::Utf16(s) => (s.len(), s.first().map(|&u| u32::from(u))),
+        };
+        if let Some(first) = first {
+            let may_be_common = COMMON_STRINGS_FIRST_UNITS_BY_LEN
+                .get(len)
+                .is_some_and(|&units| first < 128 && units & (1 << first) != 0);
+            if !may_be_common {
+                return None;
+            }
+        }
         match string {
             JStrRef::Utf8(s) => COMMON_STRINGS_UTF8.get_index(s).map(|idx| {
                 // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.

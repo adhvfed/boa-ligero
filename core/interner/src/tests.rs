@@ -16,6 +16,34 @@ fn check_static_strings() {
 }
 
 #[test]
+fn check_static_strings_utf16() {
+    let interner = Interner::default();
+
+    for (i, &str) in COMMON_STRINGS_UTF16.iter().enumerate() {
+        assert_eq!(interner.get(str), Some(sym_from_usize(i + 1)));
+    }
+}
+
+#[test]
+fn check_strings_like_common_strings_are_not_common() {
+    let mut interner = Interner::default();
+
+    let strings: [(&str, &[u16]); 7] = [
+        ("e", utf16!("e")),
+        ("n", utf16!("n")),
+        ("nex", utf16!("nex")),
+        ("Do", utf16!("Do")),
+        ("doo", utf16!("doo")),
+        ("\u{e9}", utf16!("\u{e9}")),
+        ("constructors", utf16!("constructors")),
+    ];
+    for (utf8, utf16) in strings {
+        assert!(interner.get_or_intern(utf8).get() > COMMON_STRINGS_UTF8.len());
+        assert!(interner.get_or_intern(utf16).get() > COMMON_STRINGS_UTF8.len());
+    }
+}
+
+#[test]
 fn check_new_string() {
     let mut interner = Interner::default();
 
