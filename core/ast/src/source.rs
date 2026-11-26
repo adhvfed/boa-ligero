@@ -58,8 +58,8 @@ impl Script {
         scope: &Scope,
         interner: &Interner,
     ) -> Result<(), &'static str> {
-        collect_bindings(self, self.strict(), false, scope, scope, interner)?;
-        optimize_scope_indices(self, scope);
+        let created_scopes = collect_bindings(self, self.strict(), false, scope, scope, interner)?;
+        optimize_scope_indices(created_scopes);
         Ok(())
     }
 
@@ -86,17 +86,17 @@ impl Script {
             interner,
         )?;
 
-        if let Err(reason) =
-            collect_bindings(self, strict, true, lexical_scope, this_scope, interner)
-        {
-            return Err(format!("Failed to analyze scope: {reason}"));
-        }
+        let created_scopes =
+            match collect_bindings(self, strict, true, lexical_scope, this_scope, interner) {
+                Ok(created_scopes) => created_scopes,
+                Err(reason) => return Err(format!("Failed to analyze scope: {reason}")),
+            };
 
         variable_scope.escape_all_bindings();
         lexical_scope.escape_all_bindings();
         variable_scope.reorder_binding_indices();
         lexical_scope.reorder_binding_indices();
-        optimize_scope_indices(self, lexical_scope);
+        optimize_scope_indices(created_scopes);
 
         Ok(bindings)
     }
@@ -185,8 +185,8 @@ impl Module {
         scope: &Scope,
         interner: &Interner,
     ) -> Result<(), &'static str> {
-        collect_bindings(self, true, false, scope, scope, interner)?;
-        optimize_scope_indices(self, &self.scope.clone());
+        let created_scopes = collect_bindings(self, true, false, scope, scope, interner)?;
+        optimize_scope_indices(created_scopes);
 
         Ok(())
     }

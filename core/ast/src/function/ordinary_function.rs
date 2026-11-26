@@ -5,7 +5,7 @@ use crate::{
     join_nodes,
     operations::{ContainsSymbol, contains},
     scope::{FunctionScopes, Scope},
-    scope_analyzer::{collect_bindings, optimize_scope_indices_function_constructor},
+    scope_analyzer::{collect_bindings, optimize_scope_indices},
     visitor::{VisitWith, Visitor, VisitorMut},
 };
 use boa_interner::{Interner, ToIndentedString};
@@ -280,8 +280,11 @@ impl FunctionExpression {
         scope: &Scope,
         interner: &Interner,
     ) -> Result<(), &'static str> {
-        collect_bindings(self, strict, false, scope, scope, interner)?;
-        optimize_scope_indices_function_constructor(self, scope);
+        let mut created_scopes = collect_bindings(self, strict, false, scope, scope, interner)?;
+        // The `Function` constructor always creates the function scope at runtime.
+        created_scopes.force_function_scope(&self.scopes.function_scope);
+        self.scopes.requires_function_scope = true;
+        optimize_scope_indices(created_scopes);
         Ok(())
     }
 }

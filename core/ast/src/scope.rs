@@ -594,6 +594,11 @@ impl Scope {
         self.inner.outer.as_ref()
     }
 
+    /// Checks if both values are the same scope.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Returns the unique ID of this scope.
     #[must_use]
     pub fn unique_id(&self) -> u32 {
