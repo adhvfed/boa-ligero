@@ -374,7 +374,7 @@ fn generate_flowgraph<R: ReadChar>(
     let code = script
         .codeblock(context)
         .map_err(|e| e.into_erased(context))?;
-    code.compile_lazy_functions();
+    code.compile_lazy_functions(context);
     let direction = match direction {
         Some(FlowgraphDirection::TopToBottom) | None => Direction::TopToBottom,
         Some(FlowgraphDirection::BottomToTop) => Direction::BottomToTop,

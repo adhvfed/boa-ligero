@@ -1859,7 +1859,10 @@ impl SourceTextModule {
             // are correctly resolved to the outer functions instead of as global bindings.
             let functions = functions
                 .into_iter()
-                .map(|(spec, locator)| (compiler.function(spec), locator))
+                .map(|(spec, locator)| {
+                    let lazy_optimizations = compiler.lazy_optimizations;
+                    (compiler.function(spec, lazy_optimizations), locator)
+                })
                 .collect::<Vec<_>>();
 
             compiler.compile_module_item_list(source.items());

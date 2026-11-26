@@ -465,6 +465,12 @@ impl ObjectMethodDefinition {
         &self.name
     }
 
+    /// Returns a mutable reference to the name of the object method definition.
+    #[inline]
+    pub const fn name_mut(&mut self) -> &mut PropertyName {
+        &mut self.name
+    }
+
     /// Returns the parameters of the object method definition.
     #[inline]
     #[must_use]

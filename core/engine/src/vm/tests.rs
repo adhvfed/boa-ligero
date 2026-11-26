@@ -205,7 +205,7 @@ fn emotion_hash_summary_preserves_exact_instruction_accounting() {
             .as_object()
             .expect("hash must be a function object");
         assert!(object.is::<OrdinaryFunction>(), "hash must be ordinary");
-        OrdinaryFunction::compile(&object)
+        OrdinaryFunction::compile(&object, &mut interpreted)
             .pure_function_plan
             .set(None)
             .expect("proof cache must be cold before the first call");

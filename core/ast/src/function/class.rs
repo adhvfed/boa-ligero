@@ -80,6 +80,23 @@ impl ClassDeclaration {
         &self.elements
     }
 
+    /// Returns mutable references to the super class ref, the constructor and
+    /// the elements of the class declaration.
+    #[inline]
+    pub fn parts_mut(
+        &mut self,
+    ) -> (
+        Option<&mut Expression>,
+        Option<&mut FunctionExpression>,
+        &mut [ClassElement],
+    ) {
+        (
+            self.super_ref.as_mut(),
+            self.constructor.as_mut(),
+            &mut self.elements,
+        )
+    }
+
     /// Gets the scope containing the class name binding.
     #[inline]
     #[must_use]
@@ -234,6 +251,23 @@ impl ClassExpression {
     #[must_use]
     pub const fn elements(&self) -> &[ClassElement] {
         &self.elements
+    }
+
+    /// Returns mutable references to the super class ref, the constructor and
+    /// the elements of the class expression.
+    #[inline]
+    pub fn parts_mut(
+        &mut self,
+    ) -> (
+        Option<&mut Expression>,
+        Option<&mut FunctionExpression>,
+        &mut [ClassElement],
+    ) {
+        (
+            self.super_ref.as_mut(),
+            self.constructor.as_mut(),
+            &mut self.elements,
+        )
     }
 
     /// Gets the scope containing the class name binding if it exists.
@@ -737,7 +771,7 @@ impl ClassMethodDefinition {
 
     /// Returns a mutable reference to the name of the class method definition.
     #[inline]
-    pub(crate) const fn name_mut(&mut self) -> &mut ClassElementName {
+    pub const fn name_mut(&mut self) -> &mut ClassElementName {
         &mut self.name
     }
 

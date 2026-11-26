@@ -1,17 +1,21 @@
 pub(crate) mod pass;
-pub(crate) mod walker;
 
-use self::{
-    pass::{ConstantFolding, DeadCodeElimination, StrengthReduction},
-    walker::Walker,
-};
+use self::pass::{ConstantFolding, DeadCodeElimination, StrengthReduction};
 use crate::Context;
 use bitflags::bitflags;
 use boa_ast::{
-    Expression, StatementList,
-    statement::Statement,
+    Declaration, Expression, StatementList, StatementListItem,
+    expression::literal::ObjectMethodDefinition,
+    function::{
+        ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
+        AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
+        ClassElementName, ClassExpression, FormalParameterList, FunctionBody, FunctionDeclaration,
+        FunctionExpression, GeneratorDeclaration, GeneratorExpression,
+    },
+    statement::{LabelledItem, Statement},
     visitor::{VisitWith, VisitorMut},
 };
+use boa_interner::Interner;
 use std::{fmt, ops::ControlFlow};
 
 bitflags! {
@@ -83,17 +87,42 @@ impl fmt::Display for OptimizerStatistics {
 }
 
 /// This represents an AST optimizer.
+///
+/// Dead code elimination runs only on statements that no expression encloses,
+/// such as the body of a function declaration. In the body of a function
+/// expression, the optimizer folds expressions only.
 #[derive(Debug)]
 pub(crate) struct Optimizer<'context> {
     statistics: OptimizerStatistics,
+    options: OptimizerOptions,
+    /// Whether the node being visited lies inside an expression.
+    in_expression: bool,
+    /// Whether to leave out the parameters and body of the functions that
+    /// compile on their first call. Those functions are folded when they
+    /// compile, see [`Optimizer::apply_to_lazy_function`].
+    skip_lazy_functions: bool,
+    /// Whether the labelled statement being visited is a statement of the
+    /// script itself, which makes a function it labels compile with the
+    /// script.
+    top_level_label: bool,
+    interner: &'context mut Interner,
     context: &'context mut Context,
 }
 
 impl<'context> Optimizer<'context> {
     /// Create a optimizer.
-    pub(crate) fn new(context: &'context mut Context) -> Self {
+    pub(crate) fn new(
+        options: OptimizerOptions,
+        interner: &'context mut Interner,
+        context: &'context mut Context,
+    ) -> Self {
         Self {
             statistics: OptimizerStatistics::default(),
+            options,
+            in_expression: false,
+            skip_lazy_functions: false,
+            top_level_label: false,
+            interner,
             context,
         }
     }
@@ -109,9 +138,8 @@ impl<'context> Optimizer<'context> {
     /// a non-literal into a literal or back, so running strength reduction on
     /// a child before constant folding sees the parent changes nothing.
     fn run_all(&mut self, expr: &mut Expression) {
-        let options = self.context.optimizer_options();
-        let fold = options.contains(OptimizerOptions::CONSTANT_FOLDING);
-        let reduce = options.contains(OptimizerOptions::STRENGTH_REDUCTION);
+        let fold = self.options.contains(OptimizerOptions::CONSTANT_FOLDING);
+        let reduce = self.options.contains(OptimizerOptions::STRENGTH_REDUCTION);
         if fold {
             self.statistics.constant_folding_run_count += 1;
             self.statistics.constant_folding_pass_count += 1;
@@ -124,51 +152,203 @@ impl<'context> Optimizer<'context> {
             return;
         }
 
-        let context = &mut *self.context;
-        let mut walker = Walker::new(|expr: &mut Expression| -> PassAction<Expression> {
-            let mut action = PassAction::Keep;
-            if fold {
-                match ConstantFolding::fold_expression(expr, context) {
-                    PassAction::Keep => {}
-                    PassAction::Modified => action = PassAction::Modified,
-                    PassAction::Replace(new) => {
-                        *expr = new;
-                        action = PassAction::Modified;
-                    }
-                }
-            }
-            if reduce {
-                match StrengthReduction::reduce_expression(expr) {
-                    PassAction::Keep => {}
-                    PassAction::Modified => action = PassAction::Modified,
-                    PassAction::Replace(new) => return PassAction::Replace(new),
-                }
-            }
-            action
-        });
-        walker.walk_expression_postorder(expr);
+        self.in_expression = true;
+        self.fold_postorder(expr, fold, reduce);
+        self.in_expression = false;
     }
 
-    pub(crate) fn apply(&mut self, statement_list: &mut StatementList) -> OptimizerStatistics {
-        let _ = self.visit_statement_list_mut(statement_list);
+    /// Folds the children of `expr`, then `expr` itself.
+    fn fold_postorder(&mut self, expr: &mut Expression, fold: bool, reduce: bool) {
+        let _ = expr.visit_with_mut(self);
 
-        #[allow(clippy::print_stdout)]
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::STATISTICS)
+        if fold
+            && let PassAction::Replace(new) =
+                ConstantFolding::fold_expression(expr, self.interner, self.context)
         {
+            *expr = new;
+        }
+        if reduce && let PassAction::Replace(new) = StrengthReduction::reduce_expression(expr) {
+            *expr = new;
+        }
+    }
+
+    fn print_statistics(&self) {
+        #[allow(clippy::print_stdout)]
+        if self.options.contains(OptimizerOptions::STATISTICS) {
             println!("{}", self.statistics);
         }
+    }
+
+    /// Optimizes `statement_list` and every function in it.
+    pub(crate) fn apply(&mut self, statement_list: &mut StatementList) -> OptimizerStatistics {
+        let _ = self.visit_statement_list_mut(statement_list);
+        self.print_statistics();
         self.statistics
     }
+
+    /// Optimizes the statements of a script, except the functions that will
+    /// compile on their first call.
+    ///
+    /// A function that the script declares at its top level compiles with the
+    /// script, so this optimizes its body. It still leaves out the functions
+    /// nested in that body.
+    pub(crate) fn apply_to_script(
+        &mut self,
+        statement_list: &mut StatementList,
+    ) -> OptimizerStatistics {
+        self.skip_lazy_functions = true;
+        for item in statement_list.statements_mut() {
+            let _ = match item {
+                StatementListItem::Declaration(declaration) => match declaration.as_mut() {
+                    Declaration::FunctionDeclaration(f) => f.visit_with_mut(self),
+                    Declaration::GeneratorDeclaration(f) => f.visit_with_mut(self),
+                    Declaration::AsyncFunctionDeclaration(f) => f.visit_with_mut(self),
+                    Declaration::AsyncGeneratorDeclaration(f) => f.visit_with_mut(self),
+                    declaration => self.visit_declaration_mut(declaration),
+                },
+                StatementListItem::Statement(statement) => {
+                    self.top_level_label = matches!(**statement, Statement::Labelled(_));
+                    let result = self.visit_statement_mut(statement);
+                    self.top_level_label = false;
+                    result
+                }
+            };
+        }
+        self.print_statistics();
+        self.statistics
+    }
+
+    /// Optimizes the parameters and body of a function that compiles on its
+    /// first call, just before it compiles. This leaves out the functions
+    /// nested in it, which compile on their own first call.
+    pub(crate) fn apply_to_lazy_function(
+        &mut self,
+        parameters: &mut FormalParameterList,
+        body: &mut FunctionBody,
+    ) {
+        self.skip_lazy_functions = true;
+        let _ = self.visit_formal_parameter_list_mut(parameters);
+        let _ = self.visit_function_body_mut(body);
+    }
+
+    /// Visits the parts of a class that compile with the class: the computed
+    /// keys, the field initializers, the static blocks and the constructor.
+    fn visit_class_parts(
+        &mut self,
+        super_ref: Option<&mut Expression>,
+        constructor: Option<&mut FunctionExpression>,
+        elements: &mut [ClassElement],
+    ) -> ControlFlow<()> {
+        if let Some(super_ref) = super_ref {
+            self.visit_expression_mut(super_ref)?;
+        }
+        if let Some(constructor) = constructor {
+            constructor.visit_with_mut(self)?;
+        }
+        for element in elements {
+            self.visit_class_element_mut(element)?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Implements a visitor method that leaves out a function that compiles on
+/// its first call.
+macro_rules! skip_lazy_function {
+    ($($method:ident: $node:ty),* $(,)?) => {
+        $(
+            fn $method(&mut self, node: &'ast mut $node) -> ControlFlow<Self::BreakTy> {
+                if self.skip_lazy_functions {
+                    return ControlFlow::Continue(());
+                }
+                node.visit_with_mut(self)
+            }
+        )*
+    };
 }
 
 impl<'ast> VisitorMut<'ast> for Optimizer<'_> {
     type BreakTy = ();
 
+    skip_lazy_function! {
+        visit_function_declaration_mut: FunctionDeclaration,
+        visit_generator_declaration_mut: GeneratorDeclaration,
+        visit_async_function_declaration_mut: AsyncFunctionDeclaration,
+        visit_async_generator_declaration_mut: AsyncGeneratorDeclaration,
+        visit_function_expression_mut: FunctionExpression,
+        visit_generator_expression_mut: GeneratorExpression,
+        visit_async_function_expression_mut: AsyncFunctionExpression,
+        visit_async_generator_expression_mut: AsyncGeneratorExpression,
+        visit_arrow_function_mut: ArrowFunction,
+        visit_async_arrow_function_mut: AsyncArrowFunction,
+    }
+
+    fn visit_object_method_definition_mut(
+        &mut self,
+        node: &'ast mut ObjectMethodDefinition,
+    ) -> ControlFlow<Self::BreakTy> {
+        if self.skip_lazy_functions {
+            return self.visit_property_name_mut(node.name_mut());
+        }
+        node.visit_with_mut(self)
+    }
+
+    fn visit_class_element_mut(
+        &mut self,
+        node: &'ast mut ClassElement,
+    ) -> ControlFlow<Self::BreakTy> {
+        if self.skip_lazy_functions
+            && let ClassElement::MethodDefinition(method) = node
+        {
+            if let ClassElementName::PropertyName(name) = method.name_mut() {
+                return self.visit_property_name_mut(name);
+            }
+            return ControlFlow::Continue(());
+        }
+        node.visit_with_mut(self)
+    }
+
+    fn visit_class_declaration_mut(
+        &mut self,
+        node: &'ast mut ClassDeclaration,
+    ) -> ControlFlow<Self::BreakTy> {
+        let (super_ref, constructor, elements) = node.parts_mut();
+        self.visit_class_parts(super_ref, constructor, elements)
+    }
+
+    fn visit_class_expression_mut(
+        &mut self,
+        node: &'ast mut ClassExpression,
+    ) -> ControlFlow<Self::BreakTy> {
+        let (super_ref, constructor, elements) = node.parts_mut();
+        self.visit_class_parts(super_ref, constructor, elements)
+    }
+
+    fn visit_labelled_item_mut(
+        &mut self,
+        node: &'ast mut LabelledItem,
+    ) -> ControlFlow<Self::BreakTy> {
+        let top_level = std::mem::take(&mut self.top_level_label);
+        match node {
+            LabelledItem::FunctionDeclaration(f) if top_level => f.visit_with_mut(self),
+            LabelledItem::Statement(statement @ Statement::Labelled(_)) => {
+                self.top_level_label = top_level;
+                let result = self.visit_statement_mut(statement);
+                self.top_level_label = false;
+                result
+            }
+            _ => node.visit_with_mut(self),
+        }
+    }
+
     fn visit_expression_mut(&mut self, node: &'ast mut Expression) -> ControlFlow<Self::BreakTy> {
-        self.run_all(node);
+        if self.in_expression {
+            let fold = self.options.contains(OptimizerOptions::CONSTANT_FOLDING);
+            let reduce = self.options.contains(OptimizerOptions::STRENGTH_REDUCTION);
+            self.fold_postorder(node, fold, reduce);
+        } else {
+            self.run_all(node);
+        }
         ControlFlow::Continue(())
     }
 
@@ -178,10 +358,10 @@ impl<'ast> VisitorMut<'ast> for Optimizer<'_> {
         node.visit_with_mut(self)?;
 
         // Then apply dead code elimination if enabled.
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::DEAD_CODE_ELIMINATION)
+        if !self.in_expression
+            && self
+                .options
+                .contains(OptimizerOptions::DEAD_CODE_ELIMINATION)
         {
             match node {
                 Statement::If(if_stmt) => {

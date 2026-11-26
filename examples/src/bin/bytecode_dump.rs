@@ -37,7 +37,7 @@ fn main() {
             Ok(script) => match script.codeblock(&mut context) {
                 Err(error) => format!("compile error: {error}\n"),
                 Ok(code) => {
-                    code.compile_lazy_functions();
+                    code.compile_lazy_functions(&mut context);
                     code.display_tree()
                 }
             },

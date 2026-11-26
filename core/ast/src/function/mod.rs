@@ -140,8 +140,10 @@ impl VisitWith for FunctionBody {
     where
         V: VisitorMut<'a>,
     {
-        // The statements are only shared once a compiler keeps the body, after
-        // every pass that changes the AST, so this does not copy them.
+        // The optimizer changes a body before a compiler keeps it, or when the
+        // function compiles on its first call. By then the code around the
+        // function has dropped its syntax tree, so the statements are not
+        // shared and this does not copy them.
         for statement in &mut *Rc::make_mut(&mut self.statements).statements {
             visitor.visit_statement_list_item_mut(statement)?;
         }

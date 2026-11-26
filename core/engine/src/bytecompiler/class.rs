@@ -45,6 +45,7 @@ pub(crate) struct ClassSpec<'a> {
     elements: &'a [ClassElement],
     has_binding_identifier: bool,
     name_scope: Option<&'a Scope>,
+    is_expression: bool,
 }
 
 impl<'a> From<&'a ClassDeclaration> for ClassSpec<'a> {
@@ -56,6 +57,7 @@ impl<'a> From<&'a ClassDeclaration> for ClassSpec<'a> {
             elements: class.elements(),
             has_binding_identifier: true,
             name_scope: Some(class.name_scope()),
+            is_expression: false,
         }
     }
 }
@@ -69,6 +71,7 @@ impl<'a> From<&'a ClassExpression> for ClassSpec<'a> {
             elements: class.elements(),
             has_binding_identifier: class.name().is_some(),
             name_scope: class.name_scope(),
+            is_expression: true,
         }
     }
 }
@@ -108,6 +111,12 @@ impl ByteCompiler<'_> {
             self.source_path.clone(),
         );
         compiler.lazy_functions.clone_from(&self.lazy_functions);
+        let lazy_optimizations = if class.is_expression {
+            self.expression_lazy_optimizations()
+        } else {
+            self.lazy_optimizations
+        };
+        compiler.lazy_optimizations = lazy_optimizations;
 
         compiler.code_block_flags |= CodeBlockFlags::IS_CLASS_CONSTRUCTOR;
 
@@ -227,7 +236,7 @@ impl ByteCompiler<'_> {
                 ClassElement::MethodDefinition(m) => match m.name() {
                     ClassElementName::PropertyName(PropertyName::Literal(name)) => {
                         let index = self.get_or_insert_name(name.sym());
-                        let method = self.method(m.into());
+                        let method = self.method(m.into(), lazy_optimizations);
 
                         let object_register = if m.is_static() {
                             &class_register
@@ -287,7 +296,7 @@ impl ByteCompiler<'_> {
                         self.compile_expr(name, &key);
                         self.bytecode
                             .emit_to_property_key(key.variable(), key.variable());
-                        let method = self.method(m.into());
+                        let method = self.method(m.into(), lazy_optimizations);
                         let object_register = if m.is_static() {
                             &class_register
                         } else {
@@ -344,7 +353,7 @@ impl ByteCompiler<'_> {
                     }
                     ClassElementName::PrivateName(name) => {
                         let index = self.get_or_insert_private_name(*name);
-                        let method = self.method(m.into());
+                        let method = self.method(m.into(), lazy_optimizations);
                         match (m.is_static(), m.kind()) {
                             (true, MethodDefinitionKind::Get) => {
                                 self.bytecode.emit_set_private_getter(
@@ -419,6 +428,7 @@ impl ByteCompiler<'_> {
                     field_compiler
                         .lazy_functions
                         .clone_from(&self.lazy_functions);
+                    field_compiler.lazy_optimizations = lazy_optimizations;
 
                     // Function environment
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
@@ -473,6 +483,7 @@ impl ByteCompiler<'_> {
                     field_compiler
                         .lazy_functions
                         .clone_from(&self.lazy_functions);
+                    field_compiler.lazy_optimizations = lazy_optimizations;
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
@@ -528,6 +539,7 @@ impl ByteCompiler<'_> {
                     field_compiler
                         .lazy_functions
                         .clone_from(&self.lazy_functions);
+                    field_compiler.lazy_optimizations = lazy_optimizations;
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
@@ -575,6 +587,7 @@ impl ByteCompiler<'_> {
                     field_compiler
                         .lazy_functions
                         .clone_from(&self.lazy_functions);
+                    field_compiler.lazy_optimizations = lazy_optimizations;
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
@@ -619,6 +632,7 @@ impl ByteCompiler<'_> {
                         self.source_path.clone(),
                     );
                     compiler.lazy_functions.clone_from(&self.lazy_functions);
+                    compiler.lazy_optimizations = lazy_optimizations;
                     compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
                     let _ = compiler.push_scope(block.scopes().function_scope());
 

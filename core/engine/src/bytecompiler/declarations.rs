@@ -532,6 +532,7 @@ impl ByteCompiler<'_> {
                 .in_with(self.in_with)
                 .source_path(self.source_path.clone())
                 .lazy_functions(self.lazy_functions.clone())
+                .lazy_optimizations(self.lazy_optimizations)
                 .compile(
                     parameters,
                     body,

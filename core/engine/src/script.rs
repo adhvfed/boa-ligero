@@ -21,6 +21,7 @@ use crate::{
     bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
     environments::EnvironmentStack,
     js_string,
+    optimizer::{Optimizer, OptimizerOptions},
     realm::Realm,
     spanned_source_text::SourceText,
     vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock},
@@ -46,7 +47,12 @@ impl std::fmt::Debug for Script {
 
 #[derive(Trace, Debug, Finalize)]
 enum ScriptPhase {
-    Ast(#[unsafe_ignore_trace] boa_ast::Script),
+    /// The syntax tree, and the optimizations that its functions apply when
+    /// they compile on their first call.
+    Ast(
+        #[unsafe_ignore_trace] boa_ast::Script,
+        #[unsafe_ignore_trace] OptimizerOptions,
+    ),
     Codeblock(Gc<CodeBlock>),
 }
 
@@ -93,12 +99,12 @@ impl Script {
     ) -> JsResult<Self> {
         let path = src.path().map(Path::to_path_buf);
         let scope = context.realm().scope().clone();
-        let (code, source_text) = parse_script(src, &scope, context)?;
+        let (code, lazy_optimizations, source_text) = parse_script(src, &scope, context)?;
 
         Ok(Self {
             inner: Gc::new(Inner {
                 realm: realm.unwrap_or_else(|| context.realm().clone()),
-                phase: GcRefCell::new(ScriptPhase::Ast(code)),
+                phase: GcRefCell::new(ScriptPhase::Ast(code, lazy_optimizations)),
                 source_text,
                 loaded_modules: GcRefCell::default(),
                 host_defined: HostDefined::default(),
@@ -130,7 +136,7 @@ impl Script {
     ) -> JsResult<Self> {
         let path = src.path().map(Path::to_path_buf);
         let scope = Scope::new_global();
-        let (code, source_text) = parse_script(src, &scope, context)?;
+        let (code, lazy_optimizations, source_text) = parse_script(src, &scope, context)?;
         let statements = code.statements();
         if !boa_ast::operations::lexically_declared_names(statements).is_empty()
             || !boa_ast::operations::var_declared_names(statements).is_empty()
@@ -140,7 +146,14 @@ impl Script {
                 .with_message("a shareable script cannot declare global bindings")
                 .into());
         }
-        let code = compile_script(&code, &scope, source_text.clone(), path.as_deref(), context)?;
+        let code = compile_script(
+            &code,
+            lazy_optimizations,
+            &scope,
+            source_text.clone(),
+            path.as_deref(),
+            context,
+        )?;
         Ok(Self {
             inner: Gc::new(Inner {
                 realm: context.realm().clone(),
@@ -172,7 +185,9 @@ impl Script {
         }
         let phase = match &*self.inner.phase.borrow() {
             ScriptPhase::Codeblock(code) => ScriptPhase::Codeblock(code.clone()),
-            ScriptPhase::Ast(_) => unreachable!("a shareable script is compiled when it is parsed"),
+            ScriptPhase::Ast(..) => {
+                unreachable!("a shareable script is compiled when it is parsed")
+            }
         };
         Ok(Self {
             inner: Gc::new(Inner {
@@ -192,13 +207,23 @@ impl Script {
     /// This is a no-op if this has been called previously.
     pub fn codeblock(&self, context: &mut Context) -> JsResult<Gc<CodeBlock>> {
         let cb = {
-            let phase = self.inner.phase.borrow();
-            let source = match &*phase {
+            let mut phase = self.inner.phase.borrow_mut();
+            let (source, lazy_optimizations) = match &mut *phase {
                 ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
-                ScriptPhase::Ast(source) => source,
+                ScriptPhase::Ast(source, lazy_optimizations) => (source, lazy_optimizations),
             };
+            // Functions stopped compiling lazily after the script was parsed,
+            // so the functions that the optimizer left out compile now.
+            if !context.lazy_functions() && !lazy_optimizations.is_empty() {
+                let interner = context.shared_interner();
+                let mut interner = interner.borrow_mut();
+                Optimizer::new(*lazy_optimizations, &mut interner, context)
+                    .apply(source.statements_mut());
+                *lazy_optimizations = OptimizerOptions::empty();
+            }
             compile_script(
                 source,
+                *lazy_optimizations,
                 self.inner.realm.scope(),
                 self.get_source(),
                 self.path(),
@@ -316,26 +341,28 @@ impl Script {
 }
 
 /// Parses `src` against `scope` and applies the context's optimizer.
+///
+/// Also returns the optimizations that the functions left out by the
+/// optimizer apply when they compile, see [`Context::optimize_script`].
 fn parse_script<R: ReadChar>(
     src: Source<'_, R>,
     scope: &Scope,
     context: &mut Context,
-) -> JsResult<(boa_ast::Script, SourceText)> {
+) -> JsResult<(boa_ast::Script, OptimizerOptions, SourceText)> {
     let mut parser = Parser::new(src);
     parser.set_identifier(context.next_parser_identifier());
     if context.is_strict() {
         parser.set_strict();
     }
     let (mut code, source) = parser.parse_script_with_source(scope, &mut context.interner_mut())?;
-    if !context.optimizer_options().is_empty() {
-        context.optimize_statement_list(code.statements_mut());
-    }
-    Ok((code, SourceText::new(source)))
+    let lazy_optimizations = context.optimize_script(code.statements_mut());
+    Ok((code, lazy_optimizations, SourceText::new(source)))
 }
 
 /// Compiles the top level of `source`, whose global scope is `scope`.
 fn compile_script(
     source: &boa_ast::Script,
+    lazy_optimizations: OptimizerOptions,
     scope: &Scope,
     source_text: SourceText,
     path: Option<&Path>,
@@ -368,6 +395,7 @@ fn compile_script(
         compiler.annex_b_function_names = annex_b_function_names;
     }
     compiler.lazy_functions = lazy_functions;
+    compiler.lazy_optimizations = lazy_optimizations;
 
     compiler.global_declaration_instantiation(source);
     compiler.compile_statement_list(source.statements(), true, false);

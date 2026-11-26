@@ -44,6 +44,7 @@ use crate::{
     JsBigInt, JsString, SourceText, SpannedSourceText,
     builtins::function::{ThisMode, arguments::MappedArguments},
     js_string,
+    optimizer::OptimizerOptions,
     vm::{
         CallFrame, CodeBlock, CodeBlockFlags, Constant, ElementIC, GeneratorResumeKind,
         GlobalFunctionBinding, Handler, InlineCache,
@@ -560,6 +561,13 @@ pub struct ByteCompiler<'ctx> {
     /// which compiling them later needs.
     pub(crate) lazy_functions: Option<Rc<RefCell<Interner>>>,
 
+    /// The optimizations that a function declared in this code applies to its
+    /// parameters and body when it compiles on its first call. A function
+    /// expression leaves out dead code elimination, like the optimizer does
+    /// for any code inside an expression. Empty when the functions in this
+    /// code are optimized already, or are not optimized at all.
+    pub(crate) lazy_optimizations: OptimizerOptions,
+
     /// Used to determine if a we emitted a `CreateUnmappedArgumentsObject` opcode
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
@@ -690,6 +698,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             annex_b_function_names: Vec::new(),
             in_with,
             lazy_functions: None,
+            lazy_optimizations: OptimizerOptions::empty(),
             emitted_mapped_arguments_object_opcode: false,
 
             global_lexs: Vec::new(),
@@ -2745,6 +2754,13 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    /// Returns [`Self::lazy_optimizations`] for a function that is an
+    /// expression, or that lies inside one.
+    fn expression_lazy_optimizations(&self) -> OptimizerOptions {
+        self.lazy_optimizations
+            .difference(OptimizerOptions::DEAD_CODE_ELIMINATION)
+    }
+
     /// Compiles a function nested in this code block, or defers compiling it
     /// until the function is first called or constructed.
     fn compile_nested_function(
@@ -2780,7 +2796,11 @@ impl<'ctx> ByteCompiler<'ctx> {
 
     /// Compiles a function AST Node into bytecode, and returns its index into
     /// the `functions` array.
-    pub(crate) fn function(&mut self, function: FunctionSpec<'_>) -> u32 {
+    pub(crate) fn function(
+        &mut self,
+        function: FunctionSpec<'_>,
+        lazy_optimizations: OptimizerOptions,
+    ) -> u32 {
         let (generator, r#async, arrow) = (
             function.kind.is_generator(),
             function.kind.is_async(),
@@ -2814,7 +2834,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions.clone());
+            .lazy_functions(self.lazy_functions.clone())
+            .lazy_optimizations(lazy_optimizations);
         let code = self.compile_nested_function(
             compiler,
             parameters,
@@ -2835,7 +2856,11 @@ impl<'ctx> ByteCompiler<'ctx> {
         dst: &Register,
     ) {
         let name = function.name;
-        let index = self.function(function);
+        let lazy_optimizations = match node_kind {
+            NodeKind::Declaration => self.lazy_optimizations,
+            NodeKind::Expression => self.expression_lazy_optimizations(),
+        };
+        let index = self.function(function, lazy_optimizations);
         self.emit_get_function(dst, index);
         match node_kind {
             NodeKind::Declaration => {
@@ -2894,7 +2919,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions.clone());
+            .lazy_functions(self.lazy_functions.clone())
+            .lazy_optimizations(self.expression_lazy_optimizations());
         let code = self.compile_nested_function(
             compiler,
             parameters,
@@ -2910,7 +2936,11 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     /// Compile a class method AST Node into bytecode.
-    fn method(&mut self, function: FunctionSpec<'_>) -> Register {
+    fn method(
+        &mut self,
+        function: FunctionSpec<'_>,
+        lazy_optimizations: OptimizerOptions,
+    ) -> Register {
         let (generator, r#async, arrow) = (
             function.kind.is_generator(),
             function.kind.is_async(),
@@ -2943,7 +2973,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(function.name_scope.cloned())
             .source_path(self.source_path.clone())
-            .lazy_functions(self.lazy_functions.clone());
+            .lazy_functions(self.lazy_functions.clone())
+            .lazy_optimizations(lazy_optimizations);
         let code = self.compile_nested_function(
             compiler,
             parameters,

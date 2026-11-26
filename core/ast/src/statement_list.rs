@@ -130,6 +130,12 @@ impl StatementList {
         &self.statements
     }
 
+    /// Gets a mutable reference to the list of statements.
+    #[inline]
+    pub fn statements_mut(&mut self) -> &mut [StatementListItem] {
+        &mut self.statements
+    }
+
     /// Get the strict mode.
     #[inline]
     #[must_use]

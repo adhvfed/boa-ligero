@@ -1,8 +1,9 @@
 use crate::{
-    JsString, SpannedSourceText,
+    Context, JsString, SpannedSourceText,
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
     js_string,
+    optimizer::{Optimizer, OptimizerOptions},
     vm::{
         CodeBlock, CodeBlockFlags,
         source_info::{SourceInfo, SourceMap, SourcePath},
@@ -29,6 +30,7 @@ pub(crate) struct FunctionCompiler {
     in_with: bool,
     force_function_scope: bool,
     lazy_functions: Option<Rc<RefCell<Interner>>>,
+    lazy_optimizations: OptimizerOptions,
     name_scope: Option<Scope>,
     spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
@@ -47,6 +49,7 @@ impl FunctionCompiler {
             in_with: false,
             force_function_scope: false,
             lazy_functions: None,
+            lazy_optimizations: OptimizerOptions::empty(),
             name_scope: None,
             spanned_source_text,
             source_path: SourcePath::None,
@@ -121,6 +124,14 @@ impl FunctionCompiler {
     /// the given interner, which must be the one this function compiles with.
     pub(crate) fn lazy_functions(mut self, lazy_functions: Option<Rc<RefCell<Interner>>>) -> Self {
         self.lazy_functions = lazy_functions;
+        self
+    }
+
+    /// Set the optimizations that this function applies to its parameters and
+    /// body when it compiles on its first call. The functions declared in it
+    /// apply them too, see [`ByteCompiler::lazy_optimizations`].
+    pub(crate) const fn lazy_optimizations(mut self, lazy_optimizations: OptimizerOptions) -> Self {
+        self.lazy_optimizations = lazy_optimizations;
         self
     }
 
@@ -244,6 +255,7 @@ impl FunctionCompiler {
 
         compiler.length = length;
         compiler.lazy_functions = self.lazy_functions;
+        compiler.lazy_optimizations = self.lazy_optimizations;
         compiler.code_block_flags = flags;
         compiler.this_mode = this_mode;
 
@@ -333,12 +345,24 @@ pub(crate) struct LazyFunction {
 }
 
 impl LazyFunction {
-    /// Compiles the function.
+    /// Optimizes and compiles the function.
+    ///
+    /// The optimizer interns strings in the interner of the syntax tree, and
+    /// runs operators on literals in `context`, which may be another context.
     ///
     /// # Panics
     ///
-    /// Panics if the interner is borrowed mutably.
-    pub(crate) fn compile(self) -> Gc<CodeBlock> {
+    /// Panics if the interner is borrowed.
+    pub(crate) fn compile(mut self, context: &mut Context) -> Gc<CodeBlock> {
+        if self
+            .compiler
+            .lazy_optimizations
+            .intersects(OptimizerOptions::OPTIMIZE_ALL)
+        {
+            let mut interner = self.interner.borrow_mut();
+            Optimizer::new(self.compiler.lazy_optimizations, &mut interner, context)
+                .apply_to_lazy_function(&mut self.parameters, &mut self.body);
+        }
         let interner = self.interner.borrow();
         self.compiler.compile(
             &self.parameters,

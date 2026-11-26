@@ -338,8 +338,35 @@ impl Context {
         &mut self,
         statement_list: &mut StatementList,
     ) -> OptimizerStatistics {
-        let mut optimizer = Optimizer::new(self);
-        optimizer.apply(statement_list)
+        let interner = self.shared_interner();
+        let mut interner = interner.borrow_mut();
+        Optimizer::new(self.optimizer_options, &mut interner, self).apply(statement_list)
+    }
+
+    /// Applies optimizations to the statements of a script.
+    ///
+    /// When functions compile on their first call, this leaves those
+    /// functions out and returns the optimizations they apply when they
+    /// compile. Otherwise it returns no optimizations.
+    pub(crate) fn optimize_script(
+        &mut self,
+        statement_list: &mut StatementList,
+    ) -> OptimizerOptions {
+        let options = self.optimizer_options;
+        if options.is_empty() {
+            return options;
+        }
+        let lazy_functions = self.lazy_functions;
+        let interner = self.shared_interner();
+        let mut interner = interner.borrow_mut();
+        let mut optimizer = Optimizer::new(options, &mut interner, self);
+        if lazy_functions {
+            optimizer.apply_to_script(statement_list);
+            options.difference(OptimizerOptions::STATISTICS)
+        } else {
+            optimizer.apply(statement_list);
+            OptimizerOptions::empty()
+        }
     }
 
     /// Register a global property.

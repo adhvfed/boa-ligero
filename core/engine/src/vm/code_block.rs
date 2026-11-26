@@ -942,10 +942,10 @@ impl CodeBlock {
     /// Compiles every lazy function nested in this code block, so that
     /// [`Self::display_tree`] prints all of them.
     #[doc(hidden)]
-    pub fn compile_lazy_functions(&self) {
+    pub fn compile_lazy_functions(&self, context: &mut Context) {
         for constant in &self.constants {
             if let Constant::Function(code) = constant {
-                compiled_function(code.clone()).compile_lazy_functions();
+                compiled_function(code.clone(), context).compile_lazy_functions(context);
             }
         }
     }
@@ -1728,16 +1728,17 @@ impl Display for CodeBlock {
 
 /// Returns the compiled code of a function.
 ///
-/// A lazy code block compiles its function the first time this is called,
-/// and every later call returns the same code block. It compiles with the
-/// interner of the context that parsed the function, so the calling context
-/// does not matter.
+/// A lazy code block optimizes and compiles its function the first time this
+/// is called, and every later call returns the same code block. It uses the
+/// interner of the context that parsed the function. The optimizer runs
+/// operators on literals in `context`, which gives the same result in any
+/// context.
 ///
 /// # Panics
 ///
-/// Panics if that interner is borrowed mutably, through
+/// Panics if that interner is borrowed, through [`Context::interner`] or
 /// [`Context::interner_mut`].
-pub(crate) fn compiled_function(code: Gc<CodeBlock>) -> Gc<CodeBlock> {
+pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> Gc<CodeBlock> {
     if !code.is_lazy() {
         return code;
     }
@@ -1749,7 +1750,7 @@ pub(crate) fn compiled_function(code: Gc<CodeBlock>) -> Gc<CodeBlock> {
         .borrow_mut()
         .take()
         .expect("a lazy function keeps its inputs until it is compiled");
-    let compiled = lazy.compile();
+    let compiled = lazy.compile(context);
     debug_assert_eq!(
         code.flags.get().difference(CodeBlockFlags::LAZY).bits(),
         compiled.flags.get().bits(),
