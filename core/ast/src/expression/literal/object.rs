@@ -345,7 +345,7 @@ pub enum PropertyDefinition {
     ///
     /// [spec]: https://tc39.es/ecma262/#prod-MethodDefinition
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Object_initializer#Method_definitions
-    MethodDefinition(ObjectMethodDefinition),
+    MethodDefinition(Box<ObjectMethodDefinition>),
 
     /// The Rest/Spread Properties for ECMAScript proposal (stage 4) adds spread properties to object literals.
     /// It copies own enumerable properties from a provided object onto a new object.
@@ -367,6 +367,13 @@ pub enum PropertyDefinition {
     ///
     /// [spec]: https://tc39.es/ecma262/#prod-CoverInitializedName
     CoverInitializedName(Identifier, Expression),
+}
+
+impl From<ObjectMethodDefinition> for PropertyDefinition {
+    #[inline]
+    fn from(method: ObjectMethodDefinition) -> Self {
+        Self::MethodDefinition(Box::new(method))
+    }
 }
 
 impl VisitWith for PropertyDefinition {

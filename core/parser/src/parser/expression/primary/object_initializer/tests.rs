@@ -78,7 +78,7 @@ fn check_object_short_function() {
             .into(),
             Literal::new(true, Span::new((2, 8), (2, 12))).into(),
         ),
-        PropertyDefinition::MethodDefinition(ObjectMethodDefinition::new(
+        PropertyDefinition::from(ObjectMethodDefinition::new(
             Identifier::new(
                 interner.get_or_intern_static("b", utf16!("b")),
                 Span::new((3, 5), (3, 6)),
@@ -144,7 +144,7 @@ fn check_object_short_function_arguments() {
             .into(),
             Literal::new(true, Span::new((2, 8), (2, 12))).into(),
         ),
-        PropertyDefinition::MethodDefinition(ObjectMethodDefinition::new(
+        PropertyDefinition::from(ObjectMethodDefinition::new(
             Identifier::new(
                 interner.get_or_intern_static("b", utf16!("b")),
                 Span::new((3, 5), (3, 6)),
@@ -195,7 +195,7 @@ fn check_object_getter() {
             .into(),
             Literal::new(true, Span::new((2, 8), (2, 12))).into(),
         ),
-        PropertyDefinition::MethodDefinition(ObjectMethodDefinition::new(
+        PropertyDefinition::from(ObjectMethodDefinition::new(
             Identifier::new(
                 interner.get_or_intern_static("b", utf16!("b")),
                 Span::new((3, 9), (3, 10)),
@@ -260,7 +260,7 @@ fn check_object_setter() {
             .into(),
             Literal::new(true, Span::new((2, 8), (2, 12))).into(),
         ),
-        PropertyDefinition::MethodDefinition(ObjectMethodDefinition::new(
+        PropertyDefinition::from(ObjectMethodDefinition::new(
             Identifier::new(
                 interner.get_or_intern_static("b", utf16!("b")),
                 Span::new((3, 9), (3, 10)),
@@ -302,15 +302,13 @@ fn check_object_setter() {
 fn check_object_short_function_get() {
     let interner = &mut Interner::default();
 
-    let object_properties = vec![PropertyDefinition::MethodDefinition(
-        ObjectMethodDefinition::new(
-            Identifier::new(Sym::GET, Span::new((2, 5), (2, 8))).into(),
-            FormalParameterList::default(),
-            FunctionBody::new(StatementList::default(), Span::new((2, 11), (2, 13))),
-            MethodDefinitionKind::Ordinary,
-            PSEUDO_LINEAR_POS,
-        ),
-    )];
+    let object_properties = vec![PropertyDefinition::from(ObjectMethodDefinition::new(
+        Identifier::new(Sym::GET, Span::new((2, 5), (2, 8))).into(),
+        FormalParameterList::default(),
+        FunctionBody::new(StatementList::default(), Span::new((2, 11), (2, 13))),
+        MethodDefinitionKind::Ordinary,
+        PSEUDO_LINEAR_POS,
+    ))];
 
     check_script_parser(
         indoc! {"
@@ -340,15 +338,13 @@ fn check_object_short_function_get() {
 fn check_object_short_function_set() {
     let interner = &mut Interner::default();
 
-    let object_properties = vec![PropertyDefinition::MethodDefinition(
-        ObjectMethodDefinition::new(
-            Identifier::new(Sym::SET, Span::new((2, 5), (2, 8))).into(),
-            FormalParameterList::default(),
-            FunctionBody::new(StatementList::default(), Span::new((2, 11), (2, 13))),
-            MethodDefinitionKind::Ordinary,
-            PSEUDO_LINEAR_POS,
-        ),
-    )];
+    let object_properties = vec![PropertyDefinition::from(ObjectMethodDefinition::new(
+        Identifier::new(Sym::SET, Span::new((2, 5), (2, 8))).into(),
+        FormalParameterList::default(),
+        FunctionBody::new(StatementList::default(), Span::new((2, 11), (2, 13))),
+        MethodDefinitionKind::Ordinary,
+        PSEUDO_LINEAR_POS,
+    ))];
 
     check_script_parser(
         indoc! {"
@@ -527,19 +523,17 @@ fn check_object_spread() {
 fn check_async_method() {
     let interner = &mut Interner::default();
 
-    let object_properties = vec![PropertyDefinition::MethodDefinition(
-        ObjectMethodDefinition::new(
-            Identifier::new(
-                interner.get_or_intern_static("dive", utf16!("dive")),
-                Span::new((2, 11), (2, 15)),
-            )
-            .into(),
-            FormalParameterList::default(),
-            FunctionBody::new(StatementList::default(), Span::new((2, 18), (2, 20))),
-            MethodDefinitionKind::Async,
-            PSEUDO_LINEAR_POS,
-        ),
-    )];
+    let object_properties = vec![PropertyDefinition::from(ObjectMethodDefinition::new(
+        Identifier::new(
+            interner.get_or_intern_static("dive", utf16!("dive")),
+            Span::new((2, 11), (2, 15)),
+        )
+        .into(),
+        FormalParameterList::default(),
+        FunctionBody::new(StatementList::default(), Span::new((2, 18), (2, 20))),
+        MethodDefinitionKind::Async,
+        PSEUDO_LINEAR_POS,
+    ))];
 
     check_script_parser(
         indoc! {"
@@ -569,19 +563,17 @@ fn check_async_method() {
 fn check_async_generator_method() {
     let interner = &mut Interner::default();
 
-    let object_properties = vec![PropertyDefinition::MethodDefinition(
-        ObjectMethodDefinition::new(
-            Identifier::new(
-                interner.get_or_intern_static("vroom", utf16!("vroom")),
-                Span::new((2, 12), (2, 17)),
-            )
-            .into(),
-            FormalParameterList::default(),
-            FunctionBody::new(StatementList::default(), Span::new((2, 20), (2, 22))),
-            MethodDefinitionKind::AsyncGenerator,
-            PSEUDO_LINEAR_POS,
-        ),
-    )];
+    let object_properties = vec![PropertyDefinition::from(ObjectMethodDefinition::new(
+        Identifier::new(
+            interner.get_or_intern_static("vroom", utf16!("vroom")),
+            Span::new((2, 12), (2, 17)),
+        )
+        .into(),
+        FormalParameterList::default(),
+        FunctionBody::new(StatementList::default(), Span::new((2, 20), (2, 22))),
+        MethodDefinitionKind::AsyncGenerator,
+        PSEUDO_LINEAR_POS,
+    ))];
 
     check_script_parser(
         indoc! {"
@@ -633,19 +625,17 @@ fn check_async_gen_method_lineterminator() {
 fn check_async_ordinary_method() {
     let interner = &mut Interner::default();
 
-    let object_properties = vec![PropertyDefinition::MethodDefinition(
-        ObjectMethodDefinition::new(
-            Identifier::new(
-                interner.get_or_intern_static("async", utf16!("async")),
-                Span::new((2, 5), (2, 10)),
-            )
-            .into(),
-            FormalParameterList::default(),
-            FunctionBody::new(StatementList::default(), Span::new((2, 13), (2, 15))),
-            MethodDefinitionKind::Ordinary,
-            PSEUDO_LINEAR_POS,
-        ),
-    )];
+    let object_properties = vec![PropertyDefinition::from(ObjectMethodDefinition::new(
+        Identifier::new(
+            interner.get_or_intern_static("async", utf16!("async")),
+            Span::new((2, 5), (2, 10)),
+        )
+        .into(),
+        FormalParameterList::default(),
+        FunctionBody::new(StatementList::default(), Span::new((2, 13), (2, 15))),
+        MethodDefinitionKind::Ordinary,
+        PSEUDO_LINEAR_POS,
+    ))];
 
     check_script_parser(
         indoc! {r#"
