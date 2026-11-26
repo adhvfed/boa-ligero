@@ -1002,6 +1002,7 @@ where
             IdentifierReference::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
 
         cursor.expect(Punctuator::Assign, "CoverInitializedName", interner)?;
+        cursor.set_saw_cover_initialized_name();
 
         let expr = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
             .parse(cursor, interner)?;

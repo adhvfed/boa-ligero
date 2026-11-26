@@ -843,6 +843,9 @@ fn invalid_cover_initialized_name_in_nested_code() {
     check_invalid_script("function f() { class C { x = {a = 1}; } }");
     check_invalid_script("class C { static { ({a = 1}); } }");
     check_invalid_script("var o = { get g() { return {a = 1}; } };");
+    check_invalid_script("({a = 1});");
+    check_invalid_script("({a = 1} = {}); ({b = 2});");
+    check_invalid_script("function f() { ({a = 1} = {}); return {b = 2}; }");
 }
 
 #[test]
@@ -852,6 +855,7 @@ fn cover_initialized_name_as_assignment_target() {
         "var f = () => ({a = 1} = {});",
         "var f = async ({a = 1}) => a;",
         "function f() { return x => ({b: ({a = 1} = {})}); }",
+        "var o = { a, b: 1, c() {}, ...d };",
     ] {
         assert!(
             Parser::new(Source::from_bytes(js))

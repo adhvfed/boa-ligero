@@ -37,6 +37,9 @@ pub(super) struct Cursor<R> {
 
     /// Tracks the number of tagged templates that are currently being parsed.
     tagged_templates_count: u32,
+
+    /// Tracks if the parser has built a `CoverInitializedName` such as `{ a = 1 }`.
+    saw_cover_initialized_name: bool,
 }
 
 impl<R> Cursor<R>
@@ -51,6 +54,7 @@ where
             json_parse: false,
             identifier: 0,
             tagged_templates_count: 0,
+            saw_cover_initialized_name: false,
         }
     }
 
@@ -135,6 +139,17 @@ where
     /// Returns `true` if the source read so far had the `super` keyword.
     pub(super) const fn saw_super(&self) -> bool {
         self.buffered_lexer.saw_super()
+    }
+
+    /// Returns `true` if the parser has built a `CoverInitializedName` such as
+    /// `{ a = 1 }` in the source read so far.
+    pub(super) const fn saw_cover_initialized_name(&self) -> bool {
+        self.saw_cover_initialized_name
+    }
+
+    /// Records that the parser has built a `CoverInitializedName`.
+    pub(super) fn set_saw_cover_initialized_name(&mut self) {
+        self.saw_cover_initialized_name = true;
     }
 
     /// Gets the current strict mode for the cursor.
