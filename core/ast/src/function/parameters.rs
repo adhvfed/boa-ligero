@@ -7,7 +7,6 @@ use crate::{
 use bitflags::bitflags;
 use boa_interner::{Interner, Sym, ToInternedString};
 use core::ops::ControlFlow;
-use rustc_hash::FxHashSet;
 
 /// A list of `FormalParameter`s that describes the parameters of a function, as defined by the [spec].
 ///
@@ -31,25 +30,25 @@ impl FormalParameterList {
         }
     }
 
+    /// Parameter lists up to this length are checked for duplicate names by
+    /// comparing every pair, without allocating.
+    const PAIRWISE_DUPLICATE_CHECK_LIMIT: usize = 16;
+
     /// Creates a `FormalParameterList` from a list of [`FormalParameter`]s.
     #[must_use]
     pub fn from_parameters(parameters: Vec<FormalParameter>) -> Self {
         let mut flags = FormalParameterListFlags::default();
         let mut length = 0;
-        let mut names = FxHashSet::default();
+        let mut only_identifiers = true;
 
         for parameter in &parameters {
-            let parameter_names = bound_names(parameter);
-
-            for name in parameter_names {
-                if name == Sym::ARGUMENTS {
-                    flags |= FormalParameterListFlags::HAS_ARGUMENTS;
+            match parameter.variable().binding() {
+                Binding::Identifier(identifier) => {
+                    if identifier.sym() == Sym::ARGUMENTS {
+                        flags |= FormalParameterListFlags::HAS_ARGUMENTS;
+                    }
                 }
-                if names.contains(&name) {
-                    flags |= FormalParameterListFlags::HAS_DUPLICATES;
-                } else {
-                    names.insert(name);
-                }
+                Binding::Pattern(_) => only_identifiers = false,
             }
 
             if parameter.is_rest_param() {
@@ -68,6 +67,31 @@ impl FormalParameterList {
             {
                 length += 1;
             }
+        }
+
+        let has_duplicates =
+            if only_identifiers && parameters.len() <= Self::PAIRWISE_DUPLICATE_CHECK_LIMIT {
+                let name = |parameter: &FormalParameter| match parameter.variable().binding() {
+                    Binding::Identifier(identifier) => identifier.sym(),
+                    Binding::Pattern(_) => unreachable!("all parameters are identifiers"),
+                };
+                parameters.iter().enumerate().any(|(i, parameter)| {
+                    let parameter = name(parameter);
+                    parameters[..i].iter().any(|other| name(other) == parameter)
+                })
+            } else {
+                let mut names = Vec::new();
+                for parameter in &parameters {
+                    names.extend(bound_names(parameter));
+                }
+                if names.contains(&Sym::ARGUMENTS) {
+                    flags |= FormalParameterListFlags::HAS_ARGUMENTS;
+                }
+                names.sort_unstable();
+                names.windows(2).any(|pair| pair[0] == pair[1])
+            };
+        if has_duplicates {
+            flags |= FormalParameterListFlags::HAS_DUPLICATES;
         }
 
         Self {
