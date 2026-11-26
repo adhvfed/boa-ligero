@@ -1447,12 +1447,14 @@ fn function_declaration_instantiation(
 
     // 23. Else,
     //     a. Let parameterBindings be parameterNames.
-    let parameter_bindings = parameter_names.clone();
 
     // 27. If hasParameterExpressions is false, then
     // 28. Else,
+    // Without parameter expressions, `instantiated_var_names` takes the
+    // parameter names over and `parameter_names` is left empty. The Annex B
+    // check below then finds the parameters in `instantiated_var_names`.
     #[allow(unused_variables, unused_mut)]
-    let (mut instantiated_var_names, mut var_env) = if has_parameter_expressions {
+    let (mut instantiated_var_names, mut var_env, parameter_names) = if has_parameter_expressions {
         // a. NOTE: A separate Environment Record is needed to ensure that closures created by
         //          expressions in the formal parameter list do not have
         //          visibility of declarations in the function body.
@@ -1480,12 +1482,12 @@ fn function_declaration_instantiation(
             }
         }
 
-        (instantiated_var_names, var_env)
+        (instantiated_var_names, var_env, parameter_names)
     } else {
         // a. NOTE: Only a single Environment Record is needed for the parameters and top-level vars.
         // b. Let instantiatedVarNames be a copy of the List parameterBindings.
         let mut instantiated_var_names =
-            InstantiatedVarNames::new(parameter_bindings, var_names.len());
+            InstantiatedVarNames::new(parameter_names, var_names.len());
 
         // c. For each element n of varNames, do
         for n in var_names {
@@ -1503,7 +1505,7 @@ fn function_declaration_instantiation(
         }
 
         // d. Let varEnv be env.
-        (instantiated_var_names, env)
+        (instantiated_var_names, env, Vec::new())
     };
 
     // 29. NOTE: Annex B.3.2.1 adds additional steps at this point.
