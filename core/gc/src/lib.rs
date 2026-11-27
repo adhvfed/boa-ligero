@@ -41,6 +41,11 @@ type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 
+// Thread-local access on Apple targets calls dyld. A process-wide zero count
+// lets reference-counted handles skip that call outside collection.
+#[cfg(target_vendor = "apple")]
+static ACTIVE_SWEEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
     config: GcConfig::default(),
@@ -105,6 +110,8 @@ struct DropGuard;
 
 impl DropGuard {
     fn new() -> Self {
+        #[cfg(target_vendor = "apple")]
+        ACTIVE_SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         GC_DROPPING.with(|dropping| dropping.set(true));
         Self
     }
@@ -113,6 +120,8 @@ impl DropGuard {
 impl Drop for DropGuard {
     fn drop(&mut self) {
         GC_DROPPING.with(|dropping| dropping.set(false));
+        #[cfg(target_vendor = "apple")]
+        ACTIVE_SWEEPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -148,6 +157,18 @@ pub fn stats() -> GcStats {
 #[must_use]
 #[inline]
 pub fn finalizer_safe() -> bool {
+    // The sweep counter tracks this thread's own increment in the atomic
+    // modification order. Other threads' increments can only force a TLS
+    // check, which remains authoritative for the current thread.
+    #[cfg(target_vendor = "apple")]
+    if ACTIVE_SWEEPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return true;
+    }
+    finalizer_safe_during_collection()
+}
+
+#[cfg_attr(target_vendor = "apple", cold, inline(never))]
+fn finalizer_safe_during_collection() -> bool {
     GC_DROPPING.with(|dropping| !dropping.get())
 }
 

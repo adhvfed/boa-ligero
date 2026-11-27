@@ -56,3 +56,12 @@ fn run_test(test: impl FnOnce() + Send + 'static) {
     let handle = std::thread::spawn(test);
     handle.join().unwrap();
 }
+
+#[test]
+fn sweeping_only_blocks_finalization_on_the_sweeping_thread() {
+    let sweep = crate::DropGuard::new();
+    assert!(!crate::finalizer_safe());
+    assert!(std::thread::spawn(crate::finalizer_safe).join().unwrap());
+    drop(sweep);
+    assert!(crate::finalizer_safe());
+}
