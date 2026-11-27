@@ -107,10 +107,14 @@ fn recycle_unit_scratch(mut scratch: MatchScratch<IndexPosition<'static>>) {
     }
 }
 
+// The last checked loop instruction and its inclusive range of valid starts.
+type EndAnchoredLoopCache<Position> = (IP, Option<(Position, Position)>);
+
 #[derive(Debug)]
 pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
     re: &'a CompiledRegex,
     scratch: MatchScratch<Input::Position>,
+    end_anchored_loop: EndAnchoredLoopCache<Input::Position>,
 }
 
 impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
@@ -129,7 +133,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             .loops
             .resize(re.loops as usize, LoopData::new(entry));
         scratch.groups.resize(groups, GroupData::new());
-        Self { re, scratch }
+        Self {
+            re,
+            scratch,
+            end_anchored_loop: (IP::MAX, None),
+        }
     }
 
     #[inline(always)]
@@ -421,6 +429,33 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             }
         };
         Some(result)
+    }
+
+    fn end_anchored_loop_matches<Dir: Direction>(
+        &mut self,
+        input: &Input,
+        pos: Input::Position,
+        min: usize,
+        max: usize,
+        dir: Dir,
+        ip: IP,
+    ) -> bool {
+        let end = input.right_end();
+        if Dir::FORWARD && Input::FIXED_WIDTH {
+            // Each position in the suffix is a character boundary. Scanning it
+            // backwards determines all possible starts for this input.
+            if self.end_anchored_loop.0 != ip {
+                let starts =
+                    Self::with_scm_loop_impl(self.re, input, end, min, max, Backward::new(), ip);
+                self.end_anchored_loop = (ip, starts);
+            }
+            return self
+                .end_anchored_loop
+                .1
+                .is_some_and(|(latest, earliest)| earliest <= pos && pos <= latest);
+        }
+        Self::with_scm_loop_impl(self.re, input, pos, min, max, dir, ip)
+            .is_some_and(|(minimum, maximum)| if Dir::FORWARD { maximum } else { minimum } == end)
     }
 
     // Given that ip points at a loop whose body matches exactly one character, run
@@ -1031,6 +1066,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         } else {
                             break 'backtrack;
                         }
+                    }
+
+                    &Insn::EndAnchoredCharLoop {
+                        min_iters,
+                        max_iters,
+                    } => {
+                        if self.end_anchored_loop_matches(input, pos, min_iters, max_iters, dir, ip)
+                        {
+                            pos = input.right_end();
+                            ip += 3;
+                            continue 'nextinsn;
+                        }
+                        break 'backtrack;
                     }
 
                     Insn::Goal => {

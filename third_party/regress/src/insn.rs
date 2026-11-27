@@ -82,6 +82,12 @@ pub enum Insn {
         greedy: bool,
     },
 
+    /// Match a single-character loop up to an absolute end anchor.
+    EndAnchoredCharLoop {
+        min_iters: usize,
+        max_iters: usize,
+    },
+
     /// Set the IP to a new value.
     Jump {
         target: JumpTarget,

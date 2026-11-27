@@ -294,7 +294,9 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
                 _ => panic!("LoopAgain does not point at EnterLoop"),
             }
         }
-        Insn::Loop1CharBody { .. } => panic!("Loop1CharBody unimplemented for pikevm"),
+        Insn::Loop1CharBody { .. } | Insn::EndAnchoredCharLoop { .. } => {
+            panic!("Single-character loop unimplemented for pikevm")
+        }
         &Insn::Bracket(idx) => match cursor::next(input, dir, &mut s.pos) {
             Some(c) => nextinsn_or_fail!(re.brackets[idx].matches(c.as_u32())),
             _ => StateMatch::Fail,

@@ -431,6 +431,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     }
     if !n.flags.no_opt {
         fold_char_pairs(&mut result.insns);
+        fold_end_anchored_char_loops(&mut result.insns);
     }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
@@ -447,6 +448,23 @@ fn fold_char_pairs(insns: &mut [Insn]) {
         if let (Insn::Char(first), Insn::Char(second)) = (&insns[index], &insns[index + 1]) {
             // Keep the second instruction for control flow that enters there.
             insns[index] = Insn::CharPair([*first, *second]);
+        }
+    }
+}
+
+fn fold_end_anchored_char_loops(insns: &mut [Insn]) {
+    for index in 0..insns.len().saturating_sub(2) {
+        if matches!(insns[index + 2], Insn::EndOfLine { multiline: false })
+            && let Insn::Loop1CharBody {
+                min_iters,
+                max_iters,
+                ..
+            } = insns[index]
+        {
+            insns[index] = Insn::EndAnchoredCharLoop {
+                min_iters,
+                max_iters,
+            };
         }
     }
 }

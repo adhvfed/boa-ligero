@@ -39,6 +39,27 @@ fn literal_pair_matches_in_reverse_and_backtracks_on_failure() {
 
 #[cfg(feature = "utf16")]
 #[test]
+fn end_anchored_character_loop_respects_both_repeat_limits() {
+    let regex = Regex::new(r"(?:^\d\d|[ab]{2,4}$)").unwrap();
+    assert_eq!(
+        regex
+            .find_ranges_from_latin1(b"12junkabbab", 0)
+            .collect::<Vec<_>>(),
+        [0..2, 7..11]
+    );
+    assert_eq!(regex.find_range_at_latin1(b"junkabbab", 4), None);
+    assert_eq!(regex.find_range_at_latin1(b"junkabbab", 7), Some(7..9));
+    assert_eq!(regex.find_range_at_latin1(b"junkabbab", 8), None);
+
+    let regex = Regex::with_flags("[ab]{2,4}$", "m").unwrap();
+    assert_eq!(
+        regex.find_ranges_from_latin1(b"ab\nx", 0).next(),
+        Some(0..2)
+    );
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn wide_literal_search_returns_the_first_matching_lane() {
     let regex = Regex::new("Ω").unwrap();
     let needle = 0x03a9;
