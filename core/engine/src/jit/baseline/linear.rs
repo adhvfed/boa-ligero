@@ -4,7 +4,7 @@ use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, t
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
-use crate::jit::{JitExit, JitExitKind, JitExitReason};
+use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direct_call};
 use crate::vm::opcode::{
     Call, GetArgument, Instruction, Move, Opcode, Pop, PopIntoRegister, PushFromRegister,
     SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
@@ -298,10 +298,27 @@ extern "C" fn call(
 ) -> u64 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
-    let status = context.jit_execute_operation::<false>(pc, Opcode::Call, |context, _| {
-        context.vm.frame_mut().pc = next;
-        Call::operation(argument_count.into(), context)
-    });
+    let status = context.jit_execute_operation_with_call::<false>(
+        pc,
+        Opcode::Call,
+        |context, _| {
+            context.vm.frame_mut().pc = next;
+            Call::operation(argument_count.into(), context)
+        },
+        |context, depth, pc, code_id| {
+            let Some(entry) = enter_direct_call(context) else {
+                return context.jit_finish_call(depth, pc);
+            };
+            let status = match entry {
+                CompiledEntry::Specialized(entry) => entry(std::ptr::from_mut(context)),
+                CompiledEntry::Boxed(entry) => {
+                    let registers = context.vm.jit_registers();
+                    entry(std::ptr::from_mut(context), 0, registers)
+                }
+            };
+            context.jit_finish_direct_call(depth, code_id, pc, next, status)
+        },
+    );
     if status != u64::from(next) {
         return status;
     }

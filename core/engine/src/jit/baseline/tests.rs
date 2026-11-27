@@ -561,3 +561,107 @@ fn boxed_super_slot_keeps_the_receiver_and_respects_borrows() {
     assert_eq!(compiled, run(false));
     assert_eq!(compiled, [Some(10), Some(10), Some(10), Some(42)]);
 }
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn boxed_direct_calls_preserve_arguments_reentry_and_unwinding() {
+    let source = r#"
+        const events = [];
+        function target(n) {
+            try {
+                if (n === 3) throw n;
+                if (n === 2) return reenter();
+                return arguments[0] + arguments[1];
+            } finally {
+                events.push(n);
+            }
+        }
+        function run(callable, n) {
+            try { return callable(n, 10); }
+            catch (error) { return 'caught ' + error; }
+            finally { events.push('return'); }
+        }
+        [
+            run(target, 0), run(target, 1), run(target, 2), run(target, 3),
+            run(target.bind(null), 4), run(9, 5), events.join(',')
+        ].join(';')
+    "#;
+    let run = |enabled| {
+        let mut context = context(enabled, 1, 1);
+        context.disable_jit_diagnostics();
+        context
+            .register_global_callable(
+                js_string!("reenter"),
+                0,
+                NativeFunction::from_copy_closure(move |_, _, context| {
+                    if enabled {
+                        context.enable_jit();
+                    }
+                    context.eval(Source::from_bytes("6 * 7"))
+                }),
+            )
+            .expect("register reentrant host callback");
+        let result = context.eval(Source::from_bytes(source)).expect("execute");
+        if enabled {
+            let backend = context.jit_backend.as_ref().expect("active backend");
+            assert!(backend.direct_boxed_calls >= 3);
+            assert_eq!(backend.native_call_depth, 0);
+        }
+        result
+            .as_string()
+            .expect("fixture result")
+            .to_std_string_escaped()
+    };
+    let compiled = run(true);
+    assert_eq!(compiled, run(false));
+    assert!(compiled.starts_with("10;11;42;caught 3;14;caught TypeError:"));
+    assert!(compiled.ends_with(";0,return,1,return,2,return,3,return,4,return,return"));
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn boxed_direct_specialized_calls_resume_after_numeric_guards() {
+    let source = r#"
+        function add(a, b) { return a + b; }
+        function invoke(callable, a, b) {
+            try { return callable(a, b); }
+            catch (error) { return error.name; }
+            finally {}
+        }
+        [
+            invoke(add, 1, 2), invoke(add, 2, 4), invoke(add, 2147483647, 1),
+            invoke(add, "x", "y"), invoke(add, 1n, 2), invoke(add, 8, 1)
+        ].join(",")
+    "#;
+    let run = |enabled| {
+        let mut context = context(enabled, 1, 1);
+        context.disable_jit_diagnostics();
+        if let Some(backend) = context.jit_backend.as_mut() {
+            backend.admission_min_straight_line_instructions = 0;
+        }
+        let result = context.eval(Source::from_bytes(source)).expect("execute");
+        if enabled {
+            let backend = context.jit_backend.as_ref().expect("active backend");
+            assert!(backend.direct_specialized_calls >= 4);
+            assert_eq!(backend.native_call_depth, 0);
+        }
+        result
+    };
+    let compiled = run(true);
+    assert_eq!(compiled, run(false));
+    assert_eq!(
+        compiled
+            .as_string()
+            .expect("fixture result")
+            .to_std_string_escaped(),
+        "3,6,2147483648,xy,TypeError,9",
+    );
+}

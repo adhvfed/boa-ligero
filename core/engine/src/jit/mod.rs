@@ -93,6 +93,40 @@ pub(crate) fn with_native_backend<T>(
     })
 }
 
+fn live_native_runtime(context: &Context) -> Option<NativeRuntime> {
+    let runtime = NATIVE_RUNTIME.with(Cell::get)?;
+    (runtime.backend_id == context.active_jit_backend_id && std::ptr::eq(runtime.context, context))
+        .then_some(runtime)
+}
+
+fn enter_direct_call(context: &mut Context) -> Option<CompiledEntry> {
+    let entry = context
+        .vm
+        .frame()
+        .code_block
+        .jit_ready_entry(context.active_jit_backend_id)?;
+    let mut runtime = live_native_runtime(context)?;
+    // SAFETY: the caller's native scope owns the backend borrow. Entry
+    // accounting does not compile, run JavaScript, or reborrow the backend.
+    let backend = unsafe { runtime.backend.as_mut() };
+    if !backend.enter_direct_callee(context) {
+        return None;
+    }
+    #[cfg(test)]
+    match entry {
+        CompiledEntry::Specialized(_) => backend.direct_specialized_calls += 1,
+        CompiledEntry::Boxed(_) => backend.direct_boxed_calls += 1,
+    }
+    Some(entry)
+}
+
+pub(crate) fn leave_direct_call(context: &Context) {
+    let mut runtime = live_native_runtime(context).expect("live direct call");
+    // SAFETY: a prepared call holds the caller's native scope until it
+    // returns. Updating the depth counter cannot re-enter the VM or JIT.
+    unsafe { runtime.backend.as_mut() }.leave_native_call();
+}
+
 #[cfg(test)]
 thread_local! {
     /// Accounted `code_buffer` bytes released by [`JitBackend`]'s destructor on
@@ -1583,6 +1617,10 @@ pub struct JitBackend {
     thresholds: JitThresholds,
     admission_min_straight_line_instructions: u32,
     native_call_depth: u8,
+    #[cfg(test)]
+    direct_boxed_calls: u64,
+    #[cfg(test)]
+    direct_specialized_calls: u64,
     stats: JitStats,
     diagnostics: Option<JitDiagnosticState>,
     #[cfg(test)]
@@ -1714,6 +1752,10 @@ impl JitBackend {
             thresholds: JitThresholds::default(),
             admission_min_straight_line_instructions: Self::MIN_STRAIGHT_LINE_INSTRUCTIONS,
             native_call_depth: 0,
+            #[cfg(test)]
+            direct_boxed_calls: 0,
+            #[cfg(test)]
+            direct_specialized_calls: 0,
             stats: JitStats::default(),
             diagnostics: None,
             #[cfg(test)]
@@ -3258,6 +3300,33 @@ impl JitBackend {
         Some(self.invoke_entry(entry, code_id, context, 0, false))
     }
 
+    /// Account for an unmetered entry which the caller will invoke
+    /// inside its existing native runtime scope.
+    fn enter_direct_callee(&mut self, context: &mut Context) -> bool {
+        let frame = context.vm.frame();
+        if self.health != JitBackendHealth::Active
+            || self.diagnostics.is_some()
+            || frame.pc != 0
+            || frame.jit_entry_attempted()
+            || context.requires_execution_checkpoints()
+            || context.runtime_limits().loop_iteration_limit() != u64::MAX
+            || !self.enter_native_call()
+        {
+            return false;
+        }
+
+        let frame = context.vm.frame_mut();
+        if !frame.jit_entry_counted() {
+            self.stats.function_entries = self.stats.function_entries.saturating_add(1);
+            frame.mark_jit_entry_counted();
+        }
+        frame.mark_jit_entry_attempted();
+        self.stats.cache_requests = self.stats.cache_requests.saturating_add(1);
+        self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+        self.stats.native_entries = self.stats.native_entries.saturating_add(1);
+        true
+    }
+
     fn invoke_at(
         &mut self,
         code: &CodeBlock,
@@ -3333,9 +3402,7 @@ impl JitBackend {
                 }
             }
         });
-        if JitExit::has_status(status, JitExitKind::Call, JitExitReason::Scheduler) {
-            self.stats.scheduler_call_exits = self.stats.scheduler_call_exits.saturating_add(1);
-        }
+        self.record_scheduler_call_exit(status);
         if let Some((started, previous_storage)) = started {
             let native_storage =
                 std::mem::replace(&mut context.vm.jit_native_storage, previous_storage);
@@ -3358,6 +3425,12 @@ impl JitBackend {
             }
         }
         status
+    }
+
+    pub(crate) fn record_scheduler_call_exit(&mut self, status: u64) {
+        if JitExit::has_status(status, JitExitKind::Call, JitExitReason::Scheduler) {
+            self.stats.scheduler_call_exits = self.stats.scheduler_call_exits.saturating_add(1);
+        }
     }
 
     /// Invoke a cached entry and finish it through the existing interpreter

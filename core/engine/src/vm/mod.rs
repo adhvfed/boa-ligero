@@ -1141,6 +1141,23 @@ impl Context {
         opcode: Opcode,
         handler: impl FnOnce(&mut Self, usize) -> ControlFlow<CompletionRecord>,
     ) -> u64 {
+        self.jit_execute_operation_with_call::<CHECK_BUDGET>(
+            pc,
+            opcode,
+            handler,
+            |ctx, depth, pc, _| ctx.jit_finish_call(depth, pc),
+        )
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_execute_operation_with_call<const CHECK_BUDGET: bool>(
+        &mut self,
+        pc: u32,
+        opcode: Opcode,
+        handler: impl FnOnce(&mut Self, usize) -> ControlFlow<CompletionRecord>,
+        enter_callee: impl FnOnce(&mut Self, usize, u32, u64) -> u64,
+    ) -> u64 {
         use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
 
         let depth = self.vm.frames.len();
@@ -1172,7 +1189,7 @@ impl Context {
         }
 
         match self.vm.frames.len().cmp(&depth) {
-            std::cmp::Ordering::Greater => self.jit_finish_call(depth, pc),
+            std::cmp::Ordering::Greater => enter_callee(self, depth, pc, code_id),
             std::cmp::Ordering::Equal
                 if self.vm.frame().code_block.debug_id == code_id
                     && self.vm.pending_exception.is_none() =>
@@ -1188,8 +1205,6 @@ impl Context {
 
     #[cfg(feature = "jit")]
     pub(crate) fn jit_finish_call(&mut self, depth: usize, call_pc: u32) -> u64 {
-        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
-
         let caller = &self.vm.frames[depth - 1];
         let (code_id, next) = (caller.code_block.debug_id, caller.pc);
         let result = crate::jit::with_native_backend(self, |context, backend| {
@@ -1206,13 +1221,61 @@ impl Context {
         })
         .flatten()
         .unwrap_or_else(|| self.run_interpreter_until_frame_depth(depth));
+        self.jit_call_result(depth, code_id, call_pc, next, result)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_finish_direct_call(
+        &mut self,
+        depth: usize,
+        code_id: u64,
+        call_pc: u32,
+        next: u32,
+        status: u64,
+    ) -> u64 {
+        use crate::jit::{JitExit, JitExitKind, JitExitReason};
+
+        let returned =
+            JitExit::encode_with_reason(JitExitKind::Return, JitExitReason::Return, next);
+        if status == returned && self.jit_call_reached_caller(depth, code_id, next) {
+            crate::jit::leave_direct_call(self);
+            return u64::from(next);
+        }
+
+        let result = crate::jit::with_native_backend(self, |context, backend| {
+            backend.record_scheduler_call_exit(status);
+            let outcome = match context.resume_from_jit_status(backend, status) {
+                ControlFlow::Break(record) => JitRunOutcome::Completed(record),
+                ControlFlow::Continue(()) if context.vm.frames.len() <= depth => {
+                    JitRunOutcome::ReachedCaller
+                }
+                ControlFlow::Continue(()) => context.run_with_jit_backend(backend, depth),
+            };
+            backend.leave_native_call();
+            match outcome {
+                JitRunOutcome::Completed(record) => Some(ControlFlow::Break(record)),
+                JitRunOutcome::ReachedCaller => Some(ControlFlow::Continue(())),
+                JitRunOutcome::RetireAndInterpret => None,
+            }
+        })
+        .expect("a direct callee runs inside its caller's live backend")
+        .unwrap_or_else(|| self.run_interpreter_until_frame_depth(depth));
+        self.jit_call_result(depth, code_id, call_pc, next, result)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_call_result(
+        &mut self,
+        depth: usize,
+        code_id: u64,
+        call_pc: u32,
+        next: u32,
+        result: ControlFlow<CompletionRecord>,
+    ) -> u64 {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
         match result {
-            ControlFlow::Continue(())
-                if self.vm.frames.len() == depth
-                    && self.vm.frame().code_block.debug_id == code_id
-                    && self.vm.frame().pc == next
-                    && self.vm.pending_exception.is_none() =>
-            {
+            ControlFlow::Continue(()) if self.jit_call_reached_caller(depth, code_id, next) => {
                 u64::from(next)
             }
             ControlFlow::Continue(()) => {
@@ -1228,6 +1291,14 @@ impl Context {
                 JIT_BREAK_BIT
             }
         }
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_call_reached_caller(&self, depth: usize, code_id: u64, next: u32) -> bool {
+        self.vm.frames.len() == depth
+            && self.vm.frame().code_block.debug_id == code_id
+            && self.vm.frame().pc == next
+            && self.vm.pending_exception.is_none()
     }
 
     #[inline(always)]
@@ -1952,11 +2023,14 @@ impl Context {
             return record;
         };
 
-        self.active_jit_backend_id = backend.id();
-        self.active_jit_observes_interpreted_sites = backend.observes_interpreted_sites();
+        let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, backend.id());
+        let outer_observation = std::mem::replace(
+            &mut self.active_jit_observes_interpreted_sites,
+            backend.observes_interpreted_sites(),
+        );
         let outcome = self.run_with_jit_backend(&mut backend, 0);
-        self.active_jit_backend_id = 0;
-        self.active_jit_observes_interpreted_sites = false;
+        self.active_jit_backend_id = outer_backend_id;
+        self.active_jit_observes_interpreted_sites = outer_observation;
         match outcome {
             JitRunOutcome::Completed(record) => {
                 if !backend.should_drop() {
