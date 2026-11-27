@@ -693,6 +693,16 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
     assert_eq!(code.ic[0].entries.borrow().len(), 4);
     assert!(!code.ic[0].megamorphic.get());
 
+    for (object, expected) in shapes.iter().zip([1, 3, 5, 7]).rev() {
+        let value = function.call(&JsValue::undefined(), &[object.clone().into()], context)?;
+        assert_eq!(value, JsValue::from(expected));
+    }
+    assert!(
+        code.ic[0].entries.borrow()[0]
+            .shape
+            .points_to(shapes[0].borrow().shape())
+    );
+
     Ok(())
 }
 

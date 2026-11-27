@@ -385,7 +385,12 @@ impl InlineCache {
     )]
     fn with_entry<R>(&self, shape: &Shape, f: impl FnOnce(&CacheEntry) -> Option<R>) -> Option<R> {
         let entries = self.entries.borrow();
-        let entry = entries.iter().find(|entry| entry.shape.points_to(shape))?;
+        let (first, rest) = entries.split_first()?;
+        let entry = if first.shape.points_to(shape) {
+            first
+        } else {
+            rest.iter().find(|entry| entry.shape.points_to(shape))?
+        };
         f(entry)
     }
 }
