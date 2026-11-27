@@ -16,6 +16,7 @@ pub(super) struct LinearHelpers {
     pointer_type: Type,
     operation: SigRef,
     push: SigRef,
+    push_pair: SigRef,
     guarded: SigRef,
     return_: SigRef,
     call: SigRef,
@@ -42,6 +43,14 @@ impl LinearHelpers {
             AbiParam::new(pointer_type),
         ]);
         let push = builder.import_signature(push);
+        let mut push_pair = module.make_signature();
+        push_pair.params.extend([
+            AbiParam::new(pointer_type),
+            AbiParam::new(pointer_type),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I32),
+        ]);
+        let push_pair = builder.import_signature(push_pair);
         let mut guarded = module.make_signature();
         guarded.params.extend([
             AbiParam::new(pointer_type),
@@ -72,6 +81,7 @@ impl LinearHelpers {
             pointer_type,
             operation,
             push,
+            push_pair,
             guarded,
             return_,
             call,
@@ -128,8 +138,7 @@ impl LinearHelpers {
         next: Block,
         instruction: &Instruction,
     ) {
-        type Helper = extern "C" fn(*mut Context, u32, u32, u32) -> u8;
-        let (helper, register, object, index): (Helper, u32, u32, u32) = match *instruction {
+        let (helper, register, object, index): (Predicate, u32, u32, u32) = match *instruction {
             Instruction::This { dst } => (load_this, dst.into(), 0, 0),
             Instruction::CheckReturn => (check_return, 0, 0, 0),
             Instruction::GetPropertyByName {
@@ -155,20 +164,74 @@ impl LinearHelpers {
             ),
             _ => return,
         };
-        let helper = builder
-            .ins()
-            .iconst(self.pointer_type, helper as usize as i64);
-        let register = builder.ins().iconst(types::I32, i64::from(register));
-        let object = builder.ins().iconst(types::I32, i64::from(object));
-        let index = builder.ins().iconst(types::I32, i64::from(index));
-        let call =
-            builder
-                .ins()
-                .call_indirect(self.guarded, helper, &[context, register, object, index]);
-        let hit = builder.inst_results(call)[0];
+        let hit = self.predicate(builder, context, helper, [register, object, index]);
         let slow = builder.create_block();
         builder.ins().brif(hit, next, &[], slow, &[]);
         builder.switch_to_block(slow);
+    }
+
+    pub(super) fn emit_branch(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        instruction: &Instruction,
+        taken: Block,
+        fallthrough: Block,
+    ) -> bool {
+        let (helper, operands, yes, no): (Predicate, _, _, _) = match *instruction {
+            Instruction::JumpIfTrue { value, .. } | Instruction::LogicalOr { value, .. } => {
+                (truthy, [value.into(), 0, 0], taken, fallthrough)
+            }
+            Instruction::JumpIfFalse { value, .. } | Instruction::LogicalAnd { value, .. } => {
+                (truthy, [value.into(), 0, 0], fallthrough, taken)
+            }
+            Instruction::JumpIfNotEqual { lhs, rhs, .. } => {
+                (same_value, [lhs.into(), rhs.into(), 0], fallthrough, taken)
+            }
+            _ => return false,
+        };
+        let condition = self.predicate(builder, context, helper, operands);
+        builder.ins().brif(condition, yes, &[], no, &[]);
+        true
+    }
+
+    fn predicate(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        helper: Predicate,
+        operands: [u32; 3],
+    ) -> Value {
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, helper as usize as i64);
+        let [first, second, third] =
+            operands.map(|operand| builder.ins().iconst(types::I32, i64::from(operand)));
+        let call =
+            builder
+                .ins()
+                .call_indirect(self.guarded, helper, &[context, first, second, third]);
+        builder.inst_results(call)[0]
+    }
+
+    pub(super) fn emit_push_pair(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        register_slot: Value,
+        first: u32,
+        second: u32,
+    ) {
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, push_pair as *const () as usize as i64);
+        let first = builder.ins().iconst(types::I32, i64::from(first));
+        let second = builder.ins().iconst(types::I32, i64::from(second));
+        builder.ins().call_indirect(
+            self.push_pair,
+            helper,
+            &[context, register_slot, first, second],
+        );
     }
 
     pub(super) fn emit_return(
@@ -218,6 +281,20 @@ impl LinearHelpers {
             .ins()
             .brif(completed, next, &[], exit, &[status.into()]);
     }
+}
+
+type Predicate = extern "C" fn(*mut Context, u32, u32, u32) -> u8;
+
+extern "C" fn truthy(context: *mut Context, value: u32, _: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &*context };
+    u8::from(context.vm.get_register(value as usize).to_boolean())
+}
+
+extern "C" fn same_value(context: *mut Context, lhs: u32, rhs: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &*context };
+    u8::from(context.vm.get_register(lhs as usize) == context.vm.get_register(rhs as usize))
 }
 
 extern "C" fn call(
@@ -326,4 +403,19 @@ extern "C" fn push(context: *mut Context, src: u32, register_slot: *mut *mut JsV
         // SAFETY: generated code passes an aligned slot in its live activation.
         unsafe { register_slot.write(context.vm.jit_registers()) };
     }
+}
+
+extern "C" fn push_pair(
+    context: *mut Context,
+    register_slot: *mut *mut JsValue,
+    first: u32,
+    second: u32,
+) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    context
+        .vm
+        .jit_push_register_pair(first as usize, second as usize);
+    // SAFETY: the unmetered activation supplies a live, aligned register slot.
+    unsafe { register_slot.write(context.vm.jit_registers()) };
 }
