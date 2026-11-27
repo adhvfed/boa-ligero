@@ -2,12 +2,15 @@
 
 use crate::api::Match;
 use crate::bytesearch;
+#[cfg(feature = "utf16")]
+use crate::bytesearch::ByteSet;
 use crate::cursor;
 use crate::cursor::{Backward, Direction, Forward};
 use crate::exec;
 use crate::indexing;
 use crate::indexing::{AsciiInput, ElementType, InputIndexer, Utf8Input};
-#[cfg(not(feature = "utf16"))]
+#[cfg(feature = "utf16")]
+use crate::insn::StartChar;
 use crate::insn::StartPredicate;
 use crate::insn::{CompiledRegex, Insn, LoopFields};
 use crate::matchers;
@@ -1061,27 +1064,38 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         }
     }
 
-    /// \return the next match for an anchored regex that only matches at the start.
-    /// This avoids any string searching and only tries matching at the given position.
-    #[cfg(not(feature = "utf16"))]
-    fn next_match_anchored(
+    /// Try one position and update the iterator's cursor on success.
+    fn try_match(
         &mut self,
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
     ) -> Option<Match> {
         let inp = self.input;
-        // For anchored regexes, only try matching at the current position
-        if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
-            // If we matched the empty string, we have to increment.
-            if end != pos {
-                *next_start = Some(end)
-            } else {
-                *next_start = inp.next_right_pos(end);
-            }
-            Some(self.successful_match(pos, end))
+        let end = self.matcher.try_at_pos(inp, 0, pos, Forward::new())?;
+        *next_start = if end != pos {
+            Some(end)
         } else {
-            // Anchored regex failed to match at this position, no more matches
-            None
+            inp.next_right_pos(end)
+        };
+        Some(self.successful_match(pos, end))
+    }
+
+    #[cfg(feature = "utf16")]
+    fn next_match_with_char_prefix(
+        &mut self,
+        mut pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+        matches_prefix: impl Fn(u32) -> bool,
+    ) -> Option<Match> {
+        let input = self.input;
+        loop {
+            let start = pos;
+            let ch = input.next_right(&mut pos)?;
+            if matches_prefix(ch.as_u32())
+                && let Some(matched) = self.try_match(start, next_start)
+            {
+                return Some(matched);
+            }
         }
     }
 
@@ -1101,14 +1115,8 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             if Input::CODE_UNITS_ARE_BYTES {
                 pos = inp.find_bytes(pos, prefix_search)?;
             }
-            if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
-                // If we matched the empty string, we have to increment.
-                if end != pos {
-                    *next_start = Some(end)
-                } else {
-                    *next_start = inp.next_right_pos(end);
-                }
-                return Some(self.successful_match(pos, end));
+            if let Some(matched) = self.try_match(pos, next_start) {
+                return Some(matched);
             }
             // Didn't find it at this position, try the next one.
             pos = inp.next_right_pos(pos)?;
@@ -1128,16 +1136,37 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
     ) -> Option<Match> {
-        // When UTF-16 support is active prefix search is not used due to the different encoding.
         #[cfg(feature = "utf16")]
-        return self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {});
+        {
+            if matches!(self.matcher.re.start_pred, StartPredicate::StartAnchored) {
+                return self.try_match(pos, next_start);
+            }
+            return match self.matcher.re.start_char {
+                Some(StartChar::Single(ch)) => {
+                    self.next_match_with_char_prefix(pos, next_start, |cp| cp == ch)
+                }
+                Some(StartChar::Set(set)) => {
+                    self.next_match_with_char_prefix(pos, next_start, |cp| {
+                        bytesearch::charset_contains(&set, cp)
+                    })
+                }
+                Some(StartChar::AsciiBracket(bitmap)) => {
+                    self.next_match_with_char_prefix(pos, next_start, |cp| {
+                        cp < 128 && bitmap.contains(cp as u8)
+                    })
+                }
+                None => {
+                    self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
+                }
+            };
+        }
 
         #[cfg(not(feature = "utf16"))]
         match &self.matcher.re.start_pred {
             StartPredicate::Arbitrary => {
                 self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
             }
-            StartPredicate::StartAnchored => self.next_match_anchored(pos, next_start),
+            StartPredicate::StartAnchored => self.try_match(pos, next_start),
             StartPredicate::ByteSet1(bytes) => {
                 self.next_match_with_prefix_search(pos, next_start, bytes)
             }

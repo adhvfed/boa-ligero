@@ -196,6 +196,16 @@ fn literal_replace_preserves_last_index_and_unicode_advancement() {
 }
 
 #[test]
+fn prefix_search_keeps_lookbehind_and_capture_semantics() {
+    run_test_actions([
+        TestAction::run(r"var result = /(?<=😀)([xy])/u.exec('x😀z😀y');"),
+        TestAction::assert("result.index === 6 && result[0] === 'y' && result[1] === 'y'"),
+        TestAction::run(r"var anchored = /^a/g; anchored.lastIndex = 1;"),
+        TestAction::assert("anchored.exec('aa') === null && anchored.lastIndex === 0"),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

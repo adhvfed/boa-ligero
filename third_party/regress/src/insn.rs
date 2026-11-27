@@ -192,6 +192,41 @@ pub enum StartPredicate {
     StartAnchored,
 }
 
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StartChar {
+    Single(u32),
+    Set([u32; MAX_CHAR_SET_LENGTH]),
+    AsciiBracket(AsciiBitmap),
+}
+
+#[cfg(feature = "utf16")]
+impl StartChar {
+    /// Find a required first character after any zero-width instructions.
+    pub(crate) fn from_insns(insns: &[Insn]) -> Option<Self> {
+        let mut ip = 0;
+        while let Some(insn) = insns.get(ip) {
+            match insn {
+                Insn::Char(ch) => return Some(Self::Single(*ch)),
+                Insn::CharSet(set) => return Some(Self::Set(*set)),
+                Insn::AsciiBracket(bitmap) => return Some(Self::AsciiBracket(*bitmap)),
+                Insn::BeginCaptureGroup(_)
+                | Insn::EndCaptureGroup(_)
+                | Insn::StartOfLine { .. }
+                | Insn::EndOfLine { .. }
+                | Insn::WordBoundary { .. }
+                | Insn::WordBoundaryUnicodeICase { .. }
+                | Insn::Loop1CharBody { min_iters: 1.., .. } => ip += 1,
+                Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
+                    ip = *continuation as usize;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledRegex {
     // Sequence of instructions.
@@ -202,6 +237,9 @@ pub struct CompiledRegex {
 
     // Predicate to rapidly find the first potential match.
     pub start_pred: StartPredicate,
+
+    #[cfg(feature = "utf16")]
+    pub(crate) start_char: Option<StartChar>,
 
     // Number of loops, used to populate loop data.
     pub loops: u32,

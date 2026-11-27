@@ -391,10 +391,16 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             group_names: Box::new([]),
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),
+            #[cfg(feature = "utf16")]
+            start_char: None,
         },
     };
     emitter.emit_node(&n.node);
     let mut result = emitter.result;
+    #[cfg(feature = "utf16")]
+    {
+        result.start_char = crate::insn::StartChar::from_insns(&result.insns);
+    }
     // Populate group names, unless all are empty.
     debug_assert!(
         result.group_names.is_empty(),
