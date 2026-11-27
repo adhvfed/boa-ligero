@@ -168,6 +168,13 @@ impl SharedShape {
         self.inner.prototype.as_ref() == Some(prototype)
     }
 
+    pub(super) fn appends_to(&self, parent: &Self) -> bool {
+        self.flags().is_insert_transition_type()
+            && self
+                .previous()
+                .is_some_and(|previous| Gc::ptr_eq(&previous.inner, &parent.inner))
+    }
+
     /// Create a new [`SharedShape`].
     fn new(inner: Inner) -> Self {
         Self {

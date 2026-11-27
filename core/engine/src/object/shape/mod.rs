@@ -193,6 +193,23 @@ impl Shape {
         }
     }
 
+    /// Revision of a mutable shape's named layout. Shared shapes are immutable.
+    #[inline]
+    pub(crate) fn layout_version(&self) -> u64 {
+        match &self.inner {
+            Inner::Shared(_) => 0,
+            Inner::Unique(shape) => shape.layout_version(),
+        }
+    }
+
+    /// Tests whether this is a shared shape reached by appending to `parent`.
+    pub(crate) fn appends_to(&self, parent: &Self) -> bool {
+        match (&self.inner, &parent.inner) {
+            (Inner::Shared(shape), Inner::Shared(parent)) => shape.appends_to(parent),
+            _ => false,
+        }
+    }
+
     /// Lookup a property in the shape
     #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {

@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+mod write;
+use write::WriteTransition;
+
 #[cfg(test)]
 mod tests;
 
@@ -179,6 +182,9 @@ pub(crate) struct InlineCache {
     /// Multiple cached shape-to-slot entries.
     pub(crate) entries: GcRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
 
+    /// The last observed named-property addition at this site.
+    transition: GcRefCell<Option<Box<WriteTransition>>>,
+
     /// Whether this access site has seen too many shapes and should no longer be cached.
     #[unsafe_ignore_trace]
     pub(crate) megamorphic: Cell<bool>,
@@ -204,6 +210,7 @@ impl InlineCache {
         Self {
             name,
             entries: GcRefCell::new(ArrayVec::new()),
+            transition: GcRefCell::new(None),
             megamorphic: Cell::new(false),
         }
     }
@@ -244,6 +251,50 @@ impl InlineCache {
             // Polymorphic cache is full, transition to megamorphic.
             self.megamorphic.set(true);
             entries.clear();
+        }
+    }
+
+    /// Store into an own writable data slot or apply a guarded addition.
+    #[inline]
+    pub(crate) fn write_data(
+        &self,
+        object: &mut ErasedObject,
+        value: JsValue,
+    ) -> Result<(), JsValue> {
+        let slot = self.with_entry(object.shape(), |entry| {
+            let attributes = entry.slot.attributes;
+            (!attributes.contains(SlotAttributes::PROTOTYPE)
+                && !attributes.is_accessor_descriptor()
+                && attributes.contains(SlotAttributes::WRITABLE))
+            .then_some(entry.slot.index as usize)
+        });
+        if let Some(slot) = slot {
+            object.properties_mut().storage[slot] = value;
+            return Ok(());
+        }
+
+        let transition = self.transition.borrow();
+        let Some(shape) = transition
+            .as_ref()
+            .and_then(|entry| entry.destination(object))
+        else {
+            return Err(value);
+        };
+
+        let properties = object.properties_mut();
+        properties.storage.push(value);
+        properties.shape = shape;
+        Ok(())
+    }
+
+    pub(crate) fn cache_addition(
+        &self,
+        key: &crate::property::PropertyKey,
+        before: &Shape,
+        object: &ErasedObject,
+    ) {
+        if let Some(transition) = WriteTransition::new(key, before, object) {
+            *self.transition.borrow_mut() = Some(Box::new(transition));
         }
     }
 

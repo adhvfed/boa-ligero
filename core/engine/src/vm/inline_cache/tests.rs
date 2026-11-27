@@ -385,6 +385,105 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 }
 
 #[test]
+fn named_write_cache_adds_properties_on_the_shared_transition() -> JsResult<()> {
+    let context = &mut Context::default();
+    let function = context.eval(Source::from_bytes(
+        "(function (object, value) { object.field = value; })",
+    ))?;
+    let (function, code) = get_codeblock(&function, context).unwrap();
+    let template = context.intrinsics().templates().ordinary_object();
+    let first = template.create(OrdinaryObject, Vec::new());
+    let second = template.create(OrdinaryObject, Vec::new());
+
+    function.call(
+        &JsValue::undefined(),
+        &[first.clone().into(), 1.into()],
+        context,
+    )?;
+    let destination = code.ic[0]
+        .transition
+        .borrow()
+        .as_ref()
+        .and_then(|entry| entry.destination(&second.borrow()))
+        .expect("the first assignment must seed the addition cache");
+    function.call(
+        &JsValue::undefined(),
+        &[second.clone().into(), 2.into()],
+        context,
+    )?;
+
+    assert_eq!(
+        second.borrow().shape().to_addr_usize(),
+        destination.to_addr_usize()
+    );
+    assert_eq!(second.get(js_string!("field"), context)?, 2.into());
+    Ok(())
+}
+
+#[test]
+fn named_write_cache_preserves_prototype_and_receiver_semantics() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function write(object, value) { "use strict"; object.field = value; }
+        function isTypeError(object) {
+            try { write(object, 9); } catch (e) { return e instanceof TypeError; }
+            return false;
+        }
+
+        const prototype = {};
+        const first = Object.create(prototype);
+        const second = Object.create(prototype);
+        write(first, 1);
+        write(second, 2);
+        write(second, 3);
+        const descriptor = Object.getOwnPropertyDescriptor(second, "field");
+        const values = [first.field, second.field, descriptor.writable,
+                        descriptor.enumerable, descriptor.configurable];
+        values.push(isTypeError(Object.preventExtensions(Object.create(prototype))));
+        Object.freeze(second);
+        values.push(isTypeError(second), second.field);
+
+        let observed = 0;
+        Object.defineProperty(Object.prototype, "field", {
+            set(value) { observed += value; },
+            configurable: true,
+        });
+        const inherited = Object.create(prototype);
+        write(inherited, 4);
+        values.push(observed, Object.hasOwn(inherited, "field"));
+        delete Object.prototype.field;
+
+        Object.defineProperty(prototype, "field", { value: 5, writable: false });
+        values.push(isTypeError(Object.create(prototype)));
+
+        const proxy = new Proxy(Object.create(null), {
+            set(target, key, value) { observed += value; return true; }
+        });
+        write(proxy, 6);
+        values.push(observed, Object.hasOwn(proxy, "field"));
+
+        class Parent {}
+        Parent.prototype.field = 7;
+        class Child extends Parent {
+            write(value) { super.field = value; }
+        }
+        const child = new Child();
+        child.write(8);
+        child.write(9);
+        values.push(child.field, Parent.prototype.field);
+        values.join(",");
+        "#,
+    ))?;
+
+    assert_eq!(
+        result,
+        js_string!("1,3,true,true,true,true,true,3,4,false,true,10,false,9,7").into()
+    );
+    Ok(())
+}
+
+#[test]
 fn inherited_property_cache_misses_after_prototype_shape_changes() -> JsResult<()> {
     let context = &mut Context::default();
     let result = context.eval(Source::from_bytes(

@@ -1,4 +1,7 @@
-use std::{cell::RefCell, fmt::Debug};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Debug,
+};
 
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
 
@@ -20,6 +23,10 @@ struct Inner {
 
     /// The prototype of the shape.
     prototype: GcRefCell<JsPrototype>,
+
+    /// Revision for guards that depend on the absence of a named property.
+    #[unsafe_ignore_trace]
+    layout_version: Cell<u64>,
 }
 
 /// Represents a [`Shape`] that is not shared with any other object.
@@ -40,6 +47,7 @@ impl UniqueShape {
             inner: Gc::new(Inner {
                 property_table: RefCell::new(property_table),
                 prototype: GcRefCell::new(prototype),
+                layout_version: Cell::new(0),
             }),
         }
     }
@@ -51,6 +59,20 @@ impl UniqueShape {
     ) {
         *self.inner.property_table.borrow_mut() = property_table;
         *self.inner.prototype.borrow_mut() = prototype;
+        self.bump_layout_version();
+    }
+
+    fn bump_layout_version(&self) {
+        self.inner.layout_version.set(
+            self.layout_version()
+                .checked_add(1)
+                .expect("unique shape layout version overflow"),
+        );
+    }
+
+    #[inline]
+    pub(super) fn layout_version(&self) -> u64 {
+        self.inner.layout_version.get()
     }
 
     /// Get the prototype of the [`UniqueShape`].
@@ -72,6 +94,7 @@ impl UniqueShape {
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
         let mut property_table = self.property_table().borrow_mut();
         property_table.insert(key.property_key, key.attributes);
+        self.bump_layout_version();
         self.clone()
     }
 

@@ -14,154 +14,71 @@ use crate::{
 };
 use boa_macros::js_str;
 
-/// IC-hit fast path for [`set_by_name`] that writes a plain data slot through
-/// a borrowed target, skipping the `Gc::clone` of the target object the
-/// `get_register().clone()` at the call sites would otherwise perform. The
-/// `value` is moved into the slot (it has to be owned to be stored regardless).
-///
-/// Returns `Ok(())` when the write happened; `Err(value)` hands the value back
-/// so the caller can take the slow path (accessor slot, IC miss, primitive
-/// target, or missing prototype) without re-cloning it.
-#[inline]
-fn try_ic_write_no_setter(
+/// Store a named property on an ordinary object without cloning the receiver.
+#[inline(always)]
+fn try_write_by_name(
     target: &JsValue,
     value: JsValue,
     context: &Context,
-    ic_index: u32,
+    index: IndexOperand,
 ) -> Result<(), JsValue> {
-    let Some(obj) = target.as_object_borrowed() else {
+    let Some(object) = target.as_object_borrowed() else {
         return Err(value);
     };
-    let ic = &context.vm.frame().code_block().ic[ic_index as usize];
-    let object_borrowed = obj.borrow();
-    let Some(slot) = ic.get(object_borrowed.shape()) else {
-        return Err(value);
-    };
-    // Accessor slots invoke a setter that re-enters the VM with `&mut Context`,
-    // which the borrows we hold preclude — hand those to the slow path.
-    if slot.attributes.is_accessor_descriptor() {
+    if !object.uses_ordinary_named_writes() {
         return Err(value);
     }
-    let slot_index = slot.index as usize;
-    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-        let Some(prototype) = object_borrowed.shape().prototype() else {
-            return Err(value);
-        };
-        drop(object_borrowed);
-        prototype.borrow_mut().properties_mut().storage[slot_index] = value;
-    } else {
-        drop(object_borrowed);
-        obj.borrow_mut().properties_mut().storage[slot_index] = value;
-    }
-    Ok(())
+
+    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    ic.write_data(&mut object.borrow_mut(), value)
 }
 
-fn set_by_name(
-    value: RegisterOperand,
-    value_object: &JsValue,
+#[cold]
+fn set_by_name<const SAME_RECEIVER: bool>(
+    value: JsValue,
+    target: &JsValue,
     receiver: &JsValue,
     index: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
-    let value = context.vm.get_register(value.into()).clone();
-
-    // Fast path: if the target is already an object, write into the IC-cached
-    // data slot through a non-owning borrow — skips the `to_object` clone
-    // (`Gc::clone` on the inner object) the slow path performs.
-    //
-    // Only handles plain (non-accessor) data slots: accessor writes call
-    // a setter which re-enters the VM with `&mut Context`, and the source
-    // register could be reassigned across that re-entry. The owned-object
-    // slow path below keeps the object alive across the setter invocation.
-    if let Some(obj) = value_object.as_object_borrowed() {
-        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-        let object_borrowed = obj.borrow();
-        if let Some(slot) = ic.get(object_borrowed.shape())
-            && !slot.attributes.is_accessor_descriptor()
-        {
-            let slot_index = slot.index as usize;
-            if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                let prototype = object_borrowed
-                    .shape()
-                    .prototype()
-                    .expect("prototype should have value");
-                drop(object_borrowed);
-                let mut prototype = prototype.borrow_mut();
-                prototype.properties_mut().storage[slot_index] = value;
-            } else {
-                drop(object_borrowed);
-                let mut object_mut = obj.borrow_mut();
-                object_mut.properties_mut().storage[slot_index] = value;
-            }
-            return Ok(());
-        }
-        drop(object_borrowed);
-    }
-
-    let object = value_object.to_object(context)?;
-
+    let object = target.to_object(context)?;
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-
-    let object_borrowed = object.borrow();
-    if let Some(slot) = ic.get(object_borrowed.shape()) {
-        let slot_index = slot.index as usize;
-
-        if slot.attributes.is_accessor_descriptor() {
-            let result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                let prototype = object_borrowed
-                    .shape()
-                    .prototype()
-                    .expect("prototype should have value");
-                let prototype = prototype.borrow();
-
-                prototype.properties().storage[slot_index + 1].clone()
-            } else {
-                object_borrowed.properties().storage[slot_index + 1].clone()
-            };
-
-            drop(object_borrowed);
-            if slot.attributes.has_set() && result.is_object() {
-                result.as_object().expect("should contain getter").call(
-                    receiver,
-                    std::slice::from_ref(&value),
-                    context,
-                )?;
-            }
-        } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-            let prototype = object_borrowed
-                .shape()
-                .prototype()
-                .expect("prototype should have value");
-            drop(object_borrowed);
-            let mut prototype = prototype.borrow_mut();
-
-            prototype.properties_mut().storage[slot_index] = value.clone();
-        } else {
-            drop(object_borrowed);
-            let mut object_borrowed = object.borrow_mut();
-            object_borrowed.properties_mut().storage[slot_index] = value.clone();
-        }
-        return Ok(());
-    }
-    drop(object_borrowed);
-
     let name: PropertyKey = ic.name.clone().into();
 
+    let cacheable = SAME_RECEIVER
+        && target.is_object()
+        && !matches!(name, PropertyKey::Index(_))
+        && object.uses_ordinary_named_writes()
+        && !ic.megamorphic.get();
+    let before = if cacheable {
+        let object = object.borrow();
+        object.shape().is_shared().then(|| object.shape().clone())
+    } else {
+        None
+    };
+
     let context = &mut InternalMethodPropertyContext::new(context);
-    let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
+    let succeeded = object.__set__(name.clone(), value, receiver.clone(), context)?;
     if !succeeded && context.vm.frame().code_block.strict() {
         return Err(JsNativeError::typ()
             .with_message(format!("cannot set non-writable property: {name}"))
             .into());
     }
 
-    // Cache the property.
-    let slot = *context.slot();
-    if succeeded && slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
-        let object_borrowed = object.borrow();
-        let shape = object_borrowed.shape();
-        ic.set(shape, slot);
+    if succeeded && cacheable {
+        let slot = *context.slot();
+        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+        let object = object.borrow();
+        if slot.is_cacheable()
+            && !slot.attributes.contains(SlotAttributes::PROTOTYPE)
+            && !slot.attributes.is_accessor_descriptor()
+            && slot.attributes.contains(SlotAttributes::WRITABLE)
+        {
+            ic.set(object.shape(), slot);
+        }
+        if let Some(before) = before {
+            ic.cache_addition(&name, &before, &object);
+        }
     }
 
     Ok(())
@@ -180,19 +97,15 @@ impl SetPropertyByName {
         (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        // Fast path: write through a borrowed target, no `Gc::clone` of it.
-        let value_clone = context.vm.get_register(value.into()).clone();
-        let pending = {
-            let target = context.vm.get_register(object.into());
-            try_ic_write_no_setter(target, value_clone, context, index.into())
-        };
-        if pending.is_ok() {
-            return Ok(());
+        let value = context.vm.get_register(value.into()).clone();
+        let target = context.vm.get_register(object.into());
+        match try_write_by_name(target, value, context, index) {
+            Ok(()) => Ok(()),
+            Err(value) => {
+                let target = target.clone();
+                set_by_name::<true>(value, &target, &target, index, context)
+            }
         }
-        // Slow path: accessor/IC-miss/primitive target. `set_by_name`
-        // re-reads the value register (one extra clone on this cold path).
-        let object = context.vm.get_register(object.into()).clone();
-        set_by_name(value, &object, &object, index, context)
     }
 }
 
@@ -220,19 +133,10 @@ impl SetPropertyByNameWithThis {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        // Fast path: no getter/setter ⇒ `receiver` is unused, so skip both
-        // the target and receiver clones on the borrowed IC-hit write.
-        let value_clone = context.vm.get_register(value.into()).clone();
-        let pending = {
-            let target = context.vm.get_register(object.into());
-            try_ic_write_no_setter(target, value_clone, context, index.into())
-        };
-        if pending.is_ok() {
-            return Ok(());
-        }
-        let value_object = context.vm.get_register(object.into()).clone();
+        let value = context.vm.get_register(value.into()).clone();
+        let target = context.vm.get_register(object.into()).clone();
         let receiver = context.vm.get_register(receiver.into()).clone();
-        set_by_name(value, &value_object, &receiver, index, context)
+        set_by_name::<false>(value, &target, &receiver, index, context)
     }
 }
 

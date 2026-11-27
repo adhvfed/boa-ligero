@@ -500,6 +500,31 @@ impl JsObject {
         )
     }
 
+    /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.
+    #[inline]
+    pub(crate) fn uses_ordinary_set_lookup(&self) -> bool {
+        let methods = self.vtable();
+        fn_addr_eq(methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
+            && fn_addr_eq(
+                methods.__get_own_property__,
+                ORDINARY_INTERNAL_METHODS.__get_own_property__,
+            )
+            && fn_addr_eq(
+                methods.__get_prototype_of__,
+                ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+            )
+    }
+
+    /// Tests whether a named write can update this object's property storage directly.
+    #[inline]
+    pub(crate) fn uses_ordinary_named_writes(&self) -> bool {
+        self.uses_ordinary_set_lookup()
+            && fn_addr_eq(
+                self.vtable().__define_own_property__,
+                ORDINARY_INTERNAL_METHODS.__define_own_property__,
+            )
+    }
+
     /// Checks if it's an `Array` object.
     ///
     /// # Examples
