@@ -178,7 +178,7 @@ mod bits {
 
     // The masks for the different kinds of values.
     const MASK_INT32_VALUE: u64 = 0xFFFF_FFFF;
-    const MASK_POINTER_VALUE: u64 = 0x0000_FFFF_FFFF_FFFF;
+    pub(super) const MASK_POINTER_VALUE: u64 = 0x0000_FFFF_FFFF_FFFF;
     const MASK_BOOLEAN_VALUE: u64 = 1;
 
     /// The constant null value.
@@ -412,6 +412,8 @@ impl NanBoxedValue {
     pub(crate) const JIT_INT32_TAG: u64 = bits::MASK_INT32;
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = bits::MASK_OBJECT;
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_POINTER_MASK: u64 = bits::MASK_POINTER_VALUE;
 
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) fn jit_bits(&self) -> u64 {

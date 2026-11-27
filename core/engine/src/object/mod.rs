@@ -36,6 +36,7 @@ mod datatypes;
 mod jsobject;
 mod operations;
 mod property_map;
+mod storage;
 
 pub mod shape;
 
@@ -43,6 +44,7 @@ pub(crate) use builtins::*;
 
 pub use datatypes::JsData;
 pub use jsobject::*;
+pub(crate) use storage::ObjectStorage;
 
 /// Const `constructor`, usually set on prototypes as a key to point to their respective constructor object.
 pub const CONSTRUCTOR: JsString = js_string!("constructor");
@@ -54,11 +56,6 @@ pub const PROTOTYPE: JsString = js_string!("prototype");
 ///
 /// A `None` values means that the prototype is the `null` value.
 pub type JsPrototype = Option<JsObject>;
-
-/// The internal storage of an object's property values.
-///
-/// The [`shape::Shape`] contains the property names and attributes.
-pub(crate) type ObjectStorage = Vec<JsValue>;
 
 /// This trait allows Rust types to be passed around as objects.
 ///

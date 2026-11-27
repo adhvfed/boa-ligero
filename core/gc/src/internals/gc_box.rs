@@ -12,6 +12,9 @@ pub struct GcBox<T: Trace + ?Sized + 'static> {
 }
 
 impl<T: Trace> GcBox<T> {
+    #[doc(hidden)]
+    pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
+
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
     pub(crate) fn new(value: T) -> Self {
         let vtable = vtable_of::<T>();

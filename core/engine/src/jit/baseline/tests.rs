@@ -404,3 +404,160 @@ fn boxed_baseline_charges_every_instruction_at_its_vm_boundary() {
         assert_eq!(run(true), run(false), "budget {budget}");
     }
 }
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn boxed_named_slot_hits_and_replays_property_misses() {
+    let source = r#"
+        function update(object, value) {
+            "use strict";
+            const previous = object.x;
+            object.x = value;
+            return previous;
+        }
+
+        const result = [], events = [];
+        const object = { x: 1 };
+        result.push(update(object, 2), update(object, 3));
+        result.push(update(object, { tag: "kept" }));
+        const saved = update(object, "text");
+        collect();
+        result.push(saved.tag, update(object, 4));
+
+        const otherShape = { before: 0, x: 10 };
+        result.push(update(otherShape, 11), otherShape.x);
+        result.push(update(dictionary, 21), dictionary.x);
+
+        const accessor = {
+            get x() { events.push("get"); collect(); return 30; },
+            set x(value) { events.push(value); throw "setter"; }
+        };
+        try { update(accessor, 31); } catch (error) { events.push(error); }
+
+        const proxy = new Proxy(object, {
+            get(target, key) { events.push("proxy get"); return target[key]; },
+            set(target, key, value) { events.push("proxy set"); target[key] = value; return true; }
+        });
+        result.push(update(proxy, 5), object.x);
+
+        const inherited = Object.create({ x: 40 });
+        result.push(update(inherited, 41), inherited.x);
+        Object.defineProperty(object, "x", { writable: false });
+        try { update(object, 9); } catch (error) { events.push(error.name); }
+        result.join(",") + ";" + events.join(",")
+    "#;
+    let run = |enabled| {
+        let mut context = context(enabled, 1, 1);
+        context
+            .register_global_callable(
+                js_string!("collect"),
+                0,
+                NativeFunction::from_copy_closure(|_, _, _| {
+                    boa_gc::force_collect();
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .expect("register collector");
+        let dictionary = crate::JsObject::with_null_proto();
+        dictionary
+            .set(js_string!("x"), 20, true, &mut context)
+            .expect("dictionary value");
+        assert!(dictionary.borrow().shape().is_unique());
+        context
+            .register_global_property(
+                js_string!("dictionary"),
+                dictionary,
+                crate::property::Attribute::all(),
+            )
+            .expect("register dictionary");
+        let script =
+            crate::Script::parse(Source::from_bytes(source), None, &mut context).expect("parse");
+        let code = script.codeblock(&mut context).expect("code block");
+        let update = code.constant_function(code.global_fns[0].function_index as usize);
+        let result = script.evaluate(&mut context).expect("execute");
+        if enabled {
+            let accesses = update
+                .compiled_if_ready()
+                .expect("compiled update")
+                .ic
+                .iter()
+                .map(|cache| cache.native_own_hits())
+                .collect::<Vec<_>>();
+            assert_eq!(accesses.len(), 2);
+            assert!(accesses.iter().all(|hits| *hits >= 3), "{accesses:?}");
+        }
+        result
+    };
+    let compiled = run(true);
+    assert_eq!(compiled, run(false));
+    assert_eq!(
+        compiled
+            .as_string()
+            .expect("fixture result")
+            .to_std_string_escaped(),
+        "1,2,3,kept,text,10,11,20,21,4,5,40,41;get,31,setter,proxy get,proxy set,TypeError",
+    );
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn boxed_super_slot_keeps_the_receiver_and_respects_borrows() {
+    let source = r#"
+        const parent = { x: 10 };
+        const holder = {
+            __proto__: parent,
+            value: 42,
+            read() { try { return super.x; } finally {} }
+        };
+    "#;
+    let run = |enabled| {
+        let mut context = context(enabled, 1, 1);
+        let script =
+            crate::Script::parse(Source::from_bytes(source), None, &mut context).expect("parse");
+        let code = script.codeblock(&mut context).expect("code block");
+        let read = code
+            .constants
+            .iter()
+            .find_map(|constant| match constant {
+                crate::vm::Constant::Function(code) if code.name() == &js_string!("read") => {
+                    Some(code)
+                }
+                _ => None,
+            })
+            .expect("read method");
+        script.evaluate(&mut context).expect("evaluate");
+        let mut eval = |expression: &str| {
+            context
+                .eval(Source::from_bytes(expression))
+                .expect("execute")
+        };
+        let first = eval("holder.read()");
+        let second = eval("holder.read()");
+        let parent = eval("parent").as_object().expect("prototype");
+        let read = read.compiled_if_ready().expect("compiled read");
+        let hits = read.ic[0].native_own_hits();
+        if enabled {
+            assert!(hits > 0, "the cached super read must hit");
+        }
+        let borrowed = {
+            let _borrow = parent.borrow();
+            eval("holder.read()")
+        };
+        assert_eq!(read.ic[0].native_own_hits(), hits);
+        let accessor = eval(
+            "Object.defineProperty(parent, 'x', { get() { return this.value; } }); holder.read()",
+        );
+        [first, second, borrowed, accessor].map(|value| value.as_i32())
+    };
+    let compiled = run(true);
+    assert_eq!(compiled, run(false));
+    assert_eq!(compiled, [Some(10), Some(10), Some(10), Some(42)]);
+}
