@@ -11,7 +11,12 @@
 
 use crate::{
     Context, JsArgs, JsData, JsResult, JsStr, JsString,
-    builtins::{BuiltInObject, array::Array, number::Number, string},
+    builtins::{
+        BuiltInObject,
+        array::Array,
+        number::{Number, f64_to_uint32},
+        string,
+    },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
@@ -106,6 +111,11 @@ pub(crate) struct RegExpPrototypeSlots {
     flags: IntrinsicSlot,
     exec: IntrinsicSlot,
     replace: IntrinsicSlot,
+    constructor: IntrinsicSlot,
+    match_method: IntrinsicSlot,
+    constructor_shape: Shape,
+    species: IntrinsicSlot,
+    constructor_prototype: IntrinsicSlot,
 }
 
 impl RegExpPrototypeSlots {
@@ -118,6 +128,16 @@ impl RegExpPrototypeSlots {
         let flags = slot(js_string!("flags").into());
         let exec = slot(js_string!("exec").into());
         let replace = slot(JsSymbol::replace().into());
+        let constructor = slot(CONSTRUCTOR.into());
+        let match_method = slot(JsSymbol::r#match().into());
+        let (constructor_shape, species, constructor_prototype) = {
+            let object = constructor.original.borrow();
+            let shape = object.shape();
+            let storage = &object.properties().storage;
+            let species = IntrinsicSlot::new(shape, storage, &JsSymbol::species().into());
+            let prototype = IntrinsicSlot::new(shape, storage, &js_string!("prototype").into());
+            (shape.clone(), species, prototype)
+        };
         Self {
             prototype: prototype.clone(),
             shape,
@@ -125,6 +145,11 @@ impl RegExpPrototypeSlots {
             flags,
             exec,
             replace,
+            constructor,
+            match_method,
+            constructor_shape,
+            species,
+            constructor_prototype,
         }
     }
 
@@ -140,6 +165,24 @@ impl RegExpPrototypeSlots {
 
         let storage = &prototype.properties().storage;
         check_methods(storage) && self.getters.iter().all(|slot| slot.is_original(storage))
+    }
+
+    fn splitter_is_builtin(&self) -> bool {
+        if !self.getters_are_original(|storage| {
+            self.constructor.is_original(storage)
+                && self.match_method.is_original(storage)
+                && self.flags.is_original(storage)
+                && self.exec.is_original(storage)
+        }) {
+            return false;
+        }
+        let Ok(constructor) = self.constructor.original.try_borrow() else {
+            return false;
+        };
+        let storage = &constructor.properties().storage;
+        constructor.shape().to_addr_usize() == self.constructor_shape.to_addr_usize()
+            && self.species.is_original(storage)
+            && self.constructor_prototype.is_original(storage)
     }
 }
 
@@ -2335,6 +2378,51 @@ impl RegExp {
         Array::create_array_from_list(pieces, context)
     }
 
+    fn try_split_builtin(
+        rx: &JsObject,
+        input: &JsString,
+        limit: &JsValue,
+        context: &Context,
+    ) -> Option<JsObject> {
+        let limit = if limit.is_undefined() {
+            u32::MAX
+        } else {
+            f64_to_uint32(limit.as_number()?)
+        };
+        let intrinsics = context.intrinsics();
+        let template = intrinsics.templates().regexp().shape();
+        if rx.try_borrow().ok()?.shape().to_addr_usize() != template.to_addr_usize()
+            || !intrinsics
+                .regexp_prototype_slots
+                .get()?
+                .splitter_is_builtin()
+        {
+            return None;
+        }
+
+        // Construct checks the stack with this, the constructor, two arguments,
+        // and newTarget still on it.
+        let construct_stack = context
+            .vm
+            .stack
+            .len()
+            .saturating_add(Self::CONSTRUCTOR_ARGUMENTS + 3);
+        if context.runtime_limits().stack_size_limit() <= construct_stack
+            || context.check_runtime_limits().is_err()
+        {
+            return None;
+        }
+
+        let regexp = rx.downcast_ref::<Self>()?;
+        // The sticky flag of the temporary splitter selects match positions.
+        // The original compiled matcher can already search from each position.
+        Some(if limit == 0 {
+            Array::create_array_from_list([], context)
+        } else {
+            Self::split_builtin(&regexp, input, limit, context)
+        })
+    }
+
     /// `RegExp.prototype [ @@split ] ( string, limit )`
     ///
     /// The [@@split]() method splits a String object into an array of strings by separating the string into substrings.
@@ -2359,6 +2447,10 @@ impl RegExp {
 
         // 3. Let S be ? ToString(string).
         let arg_str = args.get_or_undefined(0).to_string(context)?;
+        let limit = args.get_or_undefined(1);
+        if let Some(parts) = Self::try_split_builtin(&rx, &arg_str, limit, context) {
+            return Ok(parts.into());
+        }
 
         // 4. Let C be ? SpeciesConstructor(rx, %RegExp%).
         let constructor = rx.species_constructor(StandardConstructors::regexp, context)?;
@@ -2386,7 +2478,6 @@ impl RegExp {
         )?;
 
         // 13. If limit is undefined, let lim be 2^32 - 1; else let lim be ℝ(? ToUint32(limit)).
-        let limit = args.get_or_undefined(1);
         let lim = if limit.is_undefined() {
             u32::MAX
         } else {

@@ -6,6 +6,49 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn split_observes_species_and_match_methods() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const input = "xay";
+            const regexp = /([a])/g;
+            regexp.lastIndex = 3;
+            if (input.split(regexp).join() !== "x,a,y" || regexp.lastIndex !== 3) {
+                return false;
+            }
+
+            const calls = [];
+            const species = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+            class Splitter extends RegExp {
+                constructor(source, flags) {
+                    calls.push("construct " + flags);
+                    super(source, flags);
+                }
+            }
+            Object.defineProperty(RegExp, Symbol.species, {
+                configurable: true,
+                get() { calls.push("species"); return Splitter; },
+            });
+            const parts = input.split(regexp, {
+                valueOf() { calls.push("limit"); return 3; },
+            });
+            if (parts.join() !== "x,a,y" || calls.join() !== "species,construct gy,limit") {
+                return false;
+            }
+
+            Object.defineProperty(RegExp, Symbol.species, species);
+            const match = RegExp.prototype[Symbol.match];
+            Object.defineProperty(RegExp.prototype, Symbol.match, {
+                configurable: true,
+                get() { calls.push("match"); return match; },
+            });
+            return input.split(regexp).join() === "x,a,y" && calls.at(-1) === "match";
+        })()
+        "#,
+    )]);
+}
+
+#[test]
 fn constructors() {
     run_test_actions([
         TestAction::run(indoc! {r#"
