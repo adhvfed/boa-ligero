@@ -66,6 +66,9 @@ unsafe fn read_unchecked<T: Readable>(bytes: &[u8], offset: usize) -> T {
 }
 
 pub(crate) trait Argument: Sized + std::fmt::Debug {
+    /// Encoded size of a fixed-width argument, including zero-width operands.
+    const FIXED_SIZE: Option<usize> = None;
+
     /// Encode the argument into a byte slice
     fn encode(self, bytes: &mut Vec<u8>);
 
@@ -139,6 +142,8 @@ impl<T: Argument> Argument for ThinVec<T> {
 }
 
 impl Argument for () {
+    const FIXED_SIZE: Option<usize> = Some(0);
+
     fn encode(self, _: &mut Vec<u8>) {}
 
     fn decode(_: &[u8], pos: usize) -> (Self, usize) {
@@ -147,6 +152,8 @@ impl Argument for () {
 }
 
 impl Argument for IndexOperand {
+    const FIXED_SIZE: Option<usize> = Some(size_of::<u32>());
+
     fn encode(self, bytes: &mut Vec<u8>) {
         write_u32(bytes, self.0);
     }
@@ -158,6 +165,8 @@ impl Argument for IndexOperand {
 }
 
 impl Argument for RegisterOperand {
+    const FIXED_SIZE: Option<usize> = Some(size_of::<u32>());
+
     fn encode(self, bytes: &mut Vec<u8>) {
         write_u32(bytes, self.0);
     }
@@ -169,6 +178,8 @@ impl Argument for RegisterOperand {
 }
 
 impl Argument for Address {
+    const FIXED_SIZE: Option<usize> = Some(size_of::<u32>());
+
     #[inline(always)]
     fn encode(self, bytes: &mut Vec<u8>) {
         write_u32(bytes, self.0);
@@ -184,6 +195,18 @@ impl Argument for Address {
 macro_rules! impl_argument_for_tuple {
     ($( $i: ident  $t: ident ),*) => {
         impl<$( $t: Argument, )*> Argument for ($( $t, )*) {
+            const FIXED_SIZE: Option<usize> = 'size: {
+                let mut size = 0;
+                $(
+                    if let Some(field_size) = $t::FIXED_SIZE {
+                        size += field_size;
+                    } else {
+                        break 'size None;
+                    }
+                )*
+                Some(size)
+            };
+
             #[inline(always)]
             fn encode(self, bytes: &mut Vec<u8>) {
                 let ($($i, )*) = self;
@@ -192,8 +215,15 @@ macro_rules! impl_argument_for_tuple {
 
             #[inline(always)]
             fn decode(bytes: &[u8], pos: usize) -> (Self, usize) {
+                let (bytes, pos, origin) = if let Some(size) = Self::FIXED_SIZE {
+                    // A fixed-length slice lets the compiler elide each field's
+                    // bounds check after validating the whole operand range.
+                    (&bytes[pos..pos + size], 0, pos)
+                } else {
+                    (bytes, pos, 0)
+                };
                 $( let ($i, pos) = $t::decode(bytes, pos); )*
-                (($($i,)*), pos)
+                (($($i,)*), origin + pos)
             }
         }
     };
@@ -209,6 +239,8 @@ macro_rules! impl_argument_for_int {
     ($( $t: ty )*) => {
         $(
         impl Argument for $t {
+            const FIXED_SIZE: Option<usize> = Some(size_of::<Self>());
+
             #[inline(always)]
             fn encode(self, bytes: &mut Vec<u8>) {
                 pastey::paste! {
@@ -309,6 +341,20 @@ mod tests {
         round_trip_eq(&tuple, |a, b| {
             u32::from(a.0) == u32::from(b.0) && u32::from(a.1) == u32::from(b.1)
         });
+    }
+
+    #[test]
+    fn decode_mixed_operand_widths_from_an_offset() {
+        let operands = (1u8, -2i32, 3u64);
+        let mut bytes = vec![0xff];
+        operands.encode(&mut bytes);
+        assert_eq!(<(u8, i32, u64)>::decode(&bytes, 1), (operands, bytes.len()));
+    }
+
+    #[test]
+    fn decode_tuple_with_variable_width_operand() {
+        let items = [2u32, 3, 4].into_iter().collect::<ThinVec<_>>();
+        round_trip(&(1u8, items, -5i32));
     }
 
     #[test]
