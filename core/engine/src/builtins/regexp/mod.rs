@@ -29,6 +29,7 @@ use crate::{
     realm::Realm,
     string::{
         CodePoint, CommonJsStringBuilder, JsStrVariant, Latin1JsStringBuilder, StaticJsStrings,
+        Utf16JsStringBuilder,
     },
     symbol::JsSymbol,
     value::JsValue,
@@ -1899,6 +1900,7 @@ impl RegExp {
         };
 
         let input = input.as_str();
+        let replacement = replacement.as_str();
         let mut end = 0;
         let count = if flags.contains(RegExpFlags::GLOBAL) {
             usize::MAX
@@ -1915,7 +1917,7 @@ impl RegExp {
             });
 
         if let (JsStrVariant::Latin1(input), JsStrVariant::Latin1(replacement)) =
-            (input.variant(), replacement.as_str().variant())
+            (input.variant(), replacement.variant())
         {
             let mut result = Latin1JsStringBuilder::new();
             for span in spans {
@@ -1933,22 +1935,44 @@ impl RegExp {
             return unsafe { result.build_as_latin1() };
         }
 
-        let mut result = CommonJsStringBuilder::new();
+        let mut narrow = Latin1JsStringBuilder::new();
+        let mut wide: Option<Utf16JsStringBuilder> = None;
+        let mut append = |part: JsStr<'_>| {
+            if part.is_empty() {
+                return;
+            }
+            match part.variant() {
+                JsStrVariant::Latin1(bytes) => {
+                    if let Some(result) = &mut wide {
+                        result.extend(bytes.iter().copied().map(u16::from));
+                    } else {
+                        narrow.extend_from_slice(bytes);
+                    }
+                }
+                JsStrVariant::Utf16(units) => {
+                    let result = wide.get_or_insert_with(|| {
+                        let prefix = std::mem::take(&mut narrow);
+                        let mut result =
+                            Utf16JsStringBuilder::with_capacity(prefix.len() + units.len());
+                        result.extend(prefix.as_slice().iter().copied().map(u16::from));
+                        result
+                    });
+                    result.extend_from_slice(units);
+                }
+            }
+        };
         for span in spans {
-            let unmatched = input.get_expect(span);
-            if !unmatched.is_empty() {
-                result.push(unmatched);
-            }
-            if !replacement.is_empty() {
-                result.push(replacement.as_str());
-            }
+            append(input.get_expect(span));
+            append(replacement);
         }
+        append(input.get_expect(end..));
 
-        let tail = input.get_expect(end..);
-        if !tail.is_empty() {
-            result.push(tail);
+        if let Some(result) = wide {
+            result.build()
+        } else {
+            // SAFETY: The builder only received slices of Latin-1 strings.
+            unsafe { narrow.build_as_latin1() }
         }
-        result.build()
     }
 
     /// Replace a primitive string using the original `RegExp` methods and a literal replacement.

@@ -541,6 +541,16 @@ fn memoized_patterns_still_reject_invalid_sources() {
 }
 
 #[test]
+fn literal_replacement_preserves_mixed_width_parts() {
+    run_test_actions([
+        TestAction::assert("'abc'.replace(/b/g, 'Ω') === 'aΩc'"),
+        TestAction::assert("'ΩΩabc'.replace(/Ω/g, 'é') === 'ééabc'"),
+        TestAction::assert("'ΩΩ'.replace(/Ω/g, 'é') === 'éé'"),
+        TestAction::assert(r"'Ωab'.replace(/Ω/g, '\ud800') === '\ud800ab'"),
+    ]);
+}
+
+#[test]
 fn discarded_exec_updates_last_index_and_preserves_coercions() {
     run_test_actions([TestAction::assert(
         r#"
