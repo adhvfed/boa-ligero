@@ -1169,11 +1169,11 @@ pub(crate) fn format_timestamp_to_parts_with_dtf(
         .map_err(|_| js_error!(RangeError: "could not format date"))?;
 
     let parts = crate::builtins::Array::array_create(0, None, context)?;
-    for (kind, value) in recorder.parts() {
+    for (index, (kind, value)) in recorder.parts().into_iter().enumerate() {
         let part = JsObject::with_object_proto(context.intrinsics());
         part.create_data_property_or_throw(js_string!("type"), js_string!(kind), context)?;
         part.create_data_property_or_throw(js_string!("value"), JsString::from(value), context)?;
-        crate::builtins::Array::push(&parts.clone().into(), &[part.into()], context)?;
+        parts.create_data_property_or_throw(index, part, context)?;
     }
     Ok(parts.into())
 }
