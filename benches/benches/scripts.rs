@@ -1,6 +1,6 @@
 #![allow(unused_crate_dependencies, missing_docs)]
 use boa_engine::{
-    Context, JsValue, Source, js_string, optimizer::OptimizerOptions, script::Script,
+    Context, JsObject, JsValue, Source, js_string, optimizer::OptimizerOptions, script::Script,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::{path::Path, time::Duration};
@@ -43,40 +43,60 @@ fn bench_scripts(c: &mut Criterion) {
             group.measurement_time(Duration::from_secs(5));
         }
 
-        let context = &mut Context::default();
-
-        // Disable optimizations
-        context.set_optimizer_options(OptimizerOptions::empty());
-
-        // Register runtime for console.log support
-        boa_runtime::register(
-            boa_runtime::extensions::ConsoleExtension(boa_runtime::NullLogger),
-            None,
-            context,
-        )
-        .expect("Runtime registration failed");
-
-        // Parse and compile once, outside the benchmark loop
-        let script = Script::parse(Source::from_bytes(&code), None, context).unwrap();
-        script.codeblock(context).unwrap();
-
-        // Evaluate once to define the main function
-        script.evaluate(context).unwrap();
-
-        // Get the main function
-        let function = context
-            .global_object()
-            .get(js_string!("main"), context)
-            .unwrap_or_else(|_| panic!("No main function defined in script: {}", path.display()))
-            .as_callable()
-            .unwrap_or_else(|| panic!("'main' is not a function in script: {}", path.display()))
-            .clone();
-
+        // Each script runs on the interpreter alone and, when the `jit`
+        // feature is built, again with the Cranelift tier, each in its own
+        // context so compiled code from one run cannot reach the other.
+        let (context, function) = &mut prepare(&code, path, false);
         group.bench_function("Execution", |b| {
             b.iter(|| function.call(&JsValue::undefined(), &[], context));
         });
+
+        #[cfg(feature = "jit")]
+        {
+            let (context, function) = &mut prepare(&code, path, true);
+            group.bench_function("Execution (JIT)", |b| {
+                b.iter(|| function.call(&JsValue::undefined(), &[], context));
+            });
+        }
         group.finish();
     }
+}
+
+/// Builds a context, runs the script's top level once, and returns its
+/// `main` function. Parsing, compiling and the top level stay outside the
+/// timed loop.
+fn prepare(code: &str, path: &Path, jit: bool) -> (Context, JsObject) {
+    let builder = Context::builder();
+    #[cfg(feature = "jit")]
+    let builder = builder.jit(jit);
+    #[cfg(not(feature = "jit"))]
+    let _ = jit;
+    let mut context = builder.build().expect("Building the context failed");
+    let context_ref = &mut context;
+
+    // Disable optimizations
+    context_ref.set_optimizer_options(OptimizerOptions::empty());
+
+    // Register runtime for console.log support
+    boa_runtime::register(
+        boa_runtime::extensions::ConsoleExtension(boa_runtime::NullLogger),
+        None,
+        context_ref,
+    )
+    .expect("Runtime registration failed");
+
+    let script = Script::parse(Source::from_bytes(code), None, context_ref).unwrap();
+    script.codeblock(context_ref).unwrap();
+    script.evaluate(context_ref).unwrap();
+
+    let function = context_ref
+        .global_object()
+        .get(js_string!("main"), context_ref)
+        .unwrap_or_else(|_| panic!("No main function defined in script: {}", path.display()))
+        .as_callable()
+        .unwrap_or_else(|| panic!("'main' is not a function in script: {}", path.display()))
+        .clone();
+    (context, function)
 }
 
 criterion_group!(benches, bench_scripts);

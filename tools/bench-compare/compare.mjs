@@ -46,7 +46,6 @@ function parseArgs(argv) {
     warmup: process.env.WARMUP ? nonNegativeInteger(process.env.WARMUP, "WARMUP") : null,
     samples: process.env.SAMPLES ? positiveInteger(process.env.SAMPLES, "SAMPLES") : null,
     maxCvPct: 5,
-    boaJit: process.env.BOA_JIT === "1",
     failNoisy: false,
     enforceTargets: false,
     binding: false,
@@ -61,7 +60,6 @@ function parseArgs(argv) {
     else if (argument === "--samples") options.samples = positiveInteger(argv[++index], argument);
     else if (argument === "--max-cv-pct") options.maxCvPct = finiteNumber(argv[++index], argument);
     else if (argument === "--json") options.json = argv[++index];
-    else if (argument === "--boa-jit") options.boaJit = true;
     else if (argument === "--fail-noisy") options.failNoisy = true;
     else if (argument === "--enforce-targets") options.enforceTargets = true;
     else if (argument === "--binding") options.binding = true;
@@ -71,14 +69,13 @@ function parseArgs(argv) {
   --runs N         main() calls per process sample (default 50)
   --warmup N       untimed warmup calls per process sample (default 20)
   --samples N      independent process samples per engine (default 7)
-  --boa-jit        include Boa's explicit tiered/JIT mode
   --json PATH      write the complete machine-readable report
   --max-cv-pct N   noisy-sample threshold (default 5)
   --fail-noisy     fail when any engine/workload exceeds the CV threshold
   --enforce-targets fail when a selected workload or the complete suite misses its parity target
-  --binding        9 samples, 200 runs, 80 warmups, Boa JIT, fail noisy, enforce targets
+  --binding        9 samples, 200 runs, 80 warmups, fail noisy, enforce targets
 
-RUNS, WARMUP, SAMPLES, and BOA_JIT remain supported for the old shell workflow.`);
+RUNS, WARMUP and SAMPLES remain supported for the old shell workflow.`);
       process.exit(0);
     } else if (argument.startsWith("--")) throw new Error(`unknown option: ${argument}`);
     else options.filters.push(argument.replace(/\.js$/, ""));
@@ -88,7 +85,6 @@ RUNS, WARMUP, SAMPLES, and BOA_JIT remain supported for the old shell workflow.`
     options.runs = 200;
     options.warmup = 80;
     options.samples = 9;
-    options.boaJit = true;
     options.failNoisy = true;
     options.enforceTargets = true;
   }
@@ -110,15 +106,15 @@ function executable(path) {
 function engines(options) {
   if (!executable(BOA_RUNNER)) {
     throw new Error(
-      "missing release Boa runner; run `cargo build --release -p boa_benches --bin bench-compare-runner --features jit`",
+      "missing release Boa runner; run `cargo build --release -p boa_benches --bin bench-compare-runner`",
     );
   }
   const definitions = [
     { name: "v8", command: process.execPath, prefix: [NODE_RUNNER] },
     { name: "v8-jitless", command: process.execPath, prefix: ["--jitless", NODE_RUNNER] },
     { name: "boa", command: BOA_RUNNER, prefix: [], mode: "interp" },
+    { name: "boa-jit", command: BOA_RUNNER, prefix: [], mode: "jit" },
   ];
-  if (options.boaJit) definitions.push({ name: "boa-jit", command: BOA_RUNNER, prefix: [], mode: "jit" });
   return definitions;
 }
 
@@ -213,11 +209,11 @@ function maxOrNull(values) {
   return values.length === 0 ? null : Math.max(...values);
 }
 
-function printBenchmark(result, includeJit) {
+function printBenchmark(result) {
   const boa = result.engines.boa.distribution;
   const v8 = result.engines.v8.distribution;
   const jitless = result.engines["v8-jitless"].distribution;
-  const jit = result.engines["boa-jit"]?.distribution;
+  const jit = result.engines["boa-jit"].distribution;
   const marker = result.headline ? "*" : " ";
   const columns = [
     `${marker} ${result.name}`.padEnd(31),
@@ -225,11 +221,9 @@ function printBenchmark(result, includeJit) {
     Math.round(jitless.p50).toString().padStart(12),
     formatRatio(result.ratios.boa_to_v8_jitless).padStart(12),
   ];
-  if (includeJit) {
-    columns.push(Math.round(jit.p50).toString().padStart(12));
-    columns.push(Math.round(v8.p50).toString().padStart(12));
-    columns.push(formatRatio(result.ratios.boa_jit_to_v8).padStart(12));
-  }
+  columns.push(Math.round(jit.p50).toString().padStart(12));
+  columns.push(Math.round(v8.p50).toString().padStart(12));
+  columns.push(formatRatio(result.ratios.boa_jit_to_v8).padStart(12));
   console.log(columns.join(" "));
 }
 
@@ -317,15 +311,11 @@ function main() {
     workload_count: headline.length,
     boa_to_v8_jitless_geomean: geometricMean(headline.map((benchmark) => benchmark.ratios.boa_to_v8_jitless)),
     boa_to_v8_geomean: geometricMean(headline.map((benchmark) => benchmark.ratios.boa_to_v8)),
-    boa_jit_to_v8_geomean: options.boaJit
-      ? geometricMean(headline.map((benchmark) => benchmark.ratios.boa_jit_to_v8))
-      : null,
+    boa_jit_to_v8_geomean: geometricMean(headline.map((benchmark) => benchmark.ratios.boa_jit_to_v8)),
     boa_to_v8_jitless_worst: maxOrNull(
       headline.map((benchmark) => benchmark.ratios.boa_to_v8_jitless),
     ),
-    boa_jit_to_v8_worst: options.boaJit
-      ? maxOrNull(headline.map((benchmark) => benchmark.ratios.boa_jit_to_v8))
-      : null,
+    boa_jit_to_v8_worst: maxOrNull(headline.map((benchmark) => benchmark.ratios.boa_jit_to_v8)),
   };
   const completeHeadlineSuite = headline.length === suite.headlineWorkloadCount;
   const targetFailures = performanceTargetFailures(
@@ -348,11 +338,11 @@ function main() {
 
   console.log("\n* headline workload; times are p50 ns/main() from independent processes");
   const header = ["workload".padEnd(31), "boa".padStart(12), "v8-jitless".padStart(12), "boa/jitless".padStart(12)];
-  if (options.boaJit) header.push("boa-jit".padStart(12), "v8".padStart(12), "boa-jit/v8".padStart(12));
+  header.push("boa-jit".padStart(12), "v8".padStart(12), "boa-jit/v8".padStart(12));
   console.log(header.join(" "));
-  for (const benchmark of report.benchmarks) printBenchmark(benchmark, options.boaJit);
+  for (const benchmark of report.benchmarks) printBenchmark(benchmark);
   console.log(`\nheadline Boa/V8-jitless geomean: ${formatRatio(report.headline.boa_to_v8_jitless_geomean)}`);
-  if (options.boaJit) console.log(`headline Boa-JIT/V8 geomean: ${formatRatio(report.headline.boa_jit_to_v8_geomean)}`);
+  console.log(`headline Boa-JIT/V8 geomean: ${formatRatio(report.headline.boa_jit_to_v8_geomean)}`);
 
   if (report.failures.length) {
     console.error("\nmeasurement warnings/failures:");

@@ -84,7 +84,7 @@ Ignition-parity geomean.
 ## How to reproduce
 
 ```bash
-cargo build --release -p boa_benches --bin bench-compare-runner --features jit
+cargo build --release -p boa_benches --bin bench-compare-runner
 tools/bench-compare/compare.sh --binding --json /tmp/boa-v8.json
 ```
 

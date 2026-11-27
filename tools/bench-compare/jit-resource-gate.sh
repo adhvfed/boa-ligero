@@ -23,7 +23,7 @@ RSS_LIMIT_BYTES=$((64 * 1024 * 1024))
     exit 2
 }
 [[ -x "$RUNNER" ]] || {
-    echo "missing release runner: cargo build --release -p boa_benches --features jit --bin bench-compare-runner" >&2
+    echo "missing release runner: cargo build --release -p boa_benches --bin bench-compare-runner" >&2
     exit 2
 }
 [[ ! -e "$OUTPUT_DIR/results.tsv" ]] || {

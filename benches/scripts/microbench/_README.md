@@ -14,12 +14,12 @@ Each script is run as a Criterion benchmark group named after its path.
 ## Running against V8
 
 ```
-cargo build --release -p boa_benches --bin bench-compare-runner --features jit
+cargo build --release -p boa_benches --bin bench-compare-runner
 tools/bench-compare/compare.sh property-mono
 tools/bench-compare/compare.sh --binding --json /tmp/boa-v8.json
 ```
 
-The comparison tool runs the same JS under Boa, V8, and V8 `--jitless` in
+The comparison tool runs the same JS under Boa, Boa with its JIT, V8, and V8 `--jitless` in
 fresh, order-alternated process pairs. It validates the observable result sink
 and reports p50/p95/p99/max, median absolute deviation, and coefficient of
 variation. `--binding` uses nine processes per engine, 200 measured calls, 80

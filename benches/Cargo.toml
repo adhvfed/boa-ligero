@@ -11,7 +11,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
 [features]
-# Enable the experimental Cranelift tier for the optional JIT benchmark mode.
+default = ["jit"]
+# The Cranelift tier. Every benchmark runs both with and without it, so a
+# result always shows the interpreter and the JIT side by side.
 jit = ["boa_engine/jit"]
 
 # Passthrough for the off-by-default arith-opportunity instrumentation in
