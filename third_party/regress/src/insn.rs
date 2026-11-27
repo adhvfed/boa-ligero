@@ -207,6 +207,14 @@ pub struct PlainLiteral {
     pub(crate) anchored: bool,
     pub(crate) codepoints: Box<[u32]>,
     pub(crate) latin1: Option<memmem::Finder<'static>>,
+    pub(crate) wide: Option<WideLiteral>,
+}
+
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone)]
+pub(crate) struct WideLiteral {
+    pub(crate) units: Box<[u16]>,
+    pub(crate) unicode_safe: bool,
 }
 
 #[cfg(feature = "utf16")]
@@ -242,10 +250,24 @@ impl PlainLiteral {
             })
             .flatten()
             .map(|bytes| memmem::Finder::new(&bytes).into_owned());
+        let wide = (codepoints.len() > 1)
+            .then(|| {
+                let units = codepoints
+                    .iter()
+                    .map(|&cp| u16::try_from(cp).ok())
+                    .collect::<Option<Box<[u16]>>>()?;
+                let unicode_safe = units.iter().all(|unit| !(0xd800..=0xdfff).contains(unit));
+                Some(WideLiteral {
+                    units,
+                    unicode_safe,
+                })
+            })
+            .flatten();
         Self {
             anchored,
             codepoints,
             latin1,
+            wide,
         }
     }
 }

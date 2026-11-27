@@ -107,17 +107,10 @@ where
     #[cfg(feature = "utf16")]
     fn find_literal(
         &self,
-        mut pos: Self::Position,
+        pos: Self::Position,
         literal: &PlainLiteral,
     ) -> Option<Range<Self::Position>> {
-        let (&first, rest) = literal.codepoints.split_first()?;
-        loop {
-            let start = self.find_codepoint(pos, first)?;
-            pos = self.next_right_pos(start)?;
-            if let Some(end) = self.match_literal(pos, rest) {
-                return Some(start..end);
-            }
-        }
+        find_decoded_literal(self, pos, literal)
     }
 
     /// \return the byte to the right (starting at) \p idx, or None if we are at
@@ -200,6 +193,22 @@ fn find_decoded_codepoint<Input: InputIndexer>(
 }
 
 #[cfg(feature = "utf16")]
+fn find_decoded_literal<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    literal: &PlainLiteral,
+) -> Option<Range<Input::Position>> {
+    let (&first, rest) = literal.codepoints.split_first()?;
+    loop {
+        let start = input.find_codepoint(pos, first)?;
+        pos = input.next_right_pos(start)?;
+        if let Some(end) = input.match_literal(pos, rest) {
+            return Some(start..end);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
 fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
     let (blocks, tail) = haystack.as_chunks::<8>();
     for (index, block) in blocks.iter().enumerate() {
@@ -260,28 +269,80 @@ fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
     }
 }
 
+#[cfg(all(
+    feature = "utf16",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    not(feature = "prohibit-unsafe")
+))]
+fn find_u16_literal(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+    use core::arch::aarch64::{
+        vandq_u16, vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vreinterpret_u64_u8,
+        vshrn_n_u16,
+    };
+
+    let &[first, ref middle @ .., last] = needle else {
+        return find_u16_literal_scalar(haystack, needle);
+    };
+    let last_offset = needle.len() - 1;
+    let candidates = haystack.len().checked_sub(last_offset)?;
+    let (prefix_blocks, _) = haystack[..candidates].as_chunks::<8>();
+    let (suffix_blocks, _) = haystack[last_offset..].as_chunks::<8>();
+    // SAFETY: This build enables NEON. Both loads read initialized eight-unit arrays.
+    unsafe {
+        let first = vdupq_n_u16(first);
+        let last = vdupq_n_u16(last);
+        for (block, (prefix, suffix)) in prefix_blocks.iter().zip(suffix_blocks).enumerate() {
+            let prefix_matches = vceqq_u16(vld1q_u16(prefix.as_ptr()), first);
+            let suffix_matches = vceqq_u16(vld1q_u16(suffix.as_ptr()), last);
+            let matches = vandq_u16(prefix_matches, suffix_matches);
+            let mut mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(matches)))
+                & 0x0101_0101_0101_0101;
+            while mask != 0 {
+                let offset = block * 8 + mask.trailing_zeros() as usize / 8;
+                if &haystack[offset + 1..offset + last_offset] == middle {
+                    return Some(offset);
+                }
+                mask &= mask - 1;
+            }
+        }
+    }
+
+    let tail = prefix_blocks.len() * 8;
+    find_u16_literal_scalar(&haystack[tail..], needle).map(|offset| tail + offset)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))
+))]
+use find_u16_literal_scalar as find_u16_literal;
+
+#[cfg(feature = "utf16")]
+fn find_u16_literal_scalar(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let candidates = haystack.len().checked_sub(rest.len())?;
+    let mut offset = 0;
+    while let Some(start) = find_u16(&haystack[offset..candidates], first) {
+        let start = offset + start;
+        if haystack[start + 1..].starts_with(rest) {
+            return Some(start);
+        }
+        offset = start + 1;
+    }
+    None
+}
+
 #[cfg(feature = "utf16")]
 pub trait FixedWidthUnit: Copy + core::fmt::Debug + Eq + Into<u32> {
     fn find(haystack: &[Self], needle: u32) -> Option<usize>;
-
-    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
-        let (&first, rest) = literal.codepoints.split_first()?;
-        let last_start = haystack.len().checked_sub(literal.codepoints.len())?;
-        let candidates = &haystack[..=last_start];
-        let mut offset = 0;
-        while let Some(start) = Self::find(candidates.get(offset..)?, first) {
-            let start = offset + start;
-            if haystack[start + 1..start + literal.codepoints.len()]
-                .iter()
-                .zip(rest)
-                .all(|(&unit, &cp)| unit.into() == cp)
-            {
-                return Some(start);
-            }
-            offset = start + 1;
-        }
-        None
-    }
+    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize>;
 }
 
 #[cfg(feature = "utf16")]
@@ -305,6 +366,16 @@ impl FixedWidthUnit for u8 {
 impl FixedWidthUnit for u16 {
     fn find(haystack: &[Self], needle: u32) -> Option<usize> {
         find_u16(haystack, <u16 as TryFrom<u32>>::try_from(needle).ok()?)
+    }
+
+    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
+        if let Some(wide) = &literal.wide {
+            find_u16_literal(haystack, &wide.units)
+        } else if let &[cp] = literal.codepoints.as_ref() {
+            Self::find(haystack, cp)
+        } else {
+            None
+        }
     }
 }
 
@@ -1065,6 +1136,21 @@ impl<'a> InputIndexer for Utf16Input<'a> {
             return find_u16(tail, unit).map(|offset| pos + offset);
         }
         find_decoded_codepoint(self, pos, needle)
+    }
+
+    fn find_literal(
+        &self,
+        pos: Self::Position,
+        literal: &PlainLiteral,
+    ) -> Option<Range<Self::Position>> {
+        if let Some(wide) = &literal.wide
+            && wide.unicode_safe
+        {
+            let tail = &self.input[self.pos_to_offset(pos)..];
+            let start = pos + find_u16_literal(tail, &wide.units)?;
+            return Some(start..start + wide.units.len());
+        }
+        find_decoded_literal(self, pos, literal)
     }
 
     #[inline(always)]

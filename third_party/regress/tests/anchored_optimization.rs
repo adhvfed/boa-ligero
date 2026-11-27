@@ -28,6 +28,20 @@ fn wide_literal_search_returns_the_first_matching_lane() {
 
 #[cfg(feature = "utf16")]
 #[test]
+fn wide_literal_search_checks_the_middle_of_each_candidate() {
+    let regex = Regex::with_flags("ΩaΩ", "u").unwrap();
+    for start in 0..24 {
+        let mut input = [0x03a9; 32];
+        input[start + 1] = u16::from(b'a');
+        input[30] = u16::from(b'a');
+        let expected = Some(start..start + 3);
+        assert_eq!(regex.find_ranges_from_utf16(&input, 0).next(), expected);
+        assert_eq!(regex.find_ranges_from_ucs2(&input, 0).next(), expected);
+    }
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn plain_literal_search_respects_anchors_and_codepoint_boundaries() {
     let literal = Regex::with_flags("éà", "u").unwrap();
     let latin1 = [0xe9, 0xe9, 0xe0, 0xe9, 0xe0];
