@@ -123,6 +123,28 @@ fn indexed_reads_capture_the_base_before_evaluating_the_key() {
 }
 
 #[test]
+fn lazy_this_binding_preserves_normalized_and_coerced_receivers() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function twice() { return [this, this]; }
+            const object = { twice };
+            const [direct, same] = object.twice();
+            const [boxed, stillBoxed] = twice.call(42);
+            function strictReceiver() { "use strict"; return this; }
+            function capturedReceiver() { return (() => this)(); }
+            [
+                direct === object && same === object,
+                boxed === stillBoxed && boxed.valueOf() === 42,
+                Object.is(strictReceiver.call(-0), -0),
+                twice()[0] === globalThis,
+                capturedReceiver.call(object) === object
+            ].join(",");
+        "#},
+        js_str!("true,true,true,true,true"),
+    )]);
+}
+
+#[test]
 fn indexed_access_preserves_key_coercion() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

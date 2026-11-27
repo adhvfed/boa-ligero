@@ -1113,12 +1113,14 @@ pub(crate) fn prepare_function_call(
         let this = if lexical_this_mode {
             ThisBindingStatus::Lexical
         } else {
-            let this = ordinary_this_value(context)?;
+            let (this, replace_receiver) = ordinary_this_value(context)?;
             context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
-            context.vm.stack.set_this(
-                context.vm.frames.last().js_expect("frame must exist")?,
-                this.clone(),
-            );
+            if replace_receiver {
+                context.vm.stack.set_this(
+                    context.vm.frames.last().js_expect("frame must exist")?,
+                    this.clone(),
+                );
+            }
             ThisBindingStatus::Initialized(this)
         };
 
@@ -1137,21 +1139,19 @@ pub(crate) fn prepare_function_call(
 
 /// Apply `OrdinaryCallBindThis` coercion to the current frame's raw receiver.
 ///
-/// Callers decide when the result must be cached. Keeping coercion separate
-/// lets functions without an observable `this` binding defer this work until
-/// their bytecode actually reads the binding.
+/// Returns the bound value and whether it needs to replace the raw receiver.
 #[inline]
-pub(crate) fn ordinary_this_value(context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn ordinary_this_value(context: &mut Context) -> JsResult<(JsValue, bool)> {
     let this = context.vm.stack.get_this(context.vm.frame());
     if this.is_object() || context.vm.frame().code_block.strict() {
-        Ok(this)
+        Ok((this, false))
     } else if this.is_null_or_undefined() {
-        Ok(context.realm().global_this().clone().into())
+        Ok((context.realm().global_this().clone().into(), true))
     } else {
-        Ok(this
+        let object = this
             .to_object(context)
-            .js_expect("ordinary receiver conversion cannot fail")?
-            .into())
+            .js_expect("ordinary receiver conversion cannot fail")?;
+        Ok((object.into(), true))
     }
 }
 
