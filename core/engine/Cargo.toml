@@ -235,6 +235,9 @@ cranelift-native = { version = "0.130.2", optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { version = "0.2", optional = true }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rustversion = "1.0"
+
 [target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
 web-time = { workspace = true, optional = true }
 # NOTE: This enables the wasm_js required for rand to work on wasm

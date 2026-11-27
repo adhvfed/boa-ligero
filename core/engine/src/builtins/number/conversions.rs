@@ -78,11 +78,31 @@ pub(crate) fn f64_to_int32(number: f64) -> i32 {
 /// [FJCVTZS]: https://developer.arm.com/documentation/dui0801/h/A64-Floating-point-Instructions/FJCVTZS
 #[cfg(all(target_arch = "aarch64", target_feature = "jsconv"))]
 pub(crate) fn f64_to_int32(number: f64) -> i32 {
+    #[rustversion::since(1.95)]
+    #[clippy::msrv = "1.95.0"]
+    fn convert(number: f64) -> i32 {
+        // SAFETY: The enclosing function requires jsconv and excludes NaN.
+        unsafe { core::arch::aarch64::__jcvt(number) }
+    }
+
+    #[rustversion::before(1.95)]
+    fn convert(number: f64) -> i32 {
+        let result: i32;
+        // SAFETY: The enclosing function requires jsconv and excludes NaN.
+        unsafe {
+            core::arch::asm!(
+                "fjcvtzs {dst:w}, {src:d}",
+                dst = out(reg) result,
+                src = in(vreg) number,
+            );
+        }
+        result
+    }
+
     if number.is_nan() {
         return 0;
     }
-    // SAFETY: We already check for target_feature = "jsconv" and for NaN.
-    unsafe { core::arch::aarch64::__jcvt(number) }
+    convert(number)
 }
 
 /// Converts a 64-bit floating point number to an `i32` using [`FJCVTZS`][FJCVTZS] instruction on `ARMv8.3`.
