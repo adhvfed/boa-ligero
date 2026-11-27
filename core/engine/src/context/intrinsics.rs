@@ -1457,6 +1457,7 @@ pub(crate) struct ObjectTemplates {
     iterator_result: ObjectTemplate,
     ordinary_object: ObjectTemplate,
     array: ObjectTemplate,
+    regexp_match_array: ObjectTemplate,
     number: ObjectTemplate,
     string: ObjectTemplate,
     symbol: ObjectTemplate,
@@ -1501,6 +1502,11 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
         );
         array.set_prototype(constructors.array().prototype());
+        let mut regexp_match_array = array.clone();
+        regexp_match_array
+            .property(js_string!("index").into(), Attribute::all())
+            .property(js_string!("input").into(), Attribute::all())
+            .property(js_string!("groups").into(), Attribute::all());
 
         let number = ObjectTemplate::with_prototype(root_shape, constructors.number().prototype());
         let symbol = ObjectTemplate::with_prototype(root_shape, constructors.symbol().prototype());
@@ -1632,6 +1638,7 @@ impl ObjectTemplates {
             iterator_result,
             ordinary_object,
             array,
+            regexp_match_array,
             number,
             string,
             symbol,
@@ -1683,6 +1690,11 @@ impl ObjectTemplates {
     /// 2. `__proto__`: `Array.prototype`
     pub(crate) const fn array(&self) -> &ObjectTemplate {
         &self.array
+    }
+
+    /// Array template for RegExp matches with no named captures or indices.
+    pub(crate) const fn regexp_match_array(&self) -> &ObjectTemplate {
+        &self.regexp_match_array
     }
 
     /// Cached number object template.

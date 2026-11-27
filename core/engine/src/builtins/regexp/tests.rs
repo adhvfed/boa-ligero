@@ -206,6 +206,22 @@ fn prefix_search_keeps_lookbehind_and_capture_semantics() {
 }
 
 #[test]
+fn exec_result_has_dense_elements_and_standard_properties() {
+    run_test_actions([
+        TestAction::run(r"var result = /(a)(b)?/.exec('za');"),
+        TestAction::assert("Object.getPrototypeOf(result) === Array.prototype"),
+        TestAction::assert("result.length === 3 && result[0] === 'a' && result[1] === 'a'"),
+        TestAction::assert("result[2] === undefined && Object.hasOwn(result, 2)"),
+        TestAction::assert(
+            "result.index === 1 && result.input === 'za' && result.groups === undefined",
+        ),
+        TestAction::assert(
+            "Reflect.ownKeys(result).join(',') === '0,1,2,length,index,input,groups'",
+        ),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

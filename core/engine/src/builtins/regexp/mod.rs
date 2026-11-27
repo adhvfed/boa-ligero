@@ -16,7 +16,9 @@ use crate::{
     error::JsNativeError,
     js_string,
     native_function::NativeFunctionObject,
-    object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
+    },
     property::Attribute,
     realm::Realm,
     string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
@@ -31,6 +33,7 @@ use regress::{Flags, Range, Regex};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
+use thin_vec::ThinVec;
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
@@ -1304,6 +1307,29 @@ impl RegExp {
         // 18. Assert: n = R.[[RegExpRecord]].[[CapturingGroupsCount]].
         // 19. Assert: n < 232 - 1.
         debug_assert!(n < (1u64 << 32) - 1);
+
+        if !has_indices && match_value.named_groups().next().is_none() {
+            let matched = input.get_expect(match_value.range()).into();
+            let captures = match_value.captures.into_iter().map(|capture| {
+                capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into())
+            });
+            let elements: ThinVec<_> = std::iter::once(matched).chain(captures).collect();
+            let result = context
+                .intrinsics()
+                .templates()
+                .regexp_match_array()
+                .create_with_indexed_properties(
+                    Array,
+                    vec![
+                        JsValue::new(elements.len()),
+                        JsValue::new(last_index),
+                        input.clone().into(),
+                        JsValue::undefined(),
+                    ],
+                    IndexedProperties::from_dense_js_value(elements),
+                );
+            return Ok(Some(result));
+        }
 
         // 20. Let A be ! ArrayCreate(n + 1).
         // 21. Assert: The mathematical value of A's "length" property is n + 1.
