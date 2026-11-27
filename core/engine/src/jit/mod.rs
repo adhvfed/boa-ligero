@@ -30,7 +30,10 @@ use std::time::Instant;
 use std::{cell::Cell, mem::ManuallyDrop, ptr::NonNull};
 
 mod baseline;
+mod compile_clock;
 mod native;
+
+use compile_clock::CompileClock;
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -311,7 +314,8 @@ pub struct JitResourceCounters {
     pub compilation_failure_retirements: u64,
     /// Machine-code payload bytes retained by this usable backend.
     pub retained_code_bytes: usize,
-    /// Aggregate observed wall time of completed compile attempts.
+    /// Compiler CPU nanoseconds charged to admission, or elapsed nanoseconds
+    /// on hosts without a thread CPU clock.
     pub compile_time_ns: u128,
 }
 
@@ -452,7 +456,7 @@ pub struct JitOsrCounters {
     pub continuations: u64,
     /// Pre-effect native loop guards replayed in the interpreter.
     pub deopts: u64,
-    /// Aggregate synchronous native loop compilation time.
+    /// Aggregate native loop compilation time charged to admission.
     pub compile_time_ns: u128,
     /// Accounted emitted native loop code bytes.
     pub code_bytes: usize,
@@ -2113,9 +2117,9 @@ impl JitBackend {
         }
 
         self.record_loop_compile_attempt();
-        let started = Instant::now();
+        let started = CompileClock::start();
         let result = native::compile_loop_region(self, code, plan);
-        let compile_ns = started.elapsed().as_nanos();
+        let (_, compile_ns) = started.finish();
         match result {
             native::LoopNativeCompileResult::Compiled(compiled) => {
                 let Some(exit) = plan.exits.first() else {
@@ -3032,7 +3036,7 @@ impl JitBackend {
         // without introducing another failure map.
         self.cache
             .insert(cache_key, FunctionEntryState::TerminalFailure);
-        let started = Instant::now();
+        let started = CompileClock::start();
         let result = if boxed {
             self.compile_boxed_codeblock(code, charge_execution_checkpoints)
         } else {
@@ -3044,7 +3048,7 @@ impl JitBackend {
                 code.jit_admission(self.id) == crate::vm::JitAdmissionState::Allowed,
             )
         };
-        let compile_ns = started.elapsed().as_nanos();
+        let (compile_ns, compiler_cpu_ns) = started.finish();
         self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(compile_ns);
         let (entry, native, code_bytes, native_profile, rejection) = match result {
             FunctionCompileResult::Compiled {
@@ -3055,11 +3059,11 @@ impl JitBackend {
                 rejection,
             } => (entry, native, code_bytes, profile, rejection),
             FunctionCompileResult::Rejected => {
-                self.record_compilation_result(0, compile_ns, false);
+                self.record_compilation_result(0, compiler_cpu_ns, false);
                 return None;
             }
             FunctionCompileResult::ModuleFailure(stage) => {
-                self.record_compilation_result(0, compile_ns, false);
+                self.record_compilation_result(0, compiler_cpu_ns, false);
                 self.mark_compilation_failure(stage);
                 return None;
             }
@@ -3071,7 +3075,7 @@ impl JitBackend {
             self.stats.shim_compilations = self.stats.shim_compilations.saturating_add(1);
         }
         let cached = CachedEntry { entry, native };
-        let retained = self.record_compilation_result(code_bytes, compile_ns, false);
+        let retained = self.record_compilation_result(code_bytes, compiler_cpu_ns, false);
         if let Some(diagnostics) = &mut self.diagnostics {
             let (
                 blocker,
