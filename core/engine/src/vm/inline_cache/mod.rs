@@ -337,7 +337,11 @@ impl InlineCache {
         })
     }
 
-    #[inline]
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the slot access in the opcode handler"
+    )]
     fn with_entry<R>(&self, shape: &Shape, f: impl FnOnce(&CacheEntry) -> Option<R>) -> Option<R> {
         let entries = self.entries.borrow();
         let entry = entries.iter().find(|entry| entry.shape.points_to(shape))?;
