@@ -142,6 +142,32 @@ fn sticky_exec_uses_the_whole_input_at_one_position() {
 }
 
 #[test]
+fn split_preserves_captures_and_observable_exec_lookup() {
+    run_test_actions([
+        TestAction::run_harness(),
+        TestAction::assert(r"arrayEquals('a,b;c'.split(/(,)|;/), ['a', ',', 'b', undefined, 'c'])"),
+        TestAction::assert(r"arrayEquals('a,b;c'.split(/(,)|;/, 2), ['a', ','])"),
+        TestAction::assert(r"arrayEquals('😀b'.split(/(?:)/v), ['😀', 'b'])"),
+        TestAction::assert(r"arrayEquals('ab'.split(/(?<=a)/), ['a', 'b'])"),
+        TestAction::run(indoc! {r#"
+            var exec = RegExp.prototype.exec;
+            var reads = 0;
+            var split = 'a,b'.split(/,/, {
+                valueOf() {
+                    Object.defineProperty(RegExp.prototype, 'exec', {
+                        get() { ++reads; return exec; },
+                        configurable: true
+                    });
+                    return 3;
+                }
+            });
+        "#}),
+        TestAction::assert("arrayEquals(split, ['a', 'b'])"),
+        TestAction::assert_eq("reads", 3),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

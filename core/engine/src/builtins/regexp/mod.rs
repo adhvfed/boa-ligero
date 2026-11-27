@@ -15,6 +15,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
+    native_function::NativeFunctionObject,
     object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
@@ -25,7 +26,9 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
+use itertools::Either;
 use regress::{Flags, Range, Regex};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -51,6 +54,39 @@ pub struct RegExp {
     flags: RegExpFlags,
     original_source: JsString,
     original_flags: JsString,
+}
+
+enum MatchInput<'a> {
+    Ucs2(Cow<'a, [u16]>),
+    Utf16(&'a [u16]),
+}
+
+impl<'a> MatchInput<'a> {
+    fn new(input: &'a JsString, full_unicode: bool) -> Self {
+        match input.as_str().variant() {
+            JsStrVariant::Latin1(_) => Self::Ucs2(Cow::Owned(input.to_vec())),
+            JsStrVariant::Utf16(units) if full_unicode => Self::Utf16(units),
+            JsStrVariant::Utf16(units) => Self::Ucs2(Cow::Borrowed(units)),
+        }
+    }
+
+    fn find_at(&self, matcher: &Regex, start: usize) -> Option<regress::Match> {
+        match self {
+            Self::Ucs2(units) => matcher.find_at_ucs2(units, start),
+            Self::Utf16(units) => matcher.find_at_utf16(units, start),
+        }
+    }
+
+    fn find_from<'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+    ) -> impl Iterator<Item = regress::Match> + 'b {
+        match self {
+            Self::Ucs2(units) => Either::Left(matcher.find_from_ucs2(units, start)),
+            Self::Utf16(units) => Either::Right(matcher.find_from_utf16(units, start)),
+        }
+    }
 }
 
 /// Distinct compiled patterns retained per thread. Bounded so a page that
@@ -1215,20 +1251,12 @@ impl RegExp {
 
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
-        let widened;
-        let (units, decode_surrogates) = match input.as_str().variant() {
-            JsStrVariant::Latin1(_) => {
-                widened = input.to_vec();
-                (widened.as_slice(), false)
-            }
-            JsStrVariant::Utf16(units) => (units, full_unicode),
-        };
+        let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
-        let r = match (decode_surrogates, sticky) {
-            (true, true) => matcher.find_at_utf16(units, start),
-            (true, false) => matcher.find_from_utf16(units, start).next(),
-            (false, true) => matcher.find_at_ucs2(units, start),
-            (false, false) => matcher.find_from_ucs2(units, start).next(),
+        let r = if sticky {
+            haystack.find_at(matcher, start)
+        } else {
+            haystack.find_from(matcher, start).next()
         };
 
         let Some(match_value) = r else {
@@ -1919,6 +1947,76 @@ impl RegExp {
         )
     }
 
+    /// Check for an ordinary lookup of this realm's built-in exec method.
+    fn has_builtin_exec(rx: &JsObject, context: &Context) -> bool {
+        let prototype = context.intrinsics().constructors().regexp().prototype();
+        let key = js_string!("exec").into();
+        let rx = rx.borrow();
+        if rx.prototype().as_ref() != Some(&prototype) || rx.properties().contains_key(&key) {
+            return false;
+        }
+
+        let prototype = prototype.borrow();
+        let Some(exec) = prototype
+            .properties()
+            .get_own_named_data_property_value(&key)
+            .and_then(JsValue::as_object)
+        else {
+            return false;
+        };
+        exec.downcast_ref::<NativeFunctionObject>()
+            .is_some_and(|native| {
+                native.f.is_pointer(Self::exec) && native.realm.as_ref() == Some(context.realm())
+            })
+    }
+
+    fn split_builtin(splitter: &Self, input: &JsString, limit: u32, context: &Context) -> JsObject {
+        let full_unicode = splitter
+            .flags
+            .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        let input_units = MatchInput::new(input, full_unicode);
+        let mut matches = input_units.find_from(&splitter.matcher, 0);
+
+        if input.is_empty() {
+            return Array::create_array_from_list(
+                matches.next().is_none().then(|| input.clone().into()),
+                context,
+            );
+        }
+
+        let limit = limit as usize;
+        let mut pieces = Vec::new();
+        let mut previous_end = 0;
+        'matches: for matched in matches {
+            if matched.start() == input.len() {
+                break;
+            }
+            if matched.end() == previous_end {
+                continue;
+            }
+
+            pieces.push(input.get_expect(previous_end..matched.start()).into());
+            previous_end = matched.end();
+            if pieces.len() == limit {
+                break;
+            }
+
+            for capture in matched.captures {
+                pieces.push(
+                    capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into()),
+                );
+                if pieces.len() == limit {
+                    break 'matches;
+                }
+            }
+        }
+
+        if pieces.len() < limit {
+            pieces.push(input.get_expect(previous_end..).into());
+        }
+        Array::create_array_from_list(pieces, context)
+    }
+
     /// `RegExp.prototype [ @@split ] ( string, limit )`
     ///
     /// The [@@split]() method splits a String object into an array of strings by separating the string into substrings.
@@ -1950,9 +2048,9 @@ impl RegExp {
         // 5. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
 
-        // 6. If flags contains "u", let unicodeMatching be true.
+        // 6. If flags contains "u" or "v", let unicodeMatching be true.
         // 7. Else, let unicodeMatching be false.
-        let unicode = flags.contains(b'u');
+        let unicode = flags.contains(b'u') || flags.contains(b'v');
 
         // 8. If flags contains "y", let newFlags be flags.
         // 9. Else, let newFlags be the string-concatenation of flags and "y".
@@ -1969,12 +2067,6 @@ impl RegExp {
             context,
         )?;
 
-        // 11. Let A be ! ArrayCreate(0).
-        let a = Array::array_create(0, None, context)?;
-
-        // 12. Let lengthA be 0.
-        let mut length_a = 0;
-
         // 13. If limit is undefined, let lim be 2^32 - 1; else let lim be ℝ(? ToUint32(limit)).
         let limit = args.get_or_undefined(1);
         let lim = if limit.is_undefined() {
@@ -1985,8 +2077,23 @@ impl RegExp {
 
         // 14. If lim is 0, return A.
         if lim == 0 {
-            return Ok(a.into());
+            return Ok(Array::array_create(0, None, context)?.into());
         }
+
+        // The intrinsic constructor makes a fresh splitter. Its lastIndex
+        // and results are private while exec is the built-in data property.
+        if constructor == Self::get(context.intrinsics())
+            && Self::has_builtin_exec(&splitter, context)
+            && let Some(splitter) = splitter.downcast_ref::<Self>()
+        {
+            return Ok(Self::split_builtin(&splitter, &arg_str, lim, context).into());
+        }
+
+        // 11. Let A be ! ArrayCreate(0).
+        let a = Array::array_create(0, None, context)?;
+
+        // 12. Let lengthA be 0.
+        let mut length_a = 0;
 
         // 15. Let size be the length of S.
         let size = arg_str.len() as u64;
