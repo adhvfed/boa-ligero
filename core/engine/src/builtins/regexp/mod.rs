@@ -217,6 +217,14 @@ impl<'a> MatchInput<'a> {
         }
     }
 
+    fn find_first_range(&self, matcher: &Regex, start: usize) -> Option<Range> {
+        match self {
+            Self::Latin1(bytes) => matcher.find_ranges_from_latin1(bytes, start).next(),
+            Self::Ucs2(units) => matcher.find_ranges_from_ucs2(units, start).next(),
+            Self::Utf16(units) => matcher.find_ranges_from_utf16(units, start).next(),
+        }
+    }
+
     fn find_ranges_from<'b>(
         &'b self,
         matcher: &'b Regex,
@@ -1325,6 +1333,57 @@ impl RegExp {
         Self::abstract_builtin_exec(this, &input, context)
     }
 
+    /// Execute a standard `RegExp` with primitive input when the caller discards the result.
+    pub(crate) fn try_discarded_exec(this: JsObject, input: &JsString, context: &Context) -> bool {
+        let Ok(this) = this.downcast::<Self>() else {
+            return false;
+        };
+        let Ok(object) = this.try_borrow() else {
+            return false;
+        };
+        let template = context.intrinsics().templates().regexp().shape();
+        if object.shape().to_addr_usize() != template.to_addr_usize() {
+            return false;
+        }
+        let Some(index) = object.properties().storage[0].as_number() else {
+            return false;
+        };
+
+        let regexp = object.data();
+        let sticky = regexp.flags.contains(RegExpFlags::STICKY);
+        let update_last_index = regexp
+            .flags
+            .intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+        let start = if update_last_index {
+            (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
+        } else {
+            0
+        };
+
+        let range = if start <= input.len() as u64 {
+            let unicode = regexp
+                .flags
+                .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            let haystack = MatchInput::new(input, unicode);
+            if sticky {
+                haystack.find_range_at(&regexp.matcher, start as usize)
+            } else {
+                haystack.find_first_range(&regexp.matcher, start as usize)
+            }
+        } else {
+            None
+        };
+        drop(object);
+
+        if update_last_index {
+            let Ok(mut object) = this.try_borrow_mut() else {
+                return false;
+            };
+            object.properties_mut().storage[0] = JsValue::new(range.map_or(0, |range| range.end));
+        }
+        true
+    }
+
     /// `22.2.7.2 RegExpBuiltinExec ( R, S )`
     ///
     /// More information:
@@ -1332,38 +1391,6 @@ impl RegExp {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-regexpbuiltinexec
     pub(crate) fn abstract_builtin_exec(
-        this: JsObject<RegExp>,
-        input: &JsString,
-        context: &mut Context,
-    ) -> JsResult<Option<JsObject>> {
-        Self::builtin_exec::<true>(this, input, context)
-    }
-
-    /// Execute a standard `RegExp` with primitive input when the caller discards the result.
-    pub(crate) fn try_discarded_exec(
-        this: JsObject,
-        input: &JsString,
-        context: &mut Context,
-    ) -> JsResult<bool> {
-        let Ok(this) = this.downcast::<Self>() else {
-            return Ok(false);
-        };
-        {
-            let Ok(object) = this.try_borrow() else {
-                return Ok(false);
-            };
-            let template = context.intrinsics().templates().regexp().shape();
-            if object.shape().to_addr_usize() != template.to_addr_usize()
-                || object.properties().storage[0].as_number().is_none()
-            {
-                return Ok(false);
-            }
-        }
-        Self::builtin_exec::<false>(this, input, context)?;
-        Ok(true)
-    }
-
-    fn builtin_exec<const BUILD_RESULT: bool>(
         this: JsObject<RegExp>,
         input: &JsString,
         context: &mut Context,
@@ -1443,18 +1470,6 @@ impl RegExp {
         // 13.c. Let r be matcher(input, inputIndex).
         let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
-        if !BUILD_RESULT {
-            let range = if sticky {
-                haystack.find_range_at(&matcher, start)
-            } else {
-                haystack.find_ranges_from(&matcher, start).next()
-            };
-            if global || sticky {
-                set_last_index(range.map_or(0, |range| range.end), context)?;
-            }
-            return Ok(None);
-        }
-
         let r = if sticky {
             haystack.find_at(&matcher, start)
         } else {

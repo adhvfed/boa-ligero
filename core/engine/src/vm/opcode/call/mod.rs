@@ -336,14 +336,14 @@ impl Call {
         Ok(true)
     }
 
-    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> JsResult<bool> {
+    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> bool {
         let frame = context.vm.frame();
         if frame.code_block().bytecode.bytes.get(frame.pc as usize) != Some(&(Opcode::Pop as u8)) {
-            return Ok(false);
+            return false;
         }
         #[cfg(feature = "trace")]
         if context.vm.trace || frame.code_block().traceable() {
-            return Ok(false);
+            return false;
         }
         let Some(input) = context
             .vm
@@ -351,7 +351,7 @@ impl Call {
             .calling_convention_get_argument(argument_count, 0)
             .and_then(JsValue::as_string)
         else {
-            return Ok(false);
+            return false;
         };
         let Some(this) = context
             .vm
@@ -359,12 +359,12 @@ impl Call {
             .calling_convention_get_this(argument_count)
             .as_object()
         else {
-            return Ok(false);
+            return false;
         };
         if context.check_runtime_limits().is_err()
-            || !RegExp::try_discarded_exec(this, &input, context)?
+            || !RegExp::try_discarded_exec(this, &input, context)
         {
-            return Ok(false);
+            return false;
         }
 
         // Keep the stack effect of Call. The following Pop consumes the placeholder.
@@ -372,7 +372,7 @@ impl Call {
             .vm
             .stack
             .calling_convention_complete_fast_call(argument_count, JsValue::undefined());
-        Ok(true)
+        true
     }
 
     fn try_literal_regexp_replace(argument_count: usize, context: &mut Context) -> bool {
@@ -459,7 +459,7 @@ impl Call {
         let is_string_replace = is_realm_builtin(String::replace);
         drop(native);
 
-        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
+        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context) {
             return Ok(true);
         }
 
