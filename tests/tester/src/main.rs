@@ -68,9 +68,23 @@ struct ExecutionOptions {
     optimizer_options: OptimizerOptions,
     console: bool,
     mode: ExecutionMode,
+    #[cfg(feature = "jit")]
+    jit_threshold: Option<u32>,
 }
 
 impl ExecutionOptions {
+    fn apply_jit_threshold(self, context: &mut boa_engine::Context) {
+        #[cfg(feature = "jit")]
+        if let Some(threshold) = self.jit_threshold {
+            context.set_jit_thresholds(boa_engine::jit::JitThresholds {
+                function_entries: threshold,
+                loop_backedges: threshold,
+            });
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = context;
+    }
+
     #[cfg(feature = "jit")]
     fn configure(self, builder: ContextBuilder) -> ContextBuilder {
         builder.jit(self.mode == ExecutionMode::Jit)
@@ -202,6 +216,11 @@ enum Cli {
         #[arg(long, conflicts_with = "no_jit")]
         jit: bool,
 
+        /// Override both JIT hotness thresholds for conformance stress runs.
+        #[cfg(feature = "jit")]
+        #[arg(long, requires = "jit", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+        jit_threshold: Option<u32>,
+
         /// Run with the bytecode interpreter and do not create a JIT backend.
         #[arg(long, conflicts_with = "jit")]
         no_jit: bool,
@@ -263,6 +282,8 @@ fn main() -> Result<()> {
             output,
             optimize,
             jit,
+            #[cfg(feature = "jit")]
+            jit_threshold,
             no_jit,
             disable_parallelism,
             config: config_path,
@@ -302,6 +323,8 @@ fn main() -> Result<()> {
                 },
                 console,
                 mode,
+                #[cfg(feature = "jit")]
+                jit_threshold,
             };
 
             run_test_suite(
@@ -674,6 +697,17 @@ mod tests {
 
     #[cfg(feature = "jit")]
     #[test]
+    fn jit_threshold_requires_an_explicit_positive_jit_mode() {
+        let run = |mode, threshold| {
+            Cli::try_parse_from(["boa_tester", "run", mode, "--jit-threshold", threshold])
+        };
+        assert!(run("--jit", "1").is_ok());
+        assert!(run("--jit", "0").is_err());
+        assert!(run("--no-jit", "1").is_err());
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
     fn execution_mode_configures_context_at_construction() {
         assert_eq!(
             resolve_execution_mode(false, false).unwrap(),
@@ -692,6 +726,7 @@ mod tests {
                 optimizer_options: OptimizerOptions::empty(),
                 console: false,
                 mode,
+                jit_threshold: None,
             };
             let context = options.configure(Context::builder()).build().unwrap();
             assert_eq!(context.jit_enabled(), enabled);
