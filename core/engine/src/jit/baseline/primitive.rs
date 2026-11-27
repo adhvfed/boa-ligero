@@ -1,13 +1,227 @@
 //! Native operations on the non-owning, primitive portion of the register file.
 
+use arrayvec::ArrayVec;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlags, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
+use rustc_hash::FxHashMap;
 
 use crate::JsValue;
 use crate::vm::Instruction;
 use crate::vm::opcode::RegisterOperand;
+
+use super::Operation;
+
+/// A straight-line run whose connected i32 operations can share unboxed values.
+pub(super) struct IntegerChain {
+    steps: ArrayVec<(IntegerStep, u32), 8>,
+    next: u32,
+}
+
+type StagedIntegers = ArrayVec<(RegisterOperand, Value), 8>;
+
+struct IntegerExit {
+    fault: Block,
+    resume: Block,
+    values: StagedIntegers,
+}
+
+#[derive(Clone, Copy)]
+enum IntegerStep {
+    Constant(RegisterOperand, i32),
+    Move(RegisterOperand, RegisterOperand),
+    Update(RegisterOperand, RegisterOperand, i32),
+    Binary(RegisterOperand, RegisterOperand, RegisterOperand, Binary),
+}
+
+impl IntegerStep {
+    fn from_instruction(instruction: &Instruction) -> Option<Self> {
+        Some(match Primitive::from_instruction(instruction)? {
+            Primitive::Constant(dst, bits)
+                if bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG =>
+            {
+                Self::Constant(dst, bits as i32)
+            }
+            Primitive::Move(dst, src) => Self::Move(dst, src),
+            Primitive::Update(dst, src, delta) => Self::Update(dst, src, delta),
+            Primitive::Binary(dst, lhs, rhs, operation)
+                if !matches!(operation, Binary::Compare(_) | Binary::Div) =>
+            {
+                Self::Binary(dst, lhs, rhs, operation)
+            }
+            _ => return None,
+        })
+    }
+
+    fn destination(self) -> RegisterOperand {
+        match self {
+            Self::Constant(dst, _)
+            | Self::Move(dst, _)
+            | Self::Update(dst, _, _)
+            | Self::Binary(dst, _, _, _) => dst,
+        }
+    }
+
+    fn reads(self, source: RegisterOperand) -> bool {
+        match self {
+            Self::Constant(..) => false,
+            Self::Move(_, input) | Self::Update(_, input, _) => {
+                u32::from(input) == u32::from(source)
+            }
+            Self::Binary(_, lhs, rhs, _) => [lhs, rhs].map(u32::from).contains(&u32::from(source)),
+        }
+    }
+
+    fn emit(self, emitter: &mut Emitter<'_, '_>, staged: &[(RegisterOperand, Value)]) -> Value {
+        let load = |emitter: &mut Emitter<'_, '_>, register| {
+            staged
+                .iter()
+                .find(|(dst, _)| u32::from(*dst) == u32::from(register))
+                .map_or_else(|| emitter.integer(register), |(_, value)| *value)
+        };
+        match self {
+            Self::Constant(_, value) => emitter.builder.ins().iconst(types::I32, i64::from(value)),
+            Self::Move(_, src) => load(emitter, src),
+            Self::Update(_, src, delta) => {
+                let value = load(emitter, src);
+                let delta = emitter.builder.ins().iconst(types::I32, i64::from(delta));
+                let (result, overflow) = emitter.builder.ins().sadd_overflow(value, delta);
+                emitter.guard_unless(overflow);
+                result
+            }
+            Self::Binary(_, lhs, rhs, operation) => {
+                let lhs = load(emitter, lhs);
+                let rhs = load(emitter, rhs);
+                match operation {
+                    Binary::Add | Binary::Sub | Binary::Mul => {
+                        let (result, needs_float) =
+                            checked_integer_arithmetic(emitter.builder, operation, lhs, rhs);
+                        emitter.guard_unless(needs_float);
+                        result
+                    }
+                    Binary::And
+                    | Binary::Or
+                    | Binary::Xor
+                    | Binary::ShiftLeft
+                    | Binary::ShiftRight
+                    | Binary::UnsignedShiftRight => emitter.bitwise(operation, lhs, rhs),
+                    Binary::Div | Binary::Compare(_) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+impl IntegerChain {
+    pub(super) fn collect(operations: &[Operation]) -> Option<Self> {
+        let mut steps = ArrayVec::<(IntegerStep, u32), 8>::new();
+        let mut connected = 0;
+        let mut bitwise = 0;
+        let mut next = operations.first()?.pc;
+        for operation in operations.iter().take(8) {
+            if operation.pc != next {
+                break;
+            }
+            let Some(step) = IntegerStep::from_instruction(&operation.instruction) else {
+                break;
+            };
+            if steps
+                .iter()
+                .any(|(previous, _)| step.reads(previous.destination()))
+            {
+                connected += 1;
+            }
+            if matches!(
+                step,
+                IntegerStep::Binary(
+                    _,
+                    _,
+                    _,
+                    Binary::And
+                        | Binary::Or
+                        | Binary::Xor
+                        | Binary::ShiftLeft
+                        | Binary::ShiftRight
+                        | Binary::UnsignedShiftRight,
+                )
+            ) {
+                bitwise += 1;
+            }
+            steps.push((step, operation.pc));
+            next = operation.next;
+        }
+        // Bitwise operations produce integers and make the following
+        // register types predictable inside a connected chain.
+        (connected >= 2 && bitwise >= 2).then_some(Self { steps, next })
+    }
+
+    pub(super) const fn next_pc(&self) -> u32 {
+        self.next
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub(super) fn emit(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        base: Value,
+        next: Block,
+        first_slow: Block,
+        blocks: &FxHashMap<u32, Block>,
+    ) {
+        let mut staged = StagedIntegers::new();
+        let mut exits = ArrayVec::<IntegerExit, 8>::new();
+        for (index, (step, pc)) in self.steps.into_iter().enumerate() {
+            let fault = builder.create_block();
+            let mut emitter = Emitter {
+                builder,
+                base,
+                slow: fault,
+                emitted_guard: false,
+            };
+            let dst = step.destination();
+            let previous = staged
+                .iter()
+                .position(|(register, _)| u32::from(*register) == u32::from(dst));
+            if previous.is_none() {
+                let old = emitter.load(dst);
+                emitter.guard_non_owning(old);
+            }
+            let result = step.emit(&mut emitter, &staged);
+            // Every guard for this step precedes its write. Publish the
+            // preceding results before retrying this exact bytecode.
+            if emitter.emitted_guard {
+                let resume = if index == 0 { first_slow } else { blocks[&pc] };
+                exits.push(IntegerExit {
+                    fault,
+                    resume,
+                    values: staged.clone(),
+                });
+            }
+            if let Some(position) = previous {
+                staged[position].1 = result;
+            } else {
+                staged.push((dst, result));
+            }
+        }
+        let mut emitter = Emitter {
+            builder,
+            base,
+            slow: first_slow,
+            emitted_guard: false,
+        };
+        emitter.flush_integers(&staged);
+        emitter.builder.ins().jump(next, &[]);
+        for exit in exits {
+            emitter.builder.switch_to_block(exit.fault);
+            emitter.flush_integers(&exit.values);
+            emitter.builder.ins().jump(exit.resume, &[]);
+        }
+    }
+}
 
 /// Store a computed primitive into an owning destination using Rust's drop.
 pub(super) fn store_signature(
@@ -148,6 +362,7 @@ impl Primitive {
             builder,
             base,
             slow,
+            emitted_guard: false,
         };
         let (dst, result) = match self {
             Self::Constant(dst, bits) => {
@@ -255,6 +470,7 @@ struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     base: Value,
     slow: Block,
+    emitted_guard: bool,
 }
 
 impl Emitter<'_, '_> {
@@ -274,6 +490,7 @@ impl Emitter<'_, '_> {
     }
 
     fn guard_unless(&mut self, failed: Value) {
+        self.emitted_guard = true;
         let passed = self.builder.create_block();
         self.builder.ins().brif(failed, self.slow, &[], passed, &[]);
         self.builder.switch_to_block(passed);
@@ -311,6 +528,15 @@ impl Emitter<'_, '_> {
             .bor_imm(payload, JsValue::JIT_INT32_TAG as i64)
     }
 
+    fn flush_integers(&mut self, staged: &[(RegisterOperand, Value)]) {
+        for &(dst, value) in staged {
+            let boxed = self.box_integer(value);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), boxed, self.base, register_offset(dst));
+        }
+    }
+
     fn binary(&mut self, operation: Binary, lhs: RegisterOperand, rhs: RegisterOperand) -> Value {
         if matches!(
             operation,
@@ -320,8 +546,23 @@ impl Emitter<'_, '_> {
         }
         let lhs = self.integer(lhs);
         let rhs = self.integer(rhs);
-        let result = match operation {
-            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => unreachable!(),
+        if let Binary::Compare(cc) = operation {
+            let result = self.builder.ins().icmp(cc, lhs, rhs);
+            let result = self.builder.ins().uextend(types::I64, result);
+            self.builder
+                .ins()
+                .bor_imm(result, JsValue::from(false).jit_bits() as i64)
+        } else {
+            let result = self.bitwise(operation, lhs, rhs);
+            self.box_integer(result)
+        }
+    }
+
+    fn bitwise(&mut self, operation: Binary, lhs: Value, rhs: Value) -> Value {
+        match operation {
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Compare(_) => {
+                unreachable!()
+            }
             Binary::And => self.builder.ins().band(lhs, rhs),
             Binary::Or => self.builder.ins().bor(lhs, rhs),
             Binary::Xor => self.builder.ins().bxor(lhs, rhs),
@@ -336,16 +577,7 @@ impl Emitter<'_, '_> {
                 self.guard_unless(outside_i32);
                 result
             }
-            Binary::Compare(cc) => {
-                let result = self.builder.ins().icmp(cc, lhs, rhs);
-                let result = self.builder.ins().uextend(types::I64, result);
-                return self
-                    .builder
-                    .ins()
-                    .bor_imm(result, JsValue::from(false).jit_bits() as i64);
-            }
-        };
-        self.box_integer(result)
+        }
     }
 
     fn number_arithmetic(
@@ -386,21 +618,8 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(integral);
             let lhs = self.builder.ins().ireduce(types::I32, left);
             let rhs = self.builder.ins().ireduce(types::I32, right);
-            let (result, overflow) = match operation {
-                Binary::Add => self.builder.ins().sadd_overflow(lhs, rhs),
-                Binary::Sub => self.builder.ins().ssub_overflow(lhs, rhs),
-                Binary::Mul => self.builder.ins().smul_overflow(lhs, rhs),
-                _ => unreachable!(),
-            };
-            let needs_float = if matches!(operation, Binary::Mul) {
-                let zero = self.builder.ins().icmp_imm(IntCC::Equal, result, 0);
-                let sign = self.builder.ins().bor(lhs, rhs);
-                let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
-                let negative_zero = self.builder.ins().band(zero, negative);
-                self.builder.ins().bor(overflow, negative_zero)
-            } else {
-                overflow
-            };
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, operation, lhs, rhs);
             let boxed = self.box_integer(result);
             self.builder
                 .ins()
@@ -449,6 +668,30 @@ impl Emitter<'_, '_> {
         let converted = self.builder.ins().fcvt_from_sint(types::F64, integer);
         self.builder.ins().select(is_i32, converted, float)
     }
+}
+
+fn checked_integer_arithmetic(
+    builder: &mut FunctionBuilder<'_>,
+    operation: Binary,
+    lhs: Value,
+    rhs: Value,
+) -> (Value, Value) {
+    let (result, overflow) = match operation {
+        Binary::Add => builder.ins().sadd_overflow(lhs, rhs),
+        Binary::Sub => builder.ins().ssub_overflow(lhs, rhs),
+        Binary::Mul => builder.ins().smul_overflow(lhs, rhs),
+        _ => unreachable!(),
+    };
+    let needs_float = if matches!(operation, Binary::Mul) {
+        let zero = builder.ins().icmp_imm(IntCC::Equal, result, 0);
+        let sign = builder.ins().bor(lhs, rhs);
+        let negative = builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
+        let negative_zero = builder.ins().band(zero, negative);
+        builder.ins().bor(overflow, negative_zero)
+    } else {
+        overflow
+    };
+    (result, needs_float)
 }
 
 fn register_offset(register: RegisterOperand) -> i32 {

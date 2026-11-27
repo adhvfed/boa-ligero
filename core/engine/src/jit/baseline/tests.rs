@@ -665,3 +665,58 @@ fn boxed_direct_specialized_calls_resume_after_numeric_guards() {
         "3,6,2147483648,xy,TypeError,9",
     );
 }
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn boxed_integer_chains_publish_values_before_replaying_a_guard_failure() {
+    let source = r#"
+        let effects = 0;
+        function compute(a, b) {
+            let x = a;
+            try {
+                x = (x ^ 3) << 1;
+                x = x + 1;
+                x = x * b;
+                return Object.is(x, -0) ? "-0" : String(x - 4);
+            } catch (_) {
+                return "caught " + x;
+            }
+        }
+        [
+            compute(7, 2), compute(7, 2147483647), compute(7, -0),
+            compute(7, 2n),
+            compute(7, { valueOf() { effects++; throw 1; } }),
+            compute("7", 2.5), effects
+        ].join(",")
+    "#;
+    let mut compiled = context(true, 1, 1);
+    let script =
+        crate::Script::parse(Source::from_bytes(source), None, &mut compiled).expect("parse");
+    let code = script.codeblock(&mut compiled).expect("code block");
+    let function = code.constant_function(code.global_fns[0].function_index as usize);
+    let result = script.evaluate(&mut compiled).expect("native result");
+    let Ok(plan) = super::Plan::new(function.compiled_if_ready().expect("compute bytecode")) else {
+        panic!("compute must have a boxed plan");
+    };
+    assert!((0..plan.operations.len()).any(|index| {
+        super::primitive::IntegerChain::collect(&plan.operations[index..]).is_some()
+    }));
+    let mut interpreted = context(false, 1, 1);
+    assert_eq!(
+        result,
+        interpreted
+            .eval(Source::from_bytes(source))
+            .expect("interpreter result"),
+    );
+    assert_eq!(
+        result
+            .as_string()
+            .expect("fixture result")
+            .to_std_string_escaped(),
+        "14,19327352819,-0,caught 9,caught 9,18.5,1",
+    );
+}

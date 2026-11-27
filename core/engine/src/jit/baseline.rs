@@ -237,6 +237,8 @@ impl Plan {
         let status = builder.ins().iconst(types::I64, 0);
         builder.ins().jump(exit, &[status.into()]);
 
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let mut end_of_integer_chain = 0;
         for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
             if let Some(linear) = &linear
@@ -263,6 +265,19 @@ impl Plan {
             {
                 builder.ins().jump(blocks[&address.as_u32()], &[]);
                 continue;
+            }
+
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
+                && index >= end_of_integer_chain
+                && let Some(chain) = primitive::IntegerChain::collect(&self.operations[index..])
+                && let Some(&next) = blocks.get(&chain.next_pc())
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let slow = builder.create_block();
+                end_of_integer_chain = index + chain.len();
+                chain.emit(&mut builder, registers, next, slow, &blocks);
+                builder.switch_to_block(slow);
             }
 
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
