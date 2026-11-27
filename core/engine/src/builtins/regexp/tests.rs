@@ -476,3 +476,36 @@ fn memoized_patterns_still_reject_invalid_sources() {
         TestAction::assert("new RegExp('(a)').test('a')"),
     ]);
 }
+
+#[test]
+fn discarded_exec_updates_last_index_and_preserves_coercions() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const regexp = /(?<first>a)/dy;
+            regexp.exec("ab");
+            if (regexp.lastIndex !== 1) return false;
+            regexp.exec("ab");
+            if (regexp.lastIndex !== 0) return false;
+
+            const match = regexp.exec("ab");
+            if (match.groups.first !== "a" || match.indices[0][1] !== 1) return false;
+
+            let coerced = false;
+            const ordinary = /a/;
+            ordinary.lastIndex = { valueOf() { coerced = true; return 0; } };
+            ordinary.exec("a");
+            if (!coerced) return false;
+
+            const locked = /a/g;
+            Object.defineProperty(locked, "lastIndex", { writable: false });
+            try {
+                locked.exec("a");
+                return false;
+            } catch (error) {
+                return error instanceof TypeError;
+            }
+        })()
+        "#,
+    )]);
+}

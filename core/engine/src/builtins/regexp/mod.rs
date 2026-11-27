@@ -1309,6 +1309,38 @@ impl RegExp {
         input: &JsString,
         context: &mut Context,
     ) -> JsResult<Option<JsObject>> {
+        Self::builtin_exec::<true>(this, input, context)
+    }
+
+    /// Execute a standard `RegExp` with primitive input when the caller discards the result.
+    pub(crate) fn try_discarded_exec(
+        this: JsObject,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        let Ok(this) = this.downcast::<Self>() else {
+            return Ok(false);
+        };
+        {
+            let Ok(object) = this.try_borrow() else {
+                return Ok(false);
+            };
+            let template = context.intrinsics().templates().regexp().shape();
+            if object.shape().to_addr_usize() != template.to_addr_usize()
+                || object.properties().storage[0].as_number().is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Self::builtin_exec::<false>(this, input, context)?;
+        Ok(true)
+    }
+
+    fn builtin_exec<const BUILD_RESULT: bool>(
+        this: JsObject<RegExp>,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsObject>> {
         let (matcher, flags, numeric_last_index) = {
             let object = this.borrow();
             let template = context.intrinsics().templates().regexp().shape();
@@ -1424,6 +1456,10 @@ impl RegExp {
         if global || sticky {
             // a. Perform ? Set(R, "lastIndex", 𝔽(e), true).
             set_last_index(e, context)?;
+        }
+
+        if !BUILD_RESULT {
+            return Ok(None);
         }
 
         // 17. Let n be the number of elements in r's captures List.

@@ -3,13 +3,14 @@ use std::{cell::RefCell, mem::MaybeUninit, ops::ControlFlow};
 use boa_string::JsString;
 use dynify::Dynify;
 
-use super::{IndexOperand, RegisterOperand};
+use super::{IndexOperand, Opcode, RegisterOperand};
 use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
     builtins::{
         Math, Number, Promise, String,
         function::{OrdinaryFunction, prepare_function_call},
         promise::PromiseCapability,
+        regexp::RegExp,
     },
     error::JsNativeError,
     job::NativeAsyncJob,
@@ -335,6 +336,45 @@ impl Call {
         Ok(true)
     }
 
+    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> JsResult<bool> {
+        let frame = context.vm.frame();
+        if frame.code_block().bytecode.bytes.get(frame.pc as usize) != Some(&(Opcode::Pop as u8)) {
+            return Ok(false);
+        }
+        #[cfg(feature = "trace")]
+        if context.vm.trace || frame.code_block().traceable() {
+            return Ok(false);
+        }
+        let Some(input) = context
+            .vm
+            .stack
+            .calling_convention_get_argument(argument_count, 0)
+            .and_then(JsValue::as_string)
+        else {
+            return Ok(false);
+        };
+        let Some(this) = context
+            .vm
+            .stack
+            .calling_convention_get_this(argument_count)
+            .as_object()
+        else {
+            return Ok(false);
+        };
+        if context.check_runtime_limits().is_err()
+            || !RegExp::try_discarded_exec(this, &input, context)?
+        {
+            return Ok(false);
+        }
+
+        // Keep the stack effect of Call. The following Pop consumes the placeholder.
+        context
+            .vm
+            .stack
+            .calling_convention_complete_fast_call(argument_count, JsValue::undefined());
+        Ok(true)
+    }
+
     #[inline(always)]
     pub(super) fn operation(
         argument_count: IndexOperand,
@@ -389,7 +429,16 @@ impl Call {
         let is_imul = native
             .as_ref()
             .is_some_and(|native| native.f.is_pointer(Math::imul));
+        let is_regexp_exec = native.as_ref().is_some_and(|native| {
+            native.f.is_pointer(RegExp::exec)
+                && native.constructor.is_none()
+                && native.realm.as_ref() == Some(context.realm())
+        });
         drop(native);
+
+        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
+            return Ok(true);
+        }
 
         if is_char_code_at
             && argument_count >= 1
