@@ -711,6 +711,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(m);
                     }
 
+                    &Insn::CharPair(pair) => {
+                        if cursor::try_match_char_pair(input, dir, &mut pos, pair) {
+                            ip += 2;
+                            continue 'nextinsn;
+                        }
+                        break 'backtrack;
+                    }
+
                     Insn::CharSet(chars) => {
                         let m = scm::CharSet { chars }.matches(input, dir, &mut pos);
                         next_or_bt!(m);

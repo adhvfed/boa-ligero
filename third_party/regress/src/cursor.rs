@@ -1,4 +1,4 @@
-use crate::indexing::InputIndexer;
+use crate::indexing::{ElementType, InputIndexer};
 
 #[derive(Debug, Copy, Clone)]
 pub struct Forward;
@@ -37,6 +37,17 @@ pub fn try_match_lit<const N: usize, Input: InputIndexer, Dir: Direction>(
     bytes: &[u8; N],
 ) -> bool {
     input.match_bytes(dir, pos, bytes)
+}
+
+#[inline(always)]
+pub fn try_match_char_pair<Input: InputIndexer, Dir: Direction>(
+    input: &Input,
+    dir: Dir,
+    pos: &mut Input::Position,
+    [first, second]: [u32; 2],
+) -> bool {
+    next(input, dir, pos).is_some_and(|ch| ch.as_u32() == first)
+        && next(input, dir, pos).is_some_and(|ch| ch.as_u32() == second)
 }
 
 /// \return the next character, updating the position.

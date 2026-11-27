@@ -117,6 +117,14 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             Some(c2) => nextinsn_or_fail!(c == c2.as_u32()),
             _ => StateMatch::Fail,
         },
+        &Insn::CharPair(pair) => {
+            if cursor::try_match_char_pair(input, dir, &mut s.pos, pair) {
+                s.ip += 2;
+                StateMatch::Continue
+            } else {
+                StateMatch::Fail
+            }
+        }
         &Insn::CharICase(c) => match cursor::next(input, dir, &mut s.pos) {
             Some(c2) => {
                 nextinsn_or_fail!(c == c2.as_u32() || input.fold(c2).as_u32() == c)

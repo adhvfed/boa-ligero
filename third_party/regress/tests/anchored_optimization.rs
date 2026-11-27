@@ -25,6 +25,20 @@ fn literal_prefix_search_retries_overlapping_starts() {
 
 #[cfg(feature = "utf16")]
 #[test]
+fn literal_pair_matches_in_reverse_and_backtracks_on_failure() {
+    let regex = Regex::with_flags("(?<=(Ωa))z", "u").unwrap();
+    let input = "xΩaz".encode_utf16().collect::<Vec<_>>();
+    let found = regex.find_from_utf16(&input, 0).next().unwrap();
+    assert_eq!(found.range, 3..4);
+    assert_eq!(found.captures, [Some(1..3)]);
+
+    let regex = Regex::new("(?:Ωa|Ω)b").unwrap();
+    let input = "Ωb".encode_utf16().collect::<Vec<_>>();
+    assert_eq!(regex.find_ranges_from_ucs2(&input, 0).next(), Some(0..2));
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn wide_literal_search_returns_the_first_matching_lane() {
     let regex = Regex::new("Ω").unwrap();
     let needle = 0x03a9;

@@ -429,8 +429,24 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     if emitter.group_names.iter().any(|s| !s.is_empty()) {
         result.group_names = emitter.group_names.into_boxed_slice();
     }
+    if !n.flags.no_opt {
+        fold_char_pairs(&mut result.insns);
+    }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
     );
     result
+}
+
+fn fold_char_pairs(insns: &mut [Insn]) {
+    for index in 0..insns.len().saturating_sub(1) {
+        // A single-character loop dispatches its body independently.
+        if index != 0 && matches!(insns[index - 1], Insn::Loop1CharBody { .. }) {
+            continue;
+        }
+        if let (Insn::Char(first), Insn::Char(second)) = (&insns[index], &insns[index + 1]) {
+            // Keep the second instruction for control flow that enters there.
+            insns[index] = Insn::CharPair([*first, *second]);
+        }
+    }
 }

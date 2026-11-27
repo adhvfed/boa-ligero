@@ -43,6 +43,9 @@ pub enum Insn {
     /// Match a single char.
     Char(u32),
 
+    /// Match two characters and advance past both instructions on success.
+    CharPair([u32; 2]),
+
     /// Match a single char, case-insensitive.
     CharICase(u32),
 
