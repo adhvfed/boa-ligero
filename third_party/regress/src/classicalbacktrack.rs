@@ -76,13 +76,18 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
 }
 
 impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
-    pub(crate) fn new(re: &'a CompiledRegex, entry: Input::Position) -> Self {
+    fn new(re: &'a CompiledRegex, entry: Input::Position, track_captures: bool) -> Self {
+        let groups = if track_captures {
+            re.groups as usize
+        } else {
+            0
+        };
         Self {
             re,
             bts: Vec::new(),
             s: State {
                 loops: vec![LoopData::new(entry); re.loops as usize],
-                groups: vec![GroupData::new(); re.groups as usize],
+                groups: vec![GroupData::new(); groups],
             },
         }
     }
@@ -464,7 +469,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> bool {
         // Copy capture groups, because if the match fails (or if we are inverted)
         // we need to restore these.
-        let range = (start_group as usize)..(end_group as usize);
+        let range = if self.s.groups.is_empty() {
+            0..0
+        } else {
+            (start_group as usize)..(end_group as usize)
+        };
         // TODO: consider retaining storage here?
         // Temporarily defeat backtracking.
         let saved_groups = self.s.groups.iat(range.clone()).to_vec();
@@ -805,7 +814,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     }
 
                     &Insn::BeginCaptureGroup(cg_idx) => {
-                        let cg = self.s.groups.mat(cg_idx as usize);
+                        let Some(cg) = self.s.groups.get_mut(cg_idx as usize) else {
+                            ip += 1;
+                            continue 'nextinsn;
+                        };
                         self.bts.push(BacktrackInsn::SetCaptureGroup {
                             id: cg_idx,
                             data: *cg,
@@ -827,7 +839,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     }
 
                     &Insn::EndCaptureGroup(cg_idx) => {
-                        let cg = self.s.groups.mat(cg_idx as usize);
+                        let Some(cg) = self.s.groups.get_mut(cg_idx as usize) else {
+                            ip += 1;
+                            continue 'nextinsn;
+                        };
                         if Dir::FORWARD {
                             debug_assert!(
                                 cg.start_matched(),
@@ -845,7 +860,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     }
 
                     &Insn::ResetCaptureGroup(cg_idx) => {
-                        let cg = self.s.groups.mat(cg_idx as usize);
+                        let Some(cg) = self.s.groups.get_mut(cg_idx as usize) else {
+                            ip += 1;
+                            continue 'nextinsn;
+                        };
                         self.bts.push(BacktrackInsn::SetCaptureGroup {
                             id: cg_idx,
                             data: *cg,
@@ -1008,17 +1026,22 @@ pub struct BacktrackExecutor<'r, Input: InputIndexer> {
 
 impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
     pub(crate) fn with_input(input: Input, re: &'r CompiledRegex) -> Self {
-        Self {
-            input,
-            matcher: MatchAttempter::new(re, input.left_end()),
-            capture_results: true,
-        }
+        Self::with_capture_results(input, re, true)
     }
 
     #[cfg(feature = "utf16")]
-    pub(crate) fn for_ranges(mut self) -> Self {
-        self.capture_results = false;
-        self
+    pub(crate) fn for_ranges(input: Input, re: &'r CompiledRegex) -> Self {
+        Self::with_capture_results(input, re, false)
+    }
+
+    fn with_capture_results(input: Input, re: &'r CompiledRegex, capture_results: bool) -> Self {
+        // Backreferences still need capture state for range-only consumers.
+        let track_captures = capture_results || re.has_backreference;
+        Self {
+            input,
+            matcher: MatchAttempter::new(re, input.left_end(), track_captures),
+            capture_results,
+        }
     }
 
     #[cfg(feature = "utf16")]

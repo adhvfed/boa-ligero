@@ -335,6 +335,7 @@ impl Emitter {
                         }
                     }
                     &Node::BackRef(group) => {
+                        self.result.has_backreference = true;
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
                         self.emit_insn(Insn::BackRef(group - 1))
@@ -388,6 +389,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             brackets: Vec::new(),
             loops: 0,
             groups: 0,
+            has_backreference: false,
             group_names: Box::new([]),
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),

@@ -250,6 +250,8 @@ pub struct CompiledRegex {
     // Number of capture groups, used to populate capture group data.
     pub groups: u32,
 
+    pub(crate) has_backreference: bool,
+
     // A list of capture group names. This is either:
     //   - Empty, if there were no named capture groups.
     //   - A list of names with length `groups`, corresponding to the capture

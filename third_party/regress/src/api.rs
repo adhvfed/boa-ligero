@@ -520,11 +520,8 @@ impl Regex {
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_input(input, &self.cr).for_ranges(),
-            start,
-        )
-        .map(|matched| matched.range)
+        exec::Matches::new(BacktrackExecutor::for_ranges(input, &self.cr), start)
+            .map(|matched| matched.range)
     }
 
     /// Iterates over UCS-2 match ranges without materializing capture results.
@@ -535,11 +532,8 @@ impl Regex {
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_input(input, &self.cr).for_ranges(),
-            start,
-        )
-        .map(|matched| matched.range)
+        exec::Matches::new(BacktrackExecutor::for_ranges(input, &self.cr), start)
+            .map(|matched| matched.range)
     }
 
     /// Iterates over Latin-1 match ranges without materializing capture results.
@@ -550,11 +544,8 @@ impl Regex {
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_input(input, &self.cr).for_ranges(),
-            start,
-        )
-        .map(|matched| matched.range)
+        exec::Matches::new(BacktrackExecutor::for_ranges(input, &self.cr), start)
+            .map(|matched| matched.range)
     }
 
     /// Matches Latin-1 text at exactly the given byte offset.
@@ -582,8 +573,7 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_range_at_latin1(&self, text: &[u8], start: usize) -> Option<Range> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_input(input, &self.cr)
-            .for_ranges()
+        BacktrackExecutor::for_ranges(input, &self.cr)
             .match_at(start)
             .map(|matched| matched.range)
     }
@@ -592,8 +582,7 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_range_at_utf16(&self, text: &[u16], start: usize) -> Option<Range> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_input(input, &self.cr)
-            .for_ranges()
+        BacktrackExecutor::for_ranges(input, &self.cr)
             .match_at(start)
             .map(|matched| matched.range)
     }
@@ -602,8 +591,7 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_range_at_ucs2(&self, text: &[u16], start: usize) -> Option<Range> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_input(input, &self.cr)
-            .for_ranges()
+        BacktrackExecutor::for_ranges(input, &self.cr)
             .match_at(start)
             .map(|matched| matched.range)
     }
