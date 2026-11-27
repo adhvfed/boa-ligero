@@ -23,8 +23,10 @@ impl FunctionEnvironment {
     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         Self {
             bindings: GcRefCell::new(vec![None; bindings_count as usize]),
-            deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
-            deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
+            // Only bindings introduced by eval can be deleted. The flags are
+            // allocated when extend_from_compile adds those bindings.
+            deletable_bindings: RefCell::new(Vec::new()),
+            deleted_bindings: RefCell::new(Vec::new()),
             slots: Box::new(slots),
             scope,
         }
