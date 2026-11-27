@@ -1100,15 +1100,32 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     }
 
     #[cfg(feature = "utf16")]
+    fn next_match_with_literal_start(
+        &mut self,
+        mut pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+        first: u32,
+    ) -> Option<Match> {
+        loop {
+            let start = self.input.find_codepoint(pos, first)?;
+            if let Some(matched) = self.try_match(start, next_start) {
+                return Some(matched);
+            }
+            pos = self.input.next_right_pos(start)?;
+        }
+    }
+
+    #[cfg(feature = "utf16")]
     fn contains_required_literal(&self, mut pos: Input::Position) -> bool {
         let Some((&first, rest)) = self.matcher.re.required_literal.split_first() else {
             return true;
         };
         let input = self.input;
-        while let Some(ch) = input.next_right(&mut pos) {
-            if ch.as_u32() != first {
-                continue;
-            }
+        while let Some(start) = input.find_codepoint(pos, first) {
+            let Some(after_first) = input.next_right_pos(start) else {
+                break;
+            };
+            pos = after_first;
             let mut end = pos;
             if rest.iter().all(|&expected| {
                 input
@@ -1168,7 +1185,7 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
             }
             return match self.matcher.re.start_char {
                 Some(StartChar::Single(ch)) => {
-                    self.next_match_with_char_prefix(pos, next_start, |cp| cp == ch)
+                    self.next_match_with_literal_start(pos, next_start, ch)
                 }
                 Some(StartChar::Set(set)) => {
                     self.next_match_with_char_prefix(pos, next_start, |cp| {

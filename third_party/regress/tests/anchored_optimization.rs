@@ -2,6 +2,26 @@ use regress::Regex;
 
 #[cfg(feature = "utf16")]
 #[test]
+fn literal_start_search_preserves_utf16_boundaries() {
+    let regex = Regex::with_flags(r"\uDE00", "u").unwrap();
+    let mut input = [u16::from(b'x'); 19];
+    input[7..=8].copy_from_slice(&[0xD83D, 0xDE00]);
+    input[17] = 0xDE00;
+    assert_eq!(
+        regex.find_from_utf16(&input, 0).next().unwrap().range,
+        17..18
+    );
+    assert_eq!(regex.find_from_ucs2(&input, 0).next().unwrap().range, 8..9);
+
+    let regex = Regex::with_flags("字", "u").unwrap();
+    input[15] = 0x5B57;
+    input[18] = 0x5B57;
+    let ranges: Vec<_> = regex.find_from_utf16(&input, 1).map(|m| m.range).collect();
+    assert_eq!(ranges, [15..16, 18..19]);
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn required_literal_search_keeps_the_full_matcher() {
     let cases = [
         (r"(?:^|.)snow", "zzsnow", 0, Some(1..6)),

@@ -87,6 +87,11 @@ where
     // Like next_left, but does not decode the element.
     fn next_left_pos(&self, pos: Self::Position) -> Option<Self::Position>;
 
+    #[cfg(feature = "utf16")]
+    fn find_codepoint(&self, pos: Self::Position, needle: u32) -> Option<Self::Position> {
+        find_decoded_codepoint(self, pos, needle)
+    }
+
     /// \return the byte to the right (starting at) \p idx, or None if we are at
     /// the end. This panics if CODE_UNITS_ARE_BYTES is false.
     fn peek_byte_right(&self, pos: Self::Position) -> Option<u8>;
@@ -150,6 +155,59 @@ where
         pos: &mut Self::Position,
         bytes: &[u8; N],
     ) -> bool;
+}
+
+#[cfg(feature = "utf16")]
+fn find_decoded_codepoint<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    needle: u32,
+) -> Option<Input::Position> {
+    loop {
+        let start = pos;
+        if input.next_right(&mut pos)?.as_u32() == needle {
+            return Some(start);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
+    let (blocks, tail) = haystack.as_chunks::<8>();
+    for (index, block) in blocks.iter().enumerate() {
+        // Check the whole block so the compiler can vectorize the comparison.
+        if block
+            .iter()
+            .fold(false, |found, &unit| found | (unit == needle))
+        {
+            return block
+                .iter()
+                .position(|&unit| unit == needle)
+                .map(|lane| index * 8 + lane);
+        }
+    }
+    tail.iter()
+        .position(|&unit| unit == needle)
+        .map(|lane| blocks.len() * 8 + lane)
+}
+
+#[cfg(feature = "utf16")]
+pub trait FixedWidthUnit: Copy + core::fmt::Debug + Eq + Into<u32> {
+    fn find(haystack: &[Self], needle: u32) -> Option<usize>;
+}
+
+#[cfg(feature = "utf16")]
+impl FixedWidthUnit for u8 {
+    fn find(haystack: &[Self], needle: u32) -> Option<usize> {
+        memchr::memchr(<u8 as TryFrom<u32>>::try_from(needle).ok()?, haystack)
+    }
+}
+
+#[cfg(feature = "utf16")]
+impl FixedWidthUnit for u16 {
+    fn find(haystack: &[Self], needle: u32) -> Option<usize> {
+        find_u16(haystack, <u16 as TryFrom<u32>>::try_from(needle).ok()?)
+    }
 }
 
 /// \return the length of a UTF8 sequence starting with this byte.
@@ -899,6 +957,17 @@ impl<'a> InputIndexer for Utf16Input<'a> {
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
 
+    fn find_codepoint(&self, pos: Self::Position, needle: u32) -> Option<Self::Position> {
+        if let Ok(unit) = <u16 as TryFrom<u32>>::try_from(needle)
+            && !Self::is_high_surrogate(unit)
+            && !Self::is_low_surrogate(unit)
+        {
+            let tail = &self.input[self.pos_to_offset(pos)..];
+            return find_u16(tail, unit).map(|offset| pos + offset);
+        }
+        find_decoded_codepoint(self, pos, needle)
+    }
+
     #[inline(always)]
     fn unicode(&self) -> bool {
         self.unicode
@@ -1132,7 +1201,7 @@ pub type Ucs2Input<'a> = FixedWidthInput<'a, u16>;
 pub type Latin1Input<'a> = FixedWidthInput<'a, u8>;
 
 #[cfg(feature = "utf16")]
-impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> FixedWidthInput<'a, Unit> {
+impl<'a, Unit: FixedWidthUnit> FixedWidthInput<'a, Unit> {
     pub fn new(s: &'a [Unit], unicode: bool) -> Self {
         Self { input: s, unicode }
     }
@@ -1145,9 +1214,7 @@ impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> FixedWidthInput<'a, Uni
 }
 
 #[cfg(feature = "utf16")]
-impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> InputIndexer
-    for FixedWidthInput<'a, Unit>
-{
+impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
     type Position = IndexPosition<'a>;
     type Element = u32;
     type CharProps = matchers::Utf16CharProperties;
@@ -1200,6 +1267,11 @@ impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> InputIndexer
     #[inline(always)]
     fn next_left_pos(&self, pos: Self::Position) -> Option<Self::Position> {
         self.try_move_left(pos, 1)
+    }
+
+    fn find_codepoint(&self, pos: Self::Position, needle: u32) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        Unit::find(tail, needle).map(|offset| pos + offset)
     }
 
     #[inline(always)]
