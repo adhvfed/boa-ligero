@@ -126,6 +126,43 @@ fn indexed_access_preserves_key_coercion() {
 }
 
 #[test]
+fn dense_writes_respect_the_receiver_and_indexed_descriptors() {
+    let mut context = Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    run_test_actions_with(
+        [TestAction::assert_eq(
+            indoc! {r#"
+            function write(array, index, value) {
+                "use strict";
+                array[index] = value;
+            }
+            const array = Object.preventExtensions([1]);
+            write(array, 0, 2);
+
+            let rejected = false;
+            try { write(Object.freeze([3]), 0, 4); }
+            catch (error) { rejected = error instanceof TypeError; }
+
+            const base = [5];
+            const receiver = { write(index, value) { super[index] = value; } };
+            Object.setPrototypeOf(receiver, base);
+            receiver.write(0, 6);
+
+            const accessor = [7];
+            write(accessor, 0, 8);
+            let received;
+            Object.defineProperty(accessor, 0, { set(value) { received = value; } });
+            write(accessor, 0, 9);
+            [array[0], rejected, base[0], receiver[0], received].join(",");
+        "#},
+            js_str!("2,true,5,6,9"),
+        )],
+        &mut context,
+    );
+}
+
+#[test]
 fn primitive_char_code_at_and_imul_calls_use_guarded_native_fast_paths() {
     let mut context = Context::default();
     let result = context

@@ -182,42 +182,22 @@ impl SetPropertyByValue {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        // --- Element-access IC fast path (set) ---
-        //
-        // When the key register holds a non-negative integer and the object
-        // register holds an object whose shape matches the element IC, try
-        // `set_dense_property` directly — skipping `to_object()`, `is_array()`,
-        // and `to_property_key`.
-        //
-        // `set_dense_property` returns `false` on out-of-bounds or sparse
-        // storage; in those cases we fall through to the slow path (which
-        // handles all the edge cases correctly). A false-positive IC hit
-        // (same shape, storage meanwhile went sparse) is a performance miss,
-        // not a correctness bug: `set_dense_property` will simply return `false`
-        // and we deopt correctly.
+        let same_receiver = usize::from(receiver) == usize::from(object);
+        if same_receiver
+            && let Some(index) = context.vm.get_register(key.into()).as_integer32()
+            && index >= 0
+            && let Some(array) = context.vm.get_register(object.into()).as_object_borrowed()
+            && array.is_array()
+            && let Ok(mut target) = array.try_borrow_mut()
+            && (!context.collects_jit_feedback()
+                || context.vm.frame().code_block().element_ic[usize::from(ic_index)]
+                    .matches(target.shape())
+                    .is_some())
+            && target
+                .properties_mut()
+                .set_dense_property(index as u32, context.vm.get_register(value.into()))
         {
-            let key_val = context.vm.get_register(key.into());
-            if let Some(raw_key) = key_val.as_integer32()
-                && raw_key >= 0
-            {
-                let obj_val = context.vm.get_register(object.into());
-                if let Some(obj_ref) = obj_val.as_object_borrowed() {
-                    let obj_borrow = obj_ref.borrow();
-                    let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];
-                    if ic.matches(obj_borrow.shape()).is_some() && obj_borrow.extensible {
-                        drop(obj_borrow);
-                        let val = context.vm.get_register(value.into());
-                        if obj_ref
-                            .borrow_mut()
-                            .properties_mut()
-                            .set_dense_property(raw_key as u32, val)
-                        {
-                            return Ok(());
-                        }
-                        // Out-of-bounds or dense→sparse: fall through to slow path.
-                    }
-                }
-            }
+            return Ok(());
         }
 
         let value = context.vm.get_register(value.into()).clone();
@@ -228,45 +208,27 @@ impl SetPropertyByValue {
 
         let key = key.to_property_key(context)?;
 
-        // Existing fast path — reached when the IC missed or the key is not
-        // an integer (e.g. a computed string key).
-        'fast_path: {
-            if object.is_array()
-                && let PropertyKey::Index(index) = &key
+        // Existing dense elements are writable even when an array is non-extensible.
+        if same_receiver
+            && object.is_array()
+            && let PropertyKey::Index(index) = &key
+            && let Ok(mut target) = object.try_borrow_mut()
+            && target
+                .properties_mut()
+                .set_dense_property(index.get(), &value)
+        {
+            if context.collects_jit_feedback()
+                && let Some(kind) =
+                    indexed_properties_write_kind(&target.properties().indexed_properties)
             {
-                let mut object_borrowed = object.borrow_mut();
-
-                // Cannot modify if not extensible.
-                if !object_borrowed.extensible {
-                    break 'fast_path;
-                }
-
-                if object_borrowed
-                    .properties_mut()
-                    .set_dense_property(index.get(), &value)
-                {
-                    // Seed the IC so future same-site same-shape writes can
-                    // hit the fast path above without calling to_object.
-                    let kind = indexed_properties_write_kind(
-                        &object_borrowed.properties().indexed_properties,
-                    );
-                    drop(object_borrowed);
-                    if let Some(kind) = kind {
-                        let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];
-                        ic.seed(object.borrow().shape(), kind);
-                    }
-                    return Ok(());
-                }
+                drop(target);
+                let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];
+                ic.seed(object.borrow().shape(), kind);
             }
+            return Ok(());
         }
 
-        // Slow path:
-        let succeeded = object.__set__(
-            key.clone(),
-            value.clone(),
-            receiver.clone(),
-            &mut context.into(),
-        )?;
+        let succeeded = object.__set__(key.clone(), value, receiver, &mut context.into())?;
         if !succeeded && context.vm.frame().code_block.strict() {
             return Err(JsNativeError::typ()
                 .with_message(format!("cannot set non-writable property: {key}"))

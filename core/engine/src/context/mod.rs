@@ -253,6 +253,19 @@ impl Context {
         self.jit_backend.is_some()
     }
 
+    /// Whether observations can feed an available or active native backend.
+    #[inline]
+    pub(crate) const fn collects_jit_feedback(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.jit_backend.is_some() || self.active_jit_backend_id != 0
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
+
     /// Return a snapshot of the optional context-owned JIT counters.
     #[cfg(feature = "jit")]
     #[must_use]
