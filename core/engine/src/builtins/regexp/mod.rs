@@ -15,7 +15,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
+    native_function::NativeFunctionObject,
     object::{
         CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
         shape::Shape,
@@ -61,88 +61,65 @@ pub struct RegExp {
     original_flags: JsString,
 }
 
-const FLAG_PROPERTIES: [(JsStr<'static>, u8, RegExpFlags, NativeFunctionPointer); 8] = [
-    (
-        js_str!("hasIndices"),
-        b'd',
-        RegExpFlags::HAS_INDICES,
-        RegExp::get_has_indices,
-    ),
-    (
-        js_str!("global"),
-        b'g',
-        RegExpFlags::GLOBAL,
-        RegExp::get_global,
-    ),
-    (
-        js_str!("ignoreCase"),
-        b'i',
-        RegExpFlags::IGNORE_CASE,
-        RegExp::get_ignore_case,
-    ),
-    (
-        js_str!("multiline"),
-        b'm',
-        RegExpFlags::MULTILINE,
-        RegExp::get_multiline,
-    ),
-    (
-        js_str!("dotAll"),
-        b's',
-        RegExpFlags::DOT_ALL,
-        RegExp::get_dot_all,
-    ),
-    (
-        js_str!("unicode"),
-        b'u',
-        RegExpFlags::UNICODE,
-        RegExp::get_unicode,
-    ),
-    (
-        js_str!("unicodeSets"),
-        b'v',
-        RegExpFlags::UNICODE_SETS,
-        RegExp::get_unicode_sets,
-    ),
-    (
-        js_str!("sticky"),
-        b'y',
-        RegExpFlags::STICKY,
-        RegExp::get_sticky,
-    ),
+const FLAG_PROPERTIES: [(JsStr<'static>, u8, RegExpFlags); 8] = [
+    (js_str!("hasIndices"), b'd', RegExpFlags::HAS_INDICES),
+    (js_str!("global"), b'g', RegExpFlags::GLOBAL),
+    (js_str!("ignoreCase"), b'i', RegExpFlags::IGNORE_CASE),
+    (js_str!("multiline"), b'm', RegExpFlags::MULTILINE),
+    (js_str!("dotAll"), b's', RegExpFlags::DOT_ALL),
+    (js_str!("unicode"), b'u', RegExpFlags::UNICODE),
+    (js_str!("unicodeSets"), b'v', RegExpFlags::UNICODE_SETS),
+    (js_str!("sticky"), b'y', RegExpFlags::STICKY),
 ];
 
-/// Slot layout of the original methods and flag accessors on the `RegExp` prototype.
+#[derive(Debug, Trace, Finalize)]
+struct IntrinsicSlot {
+    index: usize,
+    original: JsObject,
+}
+
+impl IntrinsicSlot {
+    fn new(shape: &Shape, storage: &[JsValue], key: &PropertyKey) -> Self {
+        let index = shape
+            .lookup(key)
+            .expect("the intrinsic RegExp property must exist")
+            .index as usize;
+        let original = storage[index]
+            .as_object()
+            .expect("the intrinsic RegExp property must hold an object");
+        Self { index, original }
+    }
+
+    fn is_original(&self, storage: &[JsValue]) -> bool {
+        storage[self.index]
+            .as_object_borrowed()
+            .is_some_and(|object| JsObject::equals(&object, &self.original))
+    }
+}
+
+/// Slot layout and original values on the `RegExp` prototype.
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct RegExpPrototypeSlots {
+    prototype: JsObject,
     shape: Shape,
-    getters: [u32; FLAG_PROPERTIES.len()],
-    flags: u32,
-    exec: u32,
-    replace: u32,
+    getters: [IntrinsicSlot; FLAG_PROPERTIES.len()],
+    flags: IntrinsicSlot,
+    exec: IntrinsicSlot,
+    replace: IntrinsicSlot,
 }
 
 impl RegExpPrototypeSlots {
     fn new(prototype: &JsObject) -> Self {
-        let prototype = prototype.borrow();
-        let shape = prototype.shape().clone();
-        let getters = FLAG_PROPERTIES.map(|(name, ..)| {
-            let slot = shape
-                .lookup(&JsString::from(name).into())
-                .expect("the intrinsic RegExp flag getter must exist");
-            debug_assert!(slot.attributes.has_get());
-            slot.index
-        });
-        let slot = |key: PropertyKey| {
-            shape
-                .lookup(&key)
-                .expect("the intrinsic RegExp property must exist")
-                .index
-        };
+        let object = prototype.borrow();
+        let shape = object.shape().clone();
+        let storage = &object.properties().storage;
+        let slot = |key| IntrinsicSlot::new(&shape, storage, &key);
+        let getters = FLAG_PROPERTIES.map(|(name, ..)| slot(JsString::from(name).into()));
         let flags = slot(js_string!("flags").into());
         let exec = slot(js_string!("exec").into());
         let replace = slot(JsSymbol::replace().into());
         Self {
+            prototype: prototype.clone(),
             shape,
             getters,
             flags,
@@ -151,12 +128,8 @@ impl RegExpPrototypeSlots {
         }
     }
 
-    fn getters_are_native(
-        &self,
-        prototype: &JsObject,
-        check_methods: impl FnOnce(&[JsValue]) -> bool,
-    ) -> bool {
-        let Ok(prototype) = prototype.try_borrow() else {
+    fn getters_are_original(&self, check_methods: impl FnOnce(&[JsValue]) -> bool) -> bool {
+        let Ok(prototype) = self.prototype.try_borrow() else {
             return false;
         };
         // Inserting a property can append to a unique shape. Moving or
@@ -166,21 +139,7 @@ impl RegExpPrototypeSlots {
         }
 
         let storage = &prototype.properties().storage;
-        check_methods(storage)
-            && self
-                .getters
-                .iter()
-                .zip(FLAG_PROPERTIES)
-                .all(|(&slot, (_, _, _, getter))| {
-                    let Some(object) = storage[slot as usize].as_object_borrowed() else {
-                        return false;
-                    };
-                    object
-                        .downcast_ref::<NativeFunctionObject>()
-                        .is_some_and(|native| {
-                            native.constructor.is_none() && native.f.is_pointer(getter)
-                        })
-                })
+        check_methods(storage) && self.getters.iter().all(|slot| slot.is_original(storage))
     }
 }
 
@@ -916,11 +875,10 @@ impl RegExp {
         if object.borrow().shape().to_addr_usize() != shape.to_addr_usize() {
             return None;
         }
-        let prototype = intrinsics.constructors().regexp().prototype();
         intrinsics
             .regexp_prototype_slots
             .get()?
-            .getters_are_native(&prototype, |_| true)
+            .getters_are_original(|_| true)
             .then_some(flags)
     }
 
@@ -951,7 +909,7 @@ impl RegExp {
         let native_flags = Self::builtin_flag_bits(&object, context);
         let mut code_units = [0; 8];
         let mut len = 0;
-        for (name, ch, flag, _) in FLAG_PROPERTIES {
+        for (name, ch, flag) in FLAG_PROPERTIES {
             let enabled = if let Some(flags) = native_flags {
                 flags.contains(flag)
             } else {
@@ -1960,25 +1918,10 @@ impl RegExp {
         }
 
         let slots = intrinsics.regexp_prototype_slots.get()?;
-        let prototype = intrinsics.constructors().regexp().prototype();
-        if !slots.getters_are_native(&prototype, |storage| {
-            let methods: [(u32, NativeFunctionPointer); 3] = [
-                (slots.replace, Self::replace),
-                (slots.flags, Self::get_flags),
-                (slots.exec, Self::exec),
-            ];
-            methods.into_iter().all(|(slot, function)| {
-                let Some(object) = storage[slot as usize].as_object_borrowed() else {
-                    return false;
-                };
-                object
-                    .downcast_ref::<NativeFunctionObject>()
-                    .is_some_and(|native| {
-                        native.constructor.is_none()
-                            && native.realm.as_ref() == Some(context.realm())
-                            && native.f.is_pointer(function)
-                    })
-            })
+        if !slots.getters_are_original(|storage| {
+            slots.replace.is_original(storage)
+                && slots.flags.is_original(storage)
+                && slots.exec.is_original(storage)
         }) || context.check_runtime_limits().is_err()
         {
             return None;
