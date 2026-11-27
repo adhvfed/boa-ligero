@@ -50,6 +50,7 @@ impl JsData for Proxy {
             __set_prototype_of__: proxy_exotic_set_prototype_of,
             __is_extensible__: proxy_exotic_is_extensible,
             __prevent_extensions__: proxy_exotic_prevent_extensions,
+            ordinary_property_reads: false,
             __get_own_property__: proxy_exotic_get_own_property,
             __define_own_property__: proxy_exotic_define_own_property,
             __has_property__: proxy_exotic_has_property,

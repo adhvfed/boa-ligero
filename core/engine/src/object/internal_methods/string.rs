@@ -9,6 +9,7 @@ use super::{InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTER
 impl JsData for JsString {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static METHODS: InternalObjectMethods = InternalObjectMethods {
+            ordinary_property_reads: false,
             __get_own_property__: string_exotic_get_own_property,
             __define_own_property__: string_exotic_define_own_property,
             __own_property_keys__: string_exotic_own_property_keys,

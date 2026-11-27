@@ -491,13 +491,7 @@ impl JsObject {
     #[inline]
     #[must_use]
     pub(crate) fn uses_ordinary_property_reads(&self) -> bool {
-        fn_addr_eq(
-            self.vtable().__get_own_property__,
-            ORDINARY_INTERNAL_METHODS.__get_own_property__,
-        ) && fn_addr_eq(
-            self.vtable().__try_get__,
-            ORDINARY_INTERNAL_METHODS.__try_get__,
-        )
+        self.vtable().ordinary_property_reads
     }
 
     /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.

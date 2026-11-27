@@ -389,6 +389,7 @@ pub(crate) const ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObje
     __own_property_keys__: ordinary_own_property_keys,
     __call__: non_existent_call,
     __construct__: non_existent_construct,
+    ordinary_property_reads: true,
 };
 
 /// The internal representation of the internal methods of a `JsObject`.
@@ -451,6 +452,8 @@ pub struct InternalObjectMethods {
         argument_count: usize,
         context: &mut InternalMethodCallContext<'_>,
     ) -> JsResult<CallValue>,
+    /// Clear this for vtables that override property reads or own-property lookup.
+    pub(crate) ordinary_property_reads: bool,
 }
 
 /// The return value of an internal method (`[[Call]]` or `[[Construct]]`).

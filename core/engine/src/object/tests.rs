@@ -2,6 +2,30 @@ use crate::{JsNativeErrorKind, JsObject, TestAction, run_test_actions};
 use indoc::indoc;
 
 #[test]
+fn ordinary_property_read_guard_excludes_exotic_objects() {
+    let mut context = crate::Context::default();
+    for (script, ordinary_reads) in [
+        ("({})", true),
+        ("[]", true),
+        ("new Proxy({}, {})", false),
+        ("new String('text')", false),
+        ("new Uint8Array(1)", false),
+        ("(function(x) { return arguments; })(1)", false),
+    ] {
+        let object = context
+            .eval(crate::Source::from_bytes(script))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            object.uses_ordinary_property_reads(),
+            ordinary_reads,
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_has_instance_nonobject_prototype() {
     run_test_actions([TestAction::assert_native_error(
         indoc! {r#"

@@ -89,6 +89,7 @@ pub(crate) struct MappedArguments {
 impl JsData for MappedArguments {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static METHODS: InternalObjectMethods = InternalObjectMethods {
+            ordinary_property_reads: false,
             __get_own_property__: arguments_exotic_get_own_property,
             __define_own_property__: arguments_exotic_define_own_property,
             __try_get__: arguments_exotic_try_get,
