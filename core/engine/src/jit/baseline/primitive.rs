@@ -121,10 +121,12 @@ impl Primitive {
                 Self::IntegerBranch(lhs, rhs, IntCC::SignedLessThan)
             }
             I::JumpIfNotEqual { lhs, rhs, .. } => Self::IntegerBranch(lhs, rhs, IntCC::NotEqual),
-            I::JumpIfTrue { value, .. } => Self::BooleanBranch(value, true),
-            I::JumpIfFalse { value, .. } => Self::BooleanBranch(value, false),
-            I::LogicalOr { value, .. } => Self::BooleanBranch(value, true),
-            I::LogicalAnd { value, .. } => Self::BooleanBranch(value, false),
+            I::JumpIfTrue { value, .. } | I::LogicalOr { value, .. } => {
+                Self::BooleanBranch(value, true)
+            }
+            I::JumpIfFalse { value, .. } | I::LogicalAnd { value, .. } => {
+                Self::BooleanBranch(value, false)
+            }
             I::JumpIfNotUndefined { value, .. } => Self::NullishBranch(value, false),
             I::JumpIfNullOrUndefined { value, .. } => Self::NullishBranch(value, true),
             _ => return None,

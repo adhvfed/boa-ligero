@@ -1,6 +1,5 @@
 //! Fixed-operand continuations for linear operations with no JS re-entry.
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
@@ -97,6 +96,8 @@ impl LinearHelpers {
         register_slot: Value,
         instruction: &Instruction,
     ) -> bool {
+        type Helper = extern "C" fn(*mut Context, u32, u32);
+
         if let Instruction::PushFromRegister { src } = *instruction {
             let helper = builder
                 .ins()
@@ -108,7 +109,6 @@ impl LinearHelpers {
             return true;
         }
 
-        type Helper = extern "C" fn(*mut Context, u32, u32);
         let (helper, first, second): (Helper, u32, u32) = match *instruction {
             Instruction::Move { dst, src } => (move_value, dst.into(), src.into()),
             Instruction::GetArgument { index, dst } => (get_argument, index.into(), dst.into()),
@@ -259,9 +259,7 @@ impl LinearHelpers {
         argument_count: u32,
         pc: u32,
         next_pc: u32,
-        next: Block,
-        exit: Block,
-    ) {
+    ) -> Value {
         let helper = builder
             .ins()
             .iconst(self.pointer_type, call as *const () as usize as i64);
@@ -273,13 +271,7 @@ impl LinearHelpers {
             helper,
             &[context, register_slot, args, pc, continuation],
         );
-        let status = builder.inst_results(call)[0];
-        let completed = builder
-            .ins()
-            .icmp_imm(IntCC::Equal, status, i64::from(next_pc));
-        builder
-            .ins()
-            .brif(completed, next, &[], exit, &[status.into()]);
+        builder.inst_results(call)[0]
     }
 }
 

@@ -16,13 +16,13 @@ fn context(jit: bool, function_entries: u32, loop_backedges: u32) -> Context {
 fn assert_differential(source: &str, expected: &str, osr: bool) -> Context {
     let mut interpreter = context(false, 1, 1);
     let mut native = context(true, if osr { u32::MAX } else { 1 }, 1);
-    let interpreted = interpreter
+    let reference = interpreter
         .eval(Source::from_bytes(source))
         .expect("interpret");
     let compiled = native
         .eval(Source::from_bytes(source))
         .expect("compile and run");
-    assert_eq!(compiled, interpreted);
+    assert_eq!(compiled, reference);
     assert_eq!(
         compiled
             .as_string()

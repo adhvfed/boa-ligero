@@ -1,6 +1,7 @@
 //! Boxed baseline lowering. Each instruction commits to the traced VM register
 //! file before handing control to a runtime operation or another native block.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_module::{Linkage, Module};
@@ -182,7 +183,7 @@ impl Plan {
         let (ctx, start_pc, registers) = (parameters[0], parameters[1], parameters[2]);
         let inline = !budgeted
             && !cfg!(feature = "trace")
-            && u64::from(self.register_count) * size_of::<JsValue>() as u64 <= i32::MAX as u64
+            && i32::try_from(u64::from(self.register_count) * size_of::<JsValue>() as u64).is_ok()
             && cfg!(all(
                 target_pointer_width = "64",
                 not(feature = "jsvalue-enum")
@@ -294,16 +295,21 @@ impl Plan {
                     continue;
                 }
                 if let Instruction::Call { argument_count } = operation.instruction {
-                    linear.emit_call(
+                    let status = linear.emit_call(
                         &mut builder,
                         ctx,
                         register_slot_addr,
                         argument_count.into(),
                         operation.pc,
                         operation.next,
-                        next,
-                        exit,
                     );
+                    let completed =
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, status, i64::from(operation.next));
+                    builder
+                        .ins()
+                        .brif(completed, next, &[], exit, &[status.into()]);
                     continue;
                 }
                 if linear.emit(
@@ -340,11 +346,9 @@ impl Plan {
             );
             for successor in successors {
                 let check_next = builder.create_block();
-                let matched = builder.ins().icmp_imm(
-                    cranelift_codegen::ir::condcodes::IntCC::Equal,
-                    status,
-                    i64::from(successor),
-                );
+                let matched = builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, status, i64::from(successor));
                 builder
                     .ins()
                     .brif(matched, blocks[&successor], &[], check_next, &[]);

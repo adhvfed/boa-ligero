@@ -532,14 +532,14 @@ macro_rules! generate_opcodes {
                         Opcode::$Variant,
                         [<handle_ $Variant:snake>],
                     );
-                    if !CHECK_BUDGET && status <= u64::from(u32::MAX) {
+                    if !CHECK_BUDGET && let Ok(next_pc) = u32::try_from(status) {
                         // An embedder callback can start an instruction budget
                         // while an unmetered native frame is running.
                         if context.requires_execution_checkpoints() {
                             return crate::jit::JitExit::encode_with_reason(
                                 crate::jit::JitExitKind::Deopt,
                                 crate::jit::JitExitReason::EntryGuard,
-                                status as u32,
+                                next_pc,
                             );
                         }
                         // SAFETY: an unmetered activation supplies a live,
