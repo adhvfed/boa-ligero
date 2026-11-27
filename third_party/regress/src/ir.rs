@@ -84,9 +84,11 @@ pub enum Node {
     /// A backreference.
     /// Indices are 1-based. That is, it matches JS syntax: \1 is the first capture group,
     /// not everything.
-    /// A backreference that logically may match multiple capture groups (through shared names)
-    /// are emitted through alternations of backreferences.
     BackRef(u32),
+
+    /// A backreference to the participating group among captures with the
+    /// same name. Group IDs are zero-based.
+    DuplicateNamedBackRef(Box<[u32]>),
 
     /// A bracket.
     Bracket(BracketContents),
@@ -232,6 +234,7 @@ impl Node {
             }
             &Node::WordBoundary { invert } => Node::WordBoundary { invert },
             &Node::BackRef(idx) => Node::BackRef(idx),
+            Node::DuplicateNamedBackRef(groups) => Node::DuplicateNamedBackRef(groups.clone()),
             Node::Bracket(bc) => Node::Bracket(bc.clone()),
             // Do not reverse into lookarounds, they already have the right sense.
             Node::LookaroundAssertion {
@@ -308,6 +311,7 @@ where
             | Node::CharSet(..)
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
+            | Node::DuplicateNamedBackRef(..)
             | Node::Bracket { .. }
             | Node::MatchAny
             | Node::MatchAnyExceptLineTerminator
@@ -381,6 +385,7 @@ where
             | Node::Anchor { .. }
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
+            | Node::DuplicateNamedBackRef(..)
             | Node::Bracket { .. } => {}
             Node::Cat(nodes) => {
                 nodes.iter_mut().for_each(|node| self.process(node));
@@ -547,6 +552,9 @@ fn display_node(node: &Node, depth: usize, f: &mut fmt::Formatter) -> fmt::Resul
         }
         &Node::BackRef(group) => {
             writeln!(f, "BackRef {:?} ", group)?;
+        }
+        Node::DuplicateNamedBackRef(groups) => {
+            writeln!(f, "DuplicateNamedBackRef {groups:?}")?;
         }
         Node::Bracket(contents) => {
             writeln!(f, "Bracket {:?}", contents)?;

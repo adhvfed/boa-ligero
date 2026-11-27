@@ -2,7 +2,7 @@
 
 #[cfg(not(feature = "std"))]
 use {
-    alloc::{string::String, vec::Vec},
+    alloc::{boxed::Box, string::String, vec::Vec},
     hashbrown::HashMap,
 };
 
@@ -110,6 +110,9 @@ pub enum Insn {
 
     /// Perform a backreference match.
     BackRef(u32),
+
+    /// Match the participating capture with this name, or empty if none did.
+    DuplicateNamedBackRef(Box<[u32]>),
 
     /// Match the next character against the bracket contents, stored at the given index in the CompiledRegex.
     Bracket(usize),
