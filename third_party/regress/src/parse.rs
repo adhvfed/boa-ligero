@@ -1688,17 +1688,7 @@ where
                         // Common case of a backref matching a single group.
                         ir::Node::BackRef(group_indices[0] + 1)
                     }
-                    _ => {
-                        // Unusual case of multiple groups sharing a name: the backref should try each in turn.
-                        // Lower to alternations of backreferences. Reverse to keep it right-associative: a | (b | (c | d))...
-                        let backrefs = group_indices
-                            .iter()
-                            .rev()
-                            .map(|group_index| ir::Node::BackRef(*group_index + 1));
-                        backrefs
-                            .reduce(|right, left| ir::Node::Alt(Box::new(left), Box::new(right)))
-                            .unwrap()
-                    }
+                    _ => ir::Node::DuplicateNamedBackRef(group_indices.as_slice().into()),
                 };
                 Ok(node)
             }

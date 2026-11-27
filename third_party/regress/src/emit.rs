@@ -340,6 +340,10 @@ impl Emitter {
                         // -1 because \1 matches the first capture group, which has index 0.
                         self.emit_insn(Insn::BackRef(group - 1))
                     }
+                    Node::DuplicateNamedBackRef(groups) => {
+                        self.result.has_backreference = true;
+                        self.emit_insn(Insn::DuplicateNamedBackRef(groups.clone()))
+                    }
 
                     Node::ByteSet(bytes) => self.emit_byte_set_insn(bytes),
 

@@ -99,6 +99,16 @@ fn unicode_sets_word_boundaries_ignore_case() {
 }
 
 #[test]
+fn duplicate_named_backreferences_match_only_the_participating_capture() {
+    run_test_actions([
+        TestAction::assert(r"/(?:(?<x>a)|(?<x>b))\k<x>/.exec('bb')[0] === 'bb'"),
+        TestAction::assert(r"!/(?:(?<x>a)|(?<x>b))\k<x>/.test('abab')"),
+        TestAction::assert(r"/(?:(?:(?<x>a)|(?<x>b))\k<x>){2}/.exec('aabb').groups.x === 'b'"),
+        TestAction::assert(r"/^(?:(?<x>a)|(?<x>b)|z)\k<x>$/.test('z')"),
+    ]);
+}
+
+#[test]
 fn species() {
     run_test_actions([
         TestAction::run(indoc! {r#"

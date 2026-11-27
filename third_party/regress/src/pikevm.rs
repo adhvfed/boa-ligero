@@ -245,6 +245,19 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             }
             nextinsn_or_fail!(matched)
         }
+        Insn::DuplicateNamedBackRef(groups) => {
+            let range = groups
+                .iter()
+                .find_map(|&group| s.groups[group as usize].as_range());
+            let matched = range.is_none_or(|range| {
+                if re.flags.icase {
+                    matchers::backref_icase(input, dir, range, &mut s.pos)
+                } else {
+                    matchers::backref(input, dir, range, &mut s.pos)
+                }
+            });
+            nextinsn_or_fail!(matched)
+        }
 
         &Insn::Lookahead {
             negate,

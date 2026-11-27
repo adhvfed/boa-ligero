@@ -991,6 +991,21 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         }
                         next_or_bt!(matched)
                     }
+                    Insn::DuplicateNamedBackRef(groups) => {
+                        // At most one capture with this name participates. An
+                        // unmatched group is ignored unless all are unmatched.
+                        let range = groups
+                            .iter()
+                            .find_map(|&group| self.scratch.groups.mat(group as usize).as_range());
+                        let matched = range.is_none_or(|range| {
+                            if re.flags.icase {
+                                matchers::backref_icase(input, dir, range, &mut pos)
+                            } else {
+                                matchers::backref(input, dir, range, &mut pos)
+                            }
+                        });
+                        next_or_bt!(matched)
+                    }
 
                     &Insn::Lookahead {
                         negate,
