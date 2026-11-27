@@ -160,6 +160,13 @@ mod bits {
     const TAG_SYMBOL: u64 = 0xE_0000_0000_0000;
     const TAG_BIGINT: u64 = 0xF_0000_0000_0000;
 
+    // The low two tag bits distinguish the four pointer representations.
+    pub(super) const POINTER_SUBTYPE: u64 = 0x3_0000_0000_0000;
+    pub(super) const OBJECT_SUBTYPE: u64 = TAG_OBJECT & POINTER_SUBTYPE;
+    pub(super) const STRING_SUBTYPE: u64 = TAG_STRING & POINTER_SUBTYPE;
+    pub(super) const SYMBOL_SUBTYPE: u64 = TAG_SYMBOL & POINTER_SUBTYPE;
+    pub(super) const BIGINT_SUBTYPE: u64 = TAG_BIGINT & POINTER_SUBTYPE;
+
     // The masks for the different kinds of tag bits.
     pub(super) const MASK_INT32: u64 = MASK_NAN | TAG_INT32;
     pub(super) const MASK_BOOLEAN: u64 = MASK_NAN | TAG_BOOLEAN;
@@ -364,24 +371,21 @@ unsafe impl Trace for NanBoxedValue {
 impl Clone for NanBoxedValue {
     #[inline(always)]
     fn clone(&self) -> Self {
-        // This way of inlining ensures the compiler
-        // knows it can convert the match into a
-        // jump table.
-        match self.value() & bits::MASK_KIND {
-            bits::MASK_OBJECT => unsafe {
-                mem::forget((*self.as_object_unchecked()).clone());
-            },
-            bits::MASK_STRING => unsafe {
-                mem::forget((*self.as_string_unchecked()).clone());
-            },
-            bits::MASK_SYMBOL => unsafe {
-                mem::forget((*self.as_symbol_unchecked()).clone());
-            },
-            bits::MASK_BIGINT => unsafe {
-                mem::forget((*self.as_bigint_unchecked()).clone());
-            },
-            _ => {
-                // Rest of the variants don't need additional handling.
+        if self.has_pointer() {
+            match self.value() & bits::POINTER_SUBTYPE {
+                bits::OBJECT_SUBTYPE => unsafe {
+                    mem::forget((*self.as_object_unchecked()).clone());
+                },
+                bits::STRING_SUBTYPE => unsafe {
+                    mem::forget((*self.as_string_unchecked()).clone());
+                },
+                bits::SYMBOL_SUBTYPE => unsafe {
+                    mem::forget((*self.as_symbol_unchecked()).clone());
+                },
+                bits::BIGINT_SUBTYPE => unsafe {
+                    mem::forget((*self.as_bigint_unchecked()).clone());
+                },
+                _ => unreachable!("pointer subtype uses two bits"),
             }
         }
 
@@ -829,20 +833,22 @@ impl NanBoxedValue {
 impl Drop for NanBoxedValue {
     #[inline(always)]
     fn drop(&mut self) {
-        match self.value() & bits::MASK_KIND {
-            bits::MASK_OBJECT => {
-                unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+        if self.has_pointer() {
+            match self.value() & bits::POINTER_SUBTYPE {
+                bits::OBJECT_SUBTYPE => {
+                    unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+                }
+                bits::STRING_SUBTYPE => {
+                    unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
+                }
+                bits::SYMBOL_SUBTYPE => {
+                    unsafe { ManuallyDrop::into_inner(self.as_symbol_unchecked()) };
+                }
+                bits::BIGINT_SUBTYPE => {
+                    unsafe { ManuallyDrop::into_inner(self.as_bigint_unchecked()) };
+                }
+                _ => unreachable!("pointer subtype uses two bits"),
             }
-            bits::MASK_STRING => {
-                unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
-            }
-            bits::MASK_SYMBOL => {
-                unsafe { ManuallyDrop::into_inner(self.as_symbol_unchecked()) };
-            }
-            bits::MASK_BIGINT => {
-                unsafe { ManuallyDrop::into_inner(self.as_bigint_unchecked()) };
-            }
-            _ => {}
         }
     }
 }

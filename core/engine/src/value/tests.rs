@@ -27,6 +27,34 @@ fn overwrite_releases_the_previous_object() {
 }
 
 #[test]
+fn cloned_heap_values_own_their_references() {
+    let object = JsObject::with_null_proto();
+    let weak = object.downgrade();
+    let description = JsString::from("owned description");
+    let values = [
+        JsValue::from(object),
+        JsValue::from(description.clone()),
+        JsValue::from(JsBigInt::from(42)),
+        JsValue::from(JsSymbol::new(Some(description.clone())).unwrap()),
+    ];
+
+    let clones = values.clone();
+    drop(values);
+    boa_gc::force_collect();
+    assert!(weak.upgrade().is_some());
+    assert_eq!(clones[1].as_string(), Some(description.clone()));
+    assert_eq!(clones[2].as_bigint(), Some(JsBigInt::from(42)));
+    assert_eq!(
+        clones[3].as_symbol().unwrap().description(),
+        Some(description)
+    );
+
+    drop(clones);
+    boa_gc::force_collect();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn string_to_value() {
     let s = String::from("Hello");
     let v = JsValue::new(js_string!(s));
