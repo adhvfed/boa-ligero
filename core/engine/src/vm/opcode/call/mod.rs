@@ -375,6 +375,25 @@ impl Call {
         Ok(true)
     }
 
+    fn try_literal_regexp_replace(argument_count: usize, context: &mut Context) -> bool {
+        let stack = &context.vm.stack;
+        let input = stack.calling_convention_get_this(argument_count);
+        let Some(pattern) = stack.calling_convention_get_argument(argument_count, 0) else {
+            return false;
+        };
+        let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
+            return false;
+        };
+        let Some(result) = RegExp::try_replace_literal(input, pattern, replacement, context) else {
+            return false;
+        };
+        context
+            .vm
+            .stack
+            .calling_convention_complete_fast_call(argument_count, result.into());
+        true
+    }
+
     #[inline(always)]
     pub(super) fn operation(
         argument_count: IndexOperand,
@@ -429,14 +448,22 @@ impl Call {
         let is_imul = native
             .as_ref()
             .is_some_and(|native| native.f.is_pointer(Math::imul));
-        let is_regexp_exec = native.as_ref().is_some_and(|native| {
-            native.f.is_pointer(RegExp::exec)
-                && native.constructor.is_none()
-                && native.realm.as_ref() == Some(context.realm())
-        });
+        let is_realm_builtin = |function| {
+            native.as_ref().is_some_and(|native| {
+                native.f.is_pointer(function)
+                    && native.constructor.is_none()
+                    && native.realm.as_ref() == Some(context.realm())
+            })
+        };
+        let is_regexp_exec = is_realm_builtin(RegExp::exec);
+        let is_string_replace = is_realm_builtin(String::replace);
         drop(native);
 
         if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
+            return Ok(true);
+        }
+
+        if is_string_replace && Self::try_literal_regexp_replace(argument_count, context) {
             return Ok(true);
         }
 
