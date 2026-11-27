@@ -469,6 +469,7 @@ dependencies = [
  "intrusive-collections",
  "itertools 0.15.0",
  "jemallocator",
+ "libc",
  "lz4_flex",
  "num-bigint 0.5.1",
  "num-integer",
