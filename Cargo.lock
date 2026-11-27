@@ -483,6 +483,7 @@ dependencies = [
  "rand",
  "regress",
  "rustc-hash 2.1.3",
+ "rustversion",
  "ryu-js",
  "serde",
  "serde_json",
