@@ -115,6 +115,8 @@ pub use boa_macros::js_value;
 /// assert_eq!(value.to_string(&mut context), Ok(js_string!("3")));
 /// ```
 #[derive(Finalize, Debug, Clone, Trace)]
+// SAFETY: The wrapper has an empty finalizer and the inner value manages its drop.
+#[boa_gc(unsafe_no_drop)]
 pub struct JsValue(inner::InnerValue);
 
 /// A non-owning, borrow-style handle to a [`JsObject`] held inside a

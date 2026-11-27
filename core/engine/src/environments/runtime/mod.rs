@@ -51,6 +51,8 @@ struct PrivateEnvironmentNode {
 /// [`crate::realm::Realm`] and is accessed via `frame.realm.environment()`.
 /// This avoids a `Gc` clone on every function call.
 #[derive(Clone, Debug, Trace, Finalize)]
+// SAFETY: The environment handles manage their own drops.
+#[boa_gc(unsafe_no_drop)]
 pub(crate) struct EnvironmentStack {
     /// The tip (most recently pushed) environment in the chain.
     tip: Option<Gc<EnvironmentNode>>,

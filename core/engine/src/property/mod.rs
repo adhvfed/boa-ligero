@@ -49,6 +49,8 @@ pub use {attribute::Attribute, nonmaxu32::NonMaxU32};
 /// [spec]: https://tc39.es/ecma262/#sec-property-descriptor-specification-type
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/defineProperty
 #[derive(Default, Debug, Clone, Trace, Finalize)]
+// SAFETY: The descriptor has an empty finalizer and its fields manage their own drops.
+#[boa_gc(unsafe_no_drop)]
 pub struct PropertyDescriptor {
     enumerable: Option<bool>,
     configurable: Option<bool>,
@@ -57,6 +59,8 @@ pub struct PropertyDescriptor {
 
 /// `DescriptorKind` represents the different kinds of property descriptors.
 #[derive(Debug, Default, Clone, Trace, Finalize)]
+// SAFETY: Only the fields need to be finalized or dropped.
+#[boa_gc(unsafe_no_drop)]
 pub enum DescriptorKind {
     /// A data property descriptor.
     Data {

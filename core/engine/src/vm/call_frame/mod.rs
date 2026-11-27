@@ -75,6 +75,8 @@ pub(crate) enum BindingReference {
 
 /// A `CallFrame` holds the state of a function call.
 #[derive(Clone, Debug, Finalize, Trace)]
+// SAFETY: The frame has an empty finalizer and its fields manage their own drops.
+#[boa_gc(unsafe_no_drop)]
 pub struct CallFrame {
     pub(crate) code_block: Gc<CodeBlock>,
     pub(crate) pc: u32,
