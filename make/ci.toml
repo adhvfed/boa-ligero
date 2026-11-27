@@ -10,3 +10,11 @@ args = ["clippy", "--no-default-features"]
 command = "cargo"
 args = ["fmt", "--", "--check"]
 
+
+# The engine on its own with the features Ligero builds it with
+# (`crates/script/Cargo.toml` there). Run on the whole workspace, other
+# crates turn the JIT back on through feature unification, so this checks
+# `boa_engine` alone.
+[tasks.ci-lint-ligero-features]
+command = "cargo"
+args = ["clippy", "-p", "boa_engine", "--no-default-features", "--features", "float16,xsum,temporal,intl_bundled,annex-b,experimental"]

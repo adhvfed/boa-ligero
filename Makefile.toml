@@ -10,7 +10,8 @@ description = "Run Boa CI locally"
 run_task.name = [
     "ci-fmt-check",
     "ci-lint-all-features",
-    "ci-lint-no-features"
+    "ci-lint-no-features",
+    "ci-lint-ligero-features"
 ]
 
 [tasks.format]

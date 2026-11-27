@@ -258,7 +258,6 @@ impl Stack {
     }
 
     /// Return the number of live value-stack slots.
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.stack.len()

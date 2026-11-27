@@ -255,6 +255,13 @@ impl Context {
 
     /// Whether observations can feed an available or active native backend.
     #[inline]
+    #[cfg_attr(
+        not(feature = "jit"),
+        expect(
+            clippy::unused_self,
+            reason = "without the JIT there is no backend to ask"
+        )
+    )]
     pub(crate) const fn collects_jit_feedback(&self) -> bool {
         #[cfg(feature = "jit")]
         {
