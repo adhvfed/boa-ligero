@@ -6,6 +6,26 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn string_split_observes_a_replaced_symbol_split() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const original = RegExp.prototype[Symbol.split];
+            const regexp = /(a)/;
+            let calls = 0;
+            RegExp.prototype[Symbol.split] = function(input, limit) {
+                ++calls;
+                return this === regexp && input === "xay" && limit === 2;
+            };
+            return "xay".split(regexp, 2) === true
+                && calls === 1
+                && original.call(regexp, "xay", 2).join() === "x,a";
+        })()
+        "#,
+    )]);
+}
+
+#[test]
 fn split_observes_species_and_match_methods() {
     run_test_actions([TestAction::assert(
         r#"

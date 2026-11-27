@@ -1969,6 +1969,13 @@ impl String {
         let separator = args.get_or_undefined(0);
         let limit = args.get_or_undefined(1);
 
+        if let Some(regexp) = separator.as_object_borrowed()
+            && let Some(input) = this.as_string()
+            && let Some(parts) = RegExp::try_split_builtin(&regexp, &input, limit, true, context)
+        {
+            return Ok(parts.into());
+        }
+
         // 2. If separator is an Object, then
         if separator.is_object() {
             // a. Let splitter be ? GetMethod(separator, @@split).

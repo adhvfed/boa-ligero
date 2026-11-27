@@ -113,6 +113,7 @@ pub(crate) struct RegExpPrototypeSlots {
     replace: IntrinsicSlot,
     constructor: IntrinsicSlot,
     match_method: IntrinsicSlot,
+    split_method: IntrinsicSlot,
     constructor_shape: Shape,
     species: IntrinsicSlot,
     constructor_prototype: IntrinsicSlot,
@@ -130,6 +131,7 @@ impl RegExpPrototypeSlots {
         let replace = slot(JsSymbol::replace().into());
         let constructor = slot(CONSTRUCTOR.into());
         let match_method = slot(JsSymbol::r#match().into());
+        let split_method = slot(JsSymbol::split().into());
         let (constructor_shape, species, constructor_prototype) = {
             let object = constructor.original.borrow();
             let shape = object.shape();
@@ -147,6 +149,7 @@ impl RegExpPrototypeSlots {
             replace,
             constructor,
             match_method,
+            split_method,
             constructor_shape,
             species,
             constructor_prototype,
@@ -167,12 +170,13 @@ impl RegExpPrototypeSlots {
         check_methods(storage) && self.getters.iter().all(|slot| slot.is_original(storage))
     }
 
-    fn splitter_is_builtin(&self) -> bool {
+    fn splitter_is_builtin(&self, require_builtin_split: bool) -> bool {
         if !self.getters_are_original(|storage| {
             self.constructor.is_original(storage)
                 && self.match_method.is_original(storage)
                 && self.flags.is_original(storage)
                 && self.exec.is_original(storage)
+                && (!require_builtin_split || self.split_method.is_original(storage))
         }) {
             return false;
         }
@@ -2393,10 +2397,12 @@ impl RegExp {
         Array::create_array_from_list(pieces, context)
     }
 
-    fn try_split_builtin(
+    /// Split with the intrinsic `RegExp` matcher when the observable properties are original.
+    pub(crate) fn try_split_builtin(
         rx: &JsObject,
         input: &JsString,
         limit: &JsValue,
+        require_builtin_split: bool,
         context: &Context,
     ) -> Option<JsObject> {
         let limit = if limit.is_undefined() {
@@ -2410,7 +2416,7 @@ impl RegExp {
             || !intrinsics
                 .regexp_prototype_slots
                 .get()?
-                .splitter_is_builtin()
+                .splitter_is_builtin(require_builtin_split)
         {
             return None;
         }
@@ -2463,7 +2469,7 @@ impl RegExp {
         // 3. Let S be ? ToString(string).
         let arg_str = args.get_or_undefined(0).to_string(context)?;
         let limit = args.get_or_undefined(1);
-        if let Some(parts) = Self::try_split_builtin(&rx, &arg_str, limit, context) {
+        if let Some(parts) = Self::try_split_builtin(&rx, &arg_str, limit, false, context) {
             return Ok(parts.into());
         }
 
