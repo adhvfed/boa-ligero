@@ -26,8 +26,6 @@ prohibit-unsafe = []
 # Enables UTF-16 support. This disables some optimizations, so it should only be used when necessary.
 utf16 = []
 
-# Enables Pattern trait implementation for str::find, str::contains, etc.
-pattern = []
 
 [dependencies]
 hashbrown = "0.16.0"
