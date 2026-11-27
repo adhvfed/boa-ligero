@@ -23,7 +23,7 @@ use crate::{
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
-        JsData, JsFunction, JsObject, PrivateElement, PrivateName,
+        JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
         internal_methods::{
             CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor,
@@ -1026,22 +1026,26 @@ pub(crate) fn set_function_name(
 pub(crate) fn function_call(
     function_object: &JsObject,
     argument_count: usize,
-    #[allow(
-        unused_variables,
-        reason = "Only used if native-backtrace feature is enabled"
-    )]
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
+    // SAFETY: The `[[Call]]` vtable entry is installed by `OrdinaryFunction::internal_methods`.
+    let function = unsafe { function_object.downcast_ref_unchecked::<OrdinaryFunction>() };
+    prepare_function_call(function_object, function, argument_count, context)?;
+    Ok(CallValue::Ready)
+}
+
+/// Prepare an ordinary ECMAScript call using the callee's existing borrow.
+pub(crate) fn prepare_function_call(
+    function_object: &JsObject,
+    function: Ref<'_, OrdinaryFunction>,
+    argument_count: usize,
+    context: &mut InternalMethodCallContext<'_>,
+) -> JsResult<()> {
     if let Err(mut error) = context.check_runtime_limits() {
         context.capture_error_backtrace(&mut error);
         return Err(error);
     }
 
-    // SAFETY: `function_call` is only reachable through the `__call__` vtable
-    // entry installed by `OrdinaryFunction::internal_methods`, so the inner
-    // data is guaranteed to be an `OrdinaryFunction`. Skipping the runtime
-    // type check shaves a vtable load + compare off every JS function call.
-    let function = unsafe { function_object.downcast_ref_unchecked::<OrdinaryFunction>() };
     let realm = function.realm().clone();
 
     if function.code.is_class_constructor() {
@@ -1083,7 +1087,6 @@ pub(crate) fn function_call(
     }
 
     context.vm.push_frame(frame);
-    context.vm.set_return_value(JsValue::undefined());
 
     let context = context.context();
 
@@ -1129,7 +1132,7 @@ pub(crate) fn function_call(
         );
     }
 
-    Ok(CallValue::Ready)
+    Ok(())
 }
 
 /// Apply `OrdinaryCallBindThis` coercion to the current frame's raw receiver.
@@ -1140,7 +1143,7 @@ pub(crate) fn function_call(
 #[inline]
 pub(crate) fn ordinary_this_value(context: &mut Context) -> JsResult<JsValue> {
     let this = context.vm.stack.get_this(context.vm.frame());
-    if context.vm.frame().code_block.strict() {
+    if this.is_object() || context.vm.frame().code_block.strict() {
         Ok(this)
     } else if this.is_null_or_undefined() {
         Ok(context.realm().global_this().clone().into())

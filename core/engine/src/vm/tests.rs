@@ -806,6 +806,44 @@ fn super_construction_with_parameter_expression() {
 }
 
 #[test]
+fn ordinary_call_frames_preserve_this_and_return_to_the_caller() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function strictThis() { "use strict"; return this; }
+            function sloppyThis() { return this; }
+            function named(arg) {
+                const outer = () => this.number;
+                return (function recur(n) {
+                    return n ? recur(n - 1) + 1 : outer();
+                })(arg);
+            }
+            const object = { number: 5, named, strictThis };
+            const proxy = new Proxy(named, {
+                apply(target, receiver, values) {
+                    return Reflect.apply(target, receiver, values) * 2;
+                },
+            });
+            function callSpread(fn, argumentsList) { return fn(...argumentsList); }
+            class Constructor {}
+            let needsNew = false;
+            try { Constructor(); } catch (error) { needsNew = error instanceof TypeError; }
+            [
+                strictThis() === undefined,
+                object.strictThis() === object,
+                strictThis.call(1) === 1,
+                sloppyThis() === globalThis,
+                sloppyThis.call(1) instanceof Number,
+                object.named(3),
+                proxy.call(object, 2),
+                callSpread(named.bind(object), [4]),
+                needsNew,
+            ].join(",");
+        "#},
+        js_str!("true,true,true,true,true,8,14,9,true"),
+    )]);
+}
+
+#[test]
 fn cross_context_function_call() {
     let context1 = &mut Context::default();
     let result = context1.eval(Source::from_bytes(indoc! {r"

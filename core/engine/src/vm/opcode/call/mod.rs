@@ -7,7 +7,9 @@ use super::{IndexOperand, RegisterOperand};
 use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
     builtins::{
-        Math, Number, Promise, String, function::OrdinaryFunction, promise::PromiseCapability,
+        Math, Number, Promise, String,
+        function::{OrdinaryFunction, prepare_function_call},
+        promise::PromiseCapability,
     },
     error::JsNativeError,
     job::NativeAsyncJob,
@@ -260,13 +262,10 @@ impl Call {
     }
 
     fn try_emotion_hash(
-        object: &JsObject,
+        ordinary: &OrdinaryFunction,
         argument_count: usize,
         context: &mut Context,
     ) -> JsResult<bool> {
-        let ordinary = object
-            .downcast_ref::<OrdinaryFunction>()
-            .expect("caller checked the ordinary-function type");
         let Some(code) = ordinary.compiled_codeblock() else {
             return Ok(false);
         };
@@ -289,8 +288,7 @@ impl Call {
         else {
             return Ok(false);
         };
-        let realm = ordinary.realm().clone();
-        drop(ordinary);
+        let realm = ordinary.realm();
 
         let constructors = realm.intrinsics().constructors();
         if !Self::prototype_has_native_method(
@@ -361,30 +359,17 @@ impl Call {
             return Err(Self::handle_not_callable());
         };
 
-        // Fast path: nearly every call targets an ordinary JS function, whose
-        // `[[Call]]` vtable slot is always `function_call` (this also covers
-        // generators and async functions — they share the same entry; only
-        // bound functions, proxies and native functions differ). Invoking it
-        // directly skips the work the generic `__call__` path pays on every
-        // call: building a `CallValue::Pending` (which clones the callee
-        // `JsObject` and captures a `NativeSourceInfo`), the `resolve()` loop,
-        // and the indirect dispatch through the internal-methods vtable —
-        // and it lets `function_call` inline into this handler. This is the
-        // interpreter-tier analogue of a monomorphic call inline cache.
-        //
-        // SAFETY/correctness: anything that is not an `OrdinaryFunction` falls
-        // through to the generic `__call__` path unchanged, so bound/proxy/
-        // native callees keep their exact semantics.
-        if object.is::<OrdinaryFunction>() {
-            if Self::try_emotion_hash(&object, argument_count, context)? {
+        if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
+            if Self::try_emotion_hash(&function, argument_count, context)? {
                 return Ok(true);
             }
-            return crate::builtins::function::function_call(
+            prepare_function_call(
                 &object,
+                function,
                 argument_count,
                 &mut InternalMethodCallContext::new(context),
-            )?
-            .resolve(context);
+            )?;
+            return Ok(false);
         }
 
         // Emotion's generated-style hash and many other production bundles
@@ -563,18 +548,13 @@ impl CallSpread {
                 .into());
         };
 
-        // Same ordinary-function fast path as `Call` (see `Call::operation`):
-        // spread calls route through the identical `function_call` entry, so an
-        // `OrdinaryFunction` callee can skip the vtable indirect + `CallValue`
-        // round-trip. Non-ordinary callees fall through unchanged.
-        if object.is::<OrdinaryFunction>() {
-            return crate::builtins::function::function_call(
+        if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
+            return prepare_function_call(
                 &object,
+                function,
                 argument_count,
                 &mut InternalMethodCallContext::new(context),
-            )?
-            .resolve(context)
-            .map(drop);
+            );
         }
 
         object.__call__(argument_count).resolve(context)?;

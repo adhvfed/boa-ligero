@@ -280,6 +280,7 @@ impl Stack {
     }
 
     /// Get the `this` value of the given frame.
+    #[inline(always)]
     pub(crate) fn get_this(&self, frame: &CallFrame) -> JsValue {
         self.stack[frame.this_index()].clone()
     }
@@ -860,10 +861,9 @@ impl Vm {
 
             let register_count = frame.code_block.register_count as usize;
             frame.rp = self.stack.stack.len() as u32;
-            self.stack.stack.resize(
-                self.stack.stack.len() + register_count,
-                JsValue::undefined(),
-            );
+            self.stack
+                .stack
+                .resize_with(frame.rp as usize + register_count, JsValue::undefined);
         }
 
         // Keep carrying the last active runnable in case the current callframe
@@ -911,6 +911,16 @@ impl Vm {
         self.current_frame_ptr =
             std::ptr::NonNull::from(unsafe { self.frames.last_mut().unwrap_unchecked() });
         popped
+    }
+
+    /// Drop the current frame in place after an ordinary return.
+    fn discard_frame(&mut self) {
+        let caller_depth = self.frames.len() - 1;
+        assert!(caller_depth > 0, "cannot discard the dummy frame");
+        self.shadow_stack.pop();
+        self.frames.truncate(caller_depth);
+        self.current_frame_ptr =
+            std::ptr::NonNull::from(self.frames.last_mut().expect("caller frame must exist"));
     }
 
     /// Handles an exception thrown at position `pc`.
@@ -1234,17 +1244,19 @@ impl Context {
     }
 
     fn handle_return(&mut self) -> ControlFlow<CompletionRecord> {
-        let exit_early = self.vm.frame().exit_early();
-        let frame = self.vm.frames.last().expect("frame must exist");
-        self.vm.stack.truncate_to_frame(frame);
-
+        let frame = self.vm.frame();
+        let exit_early = frame.exit_early();
+        let frame_pointer = frame.frame_pointer();
         let result = self.vm.take_return_value();
         if exit_early {
+            self.vm.stack.stack.truncate(frame_pointer);
             return ControlFlow::Break(CompletionRecord::Return(result));
         }
 
-        self.vm.stack.push(result);
-        self.vm.pop_frame().expect("frame must exist");
+        // The return value takes the place of the callee's receiver.
+        self.vm.stack.stack.truncate(frame_pointer + 1);
+        self.vm.stack.stack[frame_pointer] = result;
+        self.vm.discard_frame();
         ControlFlow::Continue(())
     }
 
