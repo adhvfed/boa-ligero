@@ -58,6 +58,17 @@ impl Operation for GetFunctionObject {
 pub(crate) struct This;
 
 impl This {
+    #[inline]
+    pub(crate) fn load_cached(dst: RegisterOperand, context: &mut Context) -> bool {
+        let frame = context.vm.frame();
+        if !frame.has_this_value_cached() {
+            return false;
+        }
+        let this = context.vm.stack.get_this(frame);
+        context.vm.set_register(dst.into(), this);
+        true
+    }
+
     #[inline(always)]
     pub(crate) fn operation(dst: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let frame = context.vm.frame();

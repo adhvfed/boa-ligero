@@ -254,15 +254,17 @@ impl Plan {
 
             if let Some(linear) = &linear
                 && let Some(&next) = blocks.get(&operation.next)
-                && linear.emit(
+            {
+                if linear.emit(
                     &mut builder,
                     ctx,
                     register_slot_addr,
                     &operation.instruction,
-                )
-            {
-                builder.ins().jump(next, &[]);
-                continue;
+                ) {
+                    builder.ins().jump(next, &[]);
+                    continue;
+                }
+                linear.emit_guarded(&mut builder, ctx, next, &operation.instruction);
             }
 
             let pc = builder.ins().iconst(types::I32, i64::from(operation.pc));
