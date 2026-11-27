@@ -1556,9 +1556,7 @@ struct Helpers {
 #[derive(Clone, Copy)]
 struct IndexedScanStepFusion {
     compare_index: usize,
-    object_move_index: usize,
-    key_move_index: usize,
-    property_index: usize,
+    object_setup_index: usize,
     property_pc: usize,
     property_ic_index: u32,
     property_object_dst: usize,
@@ -1568,19 +1566,13 @@ struct IndexedScanStepFusion {
     index: usize,
     other: usize,
     other_binding_index: Option<u32>,
-    other_load_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
 struct IndexedWrappingSumFusion {
     object_load_index: usize,
     object_pc: usize,
-    key_move_index: usize,
-    property_index: usize,
     property_pc: usize,
-    add_index: usize,
-    zero_index: usize,
-    bit_or_index: usize,
     result_move_index: usize,
     object_binding_index: u32,
     property_ic_index: u32,
@@ -2643,20 +2635,10 @@ impl<'a> NativeCompiler<'a> {
                     {
                         return false;
                     }
-                    for index in [
-                        fusion.object_move_index,
-                        fusion.key_move_index,
-                        fusion.property_index,
-                        fusion.strict_eq_index,
-                    ] {
+                    for index in fusion.object_setup_index..=fusion.strict_eq_index {
                         if !self.fused_instruction_skips.insert(index) {
                             return false;
                         }
-                    }
-                    if let Some(index) = fusion.other_load_index
-                        && !self.fused_instruction_skips.insert(index)
-                    {
-                        return false;
                     }
                     return true;
                 }
@@ -3335,15 +3317,7 @@ impl<'a> NativeCompiler<'a> {
                 if let Some(fusion) =
                     self.indexed_wrapping_sum_fusion(register(*lhs), register(*rhs))
                 {
-                    for index in [
-                        fusion.object_load_index,
-                        fusion.key_move_index,
-                        fusion.property_index,
-                        fusion.add_index,
-                        fusion.zero_index,
-                        fusion.bit_or_index,
-                        fusion.result_move_index,
-                    ] {
+                    for index in fusion.object_load_index..=fusion.result_move_index {
                         if !self.fused_instruction_skips.insert(index) {
                             return false;
                         }
@@ -4349,9 +4323,21 @@ impl<'a> NativeCompiler<'a> {
         })
     }
 
+    /// Follow an optional copy of the loop index to the indexed read.
+    fn optional_index_copy(&self, position: usize, index: usize) -> Option<(usize, usize)> {
+        let (_, _, instruction) = self.instructions.instructions.get(position)?;
+        match instruction {
+            Instruction::Move { src, dst } if usize::from(*src) == index => {
+                Some((usize::from(*dst), position.checked_add(1)?))
+            }
+            Instruction::GetPropertyByValue { .. } => Some((index, position)),
+            _ => None,
+        }
+    }
+
     /// Match the bytecompiler's canonical wrapping i32 indexed reduction:
     ///
-    /// `bounds branch -> global object load -> key move -> indexed load ->
+    /// `bounds branch -> global object load -> optional key move -> indexed load ->
     /// add -> zero -> bit-or -> accumulator move -> loop back-edge`.
     ///
     /// The complete loop body and maintenance tail are proven pure before a
@@ -4367,13 +4353,14 @@ impl<'a> NativeCompiler<'a> {
             return None;
         }
         let object_load_index = self.current_instruction.checked_add(2)?;
-        let key_move_index = self.current_instruction.checked_add(3)?;
-        let property_index = self.current_instruction.checked_add(4)?;
-        let add_index = self.current_instruction.checked_add(5)?;
-        let zero_index = self.current_instruction.checked_add(6)?;
-        let bit_or_index = self.current_instruction.checked_add(7)?;
-        let result_move_index = self.current_instruction.checked_add(8)?;
-        let back_edge_index = self.current_instruction.checked_add(9)?;
+        let key_setup_index = object_load_index.checked_add(1)?;
+        let (key_dst, property_index) = self.optional_index_copy(key_setup_index, index)?;
+        let key_is_temporary = property_index != key_setup_index;
+        let add_index = property_index.checked_add(1)?;
+        let zero_index = property_index.checked_add(2)?;
+        let bit_or_index = property_index.checked_add(3)?;
+        let result_move_index = property_index.checked_add(4)?;
+        let back_edge_index = property_index.checked_add(5)?;
 
         let (object_pc, _, object_load) = self.instructions.instructions.get(object_load_index)?;
         let Instruction::GetName {
@@ -4391,19 +4378,6 @@ impl<'a> NativeCompiler<'a> {
             .get(object_binding_index as usize)
             .is_none_or(|binding| binding.scope() != BindingLocatorScope::GlobalDeclarative)
         {
-            return None;
-        }
-
-        let (_, _, key_move) = self.instructions.instructions.get(key_move_index)?;
-        let Instruction::Move {
-            src: key_source,
-            dst: key_dst,
-        } = key_move
-        else {
-            return None;
-        };
-        let key_dst = usize::from(*key_dst);
-        if usize::from(*key_source) != index {
             return None;
         }
 
@@ -4503,7 +4477,13 @@ impl<'a> NativeCompiler<'a> {
         }
 
         let source_registers = [index, limit, sum];
-        let temporary_registers = [object_dst, key_dst, property_dst, add_dst, bit_or_dst];
+        let temporary_registers = [
+            Some(object_dst),
+            key_is_temporary.then_some(key_dst),
+            Some(property_dst),
+            Some(add_dst),
+            Some(bit_or_dst),
+        ];
         if source_registers
             .iter()
             .enumerate()
@@ -4511,12 +4491,12 @@ impl<'a> NativeCompiler<'a> {
             || temporary_registers
                 .iter()
                 .enumerate()
-                .any(|(position, register)| temporary_registers[..position].contains(register))
-            || source_registers.iter().any(|source| {
-                temporary_registers
-                    .iter()
-                    .any(|temporary| source == temporary)
-            })
+                .any(|(position, temporary)| {
+                    temporary.is_some_and(|register| {
+                        source_registers.contains(&register)
+                            || temporary_registers[..position].contains(temporary)
+                    })
+                })
         {
             return None;
         }
@@ -4538,7 +4518,7 @@ impl<'a> NativeCompiler<'a> {
             || kind_before(self.current_instruction, limit) != Some(RegisterKind::Numeric)
             || kind_before(self.current_instruction, sum) != Some(RegisterKind::Numeric)
             || kind_after(object_load_index, object_dst) != Some(RegisterKind::Boxed)
-            || kind_after(key_move_index, key_dst) != Some(RegisterKind::Numeric)
+            || kind_before(property_index, key_dst) != Some(RegisterKind::Numeric)
             || kind_after(property_index, property_dst) != Some(RegisterKind::Numeric)
             || kind_after(add_index, add_dst) != Some(RegisterKind::Numeric)
             || kind_after(zero_index, zero_dst) != Some(RegisterKind::Numeric)
@@ -4553,11 +4533,12 @@ impl<'a> NativeCompiler<'a> {
             .live_after
             .get(property_index)?
             .contains(&object_dst)
-            || self
-                .analysis
-                .live_after
-                .get(property_index)?
-                .contains(&key_dst)
+            || (key_is_temporary
+                && self
+                    .analysis
+                    .live_after
+                    .get(property_index)?
+                    .contains(&key_dst))
             || self
                 .analysis
                 .live_after
@@ -4584,12 +4565,7 @@ impl<'a> NativeCompiler<'a> {
         Some(IndexedWrappingSumFusion {
             object_load_index,
             object_pc: *object_pc,
-            key_move_index,
-            property_index,
             property_pc: *property_pc,
-            add_index,
-            zero_index,
-            bit_or_index,
             result_move_index,
             object_binding_index,
             property_ic_index: u32::from(*property_ic_index),
@@ -4623,10 +4599,7 @@ impl<'a> NativeCompiler<'a> {
         }
 
         let compare_index = self.current_instruction.checked_add(1)?;
-        let object_move_index = self.current_instruction.checked_add(3)?;
-        let key_move_index = self.current_instruction.checked_add(4)?;
-        let property_index = self.current_instruction.checked_add(5)?;
-        let strict_or_other_index = self.current_instruction.checked_add(6)?;
+        let object_setup_index = compare_index.checked_add(2)?;
 
         let (_, _, compare) = self.instructions.instructions.get(compare_index)?;
         let Instruction::JumpIfNotLessThan {
@@ -4642,12 +4615,14 @@ impl<'a> NativeCompiler<'a> {
             return None;
         }
 
-        let (_, _, object_move) = self.instructions.instructions.get(object_move_index)?;
-        let (property_object_dst, object_binding_index) = match object_move {
+        let (_, _, object_setup) = self.instructions.instructions.get(object_setup_index)?;
+        let (property_object_dst, object_binding_index, key_setup_index) = match object_setup {
             Instruction::Move {
                 src: object_source,
                 dst,
-            } if usize::from(*object_source) == object => (usize::from(*dst), None),
+            } if usize::from(*object_source) == object => {
+                (usize::from(*dst), None, object_setup_index.checked_add(1)?)
+            }
             Instruction::GetName { dst, binding_index } => {
                 let binding_index = u32::from(*binding_index);
                 let previous_index = self.current_instruction.checked_sub(1)?;
@@ -4671,23 +4646,19 @@ impl<'a> NativeCompiler<'a> {
                 {
                     return None;
                 }
-                (usize::from(*dst), Some(binding_index))
+                (
+                    usize::from(*dst),
+                    Some(binding_index),
+                    object_setup_index.checked_add(1)?,
+                )
             }
-            _ => return None,
+            _ => (object, None, object_setup_index),
         };
-
-        let (_, _, key_move) = self.instructions.instructions.get(key_move_index)?;
-        let Instruction::Move {
-            src: key_source,
-            dst: property_key_dst,
-        } = key_move
-        else {
-            return None;
-        };
-        let property_key_dst = usize::from(*property_key_dst);
-        if usize::from(*key_source) != index {
-            return None;
-        }
+        let object_is_temporary = key_setup_index != object_setup_index;
+        let (property_key_dst, property_index) =
+            self.optional_index_copy(key_setup_index, index)?;
+        let key_is_temporary = property_index != key_setup_index;
+        let strict_or_other_index = property_index.checked_add(1)?;
 
         let (property_pc, _, property) = self.instructions.instructions.get(property_index)?;
         let Instruction::GetPropertyByValue {
@@ -4808,17 +4779,15 @@ impl<'a> NativeCompiler<'a> {
 
         if object_binding_index.is_some() {
             let registers = [
-                object,
-                index,
-                length_dst,
-                property_object_dst,
-                property_key_dst,
+                Some(object),
+                Some(index),
+                Some(length_dst),
+                Some(property_object_dst),
+                key_is_temporary.then_some(property_key_dst),
             ];
-            if registers
-                .iter()
-                .enumerate()
-                .any(|(position, register)| registers[..position].contains(register))
-                || property_dst != object
+            if registers.iter().enumerate().any(|(position, register)| {
+                register.is_some() && registers[..position].contains(register)
+            }) || property_dst != object
                 || other != property_object_dst
                 || strict_eq_dst != length_dst
             {
@@ -4827,22 +4796,23 @@ impl<'a> NativeCompiler<'a> {
         } else {
             let source_registers = [object, index, other];
             let temporary_registers = [
-                length_dst,
-                property_object_dst,
-                property_key_dst,
-                property_dst,
+                Some(length_dst),
+                object_is_temporary.then_some(property_object_dst),
+                key_is_temporary.then_some(property_key_dst),
+                Some(property_dst),
             ];
-            if source_registers.iter().any(|source| {
-                temporary_registers
-                    .iter()
-                    .any(|temporary| source == temporary)
-            }) || temporary_registers
+            if temporary_registers
                 .iter()
                 .enumerate()
-                .any(|(position, register)| temporary_registers[..position].contains(register))
+                .any(|(position, temporary)| {
+                    temporary.is_some_and(|register| {
+                        source_registers.contains(&register)
+                            || temporary_registers[..position].contains(temporary)
+                    })
+                })
                 || (strict_eq_dst != length_dst
                     && (source_registers.contains(&strict_eq_dst)
-                        || temporary_registers.contains(&strict_eq_dst)))
+                        || temporary_registers.contains(&Some(strict_eq_dst))))
             {
                 return None;
             }
@@ -4870,8 +4840,8 @@ impl<'a> NativeCompiler<'a> {
             || kind_before(self.current_instruction, index) != Some(RegisterKind::Numeric)
             || !other_is_boxed
             || kind_after(self.current_instruction, length_dst) != Some(RegisterKind::Numeric)
-            || kind_after(object_move_index, property_object_dst) != Some(RegisterKind::Boxed)
-            || kind_after(key_move_index, property_key_dst) != Some(RegisterKind::Numeric)
+            || kind_before(property_index, property_object_dst) != Some(RegisterKind::Boxed)
+            || kind_before(property_index, property_key_dst) != Some(RegisterKind::Numeric)
             || kind_after(property_index, property_dst) != Some(RegisterKind::Boxed)
             || kind_after(strict_eq_index, strict_eq_dst) != Some(RegisterKind::Boolean)
         {
@@ -4883,16 +4853,18 @@ impl<'a> NativeCompiler<'a> {
             .live_after
             .get(compare_index)?
             .contains(&length_dst)
-            || self
-                .analysis
-                .live_after
-                .get(property_index)?
-                .contains(&property_object_dst)
-            || self
-                .analysis
-                .live_after
-                .get(property_index)?
-                .contains(&property_key_dst)
+            || (object_is_temporary
+                && self
+                    .analysis
+                    .live_after
+                    .get(property_index)?
+                    .contains(&property_object_dst))
+            || (key_is_temporary
+                && self
+                    .analysis
+                    .live_after
+                    .get(property_index)?
+                    .contains(&property_key_dst))
             || self
                 .analysis
                 .live_after
@@ -4915,9 +4887,7 @@ impl<'a> NativeCompiler<'a> {
 
         Some(IndexedScanStepFusion {
             compare_index,
-            object_move_index,
-            key_move_index,
-            property_index,
+            object_setup_index,
             property_pc: *property_pc,
             property_ic_index: u32::from(*property_ic_index),
             property_object_dst,
@@ -4927,7 +4897,6 @@ impl<'a> NativeCompiler<'a> {
             index,
             other,
             other_binding_index,
-            other_load_index,
         })
     }
 
@@ -6930,9 +6899,9 @@ extern "C" fn jit_indexed_scan_step_i32_guarded(
     }
 
     let Ok(start) = u32::try_from(index) else {
-        // The interpreter resumes at `GetPropertyByValue`, after the two Move
-        // bytecodes elided by this helper. Publish those exact operands only
-        // on the cold guard-failure path.
+        // The interpreter resumes at `GetPropertyByValue`. Publish the exact
+        // object and key operands, whether the bytecode copies them or reads
+        // them from the live registers.
         materialize_indexed_scan_property_operands(
             context,
             register,

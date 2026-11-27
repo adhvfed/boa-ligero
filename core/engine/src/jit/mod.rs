@@ -8414,7 +8414,7 @@ mod tests {
     #[test]
     fn context_owned_jit_bulk_integer_sum_deopts_before_observable_coercion() {
         let mut context = Context::default();
-        context.enable_jit();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
         let setup = crate::Script::parse(
             crate::Source::from_bytes(
                 "const mutableBulkValues = [1, 2, 3]; const mutableBulkLength = 3; function mutableBulkSum(runs) { let checksum = 0; for (let run = 0; run < runs; run++) { let sum = 0; for (let index = 0; index < mutableBulkLength; index++) { sum = (sum + mutableBulkValues[index]) | 0; } checksum = (checksum + sum) | 0; } return checksum; } let warm = 0; for (let warmup = 0; warmup < 80; warmup++) { warm = mutableBulkSum(10); } warm",
@@ -8425,6 +8425,9 @@ mod tests {
         .expect("parse setup");
         let result = setup.evaluate(&mut context).expect("evaluate setup");
         assert_eq!(result.as_i32(), Some(60));
+        let warm_storage = context.jit_diagnostic_snapshot().unwrap().native_storage;
+        assert!(warm_storage.dense_guard_hits > 0);
+        assert_eq!(warm_storage.dense_loads, warm_storage.dense_guard_hits * 3);
 
         let changed = crate::Script::parse(
             crate::Source::from_bytes(
@@ -8442,6 +8445,14 @@ mod tests {
         let stats = context.jit_stats().expect("JIT was enabled");
         assert!(stats.native_compilations >= 1, "stats: {stats:?}");
         assert!(stats.deopts >= 1, "stats: {stats:?}");
+        let diagnostics = context.jit_diagnostic_snapshot().unwrap();
+        assert!(diagnostics.native_storage.dense_guard_misses > warm_storage.dense_guard_misses);
+        assert!(
+            diagnostics
+                .exit_records
+                .iter()
+                .any(|exit| exit.reason == JitExitReason::DenseElement)
+        );
     }
 
     #[test]
@@ -8748,10 +8759,10 @@ mod tests {
     #[test]
     fn context_owned_jit_deopts_readonly_indexed_scan_after_shape_change() {
         let mut context = Context::default();
-        context.enable_jit();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
         let script = crate::Script::parse(
             crate::Source::from_bytes(
-                "const list = { length: 3 }; const first = {}; const needle = {}; const last = {}; Object.defineProperty(list, 0, { value: first, enumerable: true, configurable: true }); Object.defineProperty(list, 1, { value: needle, enumerable: true, configurable: true }); Object.defineProperty(list, 2, { value: last, enumerable: true, configurable: true }); function find(list, needle, runs) { let checksum = 0; for (let run = 0; run < runs; run++) { for (let index = 0; index < list.length; index++) { if (list[index] === needle) { checksum += index; break; } } } return checksum; } for (let warmup = 0; warmup < 80; warmup++) { find(list, needle, 10); } let getterCalls = 0; Object.defineProperty(list, 1, { get() { getterCalls += 1; return first; }, configurable: true }); find(list, needle, 10); getterCalls",
+                "const list = { length: 3 }; const first = {}; const needle = {}; const last = {}; Object.defineProperty(list, 0, { value: first, enumerable: true, configurable: true }); Object.defineProperty(list, 1, { value: needle, enumerable: true, configurable: true }); Object.defineProperty(list, 2, { value: last, enumerable: true, configurable: true }); function find(list, needle, runs) { let checksum = 0; for (let run = 0; run < runs; run++) { for (let index = 0; index < list.length; index++) { if (list[index] === needle) { checksum += index; break; } } } return checksum; } for (let warmup = 0; warmup < 80; warmup++) { find(list, needle, 10); } let getterCalls = 0; Object.defineProperty(list, 1, { get() { if (this !== list) throw new Error('incorrect receiver'); getterCalls += 1; return first; }, configurable: true }); Object.defineProperty(list, 2, { value: needle }); find(list, needle, 10) * 100 + getterCalls",
             ),
             None,
             &mut context,
@@ -8759,12 +8770,22 @@ mod tests {
         .expect("parse");
 
         let result = script.evaluate(&mut context).expect("evaluate");
-        assert_eq!(result.as_i32(), Some(10));
+        assert_eq!(result.as_i32(), Some(2010));
 
         let stats = context.jit_stats().expect("JIT was enabled");
         assert!(stats.native_compilations >= 1, "stats: {stats:?}");
         assert!(stats.native_entries >= 1, "stats: {stats:?}");
         assert!(stats.deopts >= 1, "stats: {stats:?}");
+        let diagnostics = context.jit_diagnostic_snapshot().unwrap();
+        assert!(
+            diagnostics.native_storage.dense_loads > diagnostics.native_storage.dense_guard_hits
+        );
+        assert!(
+            diagnostics
+                .exit_records
+                .iter()
+                .any(|exit| exit.reason == JitExitReason::DenseElement)
+        );
     }
 
     #[test]
