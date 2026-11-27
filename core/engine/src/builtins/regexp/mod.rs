@@ -11,7 +11,7 @@
 
 use crate::{
     Context, JsArgs, JsData, JsResult, JsStr, JsString,
-    builtins::{BuiltInObject, array::Array, string},
+    builtins::{BuiltInObject, array::Array, number::Number, string},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
@@ -1247,39 +1247,57 @@ impl RegExp {
         input: &JsString,
         context: &mut Context,
     ) -> JsResult<Option<JsObject>> {
-        let rx = this.borrow().data().clone();
+        let (matcher, flags, numeric_last_index) = {
+            let object = this.borrow();
+            let template = context.intrinsics().templates().regexp().shape();
+            // The standard RegExp template stores writable lastIndex in slot 0.
+            let last_index = (object.shape().to_addr_usize() == template.to_addr_usize())
+                .then(|| object.properties().storage[0].as_number())
+                .flatten();
+            (
+                Rc::clone(&object.data().matcher),
+                object.data().flags,
+                last_index,
+            )
+        };
         let this = this.upcast();
 
         // 1. Let length be the length of S.
         let length = input.len() as u64;
 
         // 2. Let lastIndex be ℝ(? ToLength(? Get(R, "lastIndex"))).
-        let mut last_index = this
-            .get(js_string!("lastIndex"), context)?
-            .to_length(context)?;
-
-        // 3. Let flags be R.[[OriginalFlags]].
-        let flags = &rx.original_flags;
+        let mut last_index = if let Some(index) = numeric_last_index {
+            (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
+        } else {
+            this.get(js_string!("lastIndex"), context)?
+                .to_length(context)?
+        };
+        let set_last_index = |index, context: &mut Context| -> JsResult<()> {
+            // A number needs no user coercion, so the checked shape is still current.
+            if numeric_last_index.is_some() {
+                this.borrow_mut().properties_mut().storage[0] = JsValue::new(index);
+            } else {
+                this.set(js_string!("lastIndex"), index, true, context)?;
+            }
+            Ok(())
+        };
 
         // 4. If flags contains "g", let global be true; else let global be false.
-        let global = flags.contains(b'g');
+        let global = flags.contains(RegExpFlags::GLOBAL);
 
         // 5. If flags contains "y", let sticky be true; else let sticky be false.
-        let sticky = flags.contains(b'y');
+        let sticky = flags.contains(RegExpFlags::STICKY);
 
         // 6. If flags contains "d", let hasIndices be true; else let hasIndices be false.
-        let has_indices = flags.contains(b'd');
+        let has_indices = flags.contains(RegExpFlags::HAS_INDICES);
 
         // 7. If global is false and sticky is false, set lastIndex to 0.
         if !global && !sticky {
             last_index = 0;
         }
 
-        // 8. Let matcher be R.[[RegExpMatcher]].
-        let matcher = &rx.matcher;
-
         // 9. If flags contains "u" or flags contains "v", let fullUnicode be true; else let fullUnicode be false.
-        let full_unicode = flags.contains(b'u') || flags.contains(b'v');
+        let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
 
         // NOTE: The following steps are take care of by regress:
         //
@@ -1293,7 +1311,7 @@ impl RegExp {
             // i. If global is true or sticky is true, then
             if global || sticky {
                 // 1. Perform ? Set(R, "lastIndex", +0𝔽, true).
-                this.set(js_string!("lastIndex"), 0, true, context)?;
+                set_last_index(0, context)?;
             }
 
             // ii. Return null.
@@ -1305,9 +1323,9 @@ impl RegExp {
         let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
         let r = if sticky {
-            haystack.find_at(matcher, start)
+            haystack.find_at(&matcher, start)
         } else {
-            haystack.find_from(matcher, start).next()
+            haystack.find_from(&matcher, start).next()
         };
 
         let Some(match_value) = r else {
@@ -1318,7 +1336,7 @@ impl RegExp {
             //       13.a.i. If global is true or sticky is true, then
             if global || sticky {
                 // 1. Perform ? Set(R, "lastIndex", +0𝔽, true).
-                this.set(js_string!("lastIndex"), 0, true, context)?;
+                set_last_index(0, context)?;
             }
 
             // NOTE: Merged  and  steps:
@@ -1343,7 +1361,7 @@ impl RegExp {
         // 16. If global is true or sticky is true, then
         if global || sticky {
             // a. Perform ? Set(R, "lastIndex", 𝔽(e), true).
-            this.set(js_string!("lastIndex"), e, true, context)?;
+            set_last_index(e, context)?;
         }
 
         // 17. Let n be the number of elements in r's captures List.

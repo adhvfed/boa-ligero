@@ -241,6 +241,30 @@ fn exec_result_has_dense_elements_and_standard_properties() {
 }
 
 #[test]
+fn exec_coerces_last_index_and_respects_read_only_descriptors() {
+    run_test_actions([
+        TestAction::run("var re = /a/g; re.lastIndex = 1.5;"),
+        TestAction::assert("re.exec('ba').index === 1 && re.lastIndex === 2"),
+        TestAction::run("re.lastIndex = Infinity;"),
+        TestAction::assert("re.exec('ba') === null && re.lastIndex === 0"),
+        TestAction::run("re.lastIndex = NaN;"),
+        TestAction::assert("re.exec('a').index === 0 && re.lastIndex === 1"),
+        TestAction::run(indoc! {r#"
+            var reads = 0;
+            re.lastIndex = { valueOf() { ++reads; return 1; } };
+        "#}),
+        TestAction::assert("re.exec('ba').index === 1 && re.lastIndex === 2 && reads === 1"),
+        TestAction::run("Object.defineProperty(re, 'lastIndex', { writable: false });"),
+        TestAction::assert(indoc! {r#"
+            (() => {
+                try { re.exec('baa'); } catch (error) { return error instanceof TypeError; }
+                return false;
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),
