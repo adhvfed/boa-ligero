@@ -19,6 +19,19 @@ use crate::{
 mod write;
 use write::WriteTransition;
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+mod native;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) use native::{NativeOwnCache, NativeOwnSlot};
+
 #[cfg(test)]
 mod tests;
 
@@ -185,6 +198,14 @@ pub(crate) struct InlineCache {
     /// The last observed named-property addition at this site.
     transition: GcRefCell<Option<Box<WriteTransition>>>,
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    native_own: std::cell::RefCell<std::rc::Weak<NativeOwnCache>>,
+
     /// Whether this access site has seen too many shapes and should no longer be cached.
     #[unsafe_ignore_trace]
     pub(crate) megamorphic: Cell<bool>,
@@ -211,6 +232,12 @@ impl InlineCache {
             name,
             entries: GcRefCell::new(ArrayVec::new()),
             transition: GcRefCell::new(None),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            native_own: std::cell::RefCell::default(),
             megamorphic: Cell::new(false),
         }
     }
@@ -251,6 +278,18 @@ impl InlineCache {
             // Polymorphic cache is full, transition to megamorphic.
             self.megamorphic.set(true);
             entries.clear();
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        if let Some(native) = self.native_own.borrow().upgrade() {
+            if self.megamorphic.get() {
+                native.clear();
+            } else {
+                native.observe(shape, slot);
+            }
         }
     }
 

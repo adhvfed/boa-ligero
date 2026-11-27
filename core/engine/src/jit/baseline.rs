@@ -23,6 +23,8 @@ mod linear;
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod primitive;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+mod property;
 
 pub(super) type Entry = extern "C" fn(*mut Context, u32, *mut JsValue) -> u64;
 
@@ -36,7 +38,6 @@ struct Operation {
 
 pub(super) struct Plan {
     operations: Vec<Operation>,
-    register_count: u32,
     pub(super) profile: NativeStaticProfile,
 }
 
@@ -135,7 +136,6 @@ impl Plan {
         }
         Ok(Self {
             operations,
-            register_count: code.register_count,
             profile,
         })
     }
@@ -143,6 +143,7 @@ impl Plan {
     pub(super) fn compile(
         &self,
         backend: &mut JitBackend,
+        code: &CodeBlock,
         budgeted: bool,
     ) -> Result<(Entry, usize), JitModuleFailureStage> {
         let ptr = backend.module.target_config().pointer_type();
@@ -183,7 +184,7 @@ impl Plan {
         let (ctx, start_pc, registers) = (parameters[0], parameters[1], parameters[2]);
         let inline = !budgeted
             && !cfg!(feature = "trace")
-            && i32::try_from(u64::from(self.register_count) * size_of::<JsValue>() as u64).is_ok()
+            && i32::try_from(u64::from(code.register_count) * size_of::<JsValue>() as u64).is_ok()
             && cfg!(all(
                 target_pointer_width = "64",
                 not(feature = "jsvalue-enum")
@@ -213,6 +214,10 @@ impl Plan {
         };
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let primitive_store = primitive::store_signature(&mut builder, &*backend.module, ptr);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let property_copy = property::copy_signature(&mut builder, &*backend.module);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let mut property_caches = Vec::new();
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
@@ -271,6 +276,24 @@ impl Plan {
                 let target = operation.targets.first().map(|pc| blocks[pc]);
                 primitive.emit(&mut builder, registers, slow, next, target, primitive_store);
                 builder.switch_to_block(slow);
+            }
+
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
+                && let Some(access) = property::Access::from_instruction(&operation.instruction)
+                && let Some(&next) = blocks.get(&operation.next)
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let miss = builder.create_block();
+                property_caches.push(access.emit(
+                    &mut builder,
+                    code,
+                    property_copy,
+                    registers,
+                    miss,
+                    next,
+                ));
+                builder.switch_to_block(miss);
             }
 
             if let Some(linear) = &linear
@@ -391,6 +414,8 @@ impl Plan {
         // SAFETY: the artifact has the signature declared above. The backend
         // owns the executable allocation until all nested calls have returned.
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        backend.property_caches.extend(property_caches);
         Ok((entry, code_bytes))
     }
 }

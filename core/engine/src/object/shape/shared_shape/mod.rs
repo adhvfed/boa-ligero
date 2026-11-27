@@ -109,11 +109,19 @@ struct Inner {
 
 /// Represents a shared object shape.
 #[derive(Debug, Trace, Finalize, Clone)]
+#[repr(transparent)]
 pub struct SharedShape {
     inner: Gc<Inner>,
 }
 
 impl SharedShape {
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
+
     fn property_table(&self) -> &PropertyTable {
         &self.inner.property_table
     }

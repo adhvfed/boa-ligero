@@ -152,6 +152,7 @@ impl Clone for GcErased {
 }
 
 /// A garbage-collected pointer type over an immutable value.
+#[repr(transparent)]
 pub struct Gc<T: Trace + ?Sized + 'static> {
     pub(crate) inner_ptr: NonNull<GcBox<T>>,
     pub(crate) marker: PhantomData<Rc<T>>,

@@ -613,7 +613,7 @@ impl PropertyMap {
         Self {
             indexed_properties,
             shape,
-            storage: Vec::default(),
+            storage: ObjectStorage::default(),
         }
     }
 
@@ -624,7 +624,7 @@ impl PropertyMap {
         Self {
             indexed_properties: IndexedProperties::default(),
             shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
-            storage: Vec::default(),
+            storage: ObjectStorage::default(),
         }
     }
 
@@ -639,7 +639,7 @@ impl PropertyMap {
         Self {
             indexed_properties: IndexedProperties::default(),
             shape: shape.into(),
-            storage: Vec::default(),
+            storage: ObjectStorage::default(),
         }
     }
 

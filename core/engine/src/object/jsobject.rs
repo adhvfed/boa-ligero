@@ -96,10 +96,28 @@ impl<T: NativeObject> Clone for JsObject<T> {
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
 #[derive(Trace, Finalize)]
+#[repr(C)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
     #[unsafe_ignore_trace]
     vtable: &'static InternalObjectMethods,
     object: GcRefCell<Object<T>>,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl JsObject {
+    const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
+        + std::mem::offset_of!(ErasedVTableObject, object);
+    pub(crate) const JIT_VTABLE_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
+        + std::mem::offset_of!(ErasedVTableObject, vtable);
+    pub(crate) const JIT_BORROW_OFFSET: usize =
+        Self::JIT_CELL_OFFSET + GcRefCell::<ErasedObject>::BORROW_OFFSET;
+    pub(crate) const JIT_PROPERTIES_OFFSET: usize = Self::JIT_CELL_OFFSET
+        + GcRefCell::<ErasedObject>::VALUE_OFFSET
+        + std::mem::offset_of!(ErasedObject, properties);
 }
 
 impl JsObject {

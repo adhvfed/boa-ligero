@@ -57,15 +57,44 @@ pub(crate) struct ChangeTransition<T> {
 
 /// The internal representation of [`Shape`].
 #[derive(Debug, Trace, Finalize, Clone)]
+#[repr(C, u8)]
 enum Inner {
-    Unique(UniqueShape),
-    Shared(SharedShape),
+    Unique(UniqueShape) = 0,
+    Shared(SharedShape) = 1,
 }
 
 /// Represents the shape of an object.
 #[derive(Debug, Trace, Finalize, Clone)]
+#[repr(transparent)]
 pub struct Shape {
     inner: Inner,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl Shape {
+    pub(crate) const JIT_SHARED_TAG: i64 = 1;
+    pub(crate) const JIT_SHARED_POINTER_OFFSET: usize = {
+        #[repr(C)]
+        struct TaggedShared {
+            tag: u8,
+            shape: SharedShape,
+        }
+
+        assert!(align_of::<TaggedShared>() == align_of::<Inner>());
+        std::mem::offset_of!(TaggedShared, shape)
+    };
+
+    pub(crate) const fn as_shared(&self) -> Option<&SharedShape> {
+        if let Inner::Shared(shape) = &self.inner {
+            Some(shape)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for Shape {

@@ -54,6 +54,12 @@ mod call_frame;
 mod code_block;
 mod completion_record;
 mod inline_cache;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) use inline_cache::{NativeOwnCache, NativeOwnSlot};
 mod pure_reader;
 mod runtime_limits;
 

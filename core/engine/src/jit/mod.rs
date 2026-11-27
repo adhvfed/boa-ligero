@@ -1563,6 +1563,10 @@ pub struct JitBackend {
     /// because a backend is not shared across threads or realms. Budgeted and
     /// unbudgeted entries are distinct so the latter keep their fast path.
     cache: FxHashMap<JitCacheKey, FunctionEntryState>,
+    /// Roots the named slots embedded in compiled artifacts until their
+    /// executable allocations are released, including when code is cloned.
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    property_caches: Vec<std::rc::Rc<crate::vm::NativeOwnCache>>,
     /// Bounded per-key loop hotness and terminal admission state. No generated
     /// loop entry can be invoked until the following scheduler slice.
     loop_regions: FxHashMap<JitCacheKey, LoopRegionState>,
@@ -1700,6 +1704,8 @@ impl JitBackend {
             module: ManuallyDrop::new(JITModule::new(builder)),
             next_fn_id: 0,
             cache: FxHashMap::default(),
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            property_caches: Vec::new(),
             loop_regions: FxHashMap::default(),
             loop_cache: FxHashMap::default(),
             loop_plans: FxHashMap::default(),
@@ -3544,7 +3550,7 @@ impl JitBackend {
         let Ok(plan) = baseline::Plan::new(code) else {
             return FunctionCompileResult::Rejected;
         };
-        match plan.compile(self, budgeted) {
+        match plan.compile(self, code, budgeted) {
             Ok((entry, code_bytes)) => FunctionCompileResult::Compiled {
                 entry: CompiledEntry::Boxed(entry),
                 native: true,
