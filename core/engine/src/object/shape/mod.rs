@@ -132,19 +132,18 @@ impl Shape {
         None
     }
 
-    /// Create an insert property transitions returning the new transitioned [`Shape`].
-    ///
-    /// NOTE: This assumes that there is no property with the given key!
-    pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+    /// Add a property to this shape. The key must be absent from the layout.
+    pub(crate) fn insert_property_transition(&mut self, key: TransitionKey) {
         match &self.inner {
             Inner::Shared(shape) => {
                 let shape = shape.insert_property_transition(key);
-                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique().into();
-                }
-                shape.into()
+                self.inner = if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                    Inner::Unique(shape.to_unique())
+                } else {
+                    Inner::Shared(shape)
+                };
             }
-            Inner::Unique(shape) => shape.insert_property_transition(key).into(),
+            Inner::Unique(shape) => shape.insert_property_transition(key),
         }
     }
 

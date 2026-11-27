@@ -784,7 +784,7 @@ impl PropertyMap {
             property_key: key.clone(),
             attributes,
         };
-        self.shape = self.shape.insert_property_transition(transition_key);
+        self.shape.insert_property_transition(transition_key);
 
         // Make Sure that if we are inserting, it has the correct slot index.
         debug_assert_eq!(
@@ -1351,6 +1351,23 @@ mod tests {
             .enumerable(true)
             .configurable(true)
             .build()
+    }
+
+    #[test]
+    fn unique_shape_growth_keeps_slots_and_advances_the_layout_version() {
+        let mut properties = PropertyMap::default();
+        let first = crate::js_string!("first").into();
+        let second = crate::js_string!("second").into();
+        assert!(!properties.insert(&first, readonly(1)));
+        let shape_address = properties.shape.to_addr_usize();
+        let first_slot = properties.shape.lookup(&first);
+        let version = properties.shape.layout_version();
+
+        assert!(!properties.insert(&second, readonly(2)));
+        assert_eq!(properties.shape.to_addr_usize(), shape_address);
+        assert_eq!(properties.shape.layout_version(), version + 1);
+        assert_eq!(properties.shape.lookup(&first), first_slot);
+        assert_eq!(properties.get(&second).unwrap().value(), Some(&2.into()));
     }
 
     #[test]

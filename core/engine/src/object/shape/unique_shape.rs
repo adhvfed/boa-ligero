@@ -91,11 +91,10 @@ impl UniqueShape {
     }
 
     /// Inserts a new property into the [`UniqueShape`].
-    pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+    pub(super) fn insert_property_transition(&self, key: TransitionKey) {
         let mut property_table = self.property_table().borrow_mut();
         property_table.insert(key.property_key, key.attributes);
         self.bump_layout_version();
-        self.clone()
     }
 
     /// Remove a property from the [`UniqueShape`].
