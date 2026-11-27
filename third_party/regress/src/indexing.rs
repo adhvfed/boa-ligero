@@ -203,20 +203,61 @@ fn find_decoded_codepoint<Input: InputIndexer>(
 fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
     let (blocks, tail) = haystack.as_chunks::<8>();
     for (index, block) in blocks.iter().enumerate() {
-        // Check the whole block so the compiler can vectorize the comparison.
-        if block
-            .iter()
-            .fold(false, |found, &unit| found | (unit == needle))
-        {
-            return block
-                .iter()
-                .position(|&unit| unit == needle)
-                .map(|lane| index * 8 + lane);
+        if let Some(lane) = find_u16_lane(block, needle) {
+            return Some(index * 8 + lane);
         }
     }
     tail.iter()
         .position(|&unit| unit == needle)
         .map(|lane| blocks.len() * 8 + lane)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    not(feature = "prohibit-unsafe")
+))]
+#[inline]
+fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
+    use core::arch::aarch64::{
+        vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vreinterpret_u64_u8, vshrn_n_u16,
+    };
+
+    // SAFETY: This build enables NEON and the array contains eight initialized code units.
+    let mask = unsafe {
+        let units = vld1q_u16(block.as_ptr());
+        let equal = vceqq_u16(units, vdupq_n_u16(needle));
+        // Each matching lane contributes one low-to-high byte in the packed mask.
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(equal)))
+    };
+    if mask == 0 {
+        return None;
+    }
+    Some(mask.trailing_zeros() as usize / 8)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))
+))]
+#[inline]
+fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
+    // Check the whole block so the compiler can vectorize the comparison.
+    if block
+        .iter()
+        .fold(false, |found, &unit| found | (unit == needle))
+    {
+        block.iter().position(|&unit| unit == needle)
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "utf16")]

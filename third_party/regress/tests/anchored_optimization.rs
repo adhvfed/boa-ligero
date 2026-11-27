@@ -2,6 +2,22 @@ use regress::Regex;
 
 #[cfg(feature = "utf16")]
 #[test]
+fn wide_literal_search_returns_the_first_matching_lane() {
+    let regex = Regex::new("Ω").unwrap();
+    let needle = 0x03a9;
+    for lane in 0..19 {
+        let mut input = [0u16; 20];
+        input[lane] = needle;
+        input[lane + 1] = needle;
+        assert_eq!(
+            regex.find_ranges_from_ucs2(&input, 0).next(),
+            Some(lane..lane + 1)
+        );
+    }
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn plain_literal_search_respects_anchors_and_codepoint_boundaries() {
     let literal = Regex::with_flags("éà", "u").unwrap();
     let latin1 = [0xe9, 0xe9, 0xe0, 0xe9, 0xe0];
