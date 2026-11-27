@@ -12,7 +12,7 @@ use crate::indexing::{AsciiInput, ElementType, InputIndexer, Utf8Input};
 use crate::insn::StartPredicate;
 use crate::insn::{CompiledRegex, Insn, LoopFields};
 #[cfg(feature = "utf16")]
-use crate::insn::{PlainLiteral, StartChar};
+use crate::insn::{PlainLiteral, StartAnchor, StartChar};
 use crate::matchers;
 use crate::matchers::CharProperties;
 #[cfg(feature = "utf16")]
@@ -442,20 +442,37 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> bool {
         let end = input.right_end();
         if Dir::FORWARD && Input::FIXED_WIDTH {
-            // Each position in the suffix is a character boundary. Scanning it
-            // backwards determines all possible starts for this input.
-            if self.end_anchored_loop.0 != ip {
-                let starts =
-                    Self::with_scm_loop_impl(self.re, input, end, min, max, Backward::new(), ip);
-                self.end_anchored_loop = (ip, starts);
-            }
             return self
-                .end_anchored_loop
-                .1
-                .is_some_and(|(latest, earliest)| earliest <= pos && pos <= latest);
+                .fixed_width_end_starts(input, ip, min, max)
+                .is_some_and(|(earliest, latest)| earliest <= pos && pos <= latest);
         }
         Self::with_scm_loop_impl(self.re, input, pos, min, max, dir, ip)
             .is_some_and(|(minimum, maximum)| if Dir::FORWARD { maximum } else { minimum } == end)
+    }
+
+    fn fixed_width_end_starts(
+        &mut self,
+        input: &Input,
+        ip: IP,
+        min: usize,
+        max: usize,
+    ) -> Option<(Input::Position, Input::Position)> {
+        // In fixed-width input, scanning the suffix backwards determines
+        // the inclusive range of possible starts.
+        if self.end_anchored_loop.0 != ip {
+            let starts = Self::with_scm_loop_impl(
+                self.re,
+                input,
+                input.right_end(),
+                min,
+                max,
+                Backward::new(),
+                ip,
+            )
+            .map(|(latest, earliest)| (earliest, latest));
+            self.end_anchored_loop = (ip, starts);
+        }
+        self.end_anchored_loop.1
     }
 
     // Given that ip points at a loop whose body matches exactly one character, run
@@ -1340,6 +1357,31 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     }
 
     #[cfg(feature = "utf16")]
+    fn first_anchored_start(
+        &mut self,
+        pos: Input::Position,
+        anchors: &[StartAnchor],
+    ) -> Option<Input::Position> {
+        let input = self.input;
+        anchors
+            .iter()
+            .filter_map(|anchor| match *anchor {
+                StartAnchor::AbsoluteStart => (pos == input.left_end()).then_some(pos),
+                StartAnchor::EndLoop {
+                    ip,
+                    min_iters,
+                    max_iters,
+                } => {
+                    let (earliest, latest) = self
+                        .matcher
+                        .fixed_width_end_starts(&input, ip, min_iters, max_iters)?;
+                    (pos <= latest).then_some(pos.max(earliest))
+                }
+            })
+            .min()
+    }
+
+    #[cfg(feature = "utf16")]
     fn contains_required_literal(&self, pos: Input::Position) -> bool {
         self.matcher
             .re
@@ -1420,10 +1462,25 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
                 Some(StartChar::Literal { literal, consumed }) => {
                     self.next_match_with_literal_prefix(pos, next_start, literal, *consumed)
                 }
-                None if self.contains_required_literal(pos) => {
-                    self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
+                Some(StartChar::Anchors(anchors)) if Input::FIXED_WIDTH => {
+                    let first = self.first_anchored_start(pos, anchors)?;
+                    self.next_match_with_prefix_search(
+                        first,
+                        next_start,
+                        &bytesearch::EmptyString {},
+                    )
                 }
-                None => None,
+                Some(StartChar::Anchors(_)) | None => {
+                    if self.contains_required_literal(pos) {
+                        self.next_match_with_prefix_search(
+                            pos,
+                            next_start,
+                            &bytesearch::EmptyString {},
+                        )
+                    } else {
+                        None
+                    }
+                }
             };
         }
 

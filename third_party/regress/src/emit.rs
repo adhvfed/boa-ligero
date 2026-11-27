@@ -403,6 +403,9 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     };
     emitter.emit_node(&n.node);
     let mut result = emitter.result;
+    if !n.flags.no_opt {
+        fold_end_anchored_char_loops(&mut result.insns);
+    }
     #[cfg(feature = "utf16")]
     {
         result.plain_literal = crate::insn::PlainLiteral::from_insns(&result.insns);
@@ -431,7 +434,6 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     }
     if !n.flags.no_opt {
         fold_char_pairs(&mut result.insns);
-        fold_end_anchored_char_loops(&mut result.insns);
     }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize

@@ -211,6 +211,18 @@ pub(crate) enum StartChar {
         literal: Box<PlainLiteral>,
         consumed: usize,
     },
+    Anchors(Box<[StartAnchor]>),
+}
+
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StartAnchor {
+    AbsoluteStart,
+    EndLoop {
+        ip: usize,
+        min_iters: usize,
+        max_iters: usize,
+    },
 }
 
 /// A program consisting of a nonempty literal and an optional absolute start anchor.
@@ -321,10 +333,53 @@ impl StartChar {
                 Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
                     ip = *continuation as usize;
                 }
+                Insn::Alt { .. } | Insn::EndAnchoredCharLoop { .. } => {
+                    return Self::from_anchored_branches(insns, ip);
+                }
                 _ => return Self::from_single_insn(insn),
             }
         }
         None
+    }
+
+    fn from_anchored_branches(insns: &[Insn], first: usize) -> Option<Self> {
+        let mut pending = vec![first];
+        let mut anchors = Vec::new();
+        while let Some(mut ip) = pending.pop() {
+            let anchor = loop {
+                match insns.get(ip)? {
+                    Insn::StartOfLine { multiline: false } => break StartAnchor::AbsoluteStart,
+                    &Insn::EndAnchoredCharLoop {
+                        min_iters,
+                        max_iters,
+                    } => {
+                        break StartAnchor::EndLoop {
+                            ip,
+                            min_iters,
+                            max_iters,
+                        };
+                    }
+                    &Insn::Alt { secondary } => {
+                        pending.push(secondary as usize);
+                        ip += 1;
+                    }
+                    Insn::BeginCaptureGroup(_)
+                    | Insn::EndCaptureGroup(_)
+                    | Insn::StartOfLine { multiline: true }
+                    | Insn::EndOfLine { .. }
+                    | Insn::WordBoundary { .. }
+                    | Insn::WordBoundaryUnicodeICase { .. } => ip += 1,
+                    Insn::Lookahead { continuation, .. }
+                    | Insn::Lookbehind { continuation, .. } => ip = *continuation as usize,
+                    _ => return None,
+                }
+            };
+            anchors.push(anchor);
+        }
+        anchors
+            .iter()
+            .any(|anchor| matches!(anchor, StartAnchor::EndLoop { .. }))
+            .then(|| Self::Anchors(anchors.into_boxed_slice()))
     }
 
     fn from_single_insn(insn: &Insn) -> Option<Self> {

@@ -60,6 +60,18 @@ fn end_anchored_character_loop_respects_both_repeat_limits() {
 
 #[cfg(feature = "utf16")]
 #[test]
+fn anchored_branches_preserve_captures_and_leftmost_priority() {
+    let regex = Regex::new(r"^(x)|([ab]{2,4}$)").unwrap();
+    let matches = regex.find_from_latin1(b"xlongabbab", 0).collect::<Vec<_>>();
+    assert_eq!(matches[0].range, 0..1);
+    assert_eq!(matches[0].captures, [Some(0..1), None]);
+    assert_eq!(matches[1].range, 6..10);
+    assert_eq!(matches[1].captures, [None, Some(6..10)]);
+    assert_eq!(matches.len(), 2);
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn wide_literal_search_returns_the_first_matching_lane() {
     let regex = Regex::new("Ω").unwrap();
     let needle = 0x03a9;
