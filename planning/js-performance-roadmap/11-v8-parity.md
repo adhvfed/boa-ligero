@@ -1,0 +1,133 @@
+# 11 — Toward V8 on real programs
+
+The goal is Boa with its JIT at V8's speed on the V8 benchmark suite
+(`benches/scripts/v8-benches`: crypto, deltablue, earley-boyer, navier-stokes,
+raytrace, regexp, richards, splay). These are whole programs, so they measure
+property access, calls, allocation and regular expressions together. The
+microbenchmarks in `benches/scripts/microbench` are not a target: Boa
+recognises several of their loops and computes the result without running
+them, so they measure that recognition and nothing else.
+
+## The scorecard
+
+```sh
+cargo build --release -p boa_benches --bin bench-compare-runner
+node tools/bench-compare/v8-suite.mjs --rounds 3
+```
+
+`v8-suite.mjs` runs each benchmark on Boa's interpreter, Boa's JIT, V8
+without its JIT (`node --jitless`) and full V8, and prints the median score
+and the geometric means. Each stage below has a target on that output. A
+stage is done when the target holds on a quiet machine, test262 has no new
+failures with the JIT on and off, and the JIT's differential tests pass.
+
+## Where the time goes
+
+Profile of Boa's interpreter (`release-dbg` runner, macOS `sample`):
+
+| Cost | Richards | DeltaBlue | Functions |
+|---|---|---|---|
+| Property reads through the inline cache | ~25% | ~15% | `InlineCache::get`, `try_ic_read_no_getter`, `handle_get_property_by_name` |
+| Calls and returns | ~20% | ~25% | `push_frame`, `handle_return`, `function_call`, `handle_call`, `handle_this` |
+| Instruction dispatch | 15% | 12% | `run_interpreter` |
+| Thread-local lookups | 3% | 4% | `_tlv_get_addr`, spread over pointer copies and drops |
+
+On earley-boyer, property writes without a cache (`ordinary_set`, 6%),
+objects held as hash maps (`hashbrown`) and `malloc` add about 15%. The
+regexp benchmark is 47 times slower than V8 without its JIT, against about 9
+times for the others.
+
+The JIT compiles a function only when it can lower every instruction itself,
+and a loop only when every instruction in it is on a short list. Common
+instructions (`x--`, `a.b`, `true`, `null`, calls) are not on it, so on six
+of the eight benchmarks the JIT never runs native code. Where it does
+(Richards, 2.1 million native entries), native code calls the same property
+and call helpers as the interpreter and runs no faster.
+
+So a JIT that covers every instruction but calls the interpreter's helpers
+removes only dispatch, about 15%. The large factors come from native code
+that does the common case itself: a shape check and a slot load for a
+property read, a lean frame for a call, and numbers kept unboxed in machine
+registers.
+
+## Stages
+
+Ratios are geometric means from `v8-suite.mjs`, written as how many times
+faster V8 is. The starting point, Boa `82cb93ff` against Node 26.13 on an
+M4 MacBook Air:
+
+| benchmark | boa | boa-jit | v8-jitless | v8 |
+|---|---:|---:|---:|---:|
+| crypto | 385 | 438 | 2,252 | 79,333 |
+| deltablue | 340 | 331 | 2,490 | 176,753 |
+| earley-boyer | 823 | 809 | 10,830 | 125,450 |
+| navier-stokes | 1,158 | 1,121 | 3,493 | 68,492 |
+| raytrace | 737 | 391 | 7,187 | 124,466 |
+| regexp | 106 | 110 | 5,102 | 20,841 |
+| richards | 422 | 416 | 2,408 | 65,697 |
+| splay | 1,365 | 1,327 | 11,645 | 68,868 |
+
+`v8-jitless / boa` is 8.9, `v8-jitless / boa-jit` 9.6 and `v8 / boa-jit`
+161. The JIT is slower than the interpreter on raytrace.
+
+1. **Shared fast paths in the runtime.** The interpreter and every JIT helper
+   use these, and Ligero runs the interpreter.
+   - The inline cache hit for a property read: a shape compare and a slot
+     load, with no hashing or generic lookup.
+   - An inline cache for property writes, including adding a property along
+     a known shape transition.
+   - Calls: frame push and return without per-call allocation, `this`
+     binding without a generic path.
+   - No thread-local access on the hot path.
+
+   Target: `v8-jitless / boa` at or below 5.
+
+2. **A JIT that compiles every hot function.** Each instruction the native
+   lowering does not handle becomes a call to its interpreter handler in
+   place, with native control flow around it: jumps and loops stay in native
+   code. Calls run the callee to completion through a helper, natively when
+   the callee is compiled. Values the native code holds in machine registers
+   are written back to the VM registers before such a call.
+
+   Target: no benchmark with zero native entries, `boa-jit / boa` at or
+   above 1.3.
+
+3. **Native fast paths in JIT code.** Property reads and writes by name check
+   the shape recorded by the inline cache inline and load or store the slot
+   directly. Native code calls compiled callees directly with a lean frame.
+   Integer and double arithmetic stays unboxed behind type checks.
+   A failed check leaves native code at that exact instruction and resumes
+   the interpreter.
+
+   Target: `v8-jitless / boa-jit` at or below 1.0.
+
+4. **An optimizing tier.** For the hottest functions: type feedback from the
+   inline caches, inlining of small callees, values kept in registers across
+   a function, removal of repeated checks, and on-stack replacement for hot
+   loops. Leaving optimized code rebuilds interpreter frames, including the
+   frames of inlined callees.
+
+   Target: `v8 / boa-jit` at or below 10.
+
+5. **The rest of the distance.** Escape analysis, hoisting of loop-invariant
+   loads, removal of array bounds checks, a young-generation garbage
+   collector, and a faster regular expression engine.
+
+   Target: `v8 / boa-jit` at or below 2.
+
+The regular expression work is independent of the JIT and can run beside
+any stage. Its target is regexp at or above the V8-without-JIT score.
+
+## Rules for every stage
+
+- Correctness first. A wrong result from native code is worse than a slow
+  one. Every new native path needs a differential test against the
+  interpreter, including the cases its checks send back (`-0`, `NaN`, int32
+  overflow, a changed shape, a getter, a proxy).
+- test262 runs with the JIT forced on (`boa_tester run --jit`) and off,
+  compared with the baseline. No new failures.
+- No benchmark-specific shortcuts: no matching of benchmark source, function
+  names or loop shapes taken from these programs.
+- Builds use at most 4 parallel jobs (`-j 4` or `CARGO_BUILD_JOBS=4`) and the
+  `release-fast` profile while iterating. The machine has 24 GB, and parallel
+  fat-LTO builds have made it hang.
