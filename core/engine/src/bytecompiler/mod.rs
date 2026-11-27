@@ -1629,19 +1629,35 @@ impl<'ctx> ByteCompiler<'ctx> {
                                 c.emit_get_property_by_name_op(dst_op, None, obj_op, sym);
                             });
                         }
-                        PropertyAccessField::Expr(expr) => {
-                            let object = compiler.register_allocator.alloc();
-                            compiler.compile_expr(access.target(), &object);
-                            let key = compiler.register_allocator.alloc();
-                            compiler.compile_expr(expr, &key);
-                            compiler.emit_get_property_by_value_ic(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
-                            compiler.register_allocator.dealloc(key);
-                            compiler.register_allocator.dealloc(object);
+                        PropertyAccessField::Expr(key) => {
+                            let key = key.flatten();
+                            let emit_read = |compiler: &mut Self, base| {
+                                compiler.compile_expr_operand(key, |compiler, key| {
+                                    compiler.emit_get_property_by_value_ic(dst_op, key, base, base);
+                                });
+                            };
+
+                            // A literal or a register-held binding can supply the key
+                            // without running JS. Otherwise capture the base first.
+                            let key_is_inert = match key {
+                                Expression::Literal(_) => true,
+                                Expression::Identifier(name) => {
+                                    let name = compiler.resolve_identifier_expect(*name);
+                                    let binding =
+                                        compiler.lexical_scope.get_identifier_reference(name);
+                                    compiler.local_binding_registers.contains_key(&binding)
+                                        || (!compiler.in_with
+                                            && compiler
+                                                .const_binding_cache
+                                                .contains_key(&binding.locator()))
+                                }
+                                _ => false,
+                            };
+                            if key_is_inert {
+                                compiler.compile_expr_operand(access.target(), emit_read);
+                            } else {
+                                compiler.compile_expr_operand_stable(access.target(), emit_read);
+                            }
                         }
                     }
                 }

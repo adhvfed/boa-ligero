@@ -108,6 +108,21 @@ fn updates_preserve_numeric_coercion_and_overflow() {
 }
 
 #[test]
+fn indexed_reads_capture_the_base_before_evaluating_the_key() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function read(base, replacement, key) {
+                const first = base[key];
+                const second = base[(base = replacement, key)];
+                return [first, second, base[0]].join(",");
+            }
+            read([1], [2], 0);
+        "#},
+        js_str!("1,1,2"),
+    )]);
+}
+
+#[test]
 fn indexed_access_preserves_key_coercion() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"
