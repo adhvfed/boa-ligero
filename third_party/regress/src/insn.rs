@@ -241,6 +241,9 @@ pub struct CompiledRegex {
     #[cfg(feature = "utf16")]
     pub(crate) start_char: Option<StartChar>,
 
+    #[cfg(feature = "utf16")]
+    pub(crate) required_literal: Box<[u32]>,
+
     // Number of loops, used to populate loop data.
     pub loops: u32,
 

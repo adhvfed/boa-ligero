@@ -1099,6 +1099,28 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         }
     }
 
+    #[cfg(feature = "utf16")]
+    fn contains_required_literal(&self, mut pos: Input::Position) -> bool {
+        let Some((&first, rest)) = self.matcher.re.required_literal.split_first() else {
+            return true;
+        };
+        let input = self.input;
+        while let Some(ch) = input.next_right(&mut pos) {
+            if ch.as_u32() != first {
+                continue;
+            }
+            let mut end = pos;
+            if rest.iter().all(|&expected| {
+                input
+                    .next_right(&mut end)
+                    .is_some_and(|ch| ch.as_u32() == expected)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// \return the next match, searching the remaining bytes using the given
     /// prefix searcher to quickly find the first potential match location.
     fn next_match_with_prefix_search<PrefixSearch: bytesearch::ByteSearcher>(
@@ -1155,9 +1177,10 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
                         cp < 128 && bitmap.contains(cp as u8)
                     })
                 }
-                None => {
+                None if self.contains_required_literal(pos) => {
                     self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
                 }
+                None => None,
             };
         }
 

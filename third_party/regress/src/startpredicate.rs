@@ -221,3 +221,41 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
         .unwrap_or(AbstractStartPredicate::Arbitrary)
         .resolve_to_insn()
 }
+
+/// Finds a literal run that every successful match must consume.
+#[cfg(feature = "utf16")]
+pub(crate) fn required_literal(node: &Node) -> Box<[u32]> {
+    fn visit(node: &Node, best: &mut Vec<u32>) {
+        match node {
+            Node::Cat(children) => {
+                let mut run = Vec::new();
+                for child in children {
+                    if let Node::Char { c, icase: false } = child {
+                        run.push(*c);
+                    } else {
+                        if run.len() > best.len() {
+                            core::mem::swap(best, &mut run);
+                        }
+                        run.clear();
+                        visit(child, best);
+                    }
+                }
+                if run.len() > best.len() {
+                    *best = run;
+                }
+            }
+            Node::CaptureGroup { contents, .. } => visit(contents, best),
+            Node::Loop { loopee, quant, .. } if quant.min > 0 => visit(loopee, best),
+            _ => {}
+        }
+    }
+
+    let mut best = Vec::new();
+    visit(node, &mut best);
+    if best.len() < 2 {
+        return Box::new([]);
+    }
+    // Bound the work per input position when prefixes repeat.
+    best.truncate(16);
+    best.into_boxed_slice()
+}

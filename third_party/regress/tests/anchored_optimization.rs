@@ -1,5 +1,23 @@
 use regress::Regex;
 
+#[cfg(feature = "utf16")]
+#[test]
+fn required_literal_search_keeps_the_full_matcher() {
+    let cases = [
+        (r"(?:^|.)snow", "zzsnow", 0, Some(1..6)),
+        (r"(?:^|.)snow", "sno", 0, None),
+        (r"(?:^|.)snow", "snow", 1, None),
+        (r".(?:unused)?end", "xend", 0, Some(0..4)),
+        (r".(?:unused|end)", "xend", 0, Some(0..4)),
+    ];
+    for (pattern, input, start, expected) in cases {
+        let regex = Regex::new(pattern).unwrap();
+        let input: Vec<_> = input.encode_utf16().collect();
+        let found = regex.find_from_ucs2(&input, start).next().map(|m| m.range);
+        assert_eq!(found, expected, "{pattern}");
+    }
+}
+
 #[test]
 fn test_anchored_optimization() {
     // Test basic anchored regex
