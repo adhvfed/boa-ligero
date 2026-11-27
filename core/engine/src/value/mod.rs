@@ -199,6 +199,18 @@ impl JsValue {
         self.0.as_variant()
     }
 
+    /// Replaces a value, releasing any heap reference held by the old value.
+    #[inline]
+    pub(crate) fn overwrite(&mut self, value: Self) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if !self.0.has_pointer() {
+            std::mem::forget(std::mem::replace(self, value));
+            return;
+        }
+
+        *self = value;
+    }
+
     /// Creates a new `undefined` value.
     ///
     /// # Examples

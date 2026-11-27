@@ -394,6 +394,13 @@ impl Clone for NanBoxedValue {
 }
 
 impl NanBoxedValue {
+    /// Returns whether this value owns a reference to heap storage.
+    #[inline(always)]
+    pub(crate) fn has_pointer(&self) -> bool {
+        // The four pointer tags share the exponent and the top two tag bits.
+        self.value() & bits::MASK_OBJECT == bits::MASK_OBJECT
+    }
+
     /// Creates a new `NanBoxedValue` from an u64 value without checking the validity
     /// of the value.
     #[must_use]

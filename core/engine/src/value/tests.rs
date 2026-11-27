@@ -9,6 +9,24 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 #[test]
+fn overwrite_releases_the_previous_object() {
+    let object = JsObject::with_null_proto();
+    let weak = object.downgrade();
+    let mut value = JsValue::from(object);
+
+    value.overwrite(JsValue::from(-0.0));
+    boa_gc::force_collect();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(
+        value.as_number().map(f64::to_bits),
+        Some((-0.0f64).to_bits())
+    );
+
+    value.overwrite(JsValue::from(js_string!("replacement")));
+    assert_eq!(value.as_string(), Some(js_string!("replacement")));
+}
+
+#[test]
 fn string_to_value() {
     let s = String::from("Hello");
     let v = JsValue::new(js_string!(s));
