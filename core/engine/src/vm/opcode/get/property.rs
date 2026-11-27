@@ -12,7 +12,7 @@ use crate::{
 
 /// Load a named data property using the source register's borrowed object.
 #[inline(always)]
-fn try_read_by_name<const LENGTH: bool>(
+pub(crate) fn try_read_by_name<const LENGTH: bool>(
     source: &JsValue,
     context: &Context,
     index: IndexOperand,

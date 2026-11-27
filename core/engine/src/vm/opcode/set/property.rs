@@ -16,7 +16,7 @@ use boa_macros::js_str;
 
 /// Store a named property on an ordinary object without cloning the receiver.
 #[inline(always)]
-fn try_write_by_name(
+pub(crate) fn try_write_by_name(
     target: &JsValue,
     value: JsValue,
     context: &Context,

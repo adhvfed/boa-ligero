@@ -1,12 +1,12 @@
 //! Fixed-operand continuations for linear operations with no JS re-entry.
 
-use cranelift_codegen::ir::{AbiParam, InstBuilder, SigRef, Type, Value, types};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
 use crate::vm::opcode::{
     GetArgument, Instruction, Move, Pop, PopIntoRegister, PushFromRegister, SetAccumulator,
-    SetRegisterFromAccumulator,
+    SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
 };
 use crate::{Context, JsValue};
 
@@ -14,6 +14,7 @@ pub(super) struct LinearHelpers {
     pointer_type: Type,
     operation: SigRef,
     push: SigRef,
+    guarded: SigRef,
 }
 
 impl LinearHelpers {
@@ -37,10 +38,20 @@ impl LinearHelpers {
             AbiParam::new(pointer_type),
         ]);
         let push = builder.import_signature(push);
+        let mut guarded = module.make_signature();
+        guarded.params.extend([
+            AbiParam::new(pointer_type),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I32),
+        ]);
+        guarded.returns.push(AbiParam::new(types::I8));
+        let guarded = builder.import_signature(guarded);
         Self {
             pointer_type,
             operation,
             push,
+            guarded,
         }
     }
 
@@ -84,6 +95,82 @@ impl LinearHelpers {
             .call_indirect(self.operation, address, &[context, first, second]);
         true
     }
+
+    /// A hit completes the opcode without re-entering JS. A miss leaves the
+    /// VM state untouched so the ordinary handler can execute at this PC.
+    pub(super) fn emit_guarded(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        next: Block,
+        instruction: &Instruction,
+    ) {
+        type Helper = extern "C" fn(*mut Context, u32, u32, u32) -> u8;
+        let (helper, register, object, index): (Helper, u32, u32, u32) = match *instruction {
+            Instruction::This { dst } => (load_this, dst.into(), 0, 0),
+            Instruction::GetPropertyByName {
+                dst,
+                value,
+                ic_index,
+            }
+            | Instruction::GetPropertyByNameWithThis {
+                dst,
+                value,
+                ic_index,
+                ..
+            } => (read_named_data, dst.into(), value.into(), ic_index.into()),
+            Instruction::SetPropertyByName {
+                value,
+                object,
+                ic_index,
+            } => (
+                write_named_data,
+                value.into(),
+                object.into(),
+                ic_index.into(),
+            ),
+            _ => return,
+        };
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, helper as usize as i64);
+        let register = builder.ins().iconst(types::I32, i64::from(register));
+        let object = builder.ins().iconst(types::I32, i64::from(object));
+        let index = builder.ins().iconst(types::I32, i64::from(index));
+        let call =
+            builder
+                .ins()
+                .call_indirect(self.guarded, helper, &[context, register, object, index]);
+        let hit = builder.inst_results(call)[0];
+        let slow = builder.create_block();
+        builder.ins().brif(hit, next, &[], slow, &[]);
+        builder.switch_to_block(slow);
+    }
+}
+
+extern "C" fn load_this(context: *mut Context, dst: u32, _: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    u8::from(This::load_cached(dst.into(), context))
+}
+
+extern "C" fn read_named_data(context: *mut Context, dst: u32, object: u32, index: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let object = context.vm.get_register(object as usize);
+    let Some(value) = try_read_by_name::<false>(object, context, index.into()) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn write_named_data(context: *mut Context, value: u32, object: u32, index: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let object = context.vm.get_register(object as usize);
+    let value = context.vm.get_register(value as usize).clone();
+    u8::from(try_write_by_name(object, value, context, index.into()).is_ok())
 }
 
 extern "C" fn move_value(context: *mut Context, dst: u32, src: u32) {
