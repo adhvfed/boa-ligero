@@ -1425,6 +1425,8 @@ const MAX_COMPILER_IR_INSTRUCTIONS: u64 = 100_000;
 const COMPILE_ATTEMPT_SAFETY_NS: u128 = 2_000_000_000;
 const CUMULATIVE_COMPILE_SAFETY_NS: u128 = 20_000_000_000;
 const MAX_NATIVE_CALL_DEPTH: u8 = 8;
+const MAX_DIRECT_CALL_DEPTH: u8 = 64;
+const DIRECT_CALL_STACK_RESERVE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JitCompilationSuppressionReason {
@@ -1781,7 +1783,22 @@ impl JitBackend {
     /// Bound synchronous Rust scheduler nesting independently of JavaScript's
     /// call-depth limit. Deeper callees continue on the VM's heap stack.
     pub(crate) fn enter_native_call(&mut self) -> bool {
-        if self.native_call_depth == MAX_NATIVE_CALL_DEPTH {
+        if self.native_call_depth >= MAX_NATIVE_CALL_DEPTH {
+            return false;
+        }
+        self.native_call_depth += 1;
+        true
+    }
+
+    /// A ready callee reuses the current runtime scope. Check stack headroom
+    /// periodically before extending the chain beyond the scheduler limit.
+    fn enter_direct_native_call(&mut self) -> bool {
+        let depth = self.native_call_depth;
+        if depth >= MAX_DIRECT_CALL_DEPTH
+            || (depth >= MAX_NATIVE_CALL_DEPTH
+                && depth.is_multiple_of(MAX_NATIVE_CALL_DEPTH)
+                && stacker::remaining_stack().is_none_or(|bytes| bytes < DIRECT_CALL_STACK_RESERVE))
+        {
             return false;
         }
         self.native_call_depth += 1;
@@ -3310,7 +3327,7 @@ impl JitBackend {
             || frame.jit_entry_attempted()
             || context.requires_execution_checkpoints()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
-            || !self.enter_native_call()
+            || !self.enter_direct_native_call()
         {
             return false;
         }

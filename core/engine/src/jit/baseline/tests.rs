@@ -798,6 +798,54 @@ fn boxed_direct_specialized_calls_resume_after_numeric_guards() {
     not(feature = "trace")
 ))]
 #[test]
+fn boxed_direct_recursion_preserves_returns_and_unwinds() {
+    let source = r#"
+        let visits = 0;
+        function descend(n, fail) {
+            try {
+                if (n !== 0) return 1 + descend(n - 1, fail);
+                if (fail) throw 'leaf';
+                return 1;
+            } finally {
+                visits++;
+            }
+        }
+        descend(0, false);
+        let result = descend(40, false);
+        let caught;
+        try { descend(80, true); } catch (error) { caught = error; }
+        [result, caught, visits].join(',')
+    "#;
+    let mut interpreted = context(false, 1, 1);
+    let mut native = context(true, 1, 1);
+    native.disable_jit_diagnostics();
+    let expected = interpreted
+        .eval(Source::from_bytes(source))
+        .expect("interpret");
+    let actual = native
+        .eval(Source::from_bytes(source))
+        .expect("compile and run");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual
+            .as_string()
+            .expect("result string")
+            .to_std_string_escaped(),
+        "41,leaf,123"
+    );
+    let backend = native.jit_backend.as_ref().expect("active backend");
+    if stacker::remaining_stack().is_some_and(|bytes| bytes >= 512 * 1024) {
+        assert!(backend.direct_boxed_calls > 40);
+    }
+    assert_eq!(backend.native_call_depth, 0);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
 fn boxed_integer_chains_publish_values_before_replaying_a_guard_failure() {
     let source = r#"
         let effects = 0;
