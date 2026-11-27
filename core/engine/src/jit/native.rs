@@ -530,9 +530,7 @@ fn loop_use_def(
         }
         Instruction::Move { src, dst }
         | Instruction::Inc { src, dst }
-        | Instruction::ToInt32 { src, dst } => {
-            unary(usize::from(*src), usize::from(*dst))
-        }
+        | Instruction::ToInt32 { src, dst } => unary(usize::from(*src), usize::from(*dst)),
         Instruction::Add { lhs, rhs, dst }
         | Instruction::Sub { lhs, rhs, dst }
         | Instruction::Mul { lhs, rhs, dst } => {
@@ -3735,15 +3733,21 @@ impl<'a> NativeCompiler<'a> {
         index: usize,
         back_edge_pc: usize,
     ) -> Option<()> {
-        let (increment_pc, increment_next_pc, Instruction::Inc { src, dst }) =
-            self.instructions.instructions.get(comparison_entry.checked_sub(1)?)?
+        let (increment_pc, increment_next_pc, Instruction::Inc { src, dst }) = self
+            .instructions
+            .instructions
+            .get(comparison_entry.checked_sub(1)?)?
         else {
             return None;
         };
         if *increment_pc != back_edge_pc
             || usize::from(*src) != index
             || usize::from(*dst) != index
-            || self.instructions.pc_to_index.get(increment_next_pc).copied()
+            || self
+                .instructions
+                .pc_to_index
+                .get(increment_next_pc)
+                .copied()
                 != Some(comparison_entry)
         {
             return None;

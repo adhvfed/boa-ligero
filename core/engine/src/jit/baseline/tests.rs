@@ -1,6 +1,7 @@
 use crate::jit::{JitDiagnosticExitKind, JitDiagnosticLimits, JitExitReason, JitThresholds};
 use crate::{
-    Context, JsValue, Module, NativeFunction, Source, error::{EngineError, RuntimeLimitError},
+    Context, JsValue, Module, NativeFunction, Source,
+    error::{EngineError, RuntimeLimitError},
     js_string,
 };
 
