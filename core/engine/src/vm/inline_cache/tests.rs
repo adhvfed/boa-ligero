@@ -14,6 +14,23 @@ use crate::{
 };
 
 #[test]
+fn named_cache_excludes_accessor_slots() {
+    use super::InlineCache;
+    use crate::object::shape::{Shape, slot::Slot};
+
+    let cache = InlineCache::new(js_string!("callback"));
+    let shape = Shape::default();
+    cache.set(
+        &shape,
+        Slot {
+            index: 0,
+            attributes: SlotAttributes::FOUND | SlotAttributes::GET | SlotAttributes::SET,
+        },
+    );
+    assert!(cache.get(&shape).is_none());
+}
+
+#[test]
 fn get_own_property_internal_method() {
     let context = &mut Context::default();
 

@@ -215,11 +215,11 @@ impl InlineCache {
         }
     }
 
-    /// Cache a `(shape, slot)` pair. If the cache is full, transition to
+    /// Cache a `(shape, slot)` pair for a data property. If the cache is full, transition to
     /// megamorphic and stop caching. Stale (dead-weak) entries are evicted
     /// before deciding whether the cache is full.
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
-        if self.megamorphic.get() {
+        if self.megamorphic.get() || slot.attributes.is_accessor_descriptor() {
             return;
         }
 
@@ -264,7 +264,6 @@ impl InlineCache {
         let slot = self.with_entry(object.shape(), |entry| {
             let attributes = entry.slot.attributes;
             (!attributes.contains(SlotAttributes::PROTOTYPE)
-                && !attributes.is_accessor_descriptor()
                 && attributes.contains(SlotAttributes::WRITABLE))
             .then_some(entry.slot.index as usize)
         });
@@ -303,9 +302,6 @@ impl InlineCache {
     pub(crate) fn read_data(&self, object: &ErasedObject) -> Option<JsValue> {
         let shape = object.shape();
         self.with_entry(shape, |entry| {
-            if entry.slot.attributes.is_accessor_descriptor() {
-                return None;
-            }
             let load = |owner: &ErasedObject| {
                 owner.properties().storage[entry.slot.index as usize].clone()
             };
