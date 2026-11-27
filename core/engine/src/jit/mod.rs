@@ -1378,7 +1378,7 @@ const MAX_FUNCTION_ENTRY_STATES: usize = 192;
 const MAX_FUNCTION_BYTECODE_INSTRUCTIONS: usize = 1_024;
 const MAX_RETAINED_CODE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUMULATIVE_COMPILE_NS: u128 = 100_000_000;
-const MAX_COMPILE_ATTEMPT_NS: u128 = 10_000_000;
+const MAX_FUNCTION_COMPILE_NS: u128 = 25_000_000;
 const MAX_NATIVE_CALL_DEPTH: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1913,7 +1913,12 @@ impl JitBackend {
                 counters.retained_code_bytes = retained_code_bytes;
             }
         });
-        self.compilation_breakers.slow_attempt |= compile_ns > MAX_COMPILE_ATTEMPT_NS;
+        let attempt_limit = if loop_artifact {
+            MAX_LOOP_COMPILE_NS
+        } else {
+            MAX_FUNCTION_COMPILE_NS
+        };
+        self.compilation_breakers.slow_attempt |= compile_ns > attempt_limit;
         if payload_overrun {
             self.mark_resource_overrun();
             return false;
@@ -2423,11 +2428,8 @@ impl JitBackend {
         code_bytes: usize,
         compile_ns: u128,
     ) -> bool {
-        let retained = self.record_compilation_result(
-            if compiled { code_bytes } else { 0 },
-            compile_ns,
-            compiled,
-        );
+        let retained =
+            self.record_compilation_result(if compiled { code_bytes } else { 0 }, compile_ns, true);
         if compiled && retained {
             self.loop_code_bytes = self.loop_code_bytes.saturating_add(code_bytes);
             self.compilation_breakers.loop_code_bytes = self.loop_code_bytes >= MAX_LOOP_CODE_BYTES;
@@ -4246,7 +4248,7 @@ mod tests {
         assert_eq!(cumulative.stats().resources.compile_time, 1);
 
         let mut slow = JitBackend::new();
-        assert!(slow.record_compilation_result(1, MAX_COMPILE_ATTEMPT_NS + 1, false));
+        assert!(slow.record_compilation_result(1, MAX_FUNCTION_COMPILE_NS + 1, false));
         assert!(slow.cached_entry(&unseen_code, false, false).is_none());
         assert_eq!(slow.stats().resources.slow_attempt, 1);
 
