@@ -7250,7 +7250,8 @@ mod tests {
         );
         assert_eq!(context.vm.frame().pc, plan.exits[0].resume_pc);
         assert_eq!(context.vm.get_register(1).as_number(), Some(45.5));
-        assert_eq!(context.vm.frame().loop_iteration_count, 10);
+        // OSR starts at the update, after the first body already ran.
+        assert_eq!(context.vm.frame().loop_iteration_count, 9);
 
         context.vm.pop_frame();
         assert_eq!(backend.stats().osr.compilations, 1);
@@ -7454,7 +7455,7 @@ mod tests {
             })
         );
         assert_eq!(successful.vm.get_register(1).as_i32(), Some(45));
-        assert_eq!(successful.instruction_budget_remaining(), Some(43));
+        assert_eq!(successful.instruction_budget_remaining(), Some(44));
         successful.vm.pop_frame();
 
         let mut exhausted = Context::default();

@@ -3755,7 +3755,7 @@ impl<'a> NativeCompiler<'a> {
 
         let (_, compare_next_pc, _) = self.instructions.instructions.get(comparison)?;
         let iteration_index = comparison.checked_add(1)?;
-        let (_, _, iteration) = self.instructions.instructions.get(iteration_index)?;
+        let (iteration_pc, _, iteration) = self.instructions.instructions.get(iteration_index)?;
         if self.instructions.pc_to_index.get(compare_next_pc).copied() != Some(iteration_index)
             || !matches!(
                 iteration,
@@ -3769,6 +3769,11 @@ impl<'a> NativeCompiler<'a> {
                     | Instruction::PureClosureAffineLoopIteration
                     | Instruction::PureNumericLoopIteration
             )
+            || self
+                .instructions
+                .instructions
+                .iter()
+                .any(|(_, _, instruction)| branch_target(instruction) == Some(*iteration_pc))
         {
             return None;
         }
