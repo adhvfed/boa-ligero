@@ -22,7 +22,9 @@ use crate::{
     },
     property::{Attribute, PropertyKey},
     realm::Realm,
-    string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
+    string::{
+        CodePoint, CommonJsStringBuilder, JsStrVariant, Latin1JsStringBuilder, StaticJsStrings,
+    },
     symbol::JsSymbol,
     value::JsValue,
 };
@@ -1877,22 +1879,49 @@ impl RegExp {
         };
 
         let input = input.as_str();
-        let mut result = CommonJsStringBuilder::new();
         let mut end = 0;
         let count = if flags.contains(RegExpFlags::GLOBAL) {
             usize::MAX
         } else {
             1
         };
-        for range in std::iter::once(first).chain(ranges).take(count) {
-            let unmatched = input.get_expect(end..range.start);
+        let spans = std::iter::once(first)
+            .chain(ranges)
+            .take(count)
+            .map(|range| {
+                let span = end..range.start;
+                end = range.end;
+                span
+            });
+
+        if let (JsStrVariant::Latin1(input), JsStrVariant::Latin1(replacement)) =
+            (input.variant(), replacement.as_str().variant())
+        {
+            let mut result = Latin1JsStringBuilder::new();
+            for span in spans {
+                if !span.is_empty() {
+                    result.extend_from_slice(&input[span]);
+                }
+                if !replacement.is_empty() {
+                    result.extend_from_slice(replacement);
+                }
+            }
+            if end != input.len() {
+                result.extend_from_slice(&input[end..]);
+            }
+            // SAFETY: The result consists entirely of slices of Latin-1 strings.
+            return unsafe { result.build_as_latin1() };
+        }
+
+        let mut result = CommonJsStringBuilder::new();
+        for span in spans {
+            let unmatched = input.get_expect(span);
             if !unmatched.is_empty() {
                 result.push(unmatched);
             }
             if !replacement.is_empty() {
                 result.push(replacement.as_str());
             }
-            end = range.end;
         }
 
         let tail = input.get_expect(end..);
