@@ -89,6 +89,25 @@ fn dtf_formats_date_ranges_using_bundled_data() {
 
 #[cfg(feature = "intl_bundled")]
 #[test]
+fn dtf_format_to_parts_creates_own_array_elements() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        (() => {
+            const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
+            Object.defineProperty(Array.prototype, '0', {
+                configurable: true,
+                set() { throw new Error('formatToParts must define its own element'); },
+            });
+            try {
+                return Object.hasOwn(dtf.formatToParts(0), '0');
+            } finally {
+                delete Array.prototype[0];
+            }
+        })()
+    "#})]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
 fn dtf_uses_the_host_timezone_when_time_zone_is_omitted() {
     struct HelsinkiHooks;
 
