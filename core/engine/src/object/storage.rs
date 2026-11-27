@@ -35,7 +35,14 @@ impl ObjectStorage {
 
     #[inline]
     pub(crate) fn push(&mut self, value: JsValue) {
-        self.with_vec(|values| values.push(value));
+        if self.length == self.capacity {
+            self.with_vec(|values| values.push(value));
+        } else {
+            // SAFETY: the allocation has a spare slot at length, beyond all
+            // initialized values, and is uniquely borrowed.
+            unsafe { self.data.as_ptr().add(self.length).write(value) };
+            self.length += 1;
+        }
     }
 
     #[inline]
