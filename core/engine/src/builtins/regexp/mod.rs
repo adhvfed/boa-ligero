@@ -1371,11 +1371,11 @@ impl RegExp {
         debug_assert!(n < (1u64 << 32) - 1);
 
         if !has_indices && match_value.named_groups().next().is_none() {
-            let matched = input.get_expect(match_value.range()).into();
+            let whole_match = input.get_expect(match_value.range()).into();
             let captures = match_value.captures.into_iter().map(|capture| {
                 capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into())
             });
-            let elements: ThinVec<_> = std::iter::once(matched).chain(captures).collect();
+            let elements: ThinVec<_> = std::iter::once(whole_match).chain(captures).collect();
             let result = context
                 .intrinsics()
                 .templates()

@@ -1153,6 +1153,9 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
         self.input.try_move_right(self.input.left_end(), offset)
     }
 
+    // The `utf16` block returns early, and without `utf16` the match below it is
+    // the result, so the `return` is needed in one configuration only.
+    #[allow(clippy::needless_return)]
     fn next_match(
         &mut self,
         pos: Input::Position,

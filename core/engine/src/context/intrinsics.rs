@@ -1692,7 +1692,7 @@ impl ObjectTemplates {
         &self.array
     }
 
-    /// Array template for RegExp matches with no named captures or indices.
+    /// Array template for `RegExp` matches with no named captures or indices.
     pub(crate) const fn regexp_match_array(&self) -> &ObjectTemplate {
         &self.regexp_match_array
     }
