@@ -780,21 +780,7 @@ impl PropertyMap {
             return true;
         }
 
-        let transition_key = TransitionKey {
-            property_key: key.clone(),
-            attributes,
-        };
-        self.shape.insert_property_transition(transition_key);
-
-        // Make Sure that if we are inserting, it has the correct slot index.
-        debug_assert_eq!(
-            self.shape.lookup(key),
-            Some(Slot {
-                index: self.storage.len() as u32,
-                attributes
-            })
-        );
-
+        self.append_named_slot(key, attributes);
         out_slot.index = self.storage.len() as u32;
         out_slot.attributes =
             (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
@@ -820,6 +806,34 @@ impl PropertyMap {
         }
 
         false
+    }
+
+    /// Append a new own data property with the default literal attributes.
+    pub(crate) fn try_insert_default_named(&mut self, key: &PropertyKey, value: &JsValue) -> bool {
+        if matches!(key, PropertyKey::Index(_)) || self.shape.lookup(key).is_some() {
+            return false;
+        }
+
+        self.append_named_slot(
+            key,
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
+        );
+        self.storage.push(value.clone());
+        true
+    }
+
+    fn append_named_slot(&mut self, key: &PropertyKey, attributes: SlotAttributes) {
+        self.shape.insert_property_transition(TransitionKey {
+            property_key: key.clone(),
+            attributes,
+        });
+        debug_assert_eq!(
+            self.shape.lookup(key),
+            Some(Slot {
+                index: self.storage.len() as u32,
+                attributes
+            })
+        );
     }
 
     /// Remove the property with the given key from the [`PropertyMap`].

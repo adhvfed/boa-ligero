@@ -29,6 +29,31 @@ fn ordinary_property_read_guard_excludes_exotic_objects() {
 }
 
 #[test]
+fn literal_named_definitions_preserve_existing_and_indexed_properties() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const prototype = {
+                set field(value) { throw new Error("inherited setter"); }
+            };
+            const record = {
+                __proto__: prototype,
+                field: 3,
+                get existing() { throw new Error("replaced getter"); },
+                existing: 5,
+                "0": 7
+            };
+            const descriptor = Object.getOwnPropertyDescriptor(record, "field");
+        "#}),
+        TestAction::assert("record.field === 3 && descriptor.value === 3"),
+        TestAction::assert(
+            "descriptor.writable && descriptor.enumerable && descriptor.configurable",
+        ),
+        TestAction::assert("record.existing === 5 && record[0] === 7"),
+        TestAction::assert("Object.keys(record).join() === '0,field,existing'"),
+    ]);
+}
+
+#[test]
 fn ordinary_has_instance_nonobject_prototype() {
     run_test_actions([TestAction::assert_native_error(
         indoc! {r#"

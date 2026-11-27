@@ -1,7 +1,7 @@
 use crate::{
     Context, JsNativeError, JsResult,
     object::internal_methods::InternalMethodPropertyContext,
-    property::PropertyDescriptor,
+    property::{PropertyDescriptor, PropertyKey},
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
@@ -18,16 +18,30 @@ impl DefineOwnPropertyByName {
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        let value = context.vm.get_register(value.into()).clone();
-        let name = context
+        let object = context.vm.get_register(object.into());
+        let value = context.vm.get_register(value.into());
+        let name: PropertyKey = context
             .vm
             .frame()
             .code_block()
-            .constant_string(index.into());
+            .constant_string(index.into())
+            .into();
+        if let Some(target) = object.as_object_borrowed()
+            && target.uses_ordinary_named_writes()
+            && let Ok(mut target) = target.try_borrow_mut()
+            && target.extensible
+            && target
+                .properties_mut()
+                .try_insert_default_named(&name, value)
+        {
+            return Ok(());
+        }
+
+        let object = object.clone();
+        let value = value.clone();
         let object = object.to_object(context)?;
         object.__define_own_property__(
-            &name.into(),
+            &name,
             PropertyDescriptor::builder()
                 .value(value.clone())
                 .writable(true)
