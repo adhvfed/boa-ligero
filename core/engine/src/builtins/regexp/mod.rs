@@ -18,6 +18,7 @@ use crate::{
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
+        shape::Shape,
     },
     property::Attribute,
     realm::Realm,
@@ -56,6 +57,103 @@ pub struct RegExp {
     flags: RegExpFlags,
     original_source: JsString,
     original_flags: JsString,
+}
+
+const FLAG_PROPERTIES: [(JsStr<'static>, u8, RegExpFlags, NativeFunctionPointer); 8] = [
+    (
+        js_str!("hasIndices"),
+        b'd',
+        RegExpFlags::HAS_INDICES,
+        RegExp::get_has_indices,
+    ),
+    (
+        js_str!("global"),
+        b'g',
+        RegExpFlags::GLOBAL,
+        RegExp::get_global,
+    ),
+    (
+        js_str!("ignoreCase"),
+        b'i',
+        RegExpFlags::IGNORE_CASE,
+        RegExp::get_ignore_case,
+    ),
+    (
+        js_str!("multiline"),
+        b'm',
+        RegExpFlags::MULTILINE,
+        RegExp::get_multiline,
+    ),
+    (
+        js_str!("dotAll"),
+        b's',
+        RegExpFlags::DOT_ALL,
+        RegExp::get_dot_all,
+    ),
+    (
+        js_str!("unicode"),
+        b'u',
+        RegExpFlags::UNICODE,
+        RegExp::get_unicode,
+    ),
+    (
+        js_str!("unicodeSets"),
+        b'v',
+        RegExpFlags::UNICODE_SETS,
+        RegExp::get_unicode_sets,
+    ),
+    (
+        js_str!("sticky"),
+        b'y',
+        RegExpFlags::STICKY,
+        RegExp::get_sticky,
+    ),
+];
+
+/// Slot layout of the original flag accessors on the RegExp prototype.
+#[derive(Debug, Trace, Finalize)]
+pub(crate) struct RegExpFlagSlots {
+    shape: Shape,
+    getters: [u32; FLAG_PROPERTIES.len()],
+}
+
+impl RegExpFlagSlots {
+    fn new(prototype: &JsObject) -> Self {
+        let prototype = prototype.borrow();
+        let shape = prototype.shape().clone();
+        let getters = FLAG_PROPERTIES.map(|(name, ..)| {
+            let slot = shape
+                .lookup(&JsString::from(name).into())
+                .expect("the intrinsic RegExp flag getter must exist");
+            debug_assert!(slot.attributes.has_get());
+            slot.index
+        });
+        Self { shape, getters }
+    }
+
+    fn getters_are_native(&self, prototype: &JsObject) -> bool {
+        let prototype = prototype.borrow();
+        // Inserting a property can append to a unique shape. Moving or
+        // changing the attributes of an existing slot replaces that shape.
+        if prototype.shape().to_addr_usize() != self.shape.to_addr_usize() {
+            return false;
+        }
+
+        let storage = &prototype.properties().storage;
+        self.getters
+            .iter()
+            .zip(FLAG_PROPERTIES)
+            .all(|(&slot, (_, _, _, getter))| {
+                let Some(object) = storage[slot as usize].as_object_borrowed() else {
+                    return false;
+                };
+                object
+                    .downcast_ref::<NativeFunctionObject>()
+                    .is_some_and(|native| {
+                        native.constructor.is_none() && native.f.is_pointer(getter)
+                    })
+            })
+    }
 }
 
 enum MatchInput<'a> {
@@ -264,6 +362,12 @@ impl IntrinsicObject for RegExp {
         let regexp = regexp.method(Self::compile, js_string!("compile"), 2);
 
         regexp.build();
+        let intrinsics = realm.intrinsics();
+        let prototype = intrinsics.constructors().regexp().prototype();
+        intrinsics
+            .regexp_flag_slots
+            .set(RegExpFlagSlots::new(&prototype))
+            .expect("RegExp intrinsics must be initialized once");
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {
@@ -753,6 +857,21 @@ impl RegExp {
         Self::regexp_has_flag(this, b'y', context)
     }
 
+    fn builtin_flag_bits(object: &JsObject, context: &Context) -> Option<RegExpFlags> {
+        let flags = object.downcast_ref::<Self>()?.flags;
+        let intrinsics = context.intrinsics();
+        let shape = intrinsics.templates().regexp().shape();
+        if object.borrow().shape().to_addr_usize() != shape.to_addr_usize() {
+            return None;
+        }
+        let prototype = intrinsics.constructors().regexp().prototype();
+        intrinsics
+            .regexp_flag_slots
+            .get()?
+            .getters_are_native(&prototype)
+            .then_some(flags)
+    }
+
     /// `get RegExp.prototype.flags`
     ///
     /// The `flags` property returns a string consisting of the [`flags`][flags] of the current regular expression object.
@@ -777,97 +896,14 @@ impl RegExp {
                 .into());
         };
 
-        // Read flag properties in canonical order. A standard instance has
-        // no own flag properties, and all eight native getters read its bits.
-        let properties: [(JsString, u8, RegExpFlags, NativeFunctionPointer); 8] = [
-            (
-                js_string!("hasIndices"),
-                b'd',
-                RegExpFlags::HAS_INDICES,
-                Self::get_has_indices,
-            ),
-            (
-                js_string!("global"),
-                b'g',
-                RegExpFlags::GLOBAL,
-                Self::get_global,
-            ),
-            (
-                js_string!("ignoreCase"),
-                b'i',
-                RegExpFlags::IGNORE_CASE,
-                Self::get_ignore_case,
-            ),
-            (
-                js_string!("multiline"),
-                b'm',
-                RegExpFlags::MULTILINE,
-                Self::get_multiline,
-            ),
-            (
-                js_string!("dotAll"),
-                b's',
-                RegExpFlags::DOT_ALL,
-                Self::get_dot_all,
-            ),
-            (
-                js_string!("unicode"),
-                b'u',
-                RegExpFlags::UNICODE,
-                Self::get_unicode,
-            ),
-            (
-                js_string!("unicodeSets"),
-                b'v',
-                RegExpFlags::UNICODE_SETS,
-                Self::get_unicode_sets,
-            ),
-            (
-                js_string!("sticky"),
-                b'y',
-                RegExpFlags::STICKY,
-                Self::get_sticky,
-            ),
-        ];
-        let native_flags = object
-            .downcast_ref::<Self>()
-            .map(|rx| rx.flags)
-            .filter(|_| {
-                let shape = context.intrinsics().templates().regexp().shape();
-                if object.borrow().shape().to_addr_usize() != shape.to_addr_usize() {
-                    return false;
-                }
-
-                let prototype = context.intrinsics().constructors().regexp().prototype();
-                let prototype = prototype.borrow();
-                properties.iter().all(|(property, _, _, getter)| {
-                    let Some(slot) = prototype.shape().lookup(&property.clone().into()) else {
-                        return false;
-                    };
-                    if !slot.attributes.has_get() {
-                        return false;
-                    }
-
-                    let Some(native) =
-                        prototype.properties().storage[slot.index as usize].as_object()
-                    else {
-                        return false;
-                    };
-                    native
-                        .downcast_ref::<NativeFunctionObject>()
-                        .is_some_and(|native| {
-                            native.constructor.is_none() && native.f.is_pointer(*getter)
-                        })
-                })
-            });
-
+        let native_flags = Self::builtin_flag_bits(&object, context);
         let mut code_units = [0; 8];
         let mut len = 0;
-        for (key, ch, flag, _) in properties {
+        for (name, ch, flag, _) in FLAG_PROPERTIES {
             let enabled = if let Some(flags) = native_flags {
                 flags.contains(flag)
             } else {
-                object.get(key, context)?.to_boolean()
+                object.get(JsString::from(name), context)?.to_boolean()
             };
             if enabled {
                 code_units[len] = ch;

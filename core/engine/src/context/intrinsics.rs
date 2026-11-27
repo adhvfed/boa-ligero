@@ -1,10 +1,15 @@
 //! Data structures that contain intrinsic objects and constructors.
 
+use std::cell::OnceCell;
+
 use boa_gc::{Finalize, Trace};
 
 use crate::{
     JsSymbol,
-    builtins::{Array, OrdinaryObject, iterable::IteratorPrototypes, uri::UriFunctions},
+    builtins::{
+        Array, OrdinaryObject, iterable::IteratorPrototypes, regexp::RegExpFlagSlots,
+        uri::UriFunctions,
+    },
     js_string,
     object::{
         CONSTRUCTOR, JsFunction, JsObject, Object, PROTOTYPE,
@@ -29,6 +34,7 @@ pub struct Intrinsics {
     pub(super) objects: IntrinsicObjects,
     /// Cached object templates.
     pub(super) templates: ObjectTemplates,
+    pub(crate) regexp_flag_slots: OnceCell<RegExpFlagSlots>,
 }
 
 impl Intrinsics {
@@ -47,6 +53,7 @@ impl Intrinsics {
             constructors,
             objects: IntrinsicObjects::uninit()?,
             templates,
+            regexp_flag_slots: OnceCell::new(),
         })
     }
 

@@ -106,6 +106,18 @@ fn flags_respects_replaced_prototype_and_own_getters() {
 }
 
 #[test]
+fn flags_respects_prototype_slot_changes() {
+    run_test_actions([
+        TestAction::run("var regexp = /x/giy;"),
+        TestAction::assert_eq("regexp.flags", js_str!("giy")),
+        TestAction::run("delete RegExp.prototype.lastIndex;"),
+        TestAction::assert_eq("regexp.flags", js_str!("giy")),
+        TestAction::run("delete RegExp.prototype.ignoreCase;"),
+        TestAction::assert_eq("regexp.flags", js_str!("gy")),
+    ]);
+}
+
+#[test]
 fn escape() {
     run_test_actions([
         TestAction::assert_eq(
