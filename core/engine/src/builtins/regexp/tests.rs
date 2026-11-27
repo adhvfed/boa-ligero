@@ -87,6 +87,25 @@ fn flags() {
 }
 
 #[test]
+fn flags_respects_replaced_prototype_and_own_getters() {
+    run_test_actions([
+        TestAction::run("var regexp = new RegExp('', 'yvg'); var reads = 0;"),
+        TestAction::assert_eq("regexp.flags", js_str!("gvy")),
+        TestAction::run(indoc! {r#"
+            Object.defineProperty(RegExp.prototype, 'global', {
+                get() { ++reads; return false; },
+                configurable: true
+            });
+        "#}),
+        TestAction::assert_eq("regexp.flags", js_str!("vy")),
+        TestAction::assert_eq("reads", 1),
+        TestAction::run("Object.defineProperty(regexp, 'unicode', { value: true });"),
+        TestAction::assert_eq("regexp.flags", js_str!("uvy")),
+        TestAction::assert_eq("reads", 2),
+    ]);
+}
+
+#[test]
 fn escape() {
     run_test_actions([
         TestAction::assert_eq(

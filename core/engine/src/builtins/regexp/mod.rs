@@ -10,12 +10,12 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp
 
 use crate::{
-    Context, JsArgs, JsData, JsResult, JsString,
+    Context, JsArgs, JsData, JsResult, JsStr, JsString,
     builtins::{BuiltInObject, array::Array, string},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    native_function::NativeFunctionObject,
+    native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
     },
@@ -777,60 +777,104 @@ impl RegExp {
                 .into());
         };
 
-        // 3. Let codeUnits be a new empty List.
-        let mut code_units = String::new();
+        // Read flag properties in canonical order. A standard instance has
+        // no own flag properties, and all eight native getters read its bits.
+        let properties: [(JsString, u8, RegExpFlags, NativeFunctionPointer); 8] = [
+            (
+                js_string!("hasIndices"),
+                b'd',
+                RegExpFlags::HAS_INDICES,
+                Self::get_has_indices,
+            ),
+            (
+                js_string!("global"),
+                b'g',
+                RegExpFlags::GLOBAL,
+                Self::get_global,
+            ),
+            (
+                js_string!("ignoreCase"),
+                b'i',
+                RegExpFlags::IGNORE_CASE,
+                Self::get_ignore_case,
+            ),
+            (
+                js_string!("multiline"),
+                b'm',
+                RegExpFlags::MULTILINE,
+                Self::get_multiline,
+            ),
+            (
+                js_string!("dotAll"),
+                b's',
+                RegExpFlags::DOT_ALL,
+                Self::get_dot_all,
+            ),
+            (
+                js_string!("unicode"),
+                b'u',
+                RegExpFlags::UNICODE,
+                Self::get_unicode,
+            ),
+            (
+                js_string!("unicodeSets"),
+                b'v',
+                RegExpFlags::UNICODE_SETS,
+                Self::get_unicode_sets,
+            ),
+            (
+                js_string!("sticky"),
+                b'y',
+                RegExpFlags::STICKY,
+                Self::get_sticky,
+            ),
+        ];
+        let native_flags = object
+            .downcast_ref::<Self>()
+            .map(|rx| rx.flags)
+            .filter(|_| {
+                let shape = context.intrinsics().templates().regexp().shape();
+                if object.borrow().shape().to_addr_usize() != shape.to_addr_usize() {
+                    return false;
+                }
 
-        // 4. Let hasIndices be ToBoolean(? Get(R, "hasIndices")).
-        // 5. If hasIndices is true, append the code unit 0x0064 (LATIN SMALL LETTER D) to codeUnits.
-        if object.get(js_string!("hasIndices"), context)?.to_boolean() {
-            code_units.push('d');
+                let prototype = context.intrinsics().constructors().regexp().prototype();
+                let prototype = prototype.borrow();
+                properties.iter().all(|(property, _, _, getter)| {
+                    let Some(slot) = prototype.shape().lookup(&property.clone().into()) else {
+                        return false;
+                    };
+                    if !slot.attributes.has_get() {
+                        return false;
+                    }
+
+                    let Some(native) =
+                        prototype.properties().storage[slot.index as usize].as_object()
+                    else {
+                        return false;
+                    };
+                    native
+                        .downcast_ref::<NativeFunctionObject>()
+                        .is_some_and(|native| {
+                            native.constructor.is_none() && native.f.is_pointer(*getter)
+                        })
+                })
+            });
+
+        let mut code_units = [0; 8];
+        let mut len = 0;
+        for (key, ch, flag, _) in properties {
+            let enabled = if let Some(flags) = native_flags {
+                flags.contains(flag)
+            } else {
+                object.get(key, context)?.to_boolean()
+            };
+            if enabled {
+                code_units[len] = ch;
+                len += 1;
+            }
         }
-
-        // 6. Let global be ToBoolean(? Get(R, "global")).
-        // 7. If global is true, append the code unit 0x0067 (LATIN SMALL LETTER G) to codeUnits.
-        if object.get(js_string!("global"), context)?.to_boolean() {
-            code_units.push('g');
-        }
-
-        // 8. Let ignoreCase be ToBoolean(? Get(R, "ignoreCase")).
-        // 9. If ignoreCase is true, append the code unit 0x0069 (LATIN SMALL LETTER I) to codeUnits.
-        if object.get(js_string!("ignoreCase"), context)?.to_boolean() {
-            code_units.push('i');
-        }
-
-        // 10. Let multiline be ToBoolean(? Get(R, "multiline")).
-        // 11. If multiline is true, append the code unit 0x006D (LATIN SMALL LETTER M) to codeUnits.
-        if object.get(js_string!("multiline"), context)?.to_boolean() {
-            code_units.push('m');
-        }
-
-        // 12. Let dotAll be ToBoolean(? Get(R, "dotAll")).
-        // 13. If dotAll is true, append the code unit 0x0073 (LATIN SMALL LETTER S) to codeUnits.
-        if object.get(js_string!("dotAll"), context)?.to_boolean() {
-            code_units.push('s');
-        }
-
-        // 14. Let unicode be ToBoolean(? Get(R, "unicode")).
-        // 15. If unicode is true, append the code unit 0x0075 (LATIN SMALL LETTER U) to codeUnits.
-        if object.get(js_string!("unicode"), context)?.to_boolean() {
-            code_units.push('u');
-        }
-
-        // 16. Let unicodeSets be ToBoolean(? Get(R, "unicodeSets")).
-        // 17. If unicodeSets is true, append the code unit 0x0076 (LATIN SMALL LETTER V) to codeUnits.
-        if object.get(js_string!("unicodeSets"), context)?.to_boolean() {
-            code_units.push('v');
-        }
-
-        // 18. Let sticky be ToBoolean(? Get(R, "sticky")).
-        // 19. If sticky is true, append the code unit 0x0079 (LATIN SMALL LETTER Y) to codeUnits.
-        if object.get(js_string!("sticky"), context)?.to_boolean() {
-            code_units.push('y');
-        }
-
-        // 20. Return the String value whose code units are the elements of the List codeUnits.
-        //     If codeUnits has no elements, the empty String is returned.
-        Ok(JsString::from(code_units).into())
+        Ok(JsString::from(JsStr::latin1(&code_units[..len])).into())
     }
 
     /// `get RegExp.prototype.source`
