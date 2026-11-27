@@ -251,6 +251,26 @@ fn boxed_module_enters_at_a_backedge_and_handles_switch_targets() {
 }
 
 #[test]
+fn boxed_branches_use_js_truthiness_without_coercion() {
+    assert_differential(
+        r#"
+        function run(values) {
+            let result = "";
+            for (let value of values) {
+                if (value) result += "t";
+                else result += "f";
+                if (!value || value && value.valueOf === undefined) result += "!";
+            }
+            return result;
+        }
+        run([0, NaN, "", undefined, null, 0n, 1n, {}, -1, "x", true])
+        "#,
+        "f!f!f!f!f!f!ttttt",
+        false,
+    );
+}
+
+#[test]
 fn boxed_baseline_observes_budget_activated_inside_a_host_callback() {
     let run = |enabled| {
         let mut context = context(enabled, 1, 1);

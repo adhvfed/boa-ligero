@@ -229,8 +229,26 @@ impl Plan {
         let status = builder.ins().iconst(types::I64, 0);
         builder.ins().jump(exit, &[status.into()]);
 
-        for operation in &self.operations {
+        for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
+            if let Some(linear) = &linear
+                && let Instruction::PushFromRegister { src: first } = operation.instruction
+                && let Some(second) = self.operations.get(index + 1)
+                && let Instruction::PushFromRegister { src } = second.instruction
+                && let Some(&next) = blocks.get(&second.next)
+            {
+                // Each bytecode still has its own block for branches and OSR
+                // entries. Only the straight-line path can group these pushes.
+                linear.emit_push_pair(
+                    &mut builder,
+                    ctx,
+                    register_slot_addr,
+                    first.into(),
+                    src.into(),
+                );
+                builder.ins().jump(next, &[]);
+                continue;
+            }
             if !budgeted
                 && !cfg!(feature = "trace")
                 && let Instruction::Jump { address } = operation.instruction
@@ -262,6 +280,17 @@ impl Plan {
             if let Some(linear) = &linear
                 && let Some(&next) = blocks.get(&operation.next)
             {
+                if let Some(target) = operation.targets.first()
+                    && linear.emit_branch(
+                        &mut builder,
+                        ctx,
+                        &operation.instruction,
+                        blocks[target],
+                        next,
+                    )
+                {
+                    continue;
+                }
                 if let Instruction::Call { argument_count } = operation.instruction {
                     linear.emit_call(
                         &mut builder,

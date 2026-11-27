@@ -733,6 +733,15 @@ impl Vm {
         self.stack.stack.as_mut_ptr().wrapping_add(rp)
     }
 
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_push_register_pair(&mut self, first: usize, second: usize) {
+        let values = [
+            self.get_register(first).clone(),
+            self.get_register(second).clone(),
+        ];
+        self.stack.stack.extend(values);
+    }
+
     /// Takes the value from a register, replacing it with `undefined`.
     ///
     /// Use this instead of `get_register().clone()` when the register value is
