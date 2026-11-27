@@ -178,6 +178,24 @@ fn latin1_input_preserves_case_folding_and_capture_offsets() {
 }
 
 #[test]
+fn literal_replace_preserves_last_index_and_unicode_advancement() {
+    run_test_actions([
+        TestAction::run(r"var re = /(é)/gd; re.lastIndex = 100;"),
+        TestAction::assert_eq("'éxé'.replace(re, '😀')", js_str!("😀x😀")),
+        TestAction::assert_eq("re.lastIndex", 0),
+        TestAction::assert_eq("'😀b'.replace(/(?:)/gv, '-')", js_str!("-😀-b-")),
+        TestAction::assert_eq("'abc'.replace(/a/g, '$&$&')", js_str!("aabc")),
+        TestAction::run(indoc! {r#"
+            var calls = 0;
+            var single = /a/;
+            single.lastIndex = { valueOf() { ++calls; return 5; } };
+        "#}),
+        TestAction::assert_eq("'abc'.replace(single, 'x')", js_str!("xbc")),
+        TestAction::assert_eq("calls", 1),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

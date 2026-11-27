@@ -1645,6 +1645,38 @@ impl RegExp {
         ))
     }
 
+    fn replace_literal(&self, input: &JsString, replacement: &JsString, global: bool) -> JsString {
+        let full_unicode = self
+            .flags
+            .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        let input_units = MatchInput::new(input, full_unicode);
+        let mut matches = input_units.find_from(&self.matcher, 0);
+        let Some(first) = matches.next() else {
+            return input.clone();
+        };
+
+        let input = input.as_str();
+        let mut result = CommonJsStringBuilder::new();
+        let mut end = 0;
+        let count = if global { usize::MAX } else { 1 };
+        for matched in std::iter::once(first).chain(matches).take(count) {
+            let unmatched = input.get_expect(end..matched.start());
+            if !unmatched.is_empty() {
+                result.push(unmatched);
+            }
+            if !replacement.is_empty() {
+                result.push(replacement.as_str());
+            }
+            end = matched.end();
+        }
+
+        let tail = input.get_expect(end..);
+        if !tail.is_empty() {
+            result.push(tail);
+        }
+        result.build()
+    }
+
     /// `RegExp.prototype [ @@replace ] ( string, replaceValue )`
     ///
     /// The [@@replace]() method replaces some or all matches of a this pattern in a string by a replacement,
@@ -1703,8 +1735,8 @@ impl RegExp {
 
         // 9. If global is true, then
         let full_unicode = if global {
-            // a. If flags contains "u", let fullUnicode be true. Otherwise, let fullUnicode be false.
-            let full_unicode = flags.contains(b'u');
+            // a. If flags contains "u" or "v", let fullUnicode be true. Otherwise, let fullUnicode be false.
+            let full_unicode = flags.contains(b'u') || flags.contains(b'v');
 
             // b. Perform ? Set(rx, "lastIndex", +0𝔽, true).
             rx.set(js_string!("lastIndex"), 0, true, context)?;
@@ -1713,6 +1745,28 @@ impl RegExp {
         } else {
             false
         };
+
+        if let CallableOrString::ReplaceValue(ref replacement) = replace_value
+            && !replacement.contains(b'$')
+            && let Some(regexp) = rx.downcast_ref::<Self>()
+            && Self::has_builtin_exec(&rx, context)
+            && !regexp.flags.contains(RegExpFlags::STICKY)
+            && global == regexp.flags.contains(RegExpFlags::GLOBAL)
+            && (!global
+                || full_unicode
+                    == regexp
+                        .flags
+                        .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS))
+            && rx
+                .borrow()
+                .properties()
+                .get_own_named_data_property_value(&js_string!("lastIndex").into())
+                .is_some_and(|value| value.as_number().is_some())
+        {
+            // Global matching leaves lastIndex at the zero written above.
+            // Single matching coerces its numeric lastIndex without writing it.
+            return Ok(regexp.replace_literal(&s, replacement, global).into());
+        }
 
         // 10. Let results be a new empty List.
         let mut results = Vec::new();
