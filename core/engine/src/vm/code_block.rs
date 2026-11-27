@@ -38,6 +38,8 @@ pub(crate) enum JitAdmissionState {
     DeniedNoLoop,
     /// The function uses the boxed baseline instead of numeric specialization.
     AllowedBoxed,
+    /// This backend can neither compile the function nor enter a retained artifact.
+    Suppressed,
 }
 
 #[cfg(feature = "jit")]
@@ -96,6 +98,7 @@ impl JitTieringCache {
             4 => JitAdmissionState::DeniedSmall,
             5 => JitAdmissionState::DeniedNoLoop,
             6 => JitAdmissionState::AllowedBoxed,
+            7 => JitAdmissionState::Suppressed,
             _ => JitAdmissionState::Unknown,
         }
     }
@@ -341,6 +344,11 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) jit_leaf_entry: Cell<JitLeafEntryCache>,
 
+    /// Unmetered native function entry, owned by the recorded backend generation.
+    #[cfg(feature = "jit")]
+    #[unsafe_ignore_trace]
+    pub(crate) jit_ready_entry: Cell<Option<(u64, crate::jit::CompiledEntry)>>,
+
     #[cfg(feature = "trace")]
     #[unsafe_ignore_trace]
     pub(crate) traced: Cell<bool>,
@@ -385,6 +393,8 @@ impl CodeBlock {
             jit_tiering: Cell::new(JitTieringCache::default()),
             #[cfg(feature = "jit")]
             jit_leaf_entry: Cell::new(JitLeafEntryCache::default()),
+            #[cfg(feature = "jit")]
+            jit_ready_entry: Cell::new(None),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }
@@ -525,6 +535,17 @@ impl CodeBlock {
             backend_id,
             entry: Some(entry),
         });
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_ready_entry(&self, backend_id: u64) -> Option<crate::jit::CompiledEntry> {
+        let (owner, entry) = self.jit_ready_entry.get()?;
+        (owner == backend_id).then_some(entry)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn set_jit_ready_entry(&self, backend_id: u64, entry: crate::jit::CompiledEntry) {
+        self.jit_ready_entry.set(Some((backend_id, entry)));
     }
 
     /// Return function-entry and loop-backedge hotness for one backend

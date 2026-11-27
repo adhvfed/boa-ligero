@@ -1952,14 +1952,9 @@ impl Context {
         backend: &mut crate::jit::JitBackend,
         status: u64,
     ) -> ControlFlow<CompletionRecord> {
-        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind};
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
 
-        let exit = JitExit::decode(status);
-        if status & JIT_BREAK_BIT != 0
-            || exit.is_some_and(|exit| {
-                matches!(exit.kind, JitExitKind::Completion | JitExitKind::Budget)
-            })
-        {
+        if status & JIT_BREAK_BIT != 0 {
             return ControlFlow::Break(
                 self.vm
                     .jit_pending
@@ -1967,7 +1962,22 @@ impl Context {
                     .expect("native completion record"),
             );
         }
+        if JitExit::has_status(status, JitExitKind::Return, JitExitReason::Return) {
+            return ControlFlow::Continue(());
+        }
+        let exit = JitExit::decode(status);
         match exit {
+            Some(JitExit {
+                kind: JitExitKind::Completion | JitExitKind::Budget,
+                ..
+            }) => {
+                return ControlFlow::Break(
+                    self.vm
+                        .jit_pending
+                        .take()
+                        .expect("native completion record"),
+                );
+            }
             Some(JitExit {
                 kind: JitExitKind::Deopt,
                 pc,
@@ -2001,12 +2011,14 @@ impl Context {
                 return JitRunOutcome::RetireAndInterpret;
             }
             let frame = self.vm.frame();
+            let admission = frame.code_block.jit_admission(backend.id());
             let admission_denied = matches!(
-                frame.code_block.jit_admission(backend.id()),
+                admission,
                 JitAdmissionState::Denied
                     | JitAdmissionState::DeniedLeaf
                     | JitAdmissionState::DeniedSmall
                     | JitAdmissionState::DeniedNoLoop
+                    | JitAdmissionState::Suppressed
             );
             let entry_code = if frame.jit_entry_counted() {
                 None
@@ -2021,9 +2033,10 @@ impl Context {
             // after a deopt at a later PC; the interpreter is the continuation.
             if admission_denied {
                 self.vm.frame_mut().mark_jit_entry_attempted();
-                if self.vm.frame().code_block.jit_admission(backend.id())
-                    == JitAdmissionState::DeniedNoLoop
-                {
+                if matches!(
+                    admission,
+                    JitAdmissionState::DeniedNoLoop | JitAdmissionState::Suppressed
+                ) {
                     self.vm.frame_mut().mark_jit_osr_closed();
                 }
             } else if self.vm.frame().pc == 0 && !self.vm.frame().jit_entry_attempted() {

@@ -253,8 +253,28 @@ impl Plan {
             }
 
             if let Some(linear) = &linear
+                && matches!(operation.instruction, Instruction::Return)
+            {
+                let status = linear.emit_return(&mut builder, ctx, operation.next);
+                builder.ins().jump(exit, &[status.into()]);
+                continue;
+            }
+            if let Some(linear) = &linear
                 && let Some(&next) = blocks.get(&operation.next)
             {
+                if let Instruction::Call { argument_count } = operation.instruction {
+                    linear.emit_call(
+                        &mut builder,
+                        ctx,
+                        register_slot_addr,
+                        argument_count.into(),
+                        operation.pc,
+                        operation.next,
+                        next,
+                        exit,
+                    );
+                    continue;
+                }
                 if linear.emit(
                     &mut builder,
                     ctx,

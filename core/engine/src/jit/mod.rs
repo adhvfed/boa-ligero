@@ -123,6 +123,7 @@ pub(crate) const JIT_GUARD_FAIL_BIT: u64 = 1 << 61;
 const JIT_EXIT_KIND_MASK: u64 = 0xff;
 const JIT_EXIT_REASON_SHIFT: u32 = 8;
 const JIT_EXIT_PC_SHIFT: u32 = 16;
+const JIT_EXIT_PC_MASK: u64 = (u32::MAX as u64) << JIT_EXIT_PC_SHIFT;
 
 /// Enter a prepared call-free callee and validate its return against the
 /// interpreter caller that installed its frame.
@@ -181,6 +182,12 @@ pub(crate) struct JitExit {
 }
 
 impl JitExit {
+    /// Test a known continuation without materializing its PC or enum values.
+    #[inline]
+    pub(crate) const fn has_status(status: u64, kind: JitExitKind, reason: JitExitReason) -> bool {
+        status & !JIT_EXIT_PC_MASK == Self::encode_with_reason(kind, reason, 0)
+    }
+
     /// Encode an explicit native exit with a diagnostic reason.
     #[inline]
     pub(crate) const fn encode_with_reason(
@@ -1270,8 +1277,8 @@ struct CachedEntry {
     native: bool,
 }
 
-#[derive(Clone, Copy)]
-enum CompiledEntry {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CompiledEntry {
     Specialized(extern "C" fn(*mut Context) -> u64),
     Boxed(baseline::Entry),
 }
@@ -2474,6 +2481,7 @@ impl JitBackend {
                 | crate::vm::JitAdmissionState::DeniedLeaf
                 | crate::vm::JitAdmissionState::DeniedSmall
                 | crate::vm::JitAdmissionState::DeniedNoLoop
+                | crate::vm::JitAdmissionState::Suppressed
         ) || self.is_function_hot(code)
         {
             return;
@@ -2495,7 +2503,8 @@ impl JitBackend {
             JitAdmissionState::Denied
             | JitAdmissionState::DeniedLeaf
             | JitAdmissionState::DeniedSmall
-            | JitAdmissionState::DeniedNoLoop => return false,
+            | JitAdmissionState::DeniedNoLoop
+            | JitAdmissionState::Suppressed => return false,
             JitAdmissionState::Unknown => {}
         }
 
@@ -3144,7 +3153,23 @@ impl JitBackend {
         code: &CodeBlock,
         context: &mut Context,
     ) -> Option<u64> {
-        self.invoke_at(code, context, 0, false)
+        let status = self.invoke_at(code, context, 0, false);
+        if status.is_none()
+            && self.compilation_suppression_reason().is_some()
+            && self.diagnostics.is_none()
+            && !self.cache.iter().any(|(key, state)| {
+                key.code_id == code.debug_id && matches!(state, FunctionEntryState::Ready(_))
+            })
+            && !self
+                .loop_cache
+                .keys()
+                .any(|key| key.code_id == code.debug_id)
+        {
+            // All compile modes share the breaker. Preserve existing artifacts
+            // across budget/limit changes and close only wholly uncompiled code.
+            code.set_jit_admission(self.id, crate::vm::JitAdmissionState::Suppressed);
+        }
+        status
     }
 
     pub(crate) fn invoke_boxed_loop(
@@ -3159,10 +3184,7 @@ impl JitBackend {
     /// Enter a compiled function from its fresh callee frame. Cold, metered,
     /// or already-started frames still go through the ordinary scheduler.
     pub(crate) fn invoke_ready_callee(&mut self, context: &mut Context) -> Option<u64> {
-        if self.health != JitBackendHealth::Active
-            || context.requires_execution_checkpoints()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if self.health != JitBackendHealth::Active {
             return None;
         }
 
@@ -3171,17 +3193,28 @@ impl JitBackend {
             return None;
         }
         let code_id = frame.code_block.debug_id;
-        let mut key =
-            JitCacheKey::function_with_loop_mode(code_id, false, false, self.diagnostics.is_some());
-        match frame.code_block.jit_admission(self.id) {
-            crate::vm::JitAdmissionState::Allowed => {}
-            crate::vm::JitAdmissionState::AllowedBoxed => key.entry_point = JitEntryPoint::Boxed,
-            _ => return None,
-        }
-        let Some(FunctionEntryState::Ready(entry)) = self.cache.get(&key).copied() else {
-            return None;
+        let entry = if self.diagnostics.is_none() {
+            CachedEntry {
+                entry: frame.code_block.jit_ready_entry(self.id)?,
+                native: true,
+            }
+        } else {
+            let mut key = JitCacheKey::function_with_loop_mode(code_id, false, false, true);
+            match frame.code_block.jit_admission(self.id) {
+                crate::vm::JitAdmissionState::Allowed => {}
+                crate::vm::JitAdmissionState::AllowedBoxed => {
+                    key.entry_point = JitEntryPoint::Boxed
+                }
+                _ => return None,
+            }
+            match self.cache.get(&key) {
+                Some(FunctionEntryState::Ready(entry)) if entry.native => *entry,
+                _ => return None,
+            }
         };
-        if !entry.native {
+        if context.requires_execution_checkpoints()
+            || context.runtime_limits().loop_iteration_limit() != u64::MAX
+        {
             return None;
         }
 
@@ -3220,6 +3253,14 @@ impl JitBackend {
                 charge_loop_iterations,
                 true,
             )?;
+        }
+        if !osr
+            && cached.native
+            && !charge_execution_checkpoints
+            && !charge_loop_iterations
+            && self.diagnostics.is_none()
+        {
+            code.set_jit_ready_entry(self.id, cached.entry);
         }
         Some(self.invoke_entry(cached, code.debug_id, context, pc, osr))
     }
@@ -3263,15 +3304,7 @@ impl JitBackend {
                 }
             }
         });
-        let decoded_exit = JitExit::decode(status);
-        if matches!(
-            decoded_exit,
-            Some(JitExit {
-                kind: JitExitKind::Call,
-                reason: JitExitReason::Scheduler,
-                ..
-            })
-        ) {
+        if JitExit::has_status(status, JitExitKind::Call, JitExitReason::Scheduler) {
             self.stats.scheduler_call_exits = self.stats.scheduler_call_exits.saturating_add(1);
         }
         if let Some((started, previous_storage)) = started {
@@ -3280,7 +3313,7 @@ impl JitBackend {
             if let Some(diagnostics) = &mut self.diagnostics {
                 diagnostics.record_native_storage(native_storage);
             }
-            let exit = decoded_exit.or_else(|| {
+            let exit = JitExit::decode(status).or_else(|| {
                 if status & JIT_BREAK_BIT != 0 {
                     context.vm.jit_exit_pending.take().or(Some(JitExit {
                         kind: JitExitKind::Completion,
@@ -4223,6 +4256,35 @@ mod tests {
         );
         assert_eq!(overrun.stats().resources.payload_overrun_retirements, 1);
         assert!(overrun.cached_entry(&ready_code, false, false).is_none());
+    }
+
+    #[test]
+    fn suppression_closes_only_code_without_retained_entries() {
+        use crate::vm::JitAdmissionState;
+
+        let ready = first_function_code("function add(a, b) { return a + b; }");
+        let unseen = first_function_code("function sub(a, b) { return a - b; }");
+        let mut backend = JitBackend::new();
+        backend.allow_small_native_entries_for_tests();
+        assert!(backend.cached_entry(&ready, false, false).is_some());
+        backend.compilation_breakers.slow_attempt = true;
+        let mut context = Context::builder().jit(false).build().expect("context");
+        context.set_instruction_budget(100);
+
+        assert!(backend.invoke_cached_entry(&ready, &mut context).is_none());
+        assert_eq!(
+            ready.jit_admission(backend.id()),
+            JitAdmissionState::Unknown
+        );
+        assert!(backend.invoke_cached_entry(&unseen, &mut context).is_none());
+        assert_eq!(
+            unseen.jit_admission(backend.id()),
+            JitAdmissionState::Suppressed,
+        );
+        assert_eq!(
+            unseen.jit_admission(JitBackend::new().id()),
+            JitAdmissionState::Unknown,
+        );
     }
 
     /// D1 acceptance item 10: dropping a backend releases the executable code
