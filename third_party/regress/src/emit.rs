@@ -397,12 +397,15 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             start_char: None,
             #[cfg(feature = "utf16")]
             required_literal: Box::new([]),
+            #[cfg(feature = "utf16")]
+            plain_literal: None,
         },
     };
     emitter.emit_node(&n.node);
     let mut result = emitter.result;
     #[cfg(feature = "utf16")]
     {
+        result.plain_literal = crate::insn::PlainLiteral::from_insns(&result.insns);
         result.start_char = crate::insn::StartChar::from_insns(&result.insns);
         if result.start_char.is_none()
             && !matches!(

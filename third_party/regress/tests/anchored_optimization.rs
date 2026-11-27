@@ -2,6 +2,29 @@ use regress::Regex;
 
 #[cfg(feature = "utf16")]
 #[test]
+fn plain_literal_search_respects_anchors_and_codepoint_boundaries() {
+    let literal = Regex::with_flags("éà", "u").unwrap();
+    let latin1 = [0xe9, 0xe9, 0xe0, 0xe9, 0xe0];
+    let wide = latin1.map(u16::from);
+    assert_eq!(
+        literal
+            .find_ranges_from_latin1(&latin1, 0)
+            .collect::<Vec<_>>(),
+        [1..3, 3..5]
+    );
+    assert_eq!(literal.find_range_at_ucs2(&wide, 1), Some(1..3));
+
+    let anchored = Regex::with_flags("^💡z", "u").unwrap();
+    let input = "💡z💡z".encode_utf16().collect::<Vec<_>>();
+    assert_eq!(anchored.find_range_at_utf16(&input, 0), Some(0..3));
+    assert_eq!(anchored.find_ranges_from_utf16(&input, 3).next(), None);
+    let surrogate = Regex::with_flags(r"\uDCA1z", "u").unwrap();
+    assert_eq!(surrogate.find_ranges_from_utf16(&input, 0).next(), None);
+    assert_eq!(surrogate.find_range_at_ucs2(&input, 1), Some(1..3));
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn literal_start_search_preserves_utf16_boundaries() {
     let regex = Regex::with_flags(r"\uDE00", "u").unwrap();
     let mut input = [u16::from(b'x'); 19];

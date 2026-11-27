@@ -1,5 +1,7 @@
 use crate::bytesearch;
 use crate::cursor::Direction;
+#[cfg(feature = "utf16")]
+use crate::insn::PlainLiteral;
 use crate::matchers::{self, CharProperties};
 #[cfg(feature = "utf16")]
 use crate::position::IndexPosition;
@@ -90,6 +92,32 @@ where
     #[cfg(feature = "utf16")]
     fn find_codepoint(&self, pos: Self::Position, needle: u32) -> Option<Self::Position> {
         find_decoded_codepoint(self, pos, needle)
+    }
+
+    #[cfg(feature = "utf16")]
+    fn match_literal(&self, mut pos: Self::Position, codepoints: &[u32]) -> Option<Self::Position> {
+        for &expected in codepoints {
+            if self.next_right(&mut pos)?.as_u32() != expected {
+                return None;
+            }
+        }
+        Some(pos)
+    }
+
+    #[cfg(feature = "utf16")]
+    fn find_literal(
+        &self,
+        mut pos: Self::Position,
+        literal: &PlainLiteral,
+    ) -> Option<Range<Self::Position>> {
+        let (&first, rest) = literal.codepoints.split_first()?;
+        loop {
+            let start = self.find_codepoint(pos, first)?;
+            pos = self.next_right_pos(start)?;
+            if let Some(end) = self.match_literal(pos, rest) {
+                return Some(start..end);
+            }
+        }
     }
 
     /// \return the byte to the right (starting at) \p idx, or None if we are at
@@ -194,12 +222,41 @@ fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
 #[cfg(feature = "utf16")]
 pub trait FixedWidthUnit: Copy + core::fmt::Debug + Eq + Into<u32> {
     fn find(haystack: &[Self], needle: u32) -> Option<usize>;
+
+    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
+        let (&first, rest) = literal.codepoints.split_first()?;
+        let last_start = haystack.len().checked_sub(literal.codepoints.len())?;
+        let candidates = &haystack[..=last_start];
+        let mut offset = 0;
+        while let Some(start) = Self::find(candidates.get(offset..)?, first) {
+            let start = offset + start;
+            if haystack[start + 1..start + literal.codepoints.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&unit, &cp)| unit.into() == cp)
+            {
+                return Some(start);
+            }
+            offset = start + 1;
+        }
+        None
+    }
 }
 
 #[cfg(feature = "utf16")]
 impl FixedWidthUnit for u8 {
     fn find(haystack: &[Self], needle: u32) -> Option<usize> {
         memchr::memchr(<u8 as TryFrom<u32>>::try_from(needle).ok()?, haystack)
+    }
+
+    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
+        if let Some(finder) = &literal.latin1 {
+            finder.find(haystack)
+        } else if let &[cp] = literal.codepoints.as_ref() {
+            Self::find(haystack, cp)
+        } else {
+            None
+        }
     }
 }
 
@@ -1272,6 +1329,25 @@ impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
     fn find_codepoint(&self, pos: Self::Position, needle: u32) -> Option<Self::Position> {
         let tail = &self.input[self.pos_to_offset(pos)..];
         Unit::find(tail, needle).map(|offset| pos + offset)
+    }
+
+    fn match_literal(&self, pos: Self::Position, codepoints: &[u32]) -> Option<Self::Position> {
+        let end = self.try_move_right(pos, codepoints.len())?;
+        self.input[self.pos_to_offset(pos)..self.pos_to_offset(end)]
+            .iter()
+            .zip(codepoints)
+            .all(|(&unit, &cp)| unit.into() == cp)
+            .then_some(end)
+    }
+
+    fn find_literal(
+        &self,
+        pos: Self::Position,
+        literal: &PlainLiteral,
+    ) -> Option<Range<Self::Position>> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        let start = pos + Unit::find_literal(tail, literal)?;
+        Some(start..start + literal.codepoints.len())
     }
 
     #[inline(always)]

@@ -200,6 +200,52 @@ pub(crate) enum StartChar {
     AsciiBracket(AsciiBitmap),
 }
 
+/// A program consisting of a nonempty literal and an optional absolute start anchor.
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone)]
+pub struct PlainLiteral {
+    pub(crate) anchored: bool,
+    pub(crate) codepoints: Box<[u32]>,
+    pub(crate) latin1: Option<memmem::Finder<'static>>,
+}
+
+#[cfg(feature = "utf16")]
+impl PlainLiteral {
+    pub(crate) fn from_insns(insns: &[Insn]) -> Option<Self> {
+        let (anchored, insns) = match insns {
+            [Insn::StartOfLine { multiline: false }, rest @ ..] => (true, rest),
+            _ => (false, insns),
+        };
+        let [literal @ .., Insn::Goal] = insns else {
+            return None;
+        };
+        if literal.is_empty() {
+            return None;
+        }
+        let codepoints = literal
+            .iter()
+            .map(|insn| match insn {
+                Insn::Char(cp) => Some(*cp),
+                _ => None,
+            })
+            .collect::<Option<Box<[u32]>>>()?;
+        let latin1 = (codepoints.len() > 1)
+            .then(|| {
+                codepoints
+                    .iter()
+                    .map(|&cp| u8::try_from(cp).ok())
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .flatten()
+            .map(|bytes| memmem::Finder::new(&bytes).into_owned());
+        Some(Self {
+            anchored,
+            codepoints,
+            latin1,
+        })
+    }
+}
+
 #[cfg(feature = "utf16")]
 impl StartChar {
     /// Find a required first character after any zero-width instructions.
@@ -243,6 +289,9 @@ pub struct CompiledRegex {
 
     #[cfg(feature = "utf16")]
     pub(crate) required_literal: Box<[u32]>,
+
+    #[cfg(feature = "utf16")]
+    pub(crate) plain_literal: Option<PlainLiteral>,
 
     // Number of loops, used to populate loop data.
     pub loops: u32,

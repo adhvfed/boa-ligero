@@ -9,10 +9,10 @@ use crate::cursor::{Backward, Direction, Forward};
 use crate::exec;
 use crate::indexing;
 use crate::indexing::{AsciiInput, ElementType, InputIndexer, Utf8Input};
-#[cfg(feature = "utf16")]
-use crate::insn::StartChar;
 use crate::insn::StartPredicate;
 use crate::insn::{CompiledRegex, Insn, LoopFields};
+#[cfg(feature = "utf16")]
+use crate::insn::{PlainLiteral, StartChar};
 use crate::matchers;
 use crate::matchers::CharProperties;
 use crate::position::PositionType;
@@ -1048,12 +1048,28 @@ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
     pub(crate) fn match_at(&mut self, offset: usize) -> Option<Match> {
         let input = self.input;
         let start = input.try_move_right(input.left_end(), offset)?;
+        if let Some(literal) = &self.matcher.re.plain_literal {
+            let end = self.match_literal_at(start, literal)?;
+            return Some(self.successful_match(start, end));
+        }
         let end = self.matcher.try_at_pos(input, 0, start, Forward::new())?;
         Some(self.successful_match(start, end))
     }
 }
 
 impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+    #[cfg(feature = "utf16")]
+    fn match_literal_at(
+        &self,
+        pos: Input::Position,
+        literal: &PlainLiteral,
+    ) -> Option<Input::Position> {
+        if literal.anchored && pos != self.input.left_end() {
+            return None;
+        }
+        self.input.match_literal(pos, &literal.codepoints)
+    }
+
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
         let range = self.input.pos_to_offset(start)..self.input.pos_to_offset(end);
         if !self.capture_results {
@@ -1204,6 +1220,15 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
     ) -> Option<Match> {
         #[cfg(feature = "utf16")]
         {
+            if let Some(literal) = &self.matcher.re.plain_literal {
+                let range = if literal.anchored {
+                    pos..self.match_literal_at(pos, literal)?
+                } else {
+                    self.input.find_literal(pos, literal)?
+                };
+                *next_start = Some(range.end);
+                return Some(self.successful_match(range.start, range.end));
+            }
             if matches!(self.matcher.re.start_pred, StartPredicate::StartAnchored) {
                 return self.try_match(pos, next_start);
             }
