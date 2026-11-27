@@ -1120,14 +1120,20 @@ impl<'a> InputIndexer for Utf16Input<'a> {
 
 #[cfg(feature = "utf16")]
 #[derive(Debug, Copy, Clone)]
-pub struct Ucs2Input<'a> {
-    input: &'a [u16],
+pub struct FixedWidthInput<'a, Unit> {
+    input: &'a [Unit],
     unicode: bool,
 }
 
 #[cfg(feature = "utf16")]
-impl<'a> Ucs2Input<'a> {
-    pub fn new(s: &'a [u16], unicode: bool) -> Self {
+pub type Ucs2Input<'a> = FixedWidthInput<'a, u16>;
+
+#[cfg(feature = "utf16")]
+pub type Latin1Input<'a> = FixedWidthInput<'a, u8>;
+
+#[cfg(feature = "utf16")]
+impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> FixedWidthInput<'a, Unit> {
+    pub fn new(s: &'a [Unit], unicode: bool) -> Self {
         Self { input: s, unicode }
     }
 
@@ -1139,7 +1145,9 @@ impl<'a> Ucs2Input<'a> {
 }
 
 #[cfg(feature = "utf16")]
-impl<'a> InputIndexer for Ucs2Input<'a> {
+impl<'a, Unit: Copy + core::fmt::Debug + Eq + Into<u32>> InputIndexer
+    for FixedWidthInput<'a, Unit>
+{
     type Position = IndexPosition<'a>;
     type Element = u32;
     type CharProps = matchers::Utf16CharProperties;
@@ -1151,11 +1159,11 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
     }
 
     #[inline(always)]
-    fn subinput(&self, range: ops::Range<Self::Position>) -> Ucs2Input<'a> {
+    fn subinput(&self, range: ops::Range<Self::Position>) -> Self {
         self.debug_assert_valid_pos(range.start);
         self.debug_assert_valid_pos(range.end);
         debug_assert!(range.end >= range.start);
-        Ucs2Input {
+        Self {
             input: &self.input[core::ops::Range {
                 start: self.pos_to_offset(range.start),
                 end: self.pos_to_offset(range.end),
@@ -1196,12 +1204,12 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
 
     #[inline(always)]
     fn peek_byte_right(&self, _pos: Self::Position) -> Option<u8> {
-        panic!("Should never be inspecting bytes for ucs2");
+        panic!("Should never be inspecting bytes for fixed-width input");
     }
 
     #[inline(always)]
     fn peek_byte_left(&self, _pos: Self::Position) -> Option<u8> {
-        panic!("Should never be inspecting bytes for ucs2");
+        panic!("Should never be inspecting bytes for fixed-width input");
     }
 
     #[inline(always)]
@@ -1249,7 +1257,7 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
         _pos: Self::Position,
         _search: &Search,
     ) -> Option<Self::Position> {
-        panic!("Should never be finding bytes for ucs2");
+        panic!("Should never be finding bytes for fixed-width input");
     }
 
     fn subrange_eq<Dir: Direction>(
@@ -1287,6 +1295,6 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
         _pos: &mut Self::Position,
         _bytes: &[u8; N],
     ) -> bool {
-        panic!("Should never be matching bytes for ucs2");
+        panic!("Should never be matching bytes for fixed-width input");
     }
 }

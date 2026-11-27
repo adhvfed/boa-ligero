@@ -28,7 +28,6 @@ use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use itertools::Either;
 use regress::{Flags, Range, Regex};
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -57,21 +56,23 @@ pub struct RegExp {
 }
 
 enum MatchInput<'a> {
-    Ucs2(Cow<'a, [u16]>),
+    Latin1(&'a [u8]),
+    Ucs2(&'a [u16]),
     Utf16(&'a [u16]),
 }
 
 impl<'a> MatchInput<'a> {
     fn new(input: &'a JsString, full_unicode: bool) -> Self {
         match input.as_str().variant() {
-            JsStrVariant::Latin1(_) => Self::Ucs2(Cow::Owned(input.to_vec())),
+            JsStrVariant::Latin1(bytes) => Self::Latin1(bytes),
             JsStrVariant::Utf16(units) if full_unicode => Self::Utf16(units),
-            JsStrVariant::Utf16(units) => Self::Ucs2(Cow::Borrowed(units)),
+            JsStrVariant::Utf16(units) => Self::Ucs2(units),
         }
     }
 
     fn find_at(&self, matcher: &Regex, start: usize) -> Option<regress::Match> {
         match self {
+            Self::Latin1(bytes) => matcher.find_at_latin1(bytes, start),
             Self::Ucs2(units) => matcher.find_at_ucs2(units, start),
             Self::Utf16(units) => matcher.find_at_utf16(units, start),
         }
@@ -83,8 +84,11 @@ impl<'a> MatchInput<'a> {
         start: usize,
     ) -> impl Iterator<Item = regress::Match> + 'b {
         match self {
-            Self::Ucs2(units) => Either::Left(matcher.find_from_ucs2(units, start)),
-            Self::Utf16(units) => Either::Right(matcher.find_from_utf16(units, start)),
+            Self::Latin1(bytes) => Either::Left(matcher.find_from_latin1(bytes, start)),
+            Self::Ucs2(units) => Either::Right(Either::Left(matcher.find_from_ucs2(units, start))),
+            Self::Utf16(units) => {
+                Either::Right(Either::Right(matcher.find_from_utf16(units, start)))
+            }
         }
     }
 }

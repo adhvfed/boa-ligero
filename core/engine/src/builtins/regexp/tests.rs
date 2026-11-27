@@ -168,6 +168,16 @@ fn split_preserves_captures_and_observable_exec_lookup() {
 }
 
 #[test]
+fn latin1_input_preserves_case_folding_and_capture_offsets() {
+    run_test_actions([
+        TestAction::assert(r"/μ/ui.test('µ')"),
+        TestAction::run(r"var result = /(?<=(à))\1/di.exec('Àà');"),
+        TestAction::assert("result[0] === 'à' && result[1] === 'À'"),
+        TestAction::assert("result.index === 1 && result.indices[1].join(',') === '0,1'"),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

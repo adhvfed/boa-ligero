@@ -11,7 +11,7 @@ use std::iter::FusedIterator;
 #[cfg(feature = "utf16")]
 use crate::{
     classicalbacktrack::BacktrackExecutor,
-    indexing::{Ucs2Input, Utf16Input},
+    indexing::{Latin1Input, Ucs2Input, Utf16Input},
 };
 
 #[cfg(feature = "backend-pikevm")]
@@ -499,6 +499,24 @@ impl Regex {
     ) -> exec::Matches<BacktrackExecutor<'r, Ucs2Input<'t>>> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(BacktrackExecutor::new(input, &self.cr), start)
+    }
+
+    /// Returns an iterator for matches found in Latin-1 text starting at a byte offset.
+    #[cfg(feature = "utf16")]
+    pub fn find_from_latin1<'r, 't>(
+        &'r self,
+        text: &'t [u8],
+        start: usize,
+    ) -> exec::Matches<BacktrackExecutor<'r, Latin1Input<'t>>> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(BacktrackExecutor::new(input, &self.cr), start)
+    }
+
+    /// Matches Latin-1 text at exactly the given byte offset.
+    #[cfg(feature = "utf16")]
+    pub fn find_at_latin1(&self, text: &[u8], start: usize) -> Option<Match> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::new(input, &self.cr).match_at(start)
     }
 
     /// Matches UTF-16 text at exactly the given code unit offset.
