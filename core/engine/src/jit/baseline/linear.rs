@@ -1,12 +1,14 @@
 //! Fixed-operand continuations for linear operations with no JS re-entry.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
+use crate::jit::{JitExit, JitExitKind, JitExitReason};
 use crate::vm::opcode::{
-    GetArgument, Instruction, Move, Pop, PopIntoRegister, PushFromRegister, SetAccumulator,
-    SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
+    Call, GetArgument, Instruction, Move, Opcode, Pop, PopIntoRegister, PushFromRegister,
+    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
 };
 use crate::{Context, JsValue};
 
@@ -15,6 +17,8 @@ pub(super) struct LinearHelpers {
     operation: SigRef,
     push: SigRef,
     guarded: SigRef,
+    return_: SigRef,
+    call: SigRef,
 }
 
 impl LinearHelpers {
@@ -47,11 +51,30 @@ impl LinearHelpers {
         ]);
         guarded.returns.push(AbiParam::new(types::I8));
         let guarded = builder.import_signature(guarded);
+
+        let mut return_ = module.make_signature();
+        return_
+            .params
+            .extend([AbiParam::new(pointer_type), AbiParam::new(types::I32)]);
+        return_.returns.push(AbiParam::new(types::I64));
+        let return_ = builder.import_signature(return_);
+        let mut call = module.make_signature();
+        call.params.extend([
+            AbiParam::new(pointer_type),
+            AbiParam::new(pointer_type),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I32),
+        ]);
+        call.returns.push(AbiParam::new(types::I64));
+        let call = builder.import_signature(call);
         Self {
             pointer_type,
             operation,
             push,
             guarded,
+            return_,
+            call,
         }
     }
 
@@ -108,6 +131,7 @@ impl LinearHelpers {
         type Helper = extern "C" fn(*mut Context, u32, u32, u32) -> u8;
         let (helper, register, object, index): (Helper, u32, u32, u32) = match *instruction {
             Instruction::This { dst } => (load_this, dst.into(), 0, 0),
+            Instruction::CheckReturn => (check_return, 0, 0, 0),
             Instruction::GetPropertyByName {
                 dst,
                 value,
@@ -146,6 +170,91 @@ impl LinearHelpers {
         builder.ins().brif(hit, next, &[], slow, &[]);
         builder.switch_to_block(slow);
     }
+
+    pub(super) fn emit_return(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        next: u32,
+    ) -> Value {
+        let helper = builder.ins().iconst(
+            self.pointer_type,
+            return_from_frame as *const () as usize as i64,
+        );
+        let next = builder.ins().iconst(types::I32, i64::from(next));
+        let call = builder
+            .ins()
+            .call_indirect(self.return_, helper, &[context, next]);
+        builder.inst_results(call)[0]
+    }
+
+    pub(super) fn emit_call(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        register_slot: Value,
+        argument_count: u32,
+        pc: u32,
+        next_pc: u32,
+        next: Block,
+        exit: Block,
+    ) {
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, call as *const () as usize as i64);
+        let args = builder.ins().iconst(types::I32, i64::from(argument_count));
+        let pc = builder.ins().iconst(types::I32, i64::from(pc));
+        let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
+        let call = builder.ins().call_indirect(
+            self.call,
+            helper,
+            &[context, register_slot, args, pc, continuation],
+        );
+        let status = builder.inst_results(call)[0];
+        let completed = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, status, i64::from(next_pc));
+        builder
+            .ins()
+            .brif(completed, next, &[], exit, &[status.into()]);
+    }
+}
+
+extern "C" fn call(
+    context: *mut Context,
+    register_slot: *mut *mut JsValue,
+    argument_count: u32,
+    pc: u32,
+    next: u32,
+) -> u64 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let status = context.jit_execute_operation::<false>(pc, Opcode::Call, |context, _| {
+        context.vm.frame_mut().pc = next;
+        Call::operation(argument_count.into(), context)
+    });
+    if status != u64::from(next) {
+        return status;
+    }
+    if context.requires_execution_checkpoints() {
+        return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
+    }
+    // SAFETY: the unmetered activation supplies a live, aligned register slot.
+    unsafe { register_slot.write(context.vm.jit_registers()) };
+    status
+}
+
+extern "C" fn check_return(context: *mut Context, _: u32, _: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    u8::from(!context.vm.frame().construct())
+}
+
+extern "C" fn return_from_frame(context: *mut Context, next: u32) -> u64 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    context.vm.frame_mut().pc = next;
+    context.jit_handle_return()
 }
 
 extern "C" fn load_this(context: *mut Context, dst: u32, _: u32, _: u32) -> u8 {

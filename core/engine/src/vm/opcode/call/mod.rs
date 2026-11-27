@@ -336,7 +336,7 @@ impl Call {
     }
 
     #[inline(always)]
-    pub(super) fn operation(
+    pub(crate) fn operation(
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {

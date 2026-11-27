@@ -3187,6 +3187,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             jit_tiering: Cell::new(crate::vm::JitTieringCache::default()),
             #[cfg(feature = "jit")]
             jit_leaf_entry: Cell::new(crate::vm::JitLeafEntryCache::default()),
+            #[cfg(feature = "jit")]
+            jit_ready_entry: Cell::new(None),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         };
