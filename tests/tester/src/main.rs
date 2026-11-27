@@ -73,16 +73,14 @@ struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    #[cfg(feature = "jit")]
     fn apply_jit_threshold(self, context: &mut boa_engine::Context) {
-        #[cfg(feature = "jit")]
         if let Some(threshold) = self.jit_threshold {
             context.set_jit_thresholds(boa_engine::jit::JitThresholds {
                 function_entries: threshold,
                 loop_backedges: threshold,
             });
         }
-        #[cfg(not(feature = "jit"))]
-        let _ = context;
     }
 
     #[cfg(feature = "jit")]

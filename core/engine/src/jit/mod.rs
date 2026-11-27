@@ -3044,8 +3044,10 @@ impl JitBackend {
         } else {
             self.compile_codeblock_with_kind(
                 code,
-                charge_execution_checkpoints,
-                charge_loop_iterations,
+                native::NativeAccounting {
+                    execution_checkpoints: charge_execution_checkpoints,
+                    loop_iterations: charge_loop_iterations,
+                },
                 diagnostic,
                 code.jit_admission(self.id) == crate::vm::JitAdmissionState::Allowed,
             )
@@ -3209,7 +3211,7 @@ impl JitBackend {
             match frame.code_block.jit_admission(self.id) {
                 crate::vm::JitAdmissionState::Allowed => {}
                 crate::vm::JitAdmissionState::AllowedBoxed => {
-                    key.entry_point = JitEntryPoint::Boxed
+                    key.entry_point = JitEntryPoint::Boxed;
                 }
                 _ => return None,
             }
@@ -3448,7 +3450,11 @@ impl JitBackend {
     #[must_use]
     #[cfg(test)]
     fn compile_codeblock(&mut self, code: &CodeBlock) -> extern "C" fn(*mut Context) -> u64 {
-        match self.compile_codeblock_with_kind(code, false, false, false, false) {
+        let accounting = native::NativeAccounting {
+            execution_checkpoints: false,
+            loop_iterations: false,
+        };
+        match self.compile_codeblock_with_kind(code, accounting, false, false) {
             FunctionCompileResult::Compiled {
                 entry: CompiledEntry::Specialized(entry),
                 ..
@@ -3465,8 +3471,7 @@ impl JitBackend {
     fn compile_codeblock_with_kind(
         &mut self,
         code: &CodeBlock,
-        charge_execution_checkpoints: bool,
-        charge_loop_iterations: bool,
+        accounting: native::NativeAccounting,
         instrument_storage: bool,
         boxed_fallback: bool,
     ) -> FunctionCompileResult {
@@ -3475,10 +3480,7 @@ impl JitBackend {
             self,
             code,
             native::NativeCompileOptions {
-                accounting: native::NativeAccounting {
-                    execution_checkpoints: charge_execution_checkpoints,
-                    loop_iterations: charge_loop_iterations,
-                },
+                accounting,
                 diagnostics: native::NativeDiagnostics {
                     collect_metadata: collect_diagnostic_metadata,
                     instrument_storage,
@@ -3497,7 +3499,7 @@ impl JitBackend {
                 rejection: None,
             },
             native::NativeCompileResult::Rejected(_) if boxed_fallback => {
-                self.compile_boxed_codeblock(code, charge_execution_checkpoints)
+                self.compile_boxed_codeblock(code, accounting.execution_checkpoints)
             }
             native::NativeCompileResult::Rejected(rejection) => {
                 let (entry, code_bytes) = match self.compile_shim_codeblock(code) {

@@ -341,6 +341,7 @@ impl Test {
                     .configure(Context::builder())
                     .build()
                     .expect("cannot fail with default global object");
+                #[cfg(feature = "jit")]
                 execution_options.apply_jit_threshold(context);
 
                 if self.is_module() {
@@ -517,6 +518,7 @@ impl Test {
             .can_block(!self.flags.contains(TestFlags::CAN_BLOCK_IS_FALSE))
             .build()
             .expect("cannot fail with default global object");
+        #[cfg(feature = "jit")]
         execution_options.apply_jit_threshold(&mut context);
 
         context.set_optimizer_options(execution_options.optimizer_options);

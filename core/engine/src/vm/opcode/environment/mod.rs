@@ -58,6 +58,7 @@ impl Operation for GetFunctionObject {
 pub(crate) struct This;
 
 impl This {
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn load_cached(dst: RegisterOperand, context: &mut Context) -> bool {
         let frame = context.vm.frame();
