@@ -2389,7 +2389,7 @@ impl RegExp {
         }
 
         let limit = limit as usize;
-        let mut pieces = Vec::new();
+        let mut pieces = ThinVec::new();
         let mut previous_end = 0;
         'matches: for matched in matches {
             if matched.start() == input.len() {
@@ -2418,7 +2418,7 @@ impl RegExp {
         if pieces.len() < limit {
             pieces.push(input.get_expect(previous_end..).into());
         }
-        Array::create_array_from_list(pieces, context)
+        Array::create_array_from_dense_elements(pieces, context)
     }
 
     /// Split with the intrinsic `RegExp` matcher when the observable properties are original.

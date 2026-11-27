@@ -400,7 +400,15 @@ impl Array {
         //     b. Set n to n + 1.
         // 5. Return array.
         // NOTE: This deviates from the spec, but it should have the same behaviour.
-        let elements: ThinVec<_> = elements.into_iter().collect();
+        Self::create_array_from_dense_elements(elements.into_iter().collect(), context)
+    }
+
+    /// Create an array whose indexed storage is already populated.
+    #[inline]
+    pub(crate) fn create_array_from_dense_elements(
+        elements: ThinVec<JsValue>,
+        context: &Context,
+    ) -> JsObject {
         let length = elements.len();
 
         context
