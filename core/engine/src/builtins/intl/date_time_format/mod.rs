@@ -1241,7 +1241,9 @@ fn require_date_time_format(value: &JsValue) -> JsResult<JsObject<DateTimeFormat
     value
         .as_object()
         .and_then(|o| o.downcast::<DateTimeFormat>().ok())
-        .ok_or_else(|| js_error!(TypeError: "value was not an initialized `Intl.DateTimeFormat` object"))
+        .ok_or_else(
+            || js_error!(TypeError: "value was not an initialized `Intl.DateTimeFormat` object"),
+        )
 }
 
 /// Abstract operation [`UnwrapDateTimeFormat ( dtf )`][spec].

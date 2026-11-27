@@ -6814,7 +6814,8 @@ mod tests {
                 let after = native.stats_after.expect("JIT was enabled");
                 let entry_delta = after.osr.entries - before.osr.entries;
                 assert_eq!(
-                    entry_delta, u64::from(limit > 0),
+                    entry_delta,
+                    u64::from(limit > 0),
                     "loop-limit entry mismatch at limit {limit}, cache_hit={cache_hit}: {after:?}"
                 );
 

@@ -74,6 +74,21 @@ fn dtf_basic() {
 
 #[cfg(feature = "intl_bundled")]
 #[test]
+fn dtf_formats_date_ranges_using_bundled_data() {
+    run_test_actions([
+        TestAction::run(
+            "const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
+             const end = Date.UTC(1970, 0, 3);
+             const range = dtf.formatRange(0, end);",
+        ),
+        TestAction::assert("range.includes('1970') && range.includes('1/3')"),
+        TestAction::assert("dtf.formatRange(0, 0) === dtf.format(0)"),
+        TestAction::assert("dtf.formatRange(0, end) === range"),
+    ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
 fn dtf_uses_the_host_timezone_when_time_zone_is_omitted() {
     struct HelsinkiHooks;
 
