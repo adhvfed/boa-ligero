@@ -6,10 +6,13 @@ use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
 
 use crate::{
-    JsString,
-    object::shape::{
-        Shape, WeakShape,
-        slot::{Slot, SlotAttributes},
+    JsString, JsValue,
+    object::{
+        ErasedObject,
+        shape::{
+            Shape, WeakShape,
+            slot::{Slot, SlotAttributes},
+        },
     },
 };
 
@@ -80,11 +83,9 @@ struct ElementICEntry {
 ///
 /// ## GC soundness
 ///
-/// The same fused address + liveness discipline as [`CacheEntry::matches`]
-/// applies here: we store the raw heap address alongside a [`WeakShape`]
-/// liveness guard, and the two checks are always performed together in
-/// [`ElementIC::matches`]. Splitting them would reintroduce the
-/// address-reuse false-positive described in the [`CacheEntry`] docs.
+/// The raw heap address is stored alongside a [`WeakShape`] liveness guard,
+/// and the two checks are always performed together in
+/// [`ElementIC::matches`] so a reused address cannot hit a stale entry.
 ///
 /// ## JIT fuel
 ///
@@ -158,74 +159,15 @@ impl ElementIC {
 // ---------------------------------------------------------------------------
 
 /// A cached shape-to-slot mapping for a polymorphic inline cache.
-///
-/// The address compare and the liveness check are intentionally fused into
-/// [`CacheEntry::matches`]. Both halves are load-bearing for GC soundness —
-/// see [`WeakShape::is_upgradable`] for the finalize-before-sweep argument
-/// that the IC hit path relies on. Splitting them out for "one less load"
-/// would silently reintroduce the use-after-free class of bug, so the
-/// raw address field is private and there is no public accessor that
-/// returns it without also checking liveness.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct CacheEntry {
-    /// Address of the cached shape's `Inner` GC allocation. Used for the
-    /// pointer-equality check that dominates the IC hit path.
-    ///
-    /// **Private on purpose.** Callers consume cache entries through
-    /// [`CacheEntry::matches`], which pairs this load with the liveness
-    /// check. Reading `shape_addr` alone is unsound: if the cached shape's
-    /// allocation has been freed, the GC is free to reuse its address for
-    /// a fresh allocation, and an unguarded pointer-equality compare will
-    /// produce a false-positive hit on the new (and very different) shape.
-    #[unsafe_ignore_trace]
-    shape_addr: usize,
-
-    /// Weak reference to the cached shape. Only consulted on the IC hit
-    /// path for an aliveness check (`is_upgradable()`, no atomic ops); the
-    /// `upgrade()` path is reserved for cold operations.
     pub(crate) shape: WeakShape,
 
-    /// Shape of the immediate prototype that owned an inherited property.
-    /// Receiver shapes do not change when their prototype object adds,
-    /// removes, or reconfigures a property, so inherited-property hits must
-    /// validate this second dependency as well. `None` denotes an own slot.
-    #[unsafe_ignore_trace]
-    prototype_shape_addr: Option<usize>,
-
-    /// Weak liveness guard paired with [`Self::prototype_shape_addr`].
+    /// Shape of the immediate prototype that owns an inherited property.
     prototype_shape: Option<WeakShape>,
 
-    /// Slot within the shape's property table where the property lives.
     #[unsafe_ignore_trace]
     pub(crate) slot: Slot,
-}
-
-impl CacheEntry {
-    /// Fused address + liveness check.
-    ///
-    /// Returns `true` iff `shape`'s GC allocation is the one this entry
-    /// cached *and* that allocation is still live. The two checks must
-    /// stay paired: see [`WeakShape::is_upgradable`] for the
-    /// finalize-before-sweep argument that makes this single combined
-    /// check sufficient (and the equivalent of an `upgrade()` call,
-    /// minus the atomic ref-count traffic).
-    #[inline]
-    pub(crate) fn matches(&self, shape: &Shape) -> bool {
-        if self.shape_addr != shape.to_addr_usize() || !self.shape.is_upgradable() {
-            return false;
-        }
-
-        let (Some(expected_addr), Some(expected_shape)) =
-            (self.prototype_shape_addr, self.prototype_shape.as_ref())
-        else {
-            return self.prototype_shape_addr.is_none() && self.prototype_shape.is_none();
-        };
-        let Some(prototype) = shape.prototype() else {
-            return false;
-        };
-        let prototype = prototype.borrow();
-        expected_addr == prototype.shape().to_addr_usize() && expected_shape.is_upgradable()
-    }
 }
 
 /// An inline cache entry for a property access.
@@ -251,9 +193,6 @@ impl fmt::Display for InlineCache {
         }
 
         let entries = self.entries.borrow();
-        // `shape_addr` is private — `WeakShape::to_addr_usize()` returns the
-        // same address while the shape is live and `0` once it's been
-        // collected, which is a strictly more informative display anyway.
         let entries = entries.iter().map(|e| e.shape.to_addr_usize()).format(", ");
 
         write!(f, "({entries:#x}))")
@@ -282,27 +221,21 @@ impl InlineCache {
         // Cleanup pass: drop entries whose shape has been collected. This
         // is the only place we pay the cost of touching weak refs, since
         // `set` runs only on misses.
-        entries.retain(|entry| entry.shape.is_upgradable());
+        entries.retain(|entry| entry.shape.is_upgradable() && !entry.shape.points_to(shape));
 
-        let (prototype_shape_addr, prototype_shape) =
-            if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                let Some(prototype) = shape.prototype() else {
-                    return;
-                };
-                let prototype = prototype.borrow();
-                let prototype_shape = prototype.shape();
-                (
-                    Some(prototype_shape.to_addr_usize()),
-                    Some(prototype_shape.into()),
-                )
-            } else {
-                (None, None)
+        let prototype_shape = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+            let Some(prototype_shape) =
+                shape.with_prototype(|prototype| prototype.map(|obj| obj.borrow().shape().into()))
+            else {
+                return;
             };
+            Some(prototype_shape)
+        } else {
+            None
+        };
 
         let new_entry = CacheEntry {
-            shape_addr: shape.to_addr_usize(),
             shape: shape.into(),
-            prototype_shape_addr,
             prototype_shape,
             slot,
         };
@@ -314,34 +247,49 @@ impl InlineCache {
         }
     }
 
-    /// Fast IC lookup. Returns the cached `Slot` for the given shape, or
-    /// `None` on miss / megamorphic / cache-stale.
-    ///
-    /// This is the hot path of every cached property access. The work is:
-    ///   * one branch on `megamorphic`
-    ///   * a borrow of the entries vec (debug-checked refcount in
-    ///     `GcRefCell`, ~one load + cmov)
-    ///   * up to `PIC_CAPACITY` (=4) [`CacheEntry::matches`] calls — each
-    ///     a pointer-equality compare paired with a plain-load liveness
-    ///     check on the entry's `WeakShape`
-    ///
-    /// The previous implementation called `WeakShape::upgrade()` per
-    /// candidate entry, costing two atomic ref-count operations per IC hit
-    /// (one to construct the `Gc`, one to drop it).
+    /// Load a cached property from its own or inherited storage slot.
+    #[inline]
+    pub(crate) fn read_data(&self, object: &ErasedObject) -> Option<JsValue> {
+        let shape = object.shape();
+        self.with_entry(shape, |entry| {
+            if entry.slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            let load = |owner: &ErasedObject| {
+                owner.properties().storage[entry.slot.index as usize].clone()
+            };
+
+            let Some(prototype_shape) = &entry.prototype_shape else {
+                return Some(load(object));
+            };
+            shape.with_prototype(|prototype| {
+                let prototype = prototype?.borrow();
+                prototype_shape
+                    .points_to(prototype.shape())
+                    .then(|| load(&prototype))
+            })
+        })
+    }
+
+    /// Look up the cached slot for a receiver shape.
     #[inline]
     pub(crate) fn get(&self, shape: &Shape) -> Option<Slot> {
-        if self.megamorphic.get() {
-            return None;
-        }
-
-        let entries = self.entries.borrow();
-
-        for entry in entries.iter() {
-            if entry.matches(shape) {
+        self.with_entry(shape, |entry| {
+            let Some(prototype_shape) = &entry.prototype_shape else {
                 return Some(entry.slot);
-            }
-        }
+            };
+            shape.with_prototype(|prototype| {
+                prototype_shape
+                    .points_to(prototype?.borrow().shape())
+                    .then_some(entry.slot)
+            })
+        })
+    }
 
-        None
+    #[inline]
+    fn with_entry<R>(&self, shape: &Shape, f: impl FnOnce(&CacheEntry) -> Option<R>) -> Option<R> {
+        let entries = self.entries.borrow();
+        let entry = entries.iter().find(|entry| entry.shape.points_to(shape))?;
+        f(entry)
     }
 }

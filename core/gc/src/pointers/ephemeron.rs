@@ -87,6 +87,14 @@ impl<K: Trace + ?Sized, V: Trace> Ephemeron<K, V> {
         unsafe { self.inner_ptr.as_ref().value().is_some() }
     }
 
+    #[inline]
+    pub(crate) fn has_key(&self, key: &Gc<K>) -> bool {
+        // SAFETY: The ephemeron allocation is live and the collector clears
+        // its key before reclaiming the key's allocation.
+        let weak_key = unsafe { self.inner_ptr.as_ref().key_ptr() };
+        weak_key.is_some_and(|ptr| std::ptr::addr_eq(ptr.as_ptr(), key.inner_ptr().as_ptr()))
+    }
+
     /// Returns `true` if the two `Ephemeron`s point to the same allocation.
     #[must_use]
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {

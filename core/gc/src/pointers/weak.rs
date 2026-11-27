@@ -36,6 +36,13 @@ impl<T: Trace + ?Sized> WeakGc<T> {
         self.inner.has_value()
     }
 
+    /// Tests whether this weak pointer refers to the given live allocation.
+    #[inline]
+    #[must_use]
+    pub fn points_to(&self, value: &Gc<T>) -> bool {
+        self.inner.has_key(value)
+    }
+
     #[must_use]
     pub(crate) const fn inner(&self) -> &Ephemeron<T, ()> {
         &self.inner

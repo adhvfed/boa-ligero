@@ -412,7 +412,42 @@ fn inherited_property_cache_misses_after_prototype_shape_changes() -> JsResult<(
 }
 
 #[test]
-fn getter_that_redefines_itself_seeds_cache_with_lookup_shape() -> JsResult<()> {
+fn property_read_cache_handles_accessors_proxies_and_changed_slots() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function read(object) { return object.value; }
+        const prototype = { first: 0, value: 1 };
+        const object = Object.create(prototype);
+        const values = [read(object), read(object)];
+
+        delete prototype.first;
+        values.push(read(object), read(object));
+        Object.defineProperty(prototype, "value", {
+            get() { return this.marker; },
+            configurable: true,
+        });
+        object.marker = 2;
+        values.push(read(object), read(object));
+
+        Object.setPrototypeOf(object, { value: 3 });
+        values.push(read(object), read(object));
+        values.push(read(new Proxy(object, { get() { return 4; } })));
+
+        const own = { first: 0, value: 5 };
+        values.push(read(own), read(own));
+        delete own.first;
+        values.push(read(own), read(own));
+        values.join(",");
+        "#,
+    ))?;
+
+    assert_eq!(result, js_string!("1,1,1,1,2,2,3,3,4,5,5,5,5").into());
+    Ok(())
+}
+
+#[test]
+fn getter_that_redefines_itself_can_be_read_again() -> JsResult<()> {
     let context = &mut Context::default();
     let result = context.eval(Source::from_bytes(
         r#"

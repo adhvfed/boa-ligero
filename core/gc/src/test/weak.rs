@@ -31,6 +31,22 @@ mod miri {
     }
 
     #[test]
+    fn weak_identity_requires_the_live_key() {
+        run_test(|| {
+            let key = Gc::new(3);
+            let other = Gc::new(3);
+            let weak = WeakGc::new(&key);
+
+            assert!(weak.points_to(&key.clone()));
+            assert!(!weak.points_to(&other));
+            drop(key);
+            force_collect();
+            assert!(!weak.is_upgradable());
+            assert!(!weak.points_to(&Gc::new(3)));
+        });
+    }
+
+    #[test]
     fn eph_ephemeron_test() {
         run_test(|| {
             let gc_value = Gc::new(3);

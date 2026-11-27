@@ -58,6 +58,11 @@ impl UniqueShape {
         self.inner.prototype.borrow().clone()
     }
 
+    #[inline]
+    pub(super) fn with_prototype<R>(&self, f: impl FnOnce(&JsPrototype) -> R) -> R {
+        f(&self.inner.prototype.borrow())
+    }
+
     /// Get the property table of the [`UniqueShape`].
     fn property_table(&self) -> &RefCell<PropertyTableInner> {
         &self.inner.property_table
@@ -274,6 +279,11 @@ impl WeakUniqueShape {
     #[must_use]
     pub(crate) fn is_upgradable(&self) -> bool {
         self.inner.is_upgradable()
+    }
+
+    #[inline]
+    pub(super) fn points_to(&self, shape: &UniqueShape) -> bool {
+        self.inner.points_to(&shape.inner)
     }
 }
 

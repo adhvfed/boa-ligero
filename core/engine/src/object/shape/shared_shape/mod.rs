@@ -140,6 +140,11 @@ impl SharedShape {
     pub fn prototype(&self) -> JsPrototype {
         self.inner.prototype.clone()
     }
+
+    #[inline]
+    pub(super) fn prototype_ref(&self) -> Option<&JsObject> {
+        self.inner.prototype.as_ref()
+    }
     /// Get the property this [`SharedShape`] refers to.
     pub(crate) fn property(&self) -> (PropertyKey, Slot) {
         let inner = self.property_table().inner().borrow();
@@ -498,6 +503,11 @@ impl WeakSharedShape {
     #[must_use]
     pub(crate) fn is_upgradable(&self) -> bool {
         self.inner.is_upgradable()
+    }
+
+    #[inline]
+    pub(super) fn points_to(&self, shape: &SharedShape) -> bool {
+        self.inner.points_to(&shape.inner)
     }
 }
 

@@ -4,7 +4,7 @@ use crate::{
     Context, JsResult, JsValue,
     environments::Environment,
     error::JsNativeError,
-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
+    object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
     vm::{
         BindingReference,
@@ -126,37 +126,28 @@ impl GetNameGlobal {
         ic_index: IndexOperand,
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.global_object();
-
+        let object = context.realm().global_object();
         let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
-
-        let object_borrowed = object.borrow();
-        if let Some(slot) = ic.get(object_borrowed.shape()) {
-            let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                let prototype = object_borrowed
-                    .shape()
-                    .prototype()
-                    .expect("prototype should have value");
-                let prototype = prototype.borrow();
-                prototype.properties().storage[slot.index as usize].clone()
-            } else {
-                object_borrowed.properties().storage[slot.index as usize].clone()
-            };
-
-            drop(object_borrowed);
-            if slot.attributes.has_get() && result.is_object() {
-                result = result.as_object().expect("should contain getter").call(
-                    &object.clone().into(),
-                    &[],
-                    context,
-                )?;
-            }
-            context.vm.set_register(dst.into(), result);
+        let cached = object
+            .uses_ordinary_property_reads()
+            .then(|| ic.read_data(&object.borrow()))
+            .flatten();
+        if let Some(value) = cached {
+            context.vm.set_register(dst.into(), value);
             return Ok(());
         }
 
-        drop(object_borrowed);
+        Self::get_global_slow(dst, ic_index, context)
+    }
 
+    #[cold]
+    fn get_global_slow(
+        dst: RegisterOperand,
+        ic_index: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let object = context.global_object();
+        let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
         let name = ic.name.clone();
         let key: PropertyKey = name.clone().into();
 
@@ -170,7 +161,7 @@ impl GetNameGlobal {
 
         // Cache the property.
         let slot = *context.slot();
-        if slot.is_cacheable() {
+        if slot.is_cacheable() && !slot.attributes.is_accessor_descriptor() {
             let ic = &context.vm.frame().code_block.ic[usize::from(ic_index)];
             let object_borrowed = object.borrow();
             let shape = object_borrowed.shape();
