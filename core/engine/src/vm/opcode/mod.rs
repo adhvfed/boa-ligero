@@ -532,7 +532,7 @@ macro_rules! generate_opcodes {
                         Opcode::$Variant,
                         [<handle_ $Variant:snake>],
                     );
-                    if !register_slot.is_null() && status <= u64::from(u32::MAX) {
+                    if !CHECK_BUDGET && status <= u64::from(u32::MAX) {
                         // An embedder callback can start an instruction budget
                         // while an unmetered native frame is running.
                         if context.requires_execution_checkpoints() {
@@ -542,8 +542,8 @@ macro_rules! generate_opcodes {
                                 status as u32,
                             );
                         }
-                        // SAFETY: the caller provided a live, aligned slot in
-                        // its native activation and is the sole reader.
+                        // SAFETY: an unmetered activation supplies a live,
+                        // aligned register slot and is its sole reader.
                         unsafe { register_slot.write(context.vm.jit_registers()) };
                     }
                     status
@@ -552,12 +552,12 @@ macro_rules! generate_opcodes {
         )*
 
         #[cfg(feature = "jit")]
-        pub(crate) const JIT_BASELINE_OPS: [JitBaselineOp; 256] = [
+        pub(crate) static JIT_BASELINE_OPS: [JitBaselineOp; 256] = [
             $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<true> },)*
         ];
 
         #[cfg(feature = "jit")]
-        pub(crate) const JIT_BASELINE_UNMETERED_OPS: [JitBaselineOp; 256] = [
+        pub(crate) static JIT_BASELINE_UNMETERED_OPS: [JitBaselineOp; 256] = [
             $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<false> },)*
         ];
 
