@@ -73,6 +73,25 @@ fn basic_op() {
 }
 
 #[test]
+fn interpreter_dispatch_preserves_completion_and_unwinds_errors() {
+    let mut context = Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+
+    let error = context
+        .eval(Source::from_bytes("function fail() { throw 17; } fail();"))
+        .expect_err("the thrown value must reach the caller");
+    assert_eq!(error.as_opaque(), Some(&JsValue::from(17)));
+
+    let value = context
+        .eval(Source::from_bytes(
+            "function recover() { try { fail(); } catch (error) { return error + 1; } } recover();",
+        ))
+        .expect("evaluation after an uncaught throw must preserve the stack");
+    assert_eq!(value, JsValue::from(18));
+}
+
+#[test]
 fn updates_preserve_numeric_coercion_and_overflow() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

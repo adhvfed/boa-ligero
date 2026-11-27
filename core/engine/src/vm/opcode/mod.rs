@@ -19,6 +19,8 @@ use crate::{
 };
 use args::{Argument, read};
 use std::ops::ControlFlow;
+#[cfg(not(feature = "trace"))]
+use std::ptr::NonNull;
 use thin_vec::ThinVec;
 
 mod args;
@@ -343,6 +345,24 @@ impl Opcode {
     pub(crate) fn decode(instruction: u8) -> Self {
         Self::from(instruction)
     }
+
+    /// Dispatch an interpreter opcode. Only a stopped opcode writes a completion record.
+    ///
+    /// # Safety
+    /// `pc` must identify this opcode in the current frame. `operands` must be
+    /// the bytecode suffix after that opcode and remain valid through decoding.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn dispatch_interpreter(
+        self,
+        context: &mut Context,
+        pc: u32,
+        operands: NonNull<[u8]>,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        // SAFETY: The caller supplies the live operand bytes.
+        unsafe { INTERPRETER_HANDLERS[self as usize](context, pc, operands, completion) }
+    }
 }
 
 fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>) {
@@ -413,8 +433,10 @@ macro_rules! generate_opcodes {
             )*
         }
 
+        #[cfg(any(feature = "jit", feature = "trace"))]
         type OpcodeHandler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
 
+        #[cfg(any(feature = "jit", feature = "trace"))]
         pub(crate) const OPCODE_HANDLERS: [OpcodeHandler; 256] = {
             [
                 $(
@@ -422,6 +444,39 @@ macro_rules! generate_opcodes {
                 )*
             ]
         };
+
+        #[cfg(not(feature = "trace"))]
+        type InterpreterHandler =
+            unsafe fn(&mut Context, u32, NonNull<[u8]>, &mut Option<CompletionRecord>) -> bool;
+
+        #[cfg(not(feature = "trace"))]
+        const INTERPRETER_HANDLERS: [InterpreterHandler; 256] = [
+            $(pastey::paste! { [<interpret_ $Variant:snake>] },)*
+        ];
+
+        $(
+            #[cfg(not(feature = "trace"))]
+            pastey::paste! {
+                #[allow(unused_parens)]
+                unsafe fn [<interpret_ $Variant:snake>](
+                    context: &mut Context,
+                    pc: u32,
+                    operands: NonNull<[u8]>,
+                    completion: &mut Option<CompletionRecord>,
+                ) -> bool {
+                    // SAFETY: The dispatcher guarantees that these bytes stay live
+                    // through decoding. The operation only receives owned operands.
+                    let (args, width) = <($($($FieldType),*)?)>::decode(unsafe { operands.as_ref() }, 0);
+                    context.vm.frame_mut().pc = (pc as usize + 1 + width) as u32;
+                    let result = $Variant::operation(args, context);
+                    if let ControlFlow::Break(record) = IntoCompletionRecord::into_completion_record(result, context) {
+                        *completion = Some(record);
+                        return true;
+                    }
+                    false
+                }
+            }
+        )*
 
         type OpcodeHandlerBudget = fn(&mut Context, usize, &mut u32) -> ControlFlow<CompletionRecord>;
 
@@ -434,6 +489,7 @@ macro_rules! generate_opcodes {
         };
 
         $(
+            #[cfg(any(feature = "jit", feature = "trace"))]
             pastey::paste! {
                 #[inline(always)]
                 #[allow(unused_parens)]

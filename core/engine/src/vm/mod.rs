@@ -12,7 +12,7 @@ use crate::{
     object::JsFunction,
     realm::Realm,
     script::Script,
-    vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
+    vm::opcode::OPCODE_HANDLERS_BUDGET,
     vm::shadow_stack::ErrorStack,
 };
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
@@ -21,6 +21,8 @@ use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
 
 #[cfg(feature = "trace")]
 use crate::sys::time::Instant as TraceInstant;
+#[cfg(any(feature = "jit", feature = "trace"))]
+use crate::vm::opcode::OPCODE_HANDLERS;
 
 #[allow(unused_imports)]
 pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
@@ -1541,20 +1543,52 @@ impl Context {
 
     /// Run the current frame using only the bytecode interpreter.
     pub(crate) fn run_interpreter(&mut self) -> CompletionRecord {
+        #[cfg(not(feature = "trace"))]
+        let mut completion = None;
+
         loop {
             let frame = self.vm.frame();
-            let pc = frame.pc as usize;
-            let Some(byte) = frame.code_block.bytecode.bytes.get(pc) else {
+            let pc = frame.pc;
+            #[cfg(feature = "trace")]
+            let Some(&byte) = frame.code_block.bytecode.bytes.get(pc as usize) else {
                 break;
             };
-            let opcode = Opcode::decode(*byte);
+            #[cfg(not(feature = "trace"))]
+            let Some((&byte, operands)) = frame
+                .code_block
+                .bytecode
+                .bytes
+                .get(pc as usize..)
+                .and_then(<[u8]>::split_first)
+            else {
+                break;
+            };
+            let opcode = Opcode::decode(byte);
 
-            match self.execute_one(
-                |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc),
+            #[cfg(feature = "trace")]
+            if let ControlFlow::Break(value) = self.execute_one(
+                |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
                 opcode,
             ) {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(value) => return value,
+                return value;
+            }
+
+            #[cfg(not(feature = "trace"))]
+            {
+                let operands = std::ptr::NonNull::from(operands);
+                if let Err(error) = self.consume_instruction_budget() {
+                    // Route limit errors through ordinary frame unwinding.
+                    if let ControlFlow::Break(record) = self.handle_error(error.into()) {
+                        return record;
+                    }
+                    continue;
+                }
+                // SAFETY: The current frame owns the bytecode. A successful budget
+                // check leaves that frame in place, and handlers decode before running
+                // any operation that can change frames.
+                if unsafe { opcode.dispatch_interpreter(self, pc, operands, &mut completion) } {
+                    return completion.expect("a completed opcode must provide its record");
+                }
             }
         }
 
