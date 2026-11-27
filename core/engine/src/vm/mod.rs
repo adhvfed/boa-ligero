@@ -724,6 +724,15 @@ impl Vm {
         unsafe { self.stack.stack.get_unchecked(rp + index) }
     }
 
+    /// Address of the current traced register window. An opcode handler can
+    /// grow or replace the value stack, so generated code refreshes this
+    /// pointer after every handler it continues from.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_registers(&mut self) -> *mut JsValue {
+        let rp = self.frame().rp as usize;
+        self.stack.stack.as_mut_ptr().wrapping_add(rp)
+    }
+
     /// Takes the value from a register, replacing it with `undefined`.
     ///
     /// Use this instead of `get_register().clone()` when the register value is
@@ -1065,6 +1074,7 @@ enum InterpreterJitControl {
 #[cfg(feature = "jit")]
 enum JitRunOutcome {
     Completed(CompletionRecord),
+    ReachedCaller,
     RetireAndInterpret,
 }
 
@@ -1102,6 +1112,105 @@ impl Context {
 
         #[cfg(not(feature = "trace"))]
         self.execute_instruction(f, opcode)
+    }
+
+    /// Execute a boxed native instruction at its bytecode PC using the shared
+    /// interpreter handler. A plain PC is returned only within the same frame.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_execute_operation<const CHECK_BUDGET: bool>(
+        &mut self,
+        pc: u32,
+        opcode: Opcode,
+        handler: impl FnOnce(&mut Self, usize) -> ControlFlow<CompletionRecord>,
+    ) -> u64 {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
+        let depth = self.vm.frames.len();
+        let code_id = self.vm.frame().code_block.debug_id;
+        if opcode == Opcode::Call && self.active_jit_observes_interpreted_sites {
+            crate::jit::with_native_backend(self, |context, backend| {
+                context.observe_jit_interpreted_site(backend, opcode, pc);
+            });
+        }
+        let flow =
+            if CHECK_BUDGET && (cfg!(feature = "trace") || self.requires_execution_checkpoints()) {
+                self.vm.frame_mut().pc = pc;
+                self.execute_one(|context, _| handler(context, pc as usize), opcode)
+            } else {
+                handler(self, pc as usize)
+            };
+        if let ControlFlow::Break(record) = flow {
+            self.vm.jit_exit_pending = Some(JitExit {
+                kind: JitExitKind::Completion,
+                reason: if record.is_throw_completion() {
+                    JitExitReason::Exception
+                } else {
+                    JitExitReason::Return
+                },
+                pc,
+            });
+            self.vm.jit_pending = Some(record);
+            return JIT_BREAK_BIT;
+        }
+
+        match self.vm.frames.len().cmp(&depth) {
+            std::cmp::Ordering::Greater => self.jit_finish_call(depth, pc),
+            std::cmp::Ordering::Equal
+                if self.vm.frame().code_block.debug_id == code_id
+                    && self.vm.pending_exception.is_none() =>
+            {
+                u64::from(self.vm.frame().pc)
+            }
+            _ if opcode == Opcode::Return => {
+                JitExit::encode_with_reason(JitExitKind::Return, JitExitReason::Return, pc)
+            }
+            _ => JitExit::encode_with_reason(JitExitKind::Call, JitExitReason::Exception, pc),
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_finish_call(&mut self, depth: usize, call_pc: u32) -> u64 {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
+        let caller = &self.vm.frames[depth - 1];
+        let (code_id, next) = (caller.code_block.debug_id, caller.pc);
+        let result = crate::jit::with_native_backend(self, |context, backend| {
+            if !backend.enter_native_call() {
+                return None;
+            }
+            let outcome = context.run_native_callee(backend, depth);
+            backend.leave_native_call();
+            match outcome {
+                JitRunOutcome::Completed(record) => Some(ControlFlow::Break(record)),
+                JitRunOutcome::ReachedCaller => Some(ControlFlow::Continue(())),
+                JitRunOutcome::RetireAndInterpret => None,
+            }
+        })
+        .flatten()
+        .unwrap_or_else(|| self.run_interpreter_until_frame_depth(depth));
+        match result {
+            ControlFlow::Continue(())
+                if self.vm.frames.len() == depth
+                    && self.vm.frame().code_block.debug_id == code_id
+                    && self.vm.frame().pc == next
+                    && self.vm.pending_exception.is_none() =>
+            {
+                u64::from(next)
+            }
+            ControlFlow::Continue(()) => {
+                JitExit::encode_with_reason(JitExitKind::Call, JitExitReason::Exception, call_pc)
+            }
+            ControlFlow::Break(record) => {
+                self.vm.jit_exit_pending = Some(JitExit {
+                    kind: JitExitKind::Completion,
+                    reason: JitExitReason::Exception,
+                    pc: call_pc,
+                });
+                self.vm.jit_pending = Some(record);
+                JIT_BREAK_BIT
+            }
+        }
     }
 
     #[inline(always)]
@@ -1287,6 +1396,27 @@ impl Context {
                 });
                 self.vm.jit_pending = Some(record);
                 crate::jit::JIT_BREAK_BIT
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_handle_error(&mut self, error: JsError) -> u64 {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
+        let pc = self.vm.frame().pc;
+        match self.handle_error(error) {
+            ControlFlow::Continue(()) => {
+                JitExit::encode_with_reason(JitExitKind::Call, JitExitReason::Exception, pc)
+            }
+            ControlFlow::Break(record) => {
+                self.vm.jit_exit_pending = Some(JitExit {
+                    kind: JitExitKind::Completion,
+                    reason: JitExitReason::Exception,
+                    pc,
+                });
+                self.vm.jit_pending = Some(record);
+                JIT_BREAK_BIT
             }
         }
     }
@@ -1553,10 +1683,12 @@ impl Context {
                 };
             if let Some(next_pc) = observed_backedge {
                 let code = self.vm.frame().code_block.clone();
-                if OBSERVE_SITES && backend.observes_loop_backedges() {
-                    backend.record_closed_loop_backedge(&code, next_pc, pc);
-                }
-                if !self.vm.frame().jit_osr_closed() {
+                if self.vm.frame().jit_osr_closed() {
+                    if OBSERVE_SITES {
+                        backend.record_closed_loop_backedge(&code, next_pc, pc);
+                    }
+                } else {
+                    backend.record_loop_backedge(&code, next_pc, pc);
                     match self.schedule_jit_loop_backedge(backend, &code, next_pc, pc) {
                         InterpreterJitControl::Continue => {}
                         InterpreterJitControl::Reschedule => return ControlFlow::Continue(()),
@@ -1579,14 +1711,45 @@ impl Context {
         header_pc: u32,
         backedge_pc: u32,
     ) -> InterpreterJitControl {
-        match backend.schedule_loop_backedge(code, header_pc, backedge_pc, self) {
-            crate::jit::JitLoopScheduleAction::Cold => InterpreterJitControl::Continue,
-            crate::jit::JitLoopScheduleAction::Closed
-            | crate::jit::JitLoopScheduleAction::Resume => {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitLoopScheduleAction};
+
+        let action = backend.schedule_loop_backedge(code, header_pc, backedge_pc, self);
+        if action == JitLoopScheduleAction::Boxed && code.is_ordinary() {
+            if !backend.is_hot(code) {
+                return InterpreterJitControl::Continue;
+            }
+            if backend.admit_function_entry(code) {
+                // Boxed OSR runs the rest of the function and can pop this
+                // frame, so close the original frame before invoking it.
+                self.vm.frame_mut().mark_jit_osr_closed();
+                self.vm.frame_mut().mark_jit_entry_attempted();
+                if let Some(status) = backend.invoke_boxed_loop(code, self, header_pc) {
+                    if status & JIT_BREAK_BIT != 0 {
+                        return match self.vm.jit_pending.take() {
+                            Some(record) => InterpreterJitControl::Break(record),
+                            None => self.invalid_jit_loop_metadata(backend),
+                        };
+                    }
+                    if let Some(exit) = JitExit::decode(status)
+                        && exit.kind == JitExitKind::Deopt
+                    {
+                        self.vm.frame_mut().pc = exit.pc;
+                        backend.record_deopt();
+                    }
+                    return InterpreterJitControl::Reschedule;
+                }
+            }
+        }
+
+        match action {
+            JitLoopScheduleAction::Cold => InterpreterJitControl::Continue,
+            JitLoopScheduleAction::Closed
+            | JitLoopScheduleAction::Boxed
+            | JitLoopScheduleAction::Resume => {
                 self.vm.frame_mut().mark_jit_osr_closed();
                 InterpreterJitControl::Reschedule
             }
-            crate::jit::JitLoopScheduleAction::Break => {
+            JitLoopScheduleAction::Break => {
                 self.vm.frame_mut().mark_jit_osr_closed();
                 let Some(record) = self.vm.jit_pending.take() else {
                     return self.invalid_jit_loop_metadata(backend);
@@ -1594,7 +1757,7 @@ impl Context {
                 self.vm.jit_exit_pending = None;
                 InterpreterJitControl::Break(record)
             }
-            crate::jit::JitLoopScheduleAction::Invalid => self.invalid_jit_loop_metadata(backend),
+            JitLoopScheduleAction::Invalid => self.invalid_jit_loop_metadata(backend),
         }
     }
 
@@ -1713,6 +1876,24 @@ impl Context {
     #[cfg(feature = "jit")]
     pub(crate) fn run(&mut self) -> CompletionRecord {
         let Some(mut backend) = self.jit_backend.take() else {
+            if let Some(record) = crate::jit::with_native_backend(self, |context, backend| {
+                if !backend.enter_native_call() {
+                    return None;
+                }
+                let outcome = context.run_native_callee(backend, 0);
+                backend.leave_native_call();
+                match outcome {
+                    JitRunOutcome::Completed(record) => Some(record),
+                    JitRunOutcome::ReachedCaller => {
+                        unreachable!("host call has no scheduler boundary")
+                    }
+                    JitRunOutcome::RetireAndInterpret => None,
+                }
+            })
+            .flatten()
+            {
+                return record;
+            }
             let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, 0);
             let outer_observation =
                 std::mem::replace(&mut self.active_jit_observes_interpreted_sites, false);
@@ -1724,7 +1905,7 @@ impl Context {
 
         self.active_jit_backend_id = backend.id();
         self.active_jit_observes_interpreted_sites = backend.observes_interpreted_sites();
-        let outcome = self.run_with_jit_backend(&mut backend);
+        let outcome = self.run_with_jit_backend(&mut backend, 0);
         self.active_jit_backend_id = 0;
         self.active_jit_observes_interpreted_sites = false;
         match outcome {
@@ -1739,6 +1920,7 @@ impl Context {
                 drop(backend);
                 self.run_interpreter()
             }
+            JitRunOutcome::ReachedCaller => unreachable!("root JIT run has no caller boundary"),
         }
     }
 
@@ -1748,8 +1930,73 @@ impl Context {
     }
 
     #[cfg(feature = "jit")]
-    fn run_with_jit_backend(&mut self, backend: &mut crate::jit::JitBackend) -> JitRunOutcome {
+    fn run_native_callee(
+        &mut self,
+        backend: &mut crate::jit::JitBackend,
+        caller_depth: usize,
+    ) -> JitRunOutcome {
+        if let Some(status) = backend.invoke_ready_callee(self) {
+            if let ControlFlow::Break(record) = self.resume_from_jit_status(backend, status) {
+                return JitRunOutcome::Completed(record);
+            }
+            if self.vm.frames.len() <= caller_depth {
+                return JitRunOutcome::ReachedCaller;
+            }
+        }
+        self.run_with_jit_backend(backend, caller_depth)
+    }
+
+    #[cfg(feature = "jit")]
+    fn resume_from_jit_status(
+        &mut self,
+        backend: &mut crate::jit::JitBackend,
+        status: u64,
+    ) -> ControlFlow<CompletionRecord> {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind};
+
+        let exit = JitExit::decode(status);
+        if status & JIT_BREAK_BIT != 0
+            || exit.is_some_and(|exit| {
+                matches!(exit.kind, JitExitKind::Completion | JitExitKind::Budget)
+            })
+        {
+            return ControlFlow::Break(
+                self.vm
+                    .jit_pending
+                    .take()
+                    .expect("native completion record"),
+            );
+        }
+        match exit {
+            Some(JitExit {
+                kind: JitExitKind::Deopt,
+                pc,
+                ..
+            }) => {
+                self.vm.frame_mut().pc = pc;
+                backend.record_deopt();
+            }
+            Some(JitExit {
+                kind: JitExitKind::EntryRejected | JitExitKind::Continuation,
+                ..
+            }) => {
+                return ControlFlow::Break(CompletionRecord::Throw(JsNativeError::error().into()));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_with_jit_backend(
+        &mut self,
+        backend: &mut crate::jit::JitBackend,
+        caller_depth: usize,
+    ) -> JitRunOutcome {
         'scheduler: loop {
+            if self.vm.frames.len() <= caller_depth {
+                return JitRunOutcome::ReachedCaller;
+            }
             if backend.must_retire_before_interpreter() {
                 return JitRunOutcome::RetireAndInterpret;
             }
@@ -1781,7 +2028,7 @@ impl Context {
                 }
             } else if self.vm.frame().pc == 0 && !self.vm.frame().jit_entry_attempted() {
                 let code = entry_code.unwrap_or_else(|| self.vm.frame().code_block.clone());
-                if backend.is_hot(&code) {
+                if backend.is_function_hot(&code) {
                     self.vm.frame_mut().mark_jit_entry_attempted();
                     if !backend.admit_function_entry(&code) {
                         backend.prepare_call_free_entry(&code, self);
@@ -1791,51 +2038,10 @@ impl Context {
                         continue;
                     };
 
-                    if status & crate::jit::JIT_BREAK_BIT != 0 {
-                        return JitRunOutcome::Completed(
-                            self.vm
-                                .jit_pending
-                                .take()
-                                .expect("a break status must have stashed a completion record"),
-                        );
+                    if let ControlFlow::Break(record) = self.resume_from_jit_status(backend, status)
+                    {
+                        return JitRunOutcome::Completed(record);
                     }
-
-                    if let Some(exit) = crate::jit::JitExit::decode(status) {
-                        match exit.kind {
-                            crate::jit::JitExitKind::Deopt => {
-                                self.vm.frame_mut().pc = exit.pc;
-                                backend.record_deopt();
-                            }
-                            crate::jit::JitExitKind::Completion
-                            | crate::jit::JitExitKind::Budget => {
-                                return JitRunOutcome::Completed(
-                                    self.vm
-                                        .jit_pending
-                                        .take()
-                                        .expect("a completion exit must have stashed a record"),
-                                );
-                            }
-                            crate::jit::JitExitKind::Return | crate::jit::JitExitKind::Call => {
-                                // These transitions are reserved for the native
-                                // lowering ABI. The current shim entry returns an
-                                // untagged status and is handled below.
-                            }
-                            crate::jit::JitExitKind::EntryRejected
-                            | crate::jit::JitExitKind::Continuation => {
-                                // Loop-only exits are invalid for the PC-zero
-                                // function entry. No loop artifact is invokable
-                                // until the dedicated scheduler slice validates
-                                // the exit against its immutable region map.
-                                return JitRunOutcome::Completed(CompletionRecord::Throw(
-                                    JsError::from_native(JsNativeError::error()),
-                                ));
-                            }
-                        }
-                    }
-
-                    // A legacy shim entry either changed the current frame/PC or
-                    // completed a straight-line run. Continue scheduling from the
-                    // VM state it left behind.
                     continue 'scheduler;
                 }
             }
@@ -1930,7 +2136,8 @@ impl Context {
                         match self.schedule_jit_loop_backedge(backend, &code, header_pc, old_pc) {
                             InterpreterJitControl::Continue => {}
                             InterpreterJitControl::Reschedule => {
-                                if self.vm.frame().jit_loop_hotness_saturated()
+                                if self.vm.frames.len() == old_frame_depth
+                                    && self.vm.frame().jit_loop_hotness_saturated()
                                     && !backend.observes_loop_backedges()
                                     && !crate::jit::JitBackend::can_reenter_at_pc_zero(&code)
                                 {

@@ -117,7 +117,23 @@ pub use boa_macros::js_value;
 #[derive(Finalize, Debug, Clone, Trace)]
 // SAFETY: The wrapper has an empty finalizer and the inner value manages its drop.
 #[boa_gc(unsafe_no_drop)]
+#[repr(transparent)]
 pub struct JsValue(inner::InnerValue);
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl JsValue {
+    pub(crate) const JIT_KIND_MASK: u64 = inner::InnerValue::JIT_KIND_MASK;
+    pub(crate) const JIT_INT32_TAG: u64 = inner::InnerValue::JIT_INT32_TAG;
+    pub(crate) const JIT_FIRST_POINTER_TAG: u64 = inner::InnerValue::JIT_FIRST_POINTER_TAG;
+
+    pub(crate) fn jit_bits(&self) -> u64 {
+        self.0.jit_bits()
+    }
+}
 
 /// A non-owning, borrow-style handle to a [`JsObject`] held inside a
 /// [`JsValue`].

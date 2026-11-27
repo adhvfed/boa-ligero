@@ -329,6 +329,7 @@ const_assert!(f64::from_bits(bits::MASK_SYMBOL).is_nan());
 const_assert!(f64::from_bits(bits::MASK_BIGINT).is_nan());
 
 /// A NaN-boxed [`JsValue`]'s inner.
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
 pub(crate) struct NanBoxedValue {
     #[cfg(target_pointer_width = "32")]
     half: u32,
@@ -403,6 +404,18 @@ impl NanBoxedValue {
     pub(crate) fn has_pointer(&self) -> bool {
         // The four pointer tags share the exponent and the top two tag bits.
         self.value() & bits::MASK_OBJECT == bits::MASK_OBJECT
+    }
+
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_KIND_MASK: u64 = bits::MASK_KIND;
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_INT32_TAG: u64 = bits::MASK_INT32;
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_FIRST_POINTER_TAG: u64 = bits::MASK_OBJECT;
+
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) fn jit_bits(&self) -> u64 {
+        self.value()
     }
 
     /// Creates a new `NanBoxedValue` from an u64 value without checking the validity

@@ -544,7 +544,6 @@ impl Call {
                 continuation_pc,
             ) {
                 if status & crate::jit::JIT_BREAK_BIT == 0 {
-                    debug_assert_eq!(status, 0);
                     return ControlFlow::Continue(());
                 }
                 return ControlFlow::Break(
