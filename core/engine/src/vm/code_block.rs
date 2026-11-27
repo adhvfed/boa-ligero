@@ -36,6 +36,8 @@ pub(crate) enum JitAdmissionState {
     /// Native entry is denied and static bytecode contains no backward edge,
     /// so this frame can never become eligible for loop OSR.
     DeniedNoLoop,
+    /// The function uses the boxed baseline instead of numeric specialization.
+    AllowedBoxed,
 }
 
 #[cfg(feature = "jit")]
@@ -93,6 +95,7 @@ impl JitTieringCache {
             3 => JitAdmissionState::DeniedLeaf,
             4 => JitAdmissionState::DeniedSmall,
             5 => JitAdmissionState::DeniedNoLoop,
+            6 => JitAdmissionState::AllowedBoxed,
             _ => JitAdmissionState::Unknown,
         }
     }

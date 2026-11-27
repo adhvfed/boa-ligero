@@ -104,91 +104,6 @@ pub(super) fn admission_profile(
     .map(|instructions| instructions.static_profile())
 }
 
-/// Apply the conservative static screen for a first loop-OSR candidate.
-///
-/// This intentionally does not perform live-state analysis or promise that a
-/// nonzero-PC entry can be compiled. It answers the narrower profiling
-/// question: whether the decoded range from an observed header through its
-/// backedge contains only the Phase 1 numeric/control-flow subset and none of
-/// the calls or property helpers excluded from the first OSR ABI review.
-pub(super) fn loop_admission_profile(
-    code: &CodeBlock,
-    header_pc: u32,
-    backedge_pc: u32,
-) -> Result<NativeStaticProfile, NativeRejection> {
-    if let Some(kind) = eligibility_blocker(code) {
-        return Err(NativeRejection::new(kind, None, None, 0, 0));
-    }
-
-    let mut region = Vec::new();
-    let mut found_header = false;
-    let mut found_backedge = false;
-    let mut iterator = InstructionIterator::new(&code.bytecode);
-    while let Some((pc, opcode, instruction)) = iterator.next() {
-        let pc = pc as u32;
-        found_header |= pc == header_pc;
-        found_backedge |= pc == backedge_pc;
-        if pc >= header_pc && pc <= backedge_pc {
-            region.push((pc as usize, iterator.pc(), instruction));
-            let instruction = &region.last().expect("just pushed").2;
-            let region_excluded = matches!(
-                instruction,
-                Instruction::Call { .. }
-                    | Instruction::BitAnd { .. }
-                    | Instruction::BitOr { .. }
-                    | Instruction::BitXor { .. }
-                    | Instruction::GetLengthProperty { .. }
-                    | Instruction::GetPropertyByName { .. }
-                    | Instruction::GetPropertyByNameWithThis { .. }
-                    | Instruction::GetPropertyByValue { .. }
-                    | Instruction::GetPropertyByValuePush { .. }
-                    | Instruction::SetPropertyByName { .. }
-            );
-            if region_excluded || !is_supported(code, opcode, instruction) {
-                return Err(NativeRejection::new(
-                    JitCompileBlockerKind::UnsupportedOpcode,
-                    Some(opcode),
-                    Some(pc),
-                    region.len() - 1,
-                    region.len(),
-                ));
-            }
-        }
-    }
-
-    if !found_header || !found_backedge || region.is_empty() {
-        return Err(NativeRejection::new(
-            JitCompileBlockerKind::InvalidBranchTarget,
-            None,
-            Some(if found_header { backedge_pc } else { header_pc }),
-            0,
-            region.len(),
-        ));
-    }
-    let (_, _, backedge) = region.last().expect("nonempty region");
-    if branch_target(backedge) != Some(header_pc as usize) {
-        return Err(NativeRejection::new(
-            JitCompileBlockerKind::InvalidBranchTarget,
-            Some(crate::vm::Opcode::decode(
-                code.bytecode.bytes[backedge_pc as usize],
-            )),
-            Some(backedge_pc),
-            region.len().saturating_sub(1),
-            region.len(),
-        ));
-    }
-
-    Ok(DecodedInstructions {
-        pc_to_index: region
-            .iter()
-            .enumerate()
-            .map(|(index, (pc, _, _))| (*pc, index))
-            .collect(),
-        instructions: region,
-    }
-    .static_profile())
-}
-
 const MAX_LOOP_REGION_INSTRUCTIONS: usize = 128;
 const MAX_LOOP_CONTINUATION_INSTRUCTIONS: usize = 16;
 
@@ -745,7 +660,7 @@ fn definitely_defined_before(
 }
 
 impl NativeRejection {
-    fn new(
+    pub(super) fn new(
         kind: JitCompileBlockerKind,
         first_blocking_opcode: Option<crate::vm::Opcode>,
         first_blocking_pc: Option<u32>,
@@ -1611,6 +1526,7 @@ struct Helpers {
     bit_xor_f64: Helper,
     strict_eq: Helper,
     call_ordinary: Helper,
+    call_generic: Helper,
     set_property_by_name: Helper,
     set_pc: Helper,
     store_i32_if_defined: Helper,
@@ -2172,6 +2088,11 @@ impl<'a> NativeCompiler<'a> {
             ),
             call_ordinary: make(
                 jit_call_ordinary as *const () as usize,
+                &[ptr, types::I32],
+                types::I64,
+            ),
+            call_generic: make(
+                jit_call_generic as *const () as usize,
                 &[ptr, types::I32],
                 types::I64,
             ),
@@ -2943,11 +2864,10 @@ impl<'a> NativeCompiler<'a> {
                     &[ctx, value, object, ic_index],
                 );
                 let status = bcx.inst_results(status)[0];
-                let break_mask = bcx.ins().iconst(types::I64, JIT_BREAK_BIT as i64);
-                let is_break = bcx.ins().band(status, break_mask);
+                let has_transition = bcx.ins().icmp_imm(IntCC::NotEqual, status, 0);
                 let cont = bcx.create_block();
                 bcx.ins()
-                    .brif(is_break, break_block, &[status.into()], cont, &[]);
+                    .brif(has_transition, break_block, &[status.into()], cont, &[]);
                 bcx.switch_to_block(cont);
             }
             Instruction::Call { argument_count } => {
@@ -2959,10 +2879,8 @@ impl<'a> NativeCompiler<'a> {
                 if !self.emit_materialize_live_dirty_registers(bcx, ctx, helpers) {
                     return false;
                 }
-                // The helper leaves the calling-convention stack untouched on
-                // a non-ordinary callee. That makes this a pre-effect guard
-                // exit: the interpreter can re-execute the Call opcode with
-                // its normal generic-call semantics.
+                // A target guard miss leaves the operand stack unchanged.
+                // The generic helper can execute the same call in place.
                 self.emit_set_pc(bcx, ctx, helpers, next_pc);
                 let helper = bcx
                     .ins()
@@ -2986,17 +2904,35 @@ impl<'a> NativeCompiler<'a> {
                 bcx.switch_to_block(guard_check);
                 let guard_mask = bcx.ins().iconst(types::I64, JIT_GUARD_FAIL_BIT as i64);
                 let guard_failed = bcx.ins().band(status, guard_mask);
-                let deopt = bcx.create_block();
+                let generic = bcx.create_block();
                 let transition_check = bcx.create_block();
-                bcx.ins()
-                    .brif(guard_failed, deopt, &[], transition_check, &[]);
+                bcx.append_block_param(transition_check, types::I64);
+                bcx.ins().brif(
+                    guard_failed,
+                    generic,
+                    &[],
+                    transition_check,
+                    &[status.into()],
+                );
 
-                bcx.switch_to_block(deopt);
-                if !self.emit_guard_deopt(bcx, ctx, helpers, pc, JitExitReason::CallTarget) {
+                bcx.switch_to_block(generic);
+                if !self.emit_materialize_dirty_registers(bcx, ctx, helpers) {
                     return false;
                 }
+                let helper = bcx
+                    .ins()
+                    .iconst(helpers.ptr, helpers.call_generic.address as i64);
+                let pc_value = bcx.ins().iconst(types::I32, pc as i64);
+                let call = bcx.ins().call_indirect(
+                    helpers.call_generic.signature,
+                    helper,
+                    &[ctx, pc_value],
+                );
+                let status = bcx.inst_results(call)[0];
+                bcx.ins().jump(transition_check, &[status.into()]);
 
                 bcx.switch_to_block(transition_check);
+                let status = bcx.block_params(transition_check)[0];
                 let has_transition = bcx.ins().icmp_imm(IntCC::NotEqual, status, 0);
                 let transition = bcx.create_block();
                 let called = bcx.create_block();
@@ -7498,17 +7434,7 @@ extern "C" fn jit_set_property_by_name(
         context,
     ) {
         Ok(()) => 0,
-        Err(mut error) => {
-            context.capture_error_backtrace(&mut error);
-            let pc = context.vm.frame().pc;
-            jit_break(
-                context,
-                crate::vm::CompletionRecord::Throw(error),
-                JitExitKind::Completion,
-                JitExitReason::Exception,
-                pc,
-            )
-        }
+        Err(error) => context.jit_handle_error(error),
     }
 }
 
@@ -7557,6 +7483,11 @@ pub(super) fn call_prepared_leaf(
             kind: JitExitKind::Deopt | JitExitKind::EntryRejected,
             ..
         }) => None,
+        Some(JitExit {
+            kind: JitExitKind::Call,
+            reason: JitExitReason::Exception,
+            ..
+        }) => Some(status),
         _ => {
             let mut error =
                 crate::error::PanicError::new("invalid prepared JIT leaf continuation metadata")
@@ -7592,6 +7523,7 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
         return JIT_GUARD_FAIL_BIT;
     }
 
+    drop(ordinary);
     let caller_depth = context.vm.frames.len();
     let caller_code_id = context.vm.frame().code_block.debug_id;
     let continuation_pc = context.vm.frame().pc;
@@ -7601,22 +7533,7 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
         argument_count,
         &mut InternalMethodCallContext::new(context),
     );
-    let call = match call {
-        Ok(call) => call,
-        Err(mut error) => {
-            context.capture_error_backtrace(&mut error);
-            let pc = context.vm.frame().pc;
-            return jit_break(
-                context,
-                crate::vm::CompletionRecord::Throw(error),
-                JitExitKind::Completion,
-                JitExitReason::Exception,
-                pc,
-            );
-        }
-    };
-
-    match call.resolve(context) {
+    match call.and_then(|call| call.resolve(context)) {
         Ok(true) => 0,
         Ok(false) => {
             if let Some(status) =
@@ -7624,61 +7541,41 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
             {
                 return status;
             }
-
-            // An unprepared leaf or a native entry guard/deopt completes in
-            // the interpreter from the current callee frame.
-            match context.run_interpreter_until_frame_depth(caller_depth) {
-                std::ops::ControlFlow::Continue(())
-                    if context.vm.frames.len() == caller_depth
-                        && context.vm.frame().code_block.debug_id == caller_code_id
-                        && context.vm.frame().pc == continuation_pc =>
-                {
-                    0
-                }
-                std::ops::ControlFlow::Continue(())
-                    if context.vm.frames.len() < caller_depth && !context.vm.frames.is_empty() =>
-                {
-                    JitExit::encode_with_reason(
-                        JitExitKind::Call,
-                        JitExitReason::Scheduler,
-                        context.vm.frame().pc,
-                    )
-                }
-                std::ops::ControlFlow::Continue(()) => {
-                    let mut error = crate::error::PanicError::new(
-                        "invalid JIT ordinary-call continuation metadata",
-                    )
-                    .into();
-                    context.capture_error_backtrace(&mut error);
-                    jit_break(
-                        context,
-                        crate::vm::CompletionRecord::Throw(error),
-                        JitExitKind::Completion,
-                        JitExitReason::Unknown,
-                        continuation_pc,
-                    )
-                }
-                std::ops::ControlFlow::Break(record) => jit_break(
-                    context,
-                    record,
-                    JitExitKind::Completion,
-                    JitExitReason::Exception,
-                    continuation_pc,
-                ),
+            let status = context.jit_finish_call(caller_depth, continuation_pc);
+            if status == u64::from(continuation_pc) {
+                0
+            } else {
+                status
             }
         }
-        Err(mut error) => {
-            context.capture_error_backtrace(&mut error);
-            let pc = context.vm.frame().pc;
-            jit_break(
-                context,
-                crate::vm::CompletionRecord::Throw(error),
-                JitExitKind::Completion,
-                JitExitReason::Exception,
-                pc,
-            )
-        }
+        Err(error) => context.jit_handle_error(error),
     }
+}
+
+extern "C" fn jit_call_generic(context: *mut Context, pc: u32) -> u64 {
+    use crate::vm::{Opcode, opcode::OPCODE_HANDLERS};
+
+    // SAFETY: generated code receives an exclusively borrowed live context.
+    let context = unsafe { &mut *context };
+    let next = context.vm.frame().pc;
+    // The specialized artifact has already charged the Call instruction.
+    let status = context.jit_execute_operation::<false>(
+        pc,
+        Opcode::Call,
+        OPCODE_HANDLERS[Opcode::Call as usize],
+    );
+    if status == u64::from(next) {
+        if context.requires_execution_checkpoints() {
+            // A host callback can activate an instruction budget.
+            return JitExit::encode_with_reason(
+                JitExitKind::Deopt,
+                JitExitReason::EntryGuard,
+                next,
+            );
+        }
+        return 0;
+    }
+    status
 }
 
 extern "C" fn jit_get_argument_i32(context: *mut Context, index: u32) -> u64 {

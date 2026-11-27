@@ -515,6 +515,50 @@ macro_rules! generate_opcodes {
         };
 
         $(
+            #[cfg(feature = "jit")]
+            pastey::paste! {
+                unsafe extern "C" fn [<jit_baseline_ $Variant:snake>](
+                    context: *mut Context,
+                    pc: u32,
+                    register_slot: *mut *mut crate::JsValue,
+                ) -> u64 {
+                    // SAFETY: the native entry exclusively borrows the context.
+                    let context = unsafe { &mut *context };
+                    let status = context.jit_execute_operation::<true>(
+                        pc,
+                        Opcode::$Variant,
+                        [<handle_ $Variant:snake>],
+                    );
+                    if !register_slot.is_null() && status <= u64::from(u32::MAX) {
+                        // An embedder callback can start an instruction budget
+                        // while an unmetered native frame is running.
+                        if context.requires_execution_checkpoints() {
+                            return crate::jit::JitExit::encode_with_reason(
+                                crate::jit::JitExitKind::Deopt,
+                                crate::jit::JitExitReason::EntryGuard,
+                                status as u32,
+                            );
+                        }
+                        // SAFETY: the caller provided a live, aligned slot in
+                        // its native activation and is the sole reader.
+                        unsafe { register_slot.write(context.vm.jit_registers()) };
+                    }
+                    status
+                }
+            }
+        )*
+
+        #[cfg(feature = "jit")]
+        pub(crate) const JIT_BASELINE_OPS: [
+            unsafe extern "C" fn(
+                *mut Context, u32, *mut *mut crate::JsValue
+            ) -> u64;
+            256
+        ] = [
+            $(pastey::paste! { [<jit_baseline_ $Variant:snake>] },)*
+        ];
+
+        $(
             $(
                 struct $Variant {}
                 impl $Variant {

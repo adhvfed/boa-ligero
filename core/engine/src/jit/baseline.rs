@@ -1,0 +1,330 @@
+//! Boxed baseline lowering. Each instruction commits to the traced VM register
+//! file before handing control to a runtime operation or another native block.
+
+use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use cranelift_module::{Linkage, Module};
+use rustc_hash::FxHashMap;
+
+use crate::vm::opcode::{Instruction, InstructionIterator, JIT_BASELINE_OPS};
+use crate::vm::{CodeBlock, Opcode};
+use crate::{Context, JsValue};
+
+use super::{
+    JitBackend, JitCompileBlockerKind, JitModuleFailureStage, MAX_FUNCTION_BYTECODE_INSTRUCTIONS,
+    native::{NativeRejection, NativeStaticProfile},
+    same_frame_jump_target,
+};
+
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+mod primitive;
+
+pub(super) type Entry = extern "C" fn(*mut Context, u32, *mut JsValue) -> u64;
+
+struct Operation {
+    pc: u32,
+    next: u32,
+    opcode: Opcode,
+    instruction: Instruction,
+    targets: Vec<u32>,
+}
+
+pub(super) struct Plan {
+    operations: Vec<Operation>,
+    register_count: u32,
+    pub(super) profile: NativeStaticProfile,
+}
+
+impl Plan {
+    pub(super) fn loop_instruction_count(&self, header_pc: u32, backedge_pc: u32) -> Option<u32> {
+        let header = self
+            .operations
+            .binary_search_by_key(&header_pc, |op| op.pc)
+            .ok()?;
+        let backedge = self
+            .operations
+            .binary_search_by_key(&backedge_pc, |op| op.pc)
+            .ok()?;
+        (header <= backedge && self.operations[backedge].targets.contains(&header_pc))
+            .then(|| (backedge - header + 1) as u32)
+    }
+
+    pub(super) fn new(code: &CodeBlock) -> Result<Self, NativeRejection> {
+        if !code.is_ordinary() {
+            return Err(NativeRejection::new(
+                JitCompileBlockerKind::FunctionKind,
+                None,
+                None,
+                0,
+                0,
+            ));
+        }
+
+        let mut operations = Vec::new();
+        let mut profile = NativeStaticProfile::default();
+        let mut iter = InstructionIterator::new(&code.bytecode);
+        while let Some((pc, opcode, instruction)) = iter.next() {
+            if operations.len() >= MAX_FUNCTION_BYTECODE_INSTRUCTIONS {
+                return Err(NativeRejection::new(
+                    JitCompileBlockerKind::InstructionLimit,
+                    Some(opcode),
+                    Some(pc as u32),
+                    operations.len(),
+                    operations.len() + 1,
+                ));
+            }
+            let mut targets = match &instruction {
+                Instruction::JumpTable { addresses, .. } => {
+                    addresses.iter().map(|address| address.as_u32()).collect()
+                }
+                _ => same_frame_jump_target(&instruction)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            };
+            targets.sort_unstable();
+            targets.dedup();
+            profile.backward_branches +=
+                u32::from(targets.iter().any(|target| *target < pc as u32));
+            profile.call_instructions += u32::from(opcode_can_call(opcode));
+            profile.property_instructions += u32::from(matches!(
+                opcode,
+                Opcode::GetLengthProperty
+                    | Opcode::GetPropertyByName
+                    | Opcode::GetPropertyByNameWithThis
+                    | Opcode::GetPropertyByValue
+                    | Opcode::GetPropertyByValuePush
+                    | Opcode::SetPropertyByName
+            ));
+            operations.push(Operation {
+                pc: pc as u32,
+                next: iter.pc() as u32,
+                opcode,
+                instruction,
+                targets,
+            });
+        }
+        profile.bytecode_instructions = operations.len() as u32;
+        if operations.is_empty() {
+            return Err(NativeRejection::new(
+                JitCompileBlockerKind::EmptyCodeBlock,
+                None,
+                None,
+                0,
+                0,
+            ));
+        }
+        for operation in &operations {
+            if operation.targets.iter().any(|target| {
+                operations
+                    .binary_search_by_key(target, |operation| operation.pc)
+                    .is_err()
+            }) {
+                return Err(NativeRejection::new(
+                    JitCompileBlockerKind::InvalidBranchTarget,
+                    Some(operation.opcode),
+                    Some(operation.pc),
+                    operations.len(),
+                    operations.len(),
+                ));
+            }
+        }
+        Ok(Self {
+            operations,
+            register_count: code.register_count,
+            profile,
+        })
+    }
+
+    pub(super) fn compile(
+        &self,
+        backend: &mut JitBackend,
+        budgeted: bool,
+    ) -> Result<(Entry, usize), JitModuleFailureStage> {
+        let ptr = backend.module.target_config().pointer_type();
+        let mut context = backend.module.make_context();
+        let mut frontend = FunctionBuilderContext::new();
+        context.func.signature.params.extend([
+            AbiParam::new(ptr),
+            AbiParam::new(types::I32),
+            AbiParam::new(ptr),
+        ]);
+        context
+            .func
+            .signature
+            .returns
+            .push(AbiParam::new(types::I64));
+
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+        let mut handler_signature = backend.module.make_signature();
+        handler_signature.params.extend([
+            AbiParam::new(ptr),
+            AbiParam::new(types::I32),
+            AbiParam::new(ptr),
+        ]);
+        handler_signature.returns.push(AbiParam::new(types::I64));
+        let handler_signature = builder.import_signature(handler_signature);
+        let entry = builder.create_block();
+        let invalid_entry = builder.create_block();
+        let exit = builder.create_block();
+        builder.append_block_param(exit, types::I64);
+        let blocks = self
+            .operations
+            .iter()
+            .map(|operation| (operation.pc, builder.create_block()))
+            .collect::<FxHashMap<_, _>>();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let parameters = builder.block_params(entry);
+        let (ctx, start_pc, registers) = (parameters[0], parameters[1], parameters[2]);
+        let inline = !budgeted
+            && !cfg!(feature = "trace")
+            && u64::from(self.register_count) * size_of::<JsValue>() as u64 <= i32::MAX as u64
+            && cfg!(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ));
+        let register_slot = inline.then(|| {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                ptr.bytes(),
+                ptr.bytes().trailing_zeros() as u8,
+            ));
+            builder.ins().stack_store(registers, slot, 0);
+            slot
+        });
+        let register_slot_addr = if let Some(slot) = register_slot {
+            builder.ins().stack_addr(ptr, slot, 0)
+        } else {
+            builder.ins().iconst(ptr, 0)
+        };
+
+        let mut entries = Switch::new();
+        entries.set_entry(0, blocks[&0]);
+        for operation in &self.operations {
+            for &target in &operation.targets {
+                if target != 0
+                    && target < operation.pc
+                    && !entries.entries().contains_key(&u128::from(target))
+                {
+                    entries.set_entry(u128::from(target), blocks[&target]);
+                }
+            }
+        }
+        entries.emit(&mut builder, start_pc, invalid_entry);
+
+        builder.switch_to_block(invalid_entry);
+        let status = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(exit, &[status.into()]);
+
+        for operation in &self.operations {
+            builder.switch_to_block(blocks[&operation.pc]);
+            if !budgeted
+                && !cfg!(feature = "trace")
+                && let Instruction::Jump { address } = operation.instruction
+            {
+                builder.ins().jump(blocks[&address.as_u32()], &[]);
+                continue;
+            }
+
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
+                && let Some(primitive) =
+                    primitive::Primitive::from_instruction(&operation.instruction)
+                && let Some(&next) = blocks.get(&operation.next)
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let slow = builder.create_block();
+                let target = operation.targets.first().map(|pc| blocks[pc]);
+                primitive.emit(&mut builder, registers, slow, next, target);
+                builder.switch_to_block(slow);
+            }
+
+            let pc = builder.ins().iconst(types::I32, i64::from(operation.pc));
+            let handler = JIT_BASELINE_OPS[operation.opcode as usize];
+            let handler = builder.ins().iconst(ptr, handler as usize as i64);
+            let call = builder.ins().call_indirect(
+                handler_signature,
+                handler,
+                &[ctx, pc, register_slot_addr],
+            );
+            let status = builder.inst_results(call)[0];
+
+            let fallthrough = (blocks.contains_key(&operation.next)
+                && !matches!(operation.instruction, Instruction::Jump { .. }))
+            .then_some(operation.next);
+            let successors = fallthrough.into_iter().chain(
+                operation
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|target| Some(*target) != fallthrough),
+            );
+            for successor in successors {
+                let check_next = builder.create_block();
+                let matched = builder.ins().icmp_imm(
+                    cranelift_codegen::ir::condcodes::IntCC::Equal,
+                    status,
+                    i64::from(successor),
+                );
+                builder
+                    .ins()
+                    .brif(matched, blocks[&successor], &[], check_next, &[]);
+                builder.switch_to_block(check_next);
+            }
+            builder.ins().jump(exit, &[status.into()]);
+        }
+        builder.switch_to_block(exit);
+        let status = builder.block_params(exit)[0];
+        builder.ins().return_(&[status]);
+        builder.seal_all_blocks();
+        builder.finalize();
+
+        let name = backend.next_fn_name("jit_boxed");
+        backend.before_module_stage(JitModuleFailureStage::BoxedDeclare)?;
+        let id = backend
+            .module
+            .declare_function(&name, Linkage::Local, &context.func.signature)
+            .map_err(|_| JitModuleFailureStage::BoxedDeclare)?;
+        backend.before_module_stage(JitModuleFailureStage::BoxedDefine)?;
+        backend
+            .module
+            .define_function(id, &mut context)
+            .map_err(|_| JitModuleFailureStage::BoxedDefine)?;
+        backend.before_module_stage(JitModuleFailureStage::BoxedCompiledCode)?;
+        let code_bytes = context
+            .compiled_code()
+            .ok_or(JitModuleFailureStage::BoxedCompiledCode)?
+            .code_buffer()
+            .len();
+        backend.module.clear_context(&mut context);
+        backend.before_module_stage(JitModuleFailureStage::BoxedFinalize)?;
+        backend
+            .module
+            .finalize_definitions()
+            .map_err(|_| JitModuleFailureStage::BoxedFinalize)?;
+
+        let code = backend.module.get_finalized_function(id);
+        // SAFETY: the artifact has the signature declared above. The backend
+        // owns the executable allocation until all nested calls have returned.
+        let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        Ok((entry, code_bytes))
+    }
+}
+
+fn opcode_can_call(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Call
+            | Opcode::CallSpread
+            | Opcode::CallEval
+            | Opcode::CallEvalSpread
+            | Opcode::New
+            | Opcode::NewSpread
+            | Opcode::SuperCall
+            | Opcode::SuperCallSpread
+            | Opcode::SuperCallDerived
+    )
+}
+
+#[cfg(test)]
+mod tests;

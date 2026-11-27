@@ -1,0 +1,308 @@
+use crate::jit::{JitDiagnosticExitKind, JitDiagnosticLimits, JitExitReason, JitThresholds};
+use crate::{Context, JsValue, Module, NativeFunction, Source, js_string};
+
+fn context(jit: bool, function_entries: u32, loop_backedges: u32) -> Context {
+    let mut context = Context::builder().jit(jit).build().expect("context");
+    if jit {
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        context.set_jit_thresholds(JitThresholds {
+            function_entries,
+            loop_backedges,
+        });
+    }
+    context
+}
+
+fn assert_differential(source: &str, expected: &str, osr: bool) -> Context {
+    let mut interpreter = context(false, 1, 1);
+    let mut native = context(true, if osr { u32::MAX } else { 1 }, 1);
+    let interpreted = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpret");
+    let compiled = native
+        .eval(Source::from_bytes(source))
+        .expect("compile and run");
+    assert_eq!(compiled, interpreted);
+    assert_eq!(
+        compiled
+            .as_string()
+            .expect("fixture returns a string")
+            .to_std_string_escaped(),
+        expected,
+    );
+    let stats = native.jit_stats().expect("active JIT");
+    assert!(stats.native_compilations > 0, "{stats:?}");
+    assert!(stats.native_entries > 0, "{stats:?}");
+    if osr {
+        assert!(stats.osr.entries > 0, "{stats:?}");
+        let diagnostics = native.jit_diagnostic_snapshot().expect("diagnostics");
+        assert!(
+            diagnostics
+                .exit_records
+                .iter()
+                .any(|exit| exit.entry_pc != 0)
+        );
+    }
+    native
+}
+
+#[test]
+fn boxed_osr_keeps_branches_closures_accessors_and_exception_state() {
+    let native = assert_differential(
+        r#"
+        function run() {
+            let trace = [];
+            let captures = [];
+            let data = {
+                get x() { trace.push("get"); return 3; },
+                set x(value) { trace.push("set" + value); if (value === 5) throw value; }
+            };
+            for (let i = 0; i < 4; i++) {
+                try {
+                    captures.push(() => i);
+                    if (i === 0) continue;
+                    data.x = data.x + i;
+                } catch (error) {
+                    trace.push("catch" + error);
+                } finally {
+                    trace.push("finally" + i);
+                }
+            }
+            return trace.join(",") + "/" + captures.map(read => read()).join("");
+        }
+        run()
+        "#,
+        "finally0,get,set4,finally1,get,set5,catch5,finally2,get,set6,finally3/0123",
+        true,
+    );
+    let diagnostics = native.jit_diagnostic_snapshot().expect("diagnostics");
+    assert!(
+        diagnostics
+            .exit_records
+            .iter()
+            .any(|exit| { exit.entry_pc != 0 && exit.reason == JitExitReason::Exception })
+    );
+}
+
+#[test]
+fn boxed_calls_handle_arguments_constructors_eval_and_reentrant_apply() {
+    let native = assert_differential(
+        r#"
+        function Ctor(a, b) {
+            let mapped = arguments;
+            mapped[0] = b;
+            this.value = eval("a * 2");
+        }
+        function child(value) {
+            if (value === 2) throw new Error("child");
+            return value * 5;
+        }
+        function parent() {
+            let result = [];
+            for (let i = 0; i < 4; i++) {
+                try {
+                    let item = new Ctor(...[0, i]);
+                    result.push(item.value + child.apply(null, [i]));
+                } catch (error) {
+                    result.push(error.message);
+                } finally {
+                    result.push(i);
+                }
+            }
+            return result.join(",");
+        }
+        parent()
+        "#,
+        "0,0,7,1,child,2,21,3",
+        false,
+    );
+    let diagnostics = native.jit_diagnostic_snapshot().expect("diagnostics");
+    assert!(diagnostics.exit_records.iter().any(|exit| {
+        exit.kind == JitDiagnosticExitKind::Call && exit.reason == JitExitReason::Exception
+    }));
+}
+
+#[test]
+fn specialized_call_uses_the_generic_handler_and_continues_in_native_code() {
+    let source = r#"
+        function sum(callback, limit) {
+            let total = 0;
+            for (let i = 0; i < limit; i++) total = total + callback(i);
+            return total;
+        }
+        function increment(value) { return (value + 1) | 0; }
+        sum(increment.bind(null), 5)
+    "#;
+    let mut native = context(true, 1, 1);
+    let mut interpreter = context(false, 1, 1);
+    let script =
+        crate::Script::parse(Source::from_bytes(source), None, &mut native).expect("parse");
+    let code = script.codeblock(&mut native).expect("code block");
+    let function = code.constant_function(code.global_fns[0].function_index as usize);
+    assert_eq!(
+        script.evaluate(&mut native).expect("native result"),
+        interpreter
+            .eval(Source::from_bytes(source))
+            .expect("interpreted result"),
+    );
+    let backend_id = native.jit_backend.as_ref().expect("active JIT").id();
+    assert_eq!(
+        function.jit_admission(backend_id),
+        crate::vm::JitAdmissionState::Allowed
+    );
+    let diagnostics = native.jit_diagnostic_snapshot().expect("diagnostics");
+    let exits = diagnostics
+        .exit_records
+        .iter()
+        .filter(|exit| exit.code_id == function.debug_id)
+        .collect::<Vec<_>>();
+    assert_eq!(exits.len(), 1, "{exits:?}");
+    assert_eq!(exits[0].kind, JitDiagnosticExitKind::Return);
+}
+
+#[test]
+fn boxed_primitives_replay_type_ownership_and_overflow_misses() {
+    assert_differential(
+        r#"
+        function run() {
+            try {
+                let n = 2147483647, m = -2147483648;
+                let big = 2n, string = "3";
+                const converted = string++;
+                const bigPrevious = big--;
+                let keep = { value: 7 };
+                const moved = keep;
+                keep = null;
+                let state = false;
+                if (++n > 2147483647 && --m < -2147483648) state = true;
+                let bits = (12 & 7) | (1 << 4);
+                bits = (bits ^ 1) >> 1;
+                let result = [state, keep, undefined, moved.value, converted, string,
+                              bigPrevious, big, n, m, bits, -1 >>> 0,
+                              Number.isNaN(0 / 0), Object.is(-0, 0)];
+                return result.map(value => String(value)).join(",");
+            } finally {}
+        }
+        run()
+        "#,
+        "true,null,undefined,7,3,4,2,1,2147483648,-2147483649,10,4294967295,true,false",
+        false,
+    );
+}
+
+#[test]
+fn boxed_module_enters_at_a_backedge_and_handles_switch_targets() {
+    let source = r#"
+        export let result = "";
+        for (let i = 0; i < 5; i++) {
+            switch (i) {
+                case 0: result += "a"; continue;
+                case 1: result += "b";
+                case 2: result += "c"; break;
+                case 3: result += "d"; break;
+                default: result += "e";
+            }
+        }
+    "#;
+    let run = |enabled| {
+        let mut context = context(enabled, u32::MAX, 1);
+        let module = Module::parse(Source::from_bytes(source), None, &mut context).expect("module");
+        let promise = module.load_link_evaluate(&mut context);
+        context.run_jobs().expect("evaluate module");
+        assert!(matches!(
+            promise.state(),
+            crate::builtins::promise::PromiseState::Fulfilled(_)
+        ));
+        if enabled {
+            let stats = context.jit_stats().expect("active JIT");
+            assert_eq!(stats.osr.entries, 1, "{stats:?}");
+        }
+        module
+            .namespace(&mut context)
+            .get(js_string!("result"), &mut context)
+            .expect("result export")
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true), JsValue::from(js_string!("abccde")));
+}
+
+#[test]
+fn boxed_baseline_observes_budget_activated_inside_a_host_callback() {
+    let run = |enabled| {
+        let mut context = context(enabled, 1, 1);
+        context
+            .register_global_callable(
+                js_string!("startBudget"),
+                0,
+                NativeFunction::from_copy_closure(|_, _, context| {
+                    context.set_instruction_budget(2);
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .expect("register callback");
+        let error = context
+            .eval(Source::from_bytes(
+                "try { startBudget(); let i = 1; i++; i++; } finally {}",
+            ))
+            .expect_err("the new budget must stop the native frame");
+        if enabled {
+            let stats = context.jit_stats().expect("active JIT");
+            assert!(stats.native_entries > 0, "{stats:?}");
+        }
+        context.clear_instruction_budget();
+        assert_eq!(
+            context
+                .eval(Source::from_bytes("5"))
+                .expect("context recovered")
+                .as_i32(),
+            Some(5)
+        );
+        error.as_engine().cloned()
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn boxed_native_call_depth_does_not_change_js_recursion() {
+    assert_differential(
+        r#"
+        function recursive(n, total) {
+            try {
+                if (n === 0) return String(total);
+                return recursive(n - 1, total + n);
+            } finally {}
+        }
+        recursive(30, 0)
+        "#,
+        "465",
+        false,
+    );
+}
+
+#[test]
+fn boxed_baseline_charges_every_instruction_at_its_vm_boundary() {
+    let source = r#"
+        function child(i) { if (i === 2) throw i; return i + 10; }
+        function run() {
+            let result = "";
+            for (let i = 0; i < 4; i++) {
+                try { result += child(i) + ","; }
+                catch (error) { result += "caught" + error + ","; }
+                finally { result += "!"; }
+            }
+            return result;
+        }
+        run()
+    "#;
+    for budget in 0..120 {
+        let run = |enabled| {
+            let mut context = context(enabled, 1, 1);
+            context.set_instruction_budget(budget);
+            let result = context
+                .eval(Source::from_bytes(source))
+                .map_err(|error| error.as_engine().cloned());
+            (result, context.instruction_budget_remaining())
+        };
+        assert_eq!(run(true), run(false), "budget {budget}");
+    }
+}
