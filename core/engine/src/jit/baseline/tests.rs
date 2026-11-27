@@ -123,6 +123,39 @@ fn boxed_calls_handle_arguments_constructors_eval_and_reentrant_apply() {
 }
 
 #[test]
+fn boxed_named_property_access_preserves_super_receiver() {
+    assert_differential(
+        r#"
+        class Parent {
+            get value() { return this.slot; }
+            set value(value) {
+                this.slot = value;
+                if (value === 13) throw new Error("setter");
+            }
+        }
+        Parent.prototype.data = 2;
+        class Child extends Parent {
+            run() {
+                let result = "";
+                try {
+                    super.value = 13;
+                } catch (error) {
+                    result += error.message;
+                } finally {
+                    result += "/" + super.value;
+                }
+                super.data = 8;
+                return result + "/" + super.data + "/" + this.data;
+            }
+        }
+        new Child().run()
+        "#,
+        "setter/13/2/8",
+        false,
+    );
+}
+
+#[test]
 fn specialized_call_uses_the_generic_handler_and_continues_in_native_code() {
     let source = r#"
         function sum(callback, limit) {
