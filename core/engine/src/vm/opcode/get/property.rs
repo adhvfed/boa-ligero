@@ -86,17 +86,8 @@ fn get_by_value<const PUSH_KEY: bool>(
     ),
     context: &mut Context,
 ) -> JsResult<()> {
-    // --- Element-access IC fast path ---
-    //
-    // When the key register already holds a non-negative integer and the
-    // object register holds an object whose shape matches the element IC,
-    // read the own indexed data directly — skipping internal-method dispatch,
-    // `base_class()` (potential Gc refcount), and `to_property_key`.
-    //
-    // Safety of the deopt: if the property is absent or became an accessor
-    // since the IC was seeded, we simply fall through to the slow path, which
-    // produces the correct result. A false-positive IC hit (same shape but
-    // now sparse storage) is a performance miss, not a correctness bug.
+    // A real array's own indexed data needs no shape guard when no native
+    // tier needs element feedback. Other receivers use the cached shape.
     {
         let key_val = context.vm.get_register(key.into());
         // A non-negative i32 is a valid array index candidate.
@@ -106,9 +97,10 @@ fn get_by_value<const PUSH_KEY: bool>(
             let base_val = context.vm.get_register(object.into());
             if let Some(obj_ref) = base_val.as_object_borrowed() {
                 let obj_borrow = obj_ref.borrow();
-                let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];
-                // Shape guard: fused address-equality + liveness check.
-                if ic.matches(obj_borrow.shape()).is_some()
+                if ((obj_ref.is_array() && !context.collects_jit_feedback())
+                    || context.vm.frame().code_block().element_ic[usize::from(ic_index)]
+                        .matches(obj_borrow.shape())
+                        .is_some())
                     && let Some(element) = obj_borrow
                         .properties()
                         .get_indexed_data_property(raw_key as u32)

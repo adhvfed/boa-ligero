@@ -705,7 +705,7 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
 // Element-access IC tests
 // ---------------------------------------------------------------------------
 
-/// Dense-array get: IC seeds on second call and hits on subsequent calls.
+/// Dense-array reads supply storage feedback to an available native tier.
 #[test]
 fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
     let context = &mut Context::default();
@@ -718,7 +718,7 @@ fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
     // Before any call: IC is unseeded.
     assert!(code.element_ic[0].indexed_kind().is_none());
 
-    // First call: slow path seeds the IC.
+    // Read an own dense element.
     let arr: JsValue = context.eval(Source::from_bytes("[1, 2, 3]"))?;
     let result = function.call(
         &JsValue::undefined(),
@@ -726,13 +726,12 @@ fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
         context,
     )?;
     assert_eq!(result, JsValue::from(2_i32));
-    // IC should now be seeded with DenseI32 (small integer array).
-    assert_eq!(
-        code.element_ic[0].indexed_kind(),
-        Some(IndexedKind::DenseI32)
-    );
+    let expected_kind = context
+        .collects_jit_feedback()
+        .then_some(IndexedKind::DenseI32);
+    assert_eq!(code.element_ic[0].indexed_kind(), expected_kind);
 
-    // Second call (IC fast path): must return the correct value.
+    // A second read returns the value at the new index.
     let result = function.call(
         &JsValue::undefined(),
         &[arr.clone(), JsValue::from(0_i32)],
@@ -743,8 +742,7 @@ fn element_ic_get_dense_array_seeds_and_hits() -> JsResult<()> {
     Ok(())
 }
 
-/// Out-of-bounds index: IC is seeded but `get_dense_property` returns None,
-/// so the slow path handles it and produces `undefined`.
+/// An out-of-bounds read returns undefined whether element feedback is enabled.
 #[test]
 fn element_ic_get_out_of_bounds_returns_undefined() -> JsResult<()> {
     let context = &mut Context::default();
@@ -758,10 +756,12 @@ fn element_ic_get_out_of_bounds_returns_undefined() -> JsResult<()> {
         &[arr.clone(), JsValue::from(0_i32)],
         context,
     )?);
-    assert!(code.element_ic[0].indexed_kind().is_some());
+    assert_eq!(
+        code.element_ic[0].indexed_kind().is_some(),
+        context.collects_jit_feedback()
+    );
 
-    // Out-of-bounds: IC hit check passes (same shape), but `get_dense_property`
-    // returns `None` → slow path → `undefined`.
+    // An out-of-bounds read falls through to ordinary lookup.
     let result = function.call(
         &JsValue::undefined(),
         &[arr.clone(), JsValue::from(99_i32)],

@@ -163,6 +163,33 @@ fn dense_writes_respect_the_receiver_and_indexed_descriptors() {
 }
 
 #[test]
+fn dense_reads_without_feedback_respect_holes_and_accessors() {
+    let mut context = Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    run_test_actions_with(
+        [TestAction::assert_eq(
+            indoc! {r#"
+                function read(array, index) { return array[index]; }
+                const array = [-0];
+                const prototype = Object.create(Array.prototype);
+                Object.defineProperty(prototype, 0, { get() { return this.label; } });
+                array.label = "inherited";
+                Object.setPrototypeOf(array, prototype);
+
+                const direct = Object.is(read(array, 0), -0);
+                delete array[0];
+                const inherited = read(array, 0);
+                Object.defineProperty(array, 0, { get() { return "own"; } });
+                [direct, inherited, read(array, 0)].join(",");
+            "#},
+            js_str!("true,inherited,own"),
+        )],
+        &mut context,
+    );
+}
+
+#[test]
 fn primitive_char_code_at_and_imul_calls_use_guarded_native_fast_paths() {
     let mut context = Context::default();
     let result = context
