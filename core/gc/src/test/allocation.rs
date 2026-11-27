@@ -36,6 +36,49 @@ mod miri {
     }
 
     #[test]
+    fn minor_collection_keeps_young_values_referenced_by_old_objects() {
+        use crate::{BOA_GC, Collector};
+
+        run_test(|| {
+            let holder = Gc::new(GcRefCell::new(None));
+            force_collect();
+
+            let young = Gc::new(42_u32);
+            let weak = WeakGc::new(&young);
+            *holder.borrow_mut() = Some(young);
+            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true));
+
+            assert_eq!(holder.borrow().as_deref(), Some(&42));
+            assert!(weak.is_upgradable());
+            drop(holder.borrow_mut().take());
+            force_collect();
+            assert!(!weak.is_upgradable());
+        });
+    }
+
+    #[test]
+    fn minor_collection_traces_young_ephemeron_values_with_old_keys() {
+        use crate::{BOA_GC, Collector, Ephemeron};
+
+        run_test(|| {
+            let key = Gc::new(1_u8);
+            force_collect();
+            let young = Gc::new(42_u32);
+            let weak = WeakGc::new(&young);
+            let ephemeron = Ephemeron::new(&key, young);
+
+            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true));
+            assert_eq!(weak.upgrade().as_deref(), Some(&42));
+            assert!(ephemeron.has_value());
+
+            drop(key);
+            force_collect();
+            assert!(!weak.is_upgradable());
+            assert!(!ephemeron.has_value());
+        });
+    }
+
+    #[test]
     fn finalizer_can_make_an_unmarked_object_a_root() {
         thread_local! {
             static REVIVED: RefCell<Option<Gc<u32>>> = const { RefCell::new(None) };

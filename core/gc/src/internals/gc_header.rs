@@ -38,24 +38,16 @@ impl GcHeader {
 
     /// Increments [`GcHeader`]'s non-roots count.
     pub(crate) fn inc_non_root_count(&self) {
-        let non_root_count = self.non_root_count.get() & NON_ROOTS_MASK;
+        let non_root_count = self.non_root_count.get();
+        let ref_count = self.ref_count.get();
 
-        // `non_root_count` must not exceed `ref_count`.
-        // This prevents `is_rooted()` from returning false on live objects,
-        // which would cause a UAF.
-        // `inc_ref_count` caps `ref_count` at `NON_ROOTS_MAX`, ensuring
-        // `ref_count` is always reachable.
-        if non_root_count < self.ref_count.get() {
-            self.non_root_count
-                .set(self.non_root_count.get().wrapping_add(1));
+        // A marked object already lives through the collection. Its mark bit
+        // exceeds every valid reference count, so only unmarked targets are counted.
+        if non_root_count < ref_count {
+            self.non_root_count.set(non_root_count + 1);
         } else {
-            // Saturated: `non_root_count` has reached `ref_count`.
-            // The debug assertion below catches corrupted state (non_root_count > ref_count),
-            // which is unreachable through this function but can occur via direct field writes
-            // in unsafe code or tests.
-            debug_assert_eq!(
-                non_root_count,
-                self.ref_count.get(),
+            debug_assert!(
+                non_root_count & MARK_MASK != 0 || non_root_count == ref_count,
                 "non_root_count exceeded ref_count: state corruption detected \
                  (only reachable via direct field writes that bypass the saturation cap)"
             );
@@ -137,17 +129,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mark_bit_preserved() {
+    fn non_root_count_skips_marked_objects() {
         let header = GcHeader::new();
         header.mark();
-        assert!(header.is_marked());
 
         header.inc_non_root_count();
         assert!(header.is_marked());
-        assert_eq!(header.non_root_count(), 1);
+        assert_eq!(header.non_root_count(), 0);
 
+        header.unmark();
         header.inc_non_root_count();
-        assert!(header.is_marked());
         assert_eq!(header.non_root_count(), 1);
     }
 
