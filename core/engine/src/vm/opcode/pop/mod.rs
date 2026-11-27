@@ -9,7 +9,7 @@ pub(crate) struct Pop;
 
 impl Pop {
     #[inline(always)]
-    pub(super) fn operation((): (), context: &mut Context) {
+    pub(crate) fn operation((): (), context: &mut Context) {
         let _val = context.vm.stack.pop();
     }
 }

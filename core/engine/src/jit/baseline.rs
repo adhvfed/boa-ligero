@@ -6,7 +6,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashMap;
 
-use crate::vm::opcode::{Instruction, InstructionIterator, JIT_BASELINE_OPS};
+use crate::vm::opcode::{
+    Instruction, InstructionIterator, JIT_BASELINE_OPS, JIT_BASELINE_UNMETERED_OPS,
+};
 use crate::vm::{CodeBlock, Opcode};
 use crate::{Context, JsValue};
 
@@ -15,6 +17,8 @@ use super::{
     native::{NativeRejection, NativeStaticProfile},
     same_frame_jump_target,
 };
+
+mod linear;
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod primitive;
@@ -197,6 +201,15 @@ impl Plan {
         } else {
             builder.ins().iconst(ptr, 0)
         };
+        let linear =
+            inline.then(|| linear::LinearHelpers::new(&mut builder, &*backend.module, ptr));
+        // An unmetered activation validates its budget mode at entry and
+        // after each generic handler that can return to generated code.
+        let handlers = if inline {
+            &JIT_BASELINE_UNMETERED_OPS
+        } else {
+            &JIT_BASELINE_OPS
+        };
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
@@ -239,8 +252,21 @@ impl Plan {
                 builder.switch_to_block(slow);
             }
 
+            if let Some(linear) = &linear
+                && let Some(&next) = blocks.get(&operation.next)
+                && linear.emit(
+                    &mut builder,
+                    ctx,
+                    register_slot_addr,
+                    &operation.instruction,
+                )
+            {
+                builder.ins().jump(next, &[]);
+                continue;
+            }
+
             let pc = builder.ins().iconst(types::I32, i64::from(operation.pc));
-            let handler = JIT_BASELINE_OPS[operation.opcode as usize];
+            let handler = handlers[operation.opcode as usize];
             let handler = builder.ins().iconst(ptr, handler as usize as i64);
             let call = builder.ins().call_indirect(
                 handler_signature,
