@@ -147,6 +147,46 @@ M4 MacBook Air:
 The regular expression work is independent of the JIT and can run beside
 any stage. Its target is regexp at or above the V8-without-JIT score.
 
+## Progress
+
+Millions of instructions per iteration (`--instructions`), Boa `40455c9f`:
+
+| benchmark | boa | boa-jit | v8-jitless | v8 |
+|---|---:|---:|---:|---:|
+| crypto | 5,291 | 3,766 | 1,384 | 48 |
+| deltablue | 323 | 341 | 55 | 3.1 |
+| earley-boyer | 4,974 | 5,156 | 612 | 65 |
+| navier-stokes | 3,032 | 2,073 | 1,246 | 42 |
+| raytrace | 1,367 | 1,363 | 215 | 19 |
+| regexp | 676 | 667 | 337 | 110 |
+| richards | 156 | 153 | 30 | 2.9 |
+| splay | 72 | 75 | 15 | 1.3 |
+
+Geometric means, as how many times the work of the second engine:
+
+| ratio | start | `40455c9f` |
+|---|---:|---:|
+| boa / v8-jitless | 8.1 | 4.38 |
+| boa-jit / v8-jitless | 8.5 | 4.05 |
+| boa-jit / boa | 1.04 | 0.93 |
+| boa-jit / v8 | 150 | 51 |
+
+What made the difference:
+
+- **Regular expressions**, 18,828 to 676: `split` with a sticky
+  separator searched the whole rest of the string at every position and
+  dropped matches that started later. Literal replacements, `exec` results
+  and `lastIndex` took generic paths. `regress` is now bundled in
+  `third_party/regress` so the matcher can be changed with the engine.
+- **Interpreter**: a property read cache that compares the shape and loads
+  the slot under one borrow, a write cache including additions along a
+  known transition, frames retired in place, register overwrites of plain
+  numbers without drop glue, and no thread-local access on drops outside
+  a collection.
+- **JIT**: every hot function and loop compiles, with instructions the
+  native lowering does not cover calling their interpreter handler in
+  place, and native control flow around them.
+
 ## Rules for every stage
 
 - Correctness first. A wrong result from native code is worse than a slow
