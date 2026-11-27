@@ -552,6 +552,31 @@ fn inherited_property_cache_misses_after_prototype_shape_changes() -> JsResult<(
 }
 
 #[test]
+fn inherited_cache_respects_own_properties_added_to_a_unique_shape() -> JsResult<()> {
+    let context = &mut Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+
+    let prototype = JsObject::with_null_proto();
+    let key = js_string!("inheritedValue");
+    prototype.set(key.clone(), 1, true, context)?;
+    let receiver = JsObject::from_proto_and_data(prototype, OrdinaryObject);
+    assert!(receiver.borrow().shape().is_unique());
+
+    let reader = context
+        .eval(Source::from_bytes("(receiver => receiver.inheritedValue)"))?
+        .as_object()
+        .expect("reader must be callable");
+    let args = [JsValue::from(receiver.clone())];
+    let this = JsValue::undefined();
+    assert_eq!(reader.call(&this, &args, context)?, JsValue::from(1));
+
+    receiver.set(key, 2, true, context)?;
+    assert_eq!(reader.call(&this, &args, context)?, JsValue::from(2));
+    Ok(())
+}
+
+#[test]
 fn property_read_cache_handles_accessors_proxies_and_changed_slots() -> JsResult<()> {
     let context = &mut Context::default();
     let result = context.eval(Source::from_bytes(

@@ -246,7 +246,13 @@ impl InlineCache {
     /// megamorphic and stop caching. Stale (dead-weak) entries are evicted
     /// before deciding whether the cache is full.
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
-        if self.megamorphic.get() || slot.attributes.is_accessor_descriptor() {
+        let inherited = slot.attributes.contains(SlotAttributes::PROTOTYPE);
+        // An inherited hit relies on the receiver having no own slot. A
+        // unique shape can gain an own slot without changing its identity.
+        if self.megamorphic.get()
+            || slot.attributes.is_accessor_descriptor()
+            || (inherited && shape.is_unique())
+        {
             return;
         }
 
@@ -257,7 +263,7 @@ impl InlineCache {
         // `set` runs only on misses.
         entries.retain(|entry| entry.shape.is_upgradable() && !entry.shape.points_to(shape));
 
-        let prototype_shape = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+        let prototype_shape = if inherited {
             let Some(prototype_shape) =
                 shape.with_prototype(|prototype| prototype.map(|obj| obj.borrow().shape().into()))
             else {
