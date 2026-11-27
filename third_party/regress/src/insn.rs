@@ -229,6 +229,10 @@ impl PlainLiteral {
                 _ => None,
             })
             .collect::<Option<Box<[u32]>>>()?;
+        Some(Self::new(codepoints, anchored))
+    }
+
+    pub(crate) fn new(codepoints: Box<[u32]>, anchored: bool) -> Self {
         let latin1 = (codepoints.len() > 1)
             .then(|| {
                 codepoints
@@ -238,11 +242,11 @@ impl PlainLiteral {
             })
             .flatten()
             .map(|bytes| memmem::Finder::new(&bytes).into_owned());
-        Some(Self {
+        Self {
             anchored,
             codepoints,
             latin1,
-        })
+        }
     }
 }
 
@@ -288,7 +292,7 @@ pub struct CompiledRegex {
     pub(crate) start_char: Option<StartChar>,
 
     #[cfg(feature = "utf16")]
-    pub(crate) required_literal: Box<[u32]>,
+    pub(crate) required_literal: Option<PlainLiteral>,
 
     #[cfg(feature = "utf16")]
     pub(crate) plain_literal: Option<PlainLiteral>,

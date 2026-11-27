@@ -1234,26 +1234,12 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     }
 
     #[cfg(feature = "utf16")]
-    fn contains_required_literal(&self, mut pos: Input::Position) -> bool {
-        let Some((&first, rest)) = self.matcher.re.required_literal.split_first() else {
-            return true;
-        };
-        let input = self.input;
-        while let Some(start) = input.find_codepoint(pos, first) {
-            let Some(after_first) = input.next_right_pos(start) else {
-                break;
-            };
-            pos = after_first;
-            let mut end = pos;
-            if rest.iter().all(|&expected| {
-                input
-                    .next_right(&mut end)
-                    .is_some_and(|ch| ch.as_u32() == expected)
-            }) {
-                return true;
-            }
-        }
-        false
+    fn contains_required_literal(&self, pos: Input::Position) -> bool {
+        self.matcher
+            .re
+            .required_literal
+            .as_ref()
+            .is_none_or(|literal| self.input.find_literal(pos, literal).is_some())
     }
 
     /// \return the next match, searching the remaining bytes using the given

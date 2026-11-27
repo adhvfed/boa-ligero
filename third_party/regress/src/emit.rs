@@ -396,7 +396,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             #[cfg(feature = "utf16")]
             start_char: None,
             #[cfg(feature = "utf16")]
-            required_literal: Box::new([]),
+            required_literal: None,
             #[cfg(feature = "utf16")]
             plain_literal: None,
         },
@@ -413,7 +413,10 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
                 crate::insn::StartPredicate::StartAnchored
             )
         {
-            result.required_literal = startpredicate::required_literal(&n.node);
+            let literal = startpredicate::required_literal(&n.node);
+            if !literal.is_empty() {
+                result.required_literal = Some(crate::insn::PlainLiteral::new(literal, false));
+            }
         }
     }
     // Populate group names, unless all are empty.
