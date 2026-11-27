@@ -281,7 +281,8 @@ impl Collector {
 
         let mut tracer = Tracer::new();
 
-        let unreachables = Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+        let unreachables =
+            Self::mark_heap::<true>(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
 
         assert!(tracer.is_empty(), "The queue should be empty");
 
@@ -289,11 +290,11 @@ impl Collector {
         if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
             // Finalize all the unreachable nodes.
             // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-            unsafe { Self::finalize(unreachables) };
+            unsafe { Self::finalize(&unreachables) };
 
-            // Reuse the tracer's already allocated capacity.
-            let _final_unreachables =
-                Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+            // Only previously unmarked objects need a root check after
+            // finalization.
+            Self::mark_heap::<false>(&mut tracer, &unreachables.strong, &gc.weaks, &gc.weak_maps);
         }
 
         // SAFETY: The head of our linked list is always valid per the invariants of our GC.
@@ -350,7 +351,7 @@ impl Collector {
     }
 
     /// Walk the heap and mark any nodes deemed reachable
-    fn mark_heap(
+    fn mark_heap<const FIND_DEAD: bool>(
         tracer: &mut Tracer,
         strongs: &[GcErasedPointer],
         weaks: &[EphemeronPointer],
@@ -373,17 +374,19 @@ impl Collector {
                 unsafe {
                     tracer.trace_until_empty();
                 }
-            } else if !node_ref.is_marked() {
+            } else if FIND_DEAD && !node_ref.is_marked() {
                 strong_dead.push(*node);
             }
         }
 
         // 0.1. Early return if there are no ephemerons in the GC
         if weaks.is_empty() {
-            strong_dead.retain_mut(|node| {
-                // SAFETY: node must be valid as this phase cannot drop any node.
-                unsafe { !node.as_ref().is_marked() }
-            });
+            if FIND_DEAD {
+                strong_dead.retain_mut(|node| {
+                    // SAFETY: node must be valid as this phase cannot drop any node.
+                    unsafe { !node.as_ref().is_marked() }
+                });
+            }
             return Unreachables {
                 strong: strong_dead,
                 weak: Vec::new(),
@@ -457,10 +460,12 @@ impl Collector {
         // 4. The remaining list should contain the ephemerons that are either unreachable or its key
         // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
         // pointers.
-        strong_dead.retain_mut(|node| {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            unsafe { !node.as_ref().is_marked() }
-        });
+        if FIND_DEAD {
+            strong_dead.retain_mut(|node| {
+                // SAFETY: node must be valid as this phase cannot drop any node.
+                unsafe { !node.as_ref().is_marked() }
+            });
+        }
 
         Unreachables {
             strong: strong_dead,
@@ -471,8 +476,8 @@ impl Collector {
     /// # Safety
     ///
     /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
-    unsafe fn finalize(unreachables: Unreachables) {
-        for node in unreachables.strong {
+    unsafe fn finalize(unreachables: &Unreachables) {
+        for &node in &unreachables.strong {
             // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
             let node_ref = unsafe { node.as_ref() };
             let run_finalizer_fn = node_ref.run_finalizer_fn();
@@ -482,7 +487,7 @@ impl Collector {
                 run_finalizer_fn(node);
             }
         }
-        for node in unreachables.weak {
+        for &node in &unreachables.weak {
             // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
             let node = unsafe { node.as_ref() };
             node.finalize_and_clear();

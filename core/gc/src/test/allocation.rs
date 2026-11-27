@@ -1,8 +1,10 @@
 mod miri {
+    use std::cell::RefCell;
+
     use boa_macros::{Finalize, Trace};
 
     use super::super::{Harness, run_test};
-    use crate::{Gc, GcBox, GcRefCell, force_collect};
+    use crate::{Gc, GcBox, GcRefCell, WeakGc, force_collect};
 
     #[test]
     fn gc_basic_cell_allocation() {
@@ -29,6 +31,37 @@ mod miri {
             drop(gc);
             force_collect();
             Harness::assert_collections(2);
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
+    fn finalizer_can_make_an_unmarked_object_a_root() {
+        thread_local! {
+            static REVIVED: RefCell<Option<Gc<u32>>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Trace)]
+        struct ReviveOnFinalize(WeakGc<u32>);
+
+        impl crate::Finalize for ReviveOnFinalize {
+            fn finalize(&self) {
+                REVIVED.with(|revived| *revived.borrow_mut() = self.0.upgrade());
+            }
+        }
+
+        run_test(|| {
+            let value = Gc::new(42_u32);
+            let trigger = Gc::new(ReviveOnFinalize(WeakGc::new(&value)));
+            drop(value);
+            drop(trigger);
+
+            force_collect();
+            let revived = REVIVED.with(|revived| revived.borrow_mut().take());
+            assert_eq!(revived.as_deref(), Some(&42));
+
+            drop(revived);
+            force_collect();
             Harness::assert_empty_gc();
         });
     }
