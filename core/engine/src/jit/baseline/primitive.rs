@@ -1,12 +1,32 @@
 //! Native operations on the non-owning, primitive portion of the register file.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{Block, InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlags, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module;
 
 use crate::JsValue;
 use crate::vm::Instruction;
 use crate::vm::opcode::RegisterOperand;
+
+/// Store a computed primitive into an owning destination using Rust's drop.
+pub(super) fn store_signature(
+    builder: &mut FunctionBuilder<'_>,
+    module: &impl Module,
+    pointer_type: Type,
+) -> SigRef {
+    let mut signature = module.make_signature();
+    signature
+        .params
+        .extend([AbiParam::new(pointer_type), AbiParam::new(types::I64)]);
+    builder.import_signature(signature)
+}
+
+extern "C" fn replace_with_primitive(destination: *mut JsValue, bits: u64) {
+    // SAFETY: only the primitive emitter calls this helper. Its result is
+    // non-owning, and the register window points into the exclusive VM stack.
+    unsafe { *destination = JsValue::from_jit_primitive(bits) };
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Binary {
@@ -120,6 +140,7 @@ impl Primitive {
         slow: Block,
         next: Block,
         target: Option<Block>,
+        store: SigRef,
     ) {
         let mut emitter = Emitter {
             builder,
@@ -197,14 +218,33 @@ impl Primitive {
             }
         };
 
-        // Neither reading a borrowed word nor writing non-owning bits can
-        // run a destructor or invalidate the register window.
+        // A raw store is sufficient when the previous value is non-owning.
+        // Otherwise keep the computed result and let Rust drop the old value.
         let previous = emitter.load(dst);
-        emitter.guard_non_owning(previous);
+        let owning = emitter.is_owning(previous);
+        let replace = emitter.builder.create_block();
+        let raw = emitter.builder.create_block();
+        emitter.builder.ins().brif(owning, replace, &[], raw, &[]);
+        emitter.builder.switch_to_block(raw);
         emitter
             .builder
             .ins()
             .store(MemFlags::trusted(), result, base, register_offset(dst));
+        emitter.builder.ins().jump(next, &[]);
+
+        emitter.builder.switch_to_block(replace);
+        let helper = emitter.builder.ins().iconst(
+            types::I64,
+            replace_with_primitive as *const () as usize as i64,
+        );
+        let destination = emitter
+            .builder
+            .ins()
+            .iadd_imm(base, i64::from(register_offset(dst)));
+        emitter
+            .builder
+            .ins()
+            .call_indirect(store, helper, &[destination, result]);
         emitter.builder.ins().jump(next, &[]);
     }
 }
@@ -238,13 +278,17 @@ impl Emitter<'_, '_> {
     }
 
     fn guard_non_owning(&mut self, value: Value) {
+        let owning = self.is_owning(value);
+        self.guard_unless(owning);
+    }
+
+    fn is_owning(&mut self, value: Value) -> Value {
         let kind = self.kind(value);
-        let owning = self.builder.ins().icmp_imm(
+        self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThanOrEqual,
             kind,
             JsValue::JIT_FIRST_POINTER_TAG as i64,
-        );
-        self.guard_unless(owning);
+        )
     }
 
     fn integer(&mut self, register: RegisterOperand) -> Value {

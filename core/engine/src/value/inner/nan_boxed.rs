@@ -418,6 +418,14 @@ impl NanBoxedValue {
         self.value()
     }
 
+    /// # Safety
+    /// The bits must encode a valid non-owning value.
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) unsafe fn from_jit_primitive(bits: u64) -> Self {
+        debug_assert!(bits & bits::MASK_KIND < bits::MASK_OBJECT);
+        Self::from_inner_unchecked(bits)
+    }
+
     /// Creates a new `NanBoxedValue` from an u64 value without checking the validity
     /// of the value.
     #[must_use]

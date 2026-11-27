@@ -133,6 +133,13 @@ impl JsValue {
     pub(crate) fn jit_bits(&self) -> u64 {
         self.0.jit_bits()
     }
+
+    /// # Safety
+    /// The bits must encode a valid number, boolean, null, or undefined.
+    pub(crate) unsafe fn from_jit_primitive(bits: u64) -> Self {
+        // SAFETY: the caller supplies a valid non-owning NaN-boxed value.
+        Self::from_inner(unsafe { inner::InnerValue::from_jit_primitive(bits) })
+    }
 }
 
 /// A non-owning, borrow-style handle to a [`JsObject`] held inside a
