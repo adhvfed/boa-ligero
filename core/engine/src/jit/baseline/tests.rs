@@ -280,6 +280,27 @@ fn boxed_native_call_depth_does_not_change_js_recursion() {
 }
 
 #[test]
+fn boxed_argument_pushes_keep_the_register_window_current() {
+    let arguments = std::iter::repeat_n("value + 1", 180)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        r#"
+        function descend(n, value, object) {{
+            try {{
+                if (n === 0) return String(arguments[arguments.length - 1] + object.x);
+                return descend(n - 1, value, object, {arguments});
+            }} finally {{}}
+        }}
+        descend(7, 41, {{ x: 99 }})
+        "#
+    );
+    let native = assert_differential(&source, "141", false);
+    let stats = native.jit_stats().expect("active JIT");
+    assert!(stats.native_entries >= 8, "{stats:?}");
+}
+
+#[test]
 fn boxed_baseline_charges_every_instruction_at_its_vm_boundary() {
     let source = r#"
         function child(i) { if (i === 2) throw i; return i + 10; }

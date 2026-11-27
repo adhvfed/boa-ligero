@@ -350,6 +350,9 @@ fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>)
     args.encode(bytes);
 }
 
+#[cfg(feature = "jit")]
+type JitBaselineOp = unsafe extern "C" fn(*mut Context, u32, *mut *mut crate::JsValue) -> u64;
+
 macro_rules! generate_opcodes {
     (
         $(
@@ -517,14 +520,14 @@ macro_rules! generate_opcodes {
         $(
             #[cfg(feature = "jit")]
             pastey::paste! {
-                unsafe extern "C" fn [<jit_baseline_ $Variant:snake>](
+                unsafe extern "C" fn [<jit_baseline_ $Variant:snake>]<const CHECK_BUDGET: bool>(
                     context: *mut Context,
                     pc: u32,
                     register_slot: *mut *mut crate::JsValue,
                 ) -> u64 {
                     // SAFETY: the native entry exclusively borrows the context.
                     let context = unsafe { &mut *context };
-                    let status = context.jit_execute_operation::<true>(
+                    let status = context.jit_execute_operation::<CHECK_BUDGET>(
                         pc,
                         Opcode::$Variant,
                         [<handle_ $Variant:snake>],
@@ -549,13 +552,13 @@ macro_rules! generate_opcodes {
         )*
 
         #[cfg(feature = "jit")]
-        pub(crate) const JIT_BASELINE_OPS: [
-            unsafe extern "C" fn(
-                *mut Context, u32, *mut *mut crate::JsValue
-            ) -> u64;
-            256
-        ] = [
-            $(pastey::paste! { [<jit_baseline_ $Variant:snake>] },)*
+        pub(crate) const JIT_BASELINE_OPS: [JitBaselineOp; 256] = [
+            $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<true> },)*
+        ];
+
+        #[cfg(feature = "jit")]
+        pub(crate) const JIT_BASELINE_UNMETERED_OPS: [JitBaselineOp; 256] = [
+            $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<false> },)*
         ];
 
         $(
