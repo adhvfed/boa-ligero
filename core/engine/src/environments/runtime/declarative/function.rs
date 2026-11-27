@@ -8,14 +8,19 @@ use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::Ordi
 pub(crate) struct FunctionEnvironment {
     bindings: GcRefCell<Vec<Option<JsValue>>>,
     #[unsafe_ignore_trace]
-    deletable_bindings: RefCell<Vec<bool>>,
-    #[unsafe_ignore_trace]
-    deleted_bindings: RefCell<Vec<bool>>,
-    slots: Box<FunctionSlots>,
+    binding_statuses: RefCell<Vec<BindingStatus>>,
+    slots: FunctionSlots,
 
     // Safety: Nothing in `Scope` needs tracing.
     #[unsafe_ignore_trace]
     scope: Scope,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BindingStatus {
+    Fixed,
+    Deletable,
+    Deleted,
 }
 
 impl FunctionEnvironment {
@@ -25,9 +30,8 @@ impl FunctionEnvironment {
             bindings: GcRefCell::new(vec![None; bindings_count as usize]),
             // Only bindings introduced by eval can be deleted. The flags are
             // allocated when extend_from_compile adds those bindings.
-            deletable_bindings: RefCell::new(Vec::new()),
-            deleted_bindings: RefCell::new(Vec::new()),
-            slots: Box::new(slots),
+            binding_statuses: RefCell::new(Vec::new()),
+            slots,
             scope,
         }
     }
@@ -73,28 +77,25 @@ impl FunctionEnvironment {
 
         bindings.resize(compile_bindings_len, None);
 
-        let mut deletable_bindings = self.deletable_bindings.borrow_mut();
-        deletable_bindings.resize(compile_bindings_len, false);
-        deletable_bindings[bindings_len..].fill(true);
-
-        self.deleted_bindings
-            .borrow_mut()
-            .resize(compile_bindings_len, false);
+        let mut statuses = self.binding_statuses.borrow_mut();
+        statuses.resize(bindings_len, BindingStatus::Fixed);
+        statuses.resize(compile_bindings_len, BindingStatus::Deletable);
     }
 
     pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
-        self.deleted_bindings
-            .borrow()
-            .get(index as usize)
-            .copied()
-            .unwrap_or_default()
+        matches!(
+            self.binding_statuses.borrow().get(index as usize),
+            Some(BindingStatus::Deleted)
+        )
     }
 
     #[track_caller]
     pub(crate) fn restore_deleted_binding(&self, index: u32) {
         let index = index as usize;
-        if let Some(deleted) = self.deleted_bindings.borrow_mut().get_mut(index) {
-            *deleted = false;
+        if let Some(status @ BindingStatus::Deleted) =
+            self.binding_statuses.borrow_mut().get_mut(index)
+        {
+            *status = BindingStatus::Deletable;
         }
     }
 
@@ -102,29 +103,15 @@ impl FunctionEnvironment {
     pub(crate) fn delete_binding(&self, index: u32) -> bool {
         let index = index as usize;
 
-        if self
-            .deleted_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
-            return true;
+        match self.binding_statuses.borrow_mut().get_mut(index) {
+            Some(status @ BindingStatus::Deletable) => {
+                self.bindings.borrow_mut()[index] = None;
+                *status = BindingStatus::Deleted;
+                true
+            }
+            Some(BindingStatus::Deleted) => true,
+            Some(BindingStatus::Fixed) | None => false,
         }
-
-        if !self
-            .deletable_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
-            return false;
-        }
-
-        self.bindings.borrow_mut()[index] = None;
-        self.deleted_bindings.borrow_mut()[index] = true;
-        true
     }
 
     /// `BindThisValue`
