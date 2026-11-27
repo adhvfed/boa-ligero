@@ -197,7 +197,7 @@ impl SetPropertyByValue {
         // and we deopt correctly.
         {
             let key_val = context.vm.get_register(key.into());
-            if let JsVariant::Integer32(raw_key) = key_val.variant()
+            if let Some(raw_key) = key_val.as_integer32()
                 && raw_key >= 0
             {
                 let obj_val = context.vm.get_register(object.into());
@@ -206,11 +206,11 @@ impl SetPropertyByValue {
                     let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];
                     if ic.matches(obj_borrow.shape()).is_some() && obj_borrow.extensible {
                         drop(obj_borrow);
-                        let val = context.vm.get_register(value.into()).clone();
+                        let val = context.vm.get_register(value.into());
                         if obj_ref
                             .borrow_mut()
                             .properties_mut()
-                            .set_dense_property(raw_key as u32, &val)
+                            .set_dense_property(raw_key as u32, val)
                         {
                             return Ok(());
                         }

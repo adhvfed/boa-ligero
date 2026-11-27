@@ -794,11 +794,17 @@ impl JsValue {
     #[inline]
     #[must_use]
     pub fn as_number(&self) -> Option<f64> {
-        match self.variant() {
-            JsVariant::Integer32(i) => Some(f64::from(i)),
-            JsVariant::Float64(f) => Some(f),
-            _ => None,
+        if let Some(integer) = self.0.as_integer32() {
+            Some(f64::from(integer))
+        } else {
+            self.0.as_float64()
         }
+    }
+
+    /// Returns an integer stored in the 32-bit integer representation.
+    #[inline]
+    pub(crate) fn as_integer32(&self) -> Option<i32> {
+        self.0.as_integer32()
     }
 
     /// Returns true if the value is a string.

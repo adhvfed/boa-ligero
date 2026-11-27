@@ -73,6 +73,40 @@ fn basic_op() {
 }
 
 #[test]
+fn updates_preserve_numeric_coercion_and_overflow() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function increment(x) { return ++x; }
+            function decrement(x) { return --x; }
+            let calls = 0;
+            const coercible = { valueOf() { ++calls; return 2.5; } };
+            [increment(2), decrement(2), increment(2147483647),
+                decrement(-2147483648), increment(coercible), decrement("2.5"),
+                increment(2n), decrement(2n), calls].join(",");
+        "#},
+        js_str!("3,1,2147483648,-2147483649,3.5,1.5,3,1,1"),
+    )]);
+}
+
+#[test]
+fn indexed_access_preserves_key_coercion() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function write(array, key, value) { array[key] = value; }
+            function read(array, key) { return array[key]; }
+            const array = [1, 2];
+            write(array, 0, 3);
+            const first = read(array, 0);
+            const last = { toString() { return "1"; } };
+            write(array, last, 4);
+            write(array, -1, 5);
+            [first, read(array, last), read(array, "-1"), array.length].join(",");
+        "#},
+        js_str!("3,4,5,2"),
+    )]);
+}
+
+#[test]
 fn primitive_char_code_at_and_imul_calls_use_guarded_native_fast_paths() {
     let mut context = Context::default();
     let result = context

@@ -99,9 +99,8 @@ fn get_by_value<const PUSH_KEY: bool>(
     // now sparse storage) is a performance miss, not a correctness bug.
     {
         let key_val = context.vm.get_register(key.into());
-        // Integers stored as JsVariant::Integer32. Non-negative i32 is a
-        // valid u32 array index candidate; skip non-integers and negatives.
-        if let crate::value::JsVariant::Integer32(raw_key) = key_val.variant()
+        // A non-negative i32 is a valid array index candidate.
+        if let Some(raw_key) = key_val.as_integer32()
             && raw_key >= 0
         {
             let base_val = context.vm.get_register(object.into());

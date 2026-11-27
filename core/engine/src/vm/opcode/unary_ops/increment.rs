@@ -1,6 +1,6 @@
 use crate::{
     Context, JsBigInt, JsResult,
-    value::{JsValue, JsVariant, Numeric},
+    value::{JsValue, Numeric},
     vm::opcode::{Operation, RegisterOperand},
 };
 
@@ -17,19 +17,23 @@ impl Inc {
         (dst, src): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value = context.vm.take_register(src.into());
+        if let Some(number) = context.vm.get_register(src.into()).as_integer32()
+            && number < i32::MAX
+        {
+            // The source already contains its numeric value.
+            context
+                .vm
+                .set_register(dst.into(), JsValue::from(number + 1));
+            return Ok(());
+        }
 
-        let (numeric, value) = match value.variant() {
-            JsVariant::Integer32(number) if number < i32::MAX => {
-                (JsValue::from(number), JsValue::from(number + 1))
-            }
-            _ => match value.to_numeric(context)? {
-                Numeric::Number(number) => (JsValue::from(number), JsValue::from(number + 1f64)),
-                Numeric::BigInt(bigint) => (
-                    JsValue::from(bigint.clone()),
-                    JsValue::from(JsBigInt::add(&bigint, &JsBigInt::one())),
-                ),
-            },
+        let value = context.vm.take_register(src.into());
+        let (numeric, value) = match value.to_numeric(context)? {
+            Numeric::Number(number) => (JsValue::from(number), JsValue::from(number + 1f64)),
+            Numeric::BigInt(bigint) => (
+                JsValue::from(bigint.clone()),
+                JsValue::from(JsBigInt::add(&bigint, &JsBigInt::one())),
+            ),
         };
         context.vm.set_register(src.into(), numeric);
         context.vm.set_register(dst.into(), value);
