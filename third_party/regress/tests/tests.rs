@@ -2395,3 +2395,18 @@ fn range_iterators_keep_backreference_state() {
     );
     assert_eq!(regex.find_range_at_utf16(&wide, 3), Some(3..4));
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn overlapping_match_iterators_keep_independent_scratch() {
+    let regex = regress::Regex::new(r"(a)\1").unwrap();
+    let mut outer = regex.find_from_latin1(b"aa x aa", 0);
+    assert_eq!(outer.next().unwrap().captures, [Some(0..1)]);
+    {
+        let mut inner = regex.find_from_latin1(b"x aa", 0);
+        assert_eq!(inner.next().unwrap().captures, [Some(2..3)]);
+        assert!(inner.next().is_none());
+    }
+    assert_eq!(outer.next().unwrap().captures, [Some(5..6)]);
+    assert!(outer.next().is_none());
+}

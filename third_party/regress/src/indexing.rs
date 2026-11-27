@@ -1009,7 +1009,8 @@ impl<'a> Utf16Input<'a> {
 
 #[cfg(feature = "utf16")]
 impl<'a> InputIndexer for Utf16Input<'a> {
-    type Position = IndexPosition<'a>;
+    // Code-unit offsets contain no references and can use scratch storage across inputs.
+    type Position = IndexPosition<'static>;
     type Element = u32;
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
@@ -1272,7 +1273,8 @@ impl<'a, Unit: FixedWidthUnit> FixedWidthInput<'a, Unit> {
 
 #[cfg(feature = "utf16")]
 impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
-    type Position = IndexPosition<'a>;
+    // Code-unit offsets contain no references and can use scratch storage across inputs.
+    type Position = IndexPosition<'static>;
     type Element = u32;
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
