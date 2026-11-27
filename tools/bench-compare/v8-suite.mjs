@@ -20,14 +20,24 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const SUITE = join(REPO, "benches/scripts/v8-benches");
 const RUNNER = process.env.BOA_RUNNER ?? join(REPO, "target/release/bench-compare-runner");
 
-const options = { rounds: 3, json: null, names: [] };
+const USAGE = `usage: node tools/bench-compare/v8-suite.mjs [names...] [--rounds N] [--json PATH]
+       node tools/bench-compare/v8-suite.mjs [names...] --instructions [--boa-only] [--json PATH]
+
+--instructions  count CPU instructions retired per benchmark iteration instead of
+                timing (macOS /usr/bin/time -l). Machine load barely changes the
+                count, so use it to compare two builds on a busy machine.
+--boa-only      with --instructions, skip the two V8 engines.
+BOA_RUNNER overrides the Boa runner (default target/release/bench-compare-runner).`;
+
+const options = { rounds: 3, json: null, names: [], instructions: false, boaOnly: false };
 for (let index = 2; index < process.argv.length; index++) {
   const argument = process.argv[index];
   if (argument === "--rounds") options.rounds = Number(process.argv[++index]);
   else if (argument === "--json") options.json = process.argv[++index];
+  else if (argument === "--instructions") options.instructions = true;
+  else if (argument === "--boa-only") options.boaOnly = true;
   else if (argument === "--help" || argument === "-h") {
-    console.log("usage: node tools/bench-compare/v8-suite.mjs [names...] [--rounds N] [--json PATH]");
-    console.log("BOA_RUNNER overrides the Boa runner (default target/release/bench-compare-runner).");
+    console.log(USAGE);
     process.exit(0);
   } else if (argument.startsWith("--")) throw new Error(`unknown option: ${argument}`);
   else options.names.push(argument.replace(/\.js$/, ""));
@@ -98,13 +108,79 @@ function nodeScore(out) {
   return scores.at(-1);
 }
 
+const geomean = (values) => Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length);
+
+if (options.instructions) {
+  countInstructions();
+  process.exit(0);
+}
+
+// Each benchmark's run() is called a fixed number of times, without the
+// harness's timing loop, at two counts. The difference between the two counts
+// is the cost of the extra iterations alone: parsing, setup and the first
+// iterations, where the JIT compiles, fall out.
+function countInstructions() {
+  const [few, many] = [10, 40];
+  const fixed = (name, iterations, node) => {
+    const source = readFileSync(join(SUITE, `${name}.js`), "utf8");
+    const path = join(work, `${name}.${iterations}${node ? ".node" : ""}.js`);
+    writeFileSync(
+      path,
+      `var print = function () {};\n${source}\n` +
+        "function main() {\n  var suites = BenchmarkSuite.suites;\n" +
+        "  for (var s = 0; s < suites.length; s++) {\n    var benchmarks = suites[s].benchmarks;\n" +
+        "    for (var b = 0; b < benchmarks.length; b++) {\n      benchmarks[b].Setup();\n" +
+        `      for (var i = 0; i < ${iterations}; i++) benchmarks[b].run();\n` +
+        "      benchmarks[b].TearDown();\n    }\n  }\n  return 1;\n}\n" +
+        (node ? "main();\n" : ""),
+    );
+    return path;
+  };
+  const retired = (command, args) => {
+    const result = spawnSync("/usr/bin/time", ["-l", command, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const count = Number(result.stderr.match(/(\d+)\s+instructions retired/)?.[1]);
+    if (result.status !== 0 || !(count > 0)) throw new Error(`${command} ${args.join(" ")} failed:\n${result.stderr}`);
+    return count;
+  };
+  // The runner's JIT mode calls main() twice, once in a context that compiles
+  // on the first call and once with the normal thresholds.
+  const counters = {
+    "boa": (file) => retired(RUNNER, [file, "1", "0", "interp"]),
+    "boa-jit": (file) => retired(RUNNER, [file, "1", "0", "jit"]) / 2,
+  };
+  if (!options.boaOnly) {
+    counters["v8-jitless"] = (_, nodeFile) => retired(process.execPath, ["--jitless", nodeFile]);
+    counters["v8"] = (_, nodeFile) => retired(process.execPath, [nodeFile]);
+  }
+  const rows = [];
+  for (const name of benchmarks) {
+    const row = { name };
+    const files = [few, many].map((iterations) => [fixed(name, iterations, false), fixed(name, iterations, true)]);
+    for (const [engine, count] of Object.entries(counters)) {
+      const [low, high] = files.map(([boa, node]) => count(boa, node));
+      row[engine] = (high - low) / (many - few) / 1e6;
+    }
+    rows.push(row);
+    process.stderr.write(`${name} done\n`);
+  }
+  const engines = Object.keys(counters);
+  console.log(["benchmark".padEnd(14), ...engines.map((engine) => engine.padStart(11))].join(" "));
+  for (const row of rows) console.log([row.name.padEnd(14), ...engines.map((engine) => row[engine].toFixed(1).padStart(11))].join(" "));
+  console.log("\nMillions of instructions per iteration: lower is faster.");
+  console.log(`geomean  boa-jit / boa         ${geomean(rows.map((row) => row["boa-jit"] / row.boa)).toFixed(2)}x`);
+  if (!options.boaOnly) {
+    console.log(`geomean  boa / v8-jitless      ${geomean(rows.map((row) => row.boa / row["v8-jitless"])).toFixed(2)}x`);
+    console.log(`geomean  boa-jit / v8-jitless  ${geomean(rows.map((row) => row["boa-jit"] / row["v8-jitless"])).toFixed(2)}x`);
+    console.log(`geomean  boa-jit / v8          ${geomean(rows.map((row) => row["boa-jit"] / row.v8)).toFixed(2)}x`);
+  }
+  if (options.json) writeFileSync(options.json, JSON.stringify({ unit: "million instructions per iteration", rows }, null, 2));
+}
+
 const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
-const geomean = (values) => Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length);
-
 const samples = Object.fromEntries(benchmarks.map((name) => [name, Object.fromEntries(Object.keys(engines).map((engine) => [engine, []]))]));
 for (let round = 1; round <= options.rounds; round++) {
   for (const name of benchmarks) {

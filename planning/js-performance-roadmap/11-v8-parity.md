@@ -17,7 +17,36 @@ node tools/bench-compare/v8-suite.mjs --rounds 3
 
 `v8-suite.mjs` runs each benchmark on Boa's interpreter, Boa's JIT, V8
 without its JIT (`node --jitless`) and full V8, and prints the median score
-and the geometric means. Each stage below has a target on that output. A
+and the geometric means.
+
+The scores are timed, so other work on the machine lowers them, and on this
+shared machine they can move by a factor of three. To compare two builds,
+count instructions instead:
+
+```sh
+node tools/bench-compare/v8-suite.mjs --instructions            # all four engines
+BOA_RUNNER=<other build>/bench-compare-runner \
+  node tools/bench-compare/v8-suite.mjs --instructions --boa-only
+```
+
+This runs each benchmark's `run()` a fixed number of times and prints the
+instructions retired per iteration, which load barely changes. A change
+lands only when it lowers this count. At the start, the counts in millions
+per iteration were:
+
+| benchmark | boa | boa-jit | v8-jitless | v8 |
+|---|---:|---:|---:|---:|
+| crypto | 6,116 | 6,358 | 1,382 | 48 |
+| deltablue | 397 | 412 | 54 | 3 |
+| earley-boyer | 6,671 | 7,158 | 612 | 60 |
+| navier-stokes | 3,795 | 3,896 | 1,246 | 41 |
+| raytrace | 1,936 | 1,976 | 215 | 19 |
+| regexp | 18,828 | 18,772 | 336 | 110 |
+| richards | 190 | 198 | 30 | 3 |
+| splay | 81 | 84 | 15 | 2 |
+
+Boa's interpreter does 8.1 times the work of V8's interpreter, and its JIT
+does more work than the interpreter on every benchmark but regexp. Each stage below has a target on that output. A
 stage is done when the target holds on a quiet machine, test262 has no new
 failures with the JIT on and off, and the JIT's differential tests pass.
 
