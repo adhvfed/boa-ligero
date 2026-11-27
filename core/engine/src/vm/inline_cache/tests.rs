@@ -421,6 +421,30 @@ fn named_write_cache_adds_properties_on_the_shared_transition() -> JsResult<()> 
 }
 
 #[test]
+fn named_write_cache_falls_back_when_an_embedder_borrows_the_target() -> JsResult<()> {
+    let context = &mut Context::default();
+    let target = context
+        .eval(Source::from_bytes(
+            "var observed; ({ set field(value) { observed = value; } })",
+        ))?
+        .as_object()
+        .expect("setter target must be an object");
+    let write = context
+        .eval(Source::from_bytes(
+            "(function (object) { object.field = 42; })",
+        ))?
+        .as_object()
+        .expect("write must be a function");
+
+    let shared_borrow = target.borrow();
+    write.call(&JsValue::undefined(), &[target.clone().into()], context)?;
+    drop(shared_borrow);
+
+    assert_eq!(context.eval(Source::from_bytes("observed"))?, 42.into());
+    Ok(())
+}
+
+#[test]
 fn named_write_cache_preserves_prototype_and_receiver_semantics() -> JsResult<()> {
     let context = &mut Context::default();
     let result = context.eval(Source::from_bytes(

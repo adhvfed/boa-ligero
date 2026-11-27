@@ -29,8 +29,11 @@ fn try_write_by_name(
         return Err(value);
     }
 
+    let Ok(mut object) = object.try_borrow_mut() else {
+        return Err(value);
+    };
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-    ic.write_data(&mut object.borrow_mut(), value)
+    ic.write_data(&mut object, value)
 }
 
 #[cold]
