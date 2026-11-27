@@ -19,7 +19,7 @@ use crate::vm::CompletionRecord;
 use crate::vm::opcode::{Instruction, InstructionIterator, JIT_OP_SHIMS, Opcode};
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
+use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -304,9 +304,11 @@ pub struct JitResourceCounters {
     pub call_target_capacity: u64,
     /// Unseen artifacts suppressed after the aggregate code-payload threshold.
     pub code_bytes: u64,
-    /// Unseen artifacts suppressed after the cumulative compile-time threshold.
+    /// Unseen artifacts suppressed after the deterministic compiler work budget.
+    pub compile_work: u64,
+    /// Unseen artifacts suppressed after the cumulative time safety limit.
     pub compile_time: u64,
-    /// Unseen artifacts suppressed after one anomalously slow compile attempt.
+    /// Unseen artifacts suppressed after one attempt crossed the time safety limit.
     pub slow_attempt: u64,
     /// Backends retired after a finalized artifact crossed a payload limit.
     pub payload_overrun_retirements: u64,
@@ -314,8 +316,10 @@ pub struct JitResourceCounters {
     pub compilation_failure_retirements: u64,
     /// Machine-code payload bytes retained by this usable backend.
     pub retained_code_bytes: usize,
-    /// Compiler CPU nanoseconds charged to admission, or elapsed nanoseconds
-    /// on hosts without a thread CPU clock.
+    /// Cranelift IR instructions allocated by lowering before optimization.
+    pub compile_work_units: u64,
+    /// Compiler CPU nanoseconds, or elapsed nanoseconds on hosts without a
+    /// thread CPU clock. Used for reporting and the time safety limit.
     pub compile_time_ns: u128,
 }
 
@@ -364,7 +368,9 @@ pub enum JitOsrSuppressionReason {
     RegionCapacity,
     /// Accounted emitted loop code reached the backend circuit breaker.
     CodeBytes,
-    /// A prior synchronous loop compilation exceeded the time breaker.
+    /// The backend used its deterministic compiler work budget.
+    CompileWork,
+    /// The backend crossed a compiler time safety limit.
     CompileTime,
 }
 
@@ -411,14 +417,16 @@ impl JitOsrRejectionCounters {
     }
 }
 
-/// Fixed suppression counts for the three backend-wide OSR circuit breakers.
+/// Fixed suppression counts for the backend-wide OSR circuit breakers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct JitOsrSuppressionCounters {
     /// Unseen observations suppressed after the 64-key table filled.
     pub region_capacity: u64,
     /// New compilations suppressed by accounted emitted loop code.
     pub code_bytes: u64,
-    /// New compilations suppressed after a slow synchronous compilation.
+    /// New compilations suppressed by the deterministic compiler work budget.
+    pub compile_work: u64,
+    /// New compilations suppressed by a compiler time safety limit.
     pub compile_time: u64,
 }
 
@@ -427,6 +435,7 @@ impl JitOsrSuppressionCounters {
         let counter = match reason {
             JitOsrSuppressionReason::RegionCapacity => &mut self.region_capacity,
             JitOsrSuppressionReason::CodeBytes => &mut self.code_bytes,
+            JitOsrSuppressionReason::CompileWork => &mut self.compile_work,
             JitOsrSuppressionReason::CompileTime => &mut self.compile_time,
         };
         *counter = counter.saturating_add(1);
@@ -456,7 +465,7 @@ pub struct JitOsrCounters {
     pub continuations: u64,
     /// Pre-effect native loop guards replayed in the interpreter.
     pub deopts: u64,
-    /// Aggregate native loop compilation time charged to admission.
+    /// Aggregate native loop compiler CPU time, or elapsed time without a thread CPU clock.
     pub compile_time_ns: u128,
     /// Accounted emitted native loop code bytes.
     pub code_bytes: usize,
@@ -467,7 +476,7 @@ pub struct JitOsrCounters {
 }
 
 /// Schema version for [`JitDiagnosticSnapshot`].
-pub const JIT_DIAGNOSTIC_SCHEMA_VERSION: u32 = 12;
+pub const JIT_DIAGNOSTIC_SCHEMA_VERSION: u32 = 13;
 
 /// Hard retention cap for each detailed JIT diagnostic record class.
 ///
@@ -1373,17 +1382,20 @@ impl JitCacheKey {
 
 const MAX_LOOP_REGION_STATES: usize = 64;
 const MAX_LOOP_CODE_BYTES: usize = 1024 * 1024;
-const MAX_LOOP_COMPILE_NS: u128 = 10_000_000;
 const MAX_FUNCTION_ENTRY_STATES: usize = 192;
 const MAX_FUNCTION_BYTECODE_INSTRUCTIONS: usize = 1_024;
 const MAX_RETAINED_CODE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CUMULATIVE_COMPILE_NS: u128 = 100_000_000;
-const MAX_FUNCTION_COMPILE_NS: u128 = 25_000_000;
+const MAX_COMPILER_IR_INSTRUCTIONS: u64 = 100_000;
+// Code generation is synchronous. These limits prevent further attempts after
+// an anomalous compile while the IR budget governs normal tiering.
+const COMPILE_ATTEMPT_SAFETY_NS: u128 = 2_000_000_000;
+const CUMULATIVE_COMPILE_SAFETY_NS: u128 = 20_000_000_000;
 const MAX_NATIVE_CALL_DEPTH: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JitCompilationSuppressionReason {
     CodeBytes,
+    CompileWork,
     CompileTime,
     SlowAttempt,
 }
@@ -1576,7 +1588,6 @@ pub struct JitBackend {
 #[derive(Clone, Copy, Debug, Default)]
 struct JitCompilationBreakers {
     loop_code_bytes: bool,
-    loop_compile_time: bool,
     slow_attempt: bool,
 }
 
@@ -1867,12 +1878,14 @@ impl JitBackend {
     }
 
     fn compilation_suppression_reason(&self) -> Option<JitCompilationSuppressionReason> {
-        if self.compilation_breakers.slow_attempt {
-            Some(JitCompilationSuppressionReason::SlowAttempt)
-        } else if self.stats.resources.compile_time_ns >= MAX_CUMULATIVE_COMPILE_NS {
-            Some(JitCompilationSuppressionReason::CompileTime)
-        } else if self.stats.resources.retained_code_bytes >= MAX_RETAINED_CODE_BYTES {
+        if self.stats.resources.retained_code_bytes >= MAX_RETAINED_CODE_BYTES {
             Some(JitCompilationSuppressionReason::CodeBytes)
+        } else if self.stats.resources.compile_work_units >= MAX_COMPILER_IR_INSTRUCTIONS {
+            Some(JitCompilationSuppressionReason::CompileWork)
+        } else if self.compilation_breakers.slow_attempt {
+            Some(JitCompilationSuppressionReason::SlowAttempt)
+        } else if self.stats.resources.compile_time_ns >= CUMULATIVE_COMPILE_SAFETY_NS {
+            Some(JitCompilationSuppressionReason::CompileTime)
         } else {
             None
         }
@@ -1882,6 +1895,7 @@ impl JitBackend {
         self.update_resource_counters(|counters| {
             let counter = match reason {
                 JitCompilationSuppressionReason::CodeBytes => &mut counters.code_bytes,
+                JitCompilationSuppressionReason::CompileWork => &mut counters.compile_work,
                 JitCompilationSuppressionReason::CompileTime => &mut counters.compile_time,
                 JitCompilationSuppressionReason::SlowAttempt => &mut counters.slow_attempt,
             };
@@ -1889,9 +1903,19 @@ impl JitBackend {
         });
     }
 
-    /// Account one bounded synchronous compile attempt. Payload overruns make
-    /// the complete module immediately unusable; time thresholds only suppress
-    /// later unseen work because synchronous Cranelift cannot be cancelled.
+    /// Charge the generated IR at the boundary between lowering and code
+    /// generation. The attempt that crosses the budget completes. Later
+    /// requests can use retained artifacts and skip new compilation.
+    fn record_compiler_work(&mut self, function: &Function) {
+        let instructions = function.dfg.num_insts() as u64;
+        self.update_resource_counters(|counters| {
+            counters.compile_work_units = counters.compile_work_units.saturating_add(instructions);
+        });
+    }
+
+    /// Account the code payload and timing of a completed synchronous attempt.
+    /// A payload overrun retires the module. The time safety limits close
+    /// admission for later work.
     fn record_compilation_result(
         &mut self,
         code_bytes: usize,
@@ -1913,12 +1937,7 @@ impl JitBackend {
                 counters.retained_code_bytes = retained_code_bytes;
             }
         });
-        let attempt_limit = if loop_artifact {
-            MAX_LOOP_COMPILE_NS
-        } else {
-            MAX_FUNCTION_COMPILE_NS
-        };
-        self.compilation_breakers.slow_attempt |= compile_ns > attempt_limit;
+        self.compilation_breakers.slow_attempt |= compile_ns > COMPILE_ATTEMPT_SAFETY_NS;
         if payload_overrun {
             self.mark_resource_overrun();
             return false;
@@ -1927,26 +1946,20 @@ impl JitBackend {
     }
 
     fn loop_compilation_breaker(&self) -> Option<JitOsrSuppressionReason> {
-        if self.compilation_breakers.loop_compile_time
-            || matches!(
-                self.compilation_suppression_reason(),
-                Some(
-                    JitCompilationSuppressionReason::CompileTime
-                        | JitCompilationSuppressionReason::SlowAttempt
-                )
-            )
-        {
-            Some(JitOsrSuppressionReason::CompileTime)
-        } else if self.compilation_breakers.loop_code_bytes
-            || matches!(
-                self.compilation_suppression_reason(),
-                Some(JitCompilationSuppressionReason::CodeBytes)
-            )
-        {
-            Some(JitOsrSuppressionReason::CodeBytes)
-        } else {
-            None
+        if self.compilation_breakers.loop_code_bytes {
+            return Some(JitOsrSuppressionReason::CodeBytes);
         }
+        self.compilation_suppression_reason()
+            .map(|reason| match reason {
+                JitCompilationSuppressionReason::CodeBytes => JitOsrSuppressionReason::CodeBytes,
+                JitCompilationSuppressionReason::CompileWork => {
+                    JitOsrSuppressionReason::CompileWork
+                }
+                JitCompilationSuppressionReason::CompileTime
+                | JitCompilationSuppressionReason::SlowAttempt => {
+                    JitOsrSuppressionReason::CompileTime
+                }
+            })
     }
 
     fn new_loop_suppression_reason(&self) -> Option<JitOsrSuppressionReason> {
@@ -1980,6 +1993,9 @@ impl JitBackend {
             JitOsrSuppressionReason::RegionCapacity => {}
             JitOsrSuppressionReason::CodeBytes => {
                 self.record_compilation_suppression(JitCompilationSuppressionReason::CodeBytes);
+            }
+            JitOsrSuppressionReason::CompileWork => {
+                self.record_compilation_suppression(JitCompilationSuppressionReason::CompileWork);
             }
             JitOsrSuppressionReason::CompileTime => {
                 let reason = if self.compilation_breakers.slow_attempt {
@@ -2434,7 +2450,6 @@ impl JitBackend {
             self.loop_code_bytes = self.loop_code_bytes.saturating_add(code_bytes);
             self.compilation_breakers.loop_code_bytes = self.loop_code_bytes >= MAX_LOOP_CODE_BYTES;
         }
-        self.compilation_breakers.loop_compile_time |= compile_ns > MAX_LOOP_COMPILE_NS;
         self.update_osr_counters(|counters| {
             if compiled && retained {
                 counters.compilations = counters.compilations.saturating_add(1);
@@ -3430,6 +3445,7 @@ impl JitBackend {
             .module
             .declare_function(&name, Linkage::Export, &ctx.func.signature)
             .expect("declare");
+        self.record_compiler_work(&ctx.func);
         self.module.define_function(id, &mut ctx).expect("define");
         self.module.clear_context(&mut ctx);
         self.module.finalize_definitions().expect("finalize");
@@ -3682,6 +3698,7 @@ impl JitBackend {
             .declare_function(&name, Linkage::Export, &cctx.func.signature)
             .map_err(|_| JitModuleFailureStage::ShimDeclare)?;
         self.before_module_stage(JitModuleFailureStage::ShimDefine)?;
+        self.record_compiler_work(&cctx.func);
         self.module
             .define_function(id, &mut cctx)
             .map_err(|_| JitModuleFailureStage::ShimDefine)?;
@@ -4240,8 +4257,26 @@ mod tests {
             bytes.stats().resources
         );
 
+        let mut work = JitBackend::new();
+        work.cache.insert(
+            JitCacheKey::function(ready_code.debug_id, false, false),
+            FunctionEntryState::Ready(ready),
+        );
+        // This duration can occur during ordinary tiering under load.
+        assert!(work.record_compilation_result(0, 500_000_000, false));
+        assert_eq!(work.compilation_suppression_reason(), None);
+        work.stats.resources.compile_work_units = MAX_COMPILER_IR_INSTRUCTIONS - 3;
+        let _thunk = work.compile_ctx_thunk(probe_push);
+        assert_eq!(
+            work.stats().resources.compile_work_units,
+            MAX_COMPILER_IR_INSTRUCTIONS
+        );
+        assert!(work.cached_entry(&ready_code, false, false).is_some());
+        assert!(work.cached_entry(&unseen_code, false, false).is_none());
+        assert_eq!(work.stats().resources.compile_work, 1);
+
         let mut cumulative = JitBackend::new();
-        cumulative.stats.resources.compile_time_ns = MAX_CUMULATIVE_COMPILE_NS;
+        cumulative.stats.resources.compile_time_ns = CUMULATIVE_COMPILE_SAFETY_NS;
         assert!(
             cumulative
                 .cached_entry(&unseen_code, false, false)
@@ -4250,7 +4285,7 @@ mod tests {
         assert_eq!(cumulative.stats().resources.compile_time, 1);
 
         let mut slow = JitBackend::new();
-        assert!(slow.record_compilation_result(1, MAX_FUNCTION_COMPILE_NS + 1, false));
+        assert!(slow.record_compilation_result(1, COMPILE_ATTEMPT_SAFETY_NS + 1, false));
         assert!(slow.cached_entry(&unseen_code, false, false).is_none());
         assert_eq!(slow.stats().resources.slow_attempt, 1);
 
@@ -4275,7 +4310,7 @@ mod tests {
         let mut backend = JitBackend::new();
         backend.allow_small_native_entries_for_tests();
         assert!(backend.cached_entry(&ready, false, false).is_some());
-        backend.compilation_breakers.slow_attempt = true;
+        backend.stats.resources.compile_work_units = MAX_COMPILER_IR_INSTRUCTIONS;
         let mut context = Context::builder().jit(false).build().expect("context");
         context.set_instruction_budget(100);
 
@@ -7838,18 +7873,6 @@ mod tests {
         };
         for index in 0..MAX_LOOP_REGION_STATES {
             assert_eq!(evaluate(index, &mut context).as_i32(), Some(3));
-            // Capacity ownership is the invariant under test. The independent
-            // compile-time breaker has a deterministic direct test; keep a
-            // slow test machine from masking later exact keys here.
-            context
-                .jit_backend
-                .as_mut()
-                .expect("JIT backend")
-                .compilation_breakers
-                .loop_compile_time = false;
-            let backend = context.jit_backend.as_mut().expect("JIT backend");
-            backend.compilation_breakers.slow_attempt = false;
-            backend.stats.resources.compile_time_ns = 0;
         }
 
         let suppressed_code_id = function_codes[MAX_LOOP_REGION_STATES].debug_id;
@@ -7919,7 +7942,7 @@ mod tests {
             LoopRegionAction::Compile
         );
         slow.record_loop_compile_attempt();
-        assert!(slow.record_loop_compile_result(false, 64, MAX_LOOP_COMPILE_NS + 1));
+        assert!(slow.record_loop_compile_result(false, 64, COMPILE_ATTEMPT_SAFETY_NS + 1));
         assert_eq!(
             slow.observe_loop_region(loop_key(2, 10)),
             LoopRegionAction::Suppressed(JitOsrSuppressionReason::CompileTime)
@@ -7928,10 +7951,24 @@ mod tests {
         assert!(!slow.loop_regions.contains_key(&loop_key(2, 10)));
         assert_eq!(slow.stats().osr.compile_attempts, 1);
         assert_eq!(slow.stats().osr.compilations, 0);
-        assert_eq!(slow.stats().osr.compile_time_ns, MAX_LOOP_COMPILE_NS + 1);
+        assert_eq!(
+            slow.stats().osr.compile_time_ns,
+            COMPILE_ATTEMPT_SAFETY_NS + 1
+        );
         assert_eq!(slow.stats().osr.code_bytes, 0);
         assert_eq!(slow.stats().osr.suppressions.compile_time, 1);
         assert_eq!(slow.stats().resources.slow_attempt, 1);
+
+        let mut work = JitBackend::new();
+        work.stats.resources.compile_work_units = MAX_COMPILER_IR_INSTRUCTIONS;
+        let unseen = loop_key(3, 10);
+        assert_eq!(
+            work.observe_loop_region(unseen),
+            LoopRegionAction::Suppressed(JitOsrSuppressionReason::CompileWork)
+        );
+        assert!(!work.loop_regions.contains_key(&unseen));
+        assert_eq!(work.stats().osr.suppressions.compile_work, 1);
+        assert_eq!(work.stats().resources.compile_work, 1);
 
         let mut bytes = JitBackend::new();
         assert!(!bytes.record_loop_compile_result(true, MAX_LOOP_CODE_BYTES + 1, 1));

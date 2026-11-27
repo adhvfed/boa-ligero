@@ -1789,6 +1789,7 @@ impl<'a> NativeCompiler<'a> {
             .map_err(|_| JitModuleFailureStage::NativeDeclare)?;
         self.backend
             .before_module_stage(JitModuleFailureStage::NativeDefine)?;
+        self.backend.record_compiler_work(&cctx.func);
         self.backend
             .module
             .define_function(id, &mut cctx)
@@ -5553,6 +5554,7 @@ impl<'a> LoopRegionCompiler<'a> {
             .map_err(|_| JitModuleFailureStage::LoopDeclare)?;
         self.backend
             .before_module_stage(JitModuleFailureStage::LoopDefine)?;
+        self.backend.record_compiler_work(&cctx.func);
         self.backend
             .module
             .define_function(id, &mut cctx)

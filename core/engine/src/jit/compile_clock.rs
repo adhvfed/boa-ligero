@@ -16,7 +16,7 @@ impl CompileClock {
     }
 
     /// Return elapsed wall time for diagnostics and active compiler time for
-    /// admission, so a descheduled compiler does not exhaust the work budget.
+    /// the time safety limits.
     pub(super) fn finish(self) -> (u128, u128) {
         let wall_ns = self.wall_start.elapsed().as_nanos();
         let cpu_ns = self

@@ -369,6 +369,7 @@ impl Plan {
             .declare_function(&name, Linkage::Local, &context.func.signature)
             .map_err(|_| JitModuleFailureStage::BoxedDeclare)?;
         backend.before_module_stage(JitModuleFailureStage::BoxedDefine)?;
+        backend.record_compiler_work(&context.func);
         backend
             .module
             .define_function(id, &mut context)

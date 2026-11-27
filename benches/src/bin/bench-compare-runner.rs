@@ -323,7 +323,8 @@ fn run_osr_cold(
             "resource_compile_time={} resource_slow_attempt={} ",
             "resource_payload_overrun_retirements={} ",
             "resource_compilation_failure_retirements={} resource_retained_code_bytes={} ",
-            "resource_compile_time_ns={}"
+            "resource_compile_time_ns={} osr_suppression_compile_work={} ",
+            "resource_compile_work={} resource_compile_work_units={}"
         ),
         sample.elapsed_ns,
         sample.elapsed_ns,
@@ -366,6 +367,9 @@ fn run_osr_cold(
         resources.compilation_failure_retirements,
         resources.retained_code_bytes,
         resources.compile_time_ns,
+        osr.suppressions.compile_work,
+        resources.compile_work,
+        resources.compile_work_units,
     );
 
     if let (Some(output), Some(snapshot)) = (diagnostics_out, sample.diagnostics) {
@@ -479,7 +483,9 @@ fn run_jit(
             "cold_resource_compilation_failure_retirements={} ",
             "resource_compilation_failure_retirements={} ",
             "cold_resource_retained_code_bytes={} resource_retained_code_bytes={} ",
-            "cold_resource_compile_time_ns={} resource_compile_time_ns={}"
+            "cold_resource_compile_time_ns={} resource_compile_time_ns={} ",
+            "cold_resource_compile_work={} resource_compile_work={} ",
+            "cold_resource_compile_work_units={} resource_compile_work_units={}"
         ),
         elapsed_ns,
         runs,
@@ -527,6 +533,10 @@ fn run_jit(
         resources.retained_code_bytes,
         cold_resources.compile_time_ns,
         resources.compile_time_ns,
+        cold_resources.compile_work,
+        resources.compile_work,
+        cold_resources.compile_work_units,
+        resources.compile_work_units,
     );
 
     if let Some(output) = diagnostics_out {
