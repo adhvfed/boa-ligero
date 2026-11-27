@@ -659,6 +659,28 @@ fn instruction_budget_is_persistent_resettable_and_optional() {
 }
 
 #[test]
+fn clearing_an_instruction_budget_keeps_the_execution_deadline() {
+    let mut context = Context::default();
+    context.set_instruction_budget(100);
+    context.replace_execution_deadline(Some(std::time::Instant::now()));
+    context.clear_instruction_budget();
+
+    let error = context
+        .eval(Source::from_bytes("40 + 2"))
+        .expect_err("the expired deadline must still stop execution");
+    assert_eq!(
+        error.as_engine(),
+        Some(&EngineError::ExecutionDeadlineExceeded)
+    );
+
+    context.replace_execution_deadline(None);
+    assert_eq!(
+        context.eval(Source::from_bytes("40 + 2")).unwrap(),
+        JsValue::new(42)
+    );
+}
+
+#[test]
 fn instruction_budget_exhaustion_unwinds_nested_frames() {
     let mut context = Context::default();
     context

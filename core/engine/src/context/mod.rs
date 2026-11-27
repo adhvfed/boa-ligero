@@ -123,6 +123,8 @@ pub struct Context {
     /// for every bytecode.
     pub(crate) execution_deadline: Option<Instant>,
     pub(crate) execution_deadline_check_countdown: u8,
+    /// Whether an instruction budget or execution deadline is active.
+    execution_checkpoints_required: bool,
 
     pub(crate) vm: Vm,
 
@@ -634,12 +636,14 @@ impl Context {
     #[inline]
     pub const fn set_instruction_budget(&mut self, instruction_budget: usize) {
         self.instruction_budget_remaining = Some(instruction_budget);
+        self.execution_checkpoints_required = true;
     }
 
     /// Disables instruction accounting for this context.
     #[inline]
     pub const fn clear_instruction_budget(&mut self) {
         self.instruction_budget_remaining = None;
+        self.execution_checkpoints_required = self.execution_deadline.is_some();
     }
 
     /// Replaces the deadline checked during ECMAScript bytecode execution and
@@ -656,6 +660,8 @@ impl Context {
     pub fn replace_execution_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
         let previous = std::mem::replace(&mut self.execution_deadline, deadline);
         self.execution_deadline_check_countdown = 0;
+        self.execution_checkpoints_required =
+            deadline.is_some() || self.instruction_budget_remaining.is_some();
         previous
     }
 
@@ -667,11 +673,10 @@ impl Context {
     }
 
     /// Whether VM/JIT code must retain per-instruction accounting hooks.
-    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) const fn requires_execution_checkpoints(&self) -> bool {
-        self.instruction_budget_remaining.is_some() || self.execution_deadline.is_some()
+        self.execution_checkpoints_required
     }
 
     /// Returns the amount of remaining instructions to be executed.
@@ -1578,6 +1583,7 @@ impl ContextBuilder {
             instruction_budget_remaining: self.instruction_budget,
             execution_deadline: None,
             execution_deadline_check_countdown: 0,
+            execution_checkpoints_required: self.instruction_budget.is_some(),
             kept_alive: Vec::new(),
             host_hooks,
             clock,

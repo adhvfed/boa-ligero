@@ -1107,6 +1107,9 @@ impl Context {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub(crate) fn consume_instruction_budget(&mut self) -> Result<(), crate::error::EngineError> {
+        if !self.requires_execution_checkpoints() {
+            return Ok(());
+        }
         self.check_execution_deadline()?;
         if let Some(remaining) = &mut self.instruction_budget_remaining {
             if *remaining == 0 {
@@ -1399,23 +1402,16 @@ impl Context {
 
     /// Run the current frame using only the bytecode interpreter.
     pub(crate) fn run_interpreter(&mut self) -> CompletionRecord {
-        while let Some(byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
+        loop {
+            let frame = self.vm.frame();
+            let pc = frame.pc as usize;
+            let Some(byte) = frame.code_block.bytecode.bytes.get(pc) else {
+                break;
+            };
             let opcode = Opcode::decode(*byte);
 
             match self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
-
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
-                },
+                |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc),
                 opcode,
             ) {
                 ControlFlow::Continue(()) => {}
