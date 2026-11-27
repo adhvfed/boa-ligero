@@ -1188,14 +1188,24 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
     ) -> Option<Match> {
+        self.try_match_from(pos, 0, pos, next_start)
+    }
+
+    fn try_match_from(
+        &mut self,
+        start: Input::Position,
+        ip: IP,
+        pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+    ) -> Option<Match> {
         let inp = self.input;
-        let end = self.matcher.try_at_pos(inp, 0, pos, Forward::new())?;
-        *next_start = if end != pos {
+        let end = self.matcher.try_at_pos(inp, ip, pos, Forward::new())?;
+        *next_start = if end != start {
             Some(end)
         } else {
             inp.next_right_pos(end)
         };
-        Some(self.successful_match(pos, end))
+        Some(self.successful_match(start, end))
     }
 
     #[cfg(feature = "utf16")]
@@ -1206,11 +1216,17 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         matches_prefix: impl Fn(u32) -> bool,
     ) -> Option<Match> {
         let input = self.input;
+        // An initial set instruction has no state to restore after the scan.
+        let at_start = matches!(
+            self.matcher.re.insns.first(),
+            Some(Insn::CharSet(_) | Insn::AsciiBracket(_))
+        );
         loop {
             let start = pos;
             let ch = input.next_right(&mut pos)?;
+            let (ip, entry) = if at_start { (1, pos) } else { (0, start) };
             if matches_prefix(ch.as_u32())
-                && let Some(matched) = self.try_match(start, next_start)
+                && let Some(matched) = self.try_match_from(start, ip, entry, next_start)
             {
                 return Some(matched);
             }
@@ -1224,12 +1240,22 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         next_start: &mut Option<Input::Position>,
         first: u32,
     ) -> Option<Match> {
+        let at_start = matches!(self.matcher.re.insns.first(), Some(Insn::Char(_)));
         loop {
             let start = self.input.find_codepoint(pos, first)?;
-            if let Some(matched) = self.try_match(start, next_start) {
+            let (ip, entry) = if at_start {
+                (1, self.input.next_right_pos(start)?)
+            } else {
+                (0, start)
+            };
+            if let Some(matched) = self.try_match_from(start, ip, entry, next_start) {
                 return Some(matched);
             }
-            pos = self.input.next_right_pos(start)?;
+            pos = if at_start {
+                entry
+            } else {
+                self.input.next_right_pos(start)?
+            };
         }
     }
 

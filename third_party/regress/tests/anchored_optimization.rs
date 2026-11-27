@@ -2,6 +2,16 @@ use regress::Regex;
 
 #[cfg(feature = "utf16")]
 #[test]
+fn consumed_prefix_preserves_match_and_capture_offsets() {
+    let regex = Regex::with_flags("💡(z+)", "u").unwrap();
+    let input = "💡x💡zz".encode_utf16().collect::<Vec<_>>();
+    let found = regex.find_from_utf16(&input, 0).next().unwrap();
+    assert_eq!(found.range, 3..7);
+    assert_eq!(found.captures, [Some(5..7)]);
+}
+
+#[cfg(feature = "utf16")]
+#[test]
 fn wide_literal_search_returns_the_first_matching_lane() {
     let regex = Regex::new("Ω").unwrap();
     let needle = 0x03a9;
