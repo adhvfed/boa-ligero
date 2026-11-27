@@ -552,12 +552,12 @@ macro_rules! generate_opcodes {
         )*
 
         #[cfg(feature = "jit")]
-        pub(crate) static JIT_BASELINE_OPS: [JitBaselineOp; 256] = [
+        pub(crate) const JIT_BASELINE_OPS: [JitBaselineOp; 256] = [
             $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<true> },)*
         ];
 
         #[cfg(feature = "jit")]
-        pub(crate) static JIT_BASELINE_UNMETERED_OPS: [JitBaselineOp; 256] = [
+        pub(crate) const JIT_BASELINE_UNMETERED_OPS: [JitBaselineOp; 256] = [
             $(pastey::paste! { [<jit_baseline_ $Variant:snake>]::<false> },)*
         ];
 

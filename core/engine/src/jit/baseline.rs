@@ -210,10 +210,6 @@ impl Plan {
         } else {
             &JIT_BASELINE_OPS
         };
-        // AArch64 needs several instructions to materialize a helper address.
-        // Keep one immutable table base across the opcode blocks.
-        let handler_table = cfg!(target_arch = "aarch64")
-            .then(|| builder.ins().iconst(ptr, handlers.as_ptr() as usize as i64));
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let primitive_store = primitive::store_signature(&mut builder, &*backend.module, ptr);
 
@@ -323,17 +319,8 @@ impl Plan {
             }
 
             let pc = builder.ins().iconst(types::I32, i64::from(operation.pc));
-            let handler = if let Some(table) = handler_table {
-                builder.ins().load(
-                    ptr,
-                    cranelift_codegen::ir::MemFlags::trusted().with_readonly(),
-                    table,
-                    i32::from(operation.opcode as u8) * ptr.bytes() as i32,
-                )
-            } else {
-                let helper = handlers[operation.opcode as usize];
-                builder.ins().iconst(ptr, helper as usize as i64)
-            };
+            let handler = handlers[operation.opcode as usize];
+            let handler = builder.ins().iconst(ptr, handler as usize as i64);
             let call = builder.ins().call_indirect(
                 handler_signature,
                 handler,
