@@ -14,8 +14,8 @@ use crate::{
     object::{
         ErasedObject, ObjectStorage, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ordinary_define_own_property, ordinary_get,
-            ordinary_get_own_property, ordinary_get_prototype_of, ordinary_set, ordinary_try_get,
+            InternalObjectMethods, ordinary_define_own_property, ordinary_get_own_property,
+            ordinary_get_prototype_of, ordinary_set,
         },
         shape::Shape,
     },
@@ -98,13 +98,13 @@ impl Access {
             .ins()
             .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
 
+        let borrow = emitter.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
+        emitter.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
+
         let properties = JsObject::JIT_PROPERTIES_OFFSET;
         let shape = properties + offset_of!(PropertyMap, shape);
         let tag = emitter.load(types::I8, object, shape);
         emitter.require(tag, Shape::JIT_SHARED_TAG);
-
-        let borrow = emitter.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
-        emitter.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
 
         let cache = code.ic[usize::from(self.cache)].native_own_slot();
         let cached = emitter
@@ -117,12 +117,12 @@ impl Access {
         emitter.guard(matched);
 
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.method(
-            vtable,
-            offset_of!(InternalObjectMethods, __get_own_property__),
-            ordinary_get_own_property as *const (),
-        );
         if self.write {
+            emitter.method(
+                vtable,
+                offset_of!(InternalObjectMethods, __get_own_property__),
+                ordinary_get_own_property as *const (),
+            );
             let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
             emitter.require(writable, 1);
             emitter.method(
@@ -141,16 +141,12 @@ impl Access {
                 ordinary_define_own_property as *const (),
             );
         } else {
-            emitter.method(
+            let ordinary = emitter.load(
+                types::I8,
                 vtable,
-                offset_of!(InternalObjectMethods, __get__),
-                ordinary_get as *const (),
+                offset_of!(InternalObjectMethods, ordinary_property_reads),
             );
-            emitter.method(
-                vtable,
-                offset_of!(InternalObjectMethods, __try_get__),
-                ordinary_try_get as *const (),
-            );
+            emitter.require(ordinary, 1);
         }
 
         let storage = properties + offset_of!(PropertyMap, storage);
@@ -193,15 +189,16 @@ impl Access {
         // clones the source and releases the old destination.
         let incoming = emitter.load(types::I64, source, 0);
         let previous = emitter.load(types::I64, destination, 0);
-        let source_owns = is_owning(emitter.builder, incoming);
-        let destination_owns = is_owning(emitter.builder, previous);
-        let combined = emitter.builder.ins().bor(source_owns, destination_owns);
+        // Joining the bits can send non-owning values to Rust. All tag bits
+        // from either value are still present, so it cannot miss a pointer.
+        let combined = emitter.builder.ins().bor(incoming, previous);
+        let may_own = is_owning(emitter.builder, combined);
         let owned = emitter.builder.create_block();
         let primitive = emitter.builder.create_block();
         emitter
             .builder
             .ins()
-            .brif(combined, owned, &[], primitive, &[]);
+            .brif(may_own, owned, &[], primitive, &[]);
         emitter.builder.switch_to_block(owned);
         let copy_address = emitter
             .builder

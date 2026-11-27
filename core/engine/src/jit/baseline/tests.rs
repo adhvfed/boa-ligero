@@ -554,6 +554,10 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
         collect();
         result.push(saved.tag, update(object, 4));
 
+        const mixed = { x: -0 };
+        result.push(Object.is(update(mixed, 1.5), -0));
+        result.push(update(mixed, 2n) === 1.5, update(mixed, 1) === 2n);
+
         const otherShape = { before: 0, x: 10 };
         result.push(update(otherShape, 11), otherShape.x);
         result.push(update(dictionary, 21), dictionary.x);
@@ -625,7 +629,7 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
             .as_string()
             .expect("fixture result")
             .to_std_string_escaped(),
-        "1,2,3,kept,text,10,11,20,21,4,5,40,41;get,31,setter,proxy get,proxy set,TypeError",
+        "1,2,3,kept,text,true,true,true,10,11,20,21,4,5,40,41;get,31,setter,proxy get,proxy set,TypeError",
     );
 }
 
