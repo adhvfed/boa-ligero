@@ -1215,20 +1215,20 @@ impl RegExp {
 
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
-        let r: Option<regress::Match> = match (full_unicode, input.as_str().variant()) {
-            (true | false, JsStrVariant::Latin1(_)) => {
-                // TODO: Currently regress does not support latin1 encoding.
-                let input = input.to_vec();
-
-                // NOTE: We can use the faster ucs2 variant since there will never be two byte unicode.
-                matcher.find_from_ucs2(&input, last_index as usize).next()
+        let widened;
+        let (units, decode_surrogates) = match input.as_str().variant() {
+            JsStrVariant::Latin1(_) => {
+                widened = input.to_vec();
+                (widened.as_slice(), false)
             }
-            (true, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_utf16(input, last_index as usize).next()
-            }
-            (false, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_ucs2(input, last_index as usize).next()
-            }
+            JsStrVariant::Utf16(units) => (units, full_unicode),
+        };
+        let start = last_index as usize;
+        let r = match (decode_surrogates, sticky) {
+            (true, true) => matcher.find_at_utf16(units, start),
+            (true, false) => matcher.find_from_utf16(units, start).next(),
+            (false, true) => matcher.find_at_ucs2(units, start),
+            (false, false) => matcher.find_from_ucs2(units, start).next(),
         };
 
         let Some(match_value) = r else {
@@ -1242,9 +1242,6 @@ impl RegExp {
                 this.set(js_string!("lastIndex"), 0, true, context)?;
             }
 
-            // MOVE: ii. Set lastIndex to AdvanceStringIndex(S, lastIndex, fullUnicode).
-            // NOTE: Handled within the regress matches iterator, see below for last_index assignment.
-
             // NOTE: Merged  and  steps:
             //       13.a.ii.  Return null.
             //       13.d.i.2. Return null.
@@ -1254,15 +1251,6 @@ impl RegExp {
         // e. Else
         // SKIP: i. Assert: r is a MatchState.
         // SKIP: ii. Set matchSucceeded to true.
-
-        // NOTE: regress currently doesn't support the sticky flag so we have to emulate it.
-        if sticky && match_value.start() != last_index as usize {
-            // 1. Perform ? Set(R, "lastIndex", +0𝔽, true).
-            this.set(js_string!("lastIndex"), 0, true, context)?;
-
-            // 2. Return null.
-            return Ok(None);
-        }
 
         // 13.d.ii. Set lastIndex to AdvanceStringIndex(S, lastIndex, fullUnicode).
         // NOTE: Calculation of last_index is done in regress.

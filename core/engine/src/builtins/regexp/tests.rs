@@ -128,6 +128,20 @@ fn last_index() {
 }
 
 #[test]
+fn sticky_exec_uses_the_whole_input_at_one_position() {
+    run_test_actions([
+        TestAction::run(r"var re = /(?<=a)b/y;"),
+        TestAction::assert("re.exec('ab') === null && re.lastIndex === 0"),
+        TestAction::run("re.lastIndex = 1;"),
+        TestAction::assert("re.exec('ab').index === 1 && re.lastIndex === 2"),
+        TestAction::run(r"re = /(?<=😀)b/uy; re.lastIndex = 2;"),
+        TestAction::assert("re.exec('😀b').index === 2 && re.lastIndex === 3"),
+        TestAction::run(r"re = /^b/y; re.lastIndex = 1;"),
+        TestAction::assert("re.exec('ab') === null && re.lastIndex === 0"),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),
