@@ -1,6 +1,6 @@
 //! Native operations on the non-owning, primitive portion of the register file.
 
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{Block, InstBuilder, MemFlags, Value, types};
 use cranelift_frontend::FunctionBuilder;
 
@@ -12,6 +12,8 @@ use crate::vm::opcode::RegisterOperand;
 pub(super) enum Binary {
     Add,
     Sub,
+    Mul,
+    Div,
     And,
     Or,
     Xor,
@@ -55,6 +57,8 @@ impl Primitive {
             I::Dec { dst, src } => Self::Update(dst, src, -1),
             I::Add { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Add),
             I::Sub { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Sub),
+            I::Mul { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Mul),
+            I::Div { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Div),
             I::BitAnd { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::And),
             I::BitOr { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Or),
             I::BitXor { dst, lhs, rhs } => Self::Binary(dst, lhs, rhs, Binary::Xor),
@@ -138,11 +142,7 @@ impl Primitive {
                 emitter.guard_unless(overflow);
                 (dst, emitter.box_integer(result))
             }
-            Self::Binary(dst, lhs, rhs, operation) => {
-                let lhs = emitter.integer(lhs);
-                let rhs = emitter.integer(rhs);
-                (dst, emitter.binary(operation, lhs, rhs))
-            }
+            Self::Binary(dst, lhs, rhs, operation) => (dst, emitter.binary(operation, lhs, rhs)),
             Self::IntegerBranch(lhs, rhs, condition) => {
                 let lhs = emitter.integer(lhs);
                 let rhs = emitter.integer(rhs);
@@ -265,17 +265,17 @@ impl Emitter<'_, '_> {
             .bor_imm(payload, JsValue::JIT_INT32_TAG as i64)
     }
 
-    fn binary(&mut self, operation: Binary, lhs: Value, rhs: Value) -> Value {
+    fn binary(&mut self, operation: Binary, lhs: RegisterOperand, rhs: RegisterOperand) -> Value {
+        if matches!(
+            operation,
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div
+        ) {
+            return self.number_arithmetic(operation, lhs, rhs);
+        }
+        let lhs = self.integer(lhs);
+        let rhs = self.integer(rhs);
         let result = match operation {
-            Binary::Add | Binary::Sub => {
-                let (result, overflow) = if matches!(operation, Binary::Add) {
-                    self.builder.ins().sadd_overflow(lhs, rhs)
-                } else {
-                    self.builder.ins().ssub_overflow(lhs, rhs)
-                };
-                self.guard_unless(overflow);
-                result
-            }
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => unreachable!(),
             Binary::And => self.builder.ins().band(lhs, rhs),
             Binary::Or => self.builder.ins().bor(lhs, rhs),
             Binary::Xor => self.builder.ins().bxor(lhs, rhs),
@@ -300,6 +300,108 @@ impl Emitter<'_, '_> {
             }
         };
         self.box_integer(result)
+    }
+
+    fn number_arithmetic(
+        &mut self,
+        operation: Binary,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+    ) -> Value {
+        let left = self.load(lhs);
+        let right = self.load(rhs);
+        let left_kind = self.kind(left);
+        let right_kind = self.kind(right);
+        let integer_tag = JsValue::JIT_INT32_TAG as i64;
+        let left_i32 = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, left_kind, integer_tag);
+        let right_i32 = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, right_kind, integer_tag);
+        let both_i32 = self.builder.ins().band(left_i32, right_i32);
+        let floating = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I64);
+
+        if matches!(operation, Binary::Div) {
+            // The interpreter keeps exact integer quotients in the integer
+            // representation. Leave that case to its existing handler.
+            self.builder
+                .ins()
+                .brif(both_i32, self.slow, &[], floating, &[]);
+        } else {
+            let integral = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(both_i32, integral, &[], floating, &[]);
+            self.builder.switch_to_block(integral);
+            let lhs = self.builder.ins().ireduce(types::I32, left);
+            let rhs = self.builder.ins().ireduce(types::I32, right);
+            let (result, overflow) = match operation {
+                Binary::Add => self.builder.ins().sadd_overflow(lhs, rhs),
+                Binary::Sub => self.builder.ins().ssub_overflow(lhs, rhs),
+                Binary::Mul => self.builder.ins().smul_overflow(lhs, rhs),
+                _ => unreachable!(),
+            };
+            let needs_float = if matches!(operation, Binary::Mul) {
+                let zero = self.builder.ins().icmp_imm(IntCC::Equal, result, 0);
+                let sign = self.builder.ins().bor(lhs, rhs);
+                let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
+                let negative_zero = self.builder.ins().band(zero, negative);
+                self.builder.ins().bor(overflow, negative_zero)
+            } else {
+                overflow
+            };
+            let boxed = self.box_integer(result);
+            self.builder
+                .ins()
+                .brif(needs_float, floating, &[], done, &[boxed.into()]);
+        }
+
+        self.builder.switch_to_block(floating);
+        let lhs = self.number_as_f64(left, left_kind, left_i32);
+        let rhs = self.number_as_f64(right, right_kind, right_i32);
+        let result = match operation {
+            Binary::Add => self.builder.ins().fadd(lhs, rhs),
+            Binary::Sub => self.builder.ins().fsub(lhs, rhs),
+            Binary::Mul => self.builder.ins().fmul(lhs, rhs),
+            Binary::Div => self.builder.ins().fdiv(lhs, rhs),
+            _ => unreachable!(),
+        };
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, result, result);
+        let canonical_nan = self
+            .builder
+            .ins()
+            .iconst(types::I64, JsValue::nan().jit_bits() as i64);
+        let bits = self
+            .builder
+            .ins()
+            .bitcast(types::I64, MemFlags::new(), result);
+        let boxed = self.builder.ins().select(nan, canonical_nan, bits);
+        self.builder.ins().jump(done, &[boxed.into()]);
+        self.builder.switch_to_block(done);
+        self.builder.block_params(done)[0]
+    }
+
+    fn number_as_f64(&mut self, bits: Value, kind: Value, is_i32: Value) -> Value {
+        // The kind mask drops the sign bit. Canonical NaN and all f64
+        // encodings are below the integer tag, including negative numbers.
+        let invalid = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        self.guard_unless(invalid);
+        let float = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), bits);
+        let integer = self.builder.ins().ireduce(types::I32, bits);
+        let converted = self.builder.ins().fcvt_from_sint(types::F64, integer);
+        self.builder.ins().select(is_i32, converted, float)
     }
 }
 

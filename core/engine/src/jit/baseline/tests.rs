@@ -191,6 +191,30 @@ fn boxed_primitives_replay_type_ownership_and_overflow_misses() {
 }
 
 #[test]
+fn boxed_arithmetic_preserves_number_representation_and_coercion() {
+    assert_differential(
+        r#"
+        function run(fraction, zero, negative, wide, huge) {
+            try {
+                return [
+                    fraction + 2, 3 - fraction, fraction * 4, 3 / fraction,
+                    wide + 1, negative * wide, 8 / 2, 1 / zero,
+                    Object.is(zero * negative, -0),
+                    Object.is(-zero / fraction, -0),
+                    Number.isNaN(huge - huge), Number.isNaN(huge * zero),
+                    ({ valueOf() { return "object"; } }) + fraction,
+                    100n * 5n
+                ].join(",");
+            } finally {}
+        }
+        run(1.5, 0, -2, 2147483647, Infinity)
+        "#,
+        "3.5,1.5,6,2,2147483648,-4294967294,4,Infinity,true,true,true,true,object1.5,500",
+        false,
+    );
+}
+
+#[test]
 fn boxed_module_enters_at_a_backedge_and_handles_switch_targets() {
     let source = r#"
         export let result = "";
