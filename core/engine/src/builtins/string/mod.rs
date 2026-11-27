@@ -1029,6 +1029,10 @@ impl String {
         let search_value = args.get_or_undefined(0);
         let replace_value = args.get_or_undefined(1);
 
+        if let Some(result) = RegExp::try_replace_literal(o, search_value, replace_value, context) {
+            return Ok(result.into());
+        }
+
         // 2. If searchValue is an Object, then
         if search_value.is_object() {
             // a. Let replacer be ? GetMethod(searchValue, @@replace).

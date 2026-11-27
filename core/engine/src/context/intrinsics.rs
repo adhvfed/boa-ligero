@@ -7,7 +7,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsSymbol,
     builtins::{
-        Array, OrdinaryObject, iterable::IteratorPrototypes, regexp::RegExpFlagSlots,
+        Array, OrdinaryObject, iterable::IteratorPrototypes, regexp::RegExpPrototypeSlots,
         uri::UriFunctions,
     },
     js_string,
@@ -34,7 +34,7 @@ pub struct Intrinsics {
     pub(super) objects: IntrinsicObjects,
     /// Cached object templates.
     pub(super) templates: ObjectTemplates,
-    pub(crate) regexp_flag_slots: OnceCell<RegExpFlagSlots>,
+    pub(crate) regexp_prototype_slots: OnceCell<RegExpPrototypeSlots>,
 }
 
 impl Intrinsics {
@@ -53,7 +53,7 @@ impl Intrinsics {
             constructors,
             objects: IntrinsicObjects::uninit()?,
             templates,
-            regexp_flag_slots: OnceCell::new(),
+            regexp_prototype_slots: OnceCell::new(),
         })
     }
 

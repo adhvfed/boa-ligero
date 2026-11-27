@@ -277,6 +277,28 @@ fn exec_coerces_last_index_and_respects_read_only_descriptors() {
 }
 
 #[test]
+fn string_replace_keeps_custom_regexp_hooks_observable() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            var regexp = /a/g;
+            regexp.lastIndex = { valueOf() { throw new Error('lastIndex was coerced'); } };
+        "#}),
+        TestAction::assert_eq("'aba'.replace(regexp, 'x')", js_str!("xbx")),
+        TestAction::assert_eq("regexp.lastIndex", 0),
+        TestAction::run(indoc! {r#"
+            var builtin = RegExp.prototype[Symbol.replace];
+            var reads = 0;
+            Object.defineProperty(RegExp.prototype, Symbol.replace, {
+                get() { ++reads; return builtin; },
+                configurable: true
+            });
+        "#}),
+        TestAction::assert_eq("'aba'.replace(regexp, 'x')", js_str!("xbx")),
+        TestAction::assert_eq("reads", 1),
+    ]);
+}
+
+#[test]
 fn exec() {
     run_test_actions([
         TestAction::run_harness(),

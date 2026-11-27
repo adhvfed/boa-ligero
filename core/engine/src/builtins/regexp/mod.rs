@@ -20,7 +20,7 @@ use crate::{
         CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
         shape::Shape,
     },
-    property::Attribute,
+    property::{Attribute, PropertyKey},
     realm::Realm,
     string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
     symbol::JsSymbol,
@@ -110,14 +110,17 @@ const FLAG_PROPERTIES: [(JsStr<'static>, u8, RegExpFlags, NativeFunctionPointer)
     ),
 ];
 
-/// Slot layout of the original flag accessors on the RegExp prototype.
+/// Slot layout of the original methods and flag accessors on the `RegExp` prototype.
 #[derive(Debug, Trace, Finalize)]
-pub(crate) struct RegExpFlagSlots {
+pub(crate) struct RegExpPrototypeSlots {
     shape: Shape,
     getters: [u32; FLAG_PROPERTIES.len()],
+    flags: u32,
+    exec: u32,
+    replace: u32,
 }
 
-impl RegExpFlagSlots {
+impl RegExpPrototypeSlots {
     fn new(prototype: &JsObject) -> Self {
         let prototype = prototype.borrow();
         let shape = prototype.shape().clone();
@@ -128,11 +131,32 @@ impl RegExpFlagSlots {
             debug_assert!(slot.attributes.has_get());
             slot.index
         });
-        Self { shape, getters }
+        let slot = |key: PropertyKey| {
+            shape
+                .lookup(&key)
+                .expect("the intrinsic RegExp property must exist")
+                .index
+        };
+        let flags = slot(js_string!("flags").into());
+        let exec = slot(js_string!("exec").into());
+        let replace = slot(JsSymbol::replace().into());
+        Self {
+            shape,
+            getters,
+            flags,
+            exec,
+            replace,
+        }
     }
 
-    fn getters_are_native(&self, prototype: &JsObject) -> bool {
-        let prototype = prototype.borrow();
+    fn getters_are_native(
+        &self,
+        prototype: &JsObject,
+        check_methods: impl FnOnce(&[JsValue]) -> bool,
+    ) -> bool {
+        let Ok(prototype) = prototype.try_borrow() else {
+            return false;
+        };
         // Inserting a property can append to a unique shape. Moving or
         // changing the attributes of an existing slot replaces that shape.
         if prototype.shape().to_addr_usize() != self.shape.to_addr_usize() {
@@ -140,19 +164,21 @@ impl RegExpFlagSlots {
         }
 
         let storage = &prototype.properties().storage;
-        self.getters
-            .iter()
-            .zip(FLAG_PROPERTIES)
-            .all(|(&slot, (_, _, _, getter))| {
-                let Some(object) = storage[slot as usize].as_object_borrowed() else {
-                    return false;
-                };
-                object
-                    .downcast_ref::<NativeFunctionObject>()
-                    .is_some_and(|native| {
-                        native.constructor.is_none() && native.f.is_pointer(getter)
-                    })
-            })
+        check_methods(storage)
+            && self
+                .getters
+                .iter()
+                .zip(FLAG_PROPERTIES)
+                .all(|(&slot, (_, _, _, getter))| {
+                    let Some(object) = storage[slot as usize].as_object_borrowed() else {
+                        return false;
+                    };
+                    object
+                        .downcast_ref::<NativeFunctionObject>()
+                        .is_some_and(|native| {
+                            native.constructor.is_none() && native.f.is_pointer(getter)
+                        })
+                })
     }
 }
 
@@ -365,8 +391,8 @@ impl IntrinsicObject for RegExp {
         let intrinsics = realm.intrinsics();
         let prototype = intrinsics.constructors().regexp().prototype();
         intrinsics
-            .regexp_flag_slots
-            .set(RegExpFlagSlots::new(&prototype))
+            .regexp_prototype_slots
+            .set(RegExpPrototypeSlots::new(&prototype))
             .expect("RegExp intrinsics must be initialized once");
     }
 
@@ -866,9 +892,9 @@ impl RegExp {
         }
         let prototype = intrinsics.constructors().regexp().prototype();
         intrinsics
-            .regexp_flag_slots
+            .regexp_prototype_slots
             .get()?
-            .getters_are_native(&prototype)
+            .getters_are_native(&prototype, |_| true)
             .then_some(flags)
     }
 
@@ -1769,12 +1795,15 @@ impl RegExp {
         ))
     }
 
-    fn replace_literal(&self, input: &JsString, replacement: &JsString, global: bool) -> JsString {
-        let full_unicode = self
-            .flags
-            .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+    fn replace_literal(
+        matcher: &Regex,
+        flags: RegExpFlags,
+        input: &JsString,
+        replacement: &JsString,
+    ) -> JsString {
+        let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
-        let mut matches = input_units.find_from(&self.matcher, 0);
+        let mut matches = input_units.find_from(matcher, 0);
         let Some(first) = matches.next() else {
             return input.clone();
         };
@@ -1782,7 +1811,11 @@ impl RegExp {
         let input = input.as_str();
         let mut result = CommonJsStringBuilder::new();
         let mut end = 0;
-        let count = if global { usize::MAX } else { 1 };
+        let count = if flags.contains(RegExpFlags::GLOBAL) {
+            usize::MAX
+        } else {
+            1
+        };
         for matched in std::iter::once(first).chain(matches).take(count) {
             let unmatched = input.get_expect(end..matched.start());
             if !unmatched.is_empty() {
@@ -1799,6 +1832,67 @@ impl RegExp {
             result.push(tail);
         }
         result.build()
+    }
+
+    /// Replace a primitive string using the original `RegExp` methods and a literal replacement.
+    pub(crate) fn try_replace_literal(
+        input: &JsValue,
+        pattern: &JsValue,
+        replacement: &JsValue,
+        context: &Context,
+    ) -> Option<JsString> {
+        let object = pattern.as_object_borrowed()?;
+        let regexp = object.downcast_ref::<Self>()?;
+        let flags = regexp.flags;
+        let replacement = replacement.as_string()?;
+        let input = input.as_string()?;
+        if flags.contains(RegExpFlags::STICKY) || replacement.contains(b'$') {
+            return None;
+        }
+
+        let intrinsics = context.intrinsics();
+        let template = intrinsics.templates().regexp().shape();
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        {
+            let object = object.try_borrow().ok()?;
+            if object.shape().to_addr_usize() != template.to_addr_usize()
+                || (!global && object.properties().storage[0].as_number().is_none())
+            {
+                return None;
+            }
+        }
+
+        let slots = intrinsics.regexp_prototype_slots.get()?;
+        let prototype = intrinsics.constructors().regexp().prototype();
+        if !slots.getters_are_native(&prototype, |storage| {
+            let methods: [(u32, NativeFunctionPointer); 3] = [
+                (slots.replace, Self::replace),
+                (slots.flags, Self::get_flags),
+                (slots.exec, Self::exec),
+            ];
+            methods.into_iter().all(|(slot, function)| {
+                let Some(object) = storage[slot as usize].as_object_borrowed() else {
+                    return false;
+                };
+                object
+                    .downcast_ref::<NativeFunctionObject>()
+                    .is_some_and(|native| {
+                        native.constructor.is_none()
+                            && native.realm.as_ref() == Some(context.realm())
+                            && native.f.is_pointer(function)
+                    })
+            })
+        }) || context.check_runtime_limits().is_err()
+        {
+            return None;
+        }
+
+        let matcher = Rc::clone(&regexp.matcher);
+        drop(regexp);
+        if global {
+            object.try_borrow_mut().ok()?.properties_mut().storage[0] = JsValue::new(0);
+        }
+        Some(Self::replace_literal(&matcher, flags, &input, &replacement))
     }
 
     /// `RegExp.prototype [ @@replace ] ( string, replaceValue )`
@@ -1889,7 +1983,9 @@ impl RegExp {
         {
             // Global matching leaves lastIndex at the zero written above.
             // Single matching coerces its numeric lastIndex without writing it.
-            return Ok(regexp.replace_literal(&s, replacement, global).into());
+            return Ok(
+                Self::replace_literal(&regexp.matcher, regexp.flags, &s, replacement).into(),
+            );
         }
 
         // 10. Let results be a new empty List.
