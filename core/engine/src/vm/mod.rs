@@ -1619,15 +1619,28 @@ impl Context {
 
     /// Run the current frame using only the bytecode interpreter.
     pub(crate) fn run_interpreter(&mut self) -> CompletionRecord {
+        match self.run_interpreter_while(|_| true) {
+            ControlFlow::Break(record) => record,
+            ControlFlow::Continue(()) => unreachable!("the interpreter has no frame boundary"),
+        }
+    }
+
+    #[inline]
+    fn run_interpreter_while(
+        &mut self,
+        should_continue: impl Fn(&Vm) -> bool,
+    ) -> ControlFlow<CompletionRecord> {
         #[cfg(not(feature = "trace"))]
         let mut completion = None;
 
-        loop {
+        while should_continue(&self.vm) {
             let frame = self.vm.frame();
             let pc = frame.pc;
             #[cfg(feature = "trace")]
             let Some(&byte) = frame.code_block.bytecode.bytes.get(pc as usize) else {
-                break;
+                return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
+                    JsNativeError::error(),
+                )));
             };
             #[cfg(not(feature = "trace"))]
             let Some((&byte, operands)) = frame
@@ -1637,7 +1650,9 @@ impl Context {
                 .get(pc as usize..)
                 .and_then(<[u8]>::split_first)
             else {
-                break;
+                return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
+                    JsNativeError::error(),
+                )));
             };
             let opcode = Opcode::decode(byte);
 
@@ -1646,7 +1661,7 @@ impl Context {
                 |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
                 opcode,
             ) {
-                return value;
+                return ControlFlow::Break(value);
             }
 
             #[cfg(not(feature = "trace"))]
@@ -1655,7 +1670,7 @@ impl Context {
                 if let Err(error) = self.consume_instruction_budget() {
                     // Route limit errors through ordinary frame unwinding.
                     if let ControlFlow::Break(record) = self.handle_error(error.into()) {
-                        return record;
+                        return ControlFlow::Break(record);
                     }
                     continue;
                 }
@@ -1663,72 +1678,32 @@ impl Context {
                 // check leaves that frame in place, and handlers decode before running
                 // any operation that can change frames.
                 if unsafe { opcode.dispatch_interpreter(self, pc, operands, &mut completion) } {
-                    return completion.expect("a completed opcode must provide its record");
+                    return ControlFlow::Break(
+                        completion.expect("a completed opcode must provide its record"),
+                    );
                 }
             }
         }
 
-        CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
+        ControlFlow::Continue(())
     }
 
-    /// Run an admission-denied frame through ordinary interpreter dispatch
-    /// until an opcode enters or leaves its current frame depth.
-    ///
-    /// Call-free denied callees normally return to their caller. A denied
-    /// caller with a call, accessor, or other re-entrant operation yields as
-    /// soon as the depth changes so the tiering scheduler owns the new frame
-    /// before its next bytecode executes.
+    /// Run a scheduler-owned interpreter frame to its next frame transition.
     #[cfg(feature = "jit")]
     pub(crate) fn run_interpreter_until_frame_change(
         &mut self,
         frame_depth: usize,
     ) -> ControlFlow<CompletionRecord> {
-        while self.vm.frames.len() == frame_depth {
-            let frame = self.vm.frame();
-            let Some(byte) = frame.code_block.bytecode.bytes.get(frame.pc as usize) else {
-                return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
-                    JsNativeError::error(),
-                )));
-            };
-            let opcode = Opcode::decode(*byte);
-
-            if let ControlFlow::Break(value) = self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
-
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
-                },
-                opcode,
-            ) {
-                return ControlFlow::Break(value);
-            }
-        }
-
-        ControlFlow::Continue(())
+        self.run_interpreter_while(|vm| vm.frames.len() == frame_depth)
     }
 
-    /// Run interpreter frames until control returns to `caller_depth`.
-    ///
-    /// Unlike [`Self::run_interpreter_until_frame_change`], this follows
-    /// nested calls instead of yielding when they push another frame. The JIT
-    /// ordinary-call trampoline uses it after `function_call` has installed
-    /// the callee's normal frame. Returns and exceptions still flow through
-    /// the regular opcode handlers and `handle_return`; this method only owns
-    /// the depth boundary at which the compiled caller may resume.
+    /// Follow interpreter calls until control reaches the native caller.
     #[cfg(feature = "jit")]
     pub(crate) fn run_interpreter_until_frame_depth(
         &mut self,
         caller_depth: usize,
     ) -> ControlFlow<CompletionRecord> {
-        while self.vm.frames.len() > caller_depth {
-            let frame_depth = self.vm.frames.len();
-            if let ControlFlow::Break(record) = self.run_interpreter_until_frame_change(frame_depth)
-            {
-                return ControlFlow::Break(record);
-            }
-        }
-        ControlFlow::Continue(())
+        self.run_interpreter_while(|vm| vm.frames.len() > caller_depth)
     }
 
     #[cfg(feature = "jit")]
