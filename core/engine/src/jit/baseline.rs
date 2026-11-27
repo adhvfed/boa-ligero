@@ -211,6 +211,9 @@ impl Plan {
             &JIT_BASELINE_OPS
         };
 
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let primitive_store = primitive::store_signature(&mut builder, &*backend.module, ptr);
+
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
         for operation in &self.operations {
@@ -266,7 +269,7 @@ impl Plan {
                 let registers = builder.ins().stack_load(ptr, slot, 0);
                 let slow = builder.create_block();
                 let target = operation.targets.first().map(|pc| blocks[pc]);
-                primitive.emit(&mut builder, registers, slow, next, target);
+                primitive.emit(&mut builder, registers, slow, next, target, primitive_store);
                 builder.switch_to_block(slow);
             }
 
