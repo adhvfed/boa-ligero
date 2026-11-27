@@ -2371,3 +2371,27 @@ fn test_duplicate_named_groups_with_noncapturing_prefix() {
         re.test_fails("yx");
     })
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn range_iterators_keep_backreference_state() {
+    let regex = regress::Regex::with_flags(r"(?:(?<letter>a)|b)\k<letter>", "u").unwrap();
+    let text = "aa b aa";
+    let wide: Vec<_> = text.encode_utf16().collect();
+    let expected = [0..2, 3..4, 5..7];
+    assert_eq!(
+        regex
+            .find_ranges_from_latin1(text.as_bytes(), 0)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        regex.find_ranges_from_ucs2(&wide, 0).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        regex.find_ranges_from_utf16(&wide, 0).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(regex.find_range_at_utf16(&wide, 3), Some(3..4));
+}

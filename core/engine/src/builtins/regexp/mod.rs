@@ -205,6 +205,30 @@ impl<'a> MatchInput<'a> {
         }
     }
 
+    fn find_range_at(&self, matcher: &Regex, start: usize) -> Option<Range> {
+        match self {
+            Self::Latin1(bytes) => matcher.find_range_at_latin1(bytes, start),
+            Self::Ucs2(units) => matcher.find_range_at_ucs2(units, start),
+            Self::Utf16(units) => matcher.find_range_at_utf16(units, start),
+        }
+    }
+
+    fn find_ranges_from<'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+    ) -> impl Iterator<Item = Range> + 'b {
+        match self {
+            Self::Latin1(bytes) => Either::Left(matcher.find_ranges_from_latin1(bytes, start)),
+            Self::Ucs2(units) => {
+                Either::Right(Either::Left(matcher.find_ranges_from_ucs2(units, start)))
+            }
+            Self::Utf16(units) => {
+                Either::Right(Either::Right(matcher.find_ranges_from_utf16(units, start)))
+            }
+        }
+    }
+
     fn find_from<'b>(
         &'b self,
         matcher: &'b Regex,
@@ -1416,6 +1440,18 @@ impl RegExp {
         // 13.c. Let r be matcher(input, inputIndex).
         let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
+        if !BUILD_RESULT {
+            let range = if sticky {
+                haystack.find_range_at(&matcher, start)
+            } else {
+                haystack.find_ranges_from(&matcher, start).next()
+            };
+            if global || sticky {
+                set_last_index(range.map_or(0, |range| range.end), context)?;
+            }
+            return Ok(None);
+        }
+
         let r = if sticky {
             haystack.find_at(&matcher, start)
         } else {
@@ -1456,10 +1492,6 @@ impl RegExp {
         if global || sticky {
             // a. Perform ? Set(R, "lastIndex", 𝔽(e), true).
             set_last_index(e, context)?;
-        }
-
-        if !BUILD_RESULT {
-            return Ok(None);
         }
 
         // 17. Let n be the number of elements in r's captures List.
@@ -1839,8 +1871,8 @@ impl RegExp {
     ) -> JsString {
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
-        let mut matches = input_units.find_from(matcher, 0);
-        let Some(first) = matches.next() else {
+        let mut ranges = input_units.find_ranges_from(matcher, 0);
+        let Some(first) = ranges.next() else {
             return input.clone();
         };
 
@@ -1852,15 +1884,15 @@ impl RegExp {
         } else {
             1
         };
-        for matched in std::iter::once(first).chain(matches).take(count) {
-            let unmatched = input.get_expect(end..matched.start());
+        for range in std::iter::once(first).chain(ranges).take(count) {
+            let unmatched = input.get_expect(end..range.start);
             if !unmatched.is_empty() {
                 result.push(unmatched);
             }
             if !replacement.is_empty() {
                 result.push(replacement.as_str());
             }
-            end = matched.end();
+            end = range.end;
         }
 
         let tail = input.get_expect(end..);

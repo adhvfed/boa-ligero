@@ -1003,17 +1003,25 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
 pub struct BacktrackExecutor<'r, Input: InputIndexer> {
     input: Input,
     matcher: MatchAttempter<'r, Input>,
+    capture_results: bool,
 }
 
-#[cfg(feature = "utf16")]
 impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
-    pub(crate) fn new(input: Input, re: &'r CompiledRegex) -> Self {
+    pub(crate) fn with_input(input: Input, re: &'r CompiledRegex) -> Self {
         Self {
             input,
             matcher: MatchAttempter::new(re, input.left_end()),
+            capture_results: true,
         }
     }
 
+    #[cfg(feature = "utf16")]
+    pub(crate) fn for_ranges(mut self) -> Self {
+        self.capture_results = false;
+        self
+    }
+
+    #[cfg(feature = "utf16")]
     pub(crate) fn match_at(&mut self, offset: usize) -> Option<Match> {
         let input = self.input;
         let start = input.try_move_right(input.left_end(), offset)?;
@@ -1024,6 +1032,16 @@ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
 
 impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
+        let range = self.input.pos_to_offset(start)..self.input.pos_to_offset(end);
+        if !self.capture_results {
+            self.matcher.s.groups.fill(GroupData::new());
+            return Match {
+                range,
+                captures: Vec::new(),
+                group_names: Box::new([]),
+            };
+        }
+
         // We want to simultaneously map our groups to offsets, and clear the groups.
         // A for loop is the easiest way to do this while satisfying the borrow checker.
         // TODO: avoid allocating so much.
@@ -1041,7 +1059,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             gd.end = None;
         }
         Match {
-            range: self.input.pos_to_offset(start)..self.input.pos_to_offset(end),
+            range,
             captures,
             group_names: self.matcher.re.group_names.clone(),
         }
@@ -1216,11 +1234,7 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, Utf8Input<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        let input = Utf8Input::new(text, re.flags.unicode);
-        Self {
-            input,
-            matcher: MatchAttempter::new(re, input.left_end()),
-        }
+        Self::with_input(Utf8Input::new(text, re.flags.unicode), re)
     }
 }
 
@@ -1228,10 +1242,6 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, AsciiInput<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        let input = AsciiInput::new(text, re.flags.unicode);
-        Self {
-            input,
-            matcher: MatchAttempter::new(re, input.left_end()),
-        }
+        Self::with_input(AsciiInput::new(text, re.flags.unicode), re)
     }
 }
