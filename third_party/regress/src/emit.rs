@@ -406,16 +406,18 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     #[cfg(feature = "utf16")]
     {
         result.plain_literal = crate::insn::PlainLiteral::from_insns(&result.insns);
-        result.start_char = crate::insn::StartChar::from_insns(&result.insns);
-        if result.start_char.is_none()
+        if result.plain_literal.is_none()
             && !matches!(
                 result.start_pred,
                 crate::insn::StartPredicate::StartAnchored
             )
         {
-            let literal = startpredicate::required_literal(&n.node);
-            if !literal.is_empty() {
-                result.required_literal = Some(crate::insn::PlainLiteral::new(literal, false));
+            result.start_char = crate::insn::StartChar::from_insns(&result.insns);
+            if result.start_char.is_none() {
+                let literal = startpredicate::required_literal(&n.node);
+                if !literal.is_empty() {
+                    result.required_literal = Some(crate::insn::PlainLiteral::new(literal, false));
+                }
             }
         }
     }

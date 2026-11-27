@@ -193,11 +193,15 @@ pub enum StartPredicate {
 }
 
 #[cfg(feature = "utf16")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum StartChar {
     Single(u32),
     Set([u32; MAX_CHAR_SET_LENGTH]),
     AsciiBracket(AsciiBitmap),
+    Literal {
+        literal: Box<PlainLiteral>,
+        consumed: usize,
+    },
 }
 
 /// A program consisting of a nonempty literal and an optional absolute start anchor.
@@ -274,28 +278,53 @@ impl PlainLiteral {
 
 #[cfg(feature = "utf16")]
 impl StartChar {
-    /// Find a required first character after any zero-width instructions.
+    /// Find a literal prefix or required first character after any zero-width instructions.
     pub(crate) fn from_insns(insns: &[Insn]) -> Option<Self> {
         let mut ip = 0;
         while let Some(insn) = insns.get(ip) {
             match insn {
-                Insn::Char(ch) => return Some(Self::Single(*ch)),
-                Insn::CharSet(set) => return Some(Self::Set(*set)),
-                Insn::AsciiBracket(bitmap) => return Some(Self::AsciiBracket(*bitmap)),
+                Insn::Char(_) if matches!(insns.get(ip + 1), Some(Insn::Char(_))) => {
+                    let codepoints = insns[ip..]
+                        .iter()
+                        .take(16)
+                        .map_while(|insn| match insn {
+                            Insn::Char(cp) => Some(*cp),
+                            _ => None,
+                        })
+                        .collect::<Box<[_]>>();
+                    // A zero-width instruction before the prefix must still run.
+                    let consumed = if ip == 0 { codepoints.len() } else { 0 };
+                    return Some(Self::Literal {
+                        literal: Box::new(PlainLiteral::new(codepoints, false)),
+                        consumed,
+                    });
+                }
                 Insn::BeginCaptureGroup(_)
                 | Insn::EndCaptureGroup(_)
                 | Insn::StartOfLine { .. }
                 | Insn::EndOfLine { .. }
                 | Insn::WordBoundary { .. }
-                | Insn::WordBoundaryUnicodeICase { .. }
-                | Insn::Loop1CharBody { min_iters: 1.., .. } => ip += 1,
+                | Insn::WordBoundaryUnicodeICase { .. } => ip += 1,
+                Insn::Loop1CharBody { min_iters: 1.., .. } => {
+                    // Only the loop body's character is guaranteed at the start.
+                    return Self::from_single_insn(insns.get(ip + 1)?);
+                }
                 Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
                     ip = *continuation as usize;
                 }
-                _ => return None,
+                _ => return Self::from_single_insn(insn),
             }
         }
         None
+    }
+
+    fn from_single_insn(insn: &Insn) -> Option<Self> {
+        match insn {
+            Insn::Char(ch) => Some(Self::Single(*ch)),
+            Insn::CharSet(set) => Some(Self::Set(*set)),
+            Insn::AsciiBracket(bitmap) => Some(Self::AsciiBracket(*bitmap)),
+            _ => None,
+        }
     }
 }
 

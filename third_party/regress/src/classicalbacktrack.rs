@@ -1260,6 +1260,30 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     }
 
     #[cfg(feature = "utf16")]
+    fn next_match_with_literal_prefix(
+        &mut self,
+        mut pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+        literal: &PlainLiteral,
+        consumed: IP,
+    ) -> Option<Match> {
+        let input = self.input;
+        loop {
+            let prefix = input.find_literal(pos, literal)?;
+            let entry = if consumed == 0 {
+                prefix.start
+            } else {
+                prefix.end
+            };
+            if let Some(matched) = self.try_match_from(prefix.start, consumed, entry, next_start) {
+                return Some(matched);
+            }
+            // The next candidate can overlap the current one.
+            pos = input.next_right_pos(prefix.start)?;
+        }
+    }
+
+    #[cfg(feature = "utf16")]
     fn contains_required_literal(&self, pos: Input::Position) -> bool {
         self.matcher
             .re
@@ -1322,19 +1346,23 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
             if matches!(self.matcher.re.start_pred, StartPredicate::StartAnchored) {
                 return self.try_match(pos, next_start);
             }
-            return match self.matcher.re.start_char {
+            let re = self.matcher.re;
+            return match &re.start_char {
                 Some(StartChar::Single(ch)) => {
-                    self.next_match_with_literal_start(pos, next_start, ch)
+                    self.next_match_with_literal_start(pos, next_start, *ch)
                 }
                 Some(StartChar::Set(set)) => {
                     self.next_match_with_char_prefix(pos, next_start, |cp| {
-                        bytesearch::charset_contains(&set, cp)
+                        bytesearch::charset_contains(set, cp)
                     })
                 }
                 Some(StartChar::AsciiBracket(bitmap)) => {
                     self.next_match_with_char_prefix(pos, next_start, |cp| {
                         cp < 128 && bitmap.contains(cp as u8)
                     })
+                }
+                Some(StartChar::Literal { literal, consumed }) => {
+                    self.next_match_with_literal_prefix(pos, next_start, literal, *consumed)
                 }
                 None if self.contains_required_literal(pos) => {
                     self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
