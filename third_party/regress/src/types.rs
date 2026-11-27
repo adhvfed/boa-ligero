@@ -1,3 +1,4 @@
+use crate::bytesearch::ByteBitmap;
 use crate::codepointset::CodePointSet;
 use crate::position::PositionType;
 #[cfg(not(feature = "std"))]
@@ -39,6 +40,39 @@ impl BracketContents {
             false => self.cps.is_empty(),
             true => self.cps.contains_all_codepoints(),
         }
+    }
+}
+
+/// Membership data for an emitted character class.
+#[derive(Debug, Clone)]
+pub struct CompiledBracket {
+    latin1: ByteBitmap,
+    contents: BracketContents,
+}
+
+impl CompiledBracket {
+    pub(crate) fn new(contents: &BracketContents) -> Self {
+        let mut latin1 = ByteBitmap::default();
+        for interval in contents.cps.intervals() {
+            for cp in interval.first..=interval.last.min(u32::from(u8::MAX)) {
+                latin1.set(cp as u8);
+            }
+        }
+        if contents.invert {
+            latin1.bitnot();
+        }
+        Self {
+            latin1,
+            contents: contents.clone(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches(&self, cp: u32) -> bool {
+        if cp <= u32::from(u8::MAX) {
+            return self.latin1.contains(cp as u8);
+        }
+        self.contents.cps.contains(cp) != self.contents.invert
     }
 }
 

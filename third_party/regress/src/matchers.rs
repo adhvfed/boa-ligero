@@ -1,6 +1,5 @@
 use crate::cursor::Direction;
 use crate::indexing::{ElementType, InputIndexer};
-use crate::types::BracketContents;
 use crate::unicodetables::nonascii_folds_to_ascii_word_char;
 use crate::{cursor, unicode};
 
@@ -29,17 +28,6 @@ pub trait CharProperties {
     /// ES9 11.3
     fn is_line_terminator(c: Self::Element) -> bool {
         matches!(c.as_u32(), 0x000A | 0x000D | 0x2028 | 0x2029)
-    }
-
-    /// \return whether the bracket \p bc matches the given character \p c,
-    /// respecting case. Respects 'invert'.
-    #[inline(always)]
-    fn bracket(bc: &BracketContents, cp: Self::Element) -> bool {
-        let cp = cp.into();
-        if bc.cps.contains(cp) {
-            return !bc.invert;
-        }
-        bc.invert
     }
 }
 

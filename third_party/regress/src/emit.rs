@@ -5,7 +5,7 @@ use crate::insn::{CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR
 use crate::ir;
 use crate::ir::Node;
 use crate::startpredicate;
-use crate::types::{BracketContents, CaptureGroupID, LoopID};
+use crate::types::{BracketContents, CaptureGroupID, CompiledBracket, LoopID};
 use crate::unicode;
 use core::convert::TryInto;
 #[cfg(not(feature = "std"))]
@@ -243,7 +243,7 @@ impl Emitter {
                             self.emit_insn(Insn::AsciiBracket(ascii_contents))
                         } else {
                             let idx = self.result.brackets.len();
-                            self.result.brackets.push(contents.clone());
+                            self.result.brackets.push(CompiledBracket::new(contents));
                             self.emit_insn(Insn::Bracket(idx))
                         }
                     }

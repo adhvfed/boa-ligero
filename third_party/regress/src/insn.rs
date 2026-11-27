@@ -8,7 +8,7 @@ use {
 
 use crate::api;
 use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteBitmap};
-use crate::types::{BracketContents, CaptureGroupID, LoopID};
+use crate::types::{CaptureGroupID, CompiledBracket, LoopID};
 extern crate memchr;
 use memchr::memmem;
 
@@ -233,7 +233,7 @@ pub struct CompiledRegex {
     pub insns: Vec<Insn>,
 
     // The bracket contents, indexed by the value of the `Bracket` instruction.
-    pub brackets: Vec<BracketContents>,
+    pub brackets: Vec<CompiledBracket>,
 
     // Predicate to rapidly find the first potential match.
     pub start_pred: StartPredicate,
