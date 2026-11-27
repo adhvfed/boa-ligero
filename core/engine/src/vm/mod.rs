@@ -280,6 +280,8 @@ impl Stack {
     }
 
     /// Get the `this` value of the given frame.
+    // Inlined into every opcode handler that reads `this`, which are hot.
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn get_this(&self, frame: &CallFrame) -> JsValue {
         self.stack[frame.this_index()].clone()
