@@ -60,13 +60,25 @@ pub(crate) struct This;
 impl This {
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn load_cached(dst: RegisterOperand, context: &mut Context) -> bool {
+    pub(crate) fn try_load(dst: RegisterOperand, context: &mut Context) -> bool {
         let frame = context.vm.frame();
-        if !frame.has_this_value_cached() {
-            return false;
+        let receiver = &context.vm.stack.stack[frame.this_index()];
+        let needs_cache = !frame.has_this_value_cached();
+        if needs_cache {
+            let code = frame.code_block();
+            if code.has_function_scope()
+                || code.this_mode == ThisMode::Lexical
+                || (!code.strict() && !receiver.is_object())
+            {
+                return false;
+            }
         }
-        let this = context.vm.stack.get_this(frame);
-        context.vm.set_register(dst.into(), this);
+        let receiver = receiver.clone();
+        if needs_cache {
+            // The raw receiver is already the ordinary `this` value.
+            context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
+        }
+        context.vm.set_register(dst.into(), receiver);
         true
     }
 

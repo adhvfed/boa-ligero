@@ -346,7 +346,7 @@ extern "C" fn return_from_frame(context: *mut Context, next: u32) -> u64 {
 extern "C" fn load_this(context: *mut Context, dst: u32, _: u32, _: u32) -> u8 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
-    u8::from(This::load_cached(dst.into(), context))
+    u8::from(This::try_load(dst.into(), context))
 }
 
 extern "C" fn read_named_data(context: *mut Context, dst: u32, object: u32, index: u32) -> u8 {

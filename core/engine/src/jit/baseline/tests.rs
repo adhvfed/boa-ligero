@@ -898,3 +898,27 @@ fn boxed_integer_chains_publish_values_before_replaying_a_guard_failure() {
         "14,19327352819,-0,caught 9,caught 9,18.5,1",
     );
 }
+
+#[test]
+fn boxed_first_receiver_load_preserves_coercion_and_lexical_this() {
+    assert_differential(
+        r#"
+        function sloppy() {
+            try { return typeof this + ':' + (this.value ?? ''); }
+            finally {}
+        }
+        function strict() {
+            'use strict';
+            try { return typeof this; }
+            finally {}
+        }
+        function capture() { return () => this.value; }
+        [
+            sloppy.call({ value: 19 }), sloppy.call(7), strict.call(7),
+            capture.call({ value: 29 })()
+        ].join(',')
+        "#,
+        "object:19,object:,number,29",
+        false,
+    );
+}
