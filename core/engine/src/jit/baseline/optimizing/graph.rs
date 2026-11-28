@@ -3,12 +3,17 @@
 use std::{ptr, rc::Rc};
 
 use boa_ast::scope::BindingLocatorScope;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     JsValue,
     builtins::function::{OrdinaryFunction, ThisMode},
-    object::{IndexedProperties, shape::slot::SlotAttributes},
+    object::{
+        IndexedProperties,
+        shape::{Shape, slot::SlotAttributes},
+    },
+    property::PropertyKey,
+    string::StaticJsStrings,
     vm::{CodeBlock, Instruction, opcode::RegisterOperand},
 };
 
@@ -18,7 +23,7 @@ use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES,
 mod emit;
 pub(super) use emit::{Dependencies, compile};
 
-const MAX_BYTECODES: usize = 96;
+const MAX_BYTECODES: usize = 128;
 const MAX_REGISTERS: usize = 32;
 const MAX_OPERANDS: usize = 24;
 const MAX_INLINE_BYTECODES: usize = 24;
@@ -49,6 +54,7 @@ enum Step {
     Int32(RegisterOperand, RegisterOperand),
     Primitive(Primitive),
     Jump,
+    LoopIteration,
     Call(usize),
     CheckReturn,
     Return,
@@ -130,6 +136,7 @@ impl Step {
             I::LogicalNot { value } => Self::Not(value),
             I::ToInt32 { dst, src } => Self::Int32(dst, src),
             I::Jump { .. } => Self::Jump,
+            I::IncrementLoopIteration => Self::LoopIteration,
             I::Call { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
                 Self::Call(argument_count.into())
             }
@@ -167,6 +174,8 @@ pub(super) struct Plan {
     operations: Vec<Operation>,
     stack: usize,
     bytecodes: usize,
+    pub(super) has_loop_count: bool,
+    methods: FxHashMap<u32, MethodLoad>,
 }
 
 impl Plan {
@@ -190,37 +199,44 @@ impl Plan {
         if baseline.operations.len() > MAX_BYTECODES {
             return None;
         }
-        let mut depths = FxHashMap::default();
-        depths.insert(0, 0);
+        let mut pending = vec![(0, 0)];
+        let mut operations: Vec<Option<Operation>> =
+            (0..baseline.operations.len()).map(|_| None).collect();
         let mut plan = Self {
             operations: Vec::new(),
             stack: 0,
             bytecodes: baseline.operations.len(),
+            has_loop_count: false,
+            methods: FxHashMap::default(),
         };
-        for op in baseline.operations {
-            let Some(depth) = depths.remove(&op.pc) else {
+        while let Some((pc, depth)) = pending.pop() {
+            let index = baseline
+                .operations
+                .binary_search_by_key(&pc, |op| op.pc)
+                .ok()?;
+            if let Some(operation) = &operations[index] {
+                if operation.depth != depth {
+                    return None;
+                }
                 continue;
-            };
+            }
+            let op = &baseline.operations[index];
             let step = Step::decode(&op.instruction, code)?;
             let after = step.stack_effect(depth)?;
-            if after > MAX_OPERANDS
-                || op.targets.len() > 1
-                || op.targets.iter().any(|&target| target <= op.pc)
-            {
+            if after > MAX_OPERANDS || op.targets.len() > 1 {
                 return None;
             }
             let target = op.targets.first().copied();
             let fallthrough = (!matches!(step, Step::Jump | Step::Return)).then_some(op.next);
-            for successor in target.into_iter().chain(fallthrough) {
-                if depths
-                    .insert(successor, after)
-                    .is_some_and(|previous| previous != after)
-                {
-                    return None;
-                }
-            }
+            pending.extend(
+                target
+                    .into_iter()
+                    .chain(fallthrough)
+                    .map(|successor| (successor, after)),
+            );
             plan.stack = plan.stack.max(depth).max(after);
-            plan.operations.push(Operation {
+            plan.has_loop_count |= matches!(step, Step::LoopIteration);
+            operations[index] = Some(Operation {
                 pc: op.pc,
                 next: op.next,
                 target,
@@ -228,10 +244,54 @@ impl Plan {
                 step,
             });
         }
-        if !depths.is_empty() || plan.operations.is_empty() {
-            return None;
-        }
+        plan.operations = operations.into_iter().flatten().collect();
+        plan.find_method_loads();
         Some(plan)
+    }
+
+    fn find_method_loads(&mut self) {
+        let targets = self
+            .operations
+            .iter()
+            .filter_map(|op| op.target)
+            .collect::<FxHashSet<_>>();
+        for (position, call) in self.operations.iter().enumerate() {
+            let Step::Call(argc) = call.step else {
+                continue;
+            };
+            let Some(start) = position.checked_sub(argc + 3) else {
+                continue;
+            };
+            let sequence = &self.operations[start..=position];
+            let Step::Load(dst, receiver, index) = sequence[0].step else {
+                continue;
+            };
+            // A different predecessor could bypass the load or an operand
+            // push and use a selector from an earlier iteration.
+            if sequence
+                .windows(2)
+                .any(|pair| pair[0].next != pair[1].pc || targets.contains(&pair[1].pc))
+            {
+                continue;
+            }
+            let [receiver_push, function_push, arguments @ ..] = &sequence[1..sequence.len() - 1]
+            else {
+                continue;
+            };
+            if matches!(receiver_push.step, Step::Push(reg) if u32::from(reg) == u32::from(receiver))
+                && matches!(function_push.step, Step::Push(reg) if u32::from(reg) == u32::from(dst))
+                && u32::from(receiver) != u32::from(dst)
+                && arguments.iter().all(|op| matches!(op.step, Step::Push(_)))
+            {
+                self.methods.insert(
+                    call.pc,
+                    MethodLoad {
+                        pc: sequence[0].pc,
+                        index,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -248,10 +308,54 @@ impl Call {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MethodLoad {
+    pc: u32,
+    index: usize,
+}
+
+struct CallSite {
+    targets: Vec<Call>,
+    method: Option<MethodLoad>,
+}
+
 pub(super) struct Selected {
-    calls: FxHashMap<u32, Vec<Call>>,
+    calls: FxHashMap<u32, CallSite>,
     depth: usize,
     stack: usize,
+}
+
+/// Select out-of-line dependencies to compile before a hot caller. A
+/// polymorphic site needs its alternatives available together. Inside those
+/// dependencies, both single- and multiple-target calls can need native code.
+pub(super) fn dependencies(tier: &Tier, caller: &Function, nested: bool) -> Vec<Rc<Function>> {
+    let mut dependencies = Vec::new();
+    for op in &caller.plan.operations {
+        let Step::Call(argc) = op.step else { continue };
+        let Some(Feedback::Targets(targets)) = tier.sites.get(&(caller.code().debug_id, op.pc))
+        else {
+            continue;
+        };
+        if !nested && targets.len() < 2 {
+            continue;
+        }
+        for key in targets {
+            let Some(Some(candidate)) = tier.functions.get(key) else {
+                continue;
+            };
+            let callee = &candidate.function;
+            if key.arguments == argc
+                && !callee.plan.inlineable()
+                && callee.same_origin(&caller.realm, caller.runnable.as_ref())
+                && !dependencies
+                    .iter()
+                    .any(|existing| Rc::ptr_eq(existing, callee))
+            {
+                dependencies.push(Rc::clone(callee));
+            }
+        }
+    }
+    dependencies
 }
 
 pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
@@ -331,7 +435,31 @@ fn choose(
             calls.push(call);
         }
         if !calls.is_empty() {
-            selected.calls.insert(op.pc, calls);
+            let method = function.plan.methods.get(&op.pc).copied().filter(|method| {
+                if calls.len() < 2 {
+                    return false;
+                }
+                // Use the receiver/holder shapes already observed by the
+                // interpreter, including the method in the current slot.
+                let slots = function.code().ic[method.index].native_inherited_slots();
+                calls
+                    .iter()
+                    .filter(|target| {
+                        slots
+                            .iter()
+                            .any(|slot| slot.value_bits == target.function().key.function)
+                    })
+                    .take(2)
+                    .count()
+                    == 2
+            });
+            selected.calls.insert(
+                op.pc,
+                CallSite {
+                    targets: calls,
+                    method,
+                },
+            );
         }
     }
     Some(selected)
@@ -475,16 +603,56 @@ extern "C" fn write_indexed(
     let Ok(mut array) = array.try_borrow_mut() else {
         return 0;
     };
-    // SAFETY: a null owner denotes a valid non-owning primitive.
-    let value = unsafe { Value { bits, owner }.clone_value() };
-    let properties = array.properties_mut();
-    let same_kind = match &properties.indexed_properties {
-        IndexedProperties::DenseI32(_) => value.as_integer32().is_some(),
-        IndexedProperties::DenseF64(_) => value.is_number(),
-        IndexedProperties::DenseElement(_) => true,
-        _ => false,
+    let primitive;
+    // SAFETY: the source is live throughout the store. Only non-owning
+    // primitives are reconstructed from the unboxed word.
+    let value = if let Some(owner) = unsafe { owner.as_ref() } {
+        owner
+    } else {
+        primitive = unsafe { JsValue::from_jit_primitive(bits) };
+        &primitive
     };
-    u8::from(same_kind && properties.set_dense_property(index as u32, &value))
+    let index = index as u32;
+    if array.properties_mut().set_dense_property(index, value) {
+        return 1;
+    }
+
+    let properties = array.properties();
+    let length = match &properties.indexed_properties {
+        IndexedProperties::DenseI32(values) => values.len(),
+        IndexedProperties::DenseF64(values) => values.len(),
+        IndexedProperties::DenseElement(values) => values.len(),
+        _ => return 0,
+    };
+    // A contiguous hole below the existing length can become an own data
+    // property without changing the length descriptor. Inherited properties
+    // and exotic prototype methods need the ordinary assignment path.
+    let key = PropertyKey::from(index);
+    if index as usize != length
+        || !array.extensible
+        || !properties
+            .get_own_named_data_property_value(&StaticJsStrings::LENGTH.into())
+            .and_then(JsValue::as_number)
+            .is_some_and(|length| f64::from(index) < length)
+        || !unshadowed_index(&properties.shape, &key, 4)
+    {
+        return 0;
+    }
+    u8::from(array.properties_mut().indexed_properties.push_dense(value))
+}
+
+fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
+    shape.with_prototype(|prototype| {
+        let Some(prototype) = prototype else {
+            return true;
+        };
+        remaining != 0
+            && prototype.uses_ordinary_set_lookup()
+            && prototype.try_borrow().is_ok_and(|object| {
+                !object.properties().contains_key(key)
+                    && unshadowed_index(object.shape(), key, remaining - 1)
+            })
+    })
 }
 
 extern "C" fn truthy(bits: u64, owner: *const JsValue) -> u8 {

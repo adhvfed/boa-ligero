@@ -25,6 +25,7 @@ pub(crate) struct NativeInheritedSlot {
     holder: SharedShape,
     pub(crate) prototype: usize,
     pub(crate) index: u32,
+    pub(crate) value_bits: u64,
 }
 
 impl NativeInheritedSlot {
@@ -101,13 +102,14 @@ impl InlineCache {
                 if !prototype.uses_ordinary_property_reads() {
                     return None;
                 }
-                let holder = {
+                let (holder, value_bits) = {
                     let object = prototype.try_borrow().ok()?;
                     let shape = object.shape();
                     if !expected.points_to(shape) {
                         return None;
                     }
-                    shape.as_shared()?.clone()
+                    let value = object.properties().storage.get(entry.slot.index as usize)?;
+                    (shape.as_shared()?.clone(), value.jit_bits())
                 };
                 Some(NativeInheritedSlot {
                     receiver,
@@ -115,6 +117,7 @@ impl InlineCache {
                     prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK)
                         as usize,
                     index: entry.slot.index,
+                    value_bits,
                 })
             })
             .collect()

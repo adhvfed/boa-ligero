@@ -30,6 +30,7 @@ const MAX_ROOTS: usize = 256;
 const MAX_FUNCTIONS: usize = 96;
 const MAX_SITES: usize = 256;
 const MAX_WORK: usize = 100_000;
+const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
@@ -132,6 +133,7 @@ struct SavedFrame {
     pc: usize,
     state: *const Value,
     operands: usize,
+    loop_iterations: MaybeUninit<u64>,
 }
 
 struct RootSlots {
@@ -246,6 +248,7 @@ struct Snapshot {
     registers: Vec<JsValue>,
     operands: Vec<JsValue>,
     accumulator: JsValue,
+    loop_iterations: u64,
     pc: u32,
 }
 
@@ -287,6 +290,11 @@ impl Snapshot {
                 registers: owned(&state[..registers]),
                 operands: owned(&state[registers..end]),
                 accumulator: state[end].clone_value(),
+                loop_iterations: if function.plan.has_loop_count {
+                    frame.loop_iterations.assume_init()
+                } else {
+                    0
+                },
                 pc: frame.pc as u32,
             }
         }
@@ -316,6 +324,7 @@ impl Snapshot {
         .expect("optimized entry reserved the complete interpreter frame chain");
         let frame = ctx.vm.frame_mut();
         frame.pc = self.pc;
+        frame.loop_iteration_count = self.loop_iterations;
         frame.mark_jit_entry_attempted();
         frame.mark_jit_osr_closed();
         if normalized {
@@ -345,6 +354,7 @@ struct Profile {
     native_boundaries: Cell<u64>,
     polymorphic: Cell<u64>,
     inherited_loads: Cell<u64>,
+    shape_dispatches: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -357,6 +367,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         3 => &profile.inline_exits,
         4 => &profile.polymorphic,
         6 => &profile.inherited_loads,
+        7 => &profile.shape_dispatches,
         5 => &profile.borrowed_objects,
         _ => unreachable!("optimizer profiling event"),
     };
@@ -464,6 +475,7 @@ impl Tier {
             stats.native_boundaries = profile.native_boundaries.get();
             stats.polymorphic = profile.polymorphic.get();
             stats.inherited_loads = profile.inherited_loads.get();
+            stats.shape_dispatches = profile.shape_dispatches.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
@@ -543,10 +555,50 @@ impl Tier {
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
-        let plan = graph::select(self, &function)?;
+        self.compile_candidate(&function, &mut ArrayVec::new())
+    }
+
+    fn compile_candidate(
+        &mut self,
+        function: &Rc<Function>,
+        ancestors: &mut ArrayVec<Key, MAX_DEPENDENCY_DEPTH>,
+    ) -> Option<Rc<Artifact>> {
+        let key = function.key;
+        let candidate = self.functions.get(&key)?.as_ref()?;
+        if let Some(artifact) = &candidate.artifact
+            && artifact.enabled.get() != 0
+        {
+            return Some(Rc::clone(artifact));
+        }
+        if candidate.versions >= 2
+            || ancestors.contains(&key)
+            || self.work >= MAX_WORK
+            || self.code_bytes >= MAX_CODE_BYTES
+        {
+            return None;
+        }
+        if !ancestors.is_full() {
+            let nested = !ancestors.is_empty();
+            ancestors.push(key);
+            for dependency in graph::dependencies(self, function, nested) {
+                if self.compile_candidate(&dependency, ancestors).is_some() {
+                    // Its next regular entry can install a replacement if
+                    // this dependency later exhausts its guard budget.
+                    let candidate = self.functions.get_mut(&dependency.key)?.as_mut()?;
+                    candidate.next_compile = candidate
+                        .next_compile
+                        .max(candidate.calls.saturating_add(1));
+                }
+            }
+            ancestors.pop();
+        }
+        if self.work >= MAX_WORK || self.code_bytes >= MAX_CODE_BYTES {
+            return None;
+        }
+        let plan = graph::select(self, function)?;
         let serial = self.serial;
         self.serial += 1;
-        let artifact = graph::compile(self, &function, &plan, serial)?;
+        let artifact = graph::compile(self, function, &plan, serial)?;
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
         candidate.artifact = Some(Rc::clone(&artifact));

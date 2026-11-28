@@ -6,7 +6,7 @@ use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
     Value, condcodes::IntCC, types,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashMap;
 
@@ -28,7 +28,7 @@ use super::{
     write_indexed,
 };
 
-const MAX_IR: usize = 8192;
+const MAX_IR: usize = 10_240;
 const WORD: Type = types::I64;
 
 #[derive(Default)]
@@ -277,9 +277,11 @@ struct Frame<'a> {
     registers: Vec<Slot>,
     operands: Vec<Slot>,
     accumulator: Slot,
+    loop_iterations: Option<Variable>,
     depth: Value,
     returns: Block,
     blocks: FxHashMap<u32, Block>,
+    methods: FxHashMap<u32, MethodDispatch<'a>>,
     spill: StackSlot,
 }
 
@@ -306,10 +308,17 @@ impl Frame<'_> {
             inputs: self.input_ptr,
             pc,
             operands,
+            loop_iterations: self.loop_iterations.map(|count| builder.use_var(count)),
             state,
             spill: self.spill,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct MethodDispatch<'a> {
+    selector: Variable,
+    targets: &'a [Call],
 }
 
 struct Snapshot {
@@ -317,6 +326,7 @@ struct Snapshot {
     inputs: Value,
     pc: u32,
     operands: usize,
+    loop_iterations: Option<Value>,
     state: Vec<Pair>,
     spill: StackSlot,
 }
@@ -385,6 +395,11 @@ impl Emitter<'_, '_> {
             .map(|_| Slot::new(self.builder, undefined))
             .collect();
         let accumulator = Slot::new(self.builder, undefined);
+        let loop_iterations = function.plan.has_loop_count.then(|| {
+            let count = self.builder.declare_var(WORD);
+            self.builder.def_var(count, undefined.owner);
+            count
+        });
         let blocks: FxHashMap<_, _> = function
             .plan
             .operations
@@ -394,6 +409,22 @@ impl Emitter<'_, '_> {
         let spill = self.stack(
             (code.register_count as usize + function.plan.stack + 1) * size_of::<NativeValue>(),
         );
+        let methods = selected
+            .calls
+            .values()
+            .filter_map(|site| {
+                let load = site.method?;
+                let variable = self.builder.declare_var(WORD);
+                self.builder.def_var(variable, undefined.owner);
+                Some((
+                    load.pc,
+                    MethodDispatch {
+                        selector: variable,
+                        targets: &site.targets,
+                    },
+                ))
+            })
+            .collect();
         let frame = Frame {
             function,
             selected,
@@ -402,9 +433,11 @@ impl Emitter<'_, '_> {
             registers,
             operands,
             accumulator,
+            loop_iterations,
             depth,
             returns,
             blocks,
+            methods,
             spill,
         };
         self.builder.ins().jump(frame.blocks[&0], &[]);
@@ -463,7 +496,8 @@ impl Emitter<'_, '_> {
             S::Pop(None) | S::CheckReturn => {}
             S::Load(dst, src, index) => {
                 let receiver = reg(src).get(self.builder);
-                let value = self.load(frame.function, index, receiver, miss);
+                let method = frame.methods.get(&op.pc).copied();
+                let value = self.load(frame.function, index, receiver, method, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Store(target, src, index) => {
@@ -537,7 +571,8 @@ impl Emitter<'_, '_> {
             }
             S::Int32(dst, src) => {
                 let value = reg(src).get(self.builder);
-                self.integer(value, miss);
+                let value = self.to_int32(value, miss);
+                let value = self.integer_value(value);
                 reg(dst).set(self.builder, value);
             }
             S::Primitive(primitive) => {
@@ -551,6 +586,12 @@ impl Emitter<'_, '_> {
                     );
                     next = None;
                 }
+            }
+            S::LoopIteration => {
+                let count = frame.loop_iterations.expect("loop count variable");
+                let previous = self.builder.use_var(count);
+                let incremented = self.builder.ins().iadd_imm(previous, 1);
+                self.builder.def_var(count, incremented);
             }
             S::Jump => next = op.target.map(|target| frame.blocks[&target]),
             S::Call(argc) => {
@@ -625,6 +666,14 @@ impl Emitter<'_, '_> {
                 .ins()
                 .store(MemFlags::trusted(), value, record, offset as i32);
         }
+        if let Some(iterations) = snapshot.loop_iterations {
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                iterations,
+                record,
+                offset_of!(SavedFrame, loop_iterations) as i32,
+            );
+        }
         record
     }
 
@@ -636,9 +685,10 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         miss: Block,
     ) -> bool {
-        let Some(targets) = frame.selected.calls.get(&op.pc) else {
+        let Some(site) = frame.selected.calls.get(&op.pc) else {
             return false;
         };
+        let targets = &site.targets;
         let first = op.depth - argc - 2;
         let function = frame.operands[first + 1].get(self.builder);
         // The identity guard is after method resolution, including a guarded
@@ -662,23 +712,38 @@ impl Emitter<'_, '_> {
             returns: returned,
             callers,
         };
-        for target in targets {
-            let hit = self.builder.create_block();
+        let arms = targets
+            .iter()
+            .map(|_| self.builder.create_block())
+            .collect::<Vec<_>>();
+        if let Some(method) = site.method {
+            let selector = self.builder.use_var(frame.methods[&method.pc].selector);
+            let by_identity = self.builder.create_block();
+            let mut dispatch = Switch::new();
+            for (index, &arm) in arms.iter().enumerate() {
+                dispatch.set_entry((index + 1) as u128, arm);
+            }
+            dispatch.emit(self.builder, selector, by_identity);
+            self.builder.switch_to_block(by_identity);
+        }
+        for (&arm, target) in arms.iter().zip(targets) {
             let other = self.builder.create_block();
             let matches = self.builder.ins().icmp_imm(
                 IntCC::Equal,
                 function.bits,
                 target.function().key.function as i64,
             );
-            self.builder.ins().brif(matches, hit, &[], other, &[]);
-            self.builder.switch_to_block(hit);
+            self.builder.ins().brif(matches, arm, &[], other, &[]);
+            self.builder.switch_to_block(other);
+        }
+        self.builder.ins().jump(miss, &[]);
+        for (arm, target) in arms.into_iter().zip(targets) {
+            self.builder.switch_to_block(arm);
             if targets.len() > 1 {
                 self.event(4);
             }
             self.one_call(target, entry, &saved, miss);
-            self.builder.switch_to_block(other);
         }
-        self.builder.ins().jump(miss, &[]);
         self.builder.switch_to_block(returned);
         let result = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, result);
@@ -831,7 +896,18 @@ impl Emitter<'_, '_> {
         self.check(failed, miss);
     }
 
-    fn load(&mut self, function: &Rc<Function>, index: usize, receiver: Pair, miss: Block) -> Pair {
+    fn load(
+        &mut self,
+        function: &Rc<Function>,
+        index: usize,
+        receiver: Pair,
+        method: Option<MethodDispatch<'_>>,
+        miss: Block,
+    ) -> Pair {
+        if let Some(method) = method {
+            let no_target = self.word(0);
+            self.builder.def_var(method.selector, no_target);
+        }
         let fallback = self.builder.create_block();
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
@@ -854,6 +930,33 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(hit);
             let slot = inherited_slot(self.builder, fallback, entry);
             self.event(6);
+            if let Some(method) = method
+                && let Some((index, target)) = method
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, target)| target.function().key.function == entry.value_bits)
+            {
+                // Shapes fix the location of the method, while this guard
+                // verifies its value. A replacement can keep both shapes.
+                let function = target.function();
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                let changed = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    bits,
+                    function.key.function as i64,
+                );
+                let replaced = self.builder.create_block();
+                self.check(changed, replaced);
+                let selector = self.word(index + 1);
+                self.builder.def_var(method.selector, selector);
+                let owner = self.word(std::ptr::from_ref(&function.object) as usize);
+                self.event(7);
+                self.builder
+                    .ins()
+                    .jump(joined, &[bits.into(), owner.into()]);
+                self.builder.switch_to_block(replaced);
+            }
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
@@ -969,6 +1072,43 @@ impl Emitter<'_, '_> {
         self.builder.ins().ireduce(types::I32, value.bits)
     }
 
+    fn to_int32(&mut self, value: Pair, miss: Block) -> Value {
+        let kind = self.kind(value.bits);
+        let integer = self.builder.ins().ireduce(types::I32, value.bits);
+        let is_integer =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
+        let double = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I32);
+        self.builder
+            .ins()
+            .brif(is_integer, joined, &[integer.into()], double, &[]);
+        self.builder.switch_to_block(double);
+        let non_number = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        self.check(non_number, miss);
+        let number = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), value.bits);
+        // Truncate first, then keep the low 32 bits. Leave numbers outside
+        // the signed 64-bit range to the interpreter's modulo conversion.
+        let wide = self.builder.ins().fcvt_to_sint_sat(WORD, number);
+        let low = self.builder.ins().icmp_imm(IntCC::Equal, wide, i64::MIN);
+        let high = self.builder.ins().icmp_imm(IntCC::Equal, wide, i64::MAX);
+        let saturated = self.builder.ins().bor(low, high);
+        self.check(saturated, miss);
+        let integer = self.builder.ins().ireduce(types::I32, wide);
+        self.builder.ins().jump(joined, &[integer.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
+    }
+
     fn integer_value(&mut self, value: Value) -> Pair {
         let payload = self.builder.ins().uextend(WORD, value);
         let bits = self
@@ -1061,8 +1201,17 @@ impl Emitter<'_, '_> {
             Primitive::Binary(dst, lhs, rhs, operation) => {
                 let lhs = reg(lhs).get(self.builder);
                 let rhs = reg(rhs).get(self.builder);
-                let lhs = self.integer(lhs, miss);
-                let rhs = self.integer(rhs, miss);
+                let (lhs, rhs) = match operation {
+                    Binary::And
+                    | Binary::Or
+                    | Binary::Xor
+                    | Binary::ShiftLeft
+                    | Binary::ShiftRight
+                    | Binary::UnsignedShiftRight => {
+                        (self.to_int32(lhs, miss), self.to_int32(rhs, miss))
+                    }
+                    _ => (self.integer(lhs, miss), self.integer(rhs, miss)),
+                };
                 let result = self.binary(operation, lhs, rhs, miss);
                 (dst, result)
             }

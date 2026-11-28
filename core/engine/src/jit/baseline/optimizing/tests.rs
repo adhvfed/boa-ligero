@@ -175,5 +175,77 @@ fn calls_guard_four_inherited_methods_and_a_replacement() {
         "#,
         "8,9,10,14",
     );
-    assert!(stats.polymorphic > 0 && stats.boundaries > 0, "{stats:?}");
+    assert!(
+        stats.shape_dispatches > 0 && stats.polymorphic > 0 && stats.boundaries > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn loop_and_numeric_guards_resume_after_the_committed_stores() {
+    let stats = differential(
+        r#"
+        const state = { writes: 0, input: 1.75 };
+        function mask(o) {
+            var result = 0;
+            for (var i = 0; i < 3; ++i) {
+                o.writes = o.writes + 1;
+                result = o.input ^ 31;
+            }
+            return result;
+        }
+        function run(o) { try { return mask(o); } catch (error) { return error.name; } }
+        for (let i = 0; i < 80; ++i) run(state);
+        const initial = run(state);
+        state.input = 2 ** 32 + 3.75;
+        const truncated = run(state);
+        state.input = -1.75;
+        const negative = run(state);
+        state.input = 2 ** 63;
+        const wide = run(state);
+        state.input = 7n;
+        [initial, truncated, negative, wide, run(state), state.writes].join(',');
+        "#,
+        "30,28,-32,31,TypeError,253",
+    );
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn dense_hole_fills_respect_inherited_and_non_extensible_indices() {
+    let stats = differential(
+        r#"
+        "use strict";
+        function put(record, key, value) { record.array[key] = value; }
+        function drive(o, value) {
+            try {
+                put({ array: o }, 0, value);
+                return o[0];
+            } catch (error) {
+                return error.name;
+            }
+        }
+        let first;
+        for (let i = 0; i < 80; ++i) first = drive(new Array(2), i);
+        let setter = 0;
+        const proto = {};
+        Object.defineProperty(proto, '0', {
+            set(value) { setter = value; },
+            get() { return setter + 1; }
+        });
+        const inherited = Object.setPrototypeOf(new Array(2), proto);
+        const frozen = Object.preventExtensions(new Array(2));
+        const length = Object.defineProperty(new Array(2), 'length', { writable: false });
+        [first, drive(inherited, 41), setter, Object.hasOwn(inherited, '0'),
+         drive(frozen, 6), drive(length, 13), length.length].join(',');
+        "#,
+        "79,42,41,false,TypeError,13,2",
+    );
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
 }
