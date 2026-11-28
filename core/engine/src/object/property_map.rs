@@ -7,7 +7,6 @@ use super::{
         slot::{Slot, SlotAttributes},
     },
 };
-use crate::value::JsVariant;
 use crate::{JsValue, property::PropertyDescriptorBuilder};
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
@@ -994,6 +993,7 @@ impl PropertyMap {
         )
     }
 
+    #[inline]
     pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
         let index = index as usize;
 
@@ -1003,70 +1003,53 @@ impl PropertyMap {
                     return false;
                 };
 
-                // If it can fit in a i32 and the truncated version is
-                // equal to the original then it is an integer.
-                let is_rational_integer = |n: f64| n.to_bits() == f64::from(n as i32).to_bits();
-
-                let value = match value.variant() {
-                    JsVariant::Integer32(n) => n,
-                    JsVariant::Float64(n) if is_rational_integer(n) => n as i32,
-                    JsVariant::Float64(value) => {
-                        let mut properties = properties
-                            .iter()
-                            .copied()
-                            .map(f64::from)
-                            .collect::<ThinVec<_>>();
-                        properties[index] = value;
-                        self.indexed_properties = IndexedProperties::DenseF64(properties);
-
-                        return true;
-                    }
-                    _ => {
-                        let mut properties = properties
-                            .iter()
-                            .copied()
-                            .map(JsValue::from)
-                            .collect::<ThinVec<_>>();
-                        properties[index] = value.clone();
-                        self.indexed_properties = IndexedProperties::DenseElement(properties);
-
-                        return true;
-                    }
-                };
-
-                *element = value;
-                true
+                if let Some(value) = value.as_i32() {
+                    *element = value;
+                } else {
+                    self.promote_dense_property(index, value);
+                }
             }
             IndexedProperties::DenseF64(properties) => {
                 let Some(element) = properties.get_mut(index) else {
                     return false;
                 };
 
-                let Some(value) = value.as_number() else {
-                    let mut properties = properties
-                        .iter()
-                        .copied()
-                        .map(JsValue::from)
-                        .collect::<ThinVec<_>>();
-                    properties[index] = value.clone();
-                    self.indexed_properties = IndexedProperties::DenseElement(properties);
-                    return true;
-                };
-
-                *element = value;
-                true
+                if let Some(value) = value.as_number() {
+                    *element = value;
+                } else {
+                    self.promote_dense_property(index, value);
+                }
             }
             IndexedProperties::DenseElement(properties) => {
                 let Some(element) = properties.get_mut(index) else {
                     return false;
                 };
                 *element = value.clone();
-                true
             }
             IndexedProperties::DenseReadOnlyElement(_)
             | IndexedProperties::SparseProperty(_)
-            | IndexedProperties::SparseElement(_) => false,
+            | IndexedProperties::SparseElement(_) => return false,
         }
+        true
+    }
+
+    /// Store an in-range element that requires a wider dense representation.
+    #[cold]
+    fn promote_dense_property(&mut self, index: usize, value: &JsValue) {
+        if let IndexedProperties::DenseI32(properties) = &self.indexed_properties
+            && let Some(value) = value.as_number()
+        {
+            let mut properties: ThinVec<_> = properties.iter().copied().map(f64::from).collect();
+            properties[index] = value;
+            self.indexed_properties = IndexedProperties::DenseF64(properties);
+            return;
+        }
+
+        let mut properties = self
+            .to_dense_indexed_properties()
+            .expect("promotion requires writable dense elements");
+        properties[index] = value.clone();
+        self.indexed_properties = IndexedProperties::DenseElement(properties);
     }
 
     /// Returns the vec of dense indexed properties if they exist.

@@ -191,9 +191,21 @@ fn dense_writes_respect_the_receiver_and_indexed_descriptors() {
             let received;
             Object.defineProperty(accessor, 0, { set(value) { received = value; } });
             write(accessor, 0, 9);
-            [array[0], rejected, base[0], receiver[0], received].join(",");
+
+            const marker = {};
+            const numbers = [1, 2, 3];
+            write(numbers, 0, Number.parseFloat("2"));
+            const exact = numbers[0] === 2;
+            write(numbers, 1, -0);
+            write(numbers, 2, NaN);
+            write(numbers, 0, marker);
+            const integers = [4, 5];
+            write(integers, 0, marker);
+            [array[0], rejected, base[0], receiver[0], received, exact,
+             numbers[0] === marker, Object.is(numbers[1], -0), Number.isNaN(numbers[2]),
+             integers[0] === marker, integers[1]].join(",");
         "#},
-            js_str!("2,true,5,6,9"),
+            js_str!("2,true,5,6,9,true,true,true,true,true,5"),
         )],
         &mut context,
     );
