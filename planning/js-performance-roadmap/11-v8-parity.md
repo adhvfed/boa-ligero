@@ -195,6 +195,8 @@ What made the difference:
   overflow, a changed shape, a getter, a proxy).
 - test262 runs with the JIT forced on (`boa_tester run --jit`) and off,
   compared with the baseline. No new failures.
+- After changing GC or allocation lifetimes, run engine tests and all three
+  test262 modes with `--features gc-stress` and `BOA_GC_STRESS=128`.
 - No benchmark-specific shortcuts: no matching of benchmark source, function
   names or loop shapes taken from these programs.
 - Builds use at most 4 parallel jobs (`-j 4` or `CARGO_BUILD_JOBS=4`) and the

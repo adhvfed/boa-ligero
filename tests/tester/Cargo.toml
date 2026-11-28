@@ -32,6 +32,7 @@ cow-utils.workspace = true
 [features]
 annex-b = ["boa_engine/annex-b", "boa_runtime/annex-b"]
 default = ["boa_engine/intl_bundled", "boa_engine/experimental", "annex-b", "jit"]
+gc-stress = ["boa_engine/gc-stress"]
 jit = ["boa_engine/jit", "boa_runtime/jit"]
 
 [lints]
