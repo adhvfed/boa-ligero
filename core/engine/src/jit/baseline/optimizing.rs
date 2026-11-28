@@ -35,6 +35,7 @@ const MAX_FUNCTIONS: usize = 96;
 const MAX_SITES: usize = 256;
 const MAX_WORK: usize = 100_000;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
+const MAX_VERSIONS: u8 = 2;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
@@ -269,7 +270,7 @@ struct Artifact {
     misses: Cell<u8>,
     samples: Cell<u64>,
     sampled_exits: Cell<u64>,
-    _dependencies: graph::Dependencies,
+    dependencies: graph::Dependencies,
 }
 
 struct CallExit {
@@ -614,7 +615,14 @@ struct Candidate {
     calls: u32,
     next_compile: u32,
     versions: u8,
+    dependency_refresh: bool,
     artifact: Option<Rc<Artifact>>,
+}
+
+impl Candidate {
+    fn version_limit(&self) -> u8 {
+        MAX_VERSIONS + u8::from(self.dependency_refresh)
+    }
 }
 
 enum Feedback {
@@ -734,6 +742,7 @@ impl Tier {
             calls: 0,
             next_compile: self.threshold,
             versions: 0,
+            dependency_refresh: false,
             artifact: None,
         });
         self.stats.inspected += 1;
@@ -759,12 +768,22 @@ impl Tier {
         let Some(Some(caller)) = self.functions.get(&exit.caller) else {
             return;
         };
-        if caller.versions >= 2
-            || self
-                .functions
-                .get(&entry)
-                .and_then(Option::as_ref)
-                .is_none_or(|entry| entry.versions >= 2)
+        let Some(Some(owner)) = self.functions.get(&entry) else {
+            return;
+        };
+        let direct = caller
+            .artifact
+            .as_ref()
+            .is_some_and(|callee| artifact.dependencies.calls_directly(callee));
+        let limit = |candidate: &Candidate| {
+            if direct {
+                MAX_VERSIONS + 1
+            } else {
+                candidate.version_limit()
+            }
+        };
+        if caller.versions >= limit(caller)
+            || owner.versions >= limit(owner)
             || !target
                 .function
                 .same_origin(&caller.function.realm, caller.function.runnable.as_ref())
@@ -777,6 +796,15 @@ impl Tier {
             previous.enabled.set(0);
         }
         artifact.enabled.set(0);
+        if direct {
+            // A separately compiled callee can discover a call after its
+            // caller has already refreshed. Rebuild both sides of that edge.
+            for key in [exit.caller, entry] {
+                if let Some(Some(candidate)) = self.functions.get_mut(&key) {
+                    candidate.dependency_refresh = true;
+                }
+            }
+        }
     }
 
     fn entry(&mut self, ctx: &Context, argc: usize, pc: u32) -> Option<(Key, Rc<Artifact>)> {
@@ -800,7 +828,7 @@ impl Tier {
         {
             return Some((key, Rc::clone(artifact)));
         }
-        if candidate.versions >= 2 {
+        if candidate.versions >= candidate.version_limit() {
             return None;
         }
         candidate.calls = candidate.calls.saturating_add(1);
@@ -832,7 +860,7 @@ impl Tier {
         {
             return Some(Rc::clone(artifact));
         }
-        if candidate.versions >= 2
+        if candidate.versions >= candidate.version_limit()
             || ancestors.contains(&key)
             || self.work >= MAX_WORK
             || self.code_bytes >= MAX_CODE_BYTES

@@ -605,3 +605,36 @@ fn optimized_call_exits_refresh_target_feedback() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn optimized_direct_callee_adapts_to_three_execution_phases() {
+    let body = "value += 1;".repeat(12);
+    let source = format!(
+        r#"
+        function first(value) {{ return value + 1; }}
+        function second(value) {{ return value + 2; }}
+        function third(value) {{ return value + 3; }}
+        first(0); second(0); third(0);
+        function select(phase, value) {{
+            {body}
+            if (phase === 0) return first(value);
+            if (phase === 1) return second(value);
+            return third(value);
+        }}
+        function warm(value) {{ try {{ return select(0, value); }} finally {{}} }}
+        function parent(phase, value) {{ return select(phase, value) + 1; }}
+        function drive(phase, value) {{ try {{ return parent(phase, value); }} finally {{}} }}
+        for (let i = 0; i < 80; ++i) warm(i);
+        let a, b, c;
+        for (let i = 0; i < 80; ++i) a = drive(0, i);
+        for (let i = 0; i < 80; ++i) b = drive(1, i);
+        for (let i = 0; i < 80; ++i) c = drive(2, i);
+        [a, b, c].join(',');
+        "#,
+    );
+    let stats = differential(&source, "93,94,95");
+    assert!(
+        stats.direct > 180 && (2..8).contains(&stats.boundaries),
+        "{stats:?}"
+    );
+}

@@ -456,13 +456,13 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
         else {
             continue;
         };
-        if !nested && targets.len() < 2 {
-            continue;
-        }
         for key in targets {
             let Some(Some(candidate)) = tier.functions.get(key) else {
                 continue;
             };
+            if !nested && targets.len() < 2 && !candidate.dependency_refresh {
+                continue;
+            }
             let callee = &candidate.function;
             if key.arguments == argc
                 && !callee.plan.materializes

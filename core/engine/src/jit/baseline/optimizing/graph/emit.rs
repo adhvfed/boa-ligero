@@ -42,6 +42,14 @@ pub(in super::super) struct Dependencies {
     callees: Vec<Rc<Artifact>>,
 }
 
+impl Dependencies {
+    pub(in super::super) fn calls_directly(&self, callee: &Rc<Artifact>) -> bool {
+        self.callees
+            .iter()
+            .any(|artifact| Rc::ptr_eq(artifact, callee))
+    }
+}
+
 pub(in super::super) fn compile(
     tier: &mut Tier,
     function: &Rc<Function>,
@@ -154,7 +162,7 @@ pub(in super::super) fn compile(
         misses: Cell::new(0),
         samples: Cell::new(0),
         sampled_exits: Cell::new(0),
-        _dependencies: dependencies,
+        dependencies,
     }))
 }
 
