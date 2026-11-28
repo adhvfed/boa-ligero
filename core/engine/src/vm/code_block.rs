@@ -880,13 +880,12 @@ impl CodeBlock {
     pub(crate) fn initialize_pure_loop_plans(&mut self) {
         let plans = PureLoopPlan::parse_all(self);
         for plan in &plans {
-            let opcode = self
-                .bytecode
-                .bytes
-                .get_mut(plan.loop_iteration_pc() as usize)
-                .expect("proven loop-maintenance pc must be in bytecode");
-            debug_assert_eq!(Opcode::decode(*opcode), Opcode::IncrementLoopIteration);
-            *opcode = match plan {
+            let pc = plan.loop_iteration_pc() as usize;
+            debug_assert_eq!(
+                Opcode::decode(self.bytecode.canonical_bytes()[pc]),
+                Opcode::IncrementLoopIteration,
+            );
+            let opcode = match plan {
                 PureLoopPlan::Reader(_) => Opcode::PureReaderLoopIteration,
                 PureLoopPlan::IndexedReader(_) => Opcode::PureIndexedReaderLoopIteration,
                 PureLoopPlan::Affine(_) => Opcode::PureAffineLoopIteration,
@@ -895,8 +894,8 @@ impl CodeBlock {
                 PureLoopPlan::GlobalAffine(_) => Opcode::PureGlobalAffineLoopIteration,
                 PureLoopPlan::ClosureAffine(_) => Opcode::PureClosureAffineLoopIteration,
                 PureLoopPlan::Numeric(_) => Opcode::PureNumericLoopIteration,
-            }
-            .encode();
+            };
+            self.bytecode.patch_opcode(pc, opcode);
         }
         self.pure_loop_plans
             .set(plans)
@@ -1728,7 +1727,7 @@ impl Display for CodeBlock {
         } else {
             f.write_char('\n')?;
 
-            let bytecode_len = self.bytecode.bytes.len() as u32;
+            let bytecode_len = self.bytecode.canonical_bytes().len() as u32;
             for (i, handler) in self.source_info().map().entries().windows(2).enumerate() {
                 let current = handler[0];
                 let next = handler.get(1);

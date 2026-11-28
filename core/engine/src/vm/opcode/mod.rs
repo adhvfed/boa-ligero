@@ -20,10 +20,17 @@ use crate::{
 use args::{Argument, read};
 use std::ops::ControlFlow;
 #[cfg(not(feature = "trace"))]
-use std::ptr::NonNull;
+use std::{
+    cell::{Cell, OnceCell},
+    ptr::NonNull,
+    rc::Rc,
+};
 use thin_vec::ThinVec;
 
 mod args;
+
+#[cfg(not(feature = "trace"))]
+mod register_blocks;
 
 // Operation modules
 mod arguments;
@@ -150,8 +157,16 @@ impl BytecodeEmitter {
 
     /// Convert the [`BytecodeEmitter`] into a [`Bytecode`] instance.
     pub(crate) fn into_bytecode(self) -> Bytecode {
+        #[cfg(not(feature = "trace"))]
+        let canonical: Rc<[u8]> = self.bytes.into();
+        #[cfg(feature = "trace")]
+        let canonical = self.bytes.into_boxed_slice();
         Bytecode {
-            bytes: self.bytes.into_boxed_slice(),
+            #[cfg(not(feature = "trace"))]
+            interpreter_bytes: Cell::new(NonNull::from(canonical.as_ref())),
+            canonical,
+            #[cfg(not(feature = "trace"))]
+            register_blocks: OnceCell::new(),
         }
     }
 
@@ -186,10 +201,65 @@ impl BytecodeEmitter {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 /// The bytecode representation of a codeblock.
 pub(crate) struct Bytecode {
-    pub(crate) bytes: Box<[u8]>,
+    #[cfg(not(feature = "trace"))]
+    canonical: Rc<[u8]>,
+    #[cfg(feature = "trace")]
+    canonical: Box<[u8]>,
+    #[cfg(not(feature = "trace"))]
+    interpreter_bytes: Cell<NonNull<[u8]>>,
+    #[cfg(not(feature = "trace"))]
+    register_blocks: OnceCell<Option<Box<register_blocks::RegisterBlocks>>>,
+}
+
+impl Default for Bytecode {
+    fn default() -> Self {
+        BytecodeEmitter::new().into_bytecode()
+    }
+}
+
+impl Bytecode {
+    /// Read the instruction stream used by decoding, tracing, and native lowering.
+    pub(crate) fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    /// Replace an opcode of the same width while the compiler owns this bytecode.
+    pub(crate) fn patch_opcode(&mut self, pc: usize, opcode: Opcode) {
+        #[cfg(not(feature = "trace"))]
+        {
+            assert!(self.register_blocks.get().is_none());
+            let bytes = Rc::get_mut(&mut self.canonical).expect("the compiler owns this bytecode");
+            bytes[pc] = opcode.encode();
+            self.interpreter_bytes.set(NonNull::from(&*bytes));
+        }
+        #[cfg(feature = "trace")]
+        {
+            self.canonical[pc] = opcode.encode();
+        }
+    }
+}
+
+#[cfg(not(feature = "trace"))]
+impl Bytecode {
+    pub(crate) fn warm_register_blocks(&self) {
+        if let Some(blocks) = self
+            .register_blocks
+            .get_or_init(|| register_blocks::RegisterBlocks::prepare(self))
+        {
+            self.interpreter_bytes
+                .set(NonNull::from(blocks.bytes.as_ref()));
+        }
+    }
+
+    pub(crate) fn interpreter_bytes(&self) -> &[u8] {
+        // SAFETY: the canonical allocation is stable after compilation and an
+        // installed execution image is retained for the lifetime of the bytecode.
+        // Cloning a Bytecode retains both allocations through Rc.
+        unsafe { self.interpreter_bytes.get().as_ref() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -450,9 +520,13 @@ macro_rules! generate_opcodes {
             unsafe fn(&mut Context, u32, NonNull<[u8]>, &mut Option<CompletionRecord>) -> bool;
 
         #[cfg(not(feature = "trace"))]
-        const INTERPRETER_HANDLERS: [InterpreterHandler; 256] = [
-            $(pastey::paste! { [<interpret_ $Variant:snake>] },)*
-        ];
+        const INTERPRETER_HANDLERS: [InterpreterHandler; 256] = {
+            let mut handlers: [InterpreterHandler; 256] = [
+                $(pastey::paste! { [<interpret_ $Variant:snake>] },)*
+            ];
+            handlers[register_blocks::MARKER as usize] = register_blocks::enter;
+            handlers
+        };
 
         $(
             #[cfg(not(feature = "trace"))]
@@ -472,6 +546,9 @@ macro_rules! generate_opcodes {
                     if let ControlFlow::Break(record) = IntoCompletionRecord::into_completion_record(result, context) {
                         *completion = Some(record);
                         return true;
+                    }
+                    if Opcode::$Variant == Opcode::IncrementLoopIteration {
+                        register_blocks::observe_loop_iteration(context);
                     }
                     false
                 }
@@ -494,7 +571,7 @@ macro_rules! generate_opcodes {
                 #[inline(always)]
                 #[allow(unused_parens)]
                 fn [<handle_ $Variant:snake>](context: &mut Context, pc: usize) -> ControlFlow<CompletionRecord> {
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                    let bytes = context.vm.frame().code_block.bytecode.canonical_bytes();
                     let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
                     context.vm.frame_mut().pc = next_pc as u32;
                     let result = $Variant::operation(args, context);
@@ -509,7 +586,7 @@ macro_rules! generate_opcodes {
                 #[allow(unused_parens)]
                 fn [<handle_ $Variant:snake _budget>](context: &mut Context, pc: usize, budget: &mut u32) -> ControlFlow<CompletionRecord> {
                     *budget = budget.saturating_sub(u32::from($Variant::COST));
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                    let bytes = context.vm.frame().code_block.bytecode.canonical_bytes();
                     let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
                     context.vm.frame_mut().pc = next_pc as u32;
                     let result = $Variant::operation(args, context);
@@ -652,7 +729,7 @@ macro_rules! generate_opcodes {
         impl Bytecode {
             #[allow(unused_parens)]
             pub(crate) fn next_instruction(&self, pc: usize) -> (Instruction, usize) {
-                let bytes = &self.bytes;
+                let bytes = self.canonical_bytes();
                 let opcode = Opcode::decode(bytes[pc]);
 
                 match opcode {
@@ -703,11 +780,11 @@ impl Iterator for InstructionIterator<'_> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let start_pc = self.pc;
-        if self.pc >= self.bytes.bytes.len() {
+        let bytes = self.bytes.canonical_bytes();
+        if self.pc >= bytes.len() {
             return None;
         }
 
-        let bytes = &self.bytes.bytes;
         let opcode = Opcode::decode(bytes[self.pc]);
         // Get instruction and determine how much to advance pc
         let (instruction, read_size) = self.bytes.next_instruction(self.pc);

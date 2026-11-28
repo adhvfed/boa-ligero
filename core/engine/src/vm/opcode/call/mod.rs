@@ -337,7 +337,13 @@ impl Call {
 
     fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> bool {
         let frame = context.vm.frame();
-        if frame.code_block().bytecode.bytes.get(frame.pc as usize) != Some(&(Opcode::Pop as u8)) {
+        if frame
+            .code_block()
+            .bytecode
+            .canonical_bytes()
+            .get(frame.pc as usize)
+            != Some(&(Opcode::Pop as u8))
+        {
             return false;
         }
         #[cfg(feature = "trace")]

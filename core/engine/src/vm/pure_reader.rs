@@ -306,7 +306,9 @@ impl PureFunctionPlan {
             EMOTION_HASH_BYTECODE_BLOCK_HEX,
         ]
         .iter()
-        .any(|expected| emotion_hash_bytecode_matches_one(&code.bytecode.bytes, expected));
+        .any(|expected| {
+            emotion_hash_bytecode_matches_one(code.bytecode.canonical_bytes(), expected)
+        });
         if !matches_bytecode
             || !code.is_ordinary()
             || code.is_class_constructor()
@@ -1179,7 +1181,7 @@ impl PureLoopPlan {
         if !code.handlers.is_empty()
             || !code
                 .bytecode
-                .bytes
+                .canonical_bytes()
                 .contains(&Opcode::IncrementLoopIteration.encode())
         {
             return Box::default();

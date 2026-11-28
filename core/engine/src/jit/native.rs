@@ -871,7 +871,7 @@ fn decode(
         if let Some(target) = branch_target(instruction)
             && !pc_to_index.contains_key(&target)
         {
-            let opcode = crate::vm::Opcode::decode(code.bytecode.bytes[*pc]);
+            let opcode = crate::vm::Opcode::decode(code.bytecode.canonical_bytes()[*pc]);
             return Err(NativeRejection::new(
                 JitCompileBlockerKind::InvalidBranchTarget,
                 Some(opcode),
@@ -1820,7 +1820,7 @@ impl<'a> NativeCompiler<'a> {
             .instructions
             .get(self.current_instruction)
             .map_or((None, None), |(pc, _, _)| {
-                let opcode = crate::vm::Opcode::decode(self.code.bytecode.bytes[*pc]);
+                let opcode = crate::vm::Opcode::decode(self.code.bytecode.canonical_bytes()[*pc]);
                 (Some(*pc as u32), Some(opcode))
             })
     }

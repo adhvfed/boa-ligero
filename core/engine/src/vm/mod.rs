@@ -1619,7 +1619,7 @@ impl Context {
             .frame()
             .code_block
             .bytecode
-            .bytes
+            .canonical_bytes()
             .get(self.vm.frame().pc as usize)
         {
             let opcode = Opcode::decode(*byte);
@@ -1666,7 +1666,7 @@ impl Context {
             let frame = self.vm.frame();
             let pc = frame.pc;
             #[cfg(feature = "trace")]
-            let Some(&byte) = frame.code_block.bytecode.bytes.get(pc as usize) else {
+            let Some(&byte) = frame.code_block.bytecode.canonical_bytes().get(pc as usize) else {
                 return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
                     JsNativeError::error(),
                 )));
@@ -1675,7 +1675,7 @@ impl Context {
             let Some((&byte, operands)) = frame
                 .code_block
                 .bytecode
-                .bytes
+                .interpreter_bytes()
                 .get(pc as usize..)
                 .and_then(<[u8]>::split_first)
             else {
@@ -1765,7 +1765,12 @@ impl Context {
             let frame = self.vm.frame();
             let pc = frame.pc;
             let code_id = frame.code_block.debug_id;
-            let Some(byte) = frame.code_block.bytecode.bytes.get(frame.pc as usize) else {
+            let Some(byte) = frame
+                .code_block
+                .bytecode
+                .canonical_bytes()
+                .get(frame.pc as usize)
+            else {
                 return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
                     JsNativeError::error(),
                 )));
@@ -2205,7 +2210,12 @@ impl Context {
                 let old_pc = frame.pc;
                 let old_code_id = frame.code_block.debug_id;
                 let old_frame_depth = self.vm.frames.len();
-                let Some(byte) = frame.code_block.bytecode.bytes.get(old_pc as usize) else {
+                let Some(byte) = frame
+                    .code_block
+                    .bytecode
+                    .canonical_bytes()
+                    .get(old_pc as usize)
+                else {
                     return JitRunOutcome::Completed(CompletionRecord::Throw(
                         JsError::from_native(JsNativeError::error()),
                     ));
