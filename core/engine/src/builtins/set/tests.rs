@@ -2,6 +2,32 @@ use crate::{JsNativeErrorKind, TestAction, error::RuntimeLimitError, run_test_ac
 use indoc::indoc;
 
 #[test]
+fn iterator_collection_while_borrowed() {
+    use super::{OrderedSet, SetIterator};
+    use crate::{Context, JsObject, property::PropertyNameKind};
+
+    let context = Context::default();
+    let set = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        None,
+        OrderedSet::new(),
+    );
+    set.borrow_mut().data_mut().add(1.into());
+    let iterator = SetIterator::create_set_iterator(set.clone(), PropertyNameKind::Value, &context);
+    drop(iterator);
+
+    let mut set_ref = set.borrow_mut();
+    let entries = set_ref.data_mut();
+    assert!(entries.delete(&1.into()));
+    assert_eq!(entries.full_len(), 1);
+    boa_gc::force_collect();
+
+    assert!(entries.add(2.into()));
+    assert_eq!(entries.full_len(), 1);
+    assert_eq!(entries.get_index(0), Some(&2.into()));
+}
+
+#[test]
 fn construct() {
     run_test_actions([
         TestAction::assert_eq("(new Set()).size", 0),
