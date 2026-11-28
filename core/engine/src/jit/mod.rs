@@ -375,6 +375,8 @@ pub struct OptimizingStats {
     pub global_loads: u64,
     /// Guarded direct stores into writable own data slots.
     pub own_writes: u64,
+    /// Ordinary constructor boundaries that returned to optimized code.
+    pub constructor_calls: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
 }

@@ -26,11 +26,11 @@ use super::{
         self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, SavedFrame, Tier,
         Value as NativeValue,
     },
-    Call, Equality, Operation, Selected, Step, equal, global, read, read_indexed, truthy, write,
-    write_indexed, write_slot,
+    Call, Equality, Operation, Selected, Step, equal, global, length, read, read_indexed, truthy,
+    write, write_indexed, write_slot,
 };
 
-const MAX_IR: usize = 10_240;
+const MAX_IR: usize = 24_576;
 const WORD: Type = types::I64;
 
 #[derive(Default)]
@@ -149,6 +149,7 @@ pub(in super::super) fn compile(
         entry,
         depth: selected.depth,
         stack: selected.stack,
+        materializes: function.plan.materializes,
         enabled: Cell::new(1),
         misses: Cell::new(0),
         samples: Cell::new(0),
@@ -161,6 +162,7 @@ struct Signatures {
     capture: SigRef,
     clone: SigRef,
     read: SigRef,
+    length: SigRef,
     write: SigRef,
     write_slot: SigRef,
     global: SigRef,
@@ -169,6 +171,7 @@ struct Signatures {
     truth: SigRef,
     equal: SigRef,
     call: SigRef,
+    construct: SigRef,
     event: SigRef,
     boundary: SigRef,
 }
@@ -185,6 +188,7 @@ impl Signatures {
             capture: signature(&[WORD, WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
             read: signature(&[WORD; 4], Some(WORD)),
+            length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 5], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
             global: signature(&[WORD; 4], Some(WORD)),
@@ -193,6 +197,7 @@ impl Signatures {
             truth: signature(&[WORD; 2], Some(types::I8)),
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
             call: signature(&[WORD; 7], Some(types::I8)),
+            construct: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
         }
@@ -538,6 +543,11 @@ impl Emitter<'_, '_> {
                 let value = self.load(frame.function, index, receiver, method, miss);
                 reg(dst).set(self.builder, value);
             }
+            S::Length(dst, src, index) => {
+                let receiver = reg(src).get(self.builder);
+                let value = self.load_length(frame.function, index, receiver, miss);
+                reg(dst).set(self.builder, value);
+            }
             S::Store(target, src, index) => {
                 let target = reg(target).get(self.builder);
                 let src = reg(src).get(self.builder);
@@ -591,6 +601,11 @@ impl Emitter<'_, '_> {
                 let value = self.boolean(result);
                 reg(dst).set(self.builder, value);
             }
+            S::Negate(dst) => {
+                let input = reg(dst).get(self.builder);
+                let value = self.negate(input, miss);
+                reg(dst).set(self.builder, value);
+            }
             S::Int32(dst, src) => {
                 let value = reg(src).get(self.builder);
                 let value = self.numeric_int32(value, miss);
@@ -624,6 +639,34 @@ impl Emitter<'_, '_> {
                     next = Some(miss);
                 }
             }
+            S::Construct(argc) => {
+                debug_assert!(callers.is_empty());
+                let undefined = self.immediate(JsValue::undefined().jit_bits());
+                let snapshot = frame.snapshot(self.builder, op.pc, op.depth, undefined);
+                let record = self.spill_frame(&snapshot);
+                let first = op.depth - argc - 2;
+                let callee = frame.operands[first + 1].get(self.builder);
+                let argc = self.word(argc);
+                let result = self.values(1);
+                let status = self.helper(
+                    self.signatures.construct,
+                    runtime::construct as *const () as usize,
+                    &[self.activation, record, callee.owner, argc, result],
+                );
+                self.require_nonzero(status, miss);
+                let returned = self.builder.create_block();
+                let finished = self.builder.create_block();
+                let success = self.builder.ins().icmp_imm(IntCC::Equal, status, 1);
+                self.builder
+                    .ins()
+                    .brif(success, returned, &[], finished, &[]);
+                self.builder.switch_to_block(finished);
+                self.failed();
+                self.builder.switch_to_block(returned);
+                let value = Pair::load(self.builder, result, 0);
+                frame.operands[first].set(self.builder, value);
+                frame.accumulator.set(self.builder, undefined);
+            }
             S::Return => {
                 let value = frame.accumulator.get(self.builder);
                 self.builder
@@ -631,12 +674,17 @@ impl Emitter<'_, '_> {
                     .jump(frame.returns, &[value.bits.into(), value.owner.into()]);
                 next = None;
             }
+            S::Interpret => next = Some(miss),
         }
         if let Some(next) = next {
             self.builder.ins().jump(next, &[]);
         }
 
+        self.builder.seal_block(miss);
         self.builder.switch_to_block(miss);
+        if self.builder.is_unreachable() {
+            return;
+        }
         // Variables may already have been assigned on the hit path. Forward
         // guarded branches flow from the blocks before those assignments.
         let undefined = self.immediate(JsValue::undefined().jit_bits());
@@ -665,6 +713,15 @@ impl Emitter<'_, '_> {
     }
 
     fn capture_frame(&mut self, snapshot: &Snapshot) {
+        let record = self.spill_frame(snapshot);
+        self.invoke(
+            self.signatures.capture,
+            runtime::capture_exit_frame as *const () as usize,
+            &[self.activation, record],
+        );
+    }
+
+    fn spill_frame(&mut self, snapshot: &Snapshot) -> Value {
         let inputs = match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => self.spill_values(values),
@@ -697,11 +754,7 @@ impl Emitter<'_, '_> {
                 offset_of!(SavedFrame, loop_iterations) as i32,
             );
         }
-        self.invoke(
-            self.signatures.capture,
-            runtime::capture_exit_frame as *const () as usize,
-            &[self.activation, record],
-        );
+        record
     }
 
     fn call(
@@ -1086,6 +1139,43 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn load_length(
+        &mut self,
+        function: &Rc<Function>,
+        index: usize,
+        receiver: Pair,
+        miss: Block,
+    ) -> Pair {
+        let bits = self.helper(
+            self.signatures.length,
+            length as *const () as usize,
+            &[receiver.owner],
+        );
+        let fallback = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+        let missing =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+        let no_owner = self.word(0);
+        self.builder.ins().brif(
+            missing,
+            fallback,
+            &[],
+            joined,
+            &[bits.into(), no_owner.into()],
+        );
+        self.builder.switch_to_block(fallback);
+        let value = self.load(function, index, receiver, None, miss);
+        self.builder
+            .ins()
+            .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
     fn load_global_slow(
         &mut self,
         function: &Rc<Function>,
@@ -1262,6 +1352,30 @@ impl Emitter<'_, '_> {
         self.builder.ins().select(nan, canonical, bits)
     }
 
+    fn negate(&mut self, value: Pair, miss: Block) -> Pair {
+        let float = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        let integer = self.integer(value, float);
+        let min = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, integer, i64::from(i32::MIN));
+        self.check(min, miss);
+        let zero = self.builder.ins().icmp_imm(IntCC::Equal, integer, 0);
+        self.check(zero, float);
+        let negated = self.builder.ins().ineg(integer);
+        let bits = self.integer_value(negated).bits;
+        self.builder.ins().jump(joined, &[bits.into()]);
+        self.builder.switch_to_block(float);
+        let input = self.number(value, miss);
+        let negated = self.builder.ins().fneg(input);
+        let bits = self.float_bits(negated);
+        self.builder.ins().jump(joined, &[bits.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params_with_primitive(self.builder, joined)
+    }
+
     fn integer_value(&mut self, value: Value) -> Pair {
         let payload = self.builder.ins().uextend(WORD, value);
         let bits = self
@@ -1355,21 +1469,21 @@ impl Emitter<'_, '_> {
                 let lhs = reg(lhs).get(self.builder);
                 let rhs = reg(rhs).get(self.builder);
                 let result = match operation {
-                    Binary::Add | Binary::Sub | Binary::Mul => {
-                        self.arithmetic(operation, lhs, rhs, miss)
-                    }
-                    Binary::Compare(condition) => {
-                        let lhs = self.integer(lhs, miss);
-                        let rhs = self.integer(rhs, miss);
-                        let result = self.builder.ins().icmp(condition, lhs, rhs);
-                        self.boolean(result)
-                    }
-                    Binary::Div => unreachable!("division is outside the plan"),
-                    _ => {
+                    Binary::And
+                    | Binary::Or
+                    | Binary::Xor
+                    | Binary::ShiftLeft
+                    | Binary::ShiftRight
+                    | Binary::UnsignedShiftRight => {
                         let lhs = self.numeric_int32(lhs, miss);
                         let rhs = self.numeric_int32(rhs, miss);
                         self.bitwise(operation, lhs, rhs, miss)
                     }
+                    Binary::Compare(condition) => {
+                        let result = self.compare_numbers(lhs, rhs, condition, false, miss);
+                        self.boolean(result)
+                    }
+                    _ => self.arithmetic(operation, lhs, rhs, miss),
                 };
                 (dst, result)
             }
@@ -1380,9 +1494,7 @@ impl Emitter<'_, '_> {
                     let equal = self.equality(lhs, rhs, Equality::Value, miss);
                     return Some(self.builder.ins().bxor_imm(equal, 1));
                 }
-                let lhs = self.integer(lhs, miss);
-                let rhs = self.integer(rhs, miss);
-                return Some(self.builder.ins().icmp(condition, lhs, rhs));
+                return Some(self.compare_numbers(lhs, rhs, condition, true, miss));
             }
             Primitive::BooleanBranch(src, sense) => {
                 let value = reg(src).get(self.builder);
@@ -1441,11 +1553,17 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         let left = self.integer(lhs, float);
         let right = self.integer(rhs, float);
-        let (result, needs_float) =
-            checked_integer_arithmetic(self.builder, operation, left, right);
-        self.check(needs_float, float);
-        let bits = self.integer_value(result).bits;
-        self.builder.ins().jump(joined, &[bits.into()]);
+        if matches!(operation, Binary::Div) {
+            // The VM's integer division returns integer zero for exact quotients.
+            // Preserve its representation and signed-zero behavior on this path.
+            self.builder.ins().jump(miss, &[]);
+        } else {
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, operation, left, right);
+            self.check(needs_float, float);
+            let bits = self.integer_value(result).bits;
+            self.builder.ins().jump(joined, &[bits.into()]);
+        }
         self.builder.switch_to_block(float);
         let left = self.number(lhs, miss);
         let right = self.number(rhs, miss);
@@ -1453,11 +1571,47 @@ impl Emitter<'_, '_> {
             Binary::Add => self.builder.ins().fadd(left, right),
             Binary::Sub => self.builder.ins().fsub(left, right),
             Binary::Mul => self.builder.ins().fmul(left, right),
+            Binary::Div => self.builder.ins().fdiv(left, right),
             _ => unreachable!("arithmetic operation"),
         };
         let bits = self.float_bits(result);
         self.builder.ins().jump(joined, &[bits.into()]);
         self.builder.switch_to_block(joined);
         Pair::block_params_with_primitive(self.builder, joined)
+    }
+
+    fn compare_numbers(
+        &mut self,
+        lhs: Pair,
+        rhs: Pair,
+        condition: IntCC,
+        unordered: bool,
+        miss: Block,
+    ) -> Value {
+        let float = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        let left = self.integer(lhs, float);
+        let right = self.integer(rhs, float);
+        let result = self.builder.ins().icmp(condition, left, right);
+        self.builder.ins().jump(joined, &[result.into()]);
+        self.builder.switch_to_block(float);
+        let left = self.number(lhs, miss);
+        let right = self.number(rhs, miss);
+        let condition = match (condition, unordered) {
+            (IntCC::SignedLessThan, false) => FloatCC::LessThan,
+            (IntCC::SignedLessThanOrEqual, false) => FloatCC::LessThanOrEqual,
+            (IntCC::SignedGreaterThan, false) => FloatCC::GreaterThan,
+            (IntCC::SignedGreaterThanOrEqual, false) => FloatCC::GreaterThanOrEqual,
+            (IntCC::SignedLessThan, true) => FloatCC::UnorderedOrLessThan,
+            (IntCC::SignedLessThanOrEqual, true) => FloatCC::UnorderedOrLessThanOrEqual,
+            (IntCC::SignedGreaterThan, true) => FloatCC::UnorderedOrGreaterThan,
+            (IntCC::SignedGreaterThanOrEqual, true) => FloatCC::UnorderedOrGreaterThanOrEqual,
+            _ => unreachable!("relational comparison"),
+        };
+        let result = self.builder.ins().fcmp(condition, left, right);
+        self.builder.ins().jump(joined, &[result.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
     }
 }

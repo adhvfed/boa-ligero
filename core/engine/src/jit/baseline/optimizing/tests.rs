@@ -254,6 +254,203 @@ fn optimized_stores_preserve_references_and_recheck_descriptors() {
 }
 
 #[test]
+fn constructor_boundary_preserves_inputs_effects_and_exceptions() {
+    let stats = differential(
+        r#"
+        let constructed = 0;
+        function Item(value) {
+            ++constructed;
+            this.value = value;
+            if (value < 0) throw new Error('constructor');
+            if (value === 0) return { value: 9, bonus: 6 };
+            this.target = new.target;
+            return 23;
+        }
+        function build(C, holder, value) {
+            const saved = holder.payload;
+            holder.payload = null;
+            const item = new C(value);
+            return saved.number + item.value + item.bonus;
+        }
+        function drive(C, holder, value) {
+            try { return build(C, holder, value); }
+            catch (error) { return error.message; }
+        }
+        Item.prototype.bonus = 2;
+        const holder = { payload: null };
+        let result;
+        for (let i = 0; i < 80; ++i) {
+            holder.payload = { number: 5 };
+            result = drive(Item, holder, 3);
+        }
+        Item.prototype = { bonus: 8 };
+        holder.payload = { number: 5 };
+        const changed = drive(Item, holder, 3);
+        holder.payload = { number: 5 };
+        const replaced = drive(Item, holder, 0);
+        holder.payload = { number: 5 };
+        const thrown = drive(Item, holder, -1);
+        const proxy = new Proxy(Item, {
+            construct(C, args) { return { value: args[0], bonus: 50 }; }
+        });
+        holder.payload = { number: 5 };
+        const exotic = drive(proxy, holder, 3);
+        [result, changed, replaced, thrown, exotic, holder.payload, constructed].join(',');
+        "#,
+        "10,16,20,constructor,58,,83",
+    );
+    assert!(stats.constructor_calls > 50 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn later_constructor_exit_resumes_after_the_first_constructor() {
+    let stats = differential(
+        r#"
+        let calls = 0;
+        function Item(value) { ++calls; this.value = value; }
+        function Fail() { ++calls; throw new Error('second'); }
+        function pair(First, Second) {
+            const first = new First(4);
+            const second = new Second(5);
+            return first.value + second.value;
+        }
+        function drive(First, Second) {
+            try { return pair(First, Second); }
+            catch (error) { return error.message; }
+        }
+        let warm;
+        for (let i = 0; i < 80; ++i) warm = drive(Item, Item);
+        const proxy = new Proxy(Item, {
+            construct() { return { value: 13 }; }
+        });
+        const fallback = drive(Item, proxy);
+        [warm, fallback, drive(Item, Fail), calls].join(',');
+        "#,
+        "9,17,second,163",
+    );
+    assert!(stats.constructor_calls > 80 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn optimized_additions_recheck_the_prototype_and_extensibility() {
+    let stats = differential(
+        r#"
+        'use strict';
+        globalThis.recordPrototype = { value: 0 };
+        function put(record, value) {
+            record.value = value;
+            return record.value;
+        }
+        function drive(record, value) {
+            try { return put(record, value); }
+            catch (error) { return error.name; }
+        }
+        let retained;
+        for (let i = 0; i < 80; ++i) {
+            retained = Object.create(recordPrototype);
+            drive(retained, i);
+        }
+        const fixed = Object.preventExtensions(Object.create(recordPrototype));
+        const rejected = drive(fixed, 3);
+        let writes = 0;
+        Object.defineProperty(recordPrototype, 'value', {
+            get() { return 1; },
+            set(value) { writes += value; }
+        });
+        const child = Object.create(recordPrototype);
+        [retained.value, rejected, drive(child, 9), writes, Object.hasOwn(child, 'value')].join(',');
+        "#,
+        "79,TypeError,1,9,false",
+    );
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn optimized_length_observes_array_updates_strings_and_getters() {
+    let stats = differential(
+        r#"
+        function length(value) { return value.length; }
+        function drive(value) { try { return length(value); } finally {} }
+        const array = [1, 2, 3];
+        let initial;
+        for (let i = 0; i < 80; ++i) initial = drive(array);
+        array.length = 1;
+        const resized = drive(array);
+        let reads = 0;
+        const object = { get length() { ++reads; return 7; } };
+        const proxy = new Proxy(array, {
+            get(target, key, receiver) { ++reads; return 8; }
+        });
+        [initial, resized, drive('a🦀'), drive(object), drive(proxy), reads].join(',');
+        "#,
+        "3,1,3,7,8,2",
+    );
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn unsupported_branch_resumes_with_the_pending_input_and_prior_store() {
+    let stats = differential(
+        r#"
+        function choose(state, flag, value) {
+            const pending = state.base + value;
+            state.stores = state.stores + 1;
+            if (flag) throw 'exit-' + pending;
+            return pending;
+        }
+        function drive(state, flag, value) {
+            try { return choose(state, flag, value); }
+            catch (error) { return error; }
+        }
+        const state = { base: 3, stores: 0 };
+        let result;
+        for (let i = 0; i < 80; ++i) result = drive(state, false, 7);
+        [result, drive(state, true, 9), state.stores].join(',');
+        "#,
+        "10,exit-12,81",
+    );
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn large_numeric_body_keeps_fractional_values_and_deopts_before_coercion() {
+    let updates = "value = value + 0.25;".repeat(64);
+    let source = format!(
+        r#"
+        function calculate(input, state) {{
+            var value = 0.5;
+            {updates}
+            state.writes = state.writes + 1;
+            if (input < value) return -((input * 2.5 - value) / 2.0);
+            return input > value ? input : 0;
+        }}
+        function drive(input, state) {{ try {{ return calculate(input, state); }} finally {{}} }}
+        const state = {{ writes: 0 }};
+        for (let i = 0; i < 60; ++i) drive(1.5, state);
+        const fraction = drive(1.25, state);
+        const unordered = drive(NaN, state);
+        let calls = 0;
+        const coerced = drive({{ valueOf() {{ ++calls; return 2.5; }} }}, state);
+        [fraction, unordered, coerced, calls, state.writes].join(',');
+        "#,
+    );
+    let stats = differential(&source, "6.6875,0,5.125,2,63");
+    assert!(
+        stats.entries > stats.exits + 30 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
 fn calls_guard_four_inherited_methods_and_a_replacement() {
     let stats = differential(
         r#"

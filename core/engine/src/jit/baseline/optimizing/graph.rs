@@ -8,22 +8,19 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     JsValue,
     builtins::function::ThisMode,
-    object::{
-        IndexedProperties,
-        shape::{Shape, slot::SlotAttributes},
-    },
+    object::{IndexedProperties, shape::Shape},
     property::PropertyKey,
     string::StaticJsStrings,
     vm::{CodeBlock, Instruction, opcode::RegisterOperand},
 };
 
-use super::super::primitive::{Binary, Primitive};
+use super::super::primitive::Primitive;
 use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
 
 mod emit;
 pub(super) use emit::{Dependencies, compile};
 
-const MAX_BYTECODES: usize = 128;
+const MAX_BYTECODES: usize = 512;
 const MAX_REGISTERS: usize = 32;
 const MAX_OPERANDS: usize = 24;
 const MAX_INLINE_BYTECODES: usize = 24;
@@ -39,6 +36,7 @@ enum Step {
     Push(RegisterOperand),
     Pop(Option<RegisterOperand>),
     Load(RegisterOperand, RegisterOperand, usize),
+    Length(RegisterOperand, RegisterOperand, usize),
     Store(RegisterOperand, RegisterOperand, usize),
     LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
@@ -51,13 +49,16 @@ enum Step {
         bool,
     ),
     Not(RegisterOperand),
+    Negate(RegisterOperand),
     Int32(RegisterOperand, RegisterOperand),
     Primitive(Primitive),
     Jump,
     LoopIteration,
     Call(usize),
+    Construct(usize),
     CheckReturn,
     Return,
+    Interpret,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +70,10 @@ enum Equality {
 }
 
 impl Step {
+    const fn falls_through(self) -> bool {
+        !matches!(self, Self::Jump | Self::Return | Self::Interpret)
+    }
+
     fn decode(instruction: &Instruction, code: &CodeBlock) -> Option<Self> {
         use Instruction as I;
         Some(match *instruction {
@@ -79,6 +84,11 @@ impl Step {
             I::PushFromRegister { src } => Self::Push(src),
             I::PopIntoRegister { dst } => Self::Pop(Some(dst)),
             I::Pop => Self::Pop(None),
+            I::GetLengthProperty {
+                dst,
+                value,
+                ic_index,
+            } => Self::Length(dst, value, ic_index.into()),
             I::GetPropertyByName {
                 dst,
                 value,
@@ -134,21 +144,19 @@ impl Step {
             I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
             I::StrictNotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, true),
             I::LogicalNot { value } => Self::Not(value),
+            I::Neg { value } => Self::Negate(value),
             I::ToInt32 { dst, src } => Self::Int32(dst, src),
             I::Jump { .. } => Self::Jump,
             I::IncrementLoopIteration => Self::LoopIteration,
             I::Call { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
                 Self::Call(argument_count.into())
             }
+            I::New { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
+                Self::Construct(argument_count.into())
+            }
             I::CheckReturn => Self::CheckReturn,
             I::Return => Self::Return,
-            _ => {
-                let op = Primitive::from_instruction(instruction)?;
-                if matches!(op, Primitive::Binary(_, _, _, Binary::Div)) {
-                    return None;
-                }
-                Self::Primitive(op)
-            }
+            _ => Self::Primitive(Primitive::from_instruction(instruction)?),
         })
     }
 
@@ -156,7 +164,9 @@ impl Step {
         match self {
             Self::Push(_) => Some(depth + 1),
             Self::Pop(_) => depth.checked_sub(1),
-            Self::Call(argc) => depth.checked_sub(argc + 2).map(|depth| depth + 1),
+            Self::Call(argc) | Self::Construct(argc) => {
+                depth.checked_sub(argc + 2).map(|depth| depth + 1)
+            }
             _ => Some(depth),
         }
     }
@@ -175,8 +185,10 @@ impl Step {
             | Self::Primitive(
                 Primitive::BooleanBranch(src, _) | Primitive::NullishBranch(src, _),
             ) => (bit(src), 0),
-            Self::Not(value) => (bit(value), bit(value)),
+            Self::Not(value) | Self::Negate(value) => (bit(value), bit(value)),
+            Self::Interpret => (u32::MAX, 0),
             Self::Load(dst, src, _)
+            | Self::Length(dst, src, _)
             | Self::Int32(dst, src)
             | Self::Primitive(Primitive::Move(dst, src) | Primitive::Update(dst, src, _)) => {
                 (bit(src), bit(dst))
@@ -195,6 +207,7 @@ impl Step {
             | Self::Jump
             | Self::LoopIteration
             | Self::Call(_)
+            | Self::Construct(_)
             | Self::CheckReturn
             | Self::Return => (0, 0),
         };
@@ -226,6 +239,7 @@ pub(super) struct Plan {
     stack: usize,
     bytecodes: usize,
     pub(super) has_loop_count: bool,
+    pub(super) materializes: bool,
     methods: FxHashMap<u32, MethodLoad>,
 }
 
@@ -258,6 +272,7 @@ impl Plan {
             stack: 0,
             bytecodes: baseline.operations.len(),
             has_loop_count: false,
+            materializes: false,
             methods: FxHashMap::default(),
         };
         while let Some((pc, depth)) = pending.pop() {
@@ -272,13 +287,19 @@ impl Plan {
                 continue;
             }
             let op = &baseline.operations[index];
-            let step = Step::decode(&op.instruction, code)?;
+            // A cold, unsupported path can resume at the original bytecode.
+            // Its register map must retain every value for the interpreter.
+            let step = Step::decode(&op.instruction, code).unwrap_or(Step::Interpret);
             let after = step.stack_effect(depth)?;
-            if after > MAX_OPERANDS || op.targets.len() > 1 {
+            if after > MAX_OPERANDS || (op.targets.len() > 1 && !matches!(step, Step::Interpret)) {
                 return None;
             }
-            let target = op.targets.first().copied();
-            let fallthrough = (!matches!(step, Step::Jump | Step::Return)).then_some(op.next);
+            let target = if matches!(step, Step::Interpret) {
+                None
+            } else {
+                op.targets.first().copied()
+            };
+            let fallthrough = step.falls_through().then_some(op.next);
             pending.extend(
                 target
                     .into_iter()
@@ -287,6 +308,7 @@ impl Plan {
             );
             plan.stack = plan.stack.max(depth).max(after);
             plan.has_loop_count |= matches!(step, Step::LoopIteration);
+            plan.materializes |= matches!(step, Step::Construct(_));
             let (reads, writes) = step.register_effects(&op.instruction);
             operations[index] = Some(Operation {
                 pc: op.pc,
@@ -300,6 +322,13 @@ impl Plan {
             });
         }
         plan.operations = operations.into_iter().flatten().collect();
+        if !plan
+            .operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Return))
+        {
+            return None;
+        }
         plan.compute_liveness();
         plan.find_method_loads();
         Some(plan)
@@ -327,7 +356,7 @@ impl Plan {
             for index in (0..self.operations.len()).rev() {
                 let op = &self.operations[index];
                 let mut after = op.target.map_or(0, |pc| self.live_registers(pc));
-                if !matches!(op.step, Step::Jump | Step::Return) {
+                if op.step.falls_through() {
                     after |= self.live_registers(op.next);
                 }
                 let before = op.reads | (after & !op.writes);
@@ -436,6 +465,7 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
             };
             let callee = &candidate.function;
             if key.arguments == argc
+                && !callee.plan.materializes
                 && !callee.plan.inlineable()
                 && callee.same_origin(&function.realm, function.runnable.as_ref())
                 && !dependencies
@@ -451,7 +481,7 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
 
 pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
     let mut ancestors = vec![function.key];
-    let mut budget = MAX_EXPANDED_BYTECODES;
+    let mut budget = MAX_EXPANDED_BYTECODES.max(function.plan.operations.len());
     choose(tier, function, &mut ancestors, &mut budget)
 }
 
@@ -487,7 +517,9 @@ fn choose(
                 continue;
             };
             let callee = &candidate.function;
-            if !callee.same_origin(&function.realm, function.runnable.as_ref()) {
+            if callee.plan.materializes
+                || !callee.same_origin(&function.realm, function.runnable.as_ref())
+            {
                 continue;
             }
             let inline = if ancestors.len() <= MAX_INLINE_DEPTH && callee.plan.inlineable() {
@@ -581,6 +613,24 @@ extern "C" fn read(
     })
 }
 
+extern "C" fn length(owner: *const JsValue) -> u64 {
+    // SAFETY: a non-null owner holds the typed receiver through the load.
+    let Some(value) = (unsafe { owner.as_ref() }) else {
+        return JsValue::null().jit_bits();
+    };
+    if let Some(array) = value.as_object_borrowed()
+        && array.is_array()
+        && let Ok(array) = array.try_borrow()
+    {
+        // The Array exotic object reserves its first own slot for length.
+        return array.properties().storage[0].jit_bits();
+    }
+    value.as_string().map_or_else(
+        || JsValue::null().jit_bits(),
+        |string| JsValue::from(string.len() as u32).jit_bits(),
+    )
+}
+
 extern "C" fn write(
     function: *const Function,
     index: usize,
@@ -600,18 +650,13 @@ extern "C" fn write(
         let Ok(mut object) = object.try_borrow_mut() else {
             return 0;
         };
-        let Some(slot) = (&*function).code().ic[index].get(object.shape()) else {
-            return 0;
-        };
-        if slot.attributes.contains(SlotAttributes::PROTOTYPE)
-            || !slot.attributes.contains(SlotAttributes::WRITABLE)
-        {
-            return 0;
-        }
         let value = Value { bits, owner }.clone_value();
-        object.properties_mut().storage[slot.index as usize].overwrite(value);
+        u8::from(
+            (&*function).code().ic[index]
+                .write_data(&mut object, value)
+                .is_ok(),
+        )
     }
-    1
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {

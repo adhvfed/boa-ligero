@@ -13,14 +13,17 @@ use cranelift_jit::JITModule;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    Context, JsValue,
+    Context, JsObject, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
     environments::DeclarativeEnvironment,
     jit::{JitBackend, OptimizingStats, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
     realm::Realm,
-    vm::{ActiveRunnable, CodeBlock, NativeNamedSlot},
+    vm::{
+        ActiveRunnable, CodeBlock, NativeNamedSlot,
+        opcode::{OPCODE_HANDLERS, Opcode},
+    },
 };
 
 mod graph;
@@ -75,6 +78,7 @@ struct Activation {
     objects: ObjectRoots,
     exit_frames: ArrayVec<Snapshot, MAX_FRAMES>,
     call_exit: Option<CallExit>,
+    boundary: Option<Boundary>,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
@@ -260,6 +264,7 @@ struct Artifact {
     entry: Entry,
     depth: usize,
     stack: usize,
+    materializes: bool,
     enabled: Cell<u8>,
     misses: Cell<u8>,
     samples: Cell<u64>,
@@ -283,6 +288,22 @@ struct Snapshot {
     accumulator: JsValue,
     loop_iterations: u64,
     pc: u32,
+}
+
+struct CallRecord {
+    function: JsValue,
+    inputs: ArrayVec<JsValue, { MAX_ARGUMENTS + 1 }>,
+}
+
+impl CallRecord {
+    fn push(self, ctx: &mut Context) {
+        let mut inputs = self.inputs.into_iter();
+        ctx.vm.stack.push(inputs.next().expect("receiver"));
+        ctx.vm.stack.push(self.function);
+        for value in inputs {
+            ctx.vm.stack.push(value);
+        }
+    }
 }
 
 extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const SavedFrame) {
@@ -339,33 +360,18 @@ impl Snapshot {
     fn restore(self, ctx: &mut Context, entry: bool) {
         let argument_count = self.inputs.len() - 1;
         let object = self.function.as_object().expect("ordinary callee");
-        let ordinary = object
-            .downcast_ref::<OrdinaryFunction>()
-            .expect("ordinary callee");
-        let normalized = ordinary.codeblock().strict() || self.inputs[0].is_object();
+        let object_this = self.inputs[0].is_object();
         if !entry {
             let mut inputs = self.inputs.into_iter();
             ctx.vm.stack.push(inputs.next().expect("receiver"));
-            ctx.vm.stack.push(self.function.clone());
-            for argument in inputs {
-                ctx.vm.stack.push(argument);
+            ctx.vm.stack.push(self.function);
+            for input in inputs {
+                ctx.vm.stack.push(input);
             }
         }
-        prepare_function_call(
-            &object,
-            ordinary,
-            argument_count,
-            &mut InternalMethodCallContext::new(ctx),
-        )
-        .expect("optimized entry reserved the complete interpreter frame chain");
-        let frame = ctx.vm.frame_mut();
-        frame.pc = self.pc;
-        frame.loop_iteration_count = self.loop_iterations;
-        frame.mark_jit_entry_attempted();
-        frame.mark_jit_osr_closed();
-        if normalized {
-            frame.mark_this_value_cached();
-        }
+        prepare_frame(ctx, &object, argument_count, object_this);
+        ctx.vm.frame_mut().pc = self.pc;
+        ctx.vm.frame_mut().loop_iteration_count = self.loop_iterations;
         for (index, value) in self.registers.into_iter().enumerate() {
             ctx.vm.set_register(index, value);
         }
@@ -376,9 +382,172 @@ impl Snapshot {
     }
 }
 
+fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this: bool) {
+    let ordinary = object
+        .downcast_ref::<OrdinaryFunction>()
+        .expect("ordinary callee");
+    let normalized = ordinary.codeblock().strict() || object_this;
+    prepare_function_call(
+        object,
+        ordinary,
+        argc,
+        &mut InternalMethodCallContext::new(ctx),
+    )
+    .expect("optimized entry reserved the complete interpreter frame chain");
+    let frame = ctx.vm.frame_mut();
+    frame.mark_jit_entry_attempted();
+    frame.mark_jit_osr_closed();
+    if normalized {
+        frame.mark_this_value_cached();
+    }
+}
+
+impl SavedFrame {
+    unsafe fn install_boundary(&self, ctx: &mut Context) -> CallRecord {
+        // SAFETY: the emitter supplied complete live input and state
+        // ranges in its suspended native frame.
+        unsafe {
+            let function = &*self.function;
+            let argc = function.key.arguments;
+            let inputs = std::slice::from_raw_parts(self.inputs, argc + 1);
+            let record = CallRecord {
+                function: function.object.clone(),
+                inputs: inputs.iter().map(|input| input.clone_value()).collect(),
+            };
+            let object = function.object.as_object().expect("ordinary callee");
+            prepare_frame(ctx, &object, argc, record.inputs[0].is_object());
+            let frame = ctx.vm.frame_mut();
+            frame.pc = self.pc as u32;
+            if function.plan.has_loop_count {
+                frame.loop_iteration_count = self.loop_iterations.assume_init();
+            }
+            let registers = function.code().register_count as usize;
+            let end = registers + self.operands;
+            let state = std::slice::from_raw_parts(self.state, end + 1);
+            for (index, value) in state[..registers].iter().enumerate() {
+                ctx.vm.set_register(index, value.clone_value());
+            }
+            for value in &state[registers..end] {
+                ctx.vm.stack.push(value.clone_value());
+            }
+            ctx.vm.set_return_value(state[end].clone_value());
+            record
+        }
+    }
+}
+
 enum Outcome {
     Return(JsValue),
     Exit,
+    Status(u64),
+}
+
+enum Dispatch {
+    Complete(Outcome),
+    Materialize(PreparedEntry),
+}
+
+struct PreparedEntry {
+    key: Key,
+    artifact: Rc<Artifact>,
+    profile: *const Profile,
+    #[cfg(test)]
+    collect: bool,
+}
+
+enum Execution {
+    Return(JsValue),
+    GuardExit(Option<CallExit>),
+    Boundary(Outcome),
+}
+
+impl Execution {
+    fn into_outcome(self) -> Outcome {
+        match self {
+            Self::Return(value) => Outcome::Return(value),
+            Self::GuardExit(_) => Outcome::Exit,
+            Self::Boundary(outcome) => outcome,
+        }
+    }
+}
+
+struct Boundary {
+    context: *mut Context,
+    continuation: u32,
+    outcome: Option<Outcome>,
+}
+
+extern "C" fn construct(
+    activation: *mut Activation,
+    frame: *const SavedFrame,
+    callee: *const JsValue,
+    argc: usize,
+    result: *mut Value,
+) -> u8 {
+    // SAFETY: the call's typed owner and spill record stay valid until the
+    // generated frame returns. The activation is exclusively borrowed here.
+    let activation = unsafe { &mut *activation };
+    if activation.roots.len.get() == MAX_ROOTS
+        || !unsafe { callee.as_ref() }
+            .and_then(JsValue::as_object_borrowed)
+            .is_some_and(|object| object.is_constructor() && object.is::<OrdinaryFunction>())
+    {
+        return 0;
+    }
+    let boundary = activation.boundary.as_mut().expect("materializing entry");
+    // SAFETY: only an entry with the scheduler's context may materialize a
+    // frame. The bridge has released its backend borrow before calling it.
+    let ctx = unsafe { &mut *boundary.context };
+    let frame = unsafe { &*frame };
+    let pc = frame.pc as u32;
+    let opcode = Opcode::New;
+    with_roots(&activation.objects, || {
+        let previous_pc = ctx.vm.frame().pc;
+        let previous_result = ctx.vm.take_return_value();
+        ctx.vm.frame_mut().pc = boundary.continuation;
+        let record = unsafe { frame.install_boundary(ctx) };
+        debug_assert_eq!(
+            ctx.vm
+                .stack
+                .calling_convention_get_function(argc)
+                .jit_bits(),
+            unsafe { (&*callee).jit_bits() }
+        );
+        let limits = ctx.runtime_limits();
+        let status =
+            ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize]);
+        if status > u64::from(u32::MAX) {
+            boundary.outcome = Some(Outcome::Status(status));
+            return 2;
+        }
+        let current = ctx.runtime_limits();
+        if ctx.requires_execution_checkpoints()
+            || current.loop_iteration_limit() != u64::MAX
+            || current.stack_size_limit() != limits.stack_size_limit()
+            || current.recursion_limit() != limits.recursion_limit()
+            || current.host_frame_cost() != limits.host_frame_cost()
+        {
+            boundary.outcome = Some(Outcome::Exit);
+            return 2;
+        }
+        let value = ctx.vm.stack.pop();
+        let frame = ctx.vm.pop_frame().expect("materialized constructor caller");
+        ctx.vm.stack.truncate_to_frame(&frame);
+        record.push(ctx);
+        ctx.vm.frame_mut().pc = previous_pc;
+        ctx.vm.set_return_value(previous_result);
+        let owner = activation.roots.push(value);
+        debug_assert!(!owner.is_null());
+        // SAFETY: the caller reserved the result slot and the activation
+        // keeps its owning value live across later allocations.
+        unsafe { result.write(Value::borrowed(&*owner)) };
+        if let Some(profile) = unsafe { activation.profile.as_ref() } {
+            profile
+                .constructor_calls
+                .set(profile.constructor_calls.get() + 1);
+        }
+        1
+    })
 }
 
 #[derive(Default)]
@@ -393,6 +562,7 @@ struct Profile {
     shape_dispatches: Cell<u64>,
     global_loads: Cell<u64>,
     own_writes: Cell<u64>,
+    constructor_calls: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -518,6 +688,7 @@ impl Tier {
             stats.shape_dispatches = profile.shape_dispatches.get();
             stats.global_loads = profile.global_loads.get();
             stats.own_writes = profile.own_writes.get();
+            stats.constructor_calls = profile.constructor_calls.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
@@ -703,8 +874,55 @@ impl Tier {
         argc: usize,
         pc: u32,
         continuation: u32,
-    ) -> Option<Outcome> {
-        let (entry, artifact) = self.entry(ctx, argc, pc)?;
+    ) -> Option<Dispatch> {
+        let (key, artifact) = self.entry(ctx, argc, pc)?;
+        let entry = PreparedEntry {
+            key,
+            artifact,
+            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            #[cfg(test)]
+            collect: self.collect,
+        };
+        if entry.artifact.materializes {
+            return Some(Dispatch::Materialize(entry));
+        }
+        let execution = entry.run::<false>(ctx, argc, continuation)?;
+        self.record(&entry, &execution);
+        Some(Dispatch::Complete(execution.into_outcome()))
+    }
+
+    fn record(&mut self, entry: &PreparedEntry, execution: &Execution) {
+        self.stats.entries += 1;
+        let artifact = &entry.artifact;
+        let samples = artifact.samples.get().saturating_add(1);
+        artifact.samples.set(samples);
+        let Execution::GuardExit(call_exit) = execution else {
+            artifact.misses.set(0);
+            return;
+        };
+        if let Some(call) = call_exit {
+            self.observe_exit(call, entry.key, artifact);
+        }
+        self.stats.exits += 1;
+        let exits = artifact.sampled_exits.get().saturating_add(1);
+        artifact.sampled_exits.set(exits);
+        let misses = artifact.misses.get().saturating_add(1);
+        artifact.misses.set(misses);
+        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+            artifact.enabled.set(0);
+        }
+    }
+}
+
+impl PreparedEntry {
+    fn run<const MATERIALIZES: bool>(
+        &self,
+        ctx: &mut Context,
+        argc: usize,
+        continuation: u32,
+    ) -> Option<Execution> {
+        let artifact = &self.artifact;
+        debug_assert_eq!(MATERIALIZES, artifact.materializes);
         let limits = ctx.runtime_limits();
         let depth = (ctx.vm.frames.len() - 1).saturating_add(
             ctx.vm
@@ -731,9 +949,14 @@ impl Tier {
             objects: ObjectRoots::new(),
             exit_frames: ArrayVec::new(),
             call_exit: None,
+            boundary: MATERIALIZES.then(|| Boundary {
+                context: ptr::from_mut(ctx),
+                continuation,
+                outcome: None,
+            }),
             max_depth,
             stack_floor,
-            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            profile: self.profile,
             #[cfg(test)]
             collect: self.collect,
         };
@@ -753,13 +976,12 @@ impl Tier {
                 stack.calling_convention_get_argument(argc, index - 1)?
             };
             // SAFETY: the original call record owns the value. Copy just
-            // its typed representation into a fixed native slot. No native
-            // helper changes the VM stack while machine frames are live.
+            // its typed representation into a fixed native slot. A runtime
+            // boundary keeps the inputs owned while replacing the call record.
             let value = slot.write(ManuallyDrop::new(unsafe { ptr::read(value) }));
             *input = Value::borrowed(value);
         }
         let mut result = Value::undefined();
-        self.stats.entries += 1;
         let completed = (artifact.entry)(
             &raw mut activation,
             inputs.as_ptr(),
@@ -769,12 +991,12 @@ impl Tier {
             &raw mut result,
             1,
         );
-        let samples = artifact.samples.get().saturating_add(1);
-        artifact.samples.set(samples);
+        if let Some(outcome) = activation.boundary.and_then(|boundary| boundary.outcome) {
+            return Some(Execution::Boundary(outcome));
+        }
         if completed != 0 {
-            artifact.misses.set(0);
             // SAFETY: the VM inputs and activation roots are both still live.
-            return Some(Outcome::Return(unsafe { result.clone_value() }));
+            return Some(Execution::Return(unsafe { result.clone_value() }));
         }
         let frames = std::mem::take(&mut activation.exit_frames);
         with_roots(&activation.objects, || {
@@ -783,18 +1005,7 @@ impl Tier {
                 frame.restore(ctx, index == 0);
             }
         });
-        if let Some(call) = activation.call_exit.take() {
-            self.observe_exit(&call, entry, &artifact);
-        }
-        self.stats.exits += 1;
-        let exits = artifact.sampled_exits.get().saturating_add(1);
-        artifact.sampled_exits.set(exits);
-        let misses = artifact.misses.get().saturating_add(1);
-        artifact.misses.set(misses);
-        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
-            artifact.enabled.set(0);
-        }
-        Some(Outcome::Exit)
+        Some(Execution::GuardExit(activation.call_exit))
     }
 }
 
@@ -815,9 +1026,23 @@ pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u3
     }
     let depth = ctx.vm.frames.len();
     let code_id = ctx.vm.frame().code_block().debug_id;
-    let outcome = with_native_backend(ctx, |ctx, backend| {
+    let dispatch = with_native_backend(ctx, |ctx, backend| {
         backend.optimizing.as_mut()?.invoke(ctx, argc, pc, next)
     })??;
+    let outcome = match dispatch {
+        Dispatch::Complete(outcome) => outcome,
+        Dispatch::Materialize(entry) => {
+            // The constructor runs through the live baseline scheduler, so
+            // the backend must be accessible while generated code is paused.
+            let execution = entry.run::<true>(ctx, argc, next)?;
+            with_native_backend(ctx, |_, backend| {
+                if let Some(tier) = &mut backend.optimizing {
+                    tier.record(&entry, &execution);
+                }
+            });
+            execution.into_outcome()
+        }
+    };
     match outcome {
         Outcome::Return(value) => {
             ctx.vm.frame_mut().pc = next;
@@ -830,5 +1055,6 @@ pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u3
             let result = ctx.run_interpreter_until_frame_depth(depth);
             Some(ctx.jit_call_result(depth, code_id, pc, next, result))
         }
+        Outcome::Status(status) => Some(status),
     }
 }

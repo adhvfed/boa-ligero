@@ -28,9 +28,9 @@ comparison opcodes on guarded numbers. For objects, start with own
 `GetPropertyByName` and `GetPropertyByNameWithThis` loads, then existing
 writable data-slot stores. Add `Call` with known arity and conventional
 receiver setup. Keep generators, async functions, direct eval, `with`,
-mapped `arguments`, spread, constructors, and functions with handlers or
-unmodeled environment changes on the baseline until they have frame maps
-and differential coverage. A region can end before an unhandled opcode.
+mapped `arguments`, spread, and functions with handlers or unmodeled
+environment changes on the baseline until they have frame maps and
+differential coverage. A region can end before an unhandled opcode.
 The baseline still covers cold paths and the rest of the function.
 
 Collect bounded feedback per bytecode site after promotion to baseline.
@@ -146,6 +146,17 @@ errors and `Context::stack_trace()` see the same state as in the
 interpreter. Count these boundaries separately. Leaf Rust helpers on
 explicit values or metadata may run without VM frames when they cannot
 allocate on the managed heap, inspect the VM or run JavaScript.
+
+An optimized entry can execute `New` for an ordinary ECMAScript constructor.
+It checks the constructor and result-slot capacity before any effect,
+materializes the caller, and uses the VM constructor and return paths.
+The scheduler can enter baseline code for the constructor body. After a
+successful return the bridge removes the temporary frame and restores the
+entry call record, then optimized code resumes with the constructed
+object in an owning activation slot. A throw uses the VM's post-fetch PC
+and unwinds the materialized frame. The root area is registered for the
+whole operation. Functions that contain this boundary are selected as
+entry functions so the enclosing frames are already materialized.
 
 Each lean entry increments a logical depth counter against the remaining
 VM recursion limit and checks its stack address against the native stack
@@ -370,7 +381,9 @@ the ordinary guards and exact bytecode exits.
 Compile observed out-of-line targets before a polymorphic caller.
 Traverse at most three levels of dependencies and charge generated IR
 to the existing context budget. Keep the 24-bytecode, two-level inline
-limits. Larger callees can use lean calls with the 128-bytecode body
-limit. Local loops carry an SSA iteration counter that the exit helper
+limits. Whole-function plans can cover up to 512 bytecodes, subject to
+per-function and per-context IR limits. Large bodies exhaust the inline
+expansion budget and can still call already compiled lean callees.
+Local loops carry an SSA iteration counter that the exit helper
 restores. An exit at an unresolved call can supply another ordinary
 target to the next version within the two-version limit.
