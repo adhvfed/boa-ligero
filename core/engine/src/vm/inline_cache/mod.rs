@@ -399,8 +399,17 @@ impl InlineCache {
         let entry = if first.shape.points_to(shape) {
             first
         } else {
-            rest.iter().find(|entry| entry.shape.points_to(shape))?
+            Self::find_secondary_entry(rest, shape)?
         };
         f(entry)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_secondary_entry<'a>(
+        entries: &'a [CacheEntry],
+        shape: &Shape,
+    ) -> Option<&'a CacheEntry> {
+        entries.iter().find(|entry| entry.shape.points_to(shape))
     }
 }
