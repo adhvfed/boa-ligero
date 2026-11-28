@@ -79,6 +79,32 @@ mod miri {
     }
 
     #[test]
+    #[cfg(feature = "gc-stress")]
+    fn stress_collections_alternate_generations() {
+        use crate::{BOA_GC, stress::Stress};
+        use std::num::NonZeroUsize;
+
+        run_test(|| {
+            BOA_GC.with(|gc| {
+                gc.borrow_mut().stress = Some(Stress::new(NonZeroUsize::new(2).unwrap()));
+            });
+
+            let key = Gc::new(42);
+            Harness::assert_collections(0);
+            let weak = WeakGc::new(&key);
+            Harness::assert_collections(1);
+
+            drop(key);
+            let _third = Gc::new(());
+            assert!(weak.is_upgradable());
+            Harness::assert_collections(1);
+            let _fourth = Gc::new(());
+            assert!(!weak.is_upgradable());
+            Harness::assert_collections(2);
+        });
+    }
+
+    #[test]
     fn finalizer_can_make_an_unmarked_object_a_root() {
         thread_local! {
             static REVIVED: RefCell<Option<Gc<u32>>> = const { RefCell::new(None) };

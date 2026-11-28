@@ -11,6 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+# Compile support for the BOA_GC_STRESS allocation interval.
+gc-stress = []
 # Enable default implementations of trace and finalize for the thin-vec crate
 thin-vec = ["dep:thin-vec"]
 # Enable default implementations of trace and finalize for some `ICU4X` types

@@ -3,6 +3,11 @@
 //! # Crate Overview
 //! **`boa_gc`** is a mark-sweep garbage collector that implements a [`Trace`] and [`Finalize`] trait
 //! for garbage collected values.
+//!
+//! Build with `gc-stress` and set `BOA_GC_STRESS` to a positive allocation
+//! interval to alternate minor and full collections on each thread. For
+//! example, `BOA_GC_STRESS=128` collects before every 128th strong or ephemeron
+//! allocation. The process reads the setting when its first GC heap initializes.
 #![doc = include_str!("../ABOUT.md")]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/boa-dev/boa/main/assets/logo_black.svg",
@@ -19,6 +24,8 @@ extern crate self as boa_gc;
 
 mod cell;
 mod pointers;
+#[cfg(feature = "gc-stress")]
+mod stress;
 mod trace;
 
 pub(crate) mod internals;
@@ -50,6 +57,8 @@ thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
     config: GcConfig::default(),
     runtime: GcRuntimeData::default(),
+    #[cfg(feature = "gc-stress")]
+    stress: stress::Stress::from_env(),
     strongs: Vec::default(),
     old_strongs: Vec::default(),
     weaks: Vec::default(),
@@ -91,6 +100,8 @@ struct GcRuntimeData {
 struct BoaGc {
     config: GcConfig,
     runtime: GcRuntimeData,
+    #[cfg(feature = "gc-stress")]
+    stress: Option<stress::Stress>,
     /// Strong allocations made since the last collection.
     strongs: Vec<GcErasedPointer>,
     /// Survivors that stay marked between full collections.
@@ -243,6 +254,14 @@ impl Allocator {
     }
 
     fn manage_state(gc: &mut BoaGc) {
+        #[cfg(feature = "gc-stress")]
+        if let Some(stress) = &mut gc.stress {
+            if let Some(young_only) = stress.on_allocation() {
+                Collector::collect(gc, young_only);
+            }
+            return;
+        }
+
         if gc.runtime.bytes_allocated > gc.config.threshold {
             let young_only = gc.runtime.bytes_allocated <= gc.config.major_threshold;
             Collector::collect(gc, young_only);
