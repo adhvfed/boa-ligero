@@ -230,6 +230,15 @@ impl BytecodeEmitter {
         self.emit_set_accumulator(temporary);
     }
 
+    /// Check constructor completion and return at a single interpreter entry.
+    pub(crate) fn emit_checked_return(&mut self) {
+        #[cfg(not(feature = "trace"))]
+        self.transfers
+            .push((self.bytes.len(), transfers::CHECKED_RETURN));
+        self.emit_check_return();
+        self.emit_return();
+    }
+
     /// Get the location of the next opcode in the bytecode.
     pub(crate) fn next_opcode_location(&self) -> Address {
         Address::new(self.bytes.len() as u32)
@@ -675,6 +684,7 @@ macro_rules! generate_opcodes {
             handlers[transfers::TAKE_TO_ACCUMULATOR as usize] = transfers::take_register::<false>;
             handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
             handlers[apply_forward::ENTRY as usize] = apply_forward::enter;
+            handlers[transfers::CHECKED_RETURN as usize] = transfers::checked_return;
             handlers
         };
 

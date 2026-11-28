@@ -234,7 +234,8 @@ impl JumpRecord {
                     (false, false) => {
                         // TODO: We can omit checking for return, when constructing for functions,
                         // that cannot be constructed, like arrow functions.
-                        compiler.bytecode.emit_check_return();
+                        compiler.bytecode.emit_checked_return();
+                        return;
                     }
                     (false, true) => {}
                 }

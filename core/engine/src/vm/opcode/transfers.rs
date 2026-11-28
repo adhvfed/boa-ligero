@@ -1,6 +1,6 @@
 //! Interpreter handlers for compiler-proven final uses of temporaries.
 
-use std::ptr::NonNull;
+use std::{ops::ControlFlow, ptr::NonNull};
 
 use super::{Argument, Opcode, RegisterOperand};
 use crate::{Context, vm::CompletionRecord};
@@ -8,6 +8,7 @@ use crate::{Context, vm::CompletionRecord};
 pub(super) const TAKE_TO_STACK: Opcode = Opcode::Reserved15;
 pub(super) const TAKE_TO_ACCUMULATOR: Opcode = Opcode::Reserved16;
 pub(super) const POP_TO_ACCUMULATOR: Opcode = Opcode::Reserved17;
+pub(super) const CHECKED_RETURN: Opcode = Opcode::Reserved19;
 const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
 
 #[inline]
@@ -49,6 +50,35 @@ pub(super) unsafe fn pop_to_accumulator(
     let value = context.vm.stack.pop();
     context.vm.set_return_value(value);
     false
+}
+
+pub(super) unsafe fn checked_return(
+    context: &mut Context,
+    pc: u32,
+    _operands: NonNull<[u8]>,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if use_canonical(context) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
+    let frame = context.vm.frame();
+    if frame.construct() && !context.vm.return_value.is_object() {
+        let index = frame.this_index();
+        let receiver = &mut context.vm.stack.stack[index];
+        if !receiver.is_object() {
+            return Opcode::dispatch_canonical(context, pc, completion);
+        }
+        // The receiver's slot retires with the frame. Move it to the result.
+        context.vm.return_value = std::mem::take(receiver);
+    }
+
+    context.vm.frame_mut().pc = pc + 2;
+    if let ControlFlow::Break(record) = context.handle_return() {
+        *completion = Some(record);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +182,49 @@ mod tests {
             ),
             JsValue::from(js_string!("9||getter,true,4,5,getter,finally,finally")),
         );
+    }
+
+    #[test]
+    fn checked_return_preserves_constructor_results_and_derived_errors() {
+        let mut context = interpreter();
+        eval(
+            &mut context,
+            indoc! {r#"
+                function Base(result) {
+                    this.original = true;
+                    try { return result; } finally { this.finished = true; }
+                }
+                class Derived extends Base {
+                    constructor(mode) {
+                        if (mode === 0) return;
+                        if (mode === 1) return 1;
+                        if (mode === 2) return { independent: true };
+                        super();
+                    }
+                }
+                function inspect() {
+                    const primitive = new Base(3);
+                    const explicit = new Base({ explicit: true });
+                    const caught = [0, 1].map(mode => {
+                        try { new Derived(mode); } catch (error) { return error.name; }
+                    });
+                    return [primitive.original, primitive.finished, explicit.explicit,
+                        explicit.finished, new Derived(2).independent,
+                        new Derived(3).finished, ...caught].join(",");
+                }
+            "#},
+        );
+        let expected = js_string!("true,true,true,,true,true,ReferenceError,TypeError").into();
+        assert_eq!(eval(&mut context, "inspect()"), expected);
+        let base = eval(&mut context, "Base").as_object().expect("constructor");
+        let base = base.downcast_ref::<OrdinaryFunction>().expect("ordinary");
+        let bytes = &base.codeblock().bytecode;
+        assert!(InstructionIterator::new(bytes).any(|(pc, opcode, _)| {
+            opcode == Opcode::CheckReturn
+                && Opcode::decode(bytes.interpreter_bytes()[pc]) == CHECKED_RETURN
+        }));
+        drop(base);
+        context.set_instruction_budget(10_000);
+        assert_eq!(eval(&mut context, "inspect()"), expected);
     }
 }
