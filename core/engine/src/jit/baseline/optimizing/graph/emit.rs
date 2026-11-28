@@ -18,7 +18,7 @@ use super::super::super::{
 };
 use super::{
     super::{
-        self as runtime, Activation, Artifact, Entry, Function, SavedFrame, Tier,
+        self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, SavedFrame, Tier,
         Value as NativeValue,
     },
     Call, Equality, Operation, Selected, Step, equal, global, read, read_indexed, truthy, write,
@@ -844,6 +844,23 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(owns, root, &[], joined, &[bits.into(), none.into()]);
         self.builder.switch_to_block(root);
+        let kind = self.kind(bits);
+        let is_object =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let borrowed = self.builder.create_block();
+        let owned = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_object, borrowed, &[], owned, &[]);
+        self.builder.switch_to_block(borrowed);
+        let owner = self.borrow_object(bits, miss);
+        self.event(5);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), owner.into()]);
+        self.builder.switch_to_block(owned);
         let owner = self.helper(
             self.signatures.clone,
             runtime::clone_root as *const () as usize,
@@ -868,6 +885,38 @@ impl Emitter<'_, '_> {
             .jump(joined, &[found.bits.into(), found.owner.into()]);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
+    }
+
+    fn borrow_object(&mut self, bits: Value, miss: Block) -> Value {
+        let area = offset_of!(Activation, objects);
+        let length = (area + offset_of!(ObjectRoots, len)) as i32;
+        let index = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), self.activation, length);
+        let full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            index,
+            runtime::MAX_ROOTS as i64,
+        );
+        self.check(full, miss);
+        let offset = self
+            .builder
+            .ins()
+            .imul_imm(index, size_of::<JsValue>() as i64);
+        let slots = self.builder.ins().iadd_imm(
+            self.activation,
+            (area + offset_of!(ObjectRoots, slots)) as i64,
+        );
+        let owner = self.builder.ins().iadd(slots, offset);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), bits, owner, 0);
+        let count = self.builder.ins().iadd_imm(index, 1);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), count, self.activation, length);
+        owner
     }
 
     fn root_value(&mut self, owner: Value) -> Pair {

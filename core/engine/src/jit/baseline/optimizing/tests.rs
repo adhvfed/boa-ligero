@@ -94,7 +94,7 @@ fn native_roots_survive_a_store_and_collection_inside_an_optimized_call() {
         "#,
         "item-79,79,79,plain-79,79,plain-79,",
     );
-    assert!(stats.inlined > 0, "{stats:?}");
+    assert!(stats.inlined > 0 && stats.borrowed_objects > 0, "{stats:?}");
 }
 
 #[test]

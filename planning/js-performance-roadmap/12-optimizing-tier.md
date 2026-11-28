@@ -174,25 +174,28 @@ allocation.
 Boa's collector in `core/gc/src/lib.rs` discovers roots when a `Gc`'s
 reference count exceeds its computed heap-edge count. A raw pointer or a
 copy of a boxed word in a machine register contributes nothing to that
-count. At a safepoint, every live owning value must therefore have an
-owning `JsValue` or equivalent `Gc` outside the traced heap:
+count. At a safepoint, every live object must have an owning handle
+outside the traced heap or an entry in an active collector root area.
 
-- An unchanged input may borrow its owner in an entry frame or caller
-  activation that stays live for the whole borrow. A loaded pointer may
-  remain borrowed only while there is no call, collection or store that
-  can release its owner. Strings, symbols and BigInts are freed on their
-  final reference, even between safepoints. End a borrow before a possible
-  aliasing store by cloning from the actual slot into an owning activation
-  slot. The first slice pins owning loads when it reads them.
-- Before a call or allocation, spill live pointer and possibly-owning
-  boxed values to dedicated native activation slots. Publish ownership by
-  cloning each value with its established tag-specific Rust clone routine.
-  Never infer rooting from a raw stack word. Include values used only by
-  a deopt map, and function and environment handles. Deduplicate identical
-  SSA values within an activation. Keep these owners live throughout the
-  safepoint and nested calls. A helper receiving a borrowed argument may
-  use the caller's retained owner. A helper that produces a new owning
-  value returns it through an initialized owning result slot.
+- The VM entry call record owns its operands by stack index. The bridge
+  copies borrowed typed values into fixed native slots. At an exit, it
+  acquires owners for the whole frame chain before resizing the VM stack.
+  Cloning from a borrowed entry value uses the ordinary value clone.
+- Copy a directly loaded object into an activation slot and publish that
+  slot in the initialized prefix. The collector can reclaim an object
+  only during collection, so the slot still refers to a live object
+  after an aliasing store releases the heap owner. Register the area with
+  `boa_gc::with_roots` at every operation that may collect while those
+  slots remain in use. This includes the explicit GC poll in differential
+  tests and frame reconstruction. The collector traces registered areas
+  in minor and full collections and during the post-finalization mark.
+  The generated slot copy does not change the reference count.
+- Strings, symbols and BigInts are freed on their final reference, even
+  between safepoints. Clone from the actual property slot before a
+  possible aliasing store releases one of these values. Helpers that
+  produce owning values still return them through owned result slots.
+  Keep values used only by deopt maps live under the same rules as
+  other values. Embedded function and environment handles have owners.
 - Drop these slots with ordinary Rust destruction when their values die
   or when the activation returns, deopts or throws. Transfer or clone any
   result before releasing its owner. No heap write barrier is needed with
@@ -202,11 +205,11 @@ owning `JsValue` or equivalent `Gc` outside the traced heap:
   tracing and ephemeron marking as other roots. The collector does not
   run JavaScript while these roots are live.
 
-If cloning at call boundaries dominates the measurements, evaluate a
-`boa_gc` root-area API. The collector could enumerate explicitly registered
-activation slots as roots. Non-GC strings, symbols and BigInts would still
-need their own lifetime accounting. Measure inlining and the owning-slot
-protocol first so the cost and expected saving are known.
+The current activation uses a bounded append-only area. A lean call
+shares it with its caller. When the area fills, optimized code exits at
+the pending bytecode before publishing a new slot. Successful return
+clones the result before the activation ends. Tighter liveness can reuse
+slots once all users of a borrowed value, including exit maps, are dead.
 
 ## Tiering and OSR
 

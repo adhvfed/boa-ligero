@@ -24,6 +24,7 @@ extern crate self as boa_gc;
 
 mod cell;
 mod pointers;
+mod roots;
 #[cfg(feature = "gc-stress")]
 mod stress;
 mod trace;
@@ -43,6 +44,7 @@ pub use boa_macros::{Finalize, Trace};
 pub use cell::{GcRef, GcRefCell, GcRefMut};
 pub use internals::GcBox;
 pub use pointers::{Ephemeron, Gc, GcErased, WeakGc, WeakMap};
+pub use roots::with_roots;
 
 type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
@@ -414,6 +416,10 @@ impl Collector {
 
         // === Preliminary mark phase ===
         //
+        roots::enqueue(tracer);
+        // SAFETY: the active root areas contain live handles.
+        unsafe { tracer.trace_until_empty() };
+
         // 0. Get the naive list of possibly dead nodes.
         for node in old.iter().chain(strongs) {
             // SAFETY: node must be valid as this phase cannot drop any node.

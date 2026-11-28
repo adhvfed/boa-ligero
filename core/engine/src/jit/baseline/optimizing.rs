@@ -8,7 +8,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use boa_gc::Gc;
+use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use cranelift_jit::JITModule;
 use rustc_hash::FxHashMap;
 
@@ -65,8 +65,8 @@ impl Value {
         }
     }
 
-    /// A non-null owner must point to the original initialized value or to a
-    /// root slot. Null owners are emitted only for non-owning primitives.
+    /// A non-null owner points to an initialized value held live by its
+    /// owner or the activation. A null owner denotes a non-owning primitive.
     unsafe fn clone_value(self) -> JsValue {
         match unsafe { self.owner.as_ref() } {
             Some(owner) => owner.clone(),
@@ -75,10 +75,11 @@ impl Value {
     }
 }
 
-/// The native activation holds actual owners outside the traced heap. The
-/// backing array stays at a fixed address throughout the generated call chain.
+/// The native activation holds owned references and borrowed GC objects.
+/// Both backing arrays stay at fixed addresses throughout the call chain.
 struct Activation {
     roots: RootSlots,
+    objects: ObjectRoots,
     context: *mut Context,
     continuation: u32,
     max_depth: usize,
@@ -86,6 +87,41 @@ struct Activation {
     profile: *const Profile,
     #[cfg(test)]
     collect: bool,
+}
+
+/// Snapshots of object-valued slots. Generated code copies the object word
+/// into this area and publishes the initialized prefix. Only collection
+/// safepoints need to register the area with the collector.
+struct ObjectRoots {
+    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
+    len: Cell<usize>,
+}
+
+impl ObjectRoots {
+    const fn new() -> Self {
+        Self {
+            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
+            len: Cell::new(0),
+        }
+    }
+}
+
+impl Finalize for ObjectRoots {}
+
+// SAFETY: generated code publishes each slot after copying a live object
+// value. Slots are never dropped or mutated while the collector scans them.
+unsafe impl Trace for ObjectRoots {
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        for slot in &self.slots[..self.len.get()] {
+            let value = unsafe { (&*slot.get()).assume_init_ref() };
+            let object = value.as_object_borrowed().expect("borrowed object slot");
+            unsafe { Trace::trace(&*object, tracer) };
+        }
+    }
+
+    unsafe fn trace_non_roots(&self) {}
+
+    fn run_finalizer(&self) {}
 }
 
 #[repr(C)]
@@ -223,13 +259,15 @@ extern "C" fn restore(activation: *mut Activation, frame: *const SavedFrame) {
         frames.push(unsafe { Snapshot::capture(frame) });
         current = frame.parent;
     }
-    // All indexed VM inputs and heap values have owners before stack growth.
-    // SAFETY: the bridge lends its exclusive context until native return.
-    let ctx = unsafe { &mut *activation.context };
-    ctx.vm.frame_mut().pc = activation.continuation;
-    for (index, frame) in frames.into_iter().rev().enumerate() {
-        frame.restore(ctx, index == 0);
-    }
+    with_roots(&activation.objects, || {
+        // All indexed VM inputs and heap values have owners before stack growth.
+        // SAFETY: the bridge lends its exclusive context until native return.
+        let ctx = unsafe { &mut *activation.context };
+        ctx.vm.frame_mut().pc = activation.continuation;
+        for (index, frame) in frames.into_iter().rev().enumerate() {
+            frame.restore(ctx, index == 0);
+        }
+    });
 }
 
 impl Snapshot {
@@ -306,6 +344,7 @@ struct Profile {
     boundaries: Cell<u64>,
     native_boundaries: Cell<u64>,
     polymorphic: Cell<u64>,
+    borrowed_objects: Cell<u64>,
 }
 
 extern "C" fn profile_event(activation: *mut Activation, event: u8) {
@@ -316,6 +355,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         1 => &profile.direct,
         3 => &profile.inline_exits,
         4 => &profile.polymorphic,
+        5 => &profile.borrowed_objects,
         _ => unreachable!("optimizer profiling event"),
     };
     counter.set(counter.get().saturating_add(1));
@@ -340,8 +380,9 @@ extern "C" fn profile_boundary(activation: *mut Activation, callee: *const JsVal
 #[cfg(test)]
 extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
     // SAFETY: generated code lends the activation for this pure GC poll.
-    if unsafe { (*activation).collect } {
-        boa_gc::force_collect();
+    let activation = unsafe { &*activation };
+    if activation.collect {
+        with_roots(&activation.objects, boa_gc::force_collect);
     }
 }
 
@@ -420,6 +461,7 @@ impl Tier {
             stats.boundaries = profile.boundaries.get();
             stats.native_boundaries = profile.native_boundaries.get();
             stats.polymorphic = profile.polymorphic.get();
+            stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
     }
@@ -540,6 +582,7 @@ impl Tier {
             .saturating_add(EXIT_RESERVE);
         let mut activation = Activation {
             roots: RootSlots::new(),
+            objects: ObjectRoots::new(),
             context: ptr::null_mut(),
             continuation,
             max_depth,

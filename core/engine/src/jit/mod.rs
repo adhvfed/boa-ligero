@@ -367,6 +367,8 @@ pub struct OptimizingStats {
     pub native_boundaries: u64,
     /// Calls dispatched among multiple observed optimized targets in profile mode.
     pub polymorphic: u64,
+    /// Object slots copied into the collector root area in profile mode.
+    pub borrowed_objects: u64,
 }
 
 /// Source-free counters for backend-lifetime JIT resource admission.
