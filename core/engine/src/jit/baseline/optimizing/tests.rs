@@ -395,6 +395,42 @@ fn optimized_length_observes_array_updates_strings_and_getters() {
 }
 
 #[test]
+fn native_predicates_keep_number_and_reference_semantics() {
+    let stats = differential(
+        r#"
+        function score(a, b) { return (a ? 2 : 0) + (a === b ? 1 : 0); }
+        function drive(a, b) { try { return score(a, b); } finally {} }
+        let warm;
+        for (let i = 0; i < 80; ++i) warm = drive(1, 1);
+        const object = {};
+        [warm, drive(0, false), drive(true, true), drive(undefined, null),
+         drive(object, object), drive(object, {}), drive(NaN, NaN), drive(-0, 0),
+         drive('', ''), drive(0n, 0n)].join(',');
+        "#,
+        "3,0,3,0,3,2,0,1,1,1",
+    );
+    assert!(stats.entries > 60, "{stats:?}");
+}
+
+#[test]
+fn loose_word_equality_leaves_coercions_to_the_interpreter() {
+    let stats = differential(
+        r#"
+        function equal(a, b) { return a == b; }
+        function drive(a, b) { try { return equal(a, b); } finally {} }
+        let warm;
+        for (let i = 0; i < 80; ++i) warm = drive(2, 2);
+        let effects = 0;
+        const object = { valueOf() { ++effects; return 1; } };
+        [warm, drive(null, undefined), drive(object, object), drive(NaN, NaN),
+         drive(true, 1), drive(object, 1), effects].join(',');
+        "#,
+        "true,true,true,false,true,true,1",
+    );
+    assert!(stats.entries > 60 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn unsupported_branch_resumes_with_the_pending_input_and_prior_store() {
     let stats = differential(
         r#"

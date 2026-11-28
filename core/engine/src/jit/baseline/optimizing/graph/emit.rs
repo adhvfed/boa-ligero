@@ -1401,42 +1401,131 @@ impl Emitter<'_, '_> {
     }
 
     fn truth(&mut self, value: Pair) -> Value {
-        self.helper(
+        let kind = self.kind(value.bits);
+        let null = JsValue::null().jit_bits();
+        let object = JsValue::JIT_FIRST_POINTER_TAG;
+        let last = if cfg!(feature = "annex-b") {
+            null
+        } else {
+            object
+        };
+        let fast = self.kind_range(kind, JsValue::JIT_INT32_TAG, last);
+        let payload = self.builder.ins().ireduce(types::I32, value.bits);
+        let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, payload, 0);
+        let nonnull = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, kind, null as i64);
+        let mut truth = self.builder.ins().band(nonzero, nonnull);
+        if !cfg!(feature = "annex-b") {
+            let is_object = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, object as i64);
+            truth = self.builder.ins().bor(truth, is_object);
+        }
+        let fallback = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[truth.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let value = self.helper(
             self.signatures.truth,
             truthy as *const () as usize,
             &[value.bits, value.owner],
+        );
+        self.builder.ins().jump(joined, &[value.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
+    }
+
+    fn kind_range(&mut self, kind: Value, first: u64, last: u64) -> Value {
+        let offset = self.builder.ins().iadd_imm(kind, -(first as i64));
+        self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            offset,
+            (last - first) as i64,
         )
     }
 
     fn equality(&mut self, left: Pair, right: Pair, mode: Equality, miss: Block) -> Value {
-        if matches!(mode, Equality::Loose) && !cfg!(feature = "annex-b") {
-            let left_kind = self.kind(left.bits);
-            let right_kind = self.kind(right.bits);
-            let left_nullish = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                left_kind,
-                JsValue::null().jit_bits() as i64,
-            );
-            let right_nullish = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                right_kind,
-                JsValue::null().jit_bits() as i64,
-            );
-            let at_least_one = self.builder.ins().bor(left_nullish, right_nullish);
-            let both = self.builder.ins().band(left_nullish, right_nullish);
-            let compare = self.builder.create_block();
-            let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, types::I8);
+        if !matches!(mode, Equality::Loose) {
+            return self.word_equality(left, right, mode, miss);
+        }
+        let left_kind = self.kind(left.bits);
+        let right_kind = self.kind(right.bits);
+        let null_tag = JsValue::null().jit_bits() as i64;
+        let left_nullish = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, left_kind, null_tag);
+        let right_nullish = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, right_kind, null_tag);
+        let both_nullish = self.builder.ins().band(left_nullish, right_nullish);
+        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_kind, right_kind);
+        let word_kind = self.kind_range(
+            left_kind,
+            JsValue::JIT_INT32_TAG,
+            JsValue::JIT_FIRST_POINTER_TAG,
+        );
+        let mut fast = self.builder.ins().band(same_kind, word_kind);
+        if !cfg!(feature = "annex-b") {
+            let nullish = self.builder.ins().bor(left_nullish, right_nullish);
+            fast = self.builder.ins().bor(fast, nullish);
+        }
+        let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        let result = self.builder.ins().bor(same_word, both_nullish);
+        self.guarded_equality(left, right, mode, miss, fast, result)
+    }
+
+    fn word_equality(&mut self, left: Pair, right: Pair, mode: Equality, miss: Block) -> Value {
+        let left_kind = self.kind(left.bits);
+        let right_kind = self.kind(right.bits);
+        // Either boolean, nullish or object operand determines equality by
+        // its exact word. Numbers can use that test when both are int32.
+        let boolean = JsValue::from(false).jit_bits();
+        let object = JsValue::JIT_FIRST_POINTER_TAG;
+        let left_word = self.kind_range(left_kind, boolean, object);
+        let right_word = self.kind_range(right_kind, boolean, object);
+        let word = self.builder.ins().bor(left_word, right_word);
+        let left_int =
             self.builder
                 .ins()
-                .brif(at_least_one, joined, &[both.into()], compare, &[]);
-            self.builder.switch_to_block(compare);
-            let result = self.equality_helper(left, right, mode, miss);
-            self.builder.ins().jump(joined, &[result.into()]);
-            self.builder.switch_to_block(joined);
-            return self.builder.block_params(joined)[0];
-        }
-        self.equality_helper(left, right, mode, miss)
+                .icmp_imm(IntCC::Equal, left_kind, JsValue::JIT_INT32_TAG as i64);
+        let right_int =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, right_kind, JsValue::JIT_INT32_TAG as i64);
+        let both_int = self.builder.ins().band(left_int, right_int);
+        let fast = self.builder.ins().bor(word, both_int);
+        let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        self.guarded_equality(left, right, mode, miss, fast, result)
+    }
+
+    fn guarded_equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        miss: Block,
+        fast: Value,
+        result: Value,
+    ) -> Value {
+        let fallback = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[result.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let result = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[result.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
     }
 
     fn equality_helper(&mut self, left: Pair, right: Pair, mode: Equality, miss: Block) -> Value {
