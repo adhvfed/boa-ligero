@@ -183,6 +183,36 @@ fn compound_assignments_capture_the_old_value_and_reference() {
 }
 
 #[test]
+fn binary_initializers_leave_existing_locals_intact_on_error() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function results(start) {
+                var value = start + 1;
+                value = value + (value = 5);
+                var value = value * 2;
+                value = (value ^ 3);
+                return value;
+            }
+            function failed() {
+                var value = 7;
+                let other = 5;
+                try { value = Symbol() + 1; } catch {}
+                try { var value = 1n + 2; } catch {}
+                try { other = (other = 9) ^ Symbol(); } catch {}
+                return [value, other].join(",");
+            }
+            function captured(start) {
+                var value = start + 1;
+                const read = () => value;
+                return read();
+            }
+            [results(2), failed(), captured(2)].join("|");
+        "#},
+        js_str!("19|7,9|3"),
+    )]);
+}
+
+#[test]
 fn member_access_and_calls_capture_receivers_and_arguments_in_order() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

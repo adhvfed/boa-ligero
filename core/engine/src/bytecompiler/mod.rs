@@ -2542,6 +2542,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                     if let Some(expr) = variable.init() {
                         let binding = self.lexical_scope.get_identifier_reference(ident.clone());
                         let index = self.insert_binding(binding);
+                        // Arithmetic and bitwise lowering write the result after both operands.
+                        if let BindingKind::Local(Some(local)) = index
+                            && let Expression::Binary(binary) = expr.flatten()
+                            && matches!(binary.op(), BinaryOp::Arithmetic(_) | BinaryOp::Bitwise(_))
+                        {
+                            self.compile_expr(expr, &Register::persistent(local));
+                            continue;
+                        }
                         let value = self.register_allocator.alloc();
                         self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
                         self.compile_expr(expr, &value);
