@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, UnsafeCell},
+    collections::hash_map::Entry as HashEntry,
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
     rc::Rc,
@@ -815,8 +816,13 @@ impl Tier {
         stats
     }
 
-    fn observe(&mut self, caller: u64, pc: u32, key: Key) -> bool {
-        if let Some(target) = self.sites.get_mut(&(caller, pc)) {
+    fn observe(
+        sites: &mut FxHashMap<(u64, u32), Feedback>,
+        caller: u64,
+        pc: u32,
+        key: Key,
+    ) -> bool {
+        if let Some(target) = sites.get_mut(&(caller, pc)) {
             if let Feedback::Targets(keys) = target
                 && !keys.contains(&key)
             {
@@ -825,49 +831,49 @@ impl Tier {
                 }
                 *target = Feedback::Full;
             }
-        } else if self.sites.len() < MAX_SITES {
+        } else if sites.len() < MAX_SITES {
             let mut keys = ArrayVec::new();
             keys.push(key);
-            self.sites.insert((caller, pc), Feedback::Targets(keys));
+            sites.insert((caller, pc), Feedback::Targets(keys));
             return true;
         }
         false
     }
 
-    fn remember_function(&mut self, key: Key, value: &JsValue) {
-        if key.arguments > MAX_ARGUMENTS
-            || self.functions.contains_key(&key)
-            || self.functions.len() >= MAX_FUNCTIONS
-        {
-            return;
-        }
-        let Some(object) = value.as_object_borrowed() else {
-            return;
+    fn remember_function<'a>(
+        functions: &'a mut FxHashMap<Key, Option<Candidate>>,
+        stats: &mut OptimizingStats,
+        threshold: u32,
+        key: Key,
+        value: &JsValue,
+    ) -> Option<&'a mut Candidate> {
+        let full = functions.len() >= MAX_FUNCTIONS;
+        let entry = match functions.entry(key) {
+            HashEntry::Occupied(entry) => return entry.into_mut().as_mut(),
+            HashEntry::Vacant(entry) if !full && key.arguments <= MAX_ARGUMENTS => entry,
+            HashEntry::Vacant(_) => return None,
         };
-        let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
-            return;
-        };
-        if ordinary.compiled_codeblock().is_none() {
-            return;
-        }
+        let object = value.as_object_borrowed()?;
+        let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
+        ordinary.compiled_codeblock()?;
         let clock = CompileClock::start();
         let candidate = Function::new(key, value).map(|function| Candidate {
             function: Rc::new(function),
             calls: 0,
-            next_compile: self.threshold,
+            next_compile: threshold,
             versions: 0,
             dependency_refresh: false,
             loop_refresh: false,
             loop_attempted: false,
             artifact: None,
         });
-        self.record_compile_time(clock);
-        self.stats.inspected += 1;
+        Self::record_compile_time(stats, clock);
+        stats.inspected += 1;
         if let Some(candidate) = &candidate {
-            self.stats.eligible += 1;
-            self.stats.small += u64::from(candidate.function.plan.inlineable());
+            stats.eligible += 1;
+            stats.small += u64::from(candidate.function.plan.inlineable());
         }
-        self.functions.insert(key, candidate);
+        entry.insert(candidate).as_mut()
     }
 
     fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
@@ -875,10 +881,18 @@ impl Tier {
             function: exit.callee.jit_bits(),
             arguments: exit.arguments,
         };
-        if !self.observe(exit.code, exit.pc, key) {
+        if Self::remember_function(
+            &mut self.functions,
+            &mut self.stats,
+            self.threshold,
+            key,
+            &exit.callee,
+        )
+        .is_none()
+            || !Self::observe(&mut self.sites, exit.code, exit.pc, key)
+        {
             return;
         }
-        self.remember_function(key, &exit.callee);
         let Some(Some(target)) = self.functions.get(&key) else {
             return;
         };
@@ -933,9 +947,13 @@ impl Tier {
             function: value.jit_bits(),
             arguments: argc,
         };
-        self.observe(ctx.vm.frame().code_block().debug_id, pc, key);
-        self.remember_function(key, value);
-        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        let candidate = Self::remember_function(
+            &mut self.functions,
+            &mut self.stats,
+            self.threshold,
+            key,
+            value,
+        )?;
         let caller = ctx.vm.frame();
         if !candidate
             .function
@@ -943,6 +961,7 @@ impl Tier {
         {
             return None;
         }
+        Self::observe(&mut self.sites, caller.code_block().debug_id, pc, key);
         if candidate.function.plan.has_loop_count
             && !candidate.function.plan.materializes
             && self.hot_loops.contains(&candidate.function.code().debug_id)
@@ -978,14 +997,14 @@ impl Tier {
         // Account for the whole attempt once, including recursive dependencies.
         let clock = CompileClock::start();
         let artifact = self.compile_candidate(function, &mut ArrayVec::new(), from_loop);
-        self.record_compile_time(clock);
+        Self::record_compile_time(&mut self.stats, clock);
         artifact
     }
 
-    fn record_compile_time(&mut self, clock: CompileClock) {
+    fn record_compile_time(stats: &mut OptimizingStats, clock: CompileClock) {
         let (wall_ns, cpu_ns) = clock.finish();
-        self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(wall_ns);
-        self.stats.compile_cpu_ns = self.stats.compile_cpu_ns.saturating_add(cpu_ns);
+        stats.compile_time_ns = stats.compile_time_ns.saturating_add(wall_ns);
+        stats.compile_cpu_ns = stats.compile_cpu_ns.saturating_add(cpu_ns);
     }
 
     fn compile_candidate(
@@ -1114,8 +1133,13 @@ impl Tier {
             function: value.jit_bits(),
             arguments: argc,
         };
-        self.remember_function(key, value);
-        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        let candidate = Self::remember_function(
+            &mut self.functions,
+            &mut self.stats,
+            self.threshold,
+            key,
+            value,
+        )?;
         if !candidate.function.plan.has_loop_count
             || candidate.function.plan.materializes
             || !candidate
@@ -1329,7 +1353,22 @@ pub(in crate::jit) fn try_prepared_call(
     }
 }
 
+#[inline]
 pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Option<u64> {
+    if argc > MAX_ARGUMENTS
+        || !ctx
+            .vm
+            .stack
+            .calling_convention_get_function(argc)
+            .as_object_borrowed()
+            .is_some_and(|object| object.is::<OrdinaryFunction>())
+    {
+        return None;
+    }
+    try_ordinary_call(ctx, argc, pc, next)
+}
+
+fn try_ordinary_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Option<u64> {
     if ctx.requires_execution_checkpoints()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
     {
