@@ -343,23 +343,33 @@ impl InlineCache {
     }
 
     /// Load a cached property from its own or inherited storage slot.
-    #[inline]
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the own-slot guard and load in the opcode handler"
+    )]
     pub(crate) fn read_data(&self, object: &ErasedObject) -> Option<JsValue> {
         let shape = object.shape();
         self.with_entry(shape, |entry| {
-            let load = |owner: &ErasedObject| {
-                owner.properties().storage[entry.slot.index as usize].clone()
-            };
+            let index = entry.slot.index as usize;
+            if let Some(prototype_shape) = &entry.prototype_shape {
+                return Self::read_inherited_slot(shape, prototype_shape, index);
+            }
+            Some(object.properties().storage[index].clone())
+        })
+    }
 
-            let Some(prototype_shape) = &entry.prototype_shape else {
-                return Some(load(object));
-            };
-            shape.with_prototype(|prototype| {
-                let prototype = prototype?.borrow();
-                prototype_shape
-                    .points_to(prototype.shape())
-                    .then(|| load(&prototype))
-            })
+    #[inline(never)]
+    fn read_inherited_slot(
+        shape: &Shape,
+        prototype_shape: &WeakShape,
+        index: usize,
+    ) -> Option<JsValue> {
+        shape.with_prototype(|prototype| {
+            let prototype = prototype?.borrow();
+            prototype_shape
+                .points_to(prototype.shape())
+                .then(|| prototype.properties().storage[index].clone())
         })
     }
 
