@@ -2072,7 +2072,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             Expression::New(new) => {
                 self.call(Callable::New(new), CallResultDest::Discard);
             }
-            Expression::Assign(assign) if self.try_compile_discarded_named_assignment(assign) => {}
+            Expression::Assign(assign)
+                if self.try_compile_discarded_property_assignment(assign) => {}
             Expression::Update(update) => {
                 let tmp = self.register_allocator.alloc();
                 self.compile_update(update, &tmp, true);

@@ -15,7 +15,7 @@ use boa_ast::{
 };
 
 impl ByteCompiler<'_> {
-    pub(in crate::bytecompiler) fn try_compile_discarded_named_assignment(
+    pub(in crate::bytecompiler) fn try_compile_discarded_property_assignment(
         &mut self,
         assign: &Assign,
     ) -> bool {
@@ -25,17 +25,30 @@ impl ByteCompiler<'_> {
         let AssignTarget::Access(PropertyAccess::Simple(access)) = assign.lhs() else {
             return false;
         };
-        let PropertyAccessField::Const(name) = access.field() else {
-            return false;
-        };
-
         let rhs = assign.rhs();
         let mut compiler = self.position_guard(assign);
-        compiler.compile_expr_operand_before(access.target(), &[rhs], |compiler, base| {
-            compiler.compile_expr_operand(rhs, |compiler, value| {
-                compiler.emit_set_property_by_name_op(value, None, base, name.sym());
-            });
-        });
+        match access.field() {
+            PropertyAccessField::Const(name) => {
+                compiler.compile_expr_operand_before(access.target(), &[rhs], |compiler, base| {
+                    compiler.compile_expr_operand(rhs, |compiler, value| {
+                        compiler.emit_set_property_by_name_op(value, None, base, name.sym());
+                    });
+                });
+            }
+            PropertyAccessField::Expr(key) => {
+                compiler.compile_expr_operand_before(
+                    access.target(),
+                    &[key, rhs],
+                    |compiler, base| {
+                        compiler.compile_expr_operand_before(key, &[rhs], |compiler, key| {
+                            compiler.compile_expr_operand(rhs, |compiler, value| {
+                                compiler.emit_set_property_by_value_ic(value, key, base, base);
+                            });
+                        });
+                    },
+                );
+            }
+        }
         true
     }
 

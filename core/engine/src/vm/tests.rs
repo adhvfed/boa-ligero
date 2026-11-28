@@ -288,6 +288,56 @@ fn prefix_loop_comparisons_preserve_update_order_and_fallbacks() {
 }
 
 #[test]
+fn discarded_computed_assignments_capture_the_base_and_key() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function copy(base, value) {
+                let key = 0;
+                base[key++] = value;
+                return [base[0], key].join(",");
+            }
+            function rebindBase(base, replacement) {
+                const original = base;
+                base[(base = replacement, 0)] = 5;
+                return [original[0], base[0]].join(",");
+            }
+            function rebindKey(base) {
+                let key = 0;
+                base[key] = (key = 1, 6);
+                return [base[0], base[1], key].join(",");
+            }
+            function rejected(base, key, value) {
+                "use strict";
+                try {
+                    base[key] = value;
+                } catch (error) {
+                    return error instanceof TypeError;
+                }
+            }
+            function observeStore(base, key, effects) {
+                base[key] = (effects.push("rhs"), 7);
+            }
+            const effects = [];
+            const proxy = new Proxy({}, {
+                set(target, key, value) {
+                    effects.push(key + "=" + value);
+                    return Reflect.set(target, key, value);
+                }
+            });
+            const key = {
+                [Symbol.toPrimitive]() { effects.push("key"); return "slot"; },
+            };
+            observeStore(proxy, key, effects);
+            [
+                copy([0], 9), rebindBase([1], [2]), rebindKey([3, 4]),
+                rejected(Object.freeze([0]), 0, 1), effects.join(","),
+            ].join("|");
+        "#},
+        js_str!("9,1|5,2|6,4,1|true|rhs,key,slot=7"),
+    )]);
+}
+
+#[test]
 fn discarded_named_assignments_preserve_the_receiver_and_value() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"
