@@ -1,4 +1,4 @@
-use super::{BindingAccessOpcode, ToJsString};
+use super::{BindingAccessOpcode, BindingKind, ToJsString};
 use crate::{
     Context, JsNativeError, JsResult, SpannedSourceText,
     bytecompiler::{ByteCompiler, FunctionCompiler, FunctionSpec, NodeKind},
@@ -1029,6 +1029,12 @@ impl ByteCompiler<'_> {
         //    a. Perform ? IteratorBindingInitialization of formals with arguments iteratorRecord and undefined.
         // 26. Else,
         //    a. Perform ? IteratorBindingInitialization of formals with arguments iteratorRecord and env.
+        let mut reuse_argument_slots = !self.is_async()
+            && !generator
+            && !arguments_object_needed
+            && formals.is_simple()
+            && !formals.has_duplicates()
+            && self.next_opcode_location().as_u32() == 0;
         for (i, parameter) in formals.as_ref().iter().enumerate() {
             let value = self.register_allocator.alloc();
             if parameter.is_rest_param() {
@@ -1046,7 +1052,16 @@ impl ByteCompiler<'_> {
                         self.compile_expr(init, &value);
                         self.patch_jump(skip);
                     }
-                    self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+                    let binding = self.lexical_scope.get_identifier_reference(ident);
+                    let binding = self.insert_binding(binding);
+                    reuse_argument_slots &= value.index() == 1
+                        && matches!(binding, BindingKind::Local(Some(index))
+                            if index == i as u32 + CallFrame::FUNCTION_PROLOGUE);
+                    self.emit_binding_access(
+                        BindingAccessOpcode::PutLexicalValue,
+                        &binding,
+                        &value,
+                    );
                 }
                 Binding::Pattern(pattern) => {
                     if let Some(init) = parameter.variable().init() {
@@ -1058,6 +1073,9 @@ impl ByteCompiler<'_> {
                 }
             }
             self.register_allocator.dealloc(value);
+        }
+        if reuse_argument_slots {
+            self.argument_prologue_end = self.next_opcode_location().as_u32();
         }
 
         if generator {

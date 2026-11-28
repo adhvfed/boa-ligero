@@ -80,14 +80,16 @@ pub(crate) enum BindingReference {
 pub struct CallFrame {
     pub(crate) code_block: Gc<CodeBlock>,
     pub(crate) pc: u32,
-    /// The frame pointer, points to the start of this frame's data in the stack
-    /// (i.e., the `this` value position).
+    /// The start of this frame's data on the stack.
     pub(crate) fp: u32,
     pub(crate) argument_count: u32,
     pub(crate) env_fp: u32,
 
     /// The register pointer, points to the start of this frame's registers on the stack.
     pub(crate) rp: u32,
+
+    /// The receiver's offset from the frame pointer.
+    pub(crate) this_offset: u32,
 
     // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
     pub(crate) iterators: ThinVec<IteratorRecord>,
@@ -187,6 +189,7 @@ impl CallFrame {
             env_fp: 0,
             argument_count: 0,
             rp: 0,
+            this_offset: 0,
             iterators: ThinVec::new(),
             binding_stack: ThinVec::new(),
             disposable_resources: DisposableResourceStack::default(),
@@ -220,12 +223,12 @@ impl CallFrame {
 
     /// Returns the index of `this` in the stack.
     pub(crate) fn this_index(&self) -> usize {
-        self.fp as usize
+        self.fp as usize + self.this_offset as usize
     }
 
     /// Returns the index of the function in the stack.
     pub(crate) fn function_index(&self) -> usize {
-        self.fp as usize + 1
+        self.this_index() + 1
     }
 
     /// Returns the range of the arguments in the stack.

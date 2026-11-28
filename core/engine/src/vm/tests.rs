@@ -1165,6 +1165,87 @@ fn ordinary_call_frames_preserve_this_and_return_to_the_caller() {
 }
 
 #[test]
+#[cfg(not(feature = "trace"))]
+fn interpreter_reuses_slots_for_unobservable_simple_arguments() {
+    let context = &mut Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    context
+        .register_global_callable(
+            js_string!("usingArgumentSlots"),
+            0,
+            NativeFunction::from_copy_closure(|_, _, context| {
+                Ok((context.vm.frame().this_offset != 0).into())
+            }),
+        )
+        .expect("register frame probe");
+
+    let result = context
+        .eval(Source::from_bytes(indoc! {r#"
+            const receiver = {
+                marker: "receiver",
+                inspect(first, second) {
+                    return [usingArgumentSlots(), this.marker, first, second ?? "missing"].join(",");
+                },
+            };
+            function mapped(first) {
+                first = "changed";
+                return [usingArgumentSlots(), arguments[0], arguments.length].join(",");
+            }
+            function defaults(first = "default") {
+                return [usingArgumentSlots(), first].join(",");
+            }
+            function spread({ first }, ...rest) {
+                return [usingArgumentSlots(), first, ...rest].join(",");
+            }
+            function captured(first) {
+                const read = () => first;
+                return [usingArgumentSlots(), read()].join(",");
+            }
+            function dynamic(first) {
+                return [usingArgumentSlots(), eval("first")].join(",");
+            }
+            function duplicate(first, first) {
+                return [usingArgumentSlots(), first].join(",");
+            }
+            function Construct(first) {
+                this.result = [usingArgumentSlots(), first].join(",");
+            }
+            function raises(first) { throw first; }
+            let caught;
+            try { raises("throw"); } catch (error) { caught = error; }
+            [
+                receiver.inspect("left"),
+                receiver.inspect(...["left", "right", "extra"]),
+                mapped("initial", "extra"),
+                defaults(),
+                spread({ first: "object" }, "rest"),
+                captured("capture"),
+                dynamic("eval"),
+                duplicate("old", "duplicate"),
+                new Construct("construct").result,
+                caught,
+            ].join("|");
+        "#}))
+        .expect("evaluate simple and observable parameters");
+    assert_eq!(
+        result,
+        JsValue::from(js_str!(
+            "true,receiver,left,missing|true,receiver,left,right|false,changed,2|false,default|false,object,rest|false,capture|false,eval|false,duplicate|false,construct|throw"
+        ))
+    );
+
+    context.set_instruction_budget(10_000);
+    let metered = context
+        .eval(Source::from_bytes(r#"receiver.inspect("metered")"#))
+        .expect("evaluate with instruction accounting");
+    assert_eq!(
+        metered,
+        JsValue::from(js_str!("false,receiver,metered,missing"))
+    );
+}
+
+#[test]
 fn cross_context_function_call() {
     let context1 = &mut Context::default();
     let result = context1.eval(Source::from_bytes(indoc! {r"

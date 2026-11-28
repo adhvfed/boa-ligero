@@ -253,6 +253,10 @@ pub struct CodeBlock {
 
     pub(crate) parameter_length: u32,
 
+    /// Entry PC for frames with parameters initialized in the incoming argument slots.
+    /// Zero denotes a function that requires its bytecode prologue.
+    pub(crate) argument_prologue_end: u32,
+
     pub(crate) register_count: u32,
 
     /// `[[ThisMode]]`
@@ -371,6 +375,7 @@ impl CodeBlock {
             this_mode: ThisMode::Global,
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
+            argument_prologue_end: 0,
             handlers: ThinVec::default(),
             ic: Box::default(),
             pure_function_plan: OnceCell::new(),

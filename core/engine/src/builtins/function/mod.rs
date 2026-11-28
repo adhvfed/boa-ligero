@@ -1086,7 +1086,15 @@ pub(crate) fn prepare_function_call(
             .patch_last_native(native_source_info);
     }
 
-    context.vm.push_frame(frame);
+    if frame.code_block().argument_prologue_end != 0
+        && !cfg!(feature = "trace")
+        && !context.collects_jit_feedback()
+        && !context.requires_execution_checkpoints()
+    {
+        context.vm.push_frame_reusing_arguments(frame);
+    } else {
+        context.vm.push_frame(frame);
+    }
 
     let context = context.context();
 

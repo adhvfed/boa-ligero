@@ -555,6 +555,9 @@ pub struct ByteCompiler<'ctx> {
     /// Allocated lazily by the first `return` that passes through a `finally`.
     pending_return_slot: Option<u32>,
 
+    /// End of a parameter prologue whose local registers can use the incoming slots.
+    argument_prologue_end: u32,
+
     /// Used to handle exception throws that escape the async function types.
     ///
     /// Async functions and async generator functions, need to be closed and resolved.
@@ -695,6 +698,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             const_binding_cache: FxHashMap::default(),
             jump_info: Vec::new(),
             pending_return_slot: None,
+            argument_prologue_end: 0,
             async_handler: None,
             json_parse,
             variable_scope,
@@ -3197,6 +3201,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             register_count,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
+            argument_prologue_end: self.argument_prologue_end,
             mapped_arguments_binding_indices,
             bytecode: self.bytecode.into_bytecode(),
             constants: self.constants,

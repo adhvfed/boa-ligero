@@ -879,9 +879,6 @@ impl Vm {
     }
 
     pub(crate) fn push_frame(&mut self, mut frame: CallFrame) {
-        // Each function call starts with an implicit `undefined` return value.
-        self.return_value = JsValue::undefined();
-
         // NOTE: We need to check if we already pushed the registers,
         //       since generator-like functions push the same call
         //       frame with pre-built stack and registers (fp and rp already set).
@@ -895,6 +892,36 @@ impl Vm {
                 .stack
                 .resize_with(frame.rp as usize + register_count, JsValue::undefined);
         }
+
+        self.install_frame(frame);
+    }
+
+    /// Use the incoming argument slots as the local parameter registers.
+    pub(crate) fn push_frame_reusing_arguments(&mut self, mut frame: CallFrame) {
+        let stack = &mut self.stack.stack;
+        let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
+        let start = stack.len() - frame.argument_count as usize - header_size;
+        let register_count = frame.code_block.register_count as usize;
+        let parameter_count = frame.code_block.parameter_length as usize;
+
+        // These frames have no arguments object or rest parameter. The compiler
+        // places the parameter registers immediately after the two header slots.
+        stack.truncate(start + header_size + parameter_count);
+        stack.resize_with(start + register_count + header_size, JsValue::undefined);
+        let (registers, header) = stack[start..].split_at_mut(register_count);
+        registers[..header_size].swap_with_slice(header);
+
+        frame.fp = start as u32;
+        frame.rp = frame.fp;
+        frame.argument_count = frame.argument_count.min(frame.code_block.parameter_length);
+        frame.this_offset = frame.code_block.register_count;
+        frame.pc = frame.code_block.argument_prologue_end;
+        self.install_frame(frame);
+    }
+
+    fn install_frame(&mut self, mut frame: CallFrame) {
+        // Each function call starts with an implicit `undefined` return value.
+        self.return_value = JsValue::undefined();
 
         // Keep carrying the last active runnable in case the current callframe
         // yields.
