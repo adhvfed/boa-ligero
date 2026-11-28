@@ -243,6 +243,94 @@ fn updates_preserve_numeric_coercion_and_overflow() {
 }
 
 #[test]
+fn local_updates_preserve_the_numeric_result_and_abrupt_completion() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function postfix() {
+                let value = "2";
+                let big = { valueOf() { return 4n; } };
+                return [value++ + (value = 5), value, typeof big--, big].join(",");
+            }
+            function failedPrefix() {
+                let value = { valueOf() { throw 17; } };
+                const original = value;
+                try {
+                    const next = ++value;
+                } catch (error) {
+                    return error === 17 && value === original;
+                }
+            }
+            function failedDiscardedUpdate() {
+                let value = Symbol();
+                try {
+                    value--;
+                } catch (error) {
+                    return error instanceof TypeError && typeof value === "symbol";
+                }
+            }
+            [postfix(), failedPrefix(), failedDiscardedUpdate()].join("|");
+        "#},
+        js_str!("7,5,bigint,3|true|true"),
+    )]);
+}
+
+#[test]
+fn prefix_update_operands_survive_later_writes() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function calculate(start) {
+                var index = start;
+                const values = [10, 20, 30, 40];
+                return [
+                    values[++index],
+                    values[--index],
+                    ++index + (index = 4),
+                    index,
+                    --index < (index = 9),
+                    index,
+                ].join(",");
+            }
+            function captured(start) {
+                var index = start;
+                const observe = () => index;
+                const value = [10, 20, 30][++index];
+                return [value, observe()].join(",");
+            }
+            function updatesBase() {
+                var value = { 1: "original", valueOf() { return 0; } };
+                return [value[++value], value].join(",");
+            }
+            function laterWrite(start) {
+                var value = start;
+                if (++value < (value = 9)) return value;
+                return -1;
+            }
+            function immutable() {
+                const value = 2;
+                try {
+                    return [0][++value];
+                } catch (error) {
+                    return error instanceof TypeError;
+                }
+            }
+            function failedIndex() {
+                var value = Symbol();
+                try {
+                    return [0][++value];
+                } catch (error) {
+                    return error instanceof TypeError && typeof value === "symbol";
+                }
+            }
+            [
+                calculate(1), captured(1), updatesBase(), laterWrite(1),
+                immutable(), failedIndex(),
+            ].join("|");
+        "#},
+        js_str!("30,20,6,4,true,9|30,2|original,1|9|true|true"),
+    )]);
+}
+
+#[test]
 fn indexed_reads_capture_the_base_before_evaluating_the_key() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

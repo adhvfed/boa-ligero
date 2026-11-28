@@ -27,7 +27,7 @@ impl Inc {
             return Ok(());
         }
 
-        let value = context.vm.take_register(src.into());
+        let value = context.vm.get_register(src.into()).clone();
         let (numeric, value) = match value.to_numeric(context)? {
             Numeric::Number(number) => (JsValue::from(number), JsValue::from(number + 1f64)),
             Numeric::BigInt(bigint) => (

@@ -1,20 +1,55 @@
 use crate::bytecompiler::{
     Access, BindingAccessOpcode, BindingKind, ByteCompiler, Register, ToJsString,
 };
+use crate::vm::opcode::RegisterOperand;
 use boa_ast::{
     expression::{
         access::{PropertyAccess, PropertyAccessField},
-        operator::{Update, update::UpdateOp},
+        operator::{
+            Update,
+            update::{UpdateOp, UpdateTarget},
+        },
     },
     scope::BindingLocatorError,
 };
 
 impl ByteCompiler<'_> {
+    /// Use the updated local as the result of a prefix expression consumed immediately.
+    pub(in crate::bytecompiler) fn emit_local_prefix_update(
+        &mut self,
+        update: &Update,
+    ) -> Option<RegisterOperand> {
+        let increment = match update.op() {
+            UpdateOp::IncrementPre => true,
+            UpdateOp::DecrementPre => false,
+            _ => return None,
+        };
+        let UpdateTarget::Identifier(ident) = update.target() else {
+            return None;
+        };
+        let name = ident.to_js_string(self.interner());
+        let binding = self.lexical_scope.get_identifier_reference(name.clone());
+        let BindingKind::Local(Some(local)) = self.get_binding(&binding) else {
+            return None;
+        };
+        if self.lexical_scope.is_binding_mutable(&name) != Some(true) {
+            return None;
+        }
+        let register = local.into();
+        let mut compiler = self.position_guard(update);
+        if increment {
+            compiler.bytecode.emit_inc(register, register);
+        } else {
+            compiler.bytecode.emit_dec(register, register);
+        }
+        Some(register)
+    }
+
     pub(crate) fn compile_update(&mut self, update: &Update, dst: &Register, discard: bool) {
         let mut compiler = self.position_guard(update);
 
         #[cfg(feature = "annex-b")]
-        if let boa_ast::expression::operator::update::UpdateTarget::Call(call) = update.target() {
+        if let UpdateTarget::Call(call) = update.target() {
             compiler.compile_annex_b_invalid_call_target(call);
             return;
         }
@@ -44,18 +79,18 @@ impl ByteCompiler<'_> {
                 //   Inc(dst, local); Move(local, dst) → 2 ops
                 //
                 // Post-increment (i++):
-                //   Move(dst, local); Inc(local, local) → 2 ops
+                //   Move(dst, local); Inc(local, dst) → 2 ops
                 //
                 // Inc(local, local) works because Inc writes new to dst AFTER old to src,
                 // so when dst==src the new value wins.
                 //
                 // Skip for const bindings — they must fall through to emit ThrowMutateImmutable.
                 if is_lexical
+                    && let BindingKind::Local(Some(local_reg)) = &index
                     && compiler
                         .lexical_scope
                         .set_mutable_binding(name.clone())
                         .is_ok()
-                    && let BindingKind::Local(Some(local_reg)) = &index
                 {
                     let local_op = (*local_reg).into();
 
@@ -70,13 +105,12 @@ impl ByteCompiler<'_> {
                     }
 
                     if post {
-                        // Save old value to dst (post-increment returns old value).
+                        // The update leaves the coerced old value in its source.
                         compiler.bytecode.emit_move(dst.variable(), local_op);
-                        // Increment in-place.
                         if increment {
-                            compiler.bytecode.emit_inc(local_op, local_op);
+                            compiler.bytecode.emit_inc(local_op, dst.variable());
                         } else {
-                            compiler.bytecode.emit_dec(local_op, local_op);
+                            compiler.bytecode.emit_dec(local_op, dst.variable());
                         }
                     } else {
                         if increment {
