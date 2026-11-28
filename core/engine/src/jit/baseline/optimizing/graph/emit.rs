@@ -169,6 +169,8 @@ pub(in super::super) fn compile(
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
+        retry: Cell::new(false),
+        ir_work: work,
         misses: Cell::new(0),
         samples: Cell::new(0),
         sampled_exits: Cell::new(0),
