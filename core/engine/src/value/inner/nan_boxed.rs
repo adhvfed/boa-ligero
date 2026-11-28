@@ -150,7 +150,6 @@ mod bits {
     pub(super) const MASK_KIND: u64 = MASK_NAN | 0xF_0000_0000_0000;
 
     // The tag bits for the different kinds of values.
-    const TAG_INF: u64 = 0x0_0000_0000_0000;
     const TAG_NAN: u64 = 0x8_0000_0000_0000;
     const TAG_INT32: u64 = 0x9_0000_0000_0000;
     const TAG_BOOLEAN: u64 = 0xA_0000_0000_0000;
@@ -205,9 +204,9 @@ mod bits {
     /// Checks that a value is a valid float, not a tagged nan boxed value.
     #[inline(always)]
     pub(super) const fn is_float(value: u64) -> bool {
-        (value & MASK_NAN != MASK_NAN)
-            || (value & MASK_KIND) == (MASK_NAN | TAG_INF)
-            || (value & MASK_KIND) == (MASK_NAN | TAG_NAN)
+        // The sign does not affect the tag. All NaNs use the canonical tag,
+        // and the non-float tags follow it.
+        (value & MASK_KIND) <= (MASK_NAN | TAG_NAN)
     }
 
     /// Checks that a value is a negative zero (`-0`).
@@ -1027,6 +1026,8 @@ fn float() {
     assert_float(-0.0);
     assert_float(0.1 + 0.2);
     assert_float(-42.123);
+    assert_float(f64::MAX);
+    assert_float(f64::from_bits(1));
     assert_float(f64::INFINITY);
     assert_float(f64::NEG_INFINITY);
 
@@ -1042,6 +1043,9 @@ fn float() {
     assert_eq!(pos_zero.as_float64(), neg_zero.as_float64());
 
     let nan = NanBoxedValue::float64(f64::NAN);
+    assert_type!(nan is nan);
+
+    let nan = NanBoxedValue::float64(f64::from_bits(u64::MAX));
     assert_type!(nan is nan);
 }
 
