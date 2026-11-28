@@ -35,11 +35,14 @@ The baseline still covers cold paths and the rest of the function.
 
 Collect bounded feedback per bytecode site after promotion to baseline.
 Use the existing named IC to record receiver shapes and data-slot
-descriptors. Add a small observed-kind mask for numeric inputs and results,
-and ordinary callee identity plus arity for calls. Start with monomorphic
-sites and distinguish int32, double and other values. Stop sampling stable
-sites until a miss. Snapshot the feedback for compilation. Keep strong
-owners for embedded shape identities, or use generation-checked cells.
+descriptors. For an inherited data load, also check the immediate
+prototype holder's shape and read its current slot. Verify ordinary
+lookup and use the cache's rules for rejecting accessors, intermediate
+prototypes and dictionary receivers. Add a small observed-kind mask for
+numeric inputs and results, and ordinary callee identity plus arity for
+calls. Record up to four targets at a call site and distinguish int32,
+double and other values. Stop sampling stable sites until a miss.
+Snapshot the feedback for compilation.
 Use the feedback to choose guards, even at sites that have only observed a
 single kind. A successful guard establishes a fact for the graph.
 
@@ -62,31 +65,55 @@ storage pointers after any operation that can move the storage. A shared
 shape proves layout, and a unique shape or dictionary object takes the slow
 path. Keep shape facts across pure code. A store may invalidate a value
 fact on any alias, and a call invalidates mutable heap facts unless it has
-a proven narrower effect. Lower the resulting graph to Cranelift using
+a proven narrower effect. An allocation can collect and run Map and Set
+iterator finalizers, which change iterator data and invalidate facts about
+it. Lower the resulting graph to Cranelift using
 block parameters for joins. Let its register allocator spill SSA values to
 native stack slots.
 
 ## Checks and resuming the interpreter
 
 Before each potentially failing operation, record a compact frame map.
-The map names the next interpreter PC, each live register and operand
-stack value, the return value, the active function and realm, the
-environment chain and depth, and the receiver, arguments and frame flags.
-A value recipe is an SSA location, a constant, or a value held by a stable
-entry owner. A guard after an effect uses a map after that effect. For
-example, a failed value check following a store resumes after the store
-and before the operation that needed the checked value.
+The map names each live register, operand stack value and return value.
+It carries the callee, realm, active runnable, environment handles and
+`env_fp`, receiver, argument count and arguments, `THIS_VALUE_CACHED`,
+loop-iteration count, binding stack, iterators and disposable resources.
+Rebuild frames through ordinary call preparation and its shadow-stack
+push. Restore inherited active runnables, the coerced receiver and its
+cached flag, and mark `JIT_ENTRY_ATTEMPTED` and `JIT_OSR_CLOSED` before
+resuming the interpreter. The first slice admits ordinary nonlexical
+calls whose receiver is already normalized, and bytecode that cannot
+create binding-stack entries, iterators, disposable resources or local
+environments. It can reconstruct those empty components and a zero loop
+count from the function plan.
+
+A value recipe is an SSA location, a constant, an owning activation slot,
+or a VM frame and slot index. VM stack growth can move every slot. Resolve
+an indexed owner before rebuilding any frames and publish an owning copy
+in the activation if it must survive the boundary. An effectful operation
+ends at a bytecode boundary. A check on its result uses the next-PC map
+with the boxed result already in the destination. A guard before an
+effect uses the start PC of the bytecode that still has to run.
 
 On a failing edge, generated code spills the map's live values to a
 native stack area and passes the map ID and spill area to one Rust exit
 routine. That routine boxes all live values and acquires their ownership
-before dropping existing VM roots. It reuses the entry frame or rebuilds
-the omitted frames outermost first, restores the environments by handles,
-sets each saved caller PC to its call continuation, and sets the innermost
-PC to the failing bytecode. It then returns to the normal interpreter
-scheduler. A throwing runtime operation records its exception and uses the
-existing exception transfer from the materialized frame at the throwing
-PC. It must never execute the throwing operation a second time.
+before dropping existing VM roots. A lean call publishes a continuation
+record linked to its caller's record before entering machine code. On
+failure the innermost exit combines these records with its inlined frame
+maps. It rebuilds the whole chain outermost first, restores the environment
+handles and sets each caller's PC to the call continuation. The innermost
+PC is the start of the pending bytecode for a deopt. A runtime operation
+that has already thrown uses the post-fetch PC because `handle_error`
+selects a handler at `pc - 1`. This preserves the exception without
+executing the throwing operation twice.
+
+Machine callers propagate the exit status without accessing VM state or
+resuming generated execution. Materialization clones each owning value
+into the VM before the activation's usual destruction. A slot transferred
+by move must instead be cleared in the activation at transfer. One owner
+must be released exactly once. After the outermost machine call returns,
+the interpreter continues at the materialized PC.
 
 Count exits by guard and version using saturating counters. Start by
 retiring a version after eight misses and a miss rate over 1 in 16
@@ -104,21 +131,45 @@ receiver, a few typed arguments in machine registers, and a pointer to a
 native activation record. Pass extra arguments in a native argument area.
 Use a typed return value on success and an exit discriminator for deopt
 or throw. Guard the actual ordinary function and entry version before
-using this convention. Preserve JS call-depth limits, receiver semantics,
-the callee's realm and its environment. A miss uses the normal call path.
-Within this convention the usual VM register window is needed only for
-materialization. Legacy frame inspection or a runtime operation that needs
-VM frames materializes the active chain before it runs.
+using this convention. Select callees whose realm and `script_or_module`
+match the caller's. Check these when selecting or inlining a target, and
+at the bridge from a materialized VM caller. Decline cross-realm or
+cross-module calls at the call boundary. Runtime helpers that inspect
+`Context::realm`, intrinsics, the active script or module, or the active
+function need the actual callee frame even in a single realm. Treat every
+call to a native function and every VM-visible or allocating helper as a
+materialization boundary. Restore the active frame and its fetch or
+continuation PC before running the helper so that shadow-stack callers,
+errors and `Context::stack_trace()` see the same state as in the
+interpreter. Count these boundaries separately. Leaf Rust helpers on
+explicit values or metadata may run without VM frames when they cannot
+allocate on the managed heap, inspect the VM or run JavaScript.
+
+Each lean entry increments a logical depth counter against the remaining
+VM recursion limit and checks its stack address against the native stack
+limit with space reserved for the exit helper. Inlined calls count toward
+the same JS limit. Include the register and operand footprint of omitted
+frames in the value-stack check. At a limit, materialize the caller chain
+and let the ordinary call path throw its catchable RangeError. Bound native
+recursion independently. The first slice selects acyclic optimized body
+chains and can also check their maximum possible footprint at entry.
 
 Inline a small monomorphic ordinary callee by substituting its receiver
 and arguments into a copy of its SSA graph. Start with at most 24 callee
 bytecodes, two inlining levels, no recursive inlining and a total graph
 size cap. Guard function identity at the call, including when an inherited
-property supplied that value. Retain an inlined frame descriptor for the
+property supplied that value. A site with two to four targets can dispatch
+among the observed entries after validating the receiver shape or the
+resolved function identity. Richards' `this.task.run(packet)` has four
+targets, so measure coverage there as well as the number of hot callees
+that fit the inlining cap. Retain an inlined frame descriptor for the
 callee's code and actual environment. Keep the caller's continuation and
-all live caller values in its frame map. Calls that can expose their
-environment or stack remain on the ordinary path until that state can be
-recreated.
+all live caller values in its frame map. An embedded function, prototype
+holder, shape or code-block identity must have an owner or a generation
+check. Prefer weak owners where the artifact can check that they are live.
+Use bounded strong owners for the initial embedded call targets and
+release them with their backend. An address alone can match a later
+allocation.
 
 Boa's collector in `core/gc/src/lib.rs` discovers roots when a `Gc`'s
 reference count exceeds its computed heap-edge count. A raw pointer or a
@@ -127,9 +178,12 @@ count. At a safepoint, every live owning value must therefore have an
 owning `JsValue` or equivalent `Gc` outside the traced heap:
 
 - An unchanged input may borrow its owner in an entry frame or caller
-  activation that stays live for the whole borrow. A copy from an object
-  slot may remain borrowed only while there is no call, collection, or
-  write that can release that owner.
+  activation that stays live for the whole borrow. A loaded pointer may
+  remain borrowed only while there is no call, collection or store that
+  can release its owner. Strings, symbols and BigInts are freed on their
+  final reference, even between safepoints. End a borrow before a possible
+  aliasing store by cloning from the actual slot into an owning activation
+  slot. The first slice pins owning loads when it reads them.
 - Before a call or allocation, spill live pointer and possibly-owning
   boxed values to dedicated native activation slots. Publish ownership by
   cloning each value with its established tag-specific Rust clone routine.
@@ -144,12 +198,15 @@ owning `JsValue` or equivalent `Gc` outside the traced heap:
   result before releasing its owner. No heap write barrier is needed with
   the current nursery collector, which counts strong references from old
   objects as roots in a minor collection. Stores still clone or transfer
-  the new owner and drop the previous one.
+  the new owner and drop the previous one. Activation roots feed the same
+  tracing and ephemeron marking as other roots. The collector does not
+  run JavaScript while these roots are live.
 
-The first slice can keep a live VM entry frame and operate in a region
-without safepoints or heap writes. It can borrow from rooted inputs and
-unchanged slots, and materialize only at the boundary. This tests the
-representation and lowering before adding a new root lifetime protocol.
+If cloning at call boundaries dominates the measurements, evaluate a
+`boa_gc` root-area API. The collector could enumerate explicitly registered
+activation slots as roots. Non-GC strings, symbols and BigInts would still
+need their own lifetime accounting. Measure inlining and the owning-slot
+protocol first so the cost and expected saving are known.
 
 ## Tiering and OSR
 
@@ -167,8 +224,10 @@ those inputs before changing the frame. Then pass them to the same SSA
 loop header as the ordinary entry. A failed entry resumes the existing
 tier at that header. A failed check inside the loop uses its own PC and
 preserves loop charges. Backedge polls and ordinary call-depth checks
-continue to enforce execution limits. Delay optimized OSR in metered
-contexts until all charged operations have exact accounting.
+continue to enforce execution limits. Refuse every optimized entry,
+including prepared function entries and OSR, while execution checkpoints
+are required or the loop limit is finite. Metered entry needs exact
+accounting for charged operations.
 
 Charge decoded instructions, SSA nodes created (including inlined nodes),
 generated Cranelift IR instructions and retained code bytes against
@@ -185,6 +244,13 @@ Use `v8-suite.mjs --instructions` with matched builds. Check raw Boa counts
 and the V8 columns. Keep the prototype default-off. Run interpreter
 differential tests including failed checks, `cargo make run-ci`, and
 Test262 with JIT on, threshold 1 and JIT off at every milestone.
+For Calls, include exits from inlined frames after committed stores.
+Repeat the engine and Test262 runs with the optimizer forced on and
+`gc-stress` built in, using `BOA_GC_STRESS=1`. Report optimized entries,
+inlined and lean calls, misses, and the runtime boundaries that required
+frames. Count how many hot methods fit 24 bytecodes. Measure DeltaBlue
+separately since constructors and native `Function.prototype.call`
+transfer to the VM in this slice.
 
 | Milestone | Increment | Retired instruction target |
 |---|---|---|
