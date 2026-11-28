@@ -2117,6 +2117,10 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// expressions resolving to a local or const-cached register, this pushes from
     /// that register directly, avoiding a `Move` into a temporary.
     pub(crate) fn compile_expr_to_stack(&mut self, expr: &Expression) {
+        self.compile_stack_expression(expr, false);
+    }
+
+    fn compile_stack_expression(&mut self, expr: &Expression, call_operand: bool) {
         match expr {
             Expression::Call(call) => {
                 self.call(Callable::Call(call), CallResultDest::Stack);
@@ -2125,12 +2129,16 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.call(Callable::New(new), CallResultDest::Stack);
             }
             Expression::Parenthesized(parenthesized) => {
-                self.compile_expr_to_stack(parenthesized.expression());
+                self.compile_stack_expression(parenthesized.expression(), call_operand);
             }
             _ => {
                 self.compile_expr_operand(expr, |this, op| {
                     if this.register_allocator.is_temporary(op) {
-                        this.bytecode.emit_take_register_to_stack(op);
+                        if call_operand {
+                            this.bytecode.emit_take_call_operand(op);
+                        } else {
+                            this.bytecode.emit_take_register_to_stack(op);
+                        }
                     } else {
                         this.bytecode.emit_push_from_register(op);
                     }
@@ -3092,6 +3100,10 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::Call(call) => (call, CallKind::Call),
             Callable::New(new) => (new.call(), CallKind::New),
         };
+        let contains_spread = call
+            .args()
+            .iter()
+            .any(|arg| matches!(arg, Expression::Spread(_)));
 
         match call.function().flatten() {
             Expression::PropertyAccess(access) if kind == CallKind::Call => {
@@ -3135,11 +3147,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                         self.push_temporary(function);
                     } else {
                         self.push_from_register(&CallFrame::undefined_register());
-                        self.compile_expr_to_stack(expr);
+                        self.compile_stack_expression(
+                            expr,
+                            !contains_spread && kind == CallKind::Call,
+                        );
                     }
                 } else {
                     self.push_from_register(&CallFrame::undefined_register());
-                    self.compile_expr_to_stack(expr);
+                    self.compile_stack_expression(expr, !contains_spread);
                 }
             }
             expr => {
@@ -3151,11 +3166,6 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
 
         let mut compiler = self.position_guard(call);
-
-        let contains_spread = call
-            .args()
-            .iter()
-            .any(|arg| matches!(arg, Expression::Spread(_)));
 
         if contains_spread {
             let array = compiler.register_allocator.alloc();
@@ -3180,7 +3190,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             compiler.push_temporary(array);
         } else {
             for arg in call.args() {
-                compiler.compile_expr_to_stack(arg);
+                compiler.compile_stack_expression(arg, kind != CallKind::CallEval);
             }
         }
 

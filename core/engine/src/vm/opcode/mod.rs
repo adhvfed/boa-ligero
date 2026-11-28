@@ -33,6 +33,9 @@ mod args;
 mod apply_forward;
 
 #[cfg(not(feature = "trace"))]
+mod call_arguments;
+
+#[cfg(not(feature = "trace"))]
 mod register_blocks;
 #[cfg(all(feature = "jit", not(feature = "trace")))]
 pub(crate) use register_blocks::RegisterRun;
@@ -163,6 +166,8 @@ pub(crate) struct BytecodeEmitter {
     bytes: Vec<u8>,
     #[cfg(not(feature = "trace"))]
     transfers: ThinVec<(usize, Opcode)>,
+    #[cfg(not(feature = "trace"))]
+    last_argument_producer: Option<(usize, usize, Opcode)>,
 }
 
 impl BytecodeEmitter {
@@ -172,6 +177,8 @@ impl BytecodeEmitter {
             bytes: Vec::new(),
             #[cfg(not(feature = "trace"))]
             transfers: ThinVec::new(),
+            #[cfg(not(feature = "trace"))]
+            last_argument_producer: None,
         }
     }
 
@@ -211,6 +218,18 @@ impl BytecodeEmitter {
         self.transfers
             .push((self.bytes.len(), transfers::TAKE_TO_STACK));
         self.emit_push_from_register(src);
+    }
+
+    /// Append a call operand directly when its producer writes the final temporary.
+    pub(crate) fn emit_take_call_operand(&mut self, src: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        if let Some((start, end, marker)) = self.last_argument_producer
+            && end == self.bytes.len()
+            && u32::from(RegisterOperand::decode(&self.bytes, start + 1).0) == u32::from(src)
+        {
+            self.transfers.push((start, marker));
+        }
+        self.emit_take_register_to_stack(src);
     }
 
     /// Transfer a temporary to the return accumulator at its final use.
@@ -647,11 +666,17 @@ macro_rules! generate_opcodes {
                 pastey::paste! {
                     #[allow(unused)]
                     pub(crate) fn [<emit_ $Variant:snake>](&mut self $( $(, $FieldName: $FieldType)* )? ) {
+                        #[cfg(not(feature = "trace"))]
+                        let start = self.bytes.len();
                         encode_instruction(
                             Opcode::$Variant,
                             ($($($FieldName),*)?),
                             &mut self.bytes,
                         );
+                        #[cfg(not(feature = "trace"))]
+                        if let Some(marker) = call_arguments::marker_for(Opcode::$Variant) {
+                            self.last_argument_producer = Some((start, self.bytes.len(), marker));
+                        }
                     }
                 }
             )*
@@ -685,6 +710,9 @@ macro_rules! generate_opcodes {
             handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
             handlers[apply_forward::ENTRY as usize] = apply_forward::enter;
             handlers[transfers::CHECKED_RETURN as usize] = transfers::checked_return;
+            handlers[call_arguments::GLOBAL as usize] = call_arguments::global;
+            handlers[call_arguments::NAMED as usize] = call_arguments::named;
+            handlers[call_arguments::ZERO as usize] = call_arguments::zero;
             handlers
         };
 

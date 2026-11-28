@@ -124,7 +124,7 @@ impl GetNameGlobal {
     }
 
     #[inline(always)]
-    fn read_cached_global(ic_index: IndexOperand, context: &Context) -> Option<JsValue> {
+    pub(crate) fn read_cached_global(ic_index: IndexOperand, context: &Context) -> Option<JsValue> {
         let object = context.realm().global_object();
         let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
         if !object.uses_ordinary_property_reads() {
