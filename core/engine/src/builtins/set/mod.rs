@@ -23,7 +23,7 @@ use crate::{
     Context, JsArgs, JsResult, JsString, JsValue,
     builtins::{
         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
-        canonicalize_keyed_collection_key, set::ordered_set::SetLock,
+        canonicalize_keyed_collection_key,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
@@ -440,7 +440,7 @@ impl Set {
             ));
         };
 
-        let _lock = SetLock::new(&obj);
+        let _lock = obj.borrow_mut().data_mut().lock();
 
         // 4. Let entries be S.[[SetData]].
         // 5. Let numEntries be the number of elements in entries.
@@ -494,7 +494,7 @@ impl Set {
                     TypeError: "method `Set.prototype.forEach` called on incompatible receiver"
                 )
             })?;
-        let _lock = SetLock::new(&set);
+        let _lock = set.borrow_mut().data_mut().lock();
 
         let mut index = 0;
         loop {

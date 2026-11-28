@@ -20,20 +20,22 @@ use crate::{
     symbol::JsSymbol,
 };
 use boa_gc::{Finalize, Trace};
+use std::rc::Rc;
 
-#[derive(Debug, Trace)]
-struct SetIteratorLock(JsObject<OrderedSet>);
-
-impl SetIteratorLock {
-    fn new(js_object: JsObject<OrderedSet>) -> Self {
-        js_object.borrow_mut().data_mut().lock();
-        Self(js_object)
-    }
+#[derive(Debug, Finalize, Trace)]
+// SAFETY: The object handle and iteration token manage their own drops.
+#[boa_gc(unsafe_no_drop)]
+struct SetIteratorLock {
+    set: JsObject<OrderedSet>,
+    // The token has no GC handles.
+    #[unsafe_ignore_trace]
+    _lock: Rc<()>,
 }
 
-impl Finalize for SetIteratorLock {
-    fn finalize(&self) {
-        self.0.borrow_mut().data_mut().unlock();
+impl SetIteratorLock {
+    fn new(set: JsObject<OrderedSet>) -> Self {
+        let lock = set.borrow_mut().data_mut().lock();
+        Self { set, _lock: lock }
     }
 }
 
@@ -114,7 +116,7 @@ impl SetIterator {
 
         if let Some(obj) = set_iterator.iterated_set.take() {
             let e = {
-                let mut entries = obj.0.borrow_mut();
+                let mut entries = obj.set.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();
                 loop {

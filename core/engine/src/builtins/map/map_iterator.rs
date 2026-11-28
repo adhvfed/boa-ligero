@@ -20,20 +20,22 @@ use crate::{
     symbol::JsSymbol,
 };
 use boa_gc::{Finalize, Trace};
+use std::rc::Rc;
 
-#[derive(Debug, Trace)]
-struct MapIteratorLock(JsObject<OrderedMap<JsValue>>);
-
-impl MapIteratorLock {
-    fn new(js_object: JsObject<OrderedMap<JsValue>>) -> Self {
-        js_object.borrow_mut().data_mut().lock();
-        Self(js_object)
-    }
+#[derive(Debug, Finalize, Trace)]
+// SAFETY: The object handle and iteration token manage their own drops.
+#[boa_gc(unsafe_no_drop)]
+struct MapIteratorLock {
+    map: JsObject<OrderedMap<JsValue>>,
+    // The token has no GC handles.
+    #[unsafe_ignore_trace]
+    _lock: Rc<()>,
 }
 
-impl Finalize for MapIteratorLock {
-    fn finalize(&self) {
-        self.0.borrow_mut().data_mut().unlock();
+impl MapIteratorLock {
+    fn new(map: JsObject<OrderedMap<JsValue>>) -> Self {
+        let lock = map.borrow_mut().data_mut().lock();
+        Self { map, _lock: lock }
     }
 }
 
@@ -115,7 +117,7 @@ impl MapIterator {
 
         if let Some(obj) = map_iterator.iterated_map.take() {
             let e = {
-                let mut entries = obj.0.borrow_mut();
+                let mut entries = obj.map.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();
                 loop {

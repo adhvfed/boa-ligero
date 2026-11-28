@@ -3,6 +3,33 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn iterator_collection_while_borrowed() {
+    use super::{MapIterator, OrderedMap};
+    use crate::{Context, JsObject, property::PropertyNameKind};
+
+    let mut context = Context::default();
+    let map = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        None,
+        OrderedMap::new(),
+    );
+    map.borrow_mut().data_mut().insert(1.into(), 1.into());
+    let iterator =
+        MapIterator::create_map_iterator(map.clone(), PropertyNameKind::Key, &mut context);
+    drop(iterator);
+
+    let mut map_ref = map.borrow_mut();
+    let entries = map_ref.data_mut();
+    assert_eq!(entries.remove(&1.into()), Some(1.into()));
+    assert_eq!(entries.full_len(), 1);
+    boa_gc::force_collect();
+
+    assert_eq!(entries.insert(2.into(), 2.into()), None);
+    assert_eq!(entries.full_len(), 1);
+    assert_eq!(entries.get_index(0), Some((&2.into(), &2.into())));
+}
+
+#[test]
 fn construct() {
     run_test_actions([
         TestAction::assert_eq("(new Map()).size", 0),
