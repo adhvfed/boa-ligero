@@ -220,6 +220,40 @@ fn fixed_slots_recheck_unique_prototypes_and_global_properties() {
 }
 
 #[test]
+fn optimized_stores_preserve_references_and_recheck_descriptors() {
+    let stats = differential(
+        r#"
+        'use strict';
+        function replace(o, value) {
+            const previous = o.field;
+            o.field = value;
+            return previous;
+        }
+        function drive(o, value) { try { return replace(o, value); } finally {} }
+        const object = { field: 1 };
+        for (let i = 0; i < 80; ++i) drive(object, i);
+        drive(object, { id: 42 });
+        const owned = drive(object, { id: 23 });
+        let calls = 0;
+        Object.defineProperty(object, 'field', {
+            get() { return 5; },
+            set(value) { calls += value; },
+            configurable: true
+        });
+        const accessorValue = drive(object, 6);
+        Object.defineProperty(object, 'field', {
+            value: 7, writable: false, configurable: true
+        });
+        let error;
+        try { drive(object, 8); } catch (e) { error = e.name; }
+        [owned.id, accessorValue, calls, error, object.field].join(',');
+        "#,
+        "42,5,6,TypeError,7",
+    );
+    assert!(stats.own_writes > 0 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn calls_guard_four_inherited_methods_and_a_replacement() {
     let stats = differential(
         r#"

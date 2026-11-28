@@ -17,7 +17,7 @@ use crate::{
 
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
-    property::{ReadReceiver, fixed_named_slot, inherited_slot, is_owning},
+    property::{ReadReceiver, fixed_named_slot, inherited_slot, is_owning, writable_own_slot},
 };
 use super::{
     super::{
@@ -25,7 +25,7 @@ use super::{
         Value as NativeValue,
     },
     Call, Equality, Operation, Selected, Step, equal, global, read, read_indexed, truthy, write,
-    write_indexed,
+    write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 10_240;
@@ -160,6 +160,7 @@ struct Signatures {
     clone: SigRef,
     read: SigRef,
     write: SigRef,
+    write_slot: SigRef,
     global: SigRef,
     read_indexed: SigRef,
     write_indexed: SigRef,
@@ -183,6 +184,7 @@ impl Signatures {
             clone: signature(&[WORD; 2], Some(WORD)),
             read: signature(&[WORD; 4], Some(WORD)),
             write: signature(&[WORD; 5], Some(types::I8)),
+            write_slot: signature(&[WORD; 3], None),
             global: signature(&[WORD; 4], Some(WORD)),
             read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
@@ -531,14 +533,7 @@ impl Emitter<'_, '_> {
             S::Store(target, src, index) => {
                 let target = reg(target).get(self.builder);
                 let src = reg(src).get(self.builder);
-                let function = self.word(Rc::as_ptr(frame.function) as usize);
-                let index = self.word(index);
-                let wrote = self.helper(
-                    self.signatures.write,
-                    write as *const () as usize,
-                    &[function, index, target.owner, src.bits, src.owner],
-                );
-                self.require_nonzero(wrote, miss);
+                self.store(frame.function, index, target, src, miss);
             }
             S::LoadIndexed(dst, object, index) => {
                 let object = reg(object).get(self.builder);
@@ -998,6 +993,55 @@ impl Emitter<'_, '_> {
             .jump(joined, &[found.bits.into(), found.owner.into()]);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
+    }
+
+    fn store(
+        &mut self,
+        function: &Rc<Function>,
+        index: usize,
+        target: Pair,
+        src: Pair,
+        miss: Block,
+    ) {
+        let fallback = self.builder.create_block();
+        let done = self.builder.create_block();
+        let cache = function.code().ic[index].native_own_slot();
+        let slot = writable_own_slot(self.builder, fallback, target.bits, &cache);
+        self.dependencies.caches.push(cache);
+        self.event(9);
+        let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
+        let replace = self.builder.create_block();
+        self.builder.ins().brif(changed, replace, &[], done, &[]);
+        self.builder.switch_to_block(replace);
+        let combined = self.builder.ins().bor(src.bits, previous);
+        let may_own = is_owning(self.builder, combined);
+        let owned = self.builder.create_block();
+        let primitive = self.builder.create_block();
+        self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
+        self.builder.switch_to_block(primitive);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(owned);
+        self.invoke(
+            self.signatures.write_slot,
+            write_slot as *const () as usize,
+            &[slot, src.bits, src.owner],
+        );
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(fallback);
+        let function = self.word(Rc::as_ptr(function) as usize);
+        let index = self.word(index);
+        let wrote = self.helper(
+            self.signatures.write,
+            write as *const () as usize,
+            &[function, index, target.owner, src.bits, src.owner],
+        );
+        self.require_nonzero(wrote, miss);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
     }
 
     fn load_global(

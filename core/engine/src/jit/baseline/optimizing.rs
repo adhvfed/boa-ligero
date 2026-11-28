@@ -392,6 +392,7 @@ struct Profile {
     inherited_loads: Cell<u64>,
     shape_dispatches: Cell<u64>,
     global_loads: Cell<u64>,
+    own_writes: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -403,10 +404,11 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         1 => &profile.direct,
         3 => &profile.inline_exits,
         4 => &profile.polymorphic,
+        5 => &profile.borrowed_objects,
         6 => &profile.inherited_loads,
         7 => &profile.shape_dispatches,
         8 => &profile.global_loads,
-        5 => &profile.borrowed_objects,
+        9 => &profile.own_writes,
         _ => unreachable!("optimizer profiling event"),
     };
     counter.set(counter.get().saturating_add(1));
@@ -515,6 +517,7 @@ impl Tier {
             stats.inherited_loads = profile.inherited_loads.get();
             stats.shape_dispatches = profile.shape_dispatches.get();
             stats.global_loads = profile.global_loads.get();
+            stats.own_writes = profile.own_writes.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats

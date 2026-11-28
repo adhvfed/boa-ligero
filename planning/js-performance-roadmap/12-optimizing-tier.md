@@ -60,10 +60,13 @@ SSA value, and box at a boundary that requires a `JsValue`.
 
 A slot load proves ordinary object behavior and an initialized slot of a
 guarded shape. An own-slot store also proves writability and preserves the
-existing `JsValue` ownership rules. Start with non-owning stores. Reload
-storage pointers after any operation that can move the storage. A shared
-shape proves layout, and a unique shape or dictionary object takes the slow
-path. Keep shape facts across pure code. A store may invalidate a value
+existing `JsValue` ownership rules. A generated store can write a primitive
+word directly. If either value owns a reference, use the typed source and
+update ownership in Rust. Reload storage pointers after any operation that
+can move the storage. A shared shape proves layout. A fixed holder such as
+the immediate prototype or realm global object can also use a unique shape
+if the guard checks its layout revision. Other unique receivers use the
+cache helper. Keep shape facts across pure code. A store may invalidate a value
 fact on any alias, and a call invalidates mutable heap facts unless it has
 a proven narrower effect. An allocation can collect and run Map and Set
 iterator finalizers, which change iterator data and invalidate facts about

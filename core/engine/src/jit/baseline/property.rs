@@ -14,8 +14,8 @@ use crate::{
     object::{
         ErasedObject, ObjectStorage, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ordinary_define_own_property, ordinary_get_own_property,
-            ordinary_get_prototype_of, ordinary_set,
+            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_define_own_property,
+            ordinary_get_own_property, ordinary_get_prototype_of, ordinary_set,
         },
         shape::Shape,
     },
@@ -215,6 +215,27 @@ impl ReadReceiver {
         let index = emitter.initialized_index(cached, self.length);
         emitter.data_slot(self.data, index)
     }
+}
+
+pub(super) fn writable_own_slot(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    boxed: Value,
+    cache: &NativeOwnCache,
+) -> Value {
+    let mut emitter = Emitter { builder, miss };
+    let object = emitter.shared_object(boxed);
+    let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+    emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
+    let (cached, expected) = emitter.cached_shape(cache);
+    let actual = emitter.shape_identity(object);
+    emitter.require_shape(actual, expected);
+    let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
+    emitter.require(writable, 1);
+    let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
+    let index = emitter.initialized_index(cached, length);
+    let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
+    emitter.data_slot(data, index)
 }
 
 /// Load the current storage only after checking the prototype layout.

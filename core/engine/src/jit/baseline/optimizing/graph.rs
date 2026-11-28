@@ -614,6 +614,15 @@ extern "C" fn write(
     1
 }
 
+extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {
+    // SAFETY: the guards verified an ordinary unborrowed data slot. Clone
+    // its source before replacing it, using the typed owner for pointers.
+    unsafe {
+        let value = Value { bits, owner }.clone_value();
+        (&mut *slot).overwrite(value);
+    }
+}
+
 extern "C" fn global(
     activation: *mut Activation,
     function: *const Function,

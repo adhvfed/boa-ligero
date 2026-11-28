@@ -373,6 +373,8 @@ pub struct OptimizingStats {
     pub shape_dispatches: u64,
     /// Global object loads that read a guarded slot in profile mode.
     pub global_loads: u64,
+    /// Guarded direct stores into writable own data slots.
+    pub own_writes: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
 }
