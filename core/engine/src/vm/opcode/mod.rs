@@ -35,6 +35,9 @@ mod register_blocks;
 #[cfg(not(feature = "trace"))]
 mod short_methods;
 
+#[cfg(not(feature = "trace"))]
+mod transfers;
+
 // Operation modules
 mod arguments;
 mod r#await;
@@ -150,12 +153,18 @@ pub(crate) trait Operation {
 #[derive(Debug)]
 pub(crate) struct BytecodeEmitter {
     bytes: Vec<u8>,
+    #[cfg(not(feature = "trace"))]
+    transfers: ThinVec<(usize, Opcode)>,
 }
 
 impl BytecodeEmitter {
     /// Create a new [`BytecodeEmitter`] instance.
     pub(crate) fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            #[cfg(not(feature = "trace"))]
+            transfers: ThinVec::new(),
+        }
     }
 
     /// Convert the [`BytecodeEmitter`] into a [`Bytecode`] instance.
@@ -164,15 +173,53 @@ impl BytecodeEmitter {
         let canonical: Rc<[u8]> = self.bytes.into();
         #[cfg(feature = "trace")]
         let canonical = self.bytes.into_boxed_slice();
+
+        #[cfg(not(feature = "trace"))]
+        let transfer_image = (!self.transfers.is_empty()).then(|| {
+            let mut bytes: Box<[u8]> = canonical.as_ref().into();
+            for (pc, opcode) in self.transfers {
+                bytes[pc] = opcode.encode();
+            }
+            Rc::<[u8]>::from(bytes)
+        });
         Bytecode {
             #[cfg(not(feature = "trace"))]
-            interpreter_bytes: Cell::new(NonNull::from(canonical.as_ref())),
+            interpreter_bytes: Cell::new(NonNull::from(
+                transfer_image.as_deref().unwrap_or(&canonical),
+            )),
+            #[cfg(not(feature = "trace"))]
+            transfer_image,
             canonical,
             #[cfg(not(feature = "trace"))]
             register_blocks: OnceCell::new(),
             #[cfg(not(feature = "trace"))]
             short_method: OnceCell::new(),
         }
+    }
+
+    /// Transfer a temporary to the stack at its final use.
+    pub(crate) fn emit_take_register_to_stack(&mut self, src: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        self.transfers
+            .push((self.bytes.len(), transfers::TAKE_TO_STACK));
+        self.emit_push_from_register(src);
+    }
+
+    /// Transfer a temporary to the return accumulator at its final use.
+    pub(crate) fn emit_take_register_to_accumulator(&mut self, src: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        self.transfers
+            .push((self.bytes.len(), transfers::TAKE_TO_ACCUMULATOR));
+        self.emit_set_accumulator(src);
+    }
+
+    /// Return an operand-stack value through the accumulator.
+    pub(crate) fn emit_pop_to_accumulator(&mut self, temporary: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        self.transfers
+            .push((self.bytes.len(), transfers::POP_TO_ACCUMULATOR));
+        self.emit_pop_into_register(temporary);
+        self.emit_set_accumulator(temporary);
     }
 
     /// Get the location of the next opcode in the bytecode.
@@ -216,6 +263,8 @@ pub(crate) struct Bytecode {
     #[cfg(not(feature = "trace"))]
     interpreter_bytes: Cell<NonNull<[u8]>>,
     #[cfg(not(feature = "trace"))]
+    transfer_image: Option<Rc<[u8]>>,
+    #[cfg(not(feature = "trace"))]
     register_blocks: OnceCell<Option<Box<register_blocks::RegisterBlocks>>>,
     #[cfg(not(feature = "trace"))]
     short_method: OnceCell<Option<Box<short_methods::ShortMethod>>>,
@@ -240,7 +289,14 @@ impl Bytecode {
             assert!(self.register_blocks.get().is_none());
             let bytes = Rc::get_mut(&mut self.canonical).expect("the compiler owns this bytecode");
             bytes[pc] = opcode.encode();
-            self.interpreter_bytes.set(NonNull::from(&*bytes));
+            let active = if let Some(image) = self.transfer_image.as_mut() {
+                let image = Rc::get_mut(image).expect("the compiler owns the interpreter image");
+                image[pc] = opcode.encode();
+                image
+            } else {
+                bytes
+            };
+            self.interpreter_bytes.set(NonNull::from(&*active));
         }
         #[cfg(feature = "trace")]
         {
@@ -264,7 +320,7 @@ impl Bytecode {
     pub(crate) fn interpreter_bytes(&self) -> &[u8] {
         // SAFETY: the canonical allocation is stable after compilation and an
         // installed execution image is retained for the lifetime of the bytecode.
-        // Cloning a Bytecode retains both allocations through Rc.
+        // Cloning a Bytecode retains each source allocation through Rc.
         unsafe { self.interpreter_bytes.get().as_ref() }
     }
 }
@@ -440,6 +496,19 @@ impl Opcode {
         // SAFETY: The caller supplies the live operand bytes.
         unsafe { INTERPRETER_HANDLERS[self as usize](context, pc, operands, completion) }
     }
+
+    #[cfg(not(feature = "trace"))]
+    fn dispatch_canonical(
+        context: &mut Context,
+        pc: u32,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        let bytes = &context.vm.frame().code_block.bytecode.canonical_bytes()[pc as usize..];
+        let opcode = Self::decode(bytes[0]);
+        let operands = NonNull::from(&bytes[1..]);
+        // SAFETY: The current frame owns these canonical instruction bytes.
+        unsafe { opcode.dispatch_interpreter(context, pc, operands, completion) }
+    }
 }
 
 fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>) {
@@ -533,6 +602,9 @@ macro_rules! generate_opcodes {
             ];
             handlers[register_blocks::MARKER as usize] = register_blocks::enter;
             handlers[Opcode::Call as usize] = call::interpret_method_call;
+            handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;
+            handlers[transfers::TAKE_TO_ACCUMULATOR as usize] = transfers::take_register::<false>;
+            handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
             handlers
         };
 

@@ -119,6 +119,10 @@ impl RegisterAllocator {
         reg
     }
 
+    pub(crate) fn is_temporary(&self, operand: RegisterOperand) -> bool {
+        !self.registers[usize::from(operand)].flags.is_persistent()
+    }
+
     #[track_caller]
     pub(crate) fn dealloc(&mut self, reg: Register) {
         assert!(

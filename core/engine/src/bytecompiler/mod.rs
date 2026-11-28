@@ -940,6 +940,11 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.bytecode.emit_push_from_register(src.variable());
     }
 
+    fn push_temporary(&mut self, src: Register) {
+        self.bytecode.emit_take_register_to_stack(src.variable());
+        self.register_allocator.dealloc(src);
+    }
+
     pub(crate) fn emit_binding_access(
         &mut self,
         opcode: BindingAccessOpcode,
@@ -2124,7 +2129,11 @@ impl<'ctx> ByteCompiler<'ctx> {
             }
             _ => {
                 self.compile_expr_operand(expr, |this, op| {
-                    this.bytecode.emit_push_from_register(op);
+                    if this.register_allocator.is_temporary(op) {
+                        this.bytecode.emit_take_register_to_stack(op);
+                    } else {
+                        this.bytecode.emit_push_from_register(op);
+                    }
                 });
             }
         }
@@ -3089,19 +3098,15 @@ impl<'ctx> ByteCompiler<'ctx> {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_access_preserve_this(access, &this, &dst);
-                self.push_from_register(&this);
-                self.push_from_register(&dst);
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(dst);
+                self.push_temporary(this);
+                self.push_temporary(dst);
             }
             Expression::Optional(opt) if kind == CallKind::Call => {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_optional_preserve_this(opt, &this, &dst);
-                self.push_from_register(&this);
-                self.push_from_register(&dst);
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(dst);
+                self.push_temporary(this);
+                self.push_temporary(dst);
             }
             expr if kind == CallKind::Call => {
                 if let Expression::Identifier(ident) = expr {
@@ -3126,10 +3131,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                         let this = self.register_allocator.alloc();
                         self.bytecode
                             .emit_this_for_object_environment_name(this.variable());
-                        self.push_from_register(&this);
-                        self.push_from_register(&function);
-                        self.register_allocator.dealloc(this);
-                        self.register_allocator.dealloc(function);
+                        self.push_temporary(this);
+                        self.push_temporary(function);
                     } else {
                         self.push_from_register(&CallFrame::undefined_register());
                         self.compile_expr_to_stack(expr);
@@ -3143,8 +3146,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 let value = self.register_allocator.alloc();
                 self.compile_expr(expr, &value);
                 self.push_from_register(&CallFrame::undefined_register());
-                self.push_from_register(&value);
-                self.register_allocator.dealloc(value);
+                self.push_temporary(value);
             }
         }
 
@@ -3175,8 +3177,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
             }
 
-            compiler.push_from_register(&array);
-            compiler.register_allocator.dealloc(array);
+            compiler.push_temporary(array);
         } else {
             for arg in call.args() {
                 compiler.compile_expr_to_stack(arg);

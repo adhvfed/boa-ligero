@@ -161,8 +161,7 @@ impl JumpRecord {
                 match value_location {
                     ReturnValueLocation::OnStack => {
                         let value = compiler.register_allocator.alloc();
-                        compiler.pop_into_register(&value);
-                        compiler.bytecode.emit_set_accumulator(value.variable());
+                        compiler.bytecode.emit_pop_to_accumulator(value.variable());
                         compiler.register_allocator.dealloc(value);
                     }
                     ReturnValueLocation::InSlot(slot) => {

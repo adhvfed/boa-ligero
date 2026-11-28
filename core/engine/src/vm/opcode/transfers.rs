@@ -1,0 +1,156 @@
+//! Interpreter handlers for compiler-proven final uses of temporaries.
+
+use std::ptr::NonNull;
+
+use super::{Argument, Opcode, RegisterOperand};
+use crate::{Context, vm::CompletionRecord};
+
+pub(super) const TAKE_TO_STACK: Opcode = Opcode::Reserved15;
+pub(super) const TAKE_TO_ACCUMULATOR: Opcode = Opcode::Reserved16;
+pub(super) const POP_TO_ACCUMULATOR: Opcode = Opcode::Reserved17;
+const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
+
+#[inline]
+fn use_canonical(context: &Context) -> bool {
+    context.requires_execution_checkpoints() || context.collects_jit_feedback()
+}
+
+pub(super) unsafe fn take_register<const PUSH: bool>(
+    context: &mut Context,
+    pc: u32,
+    operands: NonNull<[u8]>,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if use_canonical(context) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
+    // SAFETY: The interpreter owns the operand stream through decoding.
+    let (src, width) = RegisterOperand::decode(unsafe { operands.as_ref() }, 0);
+    context.vm.frame_mut().pc = pc + 1 + width as u32;
+    let value = context.vm.take_register(src.into());
+    if PUSH {
+        context.vm.stack.push(value);
+    } else {
+        context.vm.set_return_value(value);
+    }
+    false
+}
+
+pub(super) unsafe fn pop_to_accumulator(
+    context: &mut Context,
+    pc: u32,
+    _operands: NonNull<[u8]>,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if use_canonical(context) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
+    context.vm.frame_mut().pc = pc + 2 * REGISTER_INSTRUCTION_WIDTH;
+    let value = context.vm.stack.pop();
+    context.vm.set_return_value(value);
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+
+    use super::*;
+    use crate::{
+        JsValue, Source, builtins::function::OrdinaryFunction, js_string,
+        vm::opcode::InstructionIterator,
+    };
+
+    fn interpreter() -> Context {
+        let mut context = Context::default();
+        #[cfg(feature = "jit")]
+        context.disable_jit();
+        context
+    }
+
+    fn eval(context: &mut Context, source: &str) -> JsValue {
+        context
+            .eval(Source::from_bytes(source))
+            .expect("test script evaluates")
+    }
+
+    #[test]
+    fn transfers_keep_live_locals_and_argument_order() {
+        let mut context = interpreter();
+        eval(
+            &mut context,
+            indoc! {r#"
+                function collect(before, after, stillLive, temporary) {
+                    return [before.value, after.value, stillLive.value, temporary.value].join(",");
+                }
+                function pass() {
+                    let current = { value: 1 };
+                    return collect(
+                        current,
+                        (current = { value: 2 }),
+                        current,
+                        { value: 3 },
+                    );
+                }
+            "#},
+        );
+        let result = JsValue::from(js_string!("1,2,2,3"));
+        assert_eq!(eval(&mut context, "pass()"), result);
+
+        let function = eval(&mut context, "pass").as_object().expect("function");
+        let function = function
+            .downcast_ref::<OrdinaryFunction>()
+            .expect("ordinary");
+        let bytes = &function.codeblock().bytecode;
+        let mut take = 0;
+        let mut pops = 0;
+        for (pc, canonical, _) in InstructionIterator::new(bytes) {
+            let active = Opcode::decode(bytes.interpreter_bytes()[pc]);
+            if active == TAKE_TO_STACK {
+                assert_eq!(canonical, Opcode::PushFromRegister);
+                take += 1;
+            }
+            if active == POP_TO_ACCUMULATOR {
+                assert_eq!(canonical, Opcode::PopIntoRegister);
+                pops += 1;
+            }
+        }
+        assert!(take >= 2);
+        assert_eq!(pops, 1);
+        drop(function);
+
+        context.set_instruction_budget(2_000);
+        assert_eq!(eval(&mut context, "pass()"), result);
+    }
+
+    #[test]
+    fn transfers_preserve_spread_optional_calls_and_finally() {
+        let mut context = interpreter();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+                    const effects = [];
+                    const target = {
+                        collect(a, b) {
+                            effects.push(this === target, a.value, b.value);
+                            return { value: a.value + b.value };
+                        },
+                    };
+                    function forward(object) {
+                        try {
+                            return object?.collect(...[
+                                { get value() { effects.push("getter"); return 4; } },
+                                { value: 5 },
+                            ]);
+                        } finally {
+                            effects.push("finally");
+                        }
+                    }
+                    [forward(target).value, forward(null), effects.join(",")].join("|")
+                "#},
+            ),
+            JsValue::from(js_string!("9||getter,true,4,5,getter,finally,finally")),
+        );
+    }
+}

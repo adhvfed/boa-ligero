@@ -100,7 +100,11 @@ impl ByteCompiler<'_> {
                 {
                     if let Some(expr) = target {
                         self.compile_expr_operand(expr, |compiler, value| {
-                            compiler.bytecode.emit_set_accumulator(value);
+                            if compiler.register_allocator.is_temporary(value) {
+                                compiler.bytecode.emit_take_register_to_accumulator(value);
+                            } else {
+                                compiler.bytecode.emit_set_accumulator(value);
+                            }
                         });
                     } else {
                         self.bytecode

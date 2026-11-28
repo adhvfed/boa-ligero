@@ -208,7 +208,7 @@ impl RegisterBlocks {
         let mut finish = |steps: &mut Vec<Step>, end: usize| {
             if steps.len() >= MIN_RUN_LENGTH {
                 let start = steps[0].pc as usize;
-                let execution_bytes = bytes.get_or_insert_with(|| code.canonical_bytes().into());
+                let execution_bytes = bytes.get_or_insert_with(|| code.interpreter_bytes().into());
                 // The first operand of every block entry is a four-byte
                 // register. The execution image holds the block index there.
                 execution_bytes[start] = MARKER.encode();
@@ -294,11 +294,7 @@ pub(super) unsafe fn enter(
         }
     }
 
-    let bytes = &context.vm.frame().code_block.bytecode.canonical_bytes()[pc as usize..];
-    let opcode = Opcode::decode(bytes[0]);
-    let operands = NonNull::from(&bytes[1..]);
-    // SAFETY: these are the canonical operands for the current frame.
-    unsafe { opcode.dispatch_interpreter(context, pc, operands, completion) }
+    Opcode::dispatch_canonical(context, pc, completion)
 }
 
 #[cfg(all(test, not(feature = "arith-instrument")))]
