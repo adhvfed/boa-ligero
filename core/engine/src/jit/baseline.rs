@@ -295,8 +295,48 @@ impl Plan {
             signature.returns.push(AbiParam::new(types::I32));
             builder.import_signature(signature)
         });
+        #[cfg(not(feature = "trace"))]
+        let forwarded_apply = if inline && !backend.observes_interpreted_sites() {
+            code.bytecode.apply_forward_call_pc().and_then(|pc| {
+                self.operations
+                    .iter()
+                    .find(|operation| operation.pc == pc && operation.opcode == Opcode::Call)
+            })
+        } else {
+            None
+        };
         for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
+            #[cfg(not(feature = "trace"))]
+            if operation.pc == 0
+                && let Some(forwarded) = forwarded_apply
+                && let Some(&next) = blocks.get(&forwarded.next)
+            {
+                let helper = builder.ins().iconst(
+                    ptr,
+                    crate::vm::opcode::enter_forwarded_apply as *const () as usize as i64,
+                );
+                let pc = builder.ins().iconst(types::I32, i64::from(forwarded.pc));
+                let call = builder.ins().call_indirect(
+                    handler_signature,
+                    helper,
+                    &[ctx, pc, register_slot_addr],
+                );
+                let status = builder.inst_results(call)[0];
+                let slow = builder.create_block();
+                let continued = builder.create_block();
+                let missed = builder.ins().icmp_imm(IntCC::Equal, status, 0);
+                builder.ins().brif(missed, slow, &[], continued, &[]);
+                builder.switch_to_block(continued);
+                let completed =
+                    builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, status, i64::from(forwarded.next));
+                builder
+                    .ins()
+                    .brif(completed, next, &[], exit, &[status.into()]);
+                builder.switch_to_block(slow);
+            }
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             if let Some(slot) = register_slot
                 && let Some(prototype) = backend.ssa_prototype.as_deref()

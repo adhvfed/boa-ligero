@@ -31,6 +31,8 @@ mod args;
 
 #[cfg(not(feature = "trace"))]
 mod apply_forward;
+#[cfg(all(feature = "jit", not(feature = "trace")))]
+pub(crate) use apply_forward::enter_native as enter_forwarded_apply;
 
 #[cfg(not(feature = "trace"))]
 mod register_blocks;
@@ -355,13 +357,16 @@ impl Bytecode {
         self.interpreter_bytes.set(NonNull::from(&*bytes));
     }
 
-    fn apply_forwarding(&self) -> &apply_forward::ApplyForward {
-        let Some(short_methods::Plan::Apply(plan)) =
-            self.short_method.get().and_then(Option::as_deref)
-        else {
-            unreachable!("forwarding entry has a compiled plan");
-        };
-        plan
+    fn apply_forwarding(&self) -> Option<&apply_forward::ApplyForward> {
+        match self.short_method.get().and_then(Option::as_deref)? {
+            short_methods::Plan::Apply(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn apply_forward_call_pc(&self) -> Option<u32> {
+        self.apply_forwarding().map(|plan| plan.call_pc)
     }
 
     pub(crate) fn warm_register_blocks(&self, argument_prologue_end: u32) {

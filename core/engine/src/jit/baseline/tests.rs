@@ -112,6 +112,66 @@ fn boxed_register_runs_resume_at_the_failing_load() {
 
 #[cfg(all(
     target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+#[test]
+fn boxed_round12_guards_preserve_fallbacks_and_call_exceptions() {
+    const SOURCE: &str = r#"
+        function target(a, b) {
+            if (a < 0) throw new Error("negative");
+            return a + b;
+        }
+        function relay() { return target.apply(this, arguments); }
+        function C() {}
+        function check(value, constructor) {
+            const result = [value instanceof constructor];
+            return result[0];
+        }
+        const first = new C();
+        const observed = [];
+        for (let i = 0; i < 4; i++) {
+            observed.push(relay(i, 2), check(first, C));
+        }
+        let reads = 0;
+        Object.defineProperty(target, "apply", {
+            configurable: true,
+            get() {
+                reads++;
+                return function (_, list) { return list[1]; };
+            },
+        });
+        observed.push(relay(7, 9), reads);
+        delete target.apply;
+        try { relay(-1, 2); } catch (error) { observed.push(error.message); }
+        C.prototype = {};
+        observed.push(check(first, C));
+        Object.defineProperty(C, Symbol.hasInstance, {
+            value() { return true; },
+        });
+        observed.push(check(first, C));
+        observed.join(",");
+    "#;
+    let mut reference = context(false, 1, 1);
+    let mut native = unmetered_boxed_context();
+    let expected = reference
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interpret");
+    let result = native
+        .eval(Source::from_bytes(SOURCE))
+        .expect("compile and run");
+    assert_eq!(result, expected);
+    assert_eq!(
+        result,
+        JsValue::from(js_string!(
+            "2,true,3,true,4,true,5,true,9,1,negative,false,true"
+        ))
+    );
+    assert!(native.vm.boxed_forwarded_apply_calls > 0);
+    assert!(native.vm.boxed_instanceof_hits > 0);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
     not(any(
         feature = "trace",
         feature = "jsvalue-enum",

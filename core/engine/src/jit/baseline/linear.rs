@@ -208,6 +208,9 @@ impl LinearHelpers {
                 binding_index.into(),
                 ic_index.into(),
             ),
+            Instruction::InstanceOf { dst, lhs, rhs } => {
+                (ordinary_instance_of, dst.into(), lhs.into(), rhs.into())
+            }
             Instruction::IncrementLoopIteration => (iterate, 0, 0, 0),
             Instruction::This { dst } => (load_this, dst.into(), 0, 0),
             Instruction::CheckReturn => (check_return, 0, 0, 0),
@@ -606,6 +609,22 @@ extern "C" fn read_global_binding(context: *mut Context, dst: u32, index: u32, i
         return 0;
     };
     context.vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn ordinary_instance_of(context: *mut Context, dst: u32, lhs: u32, rhs: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let lhs = context.vm.get_register(lhs as usize);
+    let rhs = context.vm.get_register(rhs as usize);
+    let Some(result) = lhs.try_ordinary_instance_of(rhs, context) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, result.into());
+    #[cfg(test)]
+    {
+        context.vm.boxed_instanceof_hits += 1;
+    }
     1
 }
 
