@@ -6,17 +6,44 @@ use boa_ast::{
     Expression,
     expression::{
         access::{PropertyAccess, PropertyAccessField},
-        operator::{Assign, assign::AssignOp},
+        operator::{
+            Assign,
+            assign::{AssignOp, AssignTarget},
+        },
     },
     scope::BindingLocatorError,
 };
 
 impl ByteCompiler<'_> {
+    pub(in crate::bytecompiler) fn try_compile_discarded_named_assignment(
+        &mut self,
+        assign: &Assign,
+    ) -> bool {
+        if assign.op() != AssignOp::Assign {
+            return false;
+        }
+        let AssignTarget::Access(PropertyAccess::Simple(access)) = assign.lhs() else {
+            return false;
+        };
+        let PropertyAccessField::Const(name) = access.field() else {
+            return false;
+        };
+
+        let rhs = assign.rhs();
+        let mut compiler = self.position_guard(assign);
+        compiler.compile_expr_operand_before(access.target(), &[rhs], |compiler, base| {
+            compiler.compile_expr_operand(rhs, |compiler, value| {
+                compiler.emit_set_property_by_name_op(value, None, base, name.sym());
+            });
+        });
+        true
+    }
+
     pub(crate) fn compile_assign(&mut self, assign: &Assign, dst: &Register) {
         let mut compiler = self.position_guard(assign);
 
         #[cfg(feature = "annex-b")]
-        if let boa_ast::expression::operator::assign::AssignTarget::Call(call) = assign.lhs() {
+        if let AssignTarget::Call(call) = assign.lhs() {
             compiler.compile_annex_b_invalid_call_target(call);
             return;
         }

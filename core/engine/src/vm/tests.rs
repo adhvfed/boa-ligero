@@ -238,6 +238,46 @@ fn member_access_and_calls_capture_receivers_and_arguments_in_order() {
 }
 
 #[test]
+fn discarded_named_assignments_preserve_the_receiver_and_value() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function setCurrent(value) {
+                this.current = value;
+            }
+            function rebind(owner, replacement) {
+                const original = owner;
+                owner.current = (owner = replacement, 5);
+                return [original.current, owner.current].join(",");
+            }
+            function getter(owner, replacement) {
+                const original = owner;
+                const source = { get value() { owner = replacement; return 7; } };
+                owner.current = source.value;
+                return [original.current, owner.current].join(",");
+            }
+            function rejected(owner, value) {
+                "use strict";
+                try {
+                    owner.current = value;
+                } catch (error) {
+                    return error instanceof TypeError;
+                }
+            }
+            const receiver = {};
+            const value = {};
+            setCurrent.call(receiver, value);
+            [
+                receiver.current === value,
+                rebind({ current: 1 }, { current: 2 }),
+                getter({ current: 1 }, { current: 2 }),
+                rejected(Object.freeze({ current: 0 }), value),
+            ].join("|");
+        "#},
+        js_str!("true|5,2|7,2|true"),
+    )]);
+}
+
+#[test]
 fn interpreter_dispatch_preserves_completion_and_unwinds_errors() {
     let mut context = Context::default();
     #[cfg(feature = "jit")]

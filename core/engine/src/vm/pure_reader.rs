@@ -4053,7 +4053,10 @@ impl PurePropertyWriteLoopPlan {
             let (value_register, constant_register) = match &instructions.get(cursor)?.instruction {
                 Instruction::Move { src, dst } if usize::from(*src) == index => {
                     cursor = cursor.checked_add(1)?;
-                    (usize::from(*dst), None)
+                    (Some(usize::from(*dst)), None)
+                }
+                Instruction::SetPropertyByName { value, .. } if usize::from(*value) == index => {
+                    (None, None)
                 }
                 Instruction::StoreOne { dst }
                 | Instruction::StoreInt8 { dst, .. }
@@ -4073,7 +4076,7 @@ impl PurePropertyWriteLoopPlan {
                         return None;
                     }
                     cursor = cursor.checked_add(2)?;
-                    (usize::from(*dst), Some(constant_register))
+                    (Some(usize::from(*dst)), Some(constant_register))
                 }
                 _ => return None,
             };
@@ -4086,12 +4089,14 @@ impl PurePropertyWriteLoopPlan {
             else {
                 return None;
             };
-            if usize::from(*value) != value_register || usize::from(*object) != current_object {
+            if usize::from(*value) != value_register.unwrap_or(index)
+                || usize::from(*object) != current_object
+            {
                 return None;
             }
             property_ic_indices[property_count] = u32::from(*ic_index);
             property_count = property_count.checked_add(1)?;
-            temporary_registers.push(value_register);
+            temporary_registers.extend(value_register);
             if let Some(constant_register) = constant_register {
                 temporary_registers.push(constant_register);
             }
@@ -5631,6 +5636,29 @@ mod tests {
         assert_eq!(context.vm.pure_property_write_loop_reductions, 1);
         assert_eq!(context.vm.pure_property_write_loop_iterations_elided, 8);
         assert_eq!(context.vm.pure_property_write_loop_writes_elided, 24);
+    }
+
+    #[test]
+    fn property_write_loop_accepts_direct_and_temporary_index_values() {
+        let mut context = Context::default();
+        let result = context
+            .eval(Source::from_bytes(
+                "const N = 10;\n\
+                 const target = { x: 0, y: 0 };\n\
+                 function run() {\n\
+                     for (let i = 0; i < N; i++) {\n\
+                         target.x = i;\n\
+                         target.y = (i);\n\
+                     }\n\
+                     return target.x + target.y;\n\
+                 }\n\
+                 run();",
+            ))
+            .expect("stores from both register forms must succeed");
+
+        assert_eq!(result, JsValue::new(18));
+        assert_eq!(context.vm.pure_property_write_loop_reductions, 1);
+        assert_eq!(context.vm.pure_property_write_loop_writes_elided, 16);
     }
 
     #[test]
