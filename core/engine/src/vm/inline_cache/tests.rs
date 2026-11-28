@@ -513,13 +513,20 @@ fn named_write_cache_preserves_prototype_and_receiver_semantics() -> JsResult<()
         child.write(8);
         child.write(9);
         values.push(child.field, Parent.prototype.field);
+
+        function resize(object) { object.length = 1; }
+        const ordinary = { length: 3 };
+        resize(ordinary);
+        const array = [1, 2, 3];
+        resize(array);
+        values.push(ordinary.length, array.length, Object.hasOwn(array, 1));
         values.join(",");
         "#,
     ))?;
 
     assert_eq!(
         result,
-        js_string!("1,3,true,true,true,true,true,3,4,false,true,10,false,9,7").into()
+        js_string!("1,3,true,true,true,true,true,3,4,false,true,10,false,9,7,1,1,false").into()
     );
     Ok(())
 }

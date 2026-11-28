@@ -503,11 +503,13 @@ impl JsObject {
     /// Tests whether a named write can update this object's property storage directly.
     #[inline]
     pub(crate) fn uses_ordinary_named_writes(&self) -> bool {
-        self.uses_ordinary_set_lookup()
-            && fn_addr_eq(
-                self.vtable().__define_own_property__,
-                ORDINARY_INTERNAL_METHODS.__define_own_property__,
-            )
+        let methods = self.vtable();
+        std::ptr::eq(methods, &raw const ORDINARY_INTERNAL_METHODS)
+            || (self.uses_ordinary_set_lookup()
+                && fn_addr_eq(
+                    methods.__define_own_property__,
+                    ORDINARY_INTERNAL_METHODS.__define_own_property__,
+                ))
     }
 
     /// Checks if it's an `Array` object.
