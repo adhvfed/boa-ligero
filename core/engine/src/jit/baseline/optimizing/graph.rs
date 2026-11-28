@@ -160,6 +160,54 @@ impl Step {
             _ => Some(depth),
         }
     }
+
+    fn register_effects(self, instruction: &Instruction) -> (u32, u32) {
+        let bit = |register: RegisterOperand| 1_u32 << u32::from(register);
+        let (mut reads, writes) = match self {
+            Self::This(dst)
+            | Self::Argument(dst, _)
+            | Self::FromAccumulator(dst)
+            | Self::Pop(Some(dst))
+            | Self::Global(dst, ..)
+            | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
+            Self::Accumulator(src)
+            | Self::Push(src)
+            | Self::Primitive(
+                Primitive::BooleanBranch(src, _) | Primitive::NullishBranch(src, _),
+            ) => (bit(src), 0),
+            Self::Not(value) => (bit(value), bit(value)),
+            Self::Load(dst, src, _)
+            | Self::Int32(dst, src)
+            | Self::Primitive(Primitive::Move(dst, src) | Primitive::Update(dst, src, _)) => {
+                (bit(src), bit(dst))
+            }
+            Self::LoadIndexed(dst, lhs, rhs)
+            | Self::Equal(dst, lhs, rhs, ..)
+            | Self::Primitive(Primitive::Binary(dst, lhs, rhs, _)) => {
+                (bit(lhs) | bit(rhs), bit(dst))
+            }
+            Self::Store(object, src, _)
+            | Self::Primitive(Primitive::IntegerBranch(object, src, _)) => {
+                (bit(object) | bit(src), 0)
+            }
+            Self::StoreIndexed(object, key, src) => (bit(object) | bit(key) | bit(src), 0),
+            Self::Pop(None)
+            | Self::Jump
+            | Self::LoopIteration
+            | Self::Call(_)
+            | Self::CheckReturn
+            | Self::Return => (0, 0),
+        };
+        // A load's slow path can invoke a getter with a receiver distinct
+        // from the object that supplies the value.
+        if let Instruction::GetPropertyByNameWithThis { receiver, .. }
+        | Instruction::GetPropertyByValue { receiver, .. }
+        | Instruction::GetPropertyByValuePush { receiver, .. } = *instruction
+        {
+            reads |= bit(receiver);
+        }
+        (reads, writes)
+    }
 }
 
 struct Operation {
@@ -168,6 +216,9 @@ struct Operation {
     target: Option<u32>,
     depth: usize,
     step: Step,
+    reads: u32,
+    writes: u32,
+    live: u32,
 }
 
 pub(super) struct Plan {
@@ -236,15 +287,20 @@ impl Plan {
             );
             plan.stack = plan.stack.max(depth).max(after);
             plan.has_loop_count |= matches!(step, Step::LoopIteration);
+            let (reads, writes) = step.register_effects(&op.instruction);
             operations[index] = Some(Operation {
                 pc: op.pc,
                 next: op.next,
                 target,
                 depth,
                 step,
+                reads,
+                writes,
+                live: 0,
             });
         }
         plan.operations = operations.into_iter().flatten().collect();
+        plan.compute_liveness();
         plan.find_method_loads();
         Some(plan)
     }
@@ -254,6 +310,33 @@ impl Plan {
         match self.operations[operation].step {
             Step::Call(argc) => Some(argc),
             _ => None,
+        }
+    }
+
+    fn live_registers(&self, pc: u32) -> u32 {
+        let index = self
+            .operations
+            .binary_search_by_key(&pc, |op| op.pc)
+            .expect("reachable snapshot PC");
+        self.operations[index].live
+    }
+
+    fn compute_liveness(&mut self) {
+        loop {
+            let mut changed = false;
+            for index in (0..self.operations.len()).rev() {
+                let op = &self.operations[index];
+                let mut after = op.target.map_or(0, |pc| self.live_registers(pc));
+                if !matches!(op.step, Step::Jump | Step::Return) {
+                    after |= self.live_registers(op.next);
+                }
+                let before = op.reads | (after & !op.writes);
+                changed |= before != op.live;
+                self.operations[index].live = before;
+            }
+            if !changed {
+                break;
+            }
         }
     }
 

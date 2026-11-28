@@ -130,6 +130,40 @@ fn lean_callee_exit_rebuilds_its_optimized_caller_after_stores() {
 }
 
 #[test]
+fn exit_unwinds_inlined_and_native_callers_with_live_values() {
+    let work = "extra = extra + 1;".repeat(16);
+    let source = format!(
+        r#"
+        function step() {{
+            this.count = this.count + 1;
+            return this.payload.value;
+        }}
+        function middle() {{
+            var extra = 1;
+            {work}
+            return this.step() + extra;
+        }}
+        function head(o) {{
+            var bias = o.bias;
+            return o.middle() + bias;
+        }}
+        function prepare(o) {{ try {{ return o.middle(); }} finally {{}} }}
+        function drive(o) {{ try {{ return head(o); }} finally {{}} }}
+        const object = {{ __proto__: {{ middle, step }}, count: 0, bias: 4, payload: {{ value: 2 }} }};
+        for (let i = 0; i < 40; ++i) prepare(object);
+        for (let i = 0; i < 80; ++i) drive(object);
+        let reads = 0;
+        Object.defineProperty(object.payload, 'value', {{
+            get() {{ ++reads; return 11; }}
+        }});
+        [drive(object), object.count, reads].join(',');
+        "#,
+    );
+    let stats = differential(&source, "32,121,1");
+    assert!(stats.direct > 0 && stats.inline_exits > 0, "{stats:?}");
+}
+
+#[test]
 fn inherited_slot_rechecks_the_holder_layout_and_receiver_shape() {
     let stats = differential(
         r#"

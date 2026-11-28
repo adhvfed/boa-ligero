@@ -35,16 +35,7 @@ const MAX_CODE_BYTES: usize = 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
 
-type Entry = extern "C" fn(
-    *mut Activation,
-    *const Value,
-    u64,
-    u64,
-    u64,
-    *mut Value,
-    *const SavedFrame,
-    usize,
-) -> u8;
+type Entry = extern "C" fn(*mut Activation, *const Value, u64, u64, u64, *mut Value, usize) -> u8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,8 +72,7 @@ impl Value {
 struct Activation {
     roots: RootSlots,
     objects: ObjectRoots,
-    context: *mut Context,
-    continuation: u32,
+    exit_frames: ArrayVec<Snapshot, MAX_FRAMES>,
     call_exit: Option<CallExit>,
     max_depth: usize,
     stack_floor: usize,
@@ -128,7 +118,6 @@ unsafe impl Trace for ObjectRoots {
 
 #[repr(C)]
 struct SavedFrame {
-    parent: *const Self,
     function: *const Function,
     inputs: *const Value,
     pc: usize,
@@ -261,41 +250,28 @@ struct Snapshot {
     pc: u32,
 }
 
-extern "C" fn restore(activation: *mut Activation, frame: *const SavedFrame) {
-    // SAFETY: every continuation points into a live native caller. Generated
-    // callers propagate the exit status without examining these records again.
+extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const SavedFrame) {
+    // SAFETY: the frame still has its native inputs and spill slots. Capture
+    // owning copies before returning to the next enclosing machine caller.
     let activation = unsafe { &mut *activation };
-    let mut frames = ArrayVec::<_, MAX_FRAMES>::new();
-    let mut current = frame;
-    while let Some(frame) = unsafe { current.as_ref() } {
-        let snapshot = unsafe { Snapshot::capture(frame) };
-        if frames.is_empty() {
-            let function = unsafe { &*frame.function };
-            if let Some(arguments) = function.plan.call_argument_count(snapshot.pc) {
-                let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
-                if callee.is_object() {
-                    activation.call_exit = Some(CallExit {
-                        caller: function.key,
-                        code: function.code().debug_id,
-                        pc: snapshot.pc,
-                        callee: callee.clone(),
-                        arguments,
-                    });
-                }
+    let frame = unsafe { &*frame };
+    let snapshot = unsafe { Snapshot::capture(frame) };
+    if activation.exit_frames.is_empty() {
+        let function = unsafe { &*frame.function };
+        if let Some(arguments) = function.plan.call_argument_count(snapshot.pc) {
+            let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
+            if callee.is_object() {
+                activation.call_exit = Some(CallExit {
+                    caller: function.key,
+                    code: function.code().debug_id,
+                    pc: snapshot.pc,
+                    callee: callee.clone(),
+                    arguments,
+                });
             }
         }
-        frames.push(snapshot);
-        current = frame.parent;
     }
-    with_roots(&activation.objects, || {
-        // All indexed VM inputs and heap values have owners before stack growth.
-        // SAFETY: the bridge lends its exclusive context until native return.
-        let ctx = unsafe { &mut *activation.context };
-        ctx.vm.frame_mut().pc = activation.continuation;
-        for (index, frame) in frames.into_iter().rev().enumerate() {
-            frame.restore(ctx, index == 0);
-        }
-    });
+    activation.exit_frames.push(snapshot);
 }
 
 impl Snapshot {
@@ -712,8 +688,7 @@ impl Tier {
         let mut activation = Activation {
             roots: RootSlots::new(),
             objects: ObjectRoots::new(),
-            context: ptr::null_mut(),
-            continuation,
+            exit_frames: ArrayVec::new(),
             call_exit: None,
             max_depth,
             stack_floor,
@@ -738,14 +713,12 @@ impl Tier {
             };
             // SAFETY: the original call record owns the value. Copy just
             // its typed representation into a fixed native slot. No native
-            // helper changes the VM stack before restore captures every live
-            // value, after which generated code only propagates the exit.
+            // helper changes the VM stack while machine frames are live.
             let value = slot.write(ManuallyDrop::new(unsafe { ptr::read(value) }));
             *input = Value::borrowed(value);
         }
         let mut result = Value::undefined();
         self.stats.entries += 1;
-        activation.context = ptr::from_mut(ctx);
         let completed = (artifact.entry)(
             &raw mut activation,
             inputs.as_ptr(),
@@ -753,7 +726,6 @@ impl Tier {
             inputs[1].bits,
             inputs[2].bits,
             &raw mut result,
-            ptr::null(),
             1,
         );
         let samples = artifact.samples.get().saturating_add(1);
@@ -763,6 +735,13 @@ impl Tier {
             // SAFETY: the VM inputs and activation roots are both still live.
             return Some(Outcome::Return(unsafe { result.clone_value() }));
         }
+        let frames = std::mem::take(&mut activation.exit_frames);
+        with_roots(&activation.objects, || {
+            ctx.vm.frame_mut().pc = continuation;
+            for (index, frame) in frames.into_iter().rev().enumerate() {
+                frame.restore(ctx, index == 0);
+            }
+        });
         if let Some(call) = activation.call_exit.take() {
             self.observe_exit(&call, entry, &artifact);
         }

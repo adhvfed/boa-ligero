@@ -95,21 +95,20 @@ ends at a bytecode boundary. A check on its result uses the next-PC map
 with the boxed result already in the destination. A guard before an
 effect uses the start PC of the bytecode that still has to run.
 
-On a failing edge, generated code spills the map's live values to a
-native stack area and passes the map ID and spill area to one Rust exit
-routine. That routine boxes all live values and acquires their ownership
-before dropping existing VM roots. A lean call publishes a continuation
-record linked to its caller's record before entering machine code. On
-failure the innermost exit combines these records with its inlined frame
-maps. It rebuilds the whole chain outermost first, restores the environment
-handles and sets each caller's PC to the call continuation. The innermost
-PC is the start of the pending bytecode for a deopt. A runtime operation
+On a failing edge, generated code spills the map's live values and passes
+its frame description to the Rust exit routine. The routine boxes those
+values and acquires their ownership before the machine frame returns.
+Each lean caller appends its own frame and its inlined callers when the
+callee returns an exit status. The entry bridge rebuilds the accumulated
+chain outermost first, restores the environment handles and sets each
+caller's PC to the call continuation. The innermost PC is the start of
+the pending bytecode for a deopt. A runtime operation
 that has already thrown uses the post-fetch PC because `handle_error`
 selects a handler at `pc - 1`. This preserves the exception without
 executing the throwing operation twice.
 
-Machine callers propagate the exit status without accessing VM state or
-resuming generated execution. Materialization clones each owning value
+Machine callers capture their exit state before propagating the status
+to the entry bridge. Materialization clones each owning value
 into the VM before the activation's usual destruction. A slot transferred
 by move must instead be cleared in the activation at transfer. One owner
 must be released exactly once. After the outermost machine call returns,
@@ -304,10 +303,11 @@ The call tier compiles small acyclic ordinary functions entered from the
 boxed or numeric baseline. It uses Cranelift SSA for registers and
 operands and guard-selected call targets. The receiver and the first two
 argument words travel in machine registers. Owning inputs and pointer
-loads have stable native owner slots. An out-of-line call publishes a
-linked continuation record with the caller's spill area. The innermost
-exit reconstructs the complete chain. A VM-visible operation then runs
-through the interpreter from its original bytecode position.
+loads have stable native owner slots. A successful out-of-line call
+passes its inputs through those slots and returns a native result.
+The exit path captures the live continuation state before returning to
+each machine caller. The entry bridge reconstructs the complete chain,
+then the interpreter runs the VM-visible operation at its bytecode PC.
 
 The artifact limits are 96 bytecodes per function, 24 for an inline
 target, and two inline levels. Keep up to four observed targets by actual

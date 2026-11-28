@@ -52,7 +52,7 @@ pub(in super::super) fn compile(
         .func
         .signature
         .params
-        .extend([AbiParam::new(WORD); 8]);
+        .extend([AbiParam::new(WORD); 7]);
     context
         .func
         .signature
@@ -70,7 +70,6 @@ pub(in super::super) fn compile(
         first,
         second,
         result,
-        parent,
         depth,
     ] = builder.block_params(entry)
     else {
@@ -83,7 +82,6 @@ pub(in super::super) fn compile(
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
         activation,
-        parent,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
     };
@@ -96,7 +94,7 @@ pub(in super::super) fn compile(
         function,
         selected,
         FrameEntry {
-            input_ptr,
+            input_ptr: Some(input_ptr),
             inputs: &inputs,
             depth,
             returns,
@@ -189,7 +187,7 @@ impl Signatures {
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
-            call: signature(&[WORD; 8], Some(types::I8)),
+            call: signature(&[WORD; 7], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
         }
@@ -273,7 +271,7 @@ struct Frame<'a> {
     function: &'a Rc<Function>,
     selected: &'a Selected,
     inputs: &'a [Pair],
-    input_ptr: Value,
+    input_ptr: Option<Value>,
     registers: Vec<Slot>,
     operands: Vec<Slot>,
     accumulator: Slot,
@@ -287,7 +285,7 @@ struct Frame<'a> {
 
 #[derive(Clone, Copy)]
 struct FrameEntry<'a> {
-    input_ptr: Value,
+    input_ptr: Option<Value>,
     inputs: &'a [Pair],
     depth: Value,
     returns: Block,
@@ -295,17 +293,34 @@ struct FrameEntry<'a> {
 }
 
 impl Frame<'_> {
-    fn snapshot(&self, builder: &mut FunctionBuilder<'_>, pc: u32, operands: usize) -> Snapshot {
-        let state = self
-            .registers
-            .iter()
-            .chain(&self.operands[..operands])
-            .chain(std::iter::once(&self.accumulator))
-            .map(|slot| slot.get(builder))
-            .collect();
+    fn snapshot(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        pc: u32,
+        operands: usize,
+        undefined: Pair,
+    ) -> Snapshot {
+        let live = self.function.plan.live_registers(pc);
+        let mut state = Vec::with_capacity(self.registers.len() + operands + 1);
+        state.extend(self.registers.iter().enumerate().map(|(index, slot)| {
+            if live & (1 << index) != 0 {
+                slot.get(builder)
+            } else {
+                undefined
+            }
+        }));
+        state.extend(
+            self.operands[..operands]
+                .iter()
+                .chain(std::iter::once(&self.accumulator))
+                .map(|slot| slot.get(builder)),
+        );
         Snapshot {
             function: Rc::as_ptr(self.function),
-            inputs: self.input_ptr,
+            inputs: self.input_ptr.map_or_else(
+                || SnapshotInputs::Ssa(self.inputs.to_vec()),
+                SnapshotInputs::Stack,
+            ),
             pc,
             operands,
             loop_iterations: self.loop_iterations.map(|count| builder.use_var(count)),
@@ -323,7 +338,7 @@ struct MethodDispatch<'a> {
 
 struct Snapshot {
     function: *const Function,
-    inputs: Value,
+    inputs: SnapshotInputs,
     pc: u32,
     operands: usize,
     loop_iterations: Option<Value>,
@@ -331,11 +346,15 @@ struct Snapshot {
     spill: StackSlot,
 }
 
+enum SnapshotInputs {
+    Stack(Value),
+    Ssa(Vec<Pair>),
+}
+
 struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     signatures: Signatures,
     activation: Value,
-    parent: Value,
     dependencies: Dependencies,
     profiling: bool,
 }
@@ -363,6 +382,14 @@ impl Emitter<'_, '_> {
     fn values(&mut self, count: usize) -> Value {
         let slot = self.stack(count * size_of::<NativeValue>());
         self.builder.ins().stack_addr(WORD, slot, 0)
+    }
+
+    fn spill_values(&mut self, values: &[Pair]) -> Value {
+        let address = self.values(values.len());
+        for (index, value) in values.iter().copied().enumerate() {
+            value.store(self.builder, address, index);
+        }
+        address
     }
 
     fn inputs(&mut self, input: Value, fast: &[Value; 3], argc: usize) -> Vec<Pair> {
@@ -617,12 +644,8 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(miss);
         // Variables may already have been assigned on the hit path. Forward
         // guarded branches flow from the blocks before those assignments.
-        let snapshot = frame.snapshot(self.builder, op.pc, op.depth);
-        let mut parent = self.parent;
-        for caller in callers {
-            parent = self.save(caller, parent);
-        }
-        let snapshot = self.save(&snapshot, parent);
+        let undefined = self.immediate(JsValue::undefined().jit_bits());
+        let snapshot = frame.snapshot(self.builder, op.pc, op.depth, undefined);
         if self.profiling
             && let S::Call(argc) = op.step
         {
@@ -636,15 +659,21 @@ impl Emitter<'_, '_> {
         if !callers.is_empty() {
             self.event(3);
         }
-        self.invoke(
-            self.signatures.capture,
-            runtime::restore as *const () as usize,
-            &[self.activation, snapshot],
-        );
+        self.capture_exit(&snapshot, callers);
+    }
+
+    fn capture_exit(&mut self, snapshot: &Snapshot, callers: &[&Snapshot]) {
+        for snapshot in std::iter::once(snapshot).chain(callers.iter().rev().copied()) {
+            self.capture_frame(snapshot);
+        }
         self.failed();
     }
 
-    fn save(&mut self, snapshot: &Snapshot, parent: Value) -> Value {
+    fn capture_frame(&mut self, snapshot: &Snapshot) {
+        let inputs = match &snapshot.inputs {
+            SnapshotInputs::Stack(address) => *address,
+            SnapshotInputs::Ssa(values) => self.spill_values(values),
+        };
         let state = self.builder.ins().stack_addr(WORD, snapshot.spill, 0);
         for (index, value) in snapshot.state.iter().copied().enumerate() {
             value.store(self.builder, state, index);
@@ -655,9 +684,8 @@ impl Emitter<'_, '_> {
         let pc = self.word(snapshot.pc as usize);
         let operands = self.word(snapshot.operands);
         for (offset, value) in [
-            (offset_of!(SavedFrame, parent), parent),
             (offset_of!(SavedFrame, function), function),
-            (offset_of!(SavedFrame, inputs), snapshot.inputs),
+            (offset_of!(SavedFrame, inputs), inputs),
             (offset_of!(SavedFrame, pc), pc),
             (offset_of!(SavedFrame, state), state),
             (offset_of!(SavedFrame, operands), operands),
@@ -674,7 +702,11 @@ impl Emitter<'_, '_> {
                 offset_of!(SavedFrame, loop_iterations) as i32,
             );
         }
-        record
+        self.invoke(
+            self.signatures.capture,
+            runtime::capture_exit_frame as *const () as usize,
+            &[self.activation, record],
+        );
     }
 
     fn call(
@@ -697,16 +729,13 @@ impl Emitter<'_, '_> {
             .chain(first + 2..op.depth)
             .map(|index| frame.operands[index].get(self.builder))
             .collect::<Vec<_>>();
-        let input_ptr = self.values(inputs.len());
-        for (index, input) in inputs.iter().copied().enumerate() {
-            input.store(self.builder, input_ptr, index);
-        }
-        let saved = frame.snapshot(self.builder, op.next, first);
+        let undefined = self.immediate(JsValue::undefined().jit_bits());
+        let saved = frame.snapshot(self.builder, op.next, first, undefined);
         let returned = self.builder.create_block();
         self.builder.append_block_param(returned, WORD);
         self.builder.append_block_param(returned, WORD);
         let entry = FrameEntry {
-            input_ptr,
+            input_ptr: None,
             inputs: &inputs,
             depth: frame.depth,
             returns: returned,
@@ -752,11 +781,11 @@ impl Emitter<'_, '_> {
 
     fn one_call(&mut self, target: &Call, entry: FrameEntry<'_>, saved: &Snapshot, miss: Block) {
         let FrameEntry {
-            input_ptr,
             inputs,
             depth,
             returns,
             callers,
+            ..
         } = entry;
         let depth = self.builder.ins().iadd_imm(depth, 1);
         let max_depth = self.builder.ins().load(
@@ -803,6 +832,7 @@ impl Emitter<'_, '_> {
                     .ins()
                     .load(types::I8, MemFlags::trusted(), address, 0);
                 self.require_nonzero(enabled, miss);
+                let input_ptr = self.spill_values(inputs);
                 let limit = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
@@ -814,11 +844,6 @@ impl Emitter<'_, '_> {
                     .ins()
                     .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
                 self.check(overflow, miss);
-                let mut parent = self.parent;
-                for caller in callers {
-                    parent = self.save(caller, parent);
-                }
-                let parent = self.save(saved, parent);
                 let undefined = self.word(JsValue::undefined().jit_bits() as usize);
                 let first = inputs.get(1).map_or(undefined, |value| value.bits);
                 let second = inputs.get(2).map_or(undefined, |value| value.bits);
@@ -834,7 +859,6 @@ impl Emitter<'_, '_> {
                         first,
                         second,
                         result,
-                        parent,
                         depth,
                     ],
                 );
@@ -842,7 +866,7 @@ impl Emitter<'_, '_> {
                 let complete = self.builder.create_block();
                 self.builder.ins().brif(status, complete, &[], failed, &[]);
                 self.builder.switch_to_block(failed);
-                self.failed();
+                self.capture_exit(saved, callers);
                 self.builder.switch_to_block(complete);
                 let value = Pair::load(self.builder, result, 0);
                 self.builder
