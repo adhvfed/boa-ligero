@@ -670,7 +670,7 @@ impl Emitter<'_, '_> {
     }
 }
 
-fn checked_integer_arithmetic(
+pub(super) fn checked_integer_arithmetic(
     builder: &mut FunctionBuilder<'_>,
     operation: Binary,
     lhs: Value,
@@ -694,7 +694,7 @@ fn checked_integer_arithmetic(
     (result, needs_float)
 }
 
-fn register_offset(register: RegisterOperand) -> i32 {
+pub(super) fn register_offset(register: RegisterOperand) -> i32 {
     // The bounded register operands index a contiguous 64-bit JsValue window.
     const { assert!(size_of::<JsValue>() == size_of::<u64>()) };
     (usize::from(register) * size_of::<JsValue>()) as i32

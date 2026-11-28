@@ -550,6 +550,24 @@ fn run_jit(
         let json = serde_json::to_vec_pretty(&report).expect("serialize JIT diagnostics");
         fs::write(output, json).expect("write JIT diagnostics");
     }
+
+    if stats.ssa_regions > 0 || cold_stats.ssa_regions > 0 {
+        println!(
+            "ssa_regions={} ssa_region_hits={} ssa_region_misses={} ssa_bytecodes={} ssa_owned_commits={} \
+             cold_ssa_regions={} cold_ssa_region_hits={} cold_ssa_region_misses={} \
+             cold_ssa_bytecodes={} cold_ssa_owned_commits={}",
+            stats.ssa_regions,
+            stats.ssa_region_hits,
+            stats.ssa_region_misses,
+            stats.ssa_bytecodes,
+            stats.ssa_owned_commits,
+            cold_stats.ssa_regions,
+            cold_stats.ssa_region_hits,
+            cold_stats.ssa_region_misses,
+            cold_stats.ssa_bytecodes,
+            cold_stats.ssa_owned_commits,
+        );
+    }
 }
 
 #[cfg(feature = "jit")]

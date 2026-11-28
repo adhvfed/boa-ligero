@@ -322,6 +322,16 @@ pub struct JitStats {
     pub osr: JitOsrCounters,
     /// Fixed-size counters for backend-lifetime resource admission.
     pub resources: JitResourceCounters,
+    /// Regions emitted for the default-off SSA prototype.
+    pub ssa_regions: u64,
+    /// Successful region executions, counted in prototype profile mode.
+    pub ssa_region_hits: u64,
+    /// Region guard failures, counted in prototype profile mode.
+    pub ssa_region_misses: u64,
+    /// Bytecodes covered by successful executions in prototype profile mode.
+    pub ssa_bytecodes: u64,
+    /// Successful regions that use reference-counted writeback in profile mode.
+    pub ssa_owned_commits: u64,
 }
 
 /// Source-free counters for backend-lifetime JIT resource admission.
@@ -1603,6 +1613,8 @@ pub struct JitBackend {
     /// executable allocations are released, including when code is cloned.
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     property_caches: Vec<std::rc::Rc<crate::vm::NativeOwnCache>>,
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    ssa_prototype: Option<Box<baseline::Prototype>>,
     /// Bounded per-key loop hotness and terminal admission state. No generated
     /// loop entry can be invoked until the following scheduler slice.
     loop_regions: FxHashMap<JitCacheKey, LoopRegionState>,
@@ -1746,6 +1758,8 @@ impl JitBackend {
             cache: FxHashMap::default(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             property_caches: Vec::new(),
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            ssa_prototype: baseline::Prototype::from_env(),
             loop_regions: FxHashMap::default(),
             loop_cache: FxHashMap::default(),
             loop_plans: FxHashMap::default(),
@@ -1777,6 +1791,10 @@ impl JitBackend {
     /// Return a snapshot of the counters collected by this backend.
     #[must_use]
     pub const fn stats(&self) -> JitStats {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(prototype) = &self.ssa_prototype {
+            return prototype.stats(self.stats);
+        }
         self.stats
     }
 

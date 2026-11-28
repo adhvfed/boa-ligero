@@ -25,6 +25,10 @@ mod linear;
 mod primitive;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod property;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+mod ssa;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+pub(super) use ssa::Prototype;
 
 pub(super) type Entry = extern "C" fn(*mut Context, u32, *mut JsValue) -> u64;
 
@@ -239,8 +243,35 @@ impl Plan {
 
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut end_of_integer_chain = 0;
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let mut end_of_ssa_region = 0;
         for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
+                && let Some(prototype) = backend.ssa_prototype.as_deref()
+                && index >= end_of_ssa_region
+                && let Some(region) = ssa::Region::collect(&self.operations[index..])
+                && let Some(&next) = blocks.get(&region.next_pc())
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let slow = builder.create_block();
+                let target = region.target().map(|pc| blocks[&pc]);
+                end_of_ssa_region = index + region.len();
+                property_caches.extend(region.emit(
+                    &mut builder,
+                    &*backend.module,
+                    ssa::Boundary {
+                        code,
+                        registers,
+                        slow,
+                        next,
+                        target,
+                    },
+                    prototype,
+                ));
+                builder.switch_to_block(slow);
+            }
             if let Some(linear) = &linear
                 && let Instruction::PushFromRegister { src: first } = operation.instruction
                 && let Some(second) = self.operations.get(index + 1)

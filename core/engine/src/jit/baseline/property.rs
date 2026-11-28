@@ -88,33 +88,11 @@ impl Access {
         let mut emitter = Emitter { builder, miss };
         let receiver = emitter.register(registers, self.object);
         let boxed = emitter.load(types::I64, receiver, 0);
-        let kind = emitter
-            .builder
-            .ins()
-            .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
-        emitter.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
-        let object = emitter
-            .builder
-            .ins()
-            .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
-
-        let borrow = emitter.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
-        emitter.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
-
-        let properties = JsObject::JIT_PROPERTIES_OFFSET;
-        let shape = properties + offset_of!(PropertyMap, shape);
-        let tag = emitter.load(types::I8, object, shape);
-        emitter.require(tag, Shape::JIT_SHARED_TAG);
-
+        let object = emitter.shared_object(boxed);
         let cache = code.ic[usize::from(self.cache)].native_own_slot();
-        let cached = emitter
-            .builder
-            .ins()
-            .iconst(types::I64, cache.slot_ptr() as i64);
-        let expected = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
-        let actual = emitter.load(types::I64, object, shape + Shape::JIT_SHARED_POINTER_OFFSET);
-        let matched = emitter.builder.ins().icmp(IntCC::Equal, actual, expected);
-        emitter.guard(matched);
+        let (cached, expected) = emitter.cached_shape(&cache);
+        let actual = emitter.shape_identity(object);
+        emitter.require_shape(actual, expected);
 
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         if self.write {
@@ -141,29 +119,13 @@ impl Access {
                 ordinary_define_own_property as *const (),
             );
         } else {
-            let ordinary = emitter.load(
-                types::I8,
-                vtable,
-                offset_of!(InternalObjectMethods, ordinary_property_reads),
-            );
-            emitter.require(ordinary, 1);
+            emitter.ordinary_reads(vtable);
         }
 
-        let storage = properties + offset_of!(PropertyMap, storage);
-        let length = emitter.load(types::I64, object, storage + ObjectStorage::LENGTH_OFFSET);
-        let index = emitter.load(types::I32, cached, offset_of!(NativeOwnSlot, index));
-        let index = emitter.builder.ins().uextend(types::I64, index);
-        let initialized = emitter
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, index, length);
-        emitter.guard(initialized);
-        let data = emitter.load(types::I64, object, storage + ObjectStorage::DATA_OFFSET);
-        let offset = emitter
-            .builder
-            .ins()
-            .imul_imm(index, size_of::<JsValue>() as i64);
-        let slot = emitter.builder.ins().iadd(data, offset);
+        let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
+        let index = emitter.initialized_index(cached, length);
+        let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
+        let slot = emitter.data_slot(data, index);
         let register = emitter.register(registers, self.value);
         let (destination, source) = if self.write {
             (slot, register)
@@ -219,7 +181,43 @@ impl Access {
     }
 }
 
-fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+/// Object facts shared by own-slot reads in a region with no calls or writes.
+#[derive(Clone, Copy)]
+pub(super) struct ReadReceiver {
+    shape: Value,
+    length: Value,
+    data: Value,
+}
+
+impl ReadReceiver {
+    pub(super) fn emit(builder: &mut FunctionBuilder<'_>, miss: Block, boxed: Value) -> Self {
+        let mut emitter = Emitter { builder, miss };
+        let object = emitter.shared_object(boxed);
+        let shape = emitter.shape_identity(object);
+        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+        emitter.ordinary_reads(vtable);
+        Self {
+            shape,
+            length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
+    }
+
+    pub(super) fn slot(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        cache: &NativeOwnCache,
+    ) -> Value {
+        let mut emitter = Emitter { builder, miss };
+        let (cached, expected) = emitter.cached_shape(cache);
+        emitter.require_shape(self.shape, expected);
+        let index = emitter.initialized_index(cached, self.length);
+        emitter.data_slot(self.data, index)
+    }
+}
+
+pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
     let kind = builder.ins().band_imm(bits, JsValue::JIT_KIND_MASK as i64);
     builder.ins().icmp_imm(
         IntCC::UnsignedGreaterThanOrEqual,
@@ -234,6 +232,80 @@ struct Emitter<'a, 'b> {
 }
 
 impl Emitter<'_, '_> {
+    const SHAPE_OFFSET: usize = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
+
+    fn shared_object(&mut self, boxed: Value) -> Value {
+        let kind = self
+            .builder
+            .ins()
+            .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
+        self.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let object = self
+            .builder
+            .ins()
+            .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
+        self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
+        let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
+        self.require(tag, Shape::JIT_SHARED_TAG);
+        object
+    }
+
+    fn shape_identity(&mut self, object: Value) -> Value {
+        self.load(
+            types::I64,
+            object,
+            Self::SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET,
+        )
+    }
+
+    fn cached_shape(&mut self, cache: &NativeOwnCache) -> (Value, Value) {
+        let cached = self
+            .builder
+            .ins()
+            .iconst(types::I64, cache.slot_ptr() as i64);
+        let expected = self.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
+        (cached, expected)
+    }
+
+    fn require_shape(&mut self, actual: Value, expected: Value) {
+        let matched = self.builder.ins().icmp(IntCC::Equal, actual, expected);
+        self.guard(matched);
+    }
+
+    fn ordinary_reads(&mut self, vtable: Value) {
+        let ordinary = self.load(
+            types::I8,
+            vtable,
+            offset_of!(InternalObjectMethods, ordinary_property_reads),
+        );
+        self.require(ordinary, 1);
+    }
+
+    fn storage(&mut self, object: Value, field: usize) -> Value {
+        let storage = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
+        self.load(types::I64, object, storage + field)
+    }
+
+    fn initialized_index(&mut self, cached: Value, length: Value) -> Value {
+        let index = self.load(types::I32, cached, offset_of!(NativeOwnSlot, index));
+        let index = self.builder.ins().uextend(types::I64, index);
+        let initialized = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, length);
+        self.guard(initialized);
+        index
+    }
+
+    fn data_slot(&mut self, data: Value, index: Value) -> Value {
+        let offset = self
+            .builder
+            .ins()
+            .imul_imm(index, size_of::<JsValue>() as i64);
+        self.builder.ins().iadd(data, offset)
+    }
+
     fn register(&mut self, registers: Value, register: RegisterOperand) -> Value {
         self.builder.ins().iadd_imm(
             registers,

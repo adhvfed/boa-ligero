@@ -41,7 +41,7 @@ sites and distinguish int32, double and other values. Stop sampling stable
 sites until a miss. Snapshot the feedback for compilation. Keep strong
 owners for embedded shape identities, or use generation-checked cells.
 Use the feedback to choose guards, even at sites that have only observed a
-single kind. The guard, rather than the feedback, establishes the fact.
+single kind. A successful guard establishes a fact for the graph.
 
 ## Values and memory
 
@@ -199,3 +199,32 @@ handlers. Measure the fraction of execution that actually reaches the
 optimized tier. Clean code generation for a small fraction of instructions
 only has a small whole-program effect. If the first slice misses its
 target, report its coverage and the costs that remain before widening it.
+
+## Prototype result
+
+An opt-in Cranelift lowering in `core/engine/src/jit/baseline/ssa.rs` emits
+read-only regions of up to 12 bytecodes inside the existing boxed
+baseline. It keeps unboxed int32 results and borrowed boxed values in SSA,
+shares receiver checks, and commits the changed registers at a region
+exit. A failed guard enters the original baseline lowering with the
+registers untouched. The experiment uses existing named own-slot feedback
+and guards for int32 inputs. Enable it with `BOA_JIT_SSA_PROTOTYPE=1`.
+Set the variable to `profile` to count executions and writebacks in
+`bench-compare-runner` outside instruction measurements.
+
+```sh
+cargo build --profile release-fast -j 4 -p boa_benches --bin bench-compare-runner
+export BOA_RUNNER=target/release-fast/bench-compare-runner
+node tools/bench-compare/v8-suite.mjs richards --instructions
+BOA_JIT_SSA_PROTOTYPE=1 node tools/bench-compare/v8-suite.mjs richards --instructions
+```
+
+On the same runner, Richards went from 131.98M to 132.88M retired JIT
+instructions per iteration, a 0.68% increase across three paired runs. In
+the separate 40-iteration warm profile, nine regions ran successfully
+374,734 times with zero guard misses. They averaged 3.4 bytecodes per hit.
+Every hit used reference-counted writeback to the VM frame. Each function
+call still paid for an ordinary frame. The result misses the 1.5× target.
+The next factor to test is a window-free optimized callee or an inlined
+callee, where successful execution can keep values in SSA across the call
+and materialize frames only at exits and runtime boundaries.
