@@ -407,7 +407,7 @@ fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this:
         .downcast_ref::<OrdinaryFunction>()
         .expect("ordinary callee");
     let normalized = ordinary.codeblock().strict() || object_this;
-    prepare_function_call(
+    prepare_function_call::<false>(
         object,
         ordinary,
         argc,

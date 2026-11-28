@@ -7372,7 +7372,8 @@ pub(super) fn call_prepared_leaf(
     caller_code_id: u64,
     continuation_pc: u32,
 ) -> Option<u64> {
-    if context.requires_execution_checkpoints()
+    if context.vm.frame().pc != 0
+        || context.requires_execution_checkpoints()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.active_jit_observes_interpreted_sites
     {

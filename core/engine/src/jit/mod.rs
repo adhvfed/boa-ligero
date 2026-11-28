@@ -3067,8 +3067,12 @@ impl JitBackend {
         self.diagnostics.is_some()
     }
 
-    /// Whether the interpreter must decode any pre-operation diagnostic site.
+    /// Preserve canonical instruction boundaries when profiling individual operations.
     pub(crate) const fn observes_interpreted_sites(&self) -> bool {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if self.ssa_prototype.is_some() {
+            return true;
+        }
         self.observes_call_sites() || self.observes_storage_sites()
     }
 
@@ -3393,7 +3397,10 @@ impl JitBackend {
         }
 
         let frame = context.vm.frame();
-        if frame.pc != 0 || frame.jit_entry_attempted() {
+        if (frame.pc != 0
+            && (frame.this_offset == 0 || frame.pc != frame.code_block.argument_prologue_end))
+            || frame.jit_entry_attempted()
+        {
             return None;
         }
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -3402,6 +3409,7 @@ impl JitBackend {
         }
         let frame = context.vm.frame();
         let code_id = frame.code_block.debug_id;
+        let start = frame.pc;
         let entry = if self.diagnostics.is_none() {
             CachedEntry {
                 entry: frame.code_block.jit_ready_entry(self.id)?,
@@ -3435,7 +3443,7 @@ impl JitBackend {
         frame.mark_jit_entry_attempted();
         self.stats.cache_requests = self.stats.cache_requests.saturating_add(1);
         self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
-        Some(self.invoke_entry(entry, code_id, context, 0, false))
+        Some(self.invoke_entry(entry, code_id, context, start, false))
     }
 
     /// Account for an unmetered entry which the caller will invoke
@@ -3444,7 +3452,8 @@ impl JitBackend {
         let frame = context.vm.frame();
         if self.health != JitBackendHealth::Active
             || self.diagnostics.is_some()
-            || frame.pc != 0
+            || (frame.pc != 0
+                && (frame.this_offset == 0 || frame.pc != frame.code_block.argument_prologue_end))
             || frame.jit_entry_attempted()
             || context.requires_execution_checkpoints()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX

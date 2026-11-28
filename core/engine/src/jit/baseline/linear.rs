@@ -7,7 +7,8 @@ use cranelift_module::Module;
 use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direct_call};
 use crate::vm::opcode::{
     Call, GetArgument, Instruction, Move, Opcode, Pop, PopIntoRegister, PushFromRegister,
-    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
+    RegisterTransfer, SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name,
+    try_write_by_name,
 };
 use crate::{Context, JsValue};
 
@@ -98,13 +99,19 @@ impl LinearHelpers {
         context: Value,
         register_slot: Value,
         instruction: &Instruction,
+        transfer: Option<RegisterTransfer>,
     ) -> bool {
         type Helper = extern "C" fn(*mut Context, u32, u32);
 
         if let Instruction::PushFromRegister { src } = *instruction {
+            let helper = if transfer == Some(RegisterTransfer::Stack) {
+                push::<true>
+            } else {
+                push::<false>
+            };
             let helper = builder
                 .ins()
-                .iconst(self.pointer_type, push as *const () as usize as i64);
+                .iconst(self.pointer_type, helper as *const () as usize as i64);
             let src = builder.ins().iconst(types::I32, i64::from(u32::from(src)));
             builder
                 .ins()
@@ -116,7 +123,17 @@ impl LinearHelpers {
             Instruction::Move { dst, src } => (move_value, dst.into(), src.into()),
             Instruction::GetArgument { index, dst } => (get_argument, index.into(), dst.into()),
             Instruction::Pop => (pop, 0, 0),
+            Instruction::PopIntoRegister { .. }
+                if transfer == Some(RegisterTransfer::PopAccumulator) =>
+            {
+                (pop_to_accumulator, 0, 0)
+            }
             Instruction::PopIntoRegister { dst } => (pop_into_register, dst.into(), 0),
+            Instruction::SetAccumulator { src }
+                if transfer == Some(RegisterTransfer::Accumulator) =>
+            {
+                (take_to_accumulator, src.into(), 0)
+            }
             Instruction::SetAccumulator { src } => (set_accumulator, src.into(), 0),
             Instruction::SetRegisterFromAccumulator { dst } => (load_accumulator, dst.into(), 0),
             _ => return false,
@@ -155,6 +172,21 @@ impl LinearHelpers {
                 ic_index,
                 ..
             } => (read_named_data, dst.into(), value.into(), ic_index.into()),
+            Instruction::GetPropertyByValue {
+                dst, object, key, ..
+            }
+            | Instruction::GetPropertyByValuePush {
+                dst, object, key, ..
+            } => (read_indexed_data, dst.into(), object.into(), key.into()),
+            Instruction::SetPropertyByValue {
+                value,
+                key,
+                receiver,
+                object,
+                ..
+            } if usize::from(receiver) == usize::from(object) => {
+                (write_indexed_data, value.into(), object.into(), key.into())
+            }
             Instruction::SetPropertyByName {
                 value,
                 object,
@@ -222,14 +254,20 @@ impl LinearHelpers {
         builder: &mut FunctionBuilder<'_>,
         context: Value,
         register_slot: Value,
-        first: u32,
-        second: u32,
+        first: (u32, bool),
+        second: (u32, bool),
     ) {
+        let helper = match (first.1, second.1) {
+            (false, false) => push_pair::<false, false>,
+            (true, false) => push_pair::<true, false>,
+            (false, true) => push_pair::<false, true>,
+            (true, true) => push_pair::<true, true>,
+        };
         let helper = builder
             .ins()
-            .iconst(self.pointer_type, push_pair as *const () as usize as i64);
-        let first = builder.ins().iconst(types::I32, i64::from(first));
-        let second = builder.ins().iconst(types::I32, i64::from(second));
+            .iconst(self.pointer_type, helper as *const () as usize as i64);
+        let first = builder.ins().iconst(types::I32, i64::from(first.0));
+        let second = builder.ins().iconst(types::I32, i64::from(second.0));
         builder.ins().call_indirect(
             self.push_pair,
             helper,
@@ -334,7 +372,7 @@ extern "C" fn call<const OPTIMIZING: bool>(
         Opcode::Call,
         |context, _| {
             context.vm.frame_mut().pc = next;
-            Call::operation(argument_count.into(), context)
+            Call::execute::<true, true>(argument_count.into(), context)
         },
         |context, depth, pc, code_id| {
             let Some(entry) = enter_direct_call(context) else {
@@ -343,8 +381,9 @@ extern "C" fn call<const OPTIMIZING: bool>(
             let status = match entry {
                 CompiledEntry::Specialized(entry) => entry(std::ptr::from_mut(context)),
                 CompiledEntry::Boxed(entry) => {
+                    let start = context.vm.frame().pc;
                     let registers = context.vm.jit_registers();
-                    entry(std::ptr::from_mut(context), 0, registers)
+                    entry(std::ptr::from_mut(context), start, registers)
                 }
             };
             context.jit_finish_direct_call(depth, code_id, pc, next, status)
@@ -406,6 +445,53 @@ extern "C" fn write_named_data(context: *mut Context, value: u32, object: u32, i
     u8::from(try_write_by_name(object, value, context, index.into()).is_ok())
 }
 
+extern "C" fn read_indexed_data(context: *mut Context, dst: u32, object: u32, key: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let vm = &mut context.vm;
+    let value = (|| {
+        let index = u32::try_from(vm.get_register(key as usize).as_integer32()?).ok()?;
+        let object = vm.get_register(object as usize).as_object_borrowed()?;
+        if !object.is_array() {
+            return None;
+        }
+        object
+            .borrow()
+            .properties()
+            .get_indexed_data_property(index)
+    })();
+    let Some(value) = value else { return 0 };
+    vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn write_indexed_data(context: *mut Context, value: u32, object: u32, key: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let vm = &context.vm;
+    let Some(index) = vm
+        .get_register(key as usize)
+        .as_integer32()
+        .and_then(|index| u32::try_from(index).ok())
+    else {
+        return 0;
+    };
+    let Some(array) = vm.get_register(object as usize).as_object_borrowed() else {
+        return 0;
+    };
+    if !array.is_array() {
+        return 0;
+    }
+    let Ok(mut array) = array.try_borrow_mut() else {
+        return 0;
+    };
+    u8::from(
+        array
+            .properties_mut()
+            .set_dense_property(index, vm.get_register(value as usize)),
+    )
+}
+
 extern "C" fn move_value(context: *mut Context, dst: u32, src: u32) {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
@@ -436,23 +522,46 @@ extern "C" fn set_accumulator(context: *mut Context, src: u32, _: u32) {
     SetAccumulator::operation(src.into(), context);
 }
 
+extern "C" fn take_to_accumulator(context: *mut Context, src: u32, _: u32) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let value = context.vm.take_register(src as usize);
+    context.vm.set_return_value(value);
+}
+
+extern "C" fn pop_to_accumulator(context: *mut Context, _: u32, _: u32) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let value = context.vm.stack.pop();
+    context.vm.set_return_value(value);
+}
+
 extern "C" fn load_accumulator(context: *mut Context, dst: u32, _: u32) {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     SetRegisterFromAccumulator::operation(dst.into(), context);
 }
 
-extern "C" fn push(context: *mut Context, src: u32, register_slot: *mut *mut JsValue) {
+extern "C" fn push<const TAKE: bool>(
+    context: *mut Context,
+    src: u32,
+    register_slot: *mut *mut JsValue,
+) {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
-    PushFromRegister::operation(src.into(), context);
+    if TAKE {
+        let value = context.vm.take_register(src as usize);
+        context.vm.stack.push(value);
+    } else {
+        PushFromRegister::operation(src.into(), context);
+    }
     if !register_slot.is_null() {
         // SAFETY: generated code passes an aligned slot in its live activation.
         unsafe { register_slot.write(context.vm.jit_registers()) };
     }
 }
 
-extern "C" fn push_pair(
+extern "C" fn push_pair<const FIRST: bool, const SECOND: bool>(
     context: *mut Context,
     register_slot: *mut *mut JsValue,
     first: u32,
@@ -462,7 +571,7 @@ extern "C" fn push_pair(
     let context = unsafe { &mut *context };
     context
         .vm
-        .jit_push_register_pair(first as usize, second as usize);
+        .jit_push_register_pair::<FIRST, SECOND>(first as usize, second as usize);
     // SAFETY: the unmetered activation supplies a live, aligned register slot.
     unsafe { register_slot.write(context.vm.jit_registers()) };
 }

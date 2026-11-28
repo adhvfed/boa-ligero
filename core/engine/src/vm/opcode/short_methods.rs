@@ -483,7 +483,7 @@ pub(super) fn invocation<'a>(
         .get_or_init(|| Plan::parse(code))
         .as_ref()?;
     if !object.uses_ordinary_property_reads()
-        || context.collects_jit_feedback()
+        || context.observes_interpreter_instructions()
         || context.requires_execution_checkpoints()
         || cfg!(feature = "arith-instrument")
     {

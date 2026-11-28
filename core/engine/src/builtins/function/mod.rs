@@ -1063,12 +1063,12 @@ pub(crate) fn function_call(
 ) -> JsResult<CallValue> {
     // SAFETY: The `[[Call]]` vtable entry is installed by `OrdinaryFunction::internal_methods`.
     let function = unsafe { function_object.downcast_ref_unchecked::<OrdinaryFunction>() };
-    prepare_function_call(function_object, function, argument_count, context)?;
+    prepare_function_call::<false>(function_object, function, argument_count, context)?;
     Ok(CallValue::Ready)
 }
 
 /// Prepare an ordinary ECMAScript call using the callee's existing borrow.
-pub(crate) fn prepare_function_call(
+pub(crate) fn prepare_function_call<const BOXED: bool>(
     function_object: &JsObject,
     function: Ref<'_, OrdinaryFunction>,
     argument_count: usize,
@@ -1119,11 +1119,28 @@ pub(crate) fn prepare_function_call(
             .patch_last_native(native_source_info);
     }
 
+    #[cfg(feature = "jit")]
+    let boxed_entry = BOXED
+        && !context.active_jit_observes_interpreted_sites
+        && matches!(
+            frame
+                .code_block()
+                .jit_ready_entry(context.active_jit_backend_id),
+            Some(crate::jit::CompiledEntry::Boxed(_))
+        )
+        && context.runtime_limits().loop_iteration_limit() == u64::MAX;
+    #[cfg(not(feature = "jit"))]
+    let boxed_entry = false;
+
     if frame.code_block().argument_prologue_end != 0
         && !cfg!(feature = "trace")
-        && !context.collects_jit_feedback()
+        && (!context.collects_jit_feedback() || boxed_entry)
         && !context.requires_execution_checkpoints()
     {
+        #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+        if boxed_entry {
+            context.vm.boxed_reused_argument_frames += 1;
+        }
         context.vm.push_frame_reusing_arguments(frame);
     } else {
         context.vm.push_frame(frame);

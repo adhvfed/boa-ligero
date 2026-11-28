@@ -192,7 +192,7 @@ pub(super) unsafe fn interpret_method_call(
     // SAFETY: The interpreter guarantees the current instruction bytes are live.
     let (argument_count, width) = IndexOperand::decode(unsafe { operands.as_ref() }, 0);
     context.vm.frame_mut().pc = pc + 1 + width as u32;
-    if let ControlFlow::Break(record) = Call::execute::<true>(argument_count, context) {
+    if let ControlFlow::Break(record) = Call::execute::<true, false>(argument_count, context) {
         *completion = Some(record);
         true
     } else {
@@ -424,15 +424,15 @@ impl Call {
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
-        Self::execute::<false>(argument_count, context)
+        Self::execute::<false, false>(argument_count, context)
     }
 
     #[inline(always)]
-    fn execute<const INTERPRETER: bool>(
+    pub(crate) fn execute<const SHORT_METHODS: bool, const BOXED: bool>(
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
-        match Self::try_call::<INTERPRETER>(argument_count, context) {
+        match Self::try_call::<SHORT_METHODS, BOXED>(argument_count, context) {
             Ok(false) => Self::run_denied_leaf(context),
             Ok(true) => ControlFlow::Continue(()),
             Err(error) => context.handle_error(error),
@@ -440,7 +440,7 @@ impl Call {
     }
 
     #[inline(always)]
-    fn try_call<const INTERPRETER: bool>(
+    fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> JsResult<bool> {
@@ -456,7 +456,7 @@ impl Call {
 
         if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
             #[cfg(not(feature = "trace"))]
-            if INTERPRETER
+            if SHORT_METHODS
                 && let Some(invocation) =
                     super::short_methods::invocation(&function, argument_count, context)
             {
@@ -498,7 +498,8 @@ impl Call {
                             )
                         });
                         if let Some(prepared) = prepared {
-                            prepare_function_call(
+                            // The prepared operands resume at the terminal bytecode.
+                            prepare_function_call::<false>(
                                 &object,
                                 function,
                                 argument_count,
@@ -508,6 +509,10 @@ impl Call {
                             #[cfg(test)]
                             {
                                 context.vm.prepared_forward_calls += 1;
+                                #[cfg(feature = "jit")]
+                                if BOXED {
+                                    context.vm.boxed_prepared_forward_calls += 1;
+                                }
                             }
                             return Ok(false);
                         }
@@ -518,7 +523,7 @@ impl Call {
             if Self::try_emotion_hash(&function, argument_count, context)? {
                 return Ok(true);
             }
-            prepare_function_call(
+            prepare_function_call::<BOXED>(
                 &object,
                 function,
                 argument_count,
@@ -720,7 +725,7 @@ impl CallSpread {
         };
 
         if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
-            return prepare_function_call(
+            return prepare_function_call::<false>(
                 &object,
                 function,
                 argument_count,

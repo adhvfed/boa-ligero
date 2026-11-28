@@ -175,6 +175,14 @@ pub struct Vm {
 
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) short_method_calls: u64,
+    #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+    pub(crate) boxed_register_hits: u64,
+    #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+    pub(crate) boxed_register_misses: u64,
+    #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+    pub(crate) boxed_reused_argument_frames: u64,
+    #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+    pub(crate) boxed_prepared_forward_calls: u64,
 
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) prepared_forward_calls: u64,
@@ -689,6 +697,14 @@ impl Vm {
             pure_reader_loop_calls_elided: 0,
             #[cfg(all(test, not(feature = "trace")))]
             short_method_calls: 0,
+            #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+            boxed_register_hits: 0,
+            #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+            boxed_register_misses: 0,
+            #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+            boxed_reused_argument_frames: 0,
+            #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+            boxed_prepared_forward_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             prepared_forward_calls: 0,
             #[cfg(not(feature = "trace"))]
@@ -797,12 +813,22 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn jit_push_register_pair(&mut self, first: usize, second: usize) {
-        let values = [
-            self.get_register(first).clone(),
-            self.get_register(second).clone(),
-        ];
-        self.stack.stack.extend(values);
+    pub(crate) fn jit_push_register_pair<const FIRST: bool, const SECOND: bool>(
+        &mut self,
+        first: usize,
+        second: usize,
+    ) {
+        let first = if FIRST {
+            self.take_register(first)
+        } else {
+            self.get_register(first).clone()
+        };
+        let second = if SECOND {
+            self.take_register(second)
+        } else {
+            self.get_register(second).clone()
+        };
+        self.stack.stack.extend([first, second]);
     }
 
     /// Takes the value from a register, replacing it with `undefined`.
@@ -1771,6 +1797,64 @@ impl Context {
         ControlFlow::Continue(())
     }
 
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    fn dispatch_interpreter_image(
+        &mut self,
+        opcode: Opcode,
+        pc: u32,
+        operands: std::ptr::NonNull<[u8]>,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        if let Err(error) = self.consume_instruction_budget() {
+            if let ControlFlow::Break(record) = self.handle_error(error.into()) {
+                *completion = Some(record);
+                return true;
+            }
+            return false;
+        }
+        // SAFETY: the current frame retains the image until the handler
+        // has decoded its operands. A successful budget check leaves that frame in place.
+        unsafe { opcode.dispatch_interpreter(self, pc, operands, completion) }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn scheduler_bytecode<const OBSERVE_SITES: bool>(code: &CodeBlock) -> &[u8] {
+        #[cfg(not(feature = "trace"))]
+        if !OBSERVE_SITES {
+            return code.bytecode.interpreter_bytes();
+        }
+        code.bytecode.canonical_bytes()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn dispatch_scheduler_opcode<const OBSERVE_SITES: bool>(
+        &mut self,
+        backend: &mut crate::jit::JitBackend,
+        opcode: Opcode,
+        pc: u32,
+        #[cfg(not(feature = "trace"))] operands: std::ptr::NonNull<[u8]>,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        #[cfg(not(feature = "trace"))]
+        if !OBSERVE_SITES {
+            return self.dispatch_interpreter_image(opcode, pc, operands, completion);
+        }
+        if OBSERVE_SITES {
+            self.observe_jit_interpreted_site(backend, opcode, pc);
+        }
+        if let ControlFlow::Break(record) = self.execute_one(
+            |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
+            opcode,
+        ) {
+            *completion = Some(record);
+            return true;
+        }
+        false
+    }
+
     /// Run a scheduler-owned interpreter frame to its next frame transition.
     #[cfg(feature = "jit")]
     pub(crate) fn run_interpreter_until_frame_change(
@@ -1815,38 +1899,36 @@ impl Context {
         frame_depth: usize,
         backend: &mut crate::jit::JitBackend,
     ) -> ControlFlow<CompletionRecord> {
+        let mut completion = None;
         while self.vm.frames.len() == frame_depth {
             let frame = self.vm.frame();
             let pc = frame.pc;
             let code_id = frame.code_block.debug_id;
-            let Some(byte) = frame
-                .code_block
-                .bytecode
-                .canonical_bytes()
-                .get(frame.pc as usize)
+            let Some((&byte, operands)) =
+                Self::scheduler_bytecode::<OBSERVE_SITES>(&frame.code_block)
+                    .get(pc as usize..)
+                    .and_then(<[u8]>::split_first)
             else {
                 return ControlFlow::Break(CompletionRecord::Throw(JsError::from_native(
                     JsNativeError::error(),
                 )));
             };
-            let opcode = Opcode::decode(*byte);
+            let opcode = Opcode::decode(byte);
             let can_observe_loop_backedge =
                 crate::jit::JitBackend::can_observe_loop_backedge_opcode(opcode);
-
-            if OBSERVE_SITES {
-                self.observe_jit_interpreted_site(backend, opcode, pc);
-            }
-
-            if let ControlFlow::Break(value) = self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
-
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
-                },
+            #[cfg(not(feature = "trace"))]
+            let operands = std::ptr::NonNull::from(operands);
+            #[cfg(feature = "trace")]
+            let _ = operands;
+            if self.dispatch_scheduler_opcode::<OBSERVE_SITES>(
+                backend,
                 opcode,
+                pc,
+                #[cfg(not(feature = "trace"))]
+                operands,
+                &mut completion,
             ) {
-                return ControlFlow::Break(value);
+                return ControlFlow::Break(completion.expect("scheduler completion"));
             }
 
             let observed_backedge =
@@ -2188,6 +2270,20 @@ impl Context {
         backend: &mut crate::jit::JitBackend,
         caller_depth: usize,
     ) -> JitRunOutcome {
+        if backend.observes_interpreted_sites() {
+            self.run_jit_scheduler::<true>(backend, caller_depth)
+        } else {
+            self.run_jit_scheduler::<false>(backend, caller_depth)
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_jit_scheduler<const OBSERVE_SITES: bool>(
+        &mut self,
+        backend: &mut crate::jit::JitBackend,
+        caller_depth: usize,
+    ) -> JitRunOutcome {
+        let mut completion = None;
         'scheduler: loop {
             if self.vm.frames.len() <= caller_depth {
                 return JitRunOutcome::ReachedCaller;
@@ -2264,33 +2360,29 @@ impl Context {
                 let old_pc = frame.pc;
                 let old_code_id = frame.code_block.debug_id;
                 let old_frame_depth = self.vm.frames.len();
-                let Some(byte) = frame
-                    .code_block
-                    .bytecode
-                    .canonical_bytes()
-                    .get(old_pc as usize)
+                let Some((&byte, operands)) =
+                    Self::scheduler_bytecode::<OBSERVE_SITES>(&frame.code_block)
+                        .get(old_pc as usize..)
+                        .and_then(<[u8]>::split_first)
                 else {
                     return JitRunOutcome::Completed(CompletionRecord::Throw(
                         JsError::from_native(JsNativeError::error()),
                     ));
                 };
-                let opcode = Opcode::decode(*byte);
-
-                if backend.observes_interpreted_sites() {
-                    self.observe_jit_interpreted_site(backend, opcode, old_pc);
-                }
-
-                match self.execute_one(
-                    |context, opcode| {
-                        let frame = context.vm.frame();
-                        let pc = frame.pc as usize;
-
-                        OPCODE_HANDLERS[opcode as usize](context, pc)
-                    },
+                let opcode = Opcode::decode(byte);
+                #[cfg(not(feature = "trace"))]
+                let operands = std::ptr::NonNull::from(operands);
+                #[cfg(feature = "trace")]
+                let _ = operands;
+                if self.dispatch_scheduler_opcode::<OBSERVE_SITES>(
+                    backend,
                     opcode,
+                    old_pc,
+                    #[cfg(not(feature = "trace"))]
+                    operands,
+                    &mut completion,
                 ) {
-                    ControlFlow::Continue(()) => {}
-                    ControlFlow::Break(value) => return JitRunOutcome::Completed(value),
+                    return JitRunOutcome::Completed(completion.expect("scheduler completion"));
                 }
 
                 if self.vm.frames.len() != old_frame_depth {

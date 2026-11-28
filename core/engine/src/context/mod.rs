@@ -282,6 +282,21 @@ impl Context {
         }
     }
 
+    /// Whether diagnostic observers need individual canonical instructions.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    #[cfg_attr(not(feature = "jit"), expect(clippy::unused_self))]
+    pub(crate) const fn observes_interpreter_instructions(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.active_jit_observes_interpreted_sites
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
+
     /// Return a snapshot of the optional context-owned JIT counters.
     #[cfg(feature = "jit")]
     #[must_use]

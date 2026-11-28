@@ -34,6 +34,8 @@ mod apply_forward;
 
 #[cfg(not(feature = "trace"))]
 mod register_blocks;
+#[cfg(all(feature = "jit", not(feature = "trace")))]
+pub(crate) use register_blocks::RegisterRun;
 
 #[cfg(not(feature = "trace"))]
 mod short_methods;
@@ -282,10 +284,38 @@ impl Default for Bytecode {
     }
 }
 
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegisterTransfer {
+    Stack,
+    Accumulator,
+    PopAccumulator,
+}
+
 impl Bytecode {
     /// Read the instruction stream used by decoding, tracing, and native lowering.
     pub(crate) fn canonical_bytes(&self) -> &[u8] {
         &self.canonical
+    }
+
+    /// Read a compiler-marked final use independently of interpreter quickening.
+    #[cfg(feature = "jit")]
+    pub(crate) fn register_transfer_at(&self, pc: u32) -> Option<RegisterTransfer> {
+        #[cfg(not(feature = "trace"))]
+        {
+            let opcode = self.transfer_image.as_deref()?.get(pc as usize).copied()?;
+            match Opcode::decode(opcode) {
+                transfers::TAKE_TO_STACK => Some(RegisterTransfer::Stack),
+                transfers::TAKE_TO_ACCUMULATOR => Some(RegisterTransfer::Accumulator),
+                transfers::POP_TO_ACCUMULATOR => Some(RegisterTransfer::PopAccumulator),
+                _ => None,
+            }
+        }
+        #[cfg(feature = "trace")]
+        {
+            let _ = (pc, self);
+            None
+        }
     }
 
     /// Replace an opcode of the same width while the compiler owns this bytecode.
@@ -334,14 +364,26 @@ impl Bytecode {
         plan
     }
 
-    pub(crate) fn warm_register_blocks(&self) {
+    pub(crate) fn warm_register_blocks(&self, argument_prologue_end: u32) {
         if let Some(blocks) = self
             .register_blocks
-            .get_or_init(|| register_blocks::RegisterBlocks::prepare(self))
+            .get_or_init(|| register_blocks::RegisterBlocks::prepare(self, argument_prologue_end))
         {
             self.interpreter_bytes
                 .set(NonNull::from(blocks.bytes.as_ref()));
         }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn register_run_at(
+        &self,
+        pc: u32,
+        argument_prologue_end: u32,
+    ) -> Option<&RegisterRun> {
+        self.register_blocks
+            .get_or_init(|| register_blocks::RegisterBlocks::prepare(self, argument_prologue_end))
+            .as_ref()?
+            .run_at(pc)
     }
 
     pub(crate) fn interpreter_bytes(&self) -> &[u8] {

@@ -50,6 +50,166 @@ fn assert_differential(source: &str, expected: &str, osr: bool) -> Context {
     native
 }
 
+#[cfg(not(feature = "trace"))]
+fn unmetered_boxed_context() -> Context {
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    {
+        context.jit_backend.as_mut().expect("baseline").optimizing = None;
+    }
+    context
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(
+        feature = "trace",
+        feature = "jsvalue-enum",
+        feature = "arith-instrument"
+    ))
+))]
+#[test]
+fn boxed_register_runs_resume_at_the_failing_load() {
+    const SOURCE: &str = r#"
+        function compute(a, b) {
+            const sum = (a[0] + b[0]) * 2;
+            a[0] = sum;
+            return sum;
+        }
+        const a = [1.5], b = [2.5];
+        const direct = compute(a, b);
+        let reads = 0;
+        Object.defineProperty(b, '0', {
+            configurable: true,
+            get() { ++reads; a[0] = 999; return 1; },
+        });
+        const guarded = compute(a, b);
+        delete b[0];
+        Object.setPrototypeOf(b, {
+            get 0() { throw new Error('from prototype'); },
+        });
+        let error;
+        try { compute(a, b); } catch (e) { error = e.message; }
+        [direct, guarded, a[0], reads, error].join(',');
+    "#;
+    let expected = context(false, 1, 1)
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interpreter");
+    let mut native = unmetered_boxed_context();
+    let result = native.eval(Source::from_bytes(SOURCE)).expect("baseline");
+    assert_eq!(result, expected);
+    assert_eq!(
+        result,
+        JsValue::from(js_string!("8,18,18,1,from prototype"))
+    );
+    assert!(native.vm.boxed_register_hits > 0);
+    assert!(native.vm.boxed_register_misses > 0);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(
+        feature = "trace",
+        feature = "jsvalue-enum",
+        feature = "arith-instrument"
+    ))
+))]
+#[test]
+fn boxed_calls_reach_short_forwarders() {
+    const SETUP: &str = r#"
+        const receiver = {
+            bias: 5,
+            target(value) { return this.bias + value; },
+        };
+        const wrapper = {
+            receiver,
+            relay(value) { return this.receiver.target(value); },
+        };
+        function Product(total) {
+            this.total = total;
+            this.target = new.target;
+        }
+        const factory = {
+            base: 4,
+            make(value) { return new Product(this.base + value); },
+        };
+        function callMethod(value) {
+            const result = [0];
+            result[0] = wrapper.relay(value);
+            return result[0];
+        }
+        function callFactory(value) {
+            const result = [null];
+            result[0] = factory.make(value);
+            return result[0];
+        }
+        for (let i = 0; i < 4; ++i) {
+            callMethod(i);
+            callFactory(i);
+        }
+    "#;
+    let mut interpreter = context(false, 1, 1);
+    let mut native = unmetered_boxed_context();
+    for context in [&mut interpreter, &mut native] {
+        context
+            .eval(Source::from_bytes(SETUP))
+            .expect("warm short forwarders");
+    }
+    for source in [
+        "callMethod(2) === 7",
+        "{ const p = callFactory(3); p.total === 7 && p.target === Product }",
+        r#"
+            receiver.target = function throwsInside() { throw new Error("inside"); };
+            try {
+                callMethod(2);
+                false;
+            } catch (error) {
+                error.message === "inside" && error.stack.includes("relay")
+            }
+        "#,
+    ] {
+        let hits = native.vm.boxed_prepared_forward_calls;
+        let expected = interpreter.eval(Source::from_bytes(source)).unwrap();
+        let actual = native.eval(Source::from_bytes(source)).unwrap();
+        assert_eq!(actual, expected, "{source}");
+        assert_eq!(actual, JsValue::new(true), "{source}");
+        assert!(native.vm.boxed_prepared_forward_calls > hits, "{source}");
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+#[test]
+fn boxed_calls_enter_after_reusing_argument_slots() {
+    const SOURCE: &str = r#"
+        function callee(x, y) {
+            const result = [0];
+            result[0] = x + y;
+            return result[0];
+        }
+        function caller(a) {
+            const result = [0];
+            result[0] = callee(a, 4, { ignored: a });
+            return result[0];
+        }
+        [caller(5), caller(8), callee(7)].join(',');
+    "#;
+    let expected = context(false, 1, 1)
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interpreter");
+    let mut native = unmetered_boxed_context();
+    let result = native.eval(Source::from_bytes(SOURCE)).expect("baseline");
+    assert_eq!(result, expected);
+    assert_eq!(result, JsValue::from(js_string!("9,12,NaN")));
+    assert!(native.vm.boxed_reused_argument_frames > 0);
+}
+
 #[test]
 fn boxed_with_calls_use_the_resolved_receiver_and_check_binding_presence() {
     assert_differential(

@@ -12,7 +12,7 @@ const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
 
 #[inline]
 fn use_canonical(context: &Context) -> bool {
-    context.requires_execution_checkpoints() || context.collects_jit_feedback()
+    context.requires_execution_checkpoints() || context.observes_interpreter_instructions()
 }
 
 pub(super) unsafe fn take_register<const PUSH: bool>(

@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::vm::opcode::{
     Instruction, InstructionIterator, JIT_BASELINE_OPS, JIT_BASELINE_UNMETERED_OPS,
+    RegisterTransfer,
 };
 use crate::vm::{CodeBlock, Opcode};
 use crate::{Context, JsValue};
@@ -241,6 +242,11 @@ impl Plan {
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
+        if code.argument_prologue_end != 0
+            && let Some(&block) = blocks.get(&code.argument_prologue_end)
+        {
+            entries.set_entry(u128::from(code.argument_prologue_end), block);
+        }
         for operation in &self.operations {
             for &target in &operation.targets {
                 if target != 0
@@ -261,6 +267,26 @@ impl Plan {
         let mut end_of_integer_chain = 0;
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut end_of_ssa_region = 0;
+        let transfer_at = |pc| {
+            (inline && !backend.observes_interpreted_sites())
+                .then(|| code.bytecode.register_transfer_at(pc))
+                .flatten()
+        };
+        #[cfg(not(feature = "trace"))]
+        let register_blocks = inline
+            && !backend.observes_interpreted_sites()
+            && !cfg!(feature = "arith-instrument")
+            && self
+                .operations
+                .iter()
+                .any(|op| op.opcode == Opcode::GetPropertyByValue);
+        #[cfg(not(feature = "trace"))]
+        let block_signature = register_blocks.then(|| {
+            let mut signature = backend.module.make_signature();
+            signature.params.extend([AbiParam::new(ptr); 2]);
+            signature.returns.push(AbiParam::new(types::I32));
+            builder.import_signature(signature)
+        });
         for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -288,6 +314,41 @@ impl Plan {
                 ));
                 builder.switch_to_block(slow);
             }
+            #[cfg(not(feature = "trace"))]
+            if let Some(signature) = block_signature
+                && let Some(run) = code
+                    .bytecode
+                    .register_run_at(operation.pc, code.argument_prologue_end)
+                && run.benefits_from_boxed_dispatch()
+                && let Some(&next) = blocks.get(&run.end())
+            {
+                use crate::vm::opcode::RegisterRun;
+
+                let helper = builder
+                    .ins()
+                    .iconst(ptr, RegisterRun::enter_native as *const () as usize as i64);
+                let run_ptr = builder
+                    .ins()
+                    .iconst(ptr, std::ptr::from_ref(run) as usize as i64);
+                let call = builder
+                    .ins()
+                    .call_indirect(signature, helper, &[ctx, run_ptr]);
+                let pc = builder.inst_results(call)[0];
+                let slow = builder.create_block();
+                let missed = builder.create_block();
+                let completed = builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, pc, i64::from(run.end()));
+                builder.ins().brif(completed, next, &[], missed, &[]);
+                builder.switch_to_block(missed);
+                let mut targets = Switch::new();
+                for pc in run.guard_pcs().filter(|pc| *pc != operation.pc) {
+                    targets.set_entry(u128::from(pc), blocks[&pc]);
+                }
+                targets.emit(&mut builder, pc, slow);
+                builder.switch_to_block(slow);
+            }
+            let transfer = transfer_at(operation.pc);
             if let Some(linear) = &linear
                 && let Instruction::PushFromRegister { src: first } = operation.instruction
                 && let Some(second) = self.operations.get(index + 1)
@@ -300,8 +361,11 @@ impl Plan {
                     &mut builder,
                     ctx,
                     register_slot_addr,
-                    first.into(),
-                    src.into(),
+                    (first.into(), transfer == Some(RegisterTransfer::Stack)),
+                    (
+                        src.into(),
+                        transfer_at(second.pc) == Some(RegisterTransfer::Stack),
+                    ),
                 );
                 builder.ins().jump(next, &[]);
                 continue;
@@ -366,8 +430,13 @@ impl Plan {
                 builder.ins().jump(exit, &[status.into()]);
                 continue;
             }
+            let following = if transfer == Some(RegisterTransfer::PopAccumulator) {
+                self.operations.get(index + 1).expect("fused return").next
+            } else {
+                operation.next
+            };
             if let Some(linear) = &linear
-                && let Some(&next) = blocks.get(&operation.next)
+                && let Some(&next) = blocks.get(&following)
             {
                 if let Some(target) = operation.targets.first()
                     && linear.emit_branch(
@@ -403,6 +472,7 @@ impl Plan {
                     ctx,
                     register_slot_addr,
                     &operation.instruction,
+                    transfer,
                 ) {
                     builder.ins().jump(next, &[]);
                     continue;

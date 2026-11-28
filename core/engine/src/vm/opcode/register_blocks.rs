@@ -26,7 +26,7 @@ pub(super) struct RegisterBlocks {
 }
 
 #[derive(Clone, Debug)]
-struct RegisterRun {
+pub(crate) struct RegisterRun {
     steps: Box<[Step]>,
     entry_misses: Cell<u8>,
     end: u32,
@@ -198,10 +198,83 @@ impl RegisterRun {
         }
         self.end
     }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn benefits_from_boxed_dispatch(&self) -> bool {
+        let mut reads = 0;
+        let mut arithmetic = false;
+        for step in &self.steps {
+            match step.action {
+                Action::ReadIndexed(..) => reads += 1,
+                Action::Binary(
+                    Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Mod,
+                    ..,
+                ) => {
+                    arithmetic = true;
+                }
+                // Keep integer and bitwise runs in the native primitive tier.
+                Action::Binary(..) => return false,
+                _ => {}
+            }
+        }
+        reads >= 2 && arithmetic
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) const fn end(&self) -> u32 {
+        self.end
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn guard_pcs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.steps.iter().filter_map(|step| {
+            (!matches!(step.action, Action::Store(_) | Action::Copy(_))).then_some(step.pc)
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    fn execute_on_frame(&self, context: &mut Context) -> u32 {
+        let start = self.steps[0].pc;
+        let misses = self.entry_misses.get();
+        if misses >= ENTRY_MISS_LIMIT {
+            return start;
+        }
+        let vm = &mut context.vm;
+        let frame = vm.frames.last().expect("active frame");
+        let code = frame.code_block.as_ref();
+        let next = self.execute(&mut vm.stack.stack[frame.rp as usize..], code);
+        self.entry_misses
+            .set(if next == start { misses + 1 } else { 0 });
+        next
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) extern "C" fn enter_native(context: *mut Context, run: *const Self) -> u32 {
+        // SAFETY: the native activation owns the context. Its active code
+        // block retains the immutable register run until the activation exits.
+        let (run, context) = unsafe { (&*run, &mut *context) };
+        let next = run.execute_on_frame(context);
+        #[cfg(test)]
+        if next == run.end {
+            context.vm.boxed_register_hits += 1;
+        } else {
+            context.vm.boxed_register_misses += 1;
+        }
+        next
+    }
 }
 
 impl RegisterBlocks {
-    pub(super) fn prepare(code: &Bytecode) -> Option<Box<Self>> {
+    #[cfg(feature = "jit")]
+    pub(super) fn run_at(&self, pc: u32) -> Option<&RegisterRun> {
+        let index = self
+            .runs
+            .binary_search_by_key(&pc, |run| run.steps[0].pc)
+            .ok()?;
+        self.runs.get(index)
+    }
+
+    pub(super) fn prepare(code: &Bytecode, argument_prologue_end: u32) -> Option<Box<Self>> {
         let mut bytes: Option<Box<[u8]>> = None;
         let mut runs = Vec::new();
         let mut steps = Vec::new();
@@ -225,6 +298,10 @@ impl RegisterBlocks {
 
         let mut iter = InstructionIterator::new(code);
         while let Some((pc, _, instruction)) = iter.next() {
+            // The VM can enter directly after installing the arguments.
+            if pc == argument_prologue_end as usize {
+                finish(&mut steps, pc);
+            }
             if let Some(step) = Step::from_instruction(pc as u32, &instruction) {
                 steps.push(step);
                 if steps.len() == MAX_RUN_LENGTH {
@@ -249,10 +326,13 @@ pub(super) fn observe_loop_iteration(context: &Context) {
     // Arithmetic opportunity reports count executions in the opcode handlers.
     if !cfg!(feature = "arith-instrument")
         && frame.loop_iteration_count == WARMUP_ITERATIONS
-        && !context.collects_jit_feedback()
+        && !context.observes_interpreter_instructions()
         && !context.requires_execution_checkpoints()
     {
-        frame.code_block.bytecode.warm_register_blocks();
+        frame
+            .code_block
+            .bytecode
+            .warm_register_blocks(frame.code_block.argument_prologue_end);
     }
 }
 
@@ -267,7 +347,7 @@ pub(super) unsafe fn enter(
     operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if !context.requires_execution_checkpoints() && !context.collects_jit_feedback() {
+    if !context.requires_execution_checkpoints() && !context.observes_interpreter_instructions() {
         // SAFETY: the interpreter owns this instruction's operand stream.
         let (index, _) = read::<u32>(unsafe { operands.as_ref() }, 0);
         let vm = &mut context.vm;
