@@ -41,6 +41,54 @@ fn differential_with_setup(
 }
 
 #[test]
+fn boxed_call_probes_resume_after_the_site_changes_target() {
+    const WARM: &str = r#"
+        function plusOne(value) { return value + 1; }
+        function relay(callee, value) {
+            const result = [callee(value)];
+            return result[0];
+        }
+        for (let i = 0; i < 48; ++i) relay(Math.abs, -i);
+    "#;
+    const CHANGED: &str = r#"
+        let sum = 0;
+        for (let i = 0; i < 192; ++i) sum += relay(plusOne, i);
+        sum;
+    "#;
+
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    optimized.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    for context in [&mut interpreter, &mut optimized] {
+        context
+            .eval(Source::from_bytes(WARM))
+            .expect("warm the caller");
+    }
+    let backend = optimized.jit_backend.as_ref().expect("baseline");
+    assert!(
+        backend
+            .call_probes
+            .iter()
+            .flat_map(|sites| sites.iter())
+            .any(|site| site.get() > 8)
+    );
+    let previous_entries = optimized.jit_stats().expect("stats").optimizing.entries;
+    let expected = interpreter
+        .eval(Source::from_bytes(CHANGED))
+        .expect("interpret the new callee");
+    let result = optimized
+        .eval(Source::from_bytes(CHANGED))
+        .expect("run the new callee");
+    assert_eq!(result, expected);
+    assert_eq!(result, JsValue::new(18_528));
+    assert!(optimized.jit_stats().expect("stats").optimizing.entries > previous_entries);
+}
+
+#[test]
 fn both_tiers_use_canonical_arguments_and_returns_after_marked_final_uses() {
     use crate::{
         builtins::function::OrdinaryFunction,

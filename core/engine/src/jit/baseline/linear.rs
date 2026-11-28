@@ -1,5 +1,7 @@
 //! Fixed-operand continuations for linear operations with no JS re-entry.
 
+use std::cell::Cell;
+
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
@@ -21,7 +23,7 @@ pub(super) struct LinearHelpers {
     guarded: SigRef,
     return_: SigRef,
     call: SigRef,
-    optimizing: bool,
+    optimizing_call: Option<SigRef>,
 }
 
 impl LinearHelpers {
@@ -80,6 +82,11 @@ impl LinearHelpers {
             AbiParam::new(types::I32),
         ]);
         call.returns.push(AbiParam::new(types::I64));
+        let optimizing_call = optimizing.then(|| {
+            let mut signature = call.clone();
+            signature.params.push(AbiParam::new(pointer_type));
+            builder.import_signature(signature)
+        });
         let call = builder.import_signature(call);
         Self {
             pointer_type,
@@ -90,7 +97,7 @@ impl LinearHelpers {
             guarded,
             return_,
             call,
-            optimizing,
+            optimizing_call,
         }
     }
 
@@ -361,26 +368,39 @@ impl LinearHelpers {
         context: Value,
         register_slot: Value,
         (opcode, argument_count): (Opcode, u32),
-        pc: u32,
-        next_pc: u32,
+        (pc, next_pc, probe): (u32, u32, Option<&Cell<u8>>),
     ) -> Value {
-        let helper = match opcode {
-            Opcode::New => call::<false, true>,
-            Opcode::Call if self.optimizing => call::<true, false>,
-            Opcode::Call => call::<false, false>,
-            _ => unreachable!("linear call opcode"),
-        };
-        let helper = builder
-            .ins()
-            .iconst(self.pointer_type, helper as *const () as usize as i64);
         let args = builder.ins().iconst(types::I32, i64::from(argument_count));
         let pc = builder.ins().iconst(types::I32, i64::from(pc));
         let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
-        let call = builder.ins().call_indirect(
-            self.call,
-            helper,
-            &[context, register_slot, args, pc, continuation],
-        );
+        let call = if let Some(probe) = probe {
+            let helper = builder.ins().iconst(
+                self.pointer_type,
+                call_optimizing as *const () as usize as i64,
+            );
+            let probe = builder
+                .ins()
+                .iconst(self.pointer_type, std::ptr::from_ref(probe) as usize as i64);
+            builder.ins().call_indirect(
+                self.optimizing_call.expect("optimizing signature"),
+                helper,
+                &[context, register_slot, args, pc, continuation, probe],
+            )
+        } else {
+            let helper = match opcode {
+                Opcode::Call => call::<false>,
+                Opcode::New => call::<true>,
+                _ => unreachable!("linear call opcode"),
+            };
+            let helper = builder
+                .ins()
+                .iconst(self.pointer_type, helper as *const () as usize as i64);
+            builder.ins().call_indirect(
+                self.call,
+                helper,
+                &[context, register_slot, args, pc, continuation],
+            )
+        };
         builder.inst_results(call)[0]
     }
 }
@@ -399,7 +419,71 @@ extern "C" fn same_value(context: *mut Context, lhs: u32, rhs: u32, _: u32) -> u
     u8::from(context.vm.get_register(lhs as usize) == context.vm.get_register(rhs as usize))
 }
 
-extern "C" fn call<const OPTIMIZING: bool, const CONSTRUCT: bool>(
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+const PROBE_MISS_LIMIT: u8 = 8;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+const PROBE_RECHECK_INTERVAL: u8 = 64;
+
+extern "C" fn call_optimizing(
+    context: *mut Context,
+    register_slot: *mut *mut JsValue,
+    argument_count: u32,
+    pc: u32,
+    next: u32,
+    probe: *const Cell<u8>,
+) -> u64 {
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    {
+        // SAFETY: generated code supplies its exclusively borrowed context.
+        let context = unsafe { &mut *context };
+        // SAFETY: the backend retains this cell for the activation's lifetime.
+        let probe = unsafe { &*probe };
+        let state = probe.get();
+        // Keep sampling after a run of rejected callees so changes at the
+        // site can supply feedback and resume ordinary tier-up.
+        if state > PROBE_MISS_LIMIT {
+            probe.set(state - 1);
+        } else {
+            let mut viable = false;
+            let status = super::optimizing::try_call_with_viability(
+                context,
+                argument_count as usize,
+                pc,
+                next,
+                &mut viable,
+            );
+            if !viable {
+                probe.set(if state >= PROBE_MISS_LIMIT - 1 {
+                    PROBE_MISS_LIMIT + PROBE_RECHECK_INTERVAL - 1
+                } else {
+                    state + 1
+                });
+            } else if state != 0 {
+                probe.set(0);
+            }
+            if let Some(status) = status {
+                if status == u64::from(next) {
+                    if context.requires_execution_checkpoints() {
+                        return JitExit::encode_with_reason(
+                            JitExitKind::Deopt,
+                            JitExitReason::EntryGuard,
+                            next,
+                        );
+                    }
+                    // SAFETY: the baseline activation owns this aligned address.
+                    unsafe { register_slot.write(context.vm.jit_registers()) };
+                }
+                return status;
+            }
+        }
+    }
+    #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
+    let _ = probe;
+    call::<false>(context, register_slot, argument_count, pc, next)
+}
+
+#[inline]
+extern "C" fn call<const CONSTRUCT: bool>(
     context: *mut Context,
     register_slot: *mut *mut JsValue,
     argument_count: u32,
@@ -408,24 +492,6 @@ extern "C" fn call<const OPTIMIZING: bool, const CONSTRUCT: bool>(
 ) -> u64 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
-    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-    if OPTIMIZING
-        && let Some(status) =
-            super::optimizing::try_call(context, argument_count as usize, pc, next)
-    {
-        if status == u64::from(next) {
-            if context.requires_execution_checkpoints() {
-                return JitExit::encode_with_reason(
-                    JitExitKind::Deopt,
-                    JitExitReason::EntryGuard,
-                    next,
-                );
-            }
-            // SAFETY: the baseline activation owns this aligned address.
-            unsafe { register_slot.write(context.vm.jit_registers()) };
-        }
-        return status;
-    }
     let status = context.jit_execute_operation_with_call::<false>(
         pc,
         if CONSTRUCT { Opcode::New } else { Opcode::Call },
