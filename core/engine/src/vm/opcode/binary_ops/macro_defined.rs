@@ -236,9 +236,13 @@ impl InstanceOf {
         (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let lhs = context.vm.get_register(lhs.into()).clone();
-        let rhs = context.vm.get_register(rhs.into()).clone();
-        let value = lhs.instance_of(&rhs, context)?;
+        let lhs = context.vm.get_register(lhs.into());
+        let rhs = context.vm.get_register(rhs.into());
+        let value = if let Some(result) = lhs.try_ordinary_instance_of(rhs, context) {
+            result
+        } else {
+            lhs.clone().instance_of_slow(&rhs.clone(), context)?
+        };
         context.vm.set_register(dst.into(), value.into());
         Ok(())
     }

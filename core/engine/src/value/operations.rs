@@ -455,6 +455,23 @@ impl JsValue {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-instanceofoperator
     pub fn instance_of(&self, target: &Self, context: &mut Context) -> JsResult<bool> {
+        if let Some(result) = self.try_ordinary_instance_of(target, context) {
+            return Ok(result);
+        }
+        self.instance_of_slow(target, context)
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_ordinary_instance_of(
+        &self,
+        target: &Self,
+        context: &Context,
+    ) -> Option<bool> {
+        let result = context.constructor_prototypes().instance_of(self, target)?;
+        context.check_runtime_limits().is_ok().then_some(result)
+    }
+
+    pub(crate) fn instance_of_slow(&self, target: &Self, context: &mut Context) -> JsResult<bool> {
         // 1. If Type(target) is not Object, throw a TypeError exception.
         if !target.is_object() {
             return Err(JsNativeError::typ()

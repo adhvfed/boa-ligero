@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) mod immutable_prototype;
+pub(crate) mod prototype;
 pub(crate) mod string;
 
 /// A lightweight wrapper around [`Context`] used in [`InternalObjectMethods`].

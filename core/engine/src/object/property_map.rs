@@ -4,7 +4,7 @@ use super::{
         ChangeTransitionAction, RootShape, Shape, UniqueShape,
         property_table::PropertyTableInner,
         shared_shape::TransitionKey,
-        slot::{Slot, SlotAttributes},
+        slot::{Slot, SlotAttributes, SlotIndex},
     },
 };
 use crate::{JsValue, property::PropertyDescriptorBuilder};
@@ -683,14 +683,18 @@ impl PropertyMap {
     /// return `None` so callers can preserve their observable slow paths.
     #[must_use]
     pub(crate) fn get_own_named_data_property_value(&self, key: &PropertyKey) -> Option<&JsValue> {
+        self.storage
+            .get(self.get_own_named_data_property_index(key)? as usize)
+    }
+
+    /// Find the storage index of an own named data property.
+    #[inline]
+    pub(crate) fn get_own_named_data_property_index(&self, key: &PropertyKey) -> Option<SlotIndex> {
         if matches!(key, PropertyKey::Index(_)) {
             return None;
         }
         let slot = self.shape.lookup(key)?;
-        if slot.attributes.is_accessor_descriptor() {
-            return None;
-        }
-        self.storage.get(slot.index as usize)
+        (!slot.attributes.is_accessor_descriptor()).then_some(slot.index)
     }
 
     /// Get the property with the given key from the [`PropertyMap`].

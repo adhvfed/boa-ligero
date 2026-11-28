@@ -209,6 +209,14 @@ impl JsData for OrdinaryFunction {
 }
 
 impl OrdinaryFunction {
+    #[inline]
+    pub(crate) fn has_ordinary_call(object: &JsObject) -> bool {
+        std::ptr::fn_addr_eq::<
+            _,
+            fn(&JsObject, usize, &mut InternalMethodCallContext<'_>) -> JsResult<CallValue>,
+        >(object.vtable().__call__, function_call)
+    }
+
     pub(crate) fn new(
         code: Gc<CodeBlock>,
         environments: EnvironmentStack,
@@ -429,6 +437,13 @@ impl BuiltInConstructor for BuiltInFunctionObject {
 }
 
 impl BuiltInFunctionObject {
+    #[inline]
+    pub(crate) fn is_has_instance(method: &JsObject) -> bool {
+        method
+            .downcast_ref::<NativeFunctionObject>()
+            .is_some_and(|method| method.f.is_pointer(Self::has_instance))
+    }
+
     /// `CreateDynamicFunction ( constructor, newTarget, kind, args )`
     ///
     /// More information:

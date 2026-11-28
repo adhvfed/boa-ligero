@@ -167,6 +167,9 @@ pub struct Context {
     optimizer_options: OptimizerOptions,
     lazy_functions: bool,
     root_shape: RootShape,
+    constructor_prototypes: std::cell::OnceCell<
+        Box<crate::object::internal_methods::prototype::ConstructorPrototypeCache>,
+    >,
 
     /// Unique identifier for each parser instance used during the context lifetime.
     parser_identifier: u32,
@@ -218,6 +221,12 @@ impl Default for Context {
 
 // ==== Public API ====
 impl Context {
+    pub(crate) fn constructor_prototypes(
+        &self,
+    ) -> &crate::object::internal_methods::prototype::ConstructorPrototypeCache {
+        self.constructor_prototypes.get_or_init(Box::default)
+    }
+
     /// Enable the Cranelift tier for this context.
     ///
     /// The tier is enabled when a context is created unless the embedder uses
@@ -1612,6 +1621,7 @@ impl ContextBuilder {
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
             lazy_functions: true,
             root_shape,
+            constructor_prototypes: std::cell::OnceCell::new(),
             parser_identifier: 0,
             can_block: self.can_block,
             data: HostDefined::default(),
