@@ -833,6 +833,22 @@ fn dense_hole_fills_respect_inherited_and_non_extensible_indices() {
 }
 
 #[test]
+fn unproductive_optimized_entry_does_not_recompile() {
+    let stats = differential(
+        r#"
+        function guarded(value) { return value ^ 5; }
+        function run(value) { try { return guarded(value); } finally {} }
+        let result = 0;
+        for (let i = 0; i < 120; ++i) result += run("7");
+        String(result);
+        "#,
+        "240",
+    );
+    assert_eq!(stats.compiled, 1, "{stats:?}");
+    assert_eq!(stats.exits, 8, "{stats:?}");
+}
+
+#[test]
 fn optimized_call_exits_refresh_target_feedback() {
     let stats = differential(
         r#"

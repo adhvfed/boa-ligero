@@ -38,6 +38,8 @@ const MAX_WORK: usize = 100_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
+/// Project this much IR work per completed entry when considering a retry.
+const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
@@ -282,10 +284,19 @@ struct Artifact {
     reclaims_roots: bool,
     retains_frame: bool,
     enabled: Cell<u8>,
+    retry: Cell<bool>,
+    ir_work: usize,
     misses: Cell<u8>,
     samples: Cell<u64>,
     sampled_exits: Cell<u64>,
     dependencies: graph::Dependencies,
+}
+
+impl Artifact {
+    fn refresh_call_targets(&self) {
+        self.retry.set(true);
+        self.enabled.set(0);
+    }
 }
 
 struct CallExit {
@@ -924,9 +935,9 @@ impl Tier {
         // Let a new ordinary target improve the next version. Both the
         // immediate caller and the entry may have embedded the old choice.
         if let Some(previous) = &caller.artifact {
-            previous.enabled.set(0);
+            previous.refresh_call_targets();
         }
-        artifact.enabled.set(0);
+        artifact.refresh_call_targets();
         if from_loop && let Some(Some(owner)) = self.functions.get_mut(&entry) {
             owner.loop_refresh = true;
         }
@@ -976,11 +987,14 @@ impl Tier {
             *viable = true;
             return Some((key, artifact));
         }
-        if let Some(artifact) = &candidate.artifact
-            && artifact.enabled.get() != 0
-        {
-            *viable = true;
-            return Some((key, Rc::clone(artifact)));
+        if let Some(artifact) = &candidate.artifact {
+            if artifact.enabled.get() != 0 {
+                *viable = true;
+                return Some((key, Rc::clone(artifact)));
+            }
+            if !artifact.retry.get() {
+                return None;
+            }
         }
         if candidate.versions >= candidate.version_limit() {
             return None;
@@ -1191,6 +1205,12 @@ impl Tier {
         let misses = artifact.misses.get().saturating_add(1);
         artifact.misses.set(misses);
         if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+            // A repeat of this version would have to recover its compile
+            // work over a similar number of completed optimized entries.
+            let completed = samples.saturating_sub(exits);
+            if completed.saturating_mul(RETRY_IR_PER_COMPLETED_ENTRY) >= artifact.ir_work as u64 {
+                artifact.retry.set(true);
+            }
             artifact.enabled.set(0);
         }
     }
