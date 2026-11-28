@@ -548,17 +548,27 @@ impl Tier {
             #[cfg(test)]
             collect: self.collect,
         };
-        let root_input = |value: &JsValue| {
-            let mut input = Value::borrowed(value);
-            if !input.owner.is_null() {
-                input.owner = activation.roots.push(value.clone());
-            }
-            input
-        };
+        let stack = &ctx.vm.stack;
         let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 1];
-        inputs[0] = root_input(ctx.vm.stack.calling_convention_get_this(argc));
-        for (index, input) in inputs[1..].iter_mut().take(argc).enumerate() {
-            *input = root_input(ctx.vm.stack.calling_convention_get_argument(argc, index)?);
+        let mut borrowed =
+            [const { MaybeUninit::<ManuallyDrop<JsValue>>::uninit() }; MAX_ARGUMENTS + 1];
+        for (index, (input, slot)) in inputs
+            .iter_mut()
+            .zip(&mut borrowed)
+            .take(argc + 1)
+            .enumerate()
+        {
+            let value = if index == 0 {
+                stack.calling_convention_get_this(argc)
+            } else {
+                stack.calling_convention_get_argument(argc, index - 1)?
+            };
+            // SAFETY: the original call record owns the value. Copy just
+            // its typed representation into a fixed native slot. No native
+            // helper changes the VM stack before restore captures every live
+            // value, after which generated code only propagates the exit.
+            let value = slot.write(ManuallyDrop::new(unsafe { ptr::read(value) }));
+            *input = Value::borrowed(value);
         }
         let mut result = Value::undefined();
         self.stats.entries += 1;
