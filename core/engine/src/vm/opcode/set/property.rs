@@ -203,8 +203,15 @@ impl SetPropertyByValue {
         let value = context.vm.get_register(value.into()).clone();
         let key = context.vm.get_register(key.into()).clone();
         let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
-        let object = object.to_object(context)?;
+        let object = if same_receiver {
+            receiver.to_object(context)?
+        } else {
+            context
+                .vm
+                .get_register(object.into())
+                .clone()
+                .to_object(context)?
+        };
 
         let key = key.to_property_key(context)?;
 
