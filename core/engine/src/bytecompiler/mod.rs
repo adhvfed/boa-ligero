@@ -1381,14 +1381,11 @@ impl<'ctx> ByteCompiler<'ctx> {
         label
     }
 
-    /// Try to hoist a constant operand from a loop condition into a register
-    /// that is loaded once before the loop, rather than on every iteration.
-    ///
-    /// Returns `Some(HoistedOperand)` when one side of a relational comparison
-    /// is a literal value (e.g. `i < 10` hoists `10`).
+    /// Load a loop-invariant comparison operand before the loop.
     pub(crate) fn try_hoist_loop_condition(
         &mut self,
         condition: Option<&Expression>,
+        condition_before_body: bool,
     ) -> Option<HoistedOperand> {
         let condition = condition?;
         let Expression::Binary(binary) = condition else {
@@ -1404,8 +1401,13 @@ impl<'ctx> ByteCompiler<'ctx> {
             | RelationalOp::GreaterThanOrEqual => {}
             _ => return None,
         }
-        // Prefer hoisting RHS (most common pattern: `i < 10`)
-        if self.is_loop_invariant(binary.rhs()) {
+        // A binding read on the right can throw. It can precede the operand
+        // on the left only if that operand is an initialized register read.
+        if matches!(binary.rhs(), Expression::Literal(_))
+            || (condition_before_body
+                && self.is_local_register_read(binary.lhs())
+                && self.is_hoistable_script_constant(binary.rhs()))
+        {
             let reg = self.register_allocator.alloc();
             self.compile_expr(binary.rhs(), &reg);
             return Some(HoistedOperand {
@@ -1414,7 +1416,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             });
         }
         // Try LHS (less common: `0 < i`)
-        if self.is_loop_invariant(binary.lhs()) {
+        if matches!(binary.lhs(), Expression::Literal(_)) {
             let reg = self.register_allocator.alloc();
             self.compile_expr(binary.lhs(), &reg);
             return Some(HoistedOperand {
@@ -1425,37 +1427,39 @@ impl<'ctx> ByteCompiler<'ctx> {
         None
     }
 
-    /// Returns `true` if the expression is loop-invariant and would benefit
-    /// from being hoisted out of a loop (compiled once before the loop rather
-    /// than on every iteration).
-    ///
-    /// An expression qualifies if it is:
-    /// - A literal value (always immutable, always emits code)
-    /// - A `const` identifier that is NOT already optimized by
-    ///   [`compile_expr_operand`](Self::compile_expr_operand) (i.e., not local
-    ///   and not in `const_binding_cache`), since those are already handled
-    ///   with zero instructions inside the loop.
-    fn is_loop_invariant(&self, expr: &Expression) -> bool {
-        match expr {
-            Expression::Literal(_) => true,
-            Expression::Identifier(name) => {
-                let name = self.resolve_identifier_expect(*name);
-                let binding = self.lexical_scope.get_identifier_reference(name.clone());
-                // Local bindings already use persistent registers directly
-                // in compile_expr_operand — hoisting would add a redundant Move.
-                if binding.local() {
-                    return false;
-                }
-                // Cached const bindings are already handled by compile_expr_operand
-                // without emitting code — hoisting would add a redundant Move.
-                if !self.in_with && self.const_binding_cache.contains_key(&binding.locator()) {
-                    return false;
-                }
-                // Only hoist if the binding is immutable (const).
-                // Mutable bindings (let, var) can change between iterations.
-                matches!(self.lexical_scope.is_binding_mutable(&name), Some(false))
+    fn is_local_register_read(&self, expr: &Expression) -> bool {
+        let Expression::Identifier(ident) = expr.flatten() else {
+            return false;
+        };
+        let binding = self
+            .lexical_scope
+            .get_identifier_reference(self.resolve_identifier_expect(*ident));
+        binding.local() && self.local_binding_registers.contains_key(&binding)
+    }
+
+    /// Only uncached script-global constants are candidates for a binding
+    /// hoist. A module import may resolve to a live mutable binding.
+    fn is_hoistable_script_constant(&self, expr: &Expression) -> bool {
+        let Expression::Identifier(ident) = expr else {
+            return false;
+        };
+        if self.in_with {
+            return false;
+        }
+
+        let name = self.resolve_identifier_expect(*ident);
+        let mut scope = &self.lexical_scope;
+        loop {
+            if let Some(binding) = scope.get_binding_reference(&name) {
+                return scope.is_global()
+                    && !binding.local()
+                    && scope.is_binding_mutable(&name) == Some(false)
+                    && !self.const_binding_cache.contains_key(&binding.locator());
             }
-            _ => false,
+            let Some(outer) = scope.outer() else {
+                return false;
+            };
+            scope = outer;
         }
     }
 
@@ -1494,7 +1498,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 });
             }
             None => {
-                self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
+                self.compile_expr_operand_before(binary.lhs(), &[binary.rhs()], |compiler, lhs| {
                     compiler.compile_expr_operand(binary.rhs(), |compiler, rhs| {
                         label_index = compiler.next_opcode_location();
                         emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
@@ -2123,22 +2127,36 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// mutable local binding — the operand handed back for a `Local(Some(reg))`
     /// identifier *is* the binding's storage. If `inner_fn` evaluates arbitrary
     /// JS (e.g. an assignment RHS) it can clobber that operand before the
-    /// caller consumes it. Use [`Self::compile_expr_operand_stable`] in that
-    /// case.
+    /// caller consumes it. Pass the intervening expressions to
+    /// [`Self::compile_expr_operand_before`] to account for those writes.
     pub(crate) fn compile_expr_operand(
         &mut self,
         expr: &Expression,
         inner_fn: impl FnOnce(&mut Self, RegisterOperand),
     ) {
-        if let Expression::Identifier(name) = expr {
-            let name = self.resolve_identifier_expect(*name);
+        self.compile_expr_operand_before(expr, &[], inner_fn);
+    }
+
+    /// Compile an operand that is consumed after the following expressions.
+    fn compile_expr_operand_before(
+        &mut self,
+        expr: &Expression,
+        following: &[&Expression],
+        inner_fn: impl FnOnce(&mut Self, RegisterOperand),
+    ) {
+        if let Expression::Identifier(ident) = expr {
+            let name = self.resolve_identifier_expect(*ident);
             let binding = self.lexical_scope.get_identifier_reference(name);
             let index = self.get_binding(&binding);
             if let BindingKind::Local(Some(local_reg)) = &index {
-                inner_fn(self, RegisterOperand::from(*local_reg));
-                return;
-            }
-            if !self.in_with
+                if !following
+                    .iter()
+                    .any(|later| expression::writes_local_binding(later, ident.sym()))
+                {
+                    inner_fn(self, RegisterOperand::from(*local_reg));
+                    return;
+                }
+            } else if !self.in_with
                 && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
             {
                 inner_fn(self, cached_reg.into());

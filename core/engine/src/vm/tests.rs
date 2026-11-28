@@ -73,6 +73,141 @@ fn basic_op() {
 }
 
 #[test]
+fn binary_operands_preserve_values_across_right_hand_writes() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function arithmetic(a) {
+                return [a + (a = 2), a * ++a, a << --a, a].join(",");
+            }
+            function destructuring(a) {
+                return a + ({ value: a } = { value: 2 }, 0);
+            }
+            function closure(a) {
+                const update = () => ++a;
+                return a + update();
+            }
+            function evalWrite(a) {
+                return a + eval("a = 2");
+            }
+            function mapped(a) {
+                return a + (arguments[0] = 2);
+            }
+            function nestedWrite(a) {
+                const identity = x => x;
+                return a + identity(a = 2);
+            }
+            function computedClassKey(a) {
+                return a + (class { [a = 2]() {} }, 0);
+            }
+            [
+                arithmetic(1), destructuring(1), closure(1), evalWrite(1),
+                mapped(1), nestedWrite(1), computedClassKey(1),
+            ].join("|");
+        "#},
+        js_str!("3,6,12,2|1|3|3|3|3|1"),
+    )]);
+}
+
+#[test]
+fn comparisons_preserve_left_operand_across_right_hand_writes() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function branch(a) {
+                if (a < (a = 2)) return a;
+                return -1;
+            }
+            function relation(a) {
+                return a !== ++a;
+            }
+            function membership(key, object) {
+                return key in (key = "missing", object);
+            }
+            function beforeInitialization() {
+                let count = 1;
+                function iterate() {
+                    while (++count < limit) {}
+                }
+                try {
+                    iterate();
+                } catch (error) {
+                    if (!(error instanceof ReferenceError)) throw error;
+                    return count;
+                }
+                const limit = 0;
+            }
+            let bodyCount = 0;
+            function doWhileBeforeInitialization() {
+                try {
+                    do { ++bodyCount; } while (doWhileLimit < 0);
+                } catch (error) {
+                    if (!(error instanceof ReferenceError)) throw error;
+                    return bodyCount;
+                }
+            }
+            const evalLimit = 10;
+            function evalChangesLoopBinding() {
+                let index = 0;
+                while (evalLimit > index) {
+                    eval("var evalLimit = 2");
+                    ++index;
+                }
+                return index;
+            }
+            const comparisons = [
+                branch(1), relation(1), membership("present", { present: true }),
+                beforeInitialization(), doWhileBeforeInitialization(), evalChangesLoopBinding(),
+            ].join(",");
+            const doWhileLimit = 0;
+            comparisons;
+        "#},
+        js_str!("2,true,true,2,1,2"),
+    )]);
+}
+
+#[test]
+fn compound_assignments_capture_the_old_value_and_reference() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function local(a) {
+                return [a += (a = 5), a, a *= (a = 2), a].join(",");
+            }
+            function property(object, replacement) {
+                const original = object;
+                const result = object.x += (object = replacement, 5);
+                return [result, original.x, replacement.x].join(",");
+            }
+            [local(1), property({ x: 1 }, { x: 50 })].join("|");
+        "#},
+        js_str!("6,6,12,12|6,6,50"),
+    )]);
+}
+
+#[test]
+fn member_access_and_calls_capture_receivers_and_arguments_in_order() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function read(object, replacement) {
+                return object[(object = replacement, "n")];
+            }
+            function method(object, replacement) {
+                return object[(object = replacement, "m")](object.n, (object.n = 25));
+            }
+            function args(a) {
+                const pack = (...values) => values.join(",");
+                return [
+                    pack(a, (a = 2), a),
+                    pack(...[a], (a = 3), a),
+                    pack?.(a, (a = 4), a),
+                ].join("|");
+            }
+            const receiver = { n: 10, m(a, b) { return [this.n, a, b].join(","); } };
+            [read({ n: 1 }, { n: 2 }), method(receiver, { n: 20 }), args(1)].join("|");
+        "#},
+        js_str!("1|10,20,25|1,2,2|2,3,3|3,4,4"),
+    )]);
+}
+
+#[test]
 fn interpreter_dispatch_preserves_completion_and_unwinds_errors() {
     let mut context = Context::default();
     #[cfg(feature = "jit")]

@@ -17,7 +17,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_binary(&mut self, binary: &Binary, dst: &Register) {
         match binary.op() {
             BinaryOp::Arithmetic(op) => {
-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                self.compile_expr_operand_before(binary.lhs(), &[binary.rhs()], |self_, lhs| {
                     self_.compile_binary_arithmetic(op, binary.rhs(), dst, lhs);
                 });
             }
@@ -31,7 +31,7 @@ impl ByteCompiler<'_> {
                             ArithmeticOp::Add | ArithmeticOp::Sub | ArithmeticOp::Mul
                         ))
                 );
-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                self.compile_expr_operand_before(binary.lhs(), &[binary.rhs()], |self_, lhs| {
                     const UINT32_MASK: LiteralKind = LiteralKind::Num(u32::MAX as f64);
                     if let Expression::Literal(literal) = binary.rhs().flatten()
                         && match (op, literal.kind()) {
@@ -47,7 +47,7 @@ impl ByteCompiler<'_> {
                 });
             }
             BinaryOp::Relational(op) => {
-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                self.compile_expr_operand_before(binary.lhs(), &[binary.rhs()], |self_, lhs| {
                     self_.compile_binary_relational(op, binary.rhs(), dst, lhs);
                 });
             }

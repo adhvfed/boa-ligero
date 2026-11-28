@@ -9,9 +9,12 @@
 
 mod assign;
 mod binary;
+mod local_write;
 mod object_literal;
 mod unary;
 mod update;
+
+pub(super) use local_write::writes_local_binding;
 
 use std::ops::Deref;
 
