@@ -1185,9 +1185,22 @@ pub(crate) fn get_prototype_from_constructor(
     // The corresponding object must be an intrinsic that is intended to be used
     // as the [[Prototype]] value of an object.
     // 2. Let proto be ? Get(constructor, "prototype").
-    let realm = if let Some(constructor) = constructor.as_object() {
-        if let Some(proto) = constructor.get(PROTOTYPE, context)?.as_object() {
-            return Ok(proto.clone());
+    let realm = if let Some(constructor) = constructor.as_object_borrowed() {
+        let own_prototype = if constructor.uses_ordinary_property_reads() {
+            constructor
+                .borrow()
+                .properties()
+                .get_own_named_data_property_value(&PROTOTYPE.into())
+                .map(JsValue::as_object)
+        } else {
+            None
+        };
+        let prototype = match own_prototype {
+            Some(value) => value,
+            None => constructor.get(PROTOTYPE, context)?.as_object(),
+        };
+        if let Some(prototype) = prototype {
+            return Ok(prototype);
         }
         // 3. If Type(proto) is not Object, then
         // a. Let realm be ? GetFunctionRealm(constructor).
