@@ -238,6 +238,56 @@ fn member_access_and_calls_capture_receivers_and_arguments_in_order() {
 }
 
 #[test]
+fn prefix_loop_comparisons_preserve_update_order_and_fallbacks() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function descending(start) {
+                var index = start;
+                let sum = 0;
+                while (--index >= 0) sum += index;
+                return [sum, index].join(",");
+            }
+            function mirrored(start) {
+                let index = start;
+                let sum = 0;
+                for (; 0 <= --index;) sum += index;
+                return [sum, index].join(",");
+            }
+            function captured(start) {
+                let index = start;
+                const observe = () => index;
+                while (--index >= 0) {}
+                return observe();
+            }
+            function postfix(start) {
+                let index = start;
+                let count = 0;
+                while (index-- > 0) ++count;
+                return [count, index].join(",");
+            }
+            function failed() {
+                var index = Symbol();
+                try {
+                    while (++index > 0) {}
+                } catch (error) {
+                    return error instanceof TypeError && typeof index === "symbol";
+                }
+            }
+            function laterWrite(start) {
+                var index = start;
+                while (--index < (index = 8)) return index;
+                return -1;
+            }
+            [
+                descending(4), mirrored(4), captured(1), postfix(2),
+                failed(), laterWrite(3),
+            ].join("|");
+        "#},
+        js_str!("6,-1|6,-1|-1|2,-1|true|8"),
+    )]);
+}
+
+#[test]
 fn discarded_named_assignments_preserve_the_receiver_and_value() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

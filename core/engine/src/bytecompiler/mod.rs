@@ -1481,6 +1481,26 @@ impl<'ctx> ByteCompiler<'ctx> {
             }
             _ => return None,
         };
+        if let Some(constant) = hoisted {
+            let variable = if constant.is_rhs {
+                binary.lhs()
+            } else {
+                binary.rhs()
+            };
+            if let Expression::Update(update) = variable.flatten()
+                && let Some(local) = self.emit_local_prefix_update(update)
+            {
+                let constant_operand = constant.register.variable();
+                let (lhs, rhs) = if constant.is_rhs {
+                    (local, constant_operand)
+                } else {
+                    (constant_operand, local)
+                };
+                let index = self.next_opcode_location();
+                emit_fn(&mut self.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                return Some(Label { index });
+            }
+        }
         let mut label_index = Address::new(0);
         match hoisted {
             Some(h) if h.is_rhs => {
