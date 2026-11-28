@@ -79,7 +79,7 @@ struct Activation {
     objects: ObjectRoots,
     exit_frames: ArrayVec<Snapshot, MAX_FRAMES>,
     call_exit: Option<CallExit>,
-    boundary: Option<Boundary>,
+    boundary: *mut Boundary,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
@@ -127,9 +127,10 @@ struct SavedFrame {
     function: *const Function,
     inputs: *const Value,
     pc: usize,
-    state: *const Value,
+    state: *const MaybeUninit<Value>,
     operands: usize,
     loop_iterations: MaybeUninit<u64>,
+    live_registers: u32,
 }
 
 struct RootSlots {
@@ -266,6 +267,7 @@ struct Artifact {
     depth: usize,
     stack: usize,
     materializes: bool,
+    retains_frame: bool,
     enabled: Cell<u8>,
     misses: Cell<u8>,
     samples: Cell<u64>,
@@ -340,14 +342,15 @@ impl Snapshot {
             let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 1);
             let registers = function.code().register_count as usize;
             let end = registers + frame.operands;
-            let state = std::slice::from_raw_parts(frame.state, end + 1);
+            let operands =
+                std::slice::from_raw_parts(frame.state.add(registers).cast(), frame.operands);
             let owned = |values: &[Value]| values.iter().map(|value| value.clone_value()).collect();
             Self {
                 function: function.object.clone(),
                 inputs: owned(inputs),
-                registers: owned(&state[..registers]),
-                operands: owned(&state[registers..end]),
-                accumulator: state[end].clone_value(),
+                registers: (0..registers).map(|index| frame.register(index)).collect(),
+                operands: owned(operands),
+                accumulator: (*frame.state.add(end)).assume_init().clone_value(),
                 loop_iterations: if function.plan.has_loop_count {
                     frame.loop_iterations.assume_init()
                 } else {
@@ -404,6 +407,15 @@ fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this:
 }
 
 impl SavedFrame {
+    unsafe fn register(&self, index: usize) -> JsValue {
+        if self.live_registers & (1 << index) == 0 {
+            return JsValue::undefined();
+        }
+        // SAFETY: the emitter initialized each register listed in the mask.
+        // Its original owner is still live while the frame is suspended.
+        unsafe { (*self.state.add(index)).assume_init().clone_value() }
+    }
+
     unsafe fn install_boundary(&self, ctx: &mut Context) -> CallRecord {
         // SAFETY: the emitter supplied complete live input and state
         // ranges in its suspended native frame.
@@ -417,6 +429,16 @@ impl SavedFrame {
             };
             let object = function.object.as_object().expect("ordinary callee");
             prepare_frame(ctx, &object, argc, record.inputs[0].is_object());
+            self.install_operands(ctx);
+            record
+        }
+    }
+
+    unsafe fn install_operands(&self, ctx: &mut Context) {
+        // SAFETY: the frame is installed and the emitter initialized the
+        // operand and accumulator slots. A call cannot observe caller locals.
+        unsafe {
+            let function = &*self.function;
             let frame = ctx.vm.frame_mut();
             frame.pc = self.pc as u32;
             if function.plan.has_loop_count {
@@ -424,15 +446,15 @@ impl SavedFrame {
             }
             let registers = function.code().register_count as usize;
             let end = registers + self.operands;
-            let state = std::slice::from_raw_parts(self.state, end + 1);
-            for (index, value) in state[..registers].iter().enumerate() {
-                ctx.vm.set_register(index, value.clone_value());
-            }
-            for value in &state[registers..end] {
+            let operands = std::slice::from_raw_parts(
+                self.state.add(registers).cast::<Value>(),
+                self.operands,
+            );
+            for value in operands {
                 ctx.vm.stack.push(value.clone_value());
             }
-            ctx.vm.set_return_value(state[end].clone_value());
-            record
+            ctx.vm
+                .set_return_value((*self.state.add(end)).assume_init().clone_value());
         }
     }
 }
@@ -476,50 +498,96 @@ struct Boundary {
     context: *mut Context,
     continuation: u32,
     outcome: Option<Outcome>,
+    retain_frame: bool,
+    caller: Option<BoundaryCaller>,
 }
 
-extern "C" fn construct(
+struct BoundaryCaller {
+    record: CallRecord,
+    pc: u32,
+    result: JsValue,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum BoundaryStatus {
+    Miss,
+    Returned,
+    Unwound,
+    Resume,
+}
+
+impl Boundary {
+    fn remove_frame(&mut self, ctx: &mut Context) {
+        if let Some(caller) = self.caller.take() {
+            let frame = ctx.vm.pop_frame().expect("materialized caller");
+            ctx.vm.stack.truncate_to_frame(&frame);
+            caller.record.push(ctx);
+            ctx.vm.frame_mut().pc = caller.pc;
+            ctx.vm.set_return_value(caller.result);
+        }
+    }
+}
+
+extern "C" fn call_boundary<const CONSTRUCT: bool>(
     activation: *mut Activation,
     frame: *const SavedFrame,
     callee: *const JsValue,
     argc: usize,
     result: *mut Value,
-) -> u8 {
+) -> BoundaryStatus {
     // SAFETY: the call's typed owner and spill record stay valid until the
     // generated frame returns. The activation is exclusively borrowed here.
     let activation = unsafe { &mut *activation };
     if activation.roots.len.get() == MAX_ROOTS
-        || !unsafe { callee.as_ref() }
-            .and_then(JsValue::as_object_borrowed)
-            .is_some_and(|object| object.is_constructor() && object.is::<OrdinaryFunction>())
+        || (CONSTRUCT
+            && !unsafe { callee.as_ref() }
+                .and_then(JsValue::as_object_borrowed)
+                .is_some_and(|object| object.is_constructor() && object.is::<OrdinaryFunction>()))
     {
-        return 0;
+        return BoundaryStatus::Miss;
     }
-    let boundary = activation.boundary.as_mut().expect("materializing entry");
+    // SAFETY: only materializing entry code calls this helper. Its record
+    // remains at a fixed address until generated code returns.
+    let boundary = unsafe { activation.boundary.as_mut() }.expect("materializing entry");
     // SAFETY: only an entry with the scheduler's context may materialize a
     // frame. The bridge has released its backend borrow before calling it.
     let ctx = unsafe { &mut *boundary.context };
     let frame = unsafe { &*frame };
     let pc = frame.pc as u32;
-    let opcode = Opcode::New;
+    let opcode = if CONSTRUCT { Opcode::New } else { Opcode::Call };
     with_roots(&activation.objects, || {
-        let previous_pc = ctx.vm.frame().pc;
-        let previous_result = ctx.vm.take_return_value();
-        ctx.vm.frame_mut().pc = boundary.continuation;
-        let record = unsafe { frame.install_boundary(ctx) };
-        debug_assert_eq!(
-            ctx.vm
-                .stack
-                .calling_convention_get_function(argc)
-                .jit_bits(),
-            unsafe { (&*callee).jit_bits() }
-        );
+        if boundary.caller.is_some() {
+            unsafe { frame.install_operands(ctx) };
+        } else {
+            let pc = ctx.vm.frame().pc;
+            let result = ctx.vm.take_return_value();
+            ctx.vm.frame_mut().pc = boundary.continuation;
+            let record = unsafe { frame.install_boundary(ctx) };
+            boundary.caller = Some(BoundaryCaller { record, pc, result });
+        }
+        if let Some(callee) = unsafe { callee.as_ref() } {
+            debug_assert_eq!(
+                ctx.vm
+                    .stack
+                    .calling_convention_get_function(argc)
+                    .jit_bits(),
+                callee.jit_bits()
+            );
+        }
         let limits = ctx.runtime_limits();
-        let status =
-            ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize]);
+        let status = if CONSTRUCT {
+            ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+        } else {
+            let code = unsafe { &*frame.function }.code();
+            let (_, next) = code.bytecode.next_instruction(pc as usize);
+            try_call(ctx, argc, pc, next as u32).unwrap_or_else(|| {
+                ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+            })
+        };
         if status > u64::from(u32::MAX) {
             boundary.outcome = Some(Outcome::Status(status));
-            return 2;
+            return BoundaryStatus::Unwound;
         }
         let current = ctx.runtime_limits();
         if ctx.requires_execution_checkpoints()
@@ -529,26 +597,49 @@ extern "C" fn construct(
             || current.host_frame_cost() != limits.host_frame_cost()
         {
             boundary.outcome = Some(Outcome::Exit);
-            return 2;
+            return BoundaryStatus::Resume;
         }
         let value = ctx.vm.stack.pop();
-        let frame = ctx.vm.pop_frame().expect("materialized constructor caller");
-        ctx.vm.stack.truncate_to_frame(&frame);
-        record.push(ctx);
-        ctx.vm.frame_mut().pc = previous_pc;
-        ctx.vm.set_return_value(previous_result);
+        if boundary.retain_frame {
+            let frame = ctx.vm.frames.last().expect("materialized caller");
+            ctx.vm.stack.truncate_to_registers(frame);
+        } else {
+            boundary.remove_frame(ctx);
+        }
         let owner = activation.roots.push(value);
         debug_assert!(!owner.is_null());
         // SAFETY: the caller reserved the result slot and the activation
         // keeps its owning value live across later allocations.
         unsafe { result.write(Value::borrowed(&*owner)) };
         if let Some(profile) = unsafe { activation.profile.as_ref() } {
-            profile
-                .constructor_calls
-                .set(profile.constructor_calls.get() + 1);
+            let count = if CONSTRUCT {
+                &profile.constructor_calls
+            } else {
+                &profile.materialized_calls
+            };
+            count.set(count.get() + 1);
         }
-        1
+        BoundaryStatus::Returned
     })
+}
+
+extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *const SavedFrame) {
+    // SAFETY: the Resume status leaves the frame at the continuation of
+    // the committed call. The emitted snapshot supplies its live registers.
+    unsafe {
+        let boundary = (*activation)
+            .boundary
+            .as_ref()
+            .expect("materialized caller");
+        let ctx = &mut *boundary.context;
+        let frame = &*frame;
+        let mut live = frame.live_registers;
+        while live != 0 {
+            let index = live.trailing_zeros() as usize;
+            ctx.vm.set_register(index, frame.register(index));
+            live &= live - 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -564,6 +655,7 @@ struct Profile {
     global_loads: Cell<u64>,
     own_writes: Cell<u64>,
     constructor_calls: Cell<u64>,
+    materialized_calls: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -697,6 +789,7 @@ impl Tier {
             stats.global_loads = profile.global_loads.get();
             stats.own_writes = profile.own_writes.get();
             stats.constructor_calls = profile.constructor_calls.get();
+            stats.materialized_calls = profile.materialized_calls.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
@@ -972,16 +1065,19 @@ impl PreparedEntry {
         let stack_floor = (&raw const marker as usize)
             .saturating_sub(remaining)
             .saturating_add(EXIT_RESERVE);
+        let mut boundary = MATERIALIZES.then(|| Boundary {
+            context: ptr::from_mut(ctx),
+            continuation,
+            outcome: None,
+            retain_frame: artifact.retains_frame,
+            caller: None,
+        });
         let mut activation = Activation {
             roots: RootSlots::new(),
             objects: ObjectRoots::new(),
             exit_frames: ArrayVec::new(),
             call_exit: None,
-            boundary: MATERIALIZES.then(|| Boundary {
-                context: ptr::from_mut(ctx),
-                continuation,
-                outcome: None,
-            }),
+            boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
             max_depth,
             stack_floor,
             profile: self.profile,
@@ -1019,8 +1115,11 @@ impl PreparedEntry {
             &raw mut result,
             1,
         );
-        if let Some(outcome) = activation.boundary.and_then(|boundary| boundary.outcome) {
-            return Some(Execution::Boundary(outcome));
+        if let Some(mut boundary) = boundary {
+            if let Some(outcome) = boundary.outcome.take() {
+                return Some(Execution::Boundary(outcome));
+            }
+            boundary.remove_frame(ctx);
         }
         if completed != 0 {
             // SAFETY: the VM inputs and activation roots are both still live.

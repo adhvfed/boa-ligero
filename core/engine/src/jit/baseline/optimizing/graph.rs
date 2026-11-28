@@ -445,6 +445,22 @@ pub(super) struct Selected {
     stack: usize,
 }
 
+impl Selected {
+    fn retains_frame(&self, plan: &Plan) -> bool {
+        plan.materializes
+            && plan
+                .operations
+                .iter()
+                .filter(|op| match op.step {
+                    Step::Construct(_) => true,
+                    Step::Call(_) => !self.calls.contains_key(&op.pc),
+                    _ => false,
+                })
+                .nth(1)
+                .is_some()
+    }
+}
+
 /// Select out-of-line dependencies to compile before a hot caller. A
 /// polymorphic site needs its alternatives available together. Inside those
 /// dependencies, both single- and multiple-target calls can need native code.

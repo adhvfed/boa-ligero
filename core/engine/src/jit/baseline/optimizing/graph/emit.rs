@@ -158,6 +158,7 @@ pub(in super::super) fn compile(
         depth: selected.depth,
         stack: selected.stack,
         materializes: function.plan.materializes,
+        retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
         misses: Cell::new(0),
         samples: Cell::new(0),
@@ -179,7 +180,7 @@ struct Signatures {
     truth: SigRef,
     equal: SigRef,
     call: SigRef,
-    construct: SigRef,
+    runtime_call: SigRef,
     event: SigRef,
     boundary: SigRef,
 }
@@ -205,7 +206,7 @@ impl Signatures {
             truth: signature(&[WORD; 2], Some(types::I8)),
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
             call: signature(&[WORD; 7], Some(types::I8)),
-            construct: signature(&[WORD; 5], Some(types::I8)),
+            runtime_call: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
         }
@@ -317,27 +318,20 @@ struct FrameEntry<'a> {
 }
 
 impl Frame<'_> {
-    fn snapshot(
-        &self,
-        builder: &mut FunctionBuilder<'_>,
-        pc: u32,
-        operands: usize,
-        undefined: Pair,
-    ) -> Snapshot {
+    fn snapshot(&self, builder: &mut FunctionBuilder<'_>, pc: u32, operands: usize) -> Snapshot {
         let live = self.function.plan.live_registers(pc);
         let mut state = Vec::with_capacity(self.registers.len() + operands + 1);
-        state.extend(self.registers.iter().enumerate().map(|(index, slot)| {
-            if live & (1 << index) != 0 {
-                slot.get(builder)
-            } else {
-                undefined
-            }
-        }));
+        state.extend(
+            self.registers
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| (live & (1 << index) != 0).then(|| slot.get(builder))),
+        );
         state.extend(
             self.operands[..operands]
                 .iter()
                 .chain(std::iter::once(&self.accumulator))
-                .map(|slot| slot.get(builder)),
+                .map(|slot| Some(slot.get(builder))),
         );
         Snapshot {
             function: Rc::as_ptr(self.function),
@@ -348,6 +342,7 @@ impl Frame<'_> {
             pc,
             operands,
             loop_iterations: self.loop_iterations.map(|count| builder.use_var(count)),
+            live_registers: live,
             state,
             spill: self.spill,
         }
@@ -366,7 +361,8 @@ struct Snapshot {
     pc: u32,
     operands: usize,
     loop_iterations: Option<Value>,
-    state: Vec<Pair>,
+    live_registers: u32,
+    state: Vec<Option<Pair>>,
     spill: StackSlot,
 }
 
@@ -643,37 +639,27 @@ impl Emitter<'_, '_> {
                 if self.call(frame, op, argc, callers, miss) {
                     let undefined = self.immediate(JsValue::undefined().jit_bits());
                     frame.accumulator.set(self.builder, undefined);
+                } else if frame.function.plan.materializes && callers.is_empty() {
+                    self.runtime_call(
+                        frame,
+                        op,
+                        argc,
+                        runtime::call_boundary::<false> as *const () as usize,
+                        miss,
+                    );
                 } else {
                     next = Some(miss);
                 }
             }
             S::Construct(argc) => {
                 debug_assert!(callers.is_empty());
-                let undefined = self.immediate(JsValue::undefined().jit_bits());
-                let snapshot = frame.snapshot(self.builder, op.pc, op.depth, undefined);
-                let record = self.spill_frame(&snapshot);
-                let first = op.depth - argc - 2;
-                let callee = frame.operands[first + 1].get(self.builder);
-                let argc = self.word(argc);
-                let result = self.values(1);
-                let status = self.helper(
-                    self.signatures.construct,
-                    runtime::construct as *const () as usize,
-                    &[self.activation, record, callee.owner, argc, result],
+                self.runtime_call(
+                    frame,
+                    op,
+                    argc,
+                    runtime::call_boundary::<true> as *const () as usize,
+                    miss,
                 );
-                self.require_nonzero(status, miss);
-                let returned = self.builder.create_block();
-                let finished = self.builder.create_block();
-                let success = self.builder.ins().icmp_imm(IntCC::Equal, status, 1);
-                self.builder
-                    .ins()
-                    .brif(success, returned, &[], finished, &[]);
-                self.builder.switch_to_block(finished);
-                self.failed();
-                self.builder.switch_to_block(returned);
-                let value = Pair::load(self.builder, result, 0);
-                frame.operands[first].set(self.builder, value);
-                frame.accumulator.set(self.builder, undefined);
             }
             S::Return => {
                 let value = frame.accumulator.get(self.builder);
@@ -695,8 +681,7 @@ impl Emitter<'_, '_> {
         }
         // Variables may already have been assigned on the hit path. Forward
         // guarded branches flow from the blocks before those assignments.
-        let undefined = self.immediate(JsValue::undefined().jit_bits());
-        let snapshot = frame.snapshot(self.builder, op.pc, op.depth, undefined);
+        let snapshot = frame.snapshot(self.builder, op.pc, op.depth);
         if self.profiling
             && let S::Call(argc) = op.step
         {
@@ -713,6 +698,64 @@ impl Emitter<'_, '_> {
         self.capture_exit(&snapshot, callers);
     }
 
+    fn runtime_call(
+        &mut self,
+        frame: &Frame<'_>,
+        op: &Operation,
+        argc: usize,
+        helper: usize,
+        miss: Block,
+    ) {
+        let undefined = self.immediate(JsValue::undefined().jit_bits());
+        let snapshot = frame.snapshot(self.builder, op.pc, op.depth);
+        let record = self.spill_frame(&snapshot, false);
+        let first = op.depth - argc - 2;
+        let callee = frame.operands[first + 1].get(self.builder);
+        let argc = self.word(argc);
+        let result = self.values(1);
+        let status = self.helper(
+            self.signatures.runtime_call,
+            helper,
+            &[self.activation, record, callee.owner, argc, result],
+        );
+        self.require_nonzero(status, miss);
+        let returned = self.builder.create_block();
+        let finished = self.builder.create_block();
+        let success = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Returned as i64,
+        );
+        self.builder
+            .ins()
+            .brif(success, returned, &[], finished, &[]);
+        self.builder.switch_to_block(finished);
+        let restore = self.builder.create_block();
+        let stop = self.builder.create_block();
+        let changed_limits = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Resume as i64,
+        );
+        self.builder
+            .ins()
+            .brif(changed_limits, restore, &[], stop, &[]);
+        self.builder.switch_to_block(restore);
+        let record = self.spill_frame(&snapshot, true);
+        self.invoke(
+            self.signatures.capture,
+            runtime::restore_boundary_registers as *const () as usize,
+            &[self.activation, record],
+        );
+        self.builder.ins().jump(stop, &[]);
+        self.builder.switch_to_block(stop);
+        self.failed();
+        self.builder.switch_to_block(returned);
+        let value = Pair::load(self.builder, result, 0);
+        frame.operands[first].set(self.builder, value);
+        frame.accumulator.set(self.builder, undefined);
+    }
+
     fn capture_exit(&mut self, snapshot: &Snapshot, callers: &[&Snapshot]) {
         for snapshot in std::iter::once(snapshot).chain(callers.iter().rev().copied()) {
             self.capture_frame(snapshot);
@@ -721,7 +764,7 @@ impl Emitter<'_, '_> {
     }
 
     fn capture_frame(&mut self, snapshot: &Snapshot) {
-        let record = self.spill_frame(snapshot);
+        let record = self.spill_frame(snapshot, true);
         self.invoke(
             self.signatures.capture,
             runtime::capture_exit_frame as *const () as usize,
@@ -729,14 +772,21 @@ impl Emitter<'_, '_> {
         );
     }
 
-    fn spill_frame(&mut self, snapshot: &Snapshot) -> Value {
+    fn spill_frame(&mut self, snapshot: &Snapshot, include_registers: bool) -> Value {
         let inputs = match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => self.spill_values(values),
         };
         let state = self.builder.ins().stack_addr(WORD, snapshot.spill, 0);
-        for (index, value) in snapshot.state.iter().copied().enumerate() {
-            value.store(self.builder, state, index);
+        let first = if include_registers {
+            0
+        } else {
+            snapshot.state.len() - snapshot.operands - 1
+        };
+        for (index, value) in snapshot.state.iter().enumerate().skip(first) {
+            if let Some(value) = value {
+                value.store(self.builder, state, index);
+            }
         }
         let slot = self.stack(size_of::<SavedFrame>());
         let record = self.builder.ins().stack_addr(WORD, slot, 0);
@@ -754,6 +804,20 @@ impl Emitter<'_, '_> {
                 .ins()
                 .store(MemFlags::trusted(), value, record, offset as i32);
         }
+        let live = self.builder.ins().iconst(
+            types::I32,
+            i64::from(if include_registers {
+                snapshot.live_registers
+            } else {
+                0
+            }),
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            live,
+            record,
+            offset_of!(SavedFrame, live_registers) as i32,
+        );
         if let Some(iterations) = snapshot.loop_iterations {
             self.builder.ins().store(
                 MemFlags::trusted(),
@@ -785,8 +849,7 @@ impl Emitter<'_, '_> {
             .chain(first + 2..op.depth)
             .map(|index| frame.operands[index].get(self.builder))
             .collect::<Vec<_>>();
-        let undefined = self.immediate(JsValue::undefined().jit_bits());
-        let saved = frame.snapshot(self.builder, op.next, first, undefined);
+        let saved = frame.snapshot(self.builder, op.next, first);
         let returned = self.builder.create_block();
         self.builder.append_block_param(returned, WORD);
         self.builder.append_block_param(returned, WORD);

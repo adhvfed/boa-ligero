@@ -283,6 +283,16 @@ impl Stack {
         self.stack.truncate(frame.frame_pointer());
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn truncate_to_registers(&mut self, frame: &CallFrame) {
+        self.stack
+            .truncate(frame.rp as usize + frame.code_block().register_count as usize);
+    }
+
     /// Split the stack at the given frame.
     pub(crate) fn split_off_frame(&mut self, frame: &CallFrame) -> Self {
         let frame_pointer = frame.frame_pointer();

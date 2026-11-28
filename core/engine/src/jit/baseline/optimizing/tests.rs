@@ -1,8 +1,16 @@
-use crate::{Context, Source, jit::JitThresholds};
+use crate::{Context, JsValue, NativeFunction, Source, jit::JitThresholds, js_string};
 
 use super::{OptimizingStats, Tier};
 
 fn differential(source: &str, expected: &str) -> OptimizingStats {
+    differential_with_setup(source, expected, |_| {})
+}
+
+fn differential_with_setup(
+    source: &str,
+    expected: &str,
+    setup: impl Fn(&mut Context),
+) -> OptimizingStats {
     let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = Tier::new(8, true).expect("host optimizer");
@@ -12,6 +20,8 @@ fn differential(source: &str, expected: &str) -> OptimizingStats {
         function_entries: 1,
         loop_backedges: 1,
     });
+    setup(&mut interpreter);
+    setup(&mut optimized);
 
     let reference = interpreter
         .eval(Source::from_bytes(source))
@@ -28,6 +38,80 @@ fn differential(source: &str, expected: &str) -> OptimizingStats {
         .expect("optimized program");
     assert_eq!(result, reference);
     optimized.jit_stats().expect("JIT counters").optimizing
+}
+
+#[test]
+fn reused_boundary_frame_resumes_with_the_live_registers_when_limits_change() {
+    let stats = differential_with_setup(
+        r#"
+        function Item(state, value) { ++state.count; this.value = value; }
+        function build(state, value) {
+            const first = new Item(state, value);
+            const kept = state.payload;
+            state.payload = null;
+            const root = Math.sqrt(9);
+            if (state.stop) setLoopLimit();
+            const second = new Item(state, value + 1);
+            return first.value + second.value + root + kept.id;
+        }
+        function drive(state) { try { return build(state, 5); } finally {} }
+        const state = { count: 0, payload: null, stop: false };
+        let steady;
+        for (let i = 0; i < 80; ++i) {
+            state.payload = { id: 2 };
+            steady = drive(state);
+        }
+        state.payload = { id: 7 };
+        state.stop = true;
+        [steady, drive(state), state.count, state.payload].join(',');
+        "#,
+        "16,21,162,",
+        |context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("setLoopLimit"),
+                    0,
+                    NativeFunction::from_fn_ptr(|_, _, context| {
+                        context.runtime_limits_mut().set_loop_iteration_limit(256);
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .expect("register host function");
+        },
+    );
+    assert!(
+        stats.materialized_calls > 50 && stats.constructor_calls > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn native_call_unwinds_a_reused_boundary_frame_after_a_store() {
+    let stats = differential(
+        r#"
+        function Item(state) { ++state.count; }
+        function build(state) {
+            const item = new Item(state);
+            return Math.sqrt(state.value);
+        }
+        function drive(state) {
+            try { return build(state); }
+            catch (error) { return error.message; }
+        }
+        const state = { count: 0, value: 16 };
+        let ready, coerced = 0;
+        for (let i = 0; i < 80; ++i) ready = drive(state);
+        state.value = { valueOf() { ++coerced; throw new Error('coercion'); } };
+        const threw = drive(state);
+        state.value = 25;
+        [ready, threw, drive(state), state.count, coerced].join(',');
+        "#,
+        "4,coercion,5,82,1",
+    );
+    assert!(
+        stats.materialized_calls > 50 && stats.constructor_calls > 50,
+        "{stats:?}"
+    );
 }
 
 #[test]
