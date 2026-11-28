@@ -4,7 +4,9 @@ use std::{cell::Cell, mem::offset_of, rc::Rc};
 
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
-    Value, condcodes::IntCC, types,
+    Value,
+    condcodes::{FloatCC, IntCC},
+    types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{Linkage, Module};
@@ -210,6 +212,12 @@ impl Pair {
             bits: arguments[0],
             owner: arguments[1],
         }
+    }
+
+    fn block_params_with_primitive(builder: &mut FunctionBuilder<'_>, block: Block) -> Self {
+        let bits = builder.block_params(block)[0];
+        let owner = builder.ins().iconst(WORD, 0);
+        Self { bits, owner }
     }
 
     fn store(self, builder: &mut FunctionBuilder<'_>, address: Value, index: usize) {
@@ -1226,6 +1234,34 @@ impl Emitter<'_, '_> {
         self.builder.block_params(joined)[0]
     }
 
+    fn number(&mut self, value: Pair, miss: Block) -> Value {
+        let kind = self.kind(value.bits);
+        let invalid = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        self.check(invalid, miss);
+        let int = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
+        let low = self.builder.ins().ireduce(types::I32, value.bits);
+        let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
+        let original = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), value.bits);
+        self.builder.ins().select(int, converted, original)
+    }
+
+    fn float_bits(&mut self, value: Value) -> Value {
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, value, value);
+        let bits = self.builder.ins().bitcast(WORD, MemFlags::new(), value);
+        let canonical = self.word(JsValue::nan().jit_bits() as usize);
+        self.builder.ins().select(nan, canonical, bits)
+    }
+
     fn integer_value(&mut self, value: Value) -> Pair {
         let payload = self.builder.ins().uextend(WORD, value);
         let bits = self
@@ -1318,18 +1354,23 @@ impl Emitter<'_, '_> {
             Primitive::Binary(dst, lhs, rhs, operation) => {
                 let lhs = reg(lhs).get(self.builder);
                 let rhs = reg(rhs).get(self.builder);
-                let (lhs, rhs) = match operation {
-                    Binary::And
-                    | Binary::Or
-                    | Binary::Xor
-                    | Binary::ShiftLeft
-                    | Binary::ShiftRight
-                    | Binary::UnsignedShiftRight => {
-                        (self.numeric_int32(lhs, miss), self.numeric_int32(rhs, miss))
+                let result = match operation {
+                    Binary::Add | Binary::Sub | Binary::Mul => {
+                        self.arithmetic(operation, lhs, rhs, miss)
                     }
-                    _ => (self.integer(lhs, miss), self.integer(rhs, miss)),
+                    Binary::Compare(condition) => {
+                        let lhs = self.integer(lhs, miss);
+                        let rhs = self.integer(rhs, miss);
+                        let result = self.builder.ins().icmp(condition, lhs, rhs);
+                        self.boolean(result)
+                    }
+                    Binary::Div => unreachable!("division is outside the plan"),
+                    _ => {
+                        let lhs = self.numeric_int32(lhs, miss);
+                        let rhs = self.numeric_int32(rhs, miss);
+                        self.bitwise(operation, lhs, rhs, miss)
+                    }
                 };
-                let result = self.binary(operation, lhs, rhs, miss);
                 (dst, result)
             }
             Primitive::IntegerBranch(lhs, rhs, condition) => {
@@ -1373,14 +1414,8 @@ impl Emitter<'_, '_> {
         None
     }
 
-    fn binary(&mut self, operation: Binary, lhs: Value, rhs: Value, miss: Block) -> Pair {
+    fn bitwise(&mut self, operation: Binary, lhs: Value, rhs: Value, miss: Block) -> Pair {
         let result = match operation {
-            Binary::Add | Binary::Sub | Binary::Mul => {
-                let (result, failed) =
-                    checked_integer_arithmetic(self.builder, operation, lhs, rhs);
-                self.check(failed, miss);
-                result
-            }
             Binary::And => self.builder.ins().band(lhs, rhs),
             Binary::Or => self.builder.ins().bor(lhs, rhs),
             Binary::Xor => self.builder.ins().bxor(lhs, rhs),
@@ -1395,12 +1430,34 @@ impl Emitter<'_, '_> {
                 self.check(wide, miss);
                 result
             }
-            Binary::Compare(condition) => {
-                let result = self.builder.ins().icmp(condition, lhs, rhs);
-                return self.boolean(result);
-            }
-            Binary::Div => unreachable!("division is outside the plan"),
+            _ => unreachable!("bitwise operation"),
         };
         self.integer_value(result)
+    }
+
+    fn arithmetic(&mut self, operation: Binary, lhs: Pair, rhs: Pair, miss: Block) -> Pair {
+        let float = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        let left = self.integer(lhs, float);
+        let right = self.integer(rhs, float);
+        let (result, needs_float) =
+            checked_integer_arithmetic(self.builder, operation, left, right);
+        self.check(needs_float, float);
+        let bits = self.integer_value(result).bits;
+        self.builder.ins().jump(joined, &[bits.into()]);
+        self.builder.switch_to_block(float);
+        let left = self.number(lhs, miss);
+        let right = self.number(rhs, miss);
+        let result = match operation {
+            Binary::Add => self.builder.ins().fadd(left, right),
+            Binary::Sub => self.builder.ins().fsub(left, right),
+            Binary::Mul => self.builder.ins().fmul(left, right),
+            _ => unreachable!("arithmetic operation"),
+        };
+        let bits = self.float_bits(result);
+        self.builder.ins().jump(joined, &[bits.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params_with_primitive(self.builder, joined)
     }
 }
