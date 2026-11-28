@@ -267,6 +267,14 @@ impl Plan {
         let mut end_of_integer_chain = 0;
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut end_of_ssa_region = 0;
+        let call_probes = (inline && backend.optimizing_calls()).then(|| {
+            self.operations
+                .iter()
+                .filter(|operation| operation.opcode == Opcode::Call)
+                .map(|_| std::cell::Cell::new(0))
+                .collect::<Box<[_]>>()
+        });
+        let mut probe_sites = call_probes.as_deref().into_iter().flatten();
         let transfer_at = |pc| {
             (inline && !backend.observes_interpreted_sites())
                 .then(|| code.bytecode.register_transfer_at(pc))
@@ -457,8 +465,13 @@ impl Plan {
                         ctx,
                         register_slot_addr,
                         (operation.opcode, argument_count.into()),
-                        operation.pc,
-                        operation.next,
+                        (
+                            operation.pc,
+                            operation.next,
+                            (operation.opcode == Opcode::Call)
+                                .then(|| probe_sites.next())
+                                .flatten(),
+                        ),
                     );
                     let completed =
                         builder
@@ -551,6 +564,9 @@ impl Plan {
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         backend.property_caches.extend(property_caches);
+        if let Some(call_probes) = call_probes {
+            backend.call_probes.push(call_probes);
+        }
         Ok((entry, code_bytes))
     }
 }

@@ -941,7 +941,13 @@ impl Tier {
         }
     }
 
-    fn entry(&mut self, ctx: &Context, argc: usize, pc: u32) -> Option<(Key, Rc<Artifact>)> {
+    fn entry(
+        &mut self,
+        ctx: &Context,
+        argc: usize,
+        pc: u32,
+        viable: &mut bool,
+    ) -> Option<(Key, Rc<Artifact>)> {
         let value = ctx.vm.stack.calling_convention_get_function(argc);
         let key = Key {
             function: value.jit_bits(),
@@ -966,16 +972,20 @@ impl Tier {
             && !candidate.function.plan.materializes
             && self.hot_loops.contains(&candidate.function.code().debug_id)
         {
-            return self.loop_artifact(key).map(|artifact| (key, artifact));
+            let artifact = self.loop_artifact(key)?;
+            *viable = true;
+            return Some((key, artifact));
         }
         if let Some(artifact) = &candidate.artifact
             && artifact.enabled.get() != 0
         {
+            *viable = true;
             return Some((key, Rc::clone(artifact)));
         }
         if candidate.versions >= candidate.version_limit() {
             return None;
         }
+        *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
         candidate.calls = candidate.calls.saturating_add(1);
         if candidate.calls != candidate.next_compile
             || self.work >= MAX_WORK
@@ -1074,8 +1084,9 @@ impl Tier {
         argc: usize,
         pc: u32,
         continuation: u32,
+        viable: &mut bool,
     ) -> Option<Dispatch> {
-        let (key, artifact) = self.entry(ctx, argc, pc)?;
+        let (key, artifact) = self.entry(ctx, argc, pc, viable)?;
         let entry = PreparedEntry {
             key,
             artifact,
@@ -1355,6 +1366,17 @@ pub(in crate::jit) fn try_prepared_call(
 
 #[inline]
 pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Option<u64> {
+    try_call_with_viability(ctx, argc, pc, next, &mut false)
+}
+
+#[inline]
+pub(in crate::jit) fn try_call_with_viability(
+    ctx: &mut Context,
+    argc: usize,
+    pc: u32,
+    next: u32,
+    viable: &mut bool,
+) -> Option<u64> {
     if argc > MAX_ARGUMENTS
         || !ctx
             .vm
@@ -1365,10 +1387,16 @@ pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u3
     {
         return None;
     }
-    try_ordinary_call(ctx, argc, pc, next)
+    try_ordinary_call(ctx, argc, pc, next, viable)
 }
 
-fn try_ordinary_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Option<u64> {
+fn try_ordinary_call(
+    ctx: &mut Context,
+    argc: usize,
+    pc: u32,
+    next: u32,
+    viable: &mut bool,
+) -> Option<u64> {
     if ctx.requires_execution_checkpoints()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
     {
@@ -1377,7 +1405,10 @@ fn try_ordinary_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Opti
     let depth = ctx.vm.frames.len();
     let code_id = ctx.vm.frame().code_block().debug_id;
     let dispatch = with_native_backend(ctx, |ctx, backend| {
-        backend.optimizing.as_mut()?.invoke(ctx, argc, pc, next)
+        backend
+            .optimizing
+            .as_mut()?
+            .invoke(ctx, argc, pc, next, viable)
     })??;
     let outcome = match dispatch {
         Dispatch::Complete(outcome) => outcome,
