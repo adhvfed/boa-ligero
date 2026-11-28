@@ -6,15 +6,16 @@ use cranelift_module::Module;
 
 use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direct_call};
 use crate::vm::opcode::{
-    Call, GetArgument, Instruction, Move, Opcode, Pop, PopIntoRegister, PushFromRegister,
-    RegisterTransfer, SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name,
-    try_write_by_name,
+    Call, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
+    LogicalNot, Move, New, Opcode, Pop, PopIntoRegister, PushFromRegister, RegisterTransfer,
+    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
 };
 use crate::{Context, JsValue};
 
 pub(super) struct LinearHelpers {
     pointer_type: Type,
     operation: SigRef,
+    comparison: SigRef,
     push: SigRef,
     push_pair: SigRef,
     guarded: SigRef,
@@ -60,6 +61,7 @@ impl LinearHelpers {
             AbiParam::new(types::I32),
             AbiParam::new(types::I32),
         ]);
+        let comparison = builder.import_signature(guarded.clone());
         guarded.returns.push(AbiParam::new(types::I8));
         let guarded = builder.import_signature(guarded);
 
@@ -82,6 +84,7 @@ impl LinearHelpers {
         Self {
             pointer_type,
             operation,
+            comparison,
             push,
             push_pair,
             guarded,
@@ -119,9 +122,35 @@ impl LinearHelpers {
             return true;
         }
 
+        let comparison = match *instruction {
+            Instruction::StrictEq { dst, lhs, rhs } => {
+                Some((strict_compare::<false> as *const (), dst, lhs, rhs))
+            }
+            Instruction::StrictNotEq { dst, lhs, rhs } => {
+                Some((strict_compare::<true> as *const (), dst, lhs, rhs))
+            }
+            _ => None,
+        };
+        if let Some((helper, dst, lhs, rhs)) = comparison {
+            let address = builder
+                .ins()
+                .iconst(self.pointer_type, helper as usize as i64);
+            let dst = builder.ins().iconst(types::I32, i64::from(u32::from(dst)));
+            let lhs = builder.ins().iconst(types::I32, i64::from(u32::from(lhs)));
+            let rhs = builder.ins().iconst(types::I32, i64::from(u32::from(rhs)));
+            builder
+                .ins()
+                .call_indirect(self.comparison, address, &[context, dst, lhs, rhs]);
+            return true;
+        }
+
         let (helper, first, second): (Helper, u32, u32) = match *instruction {
             Instruction::Move { dst, src } => (move_value, dst.into(), src.into()),
+            Instruction::LogicalNot { value } => (logical_not, value.into(), 0),
             Instruction::GetArgument { index, dst } => (get_argument, index.into(), dst.into()),
+            Instruction::CreateMappedArgumentsObject { dst } => {
+                (create_mapped_arguments, dst.into(), 0)
+            }
             Instruction::Pop => (pop, 0, 0),
             Instruction::PopIntoRegister { .. }
                 if transfer == Some(RegisterTransfer::PopAccumulator) =>
@@ -159,6 +188,20 @@ impl LinearHelpers {
         instruction: &Instruction,
     ) {
         let (helper, register, object, index): (Predicate, u32, u32, u32) = match *instruction {
+            Instruction::GetName { dst, binding_index } => {
+                (read_binding, dst.into(), binding_index.into(), 0)
+            }
+            Instruction::GetNameGlobal {
+                dst,
+                binding_index,
+                ic_index,
+            } => (
+                read_global_binding,
+                dst.into(),
+                binding_index.into(),
+                ic_index.into(),
+            ),
+            Instruction::IncrementLoopIteration => (iterate, 0, 0, 0),
             Instruction::This { dst } => (load_this, dst.into(), 0, 0),
             Instruction::CheckReturn => (check_return, 0, 0, 0),
             Instruction::GetPropertyByName {
@@ -171,7 +214,22 @@ impl LinearHelpers {
                 value,
                 ic_index,
                 ..
-            } => (read_named_data, dst.into(), value.into(), ic_index.into()),
+            } => (
+                read_named_data::<false>,
+                dst.into(),
+                value.into(),
+                ic_index.into(),
+            ),
+            Instruction::GetLengthProperty {
+                dst,
+                value,
+                ic_index,
+            } => (
+                read_named_data::<true>,
+                dst.into(),
+                value.into(),
+                ic_index.into(),
+            ),
             Instruction::GetPropertyByValue {
                 dst, object, key, ..
             }
@@ -302,14 +360,15 @@ impl LinearHelpers {
         builder: &mut FunctionBuilder<'_>,
         context: Value,
         register_slot: Value,
-        argument_count: u32,
+        (opcode, argument_count): (Opcode, u32),
         pc: u32,
         next_pc: u32,
     ) -> Value {
-        let helper = if self.optimizing {
-            call::<true>
-        } else {
-            call::<false>
+        let helper = match opcode {
+            Opcode::New => call::<false, true>,
+            Opcode::Call if self.optimizing => call::<true, false>,
+            Opcode::Call => call::<false, false>,
+            _ => unreachable!("linear call opcode"),
         };
         let helper = builder
             .ins()
@@ -340,7 +399,7 @@ extern "C" fn same_value(context: *mut Context, lhs: u32, rhs: u32, _: u32) -> u
     u8::from(context.vm.get_register(lhs as usize) == context.vm.get_register(rhs as usize))
 }
 
-extern "C" fn call<const OPTIMIZING: bool>(
+extern "C" fn call<const OPTIMIZING: bool, const CONSTRUCT: bool>(
     context: *mut Context,
     register_slot: *mut *mut JsValue,
     argument_count: u32,
@@ -369,10 +428,14 @@ extern "C" fn call<const OPTIMIZING: bool>(
     }
     let status = context.jit_execute_operation_with_call::<false>(
         pc,
-        Opcode::Call,
+        if CONSTRUCT { Opcode::New } else { Opcode::Call },
         |context, _| {
             context.vm.frame_mut().pc = next;
-            Call::execute::<true, true>(argument_count.into(), context)
+            if CONSTRUCT {
+                New::execute(argument_count.into(), context)
+            } else {
+                Call::execute::<true, true>(argument_count.into(), context)
+            }
         },
         |context, depth, pc, code_id| {
             let Some(entry) = enter_direct_call(context) else {
@@ -403,7 +466,17 @@ extern "C" fn call<const OPTIMIZING: bool>(
 extern "C" fn check_return(context: *mut Context, _: u32, _: u32, _: u32) -> u8 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
-    u8::from(!context.vm.frame().construct())
+    let frame = context.vm.frame();
+    if !frame.construct() || context.vm.return_value.is_object() {
+        return 1;
+    }
+    let this = context.vm.stack.frame_this(frame);
+    if !this.is_undefined() {
+        let this = this.clone();
+        context.vm.set_return_value(this);
+        return 1;
+    }
+    u8::from(context.vm.return_value.is_undefined() && frame.has_this_value_cached())
 }
 
 extern "C" fn return_from_frame<const OBSERVE_HOT_LOOP: bool>(
@@ -426,11 +499,16 @@ extern "C" fn load_this(context: *mut Context, dst: u32, _: u32, _: u32) -> u8 {
     u8::from(This::try_load(dst.into(), context))
 }
 
-extern "C" fn read_named_data(context: *mut Context, dst: u32, object: u32, index: u32) -> u8 {
+extern "C" fn read_named_data<const LENGTH: bool>(
+    context: *mut Context,
+    dst: u32,
+    object: u32,
+    index: u32,
+) -> u8 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     let object = context.vm.get_register(object as usize);
-    let Some(value) = try_read_by_name::<false>(object, context, index.into()) else {
+    let Some(value) = try_read_by_name::<LENGTH>(object, context, index.into()) else {
         return 0;
     };
     context.vm.set_register(dst as usize, value);
@@ -443,6 +521,53 @@ extern "C" fn write_named_data(context: *mut Context, value: u32, object: u32, i
     let object = context.vm.get_register(object as usize);
     let value = context.vm.get_register(value as usize).clone();
     u8::from(try_write_by_name(object, value, context, index.into()).is_ok())
+}
+
+extern "C" fn read_binding(context: *mut Context, dst: u32, index: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let Some(value) = GetName::try_read(index.into(), context) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn read_global_binding(context: *mut Context, dst: u32, index: u32, ic: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let Some(value) = GetNameGlobal::try_read(index.into(), ic.into(), context) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn iterate(context: *mut Context, _: u32, _: u32, _: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    u8::from(context.consume_loop_iterations(1).is_ok())
+}
+
+extern "C" fn strict_compare<const NEGATED: bool>(
+    context: *mut Context,
+    dst: u32,
+    lhs: u32,
+    rhs: u32,
+) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let vm = &mut context.vm;
+    let equal = vm
+        .get_register(lhs as usize)
+        .strict_equals(vm.get_register(rhs as usize));
+    vm.set_register(dst as usize, (equal != NEGATED).into());
+}
+
+extern "C" fn logical_not(context: *mut Context, value: u32, _: u32) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    LogicalNot::operation(value.into(), context);
 }
 
 extern "C" fn read_indexed_data(context: *mut Context, dst: u32, object: u32, key: u32) -> u8 {
@@ -496,6 +621,12 @@ extern "C" fn move_value(context: *mut Context, dst: u32, src: u32) {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     Move::operation((dst.into(), src.into()), context);
+}
+
+extern "C" fn create_mapped_arguments(context: *mut Context, dst: u32, _: u32) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    CreateMappedArgumentsObject::operation(dst.into(), context);
 }
 
 extern "C" fn get_argument(context: *mut Context, index: u32, dst: u32) {

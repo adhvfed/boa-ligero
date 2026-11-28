@@ -449,12 +449,14 @@ impl Plan {
                 {
                     continue;
                 }
-                if let Instruction::Call { argument_count } = operation.instruction {
+                if let Instruction::Call { argument_count } | Instruction::New { argument_count } =
+                    operation.instruction
+                {
                     let status = linear.emit_call(
                         &mut builder,
                         ctx,
                         register_slot_addr,
-                        argument_count.into(),
+                        (operation.opcode, argument_count.into()),
                         operation.pc,
                         operation.next,
                     );

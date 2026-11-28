@@ -13,7 +13,7 @@ pub(crate) struct CreateMappedArgumentsObject;
 
 impl CreateMappedArgumentsObject {
     #[inline(always)]
-    pub(super) fn operation(value: RegisterOperand, context: &mut Context) {
+    pub(crate) fn operation(value: RegisterOperand, context: &mut Context) {
         let frame = context.vm.frame();
         let function_object = context
             .vm

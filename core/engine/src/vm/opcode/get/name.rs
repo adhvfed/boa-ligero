@@ -25,36 +25,9 @@ impl GetName {
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        // Fast path: when the active environment is a plain declarative one
-        // (no `with`, no eval-induced poisoning) the bytecode-resolved
-        // locator already points at the correct binding, so we can skip
-        // both the `BindingLocator` clone (which costs a `JsString`
-        // refcount inc per access) and the `find_runtime_binding` walk.
-        // Falls through to the slow path for object envs, uninitialised
-        // bindings, or global-object lookups so spec error messages and
-        // semantics are preserved.
-        if context.binding_locator_stable() {
-            let bindings_idx = usize::from(index);
-            let (scope, binding_index) = {
-                let b = &context.vm.frame().code_block.bindings[bindings_idx];
-                (b.scope(), b.binding_index())
-            };
-            let result_opt = match scope {
-                BindingLocatorScope::Stack(env_index) => {
-                    match context.environment_expect(env_index) {
-                        Environment::Declarative(env) => env.get(binding_index),
-                        Environment::Object(_) => None,
-                    }
-                }
-                BindingLocatorScope::GlobalDeclarative => {
-                    context.vm.frame().realm.environment().get(binding_index)
-                }
-                BindingLocatorScope::GlobalObject => None,
-            };
-            if let Some(result) = result_opt {
-                context.vm.set_register(value.into(), result);
-                return Ok(());
-            }
+        if let Some(result) = Self::try_read(index, context) {
+            context.vm.set_register(value.into(), result);
+            return Ok(());
         }
 
         let mut binding_locator =
@@ -66,6 +39,28 @@ impl GetName {
         })?;
         context.vm.set_register(value.into(), result);
         Ok(())
+    }
+
+    /// Read an initialized declarative binding without repeating name resolution.
+    ///
+    /// A poisoned environment can redirect the lookup through `with` or `eval`.
+    #[inline(always)]
+    pub(crate) fn try_read(index: IndexOperand, context: &Context) -> Option<JsValue> {
+        if !context.binding_locator_stable() {
+            return None;
+        }
+        let binding = &context.vm.frame().code_block.bindings[usize::from(index)];
+        let binding_index = binding.binding_index();
+        match binding.scope() {
+            BindingLocatorScope::Stack(env_index) => match context.environment_expect(env_index) {
+                Environment::Declarative(env) => env.get(binding_index),
+                Environment::Object(_) => None,
+            },
+            BindingLocatorScope::GlobalDeclarative => {
+                context.vm.frame().realm.environment().get(binding_index)
+            }
+            BindingLocatorScope::GlobalObject => None,
+        }
     }
 }
 
@@ -119,6 +114,31 @@ impl GetNameGlobal {
         Ok(())
     }
 
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn try_read(
+        index: IndexOperand,
+        ic_index: IndexOperand,
+        context: &Context,
+    ) -> Option<JsValue> {
+        if !context.binding_locator_stable()
+            || !context.vm.frame().code_block.bindings[usize::from(index)].is_global()
+        {
+            return None;
+        }
+        Self::read_cached_global(ic_index, context)
+    }
+
+    #[inline(always)]
+    fn read_cached_global(ic_index: IndexOperand, context: &Context) -> Option<JsValue> {
+        let object = context.realm().global_object();
+        let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
+        if !object.uses_ordinary_property_reads() {
+            return None;
+        }
+        ic.read_data(&object.borrow())
+    }
+
     /// Read a binding known to resolve to the global object.
     #[inline(always)]
     fn get_global(
@@ -126,13 +146,7 @@ impl GetNameGlobal {
         ic_index: IndexOperand,
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.realm().global_object();
-        let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
-        let cached = object
-            .uses_ordinary_property_reads()
-            .then(|| ic.read_data(&object.borrow()))
-            .flatten();
-        if let Some(value) = cached {
+        if let Some(value) = Self::read_cached_global(ic_index, context) {
             context.vm.set_register(dst.into(), value);
             return Ok(());
         }

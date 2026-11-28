@@ -327,11 +327,7 @@ impl Stack {
         self.stack[frame.this_index()].clone()
     }
 
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
+    #[cfg(feature = "jit")]
     pub(crate) fn frame_this(&self, frame: &CallFrame) -> &JsValue {
         &self.stack[frame.this_index()]
     }

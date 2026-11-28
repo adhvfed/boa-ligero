@@ -29,6 +29,18 @@ impl New {
         cons.__construct__(argument_count.into()).resolve(context)?;
         Ok(())
     }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn execute(
+        argument_count: IndexOperand,
+        context: &mut Context,
+    ) -> std::ops::ControlFlow<crate::vm::CompletionRecord> {
+        match Self::operation(argument_count, context) {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(error) => context.handle_error(error),
+        }
+    }
 }
 
 impl Operation for New {

@@ -50,17 +50,17 @@ fn assert_differential(source: &str, expected: &str, osr: bool) -> Context {
     native
 }
 
-#[cfg(not(feature = "trace"))]
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
 fn unmetered_boxed_context() -> Context {
     let mut context = Context::builder().jit(true).build().expect("JIT context");
     context.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
     });
-    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-    {
-        context.jit_backend.as_mut().expect("baseline").optimizing = None;
-    }
+    context.jit_backend.as_mut().expect("baseline").optimizing = None;
     context
 }
 
@@ -208,6 +208,47 @@ fn boxed_calls_enter_after_reusing_argument_slots() {
     assert_eq!(result, expected);
     assert_eq!(result, JsValue::from(js_string!("9,12,NaN")));
     assert!(native.vm.boxed_reused_argument_frames > 0);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+#[test]
+fn boxed_fixed_operands_preserve_binding_misses_and_strict_equality() {
+    const SOURCE: &str = r#"
+        globalThis.input = 1;
+        let captured = 1;
+        function read(value) {
+            const global = input;
+            return [global === value, captured !== value, !global].join(':');
+        }
+        const first = read(1), second = read(1);
+        let getters = 0;
+        Object.defineProperty(globalThis, 'input', {
+            get() { ++getters; return NaN; },
+        });
+        captured = '1';
+        const third = read('1');
+        function readBeforeInitialization() {
+            try { return later; } catch (e) { return e.name; }
+            let later = 0;
+        }
+        [first, second, third, getters, readBeforeInitialization()].join(',');
+    "#;
+    let expected = context(false, 1, 1)
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interpreter");
+    let mut native = unmetered_boxed_context();
+    let actual = native.eval(Source::from_bytes(SOURCE)).expect("baseline");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual,
+        JsValue::from(js_string!(
+            "true:false:false,true:false:false,false:false:true,1,ReferenceError"
+        ))
+    );
+    assert!(native.jit_stats().expect("JIT stats").native_entries > 0);
 }
 
 #[test]
