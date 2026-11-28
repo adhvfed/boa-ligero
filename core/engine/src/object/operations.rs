@@ -5,12 +5,15 @@ use crate::{
     Context, JsExpect, JsResult, JsSymbol, JsValue,
     builtins::{
         Array, Proxy,
-        function::{BoundFunction, ClassFieldDefinition, OrdinaryFunction, set_function_name},
+        function::{
+            BoundFunction, ClassFieldDefinition, OrdinaryFunction, arguments::MappedArguments,
+            set_function_name,
+        },
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
     native_function::NativeFunctionObject,
-    object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName},
+    object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateElement, PrivateName},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
@@ -1433,6 +1436,28 @@ impl JsValue {
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
         context.check_loop_iterations(len)?;
+
+        // Contiguous own data can be copied without indexed property lookups.
+        // Mapped arguments read their live parameter bindings.
+        if element_types.is_empty()
+            && let Ok(object) = obj.try_borrow()
+            && let IndexedProperties::DenseElement(values)
+            | IndexedProperties::DenseReadOnlyElement(values) =
+                &object.properties().indexed_properties
+            && let Ok(length) = usize::try_from(len)
+            && let Some(values) = values.get(..length)
+        {
+            let list = if obj.uses_ordinary_property_reads() {
+                Some(values.to_vec())
+            } else {
+                obj.downcast_ref::<MappedArguments>()
+                    .map(|arguments| arguments.copy_dense_arguments(values))
+            };
+            if let Some(list) = list {
+                context.consume_loop_iterations(len)?;
+                return Ok(list);
+            }
+        }
 
         // 4. Let list be a new empty List.
         let mut list = Vec::with_capacity(len as usize);

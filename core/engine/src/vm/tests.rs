@@ -1012,6 +1012,50 @@ fn empty_return_values() {
 }
 
 #[test]
+fn apply_copies_dense_arguments_and_preserves_observable_reads() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        function collect(...values) {
+            return values.join(",");
+        }
+        function forward() {
+            return collect.apply(null, arguments);
+        }
+        function forwardMapped(first) {
+            Object.defineProperty(arguments, "length", {
+                get() {
+                    first = 7;
+                    return 2;
+                }
+            });
+            return Reflect.apply(collect, null, arguments);
+        }
+        function forwardAccessor() {
+            const args = arguments;
+            Object.setPrototypeOf(args, { 1: "inherited" });
+            Object.defineProperty(args, "0", {
+                get() {
+                    delete args[1];
+                    return "getter";
+                }
+            });
+            return collect.apply(null, args);
+        }
+        const reads = [];
+        const proxy = new Proxy(["first", "second"], {
+            get(target, name) {
+                reads.push(name);
+                return Reflect.get(target, name);
+            }
+        });
+        forward("left", "right") === "left,right"
+            && forwardMapped(1, 2, 3) === "7,2"
+            && forwardAccessor(1, 2) === "getter,inherited"
+            && collect.apply(null, proxy) === "first,second"
+            && reads.join(",") === "length,0,1";
+    "#})]);
+}
+
+#[test]
 fn returns_preserve_values_across_cleanup() {
     run_test_actions([TestAction::assert(indoc! {r#"
         const marker = {};

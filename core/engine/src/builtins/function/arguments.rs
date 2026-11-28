@@ -128,6 +128,21 @@ impl MappedArguments {
         self.environment.get(binding_index)
     }
 
+    /// Copy a contiguous range of own indexed values for an argument list.
+    pub(crate) fn copy_dense_arguments(&self, values: &[JsValue]) -> Vec<JsValue> {
+        let mapped_len = self.binding_indices.len().min(values.len());
+        let mut list = Vec::with_capacity(values.len());
+        list.extend(values[..mapped_len].iter().zip(&self.binding_indices).map(
+            |(value, binding)| {
+                binding
+                    .and_then(|index| self.environment.get(index))
+                    .unwrap_or_else(|| value.clone())
+            },
+        ));
+        list.extend_from_slice(&values[mapped_len..]);
+        list
+    }
+
     /// Set the value of the binding at the given index in the function environment.
     ///
     /// Note: This function is the abstract setter closure described in 10.4.4.7.2 `MakeArgSetter ( name, env )`
