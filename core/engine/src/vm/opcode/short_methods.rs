@@ -445,6 +445,7 @@ impl ShortMethod {
 pub(super) enum Plan {
     Body(ShortMethod),
     Forward(super::forward_calls::ForwardCall),
+    Apply(super::apply_forward::ApplyForward),
 }
 
 impl Plan {

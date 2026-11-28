@@ -30,6 +30,9 @@ use thin_vec::ThinVec;
 mod args;
 
 #[cfg(not(feature = "trace"))]
+mod apply_forward;
+
+#[cfg(not(feature = "trace"))]
 mod register_blocks;
 
 #[cfg(not(feature = "trace"))]
@@ -310,6 +313,27 @@ impl Bytecode {
 
 #[cfg(not(feature = "trace"))]
 impl Bytecode {
+    fn install_apply_forwarding(&mut self, plan: apply_forward::ApplyForward) {
+        self.short_method
+            .set(Some(Box::new(short_methods::Plan::Apply(plan))))
+            .expect("compiled forwarding plan");
+        let image = self
+            .transfer_image
+            .get_or_insert_with(|| Rc::from(self.canonical.as_ref()));
+        let bytes = Rc::get_mut(image).expect("the compiler owns the interpreter image");
+        bytes[0] = apply_forward::ENTRY.encode();
+        self.interpreter_bytes.set(NonNull::from(&*bytes));
+    }
+
+    fn apply_forwarding(&self) -> &apply_forward::ApplyForward {
+        let Some(short_methods::Plan::Apply(plan)) =
+            self.short_method.get().and_then(Option::as_deref)
+        else {
+            unreachable!("forwarding entry has a compiled plan");
+        };
+        plan
+    }
+
     pub(crate) fn warm_register_blocks(&self) {
         if let Some(blocks) = self
             .register_blocks
@@ -608,6 +632,7 @@ macro_rules! generate_opcodes {
             handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;
             handlers[transfers::TAKE_TO_ACCUMULATOR as usize] = transfers::take_register::<false>;
             handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
+            handlers[apply_forward::ENTRY as usize] = apply_forward::enter;
             handlers
         };
 

@@ -444,7 +444,34 @@ impl JsObject {
         context.vm.stack.push(self.clone()); // func
         let argument_count = args.len();
         context.vm.stack.calling_convention_push_arguments(args);
+        self.call_with_staged_arguments(argument_count, context)
+    }
 
+    #[cfg(not(feature = "trace"))]
+    #[track_caller]
+    pub(crate) fn call_with_frame_arguments(
+        &self,
+        this: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let arguments = context.vm.frame().arguments_range();
+        let count = arguments.len();
+        context.vm.stack.push(this.clone());
+        context.vm.stack.push(self.clone());
+        context
+            .vm
+            .stack
+            .calling_convention_copy_arguments(arguments);
+        self.call_with_staged_arguments(count, context)
+    }
+
+    #[track_caller]
+    #[inline]
+    fn call_with_staged_arguments(
+        &self,
+        argument_count: usize,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         // 3. Return ? F.[[Call]](V, argumentsList).
         let frame_index = context.vm.frames.len();
         if self.__call__(argument_count).resolve(context)? {

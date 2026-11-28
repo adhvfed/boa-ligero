@@ -3276,6 +3276,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         };
+        #[cfg(not(feature = "trace"))]
+        code.initialize_apply_forwarding();
         code.initialize_pure_loop_plans();
         code
     }

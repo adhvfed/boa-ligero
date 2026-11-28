@@ -444,6 +444,13 @@ impl BuiltInFunctionObject {
             .is_some_and(|method| method.f.is_pointer(Self::has_instance))
     }
 
+    #[cfg(not(feature = "trace"))]
+    pub(crate) fn is_apply(method: &JsObject) -> bool {
+        method
+            .downcast_ref::<NativeFunctionObject>()
+            .is_some_and(|method| method.f.is_pointer(Self::apply))
+    }
+
     /// `CreateDynamicFunction ( constructor, newTarget, kind, args )`
     ///
     /// More information:
@@ -754,6 +761,9 @@ impl BuiltInFunctionObject {
     /// [spec]: https://tc39.es/ecma262/#sec-function.prototype.apply
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Function/apply
     fn apply(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        #[cfg(not(feature = "trace"))]
+        let forward = std::mem::take(&mut context.vm.forward_apply_arguments);
+
         // 1. Let func be the this value.
         // 2. If IsCallable(func) is false, throw a TypeError exception.
         let func = this.as_callable().ok_or_else(|| {
@@ -761,6 +771,14 @@ impl BuiltInFunctionObject {
         })?;
 
         let this_arg = args.get_or_undefined(0);
+        #[cfg(not(feature = "trace"))]
+        if forward {
+            #[cfg(test)]
+            {
+                context.vm.forwarded_apply_calls += 1;
+            }
+            return func.call_with_frame_arguments(this_arg, context);
+        }
         let arg_array = args.get_or_undefined(1);
         // 3. If argArray is undefined or null, then
         if arg_array.is_null_or_undefined() {

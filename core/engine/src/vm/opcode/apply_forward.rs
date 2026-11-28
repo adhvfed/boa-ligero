@@ -1,0 +1,483 @@
+//! Compile a guarded interpreter entry for wrappers that forward `arguments`.
+
+use std::ptr::NonNull;
+
+use arrayvec::ArrayVec;
+
+use super::{Instruction, InstructionIterator, Opcode, short_methods::Local};
+use crate::{
+    Context, JsObject, JsValue,
+    builtins::function::{BuiltInFunctionObject, ThisMode},
+    js_string,
+    object::{ErasedObject, shape::slot::SlotAttributes},
+    property::PropertyKey,
+    vm::{CodeBlock, CompletionRecord, Constant, InlineCache},
+};
+
+pub(super) const ENTRY: Opcode = Opcode::Reserved18;
+
+const REGISTER_LIMIT: usize = 12;
+const VALUE_LIMIT: usize = 20;
+const ARGUMENTS: usize = 1;
+
+#[derive(Clone, Copy, Debug)]
+enum Value {
+    Undefined,
+    Arguments,
+    Receiver,
+    Argument(usize),
+    Global(usize),
+    Property(usize, usize),
+    Literal(usize),
+    Null,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ApplyForward {
+    values: Box<[Value]>,
+    operands: [usize; 3],
+    call_pc: u32,
+}
+
+impl ApplyForward {
+    fn compile(code: &CodeBlock) -> Option<Self> {
+        if !code.is_ordinary()
+            || code.is_class_constructor()
+            || code.has_function_scope()
+            || code.has_binding_identifier()
+            || code.this_mode == ThisMode::Lexical
+            || !code.handlers.is_empty()
+            || code.register_count as usize > REGISTER_LIMIT
+            || code
+                .mapped_arguments_binding_indices
+                .iter()
+                .any(Option::is_some)
+        {
+            return None;
+        }
+
+        let mut instructions = InstructionIterator::new(&code.bytecode);
+        let (
+            _,
+            _,
+            Instruction::CreateMappedArgumentsObject { dst }
+            | Instruction::CreateUnmappedArgumentsObject { dst },
+        ) = instructions.next()?
+        else {
+            return None;
+        };
+        let mut values = vec![Value::Undefined, Value::Arguments];
+        let mut registers = [0; REGISTER_LIMIT];
+        registers[usize::from(dst)] = ARGUMENTS;
+        let mut operands = ArrayVec::<_, 4>::new();
+
+        // The prefix can inspect data and copy locals. No instruction can
+        // read the arguments object except for the final, direct push to apply.
+        while let Some((pc, _, instruction)) = instructions.next() {
+            let (dst, value) = match instruction {
+                Instruction::Move { dst, src } => {
+                    registers[usize::from(dst)] = registers[usize::from(src)];
+                    continue;
+                }
+                Instruction::PushFromRegister { src } => {
+                    operands.try_push(registers[usize::from(src)]).ok()?;
+                    continue;
+                }
+                Instruction::Call { argument_count } if usize::from(argument_count) == 2 => {
+                    let [target, method, receiver, arguments] = operands.into_inner().ok()?;
+                    let Value::Property(base, ic) = values[method] else {
+                        return None;
+                    };
+                    if target != base
+                        || receiver == ARGUMENTS
+                        || arguments != ARGUMENTS
+                        || code.ic[ic].name != js_string!("apply")
+                    {
+                        return None;
+                    }
+
+                    // The suffix may discard the result or return it directly.
+                    // Neither form needs any register from the skipped prefix.
+                    match instructions.next()?.2 {
+                        Instruction::Pop => {}
+                        Instruction::PopIntoRegister { dst } => {
+                            let Instruction::SetAccumulator { src } = instructions.next()?.2 else {
+                                return None;
+                            };
+                            if usize::from(dst) != usize::from(src) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    if !matches!(instructions.next()?.2, Instruction::CheckReturn)
+                        || !matches!(instructions.next()?.2, Instruction::Return)
+                    {
+                        return None;
+                    }
+                    return Some(Self {
+                        values: values.into_boxed_slice(),
+                        operands: [target, method, receiver],
+                        call_pc: pc as u32,
+                    });
+                }
+                Instruction::This { dst } => (dst, Value::Receiver),
+                Instruction::GetArgument { dst, index } => (dst, Value::Argument(index.into())),
+                Instruction::StoreUndefined { dst } => (dst, Value::Undefined),
+                Instruction::StoreNull { dst } => (dst, Value::Null),
+                Instruction::StoreLiteral { dst, index } => (dst, Value::Literal(index.into())),
+                Instruction::GetNameGlobal {
+                    dst,
+                    binding_index,
+                    ic_index,
+                } if code.bindings[usize::from(binding_index)].is_global() => {
+                    (dst, Value::Global(ic_index.into()))
+                }
+                Instruction::GetPropertyByName {
+                    dst,
+                    value,
+                    ic_index,
+                } => {
+                    let source = registers[usize::from(value)];
+                    if source == ARGUMENTS {
+                        return None;
+                    }
+                    (dst, Value::Property(source, ic_index.into()))
+                }
+                _ => return None,
+            };
+            if values.len() == VALUE_LIMIT {
+                return None;
+            }
+            registers[usize::from(dst)] = values.len();
+            values.push(value);
+        }
+        None
+    }
+
+    fn operands(&self, context: &Context) -> Option<[JsValue; 3]> {
+        let frame = context.vm.frame();
+        let code = frame.code_block();
+        let undefined = JsValue::undefined();
+        let mut values = ArrayVec::<Local<'_>, VALUE_LIMIT>::new();
+        for &value in &self.values {
+            values.push(match value {
+                Value::Undefined | Value::Arguments => Local::Undefined,
+                Value::Null => Local::Owned(JsValue::null()),
+                Value::Literal(index) => Local::Owned(match &code.constants[index] {
+                    Constant::String(value) => value.clone().into(),
+                    Constant::BigInt(value) => value.clone().into(),
+                    _ => return None,
+                }),
+                Value::Receiver => {
+                    let receiver = &context.vm.stack.stack[frame.this_index()];
+                    if receiver.is_object() || code.strict() {
+                        Local::Borrowed(receiver)
+                    } else if receiver.is_null_or_undefined() {
+                        Local::Owned(frame.realm.global_this().clone().into())
+                    } else {
+                        return None;
+                    }
+                }
+                Value::Argument(index) => context
+                    .vm
+                    .stack
+                    .get_argument(frame, index)
+                    .map_or(Local::Undefined, Local::Borrowed),
+                Value::Global(ic) => {
+                    if !context.binding_locator_stable() {
+                        return None;
+                    }
+                    Local::Owned(read_named_data(frame.realm.global_object(), &code.ic[ic])?)
+                }
+                Value::Property(source, ic) => {
+                    let object = values[source].value(&undefined).as_object_borrowed()?;
+                    Local::Owned(read_named_data(&object, &code.ic[ic])?)
+                }
+            });
+        }
+        let method = values[self.operands[1]]
+            .value(&undefined)
+            .as_object_borrowed()?;
+        if !BuiltInFunctionObject::is_apply(&method) {
+            return None;
+        }
+        Some(
+            self.operands
+                .map(|index| values[index].value(&undefined).clone()),
+        )
+    }
+}
+
+fn read_named_data(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
+    if !object.uses_ordinary_property_reads() {
+        return None;
+    }
+    let object = object.try_borrow().ok()?;
+    cache
+        .read_data(&object)
+        .or_else(|| read_uncached_data(&object, cache))
+}
+
+/// Resolve ordinary data properties even when many receivers share the site.
+#[cold]
+fn read_uncached_data(object: &ErasedObject, cache: &InlineCache) -> Option<JsValue> {
+    let key = PropertyKey::from(cache.name.clone());
+    if matches!(key, PropertyKey::Index(_)) {
+        return None;
+    }
+
+    let mut current: Option<JsObject> = None;
+    let mut depth = 0;
+    loop {
+        let borrowed = match &current {
+            Some(holder) => {
+                if !holder.uses_ordinary_property_reads() {
+                    return None;
+                }
+                Some(holder.try_borrow().ok()?)
+            }
+            None => None,
+        };
+        let holder = borrowed.as_deref().unwrap_or(object);
+        if let Some(mut slot) = holder.shape().lookup(&key) {
+            if slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            let value = holder.properties().storage[slot.index as usize].clone();
+            if depth <= 1 {
+                slot.attributes |= SlotAttributes::FOUND;
+                if depth == 1 {
+                    slot.attributes |= SlotAttributes::PROTOTYPE;
+                }
+                cache.set(object.shape(), slot);
+            }
+            return Some(value);
+        }
+        let parent = holder.shape().prototype()?;
+        drop(borrowed);
+        current = Some(parent);
+        depth += 1;
+    }
+}
+
+impl CodeBlock {
+    pub(crate) fn initialize_apply_forwarding(&mut self) {
+        if let Some(plan) = ApplyForward::compile(self) {
+            self.bytecode.install_apply_forwarding(plan);
+        }
+    }
+}
+
+pub(super) unsafe fn enter(
+    context: &mut Context,
+    pc: u32,
+    _operands: NonNull<[u8]>,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if !context.collects_jit_feedback()
+        && !context.requires_execution_checkpoints()
+        && context.check_runtime_limits().is_ok()
+    {
+        let plan = context.vm.frame().code_block().bytecode.apply_forwarding();
+        if let Some(operands) = plan.operands(context) {
+            let call_pc = plan.call_pc;
+            context.vm.stack.stack.extend(operands);
+            context.vm.stack.push(JsValue::undefined());
+            context.vm.forward_apply_arguments = true;
+            let completed = Opcode::dispatch_canonical(context, call_pc, completion);
+            context.vm.forward_apply_arguments = false;
+            return completed;
+        }
+    }
+    Opcode::dispatch_canonical(context, pc, completion)
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+
+    use super::*;
+    use crate::{Source, builtins::function::OrdinaryFunction};
+
+    fn interpreter() -> Context {
+        #[cfg(feature = "jit")]
+        let mut context = Context::default();
+        #[cfg(feature = "jit")]
+        context.disable_jit();
+        #[cfg(not(feature = "jit"))]
+        let context = Context::default();
+        context
+    }
+
+    fn eval(context: &mut Context, source: &str) -> JsValue {
+        context
+            .eval(Source::from_bytes(source))
+            .expect("evaluate script")
+    }
+
+    fn compiled_plan(context: &mut Context, name: &str) {
+        let object = eval(context, name).as_object().unwrap();
+        let function = object.downcast_ref::<OrdinaryFunction>().unwrap();
+        let code = function.codeblock();
+        assert!(
+            matches!(
+                code.bytecode.short_method.get().and_then(Option::as_deref),
+                Some(super::super::short_methods::Plan::Apply(_))
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn sloppy_and_strict_wrappers_forward_large_argument_lists() {
+        let mut context = interpreter();
+        eval(
+            &mut context,
+            indoc! {r#"
+            function inspect() {
+                "use strict";
+                return [this === undefined, arguments.length, arguments[63]].join(",");
+            }
+            function sloppyForward() { return inspect.apply(undefined, arguments); }
+            function strictForward() { "use strict"; return inspect.apply(this, arguments); }
+            const inputs = Array.from({ length: 64 }, (_, index) => index);
+        "#},
+        );
+        for wrapper in ["sloppyForward", "strictForward"] {
+            for _ in 0..3 {
+                assert_eq!(
+                    eval(&mut context, &format!("{wrapper}(...inputs)")),
+                    js_string!("true,64,63").into()
+                );
+            }
+            compiled_plan(&mut context, wrapper);
+        }
+        assert!(context.vm.forwarded_apply_calls >= 2);
+    }
+
+    #[test]
+    fn replaced_apply_receives_the_real_arguments_object() {
+        let mut context = interpreter();
+        eval(
+            &mut context,
+            indoc! {r#"
+            function target(value) { return value + 1; }
+            target.apply = Function.prototype.apply;
+            function forward() { return target.apply(null, arguments); }
+        "#},
+        );
+        for _ in 0..3 {
+            assert_eq!(eval(&mut context, "forward(4)"), 5.into());
+        }
+        let hits = context.vm.forwarded_apply_calls;
+        assert!(hits > 0);
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            const original = target.apply;
+            const observations = [];
+            target.apply = function (receiver, args) {
+                observations.push(receiver === null, Object.prototype.toString.call(args), args[0]);
+                return original.call(this, receiver, args);
+            };
+            [forward(4), observations.join(",")].join("|")
+        "#}
+            ),
+            js_string!("5|true,[object Arguments],4").into()
+        );
+        assert_eq!(context.vm.forwarded_apply_calls, hits);
+    }
+
+    #[test]
+    fn megamorphic_wrappers_stop_at_accessors_and_proxy_prototypes() {
+        let mut context = interpreter();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            function forward() { return this.target.apply(this, arguments); }
+            const sum = Array.from({ length: 8 }, (_, index) => {
+                const receiver = Object.create({ target(value) { return index + value; } });
+                return forward.call(receiver, 1);
+            }).reduce((a, b) => a + b);
+            sum
+        "#}
+            ),
+            36.into()
+        );
+        let hits = context.vm.forwarded_apply_calls;
+        assert_eq!(hits, 8);
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            let accesses = 0;
+            const getter = { get target() { ++accesses; return value => value + 1; } };
+            const proxy = new Proxy({ target(value) { return value + 2; } }, {
+                get(target, property, receiver) {
+                    ++accesses;
+                    return Reflect.get(target, property, receiver);
+                },
+            });
+            [forward.call(Object.create(getter), 3),
+             forward.call(Object.create(proxy), 3), accesses].join(",")
+        "#}
+            ),
+            js_string!("4,5,2").into()
+        );
+        assert_eq!(context.vm.forwarded_apply_calls, hits);
+    }
+
+    #[test]
+    fn escaping_mapped_and_spread_arguments_are_materialized() {
+        let mut context = interpreter();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            function target(value) { return value; }
+            let escaped;
+            function escape() { escaped = arguments; return target.apply(null, arguments); }
+            function mapped(value) { arguments[0] = 6; return target.apply(null, arguments) + value; }
+            function mappedFormal(value) { value = 9; return target.apply(null, arguments); }
+            function spread() { return target.apply(...[null, arguments]); }
+            [escape(3), Object.prototype.toString.call(escaped), escaped[0],
+             mapped(1), mappedFormal(4), spread(7)].join(",")
+        "#}
+            ),
+            js_string!("3,[object Arguments],3,12,9,7").into()
+        );
+        assert_eq!(context.vm.forwarded_apply_calls, 0);
+    }
+
+    #[test]
+    fn forwarding_a_constructor_preserves_the_wrapper_and_apply_stack() {
+        let mut fast = interpreter();
+        let mut canonical = interpreter();
+        let definition = indoc! {r#"
+            function Wrapper() { this.initialize.apply(this, arguments); }
+            Wrapper.prototype.initialize = function initialize(value) {
+                if (value < 0) throw new Error("initializer failure");
+                this.value = value;
+            };
+        "#};
+        for context in [&mut fast, &mut canonical] {
+            eval(context, definition);
+            for _ in 0..3 {
+                assert_eq!(eval(context, "new Wrapper(8).value"), 8.into());
+            }
+        }
+        compiled_plan(&mut fast, "Wrapper");
+        let hits = fast.vm.forwarded_apply_calls;
+        assert!(hits > 0);
+        canonical.set_instruction_budget(10_000);
+        let source = "try { new Wrapper(-1) } catch (error) { error.stack }";
+        let stack = eval(&mut fast, source);
+        assert!(fast.vm.forwarded_apply_calls > hits);
+        assert_eq!(stack, eval(&mut canonical, source));
+        let stack = stack.as_string().unwrap().to_std_string_escaped();
+        assert!(stack.contains("initialize") && stack.contains("Wrapper"));
+    }
+}

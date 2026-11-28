@@ -179,6 +179,13 @@ pub struct Vm {
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) prepared_forward_calls: u64,
 
+    /// The guarded native apply entry consumes the caller's frame arguments.
+    #[cfg(not(feature = "trace"))]
+    pub(crate) forward_apply_arguments: bool,
+
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) forwarded_apply_calls: u64,
+
     #[cfg(test)]
     pub(crate) pure_affine_loop_reductions: u64,
 
@@ -410,6 +417,11 @@ impl Stack {
     /// This will push the given values onto the stack.
     pub(crate) fn calling_convention_push_arguments(&mut self, values: &[JsValue]) {
         self.stack.extend_from_slice(values);
+    }
+
+    #[cfg(not(feature = "trace"))]
+    pub(crate) fn calling_convention_copy_arguments(&mut self, arguments: std::ops::Range<usize>) {
+        self.stack.extend_from_within(arguments);
     }
 
     /// Get the function object at the top of the stack according to the calling convention.
@@ -661,6 +673,10 @@ impl Vm {
             short_method_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             prepared_forward_calls: 0,
+            #[cfg(not(feature = "trace"))]
+            forward_apply_arguments: false,
+            #[cfg(all(test, not(feature = "trace")))]
+            forwarded_apply_calls: 0,
             #[cfg(test)]
             pure_affine_loop_reductions: 0,
             #[cfg(test)]
