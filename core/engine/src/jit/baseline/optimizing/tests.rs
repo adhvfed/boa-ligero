@@ -41,6 +41,123 @@ fn differential_with_setup(
 }
 
 #[test]
+fn both_tiers_use_canonical_arguments_and_returns_after_marked_final_uses() {
+    use crate::{
+        builtins::function::OrdinaryFunction,
+        vm::opcode::{InstructionIterator, Opcode},
+    };
+
+    const SOURCE: &str = r#"
+        function sum(state, first, second) {
+            ++state.calls;
+            return first.value + second.value;
+        }
+        function forward(state) {
+            return sum(state, state.first, state.second);
+        }
+        function drive(state) { try { return forward(state); } finally {} }
+        const state = { calls: 0, first: { value: 4 }, second: { value: 6 } };
+        let ready;
+        for (let i = 0; i < 80; ++i) ready = drive(state);
+        let reads = 0;
+        Object.defineProperty(state.first, 'value', {
+            get() { ++reads; return 5; }
+        });
+        [ready, drive(state), reads, state.calls].join(',');
+    "#;
+
+    for (jit, optimizing) in [(false, false), (true, false), (true, true)] {
+        let mut context = Context::builder().jit(jit).build().expect("context");
+        if let Some(backend) = &mut context.jit_backend {
+            backend.optimizing = optimizing.then(|| Tier::new(8, true).expect("optimizer"));
+            context.set_jit_thresholds(JitThresholds {
+                function_entries: 1,
+                loop_backedges: 1,
+            });
+        }
+        assert_eq!(
+            context.eval(Source::from_bytes(SOURCE)).expect("program"),
+            JsValue::from(js_string!("10,11,1,81")),
+        );
+        let function = context
+            .eval(Source::from_bytes("forward"))
+            .expect("function lookup")
+            .as_object()
+            .expect("function object");
+        let function = function
+            .downcast_ref::<OrdinaryFunction>()
+            .expect("ordinary");
+        let bytecode = &function.codeblock().bytecode;
+        let mut transfers = 0;
+        let mut fused_return = false;
+        for (pc, opcode, _) in InstructionIterator::new(bytecode) {
+            match Opcode::decode(bytecode.interpreter_bytes()[pc]) {
+                Opcode::Reserved15 => {
+                    assert_eq!(opcode, Opcode::PushFromRegister);
+                    transfers += 1;
+                }
+                Opcode::Reserved17 => {
+                    assert_eq!(opcode, Opcode::PopIntoRegister);
+                    fused_return = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(transfers >= 2 && fused_return);
+        if let Some(stats) = context.jit_stats() {
+            assert!(stats.native_entries > 0, "{stats:?}");
+            if optimizing {
+                assert!(
+                    stats.optimizing.entries > 0 && stats.optimizing.exits > 0,
+                    "{:?}",
+                    stats.optimizing
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prepared_loop_reclaims_roots_and_exits_after_a_committed_store() {
+    let stats = differential_with_setup(
+        r#"
+        function run() {
+            let sum = 0;
+            for (let i = 0; i < 5000; ++i) {
+                ++this.writes;
+                sum += this.items[0].value;
+            }
+            return sum;
+        }
+        const state = { run, writes: 0, items: [{ value: 3 }] };
+        const first = invoke(state, run), second = invoke(state, run);
+        let reads = 0;
+        Object.defineProperty(state.items[0], 'value', {
+            get() { ++reads; return 7; }
+        });
+        [first, second, invoke(state, run), state.writes, reads].join(',');
+        "#,
+        "15000,15000,35000,15000,5000",
+        |context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("invoke"),
+                    2,
+                    NativeFunction::from_fn_ptr(|_, args, context| {
+                        args[1]
+                            .as_object()
+                            .expect("callee")
+                            .call(&args[0], &[], context)
+                    }),
+                )
+                .expect("host entry");
+        },
+    );
+    assert_eq!(stats.prepared_entries, 2, "{stats:?}");
+    assert_eq!(stats.exits, 1, "{stats:?}");
+}
+
+#[test]
 fn reused_boundary_frame_resumes_with_the_live_registers_when_limits_change() {
     let stats = differential_with_setup(
         r#"

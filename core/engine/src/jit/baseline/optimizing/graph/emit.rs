@@ -23,8 +23,8 @@ use super::super::super::{
 };
 use super::{
     super::{
-        self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, SavedFrame, Tier,
-        Value as NativeValue,
+        self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
+        Tier, Value as NativeValue,
     },
     Call, Equality, Operation, Selected, Step, equal, global, length, read, read_indexed, truthy,
     write, write_indexed, write_slot,
@@ -43,6 +43,12 @@ pub(in super::super) struct Dependencies {
 }
 
 impl Dependencies {
+    pub(in super::super) fn has_retired_callee(&self) -> bool {
+        self.callees.iter().any(|artifact| {
+            artifact.enabled.get() == 0 || artifact.dependencies.has_retired_callee()
+        })
+    }
+
     pub(in super::super) fn calls_directly(&self, callee: &Rc<Artifact>) -> bool {
         self.callees
             .iter()
@@ -55,6 +61,7 @@ pub(in super::super) fn compile(
     function: &Rc<Function>,
     selected: &Selected,
     serial: usize,
+    reclaims_roots: bool,
 ) -> Option<Rc<Artifact>> {
     let module = &mut *tier.module;
     let mut context = module.make_context();
@@ -95,6 +102,7 @@ pub(in super::super) fn compile(
         activation,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
+        reclaims_roots,
     };
     let inputs = emitter.inputs(
         input_ptr,
@@ -158,6 +166,7 @@ pub(in super::super) fn compile(
         depth: selected.depth,
         stack: selected.stack,
         materializes: function.plan.materializes,
+        reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
         misses: Cell::new(0),
@@ -301,6 +310,7 @@ struct Frame<'a> {
     operands: Vec<Slot>,
     accumulator: Slot,
     loop_iterations: Option<Variable>,
+    root_bases: Option<(Value, Value)>,
     depth: Value,
     returns: Block,
     blocks: FxHashMap<u32, Block>,
@@ -377,6 +387,7 @@ struct Emitter<'a, 'b> {
     activation: Value,
     dependencies: Dependencies,
     profiling: bool,
+    reclaims_roots: bool,
 }
 
 impl Emitter<'_, '_> {
@@ -447,6 +458,8 @@ impl Emitter<'_, '_> {
             self.builder.def_var(count, undefined.owner);
             count
         });
+        let root_bases = (self.reclaims_roots && function.plan.has_loop_count)
+            .then(|| (self.root_count::<true>(), self.root_count::<false>()));
         let blocks: FxHashMap<_, _> = function
             .plan
             .operations
@@ -481,6 +494,7 @@ impl Emitter<'_, '_> {
             operands,
             accumulator,
             loop_iterations,
+            root_bases,
             depth,
             returns,
             blocks,
@@ -634,7 +648,16 @@ impl Emitter<'_, '_> {
                 let incremented = self.builder.ins().iadd_imm(previous, 1);
                 self.builder.def_var(count, incremented);
             }
-            S::Jump => next = op.target.map(|target| frame.blocks[&target]),
+            S::Jump => {
+                let target = op.target.expect("jump target");
+                if target < op.pc
+                    && let Some((objects, owned)) = frame.root_bases
+                {
+                    self.release_loop_roots::<true>(frame, target, op.depth, objects);
+                    self.release_loop_roots::<false>(frame, target, op.depth, owned);
+                }
+                next = Some(frame.blocks[&target]);
+            }
             S::Call(argc) => {
                 if self.call(frame, op, argc, callers, miss) {
                     let undefined = self.immediate(JsValue::undefined().jit_bits());
@@ -1303,35 +1326,111 @@ impl Emitter<'_, '_> {
             .jump(joined, &[bits.into(), owner.into()]);
     }
 
-    fn borrow_object(&mut self, bits: Value, miss: Block) -> Value {
-        let area = offset_of!(Activation, objects);
-        let length = (area + offset_of!(ObjectRoots, len)) as i32;
-        let index = self
-            .builder
-            .ins()
-            .load(WORD, MemFlags::trusted(), self.activation, length);
-        let full = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            index,
-            runtime::MAX_ROOTS as i64,
-        );
-        self.check(full, miss);
+    fn root_count<const OBJECTS: bool>(&mut self) -> Value {
+        self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            if OBJECTS {
+                offset_of!(Activation, objects) + offset_of!(ObjectRoots, len)
+            } else {
+                offset_of!(Activation, roots) + offset_of!(RootSlots, len)
+            } as i32,
+        )
+    }
+
+    fn root_slot<const OBJECTS: bool>(&mut self, index: Value) -> Value {
         let offset = self
             .builder
             .ins()
             .imul_imm(index, size_of::<JsValue>() as i64);
         let slots = self.builder.ins().iadd_imm(
             self.activation,
-            (area + offset_of!(ObjectRoots, slots)) as i64,
+            if OBJECTS {
+                offset_of!(Activation, objects) + offset_of!(ObjectRoots, slots)
+            } else {
+                offset_of!(Activation, roots) + offset_of!(RootSlots, slots)
+            } as i64,
         );
-        let owner = self.builder.ins().iadd(slots, offset);
+        self.builder.ins().iadd(slots, offset)
+    }
+
+    fn set_object_count(&mut self, count: Value) {
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            count,
+            self.activation,
+            (offset_of!(Activation, objects) + offset_of!(ObjectRoots, len)) as i32,
+        );
+    }
+
+    fn release_loop_roots<const OBJECTS: bool>(
+        &mut self,
+        frame: &Frame<'_>,
+        target: u32,
+        depth: usize,
+        base: Value,
+    ) {
+        let count = self.root_count::<OBJECTS>();
+        let enough = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            count,
+            (runtime::MAX_ROOTS * 3 / 4) as i64,
+        );
+        let done = self.builder.create_block();
+        self.check(enough, done);
+
+        // Callers and the frame's inputs own only slots below the watermark.
+        // Discard the suffix only when no live owner at the header refers to it.
+        let first = self.root_slot::<OBJECTS>(base);
+        let end = self.root_slot::<OBJECTS>(count);
+        let bytes = self.builder.ins().isub(end, first);
+        let live = frame.function.plan.live_registers(target);
+        let registers = frame
+            .registers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| (live & (1 << index) != 0).then_some(slot));
+        let operands = frame.operands[..depth].iter();
+        for slot in registers
+            .chain(operands)
+            .chain(std::iter::once(&frame.accumulator))
+        {
+            let owner = self.builder.use_var(slot.1);
+            let offset = self.builder.ins().isub(owner, first);
+            let live_root = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, offset, bytes);
+            self.check(live_root, done);
+        }
+        if OBJECTS {
+            self.set_object_count(base);
+        } else {
+            self.invoke(
+                self.signatures.boundary,
+                runtime::release_owned_roots as *const () as usize,
+                &[self.activation, base],
+            );
+        }
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
+    fn borrow_object(&mut self, bits: Value, miss: Block) -> Value {
+        let index = self.root_count::<true>();
+        let full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            index,
+            runtime::MAX_ROOTS as i64,
+        );
+        self.check(full, miss);
+        let owner = self.root_slot::<true>(index);
         self.builder
             .ins()
             .store(MemFlags::trusted(), bits, owner, 0);
         let count = self.builder.ins().iadd_imm(index, 1);
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), count, self.activation, length);
+        self.set_object_count(count);
         owner
     }
 

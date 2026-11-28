@@ -24,7 +24,9 @@ mod linear;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod optimizing;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-pub(super) use optimizing::{Tier as OptimizingTier, try_call as try_optimized_call};
+pub(super) use optimizing::{
+    Tier as OptimizingTier, try_call as try_optimized_call, try_prepared_call,
+};
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod primitive;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -211,6 +213,10 @@ impl Plan {
         } else {
             builder.ins().iconst(ptr, 0)
         };
+        let observe_hot_loop = backend.optimizing_calls()
+            && self.operations.iter().any(|operation| {
+                matches!(operation.instruction, Instruction::IncrementLoopIteration)
+            });
         let linear = inline.then(|| {
             linear::LinearHelpers::new(
                 &mut builder,
@@ -355,7 +361,8 @@ impl Plan {
             if let Some(linear) = &linear
                 && matches!(operation.instruction, Instruction::Return)
             {
-                let status = linear.emit_return(&mut builder, ctx, operation.next);
+                let status =
+                    linear.emit_return(&mut builder, ctx, operation.next, observe_hot_loop);
                 builder.ins().jump(exit, &[status.into()]);
                 continue;
             }

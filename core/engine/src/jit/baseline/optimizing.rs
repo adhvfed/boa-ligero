@@ -10,7 +10,7 @@ use std::{
 use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use cranelift_jit::JITModule;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Context, JsObject, JsValue,
@@ -34,6 +34,7 @@ const MAX_ROOTS: usize = 256;
 const MAX_FUNCTIONS: usize = 96;
 const MAX_SITES: usize = 256;
 const MAX_WORK: usize = 100_000;
+const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
@@ -152,8 +153,8 @@ impl RootSlots {
             return ptr::null();
         };
         let address = slot.get().cast::<JsValue>();
-        // SAFETY: this index is uninitialized. Published slots are immutable
-        // until all generated code has returned.
+        // SAFETY: this index is uninitialized. Published slots stay immutable
+        // until they are dead at a loop latch or the activation returns.
         unsafe { address.write(value) };
         self.len.set(index + 1);
         address
@@ -167,6 +168,16 @@ impl Drop for RootSlots {
             // returned, and any result or interpreter snapshot owns its copy.
             unsafe { slot.get_mut().assume_init_drop() };
         }
+    }
+}
+
+extern "C" fn release_owned_roots(activation: *mut Activation, base: usize) {
+    // SAFETY: the loop latch proved that no live owner refers to the suffix.
+    // The prefix contains inputs and values owned by suspended callers.
+    let roots = unsafe { &(*activation).roots };
+    let previous = roots.len.replace(base);
+    for slot in &roots.slots[base..previous] {
+        unsafe { (*slot.get()).assume_init_drop() };
     }
 }
 
@@ -267,6 +278,7 @@ struct Artifact {
     depth: usize,
     stack: usize,
     materializes: bool,
+    reclaims_roots: bool,
     retains_frame: bool,
     enabled: Cell<u8>,
     misses: Cell<u8>,
@@ -361,19 +373,23 @@ impl Snapshot {
         }
     }
 
-    fn restore(self, ctx: &mut Context, entry: bool) {
+    fn restore(mut self, ctx: &mut Context, entry: bool) {
         let argument_count = self.inputs.len() - 1;
         let object = self.function.as_object().expect("ordinary callee");
         let object_this = self.inputs[0].is_object();
         if !entry {
-            let mut inputs = self.inputs.into_iter();
+            let mut inputs = std::mem::take(&mut self.inputs).into_iter();
             ctx.vm.stack.push(inputs.next().expect("receiver"));
-            ctx.vm.stack.push(self.function);
+            ctx.vm.stack.push(std::mem::take(&mut self.function));
             for input in inputs {
                 ctx.vm.stack.push(input);
             }
         }
         prepare_frame(ctx, &object, argument_count, object_this);
+        self.restore_state(ctx);
+    }
+
+    fn restore_state(self, ctx: &mut Context) {
         ctx.vm.frame_mut().pc = self.pc;
         ctx.vm.frame_mut().loop_iteration_count = self.loop_iterations;
         for (index, value) in self.registers.into_iter().enumerate() {
@@ -708,6 +724,8 @@ struct Candidate {
     next_compile: u32,
     versions: u8,
     dependency_refresh: bool,
+    loop_refresh: bool,
+    loop_attempted: bool,
     artifact: Option<Rc<Artifact>>,
 }
 
@@ -726,6 +744,7 @@ pub(in crate::jit) struct Tier {
     module: ManuallyDrop<JITModule>,
     functions: FxHashMap<Key, Option<Candidate>>,
     sites: FxHashMap<(u64, u32), Feedback>,
+    hot_loops: FxHashSet<u64>,
     work: usize,
     code_bytes: usize,
     serial: usize,
@@ -764,6 +783,7 @@ impl Tier {
             module: ManuallyDrop::new(module),
             functions: FxHashMap::default(),
             sites: FxHashMap::default(),
+            hot_loops: FxHashSet::default(),
             work: 0,
             code_bytes: 0,
             serial: 0,
@@ -836,6 +856,8 @@ impl Tier {
             next_compile: self.threshold,
             versions: 0,
             dependency_refresh: false,
+            loop_refresh: false,
+            loop_attempted: false,
             artifact: None,
         });
         self.stats.inspected += 1;
@@ -846,7 +868,7 @@ impl Tier {
         self.functions.insert(key, candidate);
     }
 
-    fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact) {
+    fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
         let key = Key {
             function: exit.callee.jit_bits(),
             arguments: exit.arguments,
@@ -875,8 +897,8 @@ impl Tier {
                 candidate.version_limit()
             }
         };
-        if caller.versions >= limit(caller)
-            || owner.versions >= limit(owner)
+        if caller.versions >= limit(caller) + u8::from(from_loop)
+            || owner.versions >= limit(owner) + u8::from(from_loop)
             || !target
                 .function
                 .same_origin(&caller.function.realm, caller.function.runnable.as_ref())
@@ -889,6 +911,9 @@ impl Tier {
             previous.enabled.set(0);
         }
         artifact.enabled.set(0);
+        if from_loop && let Some(Some(owner)) = self.functions.get_mut(&entry) {
+            owner.loop_refresh = true;
+        }
         if direct {
             // A separately compiled callee can discover a call after its
             // caller has already refreshed. Rebuild both sides of that edge.
@@ -916,6 +941,12 @@ impl Tier {
         {
             return None;
         }
+        if candidate.function.plan.has_loop_count
+            && !candidate.function.plan.materializes
+            && self.hot_loops.contains(&candidate.function.code().debug_id)
+        {
+            return self.loop_artifact(key).map(|artifact| (key, artifact));
+        }
         if let Some(artifact) = &candidate.artifact
             && artifact.enabled.get() != 0
         {
@@ -937,7 +968,7 @@ impl Tier {
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
-        let artifact = self.compile_candidate(&function, &mut ArrayVec::new())?;
+        let artifact = self.compile_candidate(&function, &mut ArrayVec::new(), false)?;
         Some((key, artifact))
     }
 
@@ -945,15 +976,19 @@ impl Tier {
         &mut self,
         function: &Rc<Function>,
         ancestors: &mut ArrayVec<Key, MAX_DEPENDENCY_DEPTH>,
+        from_loop: bool,
     ) -> Option<Rc<Artifact>> {
         let key = function.key;
         let candidate = self.functions.get(&key)?.as_ref()?;
         if let Some(artifact) = &candidate.artifact
             && artifact.enabled.get() != 0
+            && (!from_loop
+                || ((!ancestors.is_empty() || artifact.reclaims_roots)
+                    && !artifact.dependencies.has_retired_callee()))
         {
             return Some(Rc::clone(artifact));
         }
-        if candidate.versions >= candidate.version_limit()
+        if candidate.versions >= candidate.version_limit() + u8::from(from_loop)
             || ancestors.contains(&key)
             || self.work >= MAX_WORK
             || self.code_bytes >= MAX_CODE_BYTES
@@ -963,8 +998,11 @@ impl Tier {
         if !ancestors.is_full() {
             let nested = !ancestors.is_empty();
             ancestors.push(key);
-            for dependency in graph::dependencies(self, function, nested) {
-                if self.compile_candidate(&dependency, ancestors).is_some() {
+            for dependency in graph::dependencies(self, function, nested || from_loop) {
+                if self
+                    .compile_candidate(&dependency, ancestors, from_loop)
+                    .is_some()
+                {
                     // Its next regular entry can install a replacement if
                     // this dependency later exhausts its guard budget.
                     let candidate = self.functions.get_mut(&dependency.key)?.as_mut()?;
@@ -981,7 +1019,13 @@ impl Tier {
         let plan = graph::select(self, function)?;
         let serial = self.serial;
         self.serial += 1;
-        let artifact = graph::compile(self, function, &plan, serial)?;
+        let artifact = graph::compile(
+            self,
+            function,
+            &plan,
+            serial,
+            from_loop && ancestors.is_empty(),
+        )?;
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
         candidate.artifact = Some(Rc::clone(&artifact));
@@ -1007,12 +1051,78 @@ impl Tier {
         if entry.artifact.materializes {
             return Some(Dispatch::Materialize(entry));
         }
-        let execution = entry.run::<false>(ctx, argc, continuation)?;
-        self.record(&entry, &execution);
+        let execution = entry.run::<false, false>(ctx, argc, continuation)?;
+        self.record(&entry, &execution, entry.artifact.reclaims_roots);
         Some(Dispatch::Complete(execution.into_outcome()))
     }
 
-    fn record(&mut self, entry: &PreparedEntry, execution: &Execution) {
+    fn loop_artifact(&mut self, key: Key) -> Option<Rc<Artifact>> {
+        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        let retired_callee = candidate.artifact.as_ref().is_some_and(|artifact| {
+            artifact.enabled.get() != 0 && artifact.dependencies.has_retired_callee()
+        });
+        if let Some(artifact) = &candidate.artifact
+            && artifact.enabled.get() != 0
+            && artifact.reclaims_roots
+            && !retired_callee
+        {
+            return Some(Rc::clone(artifact));
+        }
+        if candidate.versions > candidate.version_limit()
+            || (candidate.loop_attempted && !candidate.loop_refresh && !retired_callee)
+        {
+            return None;
+        }
+        if retired_callee && let Some(artifact) = &candidate.artifact {
+            // A rejected rebuild must also retire the old chain. Otherwise
+            // every new invocation would retry the same compilation.
+            artifact.enabled.set(0);
+        }
+        candidate.loop_attempted = true;
+        candidate.loop_refresh = false;
+        let function = Rc::clone(&candidate.function);
+        self.compile_candidate(&function, &mut ArrayVec::new(), true)
+    }
+
+    fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Execution> {
+        let frame = ctx.vm.frame();
+        if frame.pc != 0
+            || frame.construct()
+            || !self.hot_loops.contains(&frame.code_block().debug_id)
+        {
+            return None;
+        }
+        let argc = frame.argument_count as usize;
+        let value = ctx.vm.stack.frame_function(frame);
+        let key = Key {
+            function: value.jit_bits(),
+            arguments: argc,
+        };
+        self.remember_function(key, value);
+        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        if !candidate.function.plan.has_loop_count
+            || candidate.function.plan.materializes
+            || !candidate
+                .function
+                .same_origin(&frame.realm, frame.active_runnable.as_ref())
+        {
+            return None;
+        }
+        let artifact = self.loop_artifact(key)?;
+        let entry = PreparedEntry {
+            key,
+            artifact,
+            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            #[cfg(test)]
+            collect: self.collect,
+        };
+        let execution = entry.run::<false, true>(ctx, argc, 0)?;
+        self.stats.prepared_entries += 1;
+        self.record(&entry, &execution, true);
+        Some(execution)
+    }
+
+    fn record(&mut self, entry: &PreparedEntry, execution: &Execution, from_loop: bool) {
         self.stats.entries += 1;
         let artifact = &entry.artifact;
         let samples = artifact.samples.get().saturating_add(1);
@@ -1022,7 +1132,7 @@ impl Tier {
             return;
         };
         if let Some(call) = call_exit {
-            self.observe_exit(call, entry.key, artifact);
+            self.observe_exit(call, entry.key, artifact, from_loop);
         }
         self.stats.exits += 1;
         let exits = artifact.sampled_exits.get().saturating_add(1);
@@ -1036,7 +1146,7 @@ impl Tier {
 }
 
 impl PreparedEntry {
-    fn run<const MATERIALIZES: bool>(
+    fn run<const MATERIALIZES: bool, const PREPARED: bool>(
         &self,
         ctx: &mut Context,
         argc: usize,
@@ -1045,7 +1155,8 @@ impl PreparedEntry {
         let artifact = &self.artifact;
         debug_assert_eq!(MATERIALIZES, artifact.materializes);
         let limits = ctx.runtime_limits();
-        let depth = (ctx.vm.frames.len() - 1).saturating_add(
+        let caller_depth = ctx.vm.frames.len() - 1 - usize::from(PREPARED);
+        let depth = caller_depth.saturating_add(
             ctx.vm
                 .host_call_depth
                 .saturating_mul(limits.host_frame_cost()),
@@ -1094,7 +1205,14 @@ impl PreparedEntry {
             .take(argc + 1)
             .enumerate()
         {
-            let value = if index == 0 {
+            let value = if PREPARED {
+                let frame = ctx.vm.frame();
+                if index == 0 {
+                    stack.frame_this(frame)
+                } else {
+                    stack.get_argument(frame, index - 1)?
+                }
+            } else if index == 0 {
                 stack.calling_convention_get_this(argc)
             } else {
                 stack.calling_convention_get_argument(argc, index - 1)?
@@ -1127,9 +1245,22 @@ impl PreparedEntry {
         }
         let frames = std::mem::take(&mut activation.exit_frames);
         with_roots(&activation.objects, || {
-            ctx.vm.frame_mut().pc = continuation;
+            if !PREPARED {
+                ctx.vm.frame_mut().pc = continuation;
+            }
             for (index, frame) in frames.into_iter().rev().enumerate() {
-                frame.restore(ctx, index == 0);
+                if PREPARED && index == 0 {
+                    let current = ctx.vm.frame_mut();
+                    current.mark_jit_entry_attempted();
+                    // The fresh frame can resume through an existing baseline
+                    // loop at its next backedge after the guard failure.
+                    if current.code_block().strict() || frame.inputs[0].is_object() {
+                        current.mark_this_value_cached();
+                    }
+                    frame.restore_state(ctx);
+                } else {
+                    frame.restore(ctx, index == 0);
+                }
             }
         });
         Some(Execution::GuardExit(activation.call_exit))
@@ -1142,6 +1273,43 @@ mod tests;
 impl Value {
     fn undefined() -> Self {
         Self::borrowed(&JsValue::undefined())
+    }
+}
+
+pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
+    let frame = ctx.vm.frame();
+    if frame.loop_iteration_count >= HOT_LOOP_ITERATIONS
+        && !frame.construct()
+        && frame.code_block().is_ordinary()
+    {
+        let id = frame.code_block().debug_id;
+        with_native_backend(ctx, |_, backend| {
+            if let Some(tier) = &mut backend.optimizing
+                && tier.hot_loops.len() < MAX_FUNCTIONS
+            {
+                tier.hot_loops.insert(id);
+            }
+        });
+    }
+}
+
+pub(in crate::jit) fn try_prepared_call(
+    backend: &mut JitBackend,
+    ctx: &mut Context,
+) -> Option<u64> {
+    let tier = backend.optimizing.as_mut()?;
+    if ctx.requires_execution_checkpoints()
+        || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    match tier.invoke_prepared(ctx)? {
+        Execution::Return(value) => {
+            ctx.vm.set_return_value(value);
+            Some(ctx.jit_handle_return())
+        }
+        Execution::GuardExit(_) => Some(u64::from(ctx.vm.frame().pc)),
+        Execution::Boundary(_) => unreachable!("prepared entry has no runtime boundary"),
     }
 }
 
@@ -1161,10 +1329,10 @@ pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u3
         Dispatch::Materialize(entry) => {
             // The constructor runs through the live baseline scheduler, so
             // the backend must be accessible while generated code is paused.
-            let execution = entry.run::<true>(ctx, argc, next)?;
+            let execution = entry.run::<true, false>(ctx, argc, next)?;
             with_native_backend(ctx, |_, backend| {
                 if let Some(tier) = &mut backend.optimizing {
-                    tier.record(&entry, &execution);
+                    tier.record(&entry, &execution, false);
                 }
             });
             execution.into_outcome()

@@ -351,7 +351,7 @@ pub struct OptimizingStats {
     pub hot_small: u64,
     /// Compiled entries installed in the optimizing tier.
     pub compiled: u64,
-    /// Entries from a boxed or numeric baseline caller.
+    /// Entries into whole-function optimized code.
     pub entries: u64,
     /// Entries that reconstructed VM frames.
     pub exits: u64,
@@ -379,6 +379,8 @@ pub struct OptimizingStats {
     pub constructor_calls: u64,
     /// Call operations that resumed generated code after materializing the caller.
     pub materialized_calls: u64,
+    /// Optimized entries that used a function frame already installed by the VM.
+    pub prepared_entries: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
 }
@@ -3345,6 +3347,10 @@ impl JitBackend {
         code: &CodeBlock,
         context: &mut Context,
     ) -> Option<u64> {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(status) = baseline::try_prepared_call(self, context) {
+            return Some(status);
+        }
         let status = self.invoke_at(code, context, 0, false);
         if status.is_none()
             && self.compilation_suppression_reason().is_some()
@@ -3384,6 +3390,11 @@ impl JitBackend {
         if frame.pc != 0 || frame.jit_entry_attempted() {
             return None;
         }
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(status) = baseline::try_prepared_call(self, context) {
+            return Some(status);
+        }
+        let frame = context.vm.frame();
         let code_id = frame.code_block.debug_id;
         let entry = if self.diagnostics.is_none() {
             CachedEntry {

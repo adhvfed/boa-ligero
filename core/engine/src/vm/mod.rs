@@ -319,6 +319,24 @@ impl Stack {
         self.stack[frame.this_index()].clone()
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn frame_this(&self, frame: &CallFrame) -> &JsValue {
+        &self.stack[frame.this_index()]
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn frame_function(&self, frame: &CallFrame) -> &JsValue {
+        &self.stack[frame.function_index()]
+    }
+
     /// Set the `this` value of the given frame.
     pub(crate) fn set_this(&mut self, frame: &CallFrame, this: JsValue) {
         self.stack[frame.this_index()] = this;

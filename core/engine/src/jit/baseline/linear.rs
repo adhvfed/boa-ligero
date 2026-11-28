@@ -242,11 +242,16 @@ impl LinearHelpers {
         builder: &mut FunctionBuilder<'_>,
         context: Value,
         next: u32,
+        observe_hot_loop: bool,
     ) -> Value {
-        let helper = builder.ins().iconst(
-            self.pointer_type,
-            return_from_frame as *const () as usize as i64,
-        );
+        let helper = if observe_hot_loop {
+            return_from_frame::<true>
+        } else {
+            return_from_frame::<false>
+        };
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, helper as *const () as usize as i64);
         let next = builder.ins().iconst(types::I32, i64::from(next));
         let call = builder
             .ins()
@@ -362,10 +367,17 @@ extern "C" fn check_return(context: *mut Context, _: u32, _: u32, _: u32) -> u8 
     u8::from(!context.vm.frame().construct())
 }
 
-extern "C" fn return_from_frame(context: *mut Context, next: u32) -> u64 {
+extern "C" fn return_from_frame<const OBSERVE_HOT_LOOP: bool>(
+    context: *mut Context,
+    next: u32,
+) -> u64 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     context.vm.frame_mut().pc = next;
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    if OBSERVE_HOT_LOOP {
+        super::optimizing::note_optimized_loop_heat(context);
+    }
     context.jit_handle_return()
 }
 
