@@ -71,10 +71,10 @@ fn boxed_call_probes_resume_after_the_site_changes_target() {
     let backend = optimized.jit_backend.as_ref().expect("baseline");
     assert!(
         backend
-            .call_probes
+            .boxed_call_sites
             .iter()
             .flat_map(|sites| sites.iter())
-            .any(|site| site.get() > 8)
+            .any(|site| site.probe.get() > 8)
     );
     let previous_entries = optimized.jit_stats().expect("stats").optimizing.entries;
     let expected = interpreter

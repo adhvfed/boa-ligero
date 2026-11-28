@@ -2,7 +2,9 @@
 
 use std::cell::Cell;
 
-use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, SigRef, Type, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, InstBuilder, MemFlags, SigRef, Type, Value, condcodes::IntCC, types,
+};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
@@ -13,6 +15,25 @@ use crate::vm::opcode::{
     SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
 };
 use crate::{Context, JsValue};
+
+/// Decoded operands and tiering state owned by the code's backend.
+pub(in crate::jit) struct BoxedCallSite {
+    argument_count: u32,
+    pc: u32,
+    next: u32,
+    pub(super) probe: Cell<u8>,
+}
+
+impl BoxedCallSite {
+    pub(super) const fn new(argument_count: u32, pc: u32, next: u32) -> Self {
+        Self {
+            argument_count,
+            pc,
+            next,
+            probe: Cell::new(0),
+        }
+    }
+}
 
 pub(super) struct LinearHelpers {
     pointer_type: Type,
@@ -83,8 +104,9 @@ impl LinearHelpers {
         ]);
         call.returns.push(AbiParam::new(types::I64));
         let optimizing_call = optimizing.then(|| {
-            let mut signature = call.clone();
-            signature.params.push(AbiParam::new(pointer_type));
+            let mut signature = module.make_signature();
+            signature.params.extend([AbiParam::new(pointer_type); 3]);
+            signature.returns.push(AbiParam::new(types::I64));
             builder.import_signature(signature)
         });
         let call = builder.import_signature(call);
@@ -371,40 +393,77 @@ impl LinearHelpers {
         context: Value,
         register_slot: Value,
         (opcode, argument_count): (Opcode, u32),
-        (pc, next_pc, probe): (u32, u32, Option<&Cell<u8>>),
+        (pc, next_pc, site): (u32, u32, Option<&BoxedCallSite>),
     ) -> Value {
-        let args = builder.ins().iconst(types::I32, i64::from(argument_count));
-        let pc = builder.ins().iconst(types::I32, i64::from(pc));
-        let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
-        let call = if let Some(probe) = probe {
+        let join = site.map(|site| {
+            // The backend keeps the site at a stable address. Generated code
+            // updates only the Cell while taking the ordinary call path.
+            let site = builder
+                .ins()
+                .iconst(self.pointer_type, std::ptr::from_ref(site) as usize as i64);
+            let offset = std::mem::offset_of!(BoxedCallSite, probe) as i32;
+            let state = builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), site, offset);
+            let cooling = builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                state,
+                i64::from(PROBE_MISS_LIMIT),
+            );
+            let wait = builder.create_block();
+            let probe = builder.create_block();
+            let fallback = builder.create_block();
+            let join = builder.create_block();
+            builder.append_block_param(join, types::I64);
+            builder.ins().brif(cooling, wait, &[], probe, &[]);
+            builder.switch_to_block(wait);
+            let decremented = builder.ins().iadd_imm(state, -1);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), decremented, site, offset);
+            builder.ins().jump(fallback, &[]);
+            builder.switch_to_block(probe);
             let helper = builder.ins().iconst(
                 self.pointer_type,
                 call_optimizing as *const () as usize as i64,
             );
-            let probe = builder
-                .ins()
-                .iconst(self.pointer_type, std::ptr::from_ref(probe) as usize as i64);
-            builder.ins().call_indirect(
+            let call = builder.ins().call_indirect(
                 self.optimizing_call.expect("optimizing signature"),
                 helper,
-                &[context, register_slot, args, pc, continuation, probe],
-            )
-        } else {
-            let helper = match opcode {
-                Opcode::Call => call::<false>,
-                Opcode::New => call::<true>,
-                _ => unreachable!("linear call opcode"),
-            };
-            let helper = builder
+                &[context, register_slot, site],
+            );
+            let status = builder.inst_results(call)[0];
+            let took_call = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
+            builder
                 .ins()
-                .iconst(self.pointer_type, helper as *const () as usize as i64);
-            builder.ins().call_indirect(
-                self.call,
-                helper,
-                &[context, register_slot, args, pc, continuation],
-            )
+                .brif(took_call, join, &[status.into()], fallback, &[]);
+            builder.switch_to_block(fallback);
+            join
+        });
+        let args = builder.ins().iconst(types::I32, i64::from(argument_count));
+        let pc = builder.ins().iconst(types::I32, i64::from(pc));
+        let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
+        let helper = match opcode {
+            Opcode::Call => call::<false>,
+            Opcode::New => call::<true>,
+            _ => unreachable!("linear call opcode"),
         };
-        builder.inst_results(call)[0]
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, helper as *const () as usize as i64);
+        let call = builder.ins().call_indirect(
+            self.call,
+            helper,
+            &[context, register_slot, args, pc, continuation],
+        );
+        let status = builder.inst_results(call)[0];
+        if let Some(join) = join {
+            builder.ins().jump(join, &[status.into()]);
+            builder.switch_to_block(join);
+            builder.block_params(join)[0]
+        } else {
+            status
+        }
     }
 }
 
@@ -422,7 +481,6 @@ extern "C" fn same_value(context: *mut Context, lhs: u32, rhs: u32, _: u32) -> u
     u8::from(context.vm.get_register(lhs as usize) == context.vm.get_register(rhs as usize))
 }
 
-#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 const PROBE_MISS_LIMIT: u8 = 8;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 const PROBE_RECHECK_INTERVAL: u8 = 64;
@@ -430,59 +488,65 @@ const PROBE_RECHECK_INTERVAL: u8 = 64;
 extern "C" fn call_optimizing(
     context: *mut Context,
     register_slot: *mut *mut JsValue,
-    argument_count: u32,
-    pc: u32,
-    next: u32,
-    probe: *const Cell<u8>,
+    site: *const BoxedCallSite,
 ) -> u64 {
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     {
         // SAFETY: generated code supplies its exclusively borrowed context.
         let context = unsafe { &mut *context };
-        // SAFETY: the backend retains this cell for the activation's lifetime.
-        let probe = unsafe { &*probe };
+        // SAFETY: the backend retains the call site for this activation's lifetime.
+        let BoxedCallSite {
+            argument_count,
+            pc,
+            next,
+            probe,
+        } = unsafe { &*site };
         let state = probe.get();
-        // Keep sampling after a run of rejected callees so changes at the
-        // site can supply feedback and resume ordinary tier-up.
-        if state > PROBE_MISS_LIMIT {
-            probe.set(state - 1);
-        } else {
-            let mut viable = false;
-            let status = super::optimizing::try_call_with_viability(
-                context,
-                argument_count as usize,
-                pc,
-                next,
-                &mut viable,
-            );
-            if !viable {
-                probe.set(if state >= PROBE_MISS_LIMIT - 1 {
-                    PROBE_MISS_LIMIT + PROBE_RECHECK_INTERVAL - 1
-                } else {
-                    state + 1
-                });
-            } else if state != 0 {
-                probe.set(0);
-            }
-            if let Some(status) = status {
-                if status == u64::from(next) {
-                    if context.requires_execution_checkpoints() {
-                        return JitExit::encode_with_reason(
-                            JitExitKind::Deopt,
-                            JitExitReason::EntryGuard,
-                            next,
-                        );
-                    }
-                    // SAFETY: the baseline activation owns this aligned address.
-                    unsafe { register_slot.write(context.vm.jit_registers()) };
+        let mut viable = false;
+        let status = super::optimizing::try_call_with_viability(
+            context,
+            *argument_count as usize,
+            *pc,
+            *next,
+            &mut viable,
+        );
+        if !viable {
+            probe.set(if state >= PROBE_MISS_LIMIT - 1 {
+                PROBE_MISS_LIMIT + PROBE_RECHECK_INTERVAL - 1
+            } else {
+                state + 1
+            });
+        } else if state != 0 {
+            probe.set(0);
+        }
+        if let Some(status) = status {
+            if status == u64::from(*next) {
+                if context.requires_execution_checkpoints() {
+                    return JitExit::encode_with_reason(
+                        JitExitKind::Deopt,
+                        JitExitReason::EntryGuard,
+                        *next,
+                    );
                 }
-                return status;
+                // SAFETY: the baseline activation owns this aligned address.
+                unsafe { register_slot.write(context.vm.jit_registers()) };
             }
+            return status;
         }
     }
     #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
-    let _ = probe;
-    call::<false>(context, register_slot, argument_count, pc, next)
+    {
+        // SAFETY: the backend retains the call site for this activation.
+        let site = unsafe { &*site };
+        let _ = (
+            context,
+            register_slot,
+            site.argument_count,
+            site.pc,
+            site.next,
+        );
+    }
+    0
 }
 
 #[inline]

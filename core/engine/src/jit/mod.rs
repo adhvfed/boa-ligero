@@ -1671,7 +1671,7 @@ pub struct JitBackend {
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     property_caches: Vec<std::rc::Rc<crate::vm::NativeOwnCache>>,
     /// Owns the probe counters embedded in boxed call sites.
-    call_probes: Vec<Box<[Cell<u8>]>>,
+    boxed_call_sites: Vec<Box<[baseline::BoxedCallSite]>>,
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     ssa_prototype: Option<Box<baseline::Prototype>>,
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -1806,7 +1806,7 @@ impl JitBackend {
             cache: FxHashMap::default(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             property_caches: Vec::new(),
-            call_probes: Vec::new(),
+            boxed_call_sites: Vec::new(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             ssa_prototype: baseline::Prototype::from_env(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
