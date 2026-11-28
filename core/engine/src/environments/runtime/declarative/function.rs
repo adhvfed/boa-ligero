@@ -1,12 +1,12 @@
 use boa_ast::scope::Scope;
 use boa_gc::{Finalize, GcRefCell, Trace, custom_trace};
-use std::cell::RefCell;
+use std::{cell::RefCell, slice};
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct FunctionEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
+    bindings: GcRefCell<FunctionBindings>,
     #[unsafe_ignore_trace]
     binding_statuses: RefCell<Vec<BindingStatus>>,
     slots: FunctionSlots,
@@ -23,11 +23,63 @@ enum BindingStatus {
     Deleted,
 }
 
+#[derive(Debug, Trace, Finalize)]
+// SAFETY: The binding values manage their own drops.
+#[boa_gc(unsafe_no_drop)]
+enum FunctionBindings {
+    Empty,
+    One(Option<JsValue>),
+    Many(Vec<Option<JsValue>>),
+}
+
+impl FunctionBindings {
+    fn new(count: u32) -> Self {
+        match count {
+            0 => Self::Empty,
+            1 => Self::One(None),
+            _ => Self::Many(vec![None; count as usize]),
+        }
+    }
+
+    fn as_slice(&self) -> &[Option<JsValue>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(binding) => slice::from_ref(binding),
+            Self::Many(bindings) => bindings,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Option<JsValue>] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(binding) => slice::from_mut(binding),
+            Self::Many(bindings) => bindings,
+        }
+    }
+
+    fn grow(&mut self, len: usize) {
+        debug_assert!(len > self.as_slice().len());
+        if let Self::Many(bindings) = self {
+            bindings.resize(len, None);
+        } else if len == 1 {
+            *self = Self::One(None);
+        } else {
+            let first = match self {
+                Self::One(binding) => binding.take(),
+                _ => None,
+            };
+            let mut bindings = vec![None; len];
+            bindings[0] = first;
+            *self = Self::Many(bindings);
+        }
+    }
+}
+
 impl FunctionEnvironment {
     /// Creates a new `FunctionEnvironment`.
     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![None; bindings_count as usize]),
+            bindings: GcRefCell::new(FunctionBindings::new(bindings_count)),
             // Only bindings introduced by eval can be deleted. The flags are
             // allocated when extend_from_compile adds those bindings.
             binding_statuses: RefCell::new(Vec::new()),
@@ -53,7 +105,7 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range or not initialized.
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize].clone()
+        self.bindings.borrow().as_slice()[index as usize].clone()
     }
 
     /// Sets the binding value from the environment by index.
@@ -63,19 +115,19 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range.
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(value);
+        self.bindings.borrow_mut().as_mut_slice()[index as usize] = Some(value);
     }
 
     pub(crate) fn extend_from_compile(&self) {
         let compile_bindings_len = self.scope.num_bindings() as usize;
         let mut bindings = self.bindings.borrow_mut();
-        let bindings_len = bindings.len();
+        let bindings_len = bindings.as_slice().len();
 
         if compile_bindings_len <= bindings_len {
             return;
         }
 
-        bindings.resize(compile_bindings_len, None);
+        bindings.grow(compile_bindings_len);
 
         let mut statuses = self.binding_statuses.borrow_mut();
         statuses.resize(bindings_len, BindingStatus::Fixed);
@@ -105,7 +157,7 @@ impl FunctionEnvironment {
 
         match self.binding_statuses.borrow_mut().get_mut(index) {
             Some(status @ BindingStatus::Deletable) => {
-                self.bindings.borrow_mut()[index] = None;
+                self.bindings.borrow_mut().as_mut_slice()[index] = None;
                 *status = BindingStatus::Deleted;
                 true
             }
