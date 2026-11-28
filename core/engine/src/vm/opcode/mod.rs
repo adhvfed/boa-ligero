@@ -32,6 +32,9 @@ mod args;
 #[cfg(not(feature = "trace"))]
 mod register_blocks;
 
+#[cfg(not(feature = "trace"))]
+mod short_methods;
+
 // Operation modules
 mod arguments;
 mod r#await;
@@ -167,6 +170,8 @@ impl BytecodeEmitter {
             canonical,
             #[cfg(not(feature = "trace"))]
             register_blocks: OnceCell::new(),
+            #[cfg(not(feature = "trace"))]
+            short_method: OnceCell::new(),
         }
     }
 
@@ -212,6 +217,8 @@ pub(crate) struct Bytecode {
     interpreter_bytes: Cell<NonNull<[u8]>>,
     #[cfg(not(feature = "trace"))]
     register_blocks: OnceCell<Option<Box<register_blocks::RegisterBlocks>>>,
+    #[cfg(not(feature = "trace"))]
+    short_method: OnceCell<Option<Box<short_methods::ShortMethod>>>,
 }
 
 impl Default for Bytecode {
@@ -525,6 +532,7 @@ macro_rules! generate_opcodes {
                 $(pastey::paste! { [<interpret_ $Variant:snake>] },)*
             ];
             handlers[register_blocks::MARKER as usize] = register_blocks::enter;
+            handlers[Opcode::Call as usize] = call::interpret_method_call;
             handlers
         };
 

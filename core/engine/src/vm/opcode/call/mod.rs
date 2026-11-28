@@ -180,6 +180,26 @@ impl Operation for CallEvalSpread {
     const COST: u8 = 5;
 }
 
+#[cfg(not(feature = "trace"))]
+pub(super) unsafe fn interpret_method_call(
+    context: &mut Context,
+    pc: u32,
+    operands: std::ptr::NonNull<[u8]>,
+    completion: &mut Option<crate::vm::CompletionRecord>,
+) -> bool {
+    use super::Argument as _;
+
+    // SAFETY: The interpreter guarantees the current instruction bytes are live.
+    let (argument_count, width) = IndexOperand::decode(unsafe { operands.as_ref() }, 0);
+    context.vm.frame_mut().pc = pc + 1 + width as u32;
+    if let ControlFlow::Break(record) = Call::execute::<true>(argument_count, context) {
+        *completion = Some(record);
+        true
+    } else {
+        false
+    }
+}
+
 /// `Call` implements the Opcode Operation for `Opcode::Call`
 ///
 /// Operation:
@@ -404,7 +424,15 @@ impl Call {
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
-        match Self::try_call(argument_count, context) {
+        Self::execute::<false>(argument_count, context)
+    }
+
+    #[inline(always)]
+    fn execute<const INTERPRETER: bool>(
+        argument_count: IndexOperand,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        match Self::try_call::<INTERPRETER>(argument_count, context) {
             Ok(false) => Self::run_denied_leaf(context),
             Ok(true) => ControlFlow::Continue(()),
             Err(error) => context.handle_error(error),
@@ -412,7 +440,10 @@ impl Call {
     }
 
     #[inline(always)]
-    fn try_call(argument_count: IndexOperand, context: &mut Context) -> JsResult<bool> {
+    fn try_call<const INTERPRETER: bool>(
+        argument_count: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         let argument_count = usize::from(argument_count);
         let func = context
             .vm
@@ -424,6 +455,23 @@ impl Call {
         };
 
         if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
+            #[cfg(not(feature = "trace"))]
+            if INTERPRETER
+                && let Some(result) =
+                    super::short_methods::try_execute(&function, argument_count, context)
+            {
+                drop(function);
+                #[cfg(test)]
+                {
+                    context.vm.short_method_calls += 1;
+                }
+                context.vm.set_return_value(JsValue::undefined());
+                context
+                    .vm
+                    .stack
+                    .calling_convention_complete_fast_call(argument_count, result);
+                return Ok(true);
+            }
             if Self::try_emotion_hash(&function, argument_count, context)? {
                 return Ok(true);
             }

@@ -173,6 +173,9 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) pure_reader_loop_calls_elided: u64,
 
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) short_method_calls: u64,
+
     #[cfg(test)]
     pub(crate) pure_affine_loop_reductions: u64,
 
@@ -641,6 +644,8 @@ impl Vm {
             pure_reader_loop_reductions: 0,
             #[cfg(test)]
             pure_reader_loop_calls_elided: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            short_method_calls: 0,
             #[cfg(test)]
             pure_affine_loop_reductions: 0,
             #[cfg(test)]
