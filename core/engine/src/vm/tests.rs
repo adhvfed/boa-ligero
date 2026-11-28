@@ -338,6 +338,47 @@ fn discarded_computed_assignments_capture_the_base_and_key() {
 }
 
 #[test]
+fn discarded_named_loads_into_locals_commit_only_on_success() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            function advance(node) {
+                node = (node.next);
+                return node.value;
+            }
+            function fail(node) {
+                try {
+                    node = node.next;
+                } catch (error) {
+                    return node.value + error;
+                }
+            }
+            function immutable() {
+                let calls = 0;
+                const node = { get next() { calls++; return 0; } };
+                try {
+                    node = node.next;
+                } catch (error) {
+                    return calls === 1 && error instanceof TypeError;
+                }
+            }
+            function captured() {
+                var node = { value: 4 };
+                const replace = () => node = { value: 5 };
+                const source = { get next() { replace(); return { value: 6 }; } };
+                node = source.next;
+                return node.value;
+            }
+            [
+                advance({ next: { value: 2 } }),
+                fail({ value: 3, get next() { throw 7; } }),
+                immutable(), captured(),
+            ].join(",");
+        "#},
+        js_str!("2,10,true,6"),
+    )]);
+}
+
+#[test]
 fn discarded_named_assignments_preserve_the_receiver_and_value() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

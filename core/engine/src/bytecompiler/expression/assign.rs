@@ -1,5 +1,7 @@
 use crate::{
-    bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Label, Register, ToJsString},
+    bytecompiler::{
+        Access, BindingAccessOpcode, BindingKind, ByteCompiler, Label, Register, ToJsString,
+    },
     vm::opcode::BindingOpcode,
 };
 use boa_ast::{
@@ -15,6 +17,39 @@ use boa_ast::{
 };
 
 impl ByteCompiler<'_> {
+    pub(in crate::bytecompiler) fn try_compile_discarded_named_load_assignment(
+        &mut self,
+        assign: &Assign,
+    ) -> bool {
+        if assign.op() != AssignOp::Assign {
+            return false;
+        }
+        let AssignTarget::Identifier(name) = assign.lhs() else {
+            return false;
+        };
+        let Expression::PropertyAccess(PropertyAccess::Simple(access)) = assign.rhs().flatten()
+        else {
+            return false;
+        };
+        if !matches!(access.field(), PropertyAccessField::Const(_)) {
+            return false;
+        }
+
+        let name = self.resolve_identifier_expect(*name);
+        let binding = self.lexical_scope.get_identifier_reference(name.clone());
+        let BindingKind::Local(Some(local)) = self.get_binding(&binding) else {
+            return false;
+        };
+        if self.lexical_scope.is_binding_mutable(&name) != Some(true) {
+            return false;
+        }
+
+        // The property read writes its result only after lookup succeeds.
+        let mut compiler = self.position_guard(assign);
+        compiler.compile_expr(assign.rhs(), &Register::persistent(local));
+        true
+    }
+
     pub(in crate::bytecompiler) fn try_compile_discarded_property_assignment(
         &mut self,
         assign: &Assign,
