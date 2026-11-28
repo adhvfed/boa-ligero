@@ -351,6 +351,12 @@ pub struct OptimizingStats {
     pub hot_small: u64,
     /// Compiled entries installed in the optimizing tier.
     pub compiled: u64,
+    /// Wall time spent planning and compiling optimized entries, including rejected attempts.
+    pub compile_time_ns: u128,
+    /// Active compiler time in nanoseconds, using wall time where thread CPU time is unavailable.
+    pub compile_cpu_ns: u128,
+    /// Machine code bytes retained in the optimizing module, including retired entries.
+    pub code_bytes: usize,
     /// Entries into whole-function optimized code.
     pub entries: u64,
     /// Entries that reconstructed VM frames.

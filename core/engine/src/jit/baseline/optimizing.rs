@@ -16,7 +16,7 @@ use crate::{
     Context, JsObject, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
     environments::DeclarativeEnvironment,
-    jit::{JitBackend, OptimizingStats, with_native_backend},
+    jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
     realm::Realm,
@@ -768,11 +768,10 @@ impl Tier {
         if cfg!(feature = "trace") {
             return None;
         }
-        let mode = std::env::var_os("BOA_JIT_OPTIMIZING")?;
-        match mode.to_str()? {
-            "1" => Self::new(256, false),
-            "force" => Self::new(2, false),
-            "profile" => Self::new(256, true),
+        match std::env::var("BOA_JIT_OPTIMIZING").as_deref() {
+            Ok("1") | Err(std::env::VarError::NotPresent) => Self::new(256, false),
+            Ok("force") => Self::new(2, false),
+            Ok("profile") => Self::new(256, true),
             _ => None,
         }
     }
@@ -797,6 +796,7 @@ impl Tier {
 
     pub(in crate::jit) const fn stats(&self) -> OptimizingStats {
         let mut stats = self.stats;
+        stats.code_bytes = self.code_bytes;
         if let Some(profile) = &self.profile {
             stats.inlined = profile.inlined.get();
             stats.direct = profile.direct.get();
@@ -850,6 +850,7 @@ impl Tier {
         if ordinary.compiled_codeblock().is_none() {
             return;
         }
+        let clock = CompileClock::start();
         let candidate = Function::new(key, value).map(|function| Candidate {
             function: Rc::new(function),
             calls: 0,
@@ -860,6 +861,7 @@ impl Tier {
             loop_attempted: false,
             artifact: None,
         });
+        self.record_compile_time(clock);
         self.stats.inspected += 1;
         if let Some(candidate) = &candidate {
             self.stats.eligible += 1;
@@ -968,8 +970,22 @@ impl Tier {
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
-        let artifact = self.compile_candidate(&function, &mut ArrayVec::new(), false)?;
+        let artifact = self.compile(&function, false)?;
         Some((key, artifact))
+    }
+
+    fn compile(&mut self, function: &Rc<Function>, from_loop: bool) -> Option<Rc<Artifact>> {
+        // Account for the whole attempt once, including recursive dependencies.
+        let clock = CompileClock::start();
+        let artifact = self.compile_candidate(function, &mut ArrayVec::new(), from_loop);
+        self.record_compile_time(clock);
+        artifact
+    }
+
+    fn record_compile_time(&mut self, clock: CompileClock) {
+        let (wall_ns, cpu_ns) = clock.finish();
+        self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(wall_ns);
+        self.stats.compile_cpu_ns = self.stats.compile_cpu_ns.saturating_add(cpu_ns);
     }
 
     fn compile_candidate(
@@ -1081,7 +1097,7 @@ impl Tier {
         candidate.loop_attempted = true;
         candidate.loop_refresh = false;
         let function = Rc::clone(&candidate.function);
-        self.compile_candidate(&function, &mut ArrayVec::new(), true)
+        self.compile(&function, true)
     }
 
     fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Execution> {

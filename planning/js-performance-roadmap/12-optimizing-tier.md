@@ -334,14 +334,15 @@ each boundary in profile mode.
 ```sh
 cargo build --profile release-fast -j 4 -p boa_benches --bin bench-compare-runner
 export BOA_RUNNER=target/release-fast/bench-compare-runner
-node tools/bench-compare/v8-suite.mjs richards deltablue --instructions
+BOA_JIT_OPTIMIZING=0 node tools/bench-compare/v8-suite.mjs richards deltablue --instructions
 BOA_JIT_OPTIMIZING=1 node tools/bench-compare/v8-suite.mjs richards deltablue --instructions
 BOA_GC_STRESS=1 BOA_JIT_OPTIMIZING=force cargo test -j 4 -p boa_engine --features gc-stress
 ```
 
 `BOA_JIT_OPTIMIZING=profile` records call coverage at the normal optimizer
 threshold. `force` lowers the optimizing threshold to two observed calls
-for correctness testing. The default runs the existing tiers.
+for correctness testing. The optimizing tier runs by default in supported
+JIT builds. Set `BOA_JIT_OPTIMIZING=0` to use the baseline tier.
 
 Three paired instruction runs on `7039a067c` with this experiment gave
 the following medians, in millions per iteration.
