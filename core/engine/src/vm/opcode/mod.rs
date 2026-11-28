@@ -36,6 +36,9 @@ mod register_blocks;
 mod short_methods;
 
 #[cfg(not(feature = "trace"))]
+mod forward_calls;
+
+#[cfg(not(feature = "trace"))]
 mod transfers;
 
 // Operation modules
@@ -267,7 +270,7 @@ pub(crate) struct Bytecode {
     #[cfg(not(feature = "trace"))]
     register_blocks: OnceCell<Option<Box<register_blocks::RegisterBlocks>>>,
     #[cfg(not(feature = "trace"))]
-    short_method: OnceCell<Option<Box<short_methods::ShortMethod>>>,
+    short_method: OnceCell<Option<Box<short_methods::Plan>>>,
 }
 
 impl Default for Bytecode {

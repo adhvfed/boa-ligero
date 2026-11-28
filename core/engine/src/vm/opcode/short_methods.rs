@@ -15,7 +15,7 @@ const INSTRUCTION_LIMIT: usize = 32;
 const SLOT_GROUP_LIMIT: usize = INSTRUCTION_LIMIT / 4;
 
 #[derive(Clone, Copy, Debug)]
-enum Arithmetic {
+pub(super) enum Arithmetic {
     Add,
     Sub,
     Mul,
@@ -34,7 +34,7 @@ enum Arithmetic {
 }
 
 impl Arithmetic {
-    fn execute(self, lhs: &JsValue, rhs: &JsValue) -> Option<JsValue> {
+    pub(super) fn execute(self, lhs: &JsValue, rhs: &JsValue) -> Option<JsValue> {
         Some(match self {
             Self::Add => lhs.add_fast(rhs)?,
             Self::Sub => lhs.sub_fast(rhs)?,
@@ -91,7 +91,7 @@ pub(super) struct ShortMethod {
 }
 
 #[derive(Clone)]
-enum Local<'a> {
+pub(super) enum Local<'a> {
     Undefined,
     Borrowed(&'a JsValue),
     Owned(JsValue),
@@ -99,7 +99,7 @@ enum Local<'a> {
 
 impl Local<'_> {
     #[inline]
-    fn value<'a>(&'a self, undefined: &'a JsValue) -> &'a JsValue {
+    pub(super) fn value<'a>(&'a self, undefined: &'a JsValue) -> &'a JsValue {
         match self {
             Self::Undefined => undefined,
             Self::Borrowed(value) => value,
@@ -109,7 +109,7 @@ impl Local<'_> {
 }
 
 impl ShortMethod {
-    fn parse(code: &CodeBlock) -> Option<Box<Self>> {
+    fn parse(code: &CodeBlock) -> Option<Self> {
         use Arithmetic as A;
 
         if code.register_count as usize > REGISTER_LIMIT
@@ -281,15 +281,13 @@ impl ShortMethod {
             }
         }
 
-        reads_this.then(|| {
-            Box::new(Self {
-                steps: steps.into_boxed_slice(),
-                reads_global,
-            })
+        reads_this.then(|| Self {
+            steps: steps.into_boxed_slice(),
+            reads_global,
         })
     }
 
-    fn execute(
+    pub(super) fn execute(
         &self,
         code: &CodeBlock,
         function: &OrdinaryFunction,
@@ -443,33 +441,59 @@ impl ShortMethod {
     }
 }
 
-pub(super) fn try_execute(
-    function: &OrdinaryFunction,
+#[derive(Clone, Debug)]
+pub(super) enum Plan {
+    Body(ShortMethod),
+    Forward(super::forward_calls::ForwardCall),
+}
+
+impl Plan {
+    fn parse(code: &CodeBlock) -> Option<Box<Self>> {
+        ShortMethod::parse(code)
+            .map(|body| Box::new(Self::Body(body)))
+            .or_else(|| {
+                super::forward_calls::ForwardCall::parse(code)
+                    .map(|call| Box::new(Self::Forward(call)))
+            })
+    }
+}
+
+pub(super) struct Invocation<'a> {
+    pub(super) plan: &'a Plan,
+    pub(super) code: &'a CodeBlock,
+    pub(super) receiver: &'a JsValue,
+    pub(super) object: crate::value::JsObjectBorrow<'a>,
+}
+
+pub(super) fn invocation<'a>(
+    function: &'a OrdinaryFunction,
     count: usize,
-    context: &Context,
-) -> Option<JsValue> {
+    context: &'a Context,
+) -> Option<Invocation<'a>> {
     let code = function.compiled_codeblock()?;
     if code.bytecode.canonical_bytes().len() > BYTECODE_LIMIT {
         return None;
     }
     let receiver = context.vm.stack.calling_convention_get_this(count);
     let object = receiver.as_object_borrowed()?;
-    let method = code
+    let plan = code
         .bytecode
         .short_method
-        .get_or_init(|| ShortMethod::parse(code))
+        .get_or_init(|| Plan::parse(code))
         .as_ref()?;
     if !object.uses_ordinary_property_reads()
         || context.collects_jit_feedback()
         || context.requires_execution_checkpoints()
         || cfg!(feature = "arith-instrument")
-        || context.check_runtime_limits().is_err()
     {
         return None;
     }
-    // The invocation reads only guarded data and executes primitive
-    // operations. Any guard failure leaves the call record untouched.
-    method.execute(code, function, count, context, receiver, &object.borrow())
+    Some(Invocation {
+        plan,
+        code,
+        receiver,
+        object,
+    })
 }
 
 #[cfg(all(test, not(feature = "arith-instrument")))]

@@ -457,20 +457,63 @@ impl Call {
         if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
             #[cfg(not(feature = "trace"))]
             if INTERPRETER
-                && let Some(result) =
-                    super::short_methods::try_execute(&function, argument_count, context)
+                && let Some(invocation) =
+                    super::short_methods::invocation(&function, argument_count, context)
             {
-                drop(function);
-                #[cfg(test)]
-                {
-                    context.vm.short_method_calls += 1;
+                match invocation.plan {
+                    super::short_methods::Plan::Body(body)
+                        if context.check_runtime_limits().is_ok() =>
+                    {
+                        let result = body.execute(
+                            invocation.code,
+                            &function,
+                            argument_count,
+                            context,
+                            invocation.receiver,
+                            &invocation.object.borrow(),
+                        );
+                        if let Some(result) = result {
+                            drop(function);
+                            #[cfg(test)]
+                            {
+                                context.vm.short_method_calls += 1;
+                            }
+                            context.vm.set_return_value(JsValue::undefined());
+                            context
+                                .vm
+                                .stack
+                                .calling_convention_complete_fast_call(argument_count, result);
+                            return Ok(true);
+                        }
+                    }
+                    super::short_methods::Plan::Forward(call) => {
+                        let prepared = invocation.object.try_borrow().ok().and_then(|receiver| {
+                            call.prepare(
+                                invocation.code,
+                                &function,
+                                argument_count,
+                                context,
+                                invocation.receiver,
+                                &receiver,
+                            )
+                        });
+                        if let Some(prepared) = prepared {
+                            prepare_function_call(
+                                &object,
+                                function,
+                                argument_count,
+                                &mut InternalMethodCallContext::new(context),
+                            )?;
+                            prepared.install(context);
+                            #[cfg(test)]
+                            {
+                                context.vm.prepared_forward_calls += 1;
+                            }
+                            return Ok(false);
+                        }
+                    }
+                    super::short_methods::Plan::Body(_) => {}
                 }
-                context.vm.set_return_value(JsValue::undefined());
-                context
-                    .vm
-                    .stack
-                    .calling_convention_complete_fast_call(argument_count, result);
-                return Ok(true);
             }
             if Self::try_emotion_hash(&function, argument_count, context)? {
                 return Ok(true);
