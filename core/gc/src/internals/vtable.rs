@@ -4,58 +4,75 @@ use crate::{GcBox, GcErasedPointer, Trace, Tracer};
 
 // Workaround: https://users.rust-lang.org/t/custom-vtables-with-integers/78508
 pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
-    trait HasVTable: Trace + Sized + 'static {
-        const VTABLE: &'static VTable;
+    <T as HasVTable>::VTABLE
+}
 
-        unsafe fn trace_fn(this: GcErasedPointer, tracer: &mut Tracer) {
-            // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-            let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
+pub(crate) const fn arena_vtable_of<T: Trace + 'static>() -> &'static VTable {
+    <T as HasVTable>::ARENA_VTABLE
+}
 
-            // SAFETY: The implementor must ensure that `trace` is correctly implemented.
-            unsafe {
-                Trace::trace(value, tracer);
-            }
-        }
+trait HasVTable: Trace + Sized + 'static {
+    const VTABLE: &'static VTable;
+    const ARENA_VTABLE: &'static VTable;
 
-        unsafe fn trace_non_roots_fn(this: GcErasedPointer) {
-            // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-            let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
-
-            // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
-            unsafe {
-                Self::trace_non_roots(value);
-            }
-        }
-
-        unsafe fn run_finalizer_fn(this: GcErasedPointer) {
-            // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-            let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
-
-            Self::run_finalizer(value);
-        }
-
+    unsafe fn trace_fn(this: GcErasedPointer, tracer: &mut Tracer) {
         // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-        unsafe fn drop_fn(this: GcErasedPointer) {
-            // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-            let this = this.cast::<GcBox<Self>>();
+        let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
 
-            // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
-            let _value = unsafe { Box::from_raw(this.as_ptr()) };
+        // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+        unsafe {
+            Trace::trace(value, tracer);
         }
     }
 
-    impl<T: Trace + 'static> HasVTable for T {
-        const VTABLE: &'static VTable = &VTable {
-            trace_fn: T::trace_fn,
-            trace_non_roots_fn: T::trace_non_roots_fn,
-            run_finalizer_fn: T::run_finalizer_fn,
-            drop_fn: T::drop_fn,
-            type_id: TypeId::of::<T>(),
-            size: size_of::<GcBox<T>>(),
-        };
+    unsafe fn trace_non_roots_fn(this: GcErasedPointer) {
+        // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
+        let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
+
+        // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+        unsafe {
+            Self::trace_non_roots(value);
+        }
     }
 
-    T::VTABLE
+    unsafe fn run_finalizer_fn(this: GcErasedPointer) {
+        // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
+        let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
+
+        Self::run_finalizer(value);
+    }
+
+    // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
+    unsafe fn drop_fn(this: GcErasedPointer) {
+        // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
+        let this = this.cast::<GcBox<Self>>();
+
+        // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
+        let _value = unsafe { Box::from_raw(this.as_ptr()) };
+    }
+
+    unsafe fn drop_in_arena(this: GcErasedPointer) {
+        // SAFETY: The vtable belongs to the type stored in this arena box.
+        unsafe { this.cast::<GcBox<Self>>().as_ptr().drop_in_place() };
+        // SAFETY: This box belongs to the arena and its value has been dropped.
+        unsafe { crate::arena::Arena::release_box(this) };
+    }
+}
+
+impl<T: Trace + 'static> HasVTable for T {
+    const VTABLE: &'static VTable = &VTable {
+        trace_fn: T::trace_fn,
+        trace_non_roots_fn: T::trace_non_roots_fn,
+        run_finalizer_fn: T::run_finalizer_fn,
+        drop_fn: T::drop_fn,
+        type_id: TypeId::of::<T>(),
+        size: size_of::<GcBox<T>>(),
+    };
+
+    const ARENA_VTABLE: &'static VTable = &VTable {
+        drop_fn: T::drop_in_arena,
+        ..*T::VTABLE
+    };
 }
 
 pub(crate) type TraceFn = unsafe fn(this: GcErasedPointer, tracer: &mut Tracer);
