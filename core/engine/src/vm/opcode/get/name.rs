@@ -85,16 +85,10 @@ impl GetNameGlobal {
     ) -> JsResult<()> {
         let binding_index = usize::from(index);
 
-        // A global-object locator is already final while the active
-        // environment is a plain, unpoisoned declarative environment. In
-        // that common case, cloning the locator and calling
-        // `find_runtime_binding` only repeats the resolver's early return.
-        // Keep the check here (rather than caching the result permanently) so
-        // direct eval and `with` still take the existing slow path when they
-        // make runtime resolution observable.
-        if context.binding_locator_stable()
-            && context.vm.frame().code_block.bindings[binding_index].is_global()
-        {
+        // The compiler emits this opcode for global object bindings.
+        // Direct eval and `with` can redirect the lookup at runtime.
+        debug_assert!(context.vm.frame().code_block.bindings[binding_index].is_global());
+        if context.binding_locator_stable() {
             return Self::get_global(dst, ic_index, context);
         }
 
@@ -393,4 +387,38 @@ impl Operation for GetNameOrUndefined {
     const NAME: &'static str = "GetNameOrUndefined";
     const INSTRUCTION: &'static str = "INST - GetNameOrUndefined";
     const COST: u8 = 4;
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+
+    use crate::{Context, Source, js_string};
+
+    #[test]
+    fn global_get_observes_accessors_deletion_and_dynamic_bindings() {
+        let mut context = Context::default();
+        let value = context
+            .eval(Source::from_bytes(indoc! {r#"
+                globalThis.roundValue = 1;
+                function read() { return roundValue; }
+                function shadow() {
+                    const readHere = () => roundValue;
+                    const before = readHere();
+                    eval("var roundValue = 5");
+                    return [before, readHere()];
+                }
+                const values = [read(), read(), ...shadow()];
+                with ({ roundValue: 4 }) { values.push(roundValue); }
+                Object.defineProperty(globalThis, "roundValue", {
+                    get() { return this === globalThis ? 3 : 0; },
+                });
+                values.push(read());
+                delete globalThis.roundValue;
+                try { read(); } catch (error) { values.push(error.name); }
+                values.join()
+            "#}))
+            .expect("evaluate global binding mutations");
+        assert_eq!(value, js_string!("1,1,1,5,4,3,ReferenceError").into());
+    }
 }
