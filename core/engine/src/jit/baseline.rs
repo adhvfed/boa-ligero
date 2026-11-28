@@ -21,6 +21,7 @@ use super::{
 };
 
 mod linear;
+pub(super) use linear::BoxedCallSite;
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod optimizing;
@@ -267,14 +268,20 @@ impl Plan {
         let mut end_of_integer_chain = 0;
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut end_of_ssa_region = 0;
-        let call_probes = (inline && backend.optimizing_calls()).then(|| {
+        let call_sites = (inline && backend.optimizing_calls()).then(|| {
             self.operations
                 .iter()
-                .filter(|operation| operation.opcode == Opcode::Call)
-                .map(|_| std::cell::Cell::new(0))
+                .filter_map(|operation| match operation.instruction {
+                    Instruction::Call { argument_count } => Some(BoxedCallSite::new(
+                        argument_count.into(),
+                        operation.pc,
+                        operation.next,
+                    )),
+                    _ => None,
+                })
                 .collect::<Box<[_]>>()
         });
-        let mut probe_sites = call_probes.as_deref().into_iter().flatten();
+        let mut sites = call_sites.as_deref().into_iter().flatten();
         let transfer_at = |pc| {
             (inline && !backend.observes_interpreted_sites())
                 .then(|| code.bytecode.register_transfer_at(pc))
@@ -306,6 +313,11 @@ impl Plan {
             None
         };
         for (index, operation) in self.operations.iter().enumerate() {
+            let call_site = if operation.opcode == Opcode::Call {
+                sites.next()
+            } else {
+                None
+            };
             builder.switch_to_block(blocks[&operation.pc]);
             #[cfg(not(feature = "trace"))]
             if operation.pc == 0
@@ -505,13 +517,7 @@ impl Plan {
                         ctx,
                         register_slot_addr,
                         (operation.opcode, argument_count.into()),
-                        (
-                            operation.pc,
-                            operation.next,
-                            (operation.opcode == Opcode::Call)
-                                .then(|| probe_sites.next())
-                                .flatten(),
-                        ),
+                        (operation.pc, operation.next, call_site),
                     );
                     let completed =
                         builder
@@ -604,8 +610,8 @@ impl Plan {
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         backend.property_caches.extend(property_caches);
-        if let Some(call_probes) = call_probes {
-            backend.call_probes.push(call_probes);
+        if let Some(call_sites) = call_sites {
+            backend.boxed_call_sites.push(call_sites);
         }
         Ok((entry, code_bytes))
     }
