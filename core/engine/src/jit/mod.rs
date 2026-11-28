@@ -5111,6 +5111,11 @@ mod tests {
     fn context_owned_jit_call_diagnostics_attribute_targets_inside_native_callers() {
         let mut context = Context::default();
         context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        // This test counts calls through the baseline diagnostics bridge.
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(backend) = context.jit_backend.as_mut() {
+            backend.optimizing = None;
+        }
         let script = crate::Script::parse(
             crate::Source::from_bytes(
                 "function hot(limit) { let total = 0; for (let index = 0; index < limit; index++) { total = total + index; } return total; } function subtract(value) { return value - 1; } function apply(callback, value) { return callback(value) & 255; } let answer = 0; for (let index = 0; index < 70; index++) { answer = hot(10); } for (let index = 0; index < 70; index++) { answer = apply(hot, 10); } answer = answer + apply(subtract, 5); answer = answer + apply(Math.max, 5); answer",

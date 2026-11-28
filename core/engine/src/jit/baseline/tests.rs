@@ -615,7 +615,7 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
                 .expect("compiled update")
                 .ic
                 .iter()
-                .map(|cache| cache.native_own_hits())
+                .map(crate::vm::InlineCache::native_own_hits)
                 .collect::<Vec<_>>();
             assert_eq!(accesses.len(), 2);
             assert!(accesses.iter().all(|hits| *hits >= 3), "{accesses:?}");

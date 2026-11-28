@@ -571,7 +571,7 @@ impl Emitter<'_, '_> {
             }
             S::Int32(dst, src) => {
                 let value = reg(src).get(self.builder);
-                let value = self.to_int32(value, miss);
+                let value = self.numeric_int32(value, miss);
                 let value = self.integer_value(value);
                 reg(dst).set(self.builder, value);
             }
@@ -980,17 +980,17 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
         let borrowed = self.builder.create_block();
-        let owned = self.builder.create_block();
+        let clone = self.builder.create_block();
         self.builder
             .ins()
-            .brif(is_object, borrowed, &[], owned, &[]);
+            .brif(is_object, borrowed, &[], clone, &[]);
         self.builder.switch_to_block(borrowed);
         let owner = self.borrow_object(bits, miss);
         self.event(5);
         self.builder
             .ins()
             .jump(joined, &[bits.into(), owner.into()]);
-        self.builder.switch_to_block(owned);
+        self.builder.switch_to_block(clone);
         let owner = self.helper(
             self.signatures.clone,
             runtime::clone_root as *const () as usize,
@@ -1072,7 +1072,7 @@ impl Emitter<'_, '_> {
         self.builder.ins().ireduce(types::I32, value.bits)
     }
 
-    fn to_int32(&mut self, value: Pair, miss: Block) -> Value {
+    fn numeric_int32(&mut self, value: Pair, miss: Block) -> Value {
         let kind = self.kind(value.bits);
         let integer = self.builder.ins().ireduce(types::I32, value.bits);
         let is_integer =
@@ -1208,7 +1208,7 @@ impl Emitter<'_, '_> {
                     | Binary::ShiftLeft
                     | Binary::ShiftRight
                     | Binary::UnsignedShiftRight => {
-                        (self.to_int32(lhs, miss), self.to_int32(rhs, miss))
+                        (self.numeric_int32(lhs, miss), self.numeric_int32(rhs, miss))
                     }
                     _ => (self.integer(lhs, miss), self.integer(rhs, miss)),
                 };

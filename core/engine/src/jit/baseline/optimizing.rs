@@ -83,6 +83,7 @@ struct Activation {
     objects: ObjectRoots,
     context: *mut Context,
     continuation: u32,
+    call_exit: Option<CallExit>,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
@@ -242,6 +243,14 @@ struct Artifact {
     _dependencies: graph::Dependencies,
 }
 
+struct CallExit {
+    caller: Key,
+    code: u64,
+    pc: u32,
+    callee: JsValue,
+    arguments: usize,
+}
+
 struct Snapshot {
     function: JsValue,
     inputs: Vec<JsValue>,
@@ -255,11 +264,27 @@ struct Snapshot {
 extern "C" fn restore(activation: *mut Activation, frame: *const SavedFrame) {
     // SAFETY: every continuation points into a live native caller. Generated
     // callers propagate the exit status without examining these records again.
-    let activation = unsafe { &*activation };
+    let activation = unsafe { &mut *activation };
     let mut frames = ArrayVec::<_, MAX_FRAMES>::new();
     let mut current = frame;
     while let Some(frame) = unsafe { current.as_ref() } {
-        frames.push(unsafe { Snapshot::capture(frame) });
+        let snapshot = unsafe { Snapshot::capture(frame) };
+        if frames.is_empty() {
+            let function = unsafe { &*frame.function };
+            if let Some(arguments) = function.plan.call_argument_count(snapshot.pc) {
+                let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
+                if callee.is_object() {
+                    activation.call_exit = Some(CallExit {
+                        caller: function.key,
+                        code: function.code().debug_id,
+                        pc: snapshot.pc,
+                        callee: callee.clone(),
+                        arguments,
+                    });
+                }
+            }
+        }
+        frames.push(snapshot);
         current = frame.parent;
     }
     with_roots(&activation.objects, || {
@@ -481,51 +506,99 @@ impl Tier {
         stats
     }
 
-    fn observe(&mut self, caller: u64, pc: u32, key: Key) {
+    fn observe(&mut self, caller: u64, pc: u32, key: Key) -> bool {
         if let Some(target) = self.sites.get_mut(&(caller, pc)) {
             if let Feedback::Targets(keys) = target
                 && !keys.contains(&key)
-                && keys.try_push(key).is_err()
             {
+                if keys.try_push(key).is_ok() {
+                    return true;
+                }
                 *target = Feedback::Full;
             }
         } else if self.sites.len() < MAX_SITES {
             let mut keys = ArrayVec::new();
             keys.push(key);
             self.sites.insert((caller, pc), Feedback::Targets(keys));
+            return true;
         }
+        false
     }
 
-    fn entry(&mut self, ctx: &Context, argc: usize, pc: u32) -> Option<Rc<Artifact>> {
-        let stack = &ctx.vm.stack;
-        let value = stack.calling_convention_get_function(argc);
+    fn remember_function(&mut self, key: Key, value: &JsValue) {
+        if key.arguments > MAX_ARGUMENTS
+            || self.functions.contains_key(&key)
+            || self.functions.len() >= MAX_FUNCTIONS
+        {
+            return;
+        }
+        let Some(object) = value.as_object_borrowed() else {
+            return;
+        };
+        let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+            return;
+        };
+        if ordinary.compiled_codeblock().is_none() {
+            return;
+        }
+        let candidate = Function::new(key, value).map(|function| Candidate {
+            function: Rc::new(function),
+            calls: 0,
+            next_compile: self.threshold,
+            versions: 0,
+            artifact: None,
+        });
+        self.stats.inspected += 1;
+        if let Some(candidate) = &candidate {
+            self.stats.eligible += 1;
+            self.stats.small += u64::from(candidate.function.plan.inlineable());
+        }
+        self.functions.insert(key, candidate);
+    }
+
+    fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact) {
+        let key = Key {
+            function: exit.callee.jit_bits(),
+            arguments: exit.arguments,
+        };
+        if !self.observe(exit.code, exit.pc, key) {
+            return;
+        }
+        self.remember_function(key, &exit.callee);
+        let Some(Some(target)) = self.functions.get(&key) else {
+            return;
+        };
+        let Some(Some(caller)) = self.functions.get(&exit.caller) else {
+            return;
+        };
+        if caller.versions >= 2
+            || self
+                .functions
+                .get(&entry)
+                .and_then(Option::as_ref)
+                .is_none_or(|entry| entry.versions >= 2)
+            || !target
+                .function
+                .same_origin(&caller.function.realm, caller.function.runnable.as_ref())
+        {
+            return;
+        }
+        // Let a new ordinary target improve the next version. Both the
+        // immediate caller and the entry may have embedded the old choice.
+        if let Some(previous) = &caller.artifact {
+            previous.enabled.set(0);
+        }
+        artifact.enabled.set(0);
+    }
+
+    fn entry(&mut self, ctx: &Context, argc: usize, pc: u32) -> Option<(Key, Rc<Artifact>)> {
+        let value = ctx.vm.stack.calling_convention_get_function(argc);
         let key = Key {
             function: value.jit_bits(),
             arguments: argc,
         };
         self.observe(ctx.vm.frame().code_block().debug_id, pc, key);
-        if argc > MAX_ARGUMENTS || !value.is_object() {
-            return None;
-        }
-        if !self.functions.contains_key(&key) && self.functions.len() < MAX_FUNCTIONS {
-            value
-                .as_object_borrowed()?
-                .downcast_ref::<OrdinaryFunction>()?
-                .compiled_codeblock()?;
-            let candidate = Function::new(key, value).map(|function| Candidate {
-                function: Rc::new(function),
-                calls: 0,
-                next_compile: self.threshold,
-                versions: 0,
-                artifact: None,
-            });
-            self.stats.inspected += 1;
-            if let Some(candidate) = &candidate {
-                self.stats.eligible += 1;
-                self.stats.small += u64::from(candidate.function.plan.inlineable());
-            }
-            self.functions.insert(key, candidate);
-        }
+        self.remember_function(key, value);
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         let caller = ctx.vm.frame();
         if !candidate
@@ -537,7 +610,7 @@ impl Tier {
         if let Some(artifact) = &candidate.artifact
             && artifact.enabled.get() != 0
         {
-            return Some(Rc::clone(artifact));
+            return Some((key, Rc::clone(artifact)));
         }
         if candidate.versions >= 2 {
             return None;
@@ -555,7 +628,8 @@ impl Tier {
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
-        self.compile_candidate(&function, &mut ArrayVec::new())
+        let artifact = self.compile_candidate(&function, &mut ArrayVec::new())?;
+        Some((key, artifact))
     }
 
     fn compile_candidate(
@@ -613,7 +687,7 @@ impl Tier {
         pc: u32,
         continuation: u32,
     ) -> Option<Outcome> {
-        let artifact = self.entry(ctx, argc, pc)?;
+        let (entry, artifact) = self.entry(ctx, argc, pc)?;
         let limits = ctx.runtime_limits();
         let depth = (ctx.vm.frames.len() - 1).saturating_add(
             ctx.vm
@@ -640,6 +714,7 @@ impl Tier {
             objects: ObjectRoots::new(),
             context: ptr::null_mut(),
             continuation,
+            call_exit: None,
             max_depth,
             stack_floor,
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
@@ -687,6 +762,9 @@ impl Tier {
             artifact.misses.set(0);
             // SAFETY: the VM inputs and activation roots are both still live.
             return Some(Outcome::Return(unsafe { result.clone_value() }));
+        }
+        if let Some(call) = activation.call_exit.take() {
+            self.observe_exit(&call, entry, &artifact);
         }
         self.stats.exits += 1;
         let exits = artifact.sampled_exits.get().saturating_add(1);

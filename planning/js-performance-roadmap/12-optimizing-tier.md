@@ -352,3 +352,22 @@ and inherited reads still use the Rust inline cache. Out-of-line lean
 calls spill the caller's continuation before transferring control. The
 measurements leave these costs and wider call-site coverage as the next
 places to investigate.
+
+### Receiver-shape dispatch
+
+For a named load followed by operand pushes and a call, record the
+connection if no branch enters the sequence between the load and call.
+Use the named inline cache to select up to four receiver and prototype
+layout guards. Read the current method slot and verify the actual
+function identity because replacing a method can leave both shapes
+unchanged. A successful load supplies a call-arm index and borrows the
+compiled target's retained function value. Other loads and calls follow
+the ordinary guards and exact bytecode exits.
+
+Compile observed out-of-line targets before a polymorphic caller.
+Traverse at most three levels of dependencies and charge generated IR
+to the existing context budget. Keep the 24-bytecode, two-level inline
+limits. Larger callees can use lean calls with the 128-bytecode body
+limit. Local loops carry an SSA iteration counter that the exit helper
+restores. An exit at an unresolved call can supply another ordinary
+target to the next version within the two-version limit.

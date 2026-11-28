@@ -249,6 +249,14 @@ impl Plan {
         Some(plan)
     }
 
+    pub(super) fn call_argument_count(&self, pc: u32) -> Option<usize> {
+        let operation = self.operations.binary_search_by_key(&pc, |op| op.pc).ok()?;
+        match self.operations[operation].step {
+            Step::Call(argc) => Some(argc),
+            _ => None,
+        }
+    }
+
     fn find_method_loads(&mut self) {
         let targets = self
             .operations
@@ -328,11 +336,11 @@ pub(super) struct Selected {
 /// Select out-of-line dependencies to compile before a hot caller. A
 /// polymorphic site needs its alternatives available together. Inside those
 /// dependencies, both single- and multiple-target calls can need native code.
-pub(super) fn dependencies(tier: &Tier, caller: &Function, nested: bool) -> Vec<Rc<Function>> {
+pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Vec<Rc<Function>> {
     let mut dependencies = Vec::new();
-    for op in &caller.plan.operations {
+    for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
-        let Some(Feedback::Targets(targets)) = tier.sites.get(&(caller.code().debug_id, op.pc))
+        let Some(Feedback::Targets(targets)) = tier.sites.get(&(function.code().debug_id, op.pc))
         else {
             continue;
         };
@@ -346,7 +354,7 @@ pub(super) fn dependencies(tier: &Tier, caller: &Function, nested: bool) -> Vec<
             let callee = &candidate.function;
             if key.arguments == argc
                 && !callee.plan.inlineable()
-                && callee.same_origin(&caller.realm, caller.runnable.as_ref())
+                && callee.same_origin(&function.realm, function.runnable.as_ref())
                 && !dependencies
                     .iter()
                     .any(|existing| Rc::ptr_eq(existing, callee))

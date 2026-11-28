@@ -249,3 +249,26 @@ fn dense_hole_fills_respect_inherited_and_non_extensible_indices() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn optimized_call_exits_refresh_target_feedback() {
+    let stats = differential(
+        r#"
+        function first(n) { return n + 1; }
+        function second(n) { return n + 6; }
+        function prepare(fn) { try { return fn(0); } finally {} }
+        function parent(fn, value) { return fn(value) + 1; }
+        function drive(fn, value) { try { return parent(fn, value); } finally {} }
+        for (let i = 0; i < 40; ++i) prepare(second);
+        let before, after;
+        for (let i = 0; i < 80; ++i) before = drive(first, 18);
+        for (let i = 0; i < 120; ++i) after = drive(second, 18);
+        [before, after].join(',');
+        "#,
+        "20,25",
+    );
+    assert!(
+        stats.boundaries > 0 && stats.boundaries < 8 && stats.polymorphic > 0,
+        "{stats:?}"
+    );
+}

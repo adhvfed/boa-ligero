@@ -83,8 +83,12 @@ mod tests {
         let weak_inner = WeakGc::new(&inner);
         // SAFETY: each copy is traced only in its registered scope and has
         // no destructor. The owning handles stay live until registration.
-        let outer_area = Borrowed(ManuallyDrop::new(unsafe { std::ptr::read(&outer) }));
-        let inner_area = Borrowed(ManuallyDrop::new(unsafe { std::ptr::read(&inner) }));
+        let outer_area = Borrowed(ManuallyDrop::new(unsafe {
+            std::ptr::read(&raw const outer)
+        }));
+        let inner_area = Borrowed(ManuallyDrop::new(unsafe {
+            std::ptr::read(&raw const inner)
+        }));
         with_roots(&outer_area, || {
             drop(outer);
             with_roots(&inner_area, || {
