@@ -344,6 +344,7 @@ struct Profile {
     boundaries: Cell<u64>,
     native_boundaries: Cell<u64>,
     polymorphic: Cell<u64>,
+    inherited_loads: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -355,6 +356,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         1 => &profile.direct,
         3 => &profile.inline_exits,
         4 => &profile.polymorphic,
+        6 => &profile.inherited_loads,
         5 => &profile.borrowed_objects,
         _ => unreachable!("optimizer profiling event"),
     };
@@ -461,6 +463,7 @@ impl Tier {
             stats.boundaries = profile.boundaries.get();
             stats.native_boundaries = profile.native_boundaries.get();
             stats.polymorphic = profile.polymorphic.get();
+            stats.inherited_loads = profile.inherited_loads.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats

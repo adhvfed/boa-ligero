@@ -367,6 +367,8 @@ pub struct OptimizingStats {
     pub native_boundaries: u64,
     /// Calls dispatched among multiple observed optimized targets in profile mode.
     pub polymorphic: u64,
+    /// Inherited data loads that reached a native prototype-slot read in profile mode.
+    pub inherited_loads: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
 }

@@ -5,12 +5,37 @@ use std::{
     rc::Rc,
 };
 
-use crate::object::shape::{
-    Shape, SharedShape,
-    slot::{Slot, SlotAttributes},
+use arrayvec::ArrayVec;
+
+use crate::{
+    JsValue,
+    object::shape::{
+        Shape, SharedShape,
+        slot::{Slot, SlotAttributes},
+    },
 };
 
-use super::InlineCache;
+use super::{InlineCache, PIC_CAPACITY};
+
+/// A snapshot of an immediate-prototype data read. The two shape owners
+/// protect the numeric identities from reuse, and the immutable receiver
+/// shape owns the prototype itself.
+pub(crate) struct NativeInheritedSlot {
+    receiver: SharedShape,
+    holder: SharedShape,
+    pub(crate) prototype: usize,
+    pub(crate) index: u32,
+}
+
+impl NativeInheritedSlot {
+    pub(crate) fn receiver_shape(&self) -> usize {
+        self.receiver.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    pub(crate) fn holder_shape(&self) -> usize {
+        self.holder.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+}
 
 /// The numeric portion of the cache shared with generated code.
 #[derive(Clone, Copy, Debug, Default)]
@@ -65,6 +90,36 @@ impl NativeOwnCache {
 }
 
 impl InlineCache {
+    pub(crate) fn native_inherited_slots(&self) -> ArrayVec<NativeInheritedSlot, PIC_CAPACITY> {
+        self.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| {
+                let expected = entry.prototype_shape.as_ref()?;
+                let receiver = entry.shape.upgrade()?.as_shared()?.clone();
+                let prototype = receiver.prototype()?;
+                if !prototype.uses_ordinary_property_reads() {
+                    return None;
+                }
+                let holder = {
+                    let object = prototype.try_borrow().ok()?;
+                    let shape = object.shape();
+                    if !expected.points_to(shape) {
+                        return None;
+                    }
+                    shape.as_shared()?.clone()
+                };
+                Some(NativeInheritedSlot {
+                    receiver,
+                    holder,
+                    prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK)
+                        as usize,
+                    index: entry.slot.index,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn native_own_slot(&self) -> Rc<NativeOwnCache> {
         if let Some(cache) = self.native_own.borrow().upgrade() {
             return cache;

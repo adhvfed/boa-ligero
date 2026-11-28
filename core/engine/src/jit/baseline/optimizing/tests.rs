@@ -130,6 +130,30 @@ fn lean_callee_exit_rebuilds_its_optimized_caller_after_stores() {
 }
 
 #[test]
+fn inherited_slot_rechecks_the_holder_layout_and_receiver_shape() {
+    let stats = differential(
+        r#"
+        const proto = { data: 17 };
+        const object = { __proto__: proto };
+        function read(o) { return o.data; }
+        function drive(o) { try { return read(o); } finally {} }
+        for (let i = 0; i < 80; ++i) drive(object);
+        let calls = 0;
+        Object.defineProperty(proto, 'data', {
+            get() { return ++calls + 20; }
+        });
+        const getter = drive(object);
+        Object.setPrototypeOf(object, { data: 45 });
+        const changed = drive(object);
+        object.data = 69;
+        [getter, changed, drive(object), calls].join(',');
+        "#,
+        "21,45,69,1",
+    );
+    assert!(stats.inherited_loads > 0 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn calls_guard_four_inherited_methods_and_a_replacement() {
     let stats = differential(
         r#"

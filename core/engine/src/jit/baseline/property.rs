@@ -20,7 +20,7 @@ use crate::{
         shape::Shape,
     },
     vm::{
-        CodeBlock, NativeOwnCache, NativeOwnSlot,
+        CodeBlock, NativeInheritedSlot, NativeOwnCache, NativeOwnSlot,
         opcode::{IndexOperand, Instruction, RegisterOperand},
     },
 };
@@ -184,7 +184,7 @@ impl Access {
 /// Object facts shared by own-slot reads in a region with no calls or writes.
 #[derive(Clone, Copy)]
 pub(super) struct ReadReceiver {
-    shape: Value,
+    pub(super) shape: Value,
     length: Value,
     data: Value,
 }
@@ -217,6 +217,29 @@ impl ReadReceiver {
     }
 }
 
+/// Load the current storage only after checking the prototype layout.
+pub(super) fn inherited_slot(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    entry: &NativeInheritedSlot,
+) -> Value {
+    let mut emitter = Emitter { builder, miss };
+    let holder = emitter
+        .builder
+        .ins()
+        .iconst(types::I64, entry.prototype as i64);
+    emitter.require_shared(holder);
+    let shape = emitter.shape_identity(holder);
+    emitter.require(shape, entry.holder_shape() as i64);
+    let data = emitter.storage(holder, ObjectStorage::DATA_OFFSET);
+    // The owned shared layout fixes this slot's index and guarantees that
+    // the current backing allocation contains it.
+    emitter
+        .builder
+        .ins()
+        .iadd_imm(data, i64::from(entry.index) * size_of::<JsValue>() as i64)
+}
+
 pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
     let kind = builder.ins().band_imm(bits, JsValue::JIT_KIND_MASK as i64);
     builder.ins().icmp_imm(
@@ -244,11 +267,15 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
+        self.require_shared(object);
+        object
+    }
+
+    fn require_shared(&mut self, object: Value) {
         let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
         self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
         let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
         self.require(tag, Shape::JIT_SHARED_TAG);
-        object
     }
 
     fn shape_identity(&mut self, object: Value) -> Value {

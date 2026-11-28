@@ -10,11 +10,14 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashMap;
 
-use crate::{JsValue, vm::NativeOwnCache};
+use crate::{
+    JsValue,
+    vm::{NativeInheritedSlot, NativeOwnCache},
+};
 
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
-    property::{ReadReceiver, is_owning},
+    property::{ReadReceiver, inherited_slot, is_owning},
 };
 use super::{
     super::{
@@ -32,6 +35,7 @@ const WORD: Type = types::I64;
 pub(in super::super) struct Dependencies {
     functions: Vec<Rc<Function>>,
     caches: Vec<Rc<NativeOwnCache>>,
+    inherited_slots: Vec<NativeInheritedSlot>,
     callees: Vec<Rc<Artifact>>,
 }
 
@@ -832,10 +836,33 @@ impl Emitter<'_, '_> {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let cache = function.code().ic[index].native_own_slot();
+        let ic = &function.code().ic[index];
+        let cache = ic.native_own_slot();
+        let inherited = ic.native_inherited_slots();
         let prepared = ReadReceiver::emit(self.builder, fallback, receiver.bits);
+        let slots = self.builder.create_block();
+        self.builder.append_block_param(slots, WORD);
+        for entry in &inherited {
+            let hit = self.builder.create_block();
+            let other = self.builder.create_block();
+            let matches = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                prepared.shape,
+                entry.receiver_shape() as i64,
+            );
+            self.builder.ins().brif(matches, hit, &[], other, &[]);
+            self.builder.switch_to_block(hit);
+            let slot = inherited_slot(self.builder, fallback, entry);
+            self.event(6);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.switch_to_block(other);
+        }
         let slot = prepared.slot(self.builder, fallback, &cache);
+        self.builder.ins().jump(slots, &[slot.into()]);
         self.dependencies.caches.push(cache);
+        self.dependencies.inherited_slots.extend(inherited);
+        self.builder.switch_to_block(slots);
+        let slot = self.builder.block_params(slots)[0];
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let owns = is_owning(self.builder, bits);
         let root = self.builder.create_block();
