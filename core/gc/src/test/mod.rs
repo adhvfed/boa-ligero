@@ -52,7 +52,7 @@ impl Harness {
 }
 
 #[track_caller]
-fn run_test(test: impl FnOnce() + Send + 'static) {
+pub(super) fn run_test(test: impl FnOnce() + Send + 'static) {
     let handle = std::thread::spawn(test);
     handle.join().unwrap();
 }

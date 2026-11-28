@@ -22,6 +22,7 @@
 
 extern crate self as boa_gc;
 
+mod arena;
 mod cell;
 mod pointers;
 mod roots;
@@ -31,6 +32,7 @@ mod trace;
 
 pub(crate) mod internals;
 
+use arena::Arena;
 use internals::{EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
 use pointers::{NonTraceable, RawWeakMap};
 use std::{
@@ -61,6 +63,7 @@ thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
     runtime: GcRuntimeData::default(),
     #[cfg(feature = "gc-stress")]
     stress: stress::Stress::from_env(),
+    arena: Arena::default(),
     strongs: Vec::default(),
     old_strongs: Vec::default(),
     weaks: Vec::default(),
@@ -104,6 +107,7 @@ struct BoaGc {
     runtime: GcRuntimeData,
     #[cfg(feature = "gc-stress")]
     stress: Option<stress::Stress>,
+    arena: Arena,
     /// Strong allocations made since the last collection.
     strongs: Vec<GcErasedPointer>,
     /// Survivors that stay marked between full collections.
@@ -198,15 +202,23 @@ struct Allocator;
 
 impl Allocator {
     /// Allocate a new garbage collected value to the Garbage Collector's heap.
-    fn alloc_gc<T: Trace>(value: GcBox<T>) -> NonNull<GcBox<T>> {
+    fn alloc_gc<T: Trace>(mut value: GcBox<T>) -> NonNull<GcBox<T>> {
         let element_size = size_of_val::<GcBox<T>>(&value);
         BOA_GC.with(|st| {
             let mut gc = st.borrow_mut();
 
             Self::manage_state(&mut gc);
-            // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
-            let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) };
-            let erased: NonNull<GcBox<NonTraceable>> = ptr.cast();
+            let ptr = if Arena::fits::<T>()
+                && let Some(ptr) = gc.arena.reserve::<T>()
+            {
+                value.vtable = internals::arena_vtable_of::<T>();
+                // SAFETY: The reservation is aligned, uninitialized and exclusive.
+                unsafe { ptr.write(value) };
+                ptr
+            } else {
+                NonNull::new(Box::into_raw(Box::new(value))).expect("Box pointers are non-null")
+            };
+            let erased = ptr.cast();
 
             gc.strongs.push(erased);
             gc.runtime.bytes_allocated += element_size;
@@ -362,6 +374,7 @@ impl Collector {
             }
         });
 
+        gc.arena.recycle_empty_pages();
         gc.old_strongs.append(&mut gc.strongs);
         if !young_only {
             gc.old_strongs.shrink_to_fit();
@@ -555,8 +568,8 @@ impl Collector {
     ///
     /// - Providing an invalid pointer in the `heap_start` or in any of the headers of each
     ///   node will result in Undefined Behaviour.
-    /// - Providing a list of pointers that weren't allocated by `Box::into_raw(Box::new(..))`
-    ///   will result in Undefined Behaviour.
+    /// - Every pointer must refer to an allocation made by the collector with
+    ///   a vtable matching its allocation strategy.
     unsafe fn sweep(
         strong: &mut Vec<GcErasedPointer>,
         old: Option<&mut Vec<GcErasedPointer>>,
@@ -576,7 +589,6 @@ impl Collector {
                     true
                 } else {
                     // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                    // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
                     let drop_fn = node_ref.drop_fn();
                     let size = node_ref.size();
                     *total_allocated -= size;
@@ -630,9 +642,7 @@ impl Collector {
             .into_iter()
             .chain(mem::take(&mut gc.strongs))
         {
-            // SAFETY:
-            // The `Allocator` must always ensure its start node is a valid, non-null pointer that
-            // was allocated by `Box::from_raw(Box::new(..))`.
+            // SAFETY: Both heap vectors contain valid collector allocations.
             let drop_fn = unsafe { node.as_ref() }.drop_fn();
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
