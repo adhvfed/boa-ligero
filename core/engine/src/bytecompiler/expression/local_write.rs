@@ -25,7 +25,9 @@ impl<'ast> Visitor<'ast> for LocalWrite {
         let writes_binding = match target {
             AssignTarget::Identifier(name) => name.sym() == self.0,
             AssignTarget::Pattern(pattern) => bound_names(pattern).contains(&self.0),
-            _ => false,
+            AssignTarget::Access(_) => false,
+            #[cfg(feature = "annex-b")]
+            AssignTarget::Call(_) => false,
         };
         if writes_binding {
             return ControlFlow::Break(());
