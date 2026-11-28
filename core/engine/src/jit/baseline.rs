@@ -22,6 +22,10 @@ use super::{
 mod linear;
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+mod optimizing;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+pub(super) use optimizing::{Tier as OptimizingTier, try_call as try_optimized_call};
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod primitive;
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod property;
@@ -207,8 +211,14 @@ impl Plan {
         } else {
             builder.ins().iconst(ptr, 0)
         };
-        let linear =
-            inline.then(|| linear::LinearHelpers::new(&mut builder, &*backend.module, ptr));
+        let linear = inline.then(|| {
+            linear::LinearHelpers::new(
+                &mut builder,
+                &*backend.module,
+                ptr,
+                backend.optimizing_calls(),
+            )
+        });
         // An unmetered activation validates its budget mode at entry and
         // after each generic handler that can return to generated code.
         let handlers = if inline {

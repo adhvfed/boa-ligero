@@ -270,6 +270,15 @@ impl CallFrame {
         self.flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn mark_this_value_cached(&mut self) {
+        self.flags.insert(CallFrameFlags::THIS_VALUE_CACHED);
+    }
+
     /// Whether the optional JIT runtime has counted this frame entry.
     #[cfg(feature = "jit")]
     pub(crate) fn jit_entry_counted(&self) -> bool {

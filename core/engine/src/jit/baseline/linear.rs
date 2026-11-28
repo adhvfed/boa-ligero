@@ -19,6 +19,7 @@ pub(super) struct LinearHelpers {
     guarded: SigRef,
     return_: SigRef,
     call: SigRef,
+    optimizing: bool,
 }
 
 impl LinearHelpers {
@@ -26,6 +27,7 @@ impl LinearHelpers {
         builder: &mut FunctionBuilder<'_>,
         module: &impl Module,
         pointer_type: Type,
+        optimizing: bool,
     ) -> Self {
         let mut operation = module.make_signature();
         operation.params.extend([
@@ -84,6 +86,7 @@ impl LinearHelpers {
             guarded,
             return_,
             call,
+            optimizing,
         }
     }
 
@@ -260,9 +263,14 @@ impl LinearHelpers {
         pc: u32,
         next_pc: u32,
     ) -> Value {
+        let helper = if self.optimizing {
+            call::<true>
+        } else {
+            call::<false>
+        };
         let helper = builder
             .ins()
-            .iconst(self.pointer_type, call as *const () as usize as i64);
+            .iconst(self.pointer_type, helper as *const () as usize as i64);
         let args = builder.ins().iconst(types::I32, i64::from(argument_count));
         let pc = builder.ins().iconst(types::I32, i64::from(pc));
         let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
@@ -289,7 +297,7 @@ extern "C" fn same_value(context: *mut Context, lhs: u32, rhs: u32, _: u32) -> u
     u8::from(context.vm.get_register(lhs as usize) == context.vm.get_register(rhs as usize))
 }
 
-extern "C" fn call(
+extern "C" fn call<const OPTIMIZING: bool>(
     context: *mut Context,
     register_slot: *mut *mut JsValue,
     argument_count: u32,
@@ -298,6 +306,24 @@ extern "C" fn call(
 ) -> u64 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    if OPTIMIZING
+        && let Some(status) =
+            super::optimizing::try_call(context, argument_count as usize, pc, next)
+    {
+        if status == u64::from(next) {
+            if context.requires_execution_checkpoints() {
+                return JitExit::encode_with_reason(
+                    JitExitKind::Deopt,
+                    JitExitReason::EntryGuard,
+                    next,
+                );
+            }
+            // SAFETY: the baseline activation owns this aligned address.
+            unsafe { register_slot.write(context.vm.jit_registers()) };
+        }
+        return status;
+    }
     let status = context.jit_execute_operation_with_call::<false>(
         pc,
         Opcode::Call,

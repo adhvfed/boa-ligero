@@ -294,3 +294,58 @@ call still paid for an ordinary frame. The result misses the 1.5× target.
 The next factor to test is a window-free optimized callee or an inlined
 callee, where successful execution can keep values in SSA across the call
 and materialize frames only at exits and runtime boundaries.
+
+## Calls experiment
+
+The call tier compiles small acyclic ordinary functions entered from the
+boxed or numeric baseline. It uses Cranelift SSA for registers and
+operands and guard-selected call targets. The receiver and the first two
+argument words travel in machine registers. Owning inputs and pointer
+loads have stable native owner slots. An out-of-line call publishes a
+linked continuation record with the caller's spill area. The innermost
+exit reconstructs the complete chain. A VM-visible operation then runs
+through the interpreter from its original bytecode position.
+
+The artifact limits are 96 bytecodes per function, 24 for an inline
+target, and two inline levels. Keep up to four observed targets by actual
+callee identity. Named loads use native own-slot guards and the existing
+receiver and holder shape guards for inherited slots. Indexed accesses
+cover plain array data and stores into compatible existing dense slots.
+The compiler counts candidate functions, installed versions and calls at
+each boundary in profile mode.
+
+```sh
+cargo build --profile release-fast -j 4 -p boa_benches --bin bench-compare-runner
+export BOA_RUNNER=target/release-fast/bench-compare-runner
+node tools/bench-compare/v8-suite.mjs richards deltablue --instructions
+BOA_JIT_OPTIMIZING=1 node tools/bench-compare/v8-suite.mjs richards deltablue --instructions
+BOA_GC_STRESS=1 BOA_JIT_OPTIMIZING=force cargo test -j 4 -p boa_engine --features gc-stress
+```
+
+`BOA_JIT_OPTIMIZING=profile` records call coverage at the normal optimizer
+threshold. `force` lowers the optimizing threshold to two observed calls
+for correctness testing. The default runs the existing tiers.
+
+Three paired instruction runs on `7039a067c` with this experiment gave
+the following medians, in millions per iteration.
+
+| Benchmark | Baseline JIT | Optimizing enabled | Change | V8 jitless | V8 |
+|---|---:|---:|---:|---:|---:|
+| Richards | 130.79 | 125.58 | −3.99% | 30.64 | 2.89 |
+| DeltaBlue | 319.90 | 285.26 | −10.83% | 54.96 | 3.85 |
+
+The Richards result remains above the 87M and 31M gates, and DeltaBlue
+remains above 110M. In a separate 40-iteration warm Richards profile, 11
+function and arity pairs reached the optimizing threshold and five fit
+the inline limit. There were 228,047 optimized entries, 169,118 inlined
+calls, 39,453 lean calls and 130 exits. The baseline still saw 1,180,920
+native entries. Four-way dispatch works in a differential test. The
+Richards profile recorded zero optimized polymorphic calls. DeltaBlue
+recorded 96 native-function boundaries and 517,753 inlined calls.
+
+Calls entering from the baseline still construct a VM argument record
+and go through the Rust entry bridge. Pointer loads still acquire owners,
+and inherited reads still use the Rust inline cache. Out-of-line lean
+calls spill the caller's continuation before transferring control. The
+measurements leave these costs and wider call-site coverage as the next
+places to investigate.

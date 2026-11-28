@@ -568,6 +568,12 @@ fn run_jit(
             cold_stats.ssa_owned_commits,
         );
     }
+
+    let optimized = stats.optimizing;
+    let cold_optimized = cold_stats.optimizing;
+    if optimized.inspected > 0 || cold_optimized.inspected > 0 {
+        println!("optimizing={optimized:?} cold_optimizing={cold_optimized:?}");
+    }
 }
 
 #[cfg(feature = "jit")]

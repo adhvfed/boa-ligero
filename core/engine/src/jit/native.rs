@@ -2088,11 +2088,19 @@ impl<'a> NativeCompiler<'a> {
                 &[ptr, types::I32, types::I32],
                 types::I32,
             ),
-            call_ordinary: make(
-                jit_call_ordinary as *const () as usize,
-                &[ptr, types::I32],
-                types::I64,
-            ),
+            call_ordinary: if self.backend.optimizing_calls() {
+                make(
+                    jit_call_optimized as *const () as usize,
+                    &[ptr, types::I32, types::I32],
+                    types::I64,
+                )
+            } else {
+                make(
+                    jit_call_ordinary as *const () as usize,
+                    &[ptr, types::I32],
+                    types::I64,
+                )
+            },
             call_generic: make(
                 jit_call_generic as *const () as usize,
                 &[ptr, types::I32],
@@ -2880,11 +2888,20 @@ impl<'a> NativeCompiler<'a> {
                 let argument_count = bcx
                     .ins()
                     .iconst(types::I32, i64::from(u32::from(*argument_count)));
-                let status = bcx.ins().call_indirect(
-                    helpers.call_ordinary.signature,
-                    helper,
-                    &[ctx, argument_count],
-                );
+                let status = if self.backend.optimizing_calls() {
+                    let pc = bcx.ins().iconst(types::I32, pc as i64);
+                    bcx.ins().call_indirect(
+                        helpers.call_ordinary.signature,
+                        helper,
+                        &[ctx, argument_count, pc],
+                    )
+                } else {
+                    bcx.ins().call_indirect(
+                        helpers.call_ordinary.signature,
+                        helper,
+                        &[ctx, argument_count],
+                    )
+                };
                 let status = bcx.inst_results(status)[0];
 
                 let break_mask = bcx.ins().iconst(types::I64, JIT_BREAK_BIT as i64);
@@ -7456,6 +7473,32 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
         }
         Err(error) => context.jit_handle_error(error),
     }
+}
+
+extern "C" fn jit_call_optimized(context: *mut Context, argument_count: u32, pc: u32) -> u64 {
+    let _ = pc;
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    {
+        // SAFETY: the generated activation exclusively owns this context.
+        let context = unsafe { &mut *context };
+        let next = context.vm.frame().pc;
+        if let Some(status) =
+            super::baseline::try_optimized_call(context, argument_count as usize, pc, next)
+        {
+            if status == u64::from(next) {
+                if context.requires_execution_checkpoints() {
+                    return JitExit::encode_with_reason(
+                        JitExitKind::Deopt,
+                        JitExitReason::EntryGuard,
+                        next,
+                    );
+                }
+                return 0;
+            }
+            return status;
+        }
+    }
+    jit_call_ordinary(context, argument_count)
 }
 
 extern "C" fn jit_call_generic(context: *mut Context, pc: u32) -> u64 {

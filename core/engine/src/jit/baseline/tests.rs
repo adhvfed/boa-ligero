@@ -776,6 +776,7 @@ fn boxed_direct_specialized_calls_resume_after_numeric_guards() {
         context.disable_jit_diagnostics();
         if let Some(backend) = context.jit_backend.as_mut() {
             backend.admission_min_straight_line_instructions = 0;
+            backend.optimizing = None;
         }
         let result = context.eval(Source::from_bytes(source)).expect("execute");
         if enabled {

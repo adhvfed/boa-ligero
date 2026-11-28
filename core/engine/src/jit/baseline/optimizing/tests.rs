@@ -1,0 +1,155 @@
+use crate::{Context, Source, jit::JitThresholds};
+
+use super::{OptimizingStats, Tier};
+
+fn differential(source: &str, expected: &str) -> OptimizingStats {
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = Tier::new(8, true).expect("host optimizer");
+    tier.collect = true;
+    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+
+    let reference = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpreted program");
+    assert_eq!(
+        reference
+            .as_string()
+            .expect("string result")
+            .to_std_string_escaped(),
+        expected
+    );
+    let result = optimized
+        .eval(Source::from_bytes(source))
+        .expect("optimized program");
+    assert_eq!(result, reference);
+    optimized.jit_stats().expect("JIT counters").optimizing
+}
+
+#[test]
+fn exit_inside_an_inlined_method_keeps_a_committed_store() {
+    let stats = differential(
+        r#"
+        function step() {
+            this.count = this.count + 1;
+            return this.payload.value;
+        }
+        const proto = { step };
+        function outer(object) {
+            if (object == null) return 0;
+            return object.step() + 1;
+        }
+        function drive(object) {
+            try { return outer(object); } catch (error) { return error.message; }
+        }
+        const object = { __proto__: proto, count: 0, payload: { value: 5 } };
+        for (let index = 0; index < 80; ++index) drive(object);
+        let getterCalls = 0;
+        Object.defineProperty(object.payload, 'value', {
+            get() {
+                ++getterCalls;
+                const objectAtBoundary = { message: 'guard exit' };
+                throw new Error(objectAtBoundary.message);
+            }
+        });
+        [drive(object), object.count, getterCalls].join(',');
+        "#,
+        "guard exit,81,1",
+    );
+    assert!(stats.inlined > 0 && stats.inline_exits > 0, "{stats:?}");
+}
+
+#[test]
+fn native_roots_survive_a_store_and_collection_inside_an_optimized_call() {
+    let stats = differential(
+        r#"
+        function leaf() { return this.number; }
+        const prototype = { leaf };
+        function keep(object) {
+            if (object == null) return 0;
+            const result = object.payload;
+            object.payload = null;
+            object.leaf();
+            return result;
+        }
+        function drive(object) { try { return keep(object); } finally {} }
+        const object = { __proto__: prototype, payload: null, number: 4 };
+        let result, string, bigint, symbol;
+        for (let index = 0; index < 80; ++index) {
+            object.payload = { string: 'item-' + index, bigint: BigInt(index), symbol: Symbol(index) };
+            result = drive(object);
+            object.payload = 'plain-' + index;
+            string = drive(object);
+            object.payload = BigInt(index) << 80n;
+            bigint = drive(object);
+            object.payload = Symbol('plain-' + index);
+            symbol = drive(object);
+        }
+        [result.string, result.bigint, result.symbol.description,
+         string, bigint >> 80n, symbol.description, object.payload].join(',');
+        "#,
+        "item-79,79,79,plain-79,79,plain-79,",
+    );
+    assert!(stats.inlined > 0, "{stats:?}");
+}
+
+#[test]
+fn lean_callee_exit_rebuilds_its_optimized_caller_after_stores() {
+    let body = "value = value + 1;".repeat(16);
+    let source = format!(
+        r#"
+        function step() {{
+            let value = this.number;
+            {body}
+            this.number = value;
+            return this.payload.value;
+        }}
+        const prototype = {{ step }};
+        const object = {{ __proto__: prototype, number: 0, payload: {{ value: 4 }} }};
+        function preheat(o) {{ try {{ return o.step(); }} finally {{}} }}
+        function parent(o) {{
+            if (o == null) return 0;
+            return o.step() + 1;
+        }}
+        function drive(o) {{ try {{ return parent(o); }} catch (error) {{ return error.message; }} }}
+        for (let i = 0; i < 40; ++i) preheat(object);
+        for (let i = 0; i < 60; ++i) drive(object);
+        let getterCalls = 0;
+        Object.defineProperty(object.payload, 'value', {{
+            get() {{ ++getterCalls; throw new Error('lean exit'); }}
+        }});
+        [drive(object), object.number, getterCalls].join(',');
+        "#,
+    );
+    let stats = differential(&source, "lean exit,1616,1");
+    assert!(stats.direct > 0 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn calls_guard_four_inherited_methods_and_a_replacement() {
+    let stats = differential(
+        r#"
+        const a = { step() { return this.value + 1; } };
+        const b = { step() { return this.value + 2; } };
+        const c = { step() { return this.value + 3; } };
+        const d = { step() { return this.value + 4; } };
+        const first = { __proto__: a, value: 7 };
+        const second = { __proto__: b, value: 7 };
+        const third = { __proto__: c, value: 7 };
+        const fourth = { __proto__: d, value: 7 };
+        function parent(o) { return o == null ? 0 : o.step(); }
+        function drive(o) { try { return parent(o); } finally {} }
+        for (let i = 0; i < 80; ++i) {
+            drive(first); drive(second); drive(third); drive(fourth);
+        }
+        d.step = function () { return this.value * 2; };
+        [drive(first), drive(second), drive(third), drive(fourth)].join(',');
+        "#,
+        "8,9,10,14",
+    );
+    assert!(stats.polymorphic > 0 && stats.boundaries > 0, "{stats:?}");
+}

@@ -332,6 +332,41 @@ pub struct JitStats {
     pub ssa_bytecodes: u64,
     /// Successful regions that use reference-counted writeback in profile mode.
     pub ssa_owned_commits: u64,
+    /// Whole-function optimizing-tier experiment counters.
+    pub optimizing: OptimizingStats,
+}
+
+/// Coverage counters for the whole-function call experiment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptimizingStats {
+    /// Ordinary callees inspected by the eligibility planner.
+    pub inspected: u64,
+    /// Eligible function and arity pairs.
+    pub eligible: u64,
+    /// Eligible pairs within the inline bytecode limit.
+    pub small: u64,
+    /// Eligible pairs that reached the optimizer threshold.
+    pub hot: u64,
+    /// Hot pairs within the inline bytecode limit.
+    pub hot_small: u64,
+    /// Compiled entries installed in the optimizing tier.
+    pub compiled: u64,
+    /// Entries from a boxed or numeric baseline caller.
+    pub entries: u64,
+    /// Entries that reconstructed VM frames.
+    pub exits: u64,
+    /// Inlined calls executed in profile mode.
+    pub inlined: u64,
+    /// Lean calls executed in profile mode.
+    pub direct: u64,
+    /// Exits from inlined frames in profile mode.
+    pub inline_exits: u64,
+    /// Calls that required materialization in profile mode.
+    pub boundaries: u64,
+    /// Native-function calls that required materialization in profile mode.
+    pub native_boundaries: u64,
+    /// Calls dispatched among multiple observed optimized targets in profile mode.
+    pub polymorphic: u64,
 }
 
 /// Source-free counters for backend-lifetime JIT resource admission.
@@ -1615,6 +1650,8 @@ pub struct JitBackend {
     property_caches: Vec<std::rc::Rc<crate::vm::NativeOwnCache>>,
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     ssa_prototype: Option<Box<baseline::Prototype>>,
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    optimizing: Option<Box<baseline::OptimizingTier>>,
     /// Bounded per-key loop hotness and terminal admission state. No generated
     /// loop entry can be invoked until the following scheduler slice.
     loop_regions: FxHashMap<JitCacheKey, LoopRegionState>,
@@ -1736,30 +1773,19 @@ impl JitBackend {
     pub(crate) fn try_new_with_isa_builder(
         isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
     ) -> Option<Self> {
-        let isa_builder = isa_builder.ok()?;
-        let mut flags = settings::builder();
-        flags
-            .set("use_colocated_libcalls", "false")
-            .expect("valid flag");
-        flags.set("is_pic", "false").expect("valid flag");
-        // Cranelift defaults to `none`, which preserves deliberately simple
-        // lowering but also leaves loop phis, redundant coercions, and dead
-        // guards in generated code. This backend admits only hot functions and
-        // already accounts compilation time, so optimize retained artifacts
-        // for execution speed.
-        flags.set("opt_level", "speed").expect("valid flag");
-        let isa = isa_builder.finish(settings::Flags::new(flags)).ok()?;
-        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let module = Self::make_module(isa_builder)?;
         Some(Self {
             id: NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             health: JitBackendHealth::Active,
-            module: ManuallyDrop::new(JITModule::new(builder)),
+            module: ManuallyDrop::new(module),
             next_fn_id: 0,
             cache: FxHashMap::default(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             property_caches: Vec::new(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             ssa_prototype: baseline::Prototype::from_env(),
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            optimizing: baseline::OptimizingTier::from_env(),
             loop_regions: FxHashMap::default(),
             loop_cache: FxHashMap::default(),
             loop_plans: FxHashMap::default(),
@@ -1779,6 +1805,26 @@ impl JitBackend {
         })
     }
 
+    fn make_module(
+        isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
+    ) -> Option<JITModule> {
+        let isa_builder = isa_builder.ok()?;
+        let mut flags = settings::builder();
+        flags
+            .set("use_colocated_libcalls", "false")
+            .expect("valid flag");
+        flags.set("is_pic", "false").expect("valid flag");
+        // Cranelift defaults to `none`, which preserves deliberately simple
+        // lowering but also leaves loop phis, redundant coercions, and dead
+        // guards in generated code. This backend admits only hot functions and
+        // already accounts compilation time, so optimize retained artifacts
+        // for execution speed.
+        flags.set("opt_level", "speed").expect("valid flag");
+        let isa = isa_builder.finish(settings::Flags::new(flags)).ok()?;
+        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        Some(JITModule::new(builder))
+    }
+
     /// Build a JIT backend configured for the host ISA.
     ///
     /// # Panics
@@ -1792,10 +1838,36 @@ impl JitBackend {
     #[must_use]
     pub const fn stats(&self) -> JitStats {
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-        if let Some(prototype) = &self.ssa_prototype {
-            return prototype.stats(self.stats);
+        {
+            let mut stats = self.stats;
+            if let Some(prototype) = &self.ssa_prototype {
+                stats = prototype.stats(stats);
+            }
+            if let Some(tier) = &self.optimizing {
+                stats.optimizing = tier.stats();
+            }
+            stats
         }
+        #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
         self.stats
+    }
+
+    #[cfg_attr(
+        not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))),
+        expect(
+            clippy::unused_self,
+            reason = "this value representation has no optimizing tier"
+        )
+    )]
+    pub(super) const fn optimizing_calls(&self) -> bool {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        {
+            self.optimizing.is_some()
+        }
+        #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
+        {
+            false
+        }
     }
 
     /// Bound synchronous Rust scheduler nesting independently of JavaScript's
@@ -5488,6 +5560,10 @@ mod tests {
     fn native_caller_enters_prepared_tiny_leaf_without_interpreter_dispatch() {
         let mut context = Context::default();
         context.enable_jit();
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(backend) = context.jit_backend.as_mut() {
+            backend.optimizing = None;
+        }
         // The leaf is deliberately outside the VM's affine proof. This keeps
         // the canonical call loop eligible for ordinary native lowering.
         let script = crate::Script::parse(

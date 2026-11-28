@@ -1,0 +1,542 @@
+//! Bytecode subset, control flow and guarded call targets for optimized code.
+
+use std::{ptr, rc::Rc};
+
+use boa_ast::scope::BindingLocatorScope;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    JsValue,
+    builtins::function::{OrdinaryFunction, ThisMode},
+    object::{IndexedProperties, shape::slot::SlotAttributes},
+    vm::{CodeBlock, Instruction, opcode::RegisterOperand},
+};
+
+use super::super::primitive::{Binary, Primitive};
+use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
+
+mod emit;
+pub(super) use emit::{Dependencies, compile};
+
+const MAX_BYTECODES: usize = 96;
+const MAX_REGISTERS: usize = 32;
+const MAX_OPERANDS: usize = 24;
+const MAX_INLINE_BYTECODES: usize = 24;
+const MAX_INLINE_DEPTH: usize = 2;
+const MAX_EXPANDED_BYTECODES: usize = 192;
+
+#[derive(Clone, Copy)]
+enum Step {
+    This(RegisterOperand),
+    Argument(RegisterOperand, usize),
+    Accumulator(RegisterOperand),
+    FromAccumulator(RegisterOperand),
+    Push(RegisterOperand),
+    Pop(Option<RegisterOperand>),
+    Load(RegisterOperand, RegisterOperand, usize),
+    Store(RegisterOperand, RegisterOperand, usize),
+    LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
+    StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
+    Global(RegisterOperand, usize, Option<usize>),
+    Equal(
+        RegisterOperand,
+        RegisterOperand,
+        RegisterOperand,
+        Equality,
+        bool,
+    ),
+    Not(RegisterOperand),
+    Int32(RegisterOperand, RegisterOperand),
+    Primitive(Primitive),
+    Jump,
+    Call(usize),
+    CheckReturn,
+    Return,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Equality {
+    Strict,
+    Loose,
+    Value,
+}
+
+impl Step {
+    fn decode(instruction: &Instruction, code: &CodeBlock) -> Option<Self> {
+        use Instruction as I;
+        Some(match *instruction {
+            I::This { dst } => Self::This(dst),
+            I::GetArgument { dst, index } => Self::Argument(dst, index.into()),
+            I::SetAccumulator { src } => Self::Accumulator(src),
+            I::SetRegisterFromAccumulator { dst } => Self::FromAccumulator(dst),
+            I::PushFromRegister { src } => Self::Push(src),
+            I::PopIntoRegister { dst } => Self::Pop(Some(dst)),
+            I::Pop => Self::Pop(None),
+            I::GetPropertyByName {
+                dst,
+                value,
+                ic_index,
+            }
+            | I::GetPropertyByNameWithThis {
+                dst,
+                value,
+                ic_index,
+                ..
+            } => Self::Load(dst, value, ic_index.into()),
+            I::SetPropertyByName {
+                object,
+                value,
+                ic_index,
+            } => Self::Store(object, value, ic_index.into()),
+            I::SetPropertyByNameWithThis {
+                object,
+                receiver,
+                value,
+                ic_index,
+            } if u32::from(object) == u32::from(receiver) => {
+                Self::Store(object, value, ic_index.into())
+            }
+            I::GetPropertyByValue {
+                dst, object, key, ..
+            }
+            | I::GetPropertyByValuePush {
+                dst, object, key, ..
+            } => Self::LoadIndexed(dst, object, key),
+            I::SetPropertyByValue {
+                object,
+                receiver,
+                key,
+                value,
+                ..
+            } if u32::from(object) == u32::from(receiver) => Self::StoreIndexed(object, key, value),
+            I::GetNameGlobal {
+                dst,
+                binding_index,
+                ic_index,
+            } if code.bindings[usize::from(binding_index)].is_global() => {
+                Self::Global(dst, binding_index.into(), Some(ic_index.into()))
+            }
+            I::GetName { dst, binding_index }
+                if code.bindings[usize::from(binding_index)].scope()
+                    == BindingLocatorScope::GlobalDeclarative =>
+            {
+                Self::Global(dst, binding_index.into(), None)
+            }
+            I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
+            I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
+            I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
+            I::StrictNotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, true),
+            I::LogicalNot { value } => Self::Not(value),
+            I::ToInt32 { dst, src } => Self::Int32(dst, src),
+            I::Jump { .. } => Self::Jump,
+            I::Call { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
+                Self::Call(argument_count.into())
+            }
+            I::CheckReturn => Self::CheckReturn,
+            I::Return => Self::Return,
+            _ => {
+                let op = Primitive::from_instruction(instruction)?;
+                if matches!(op, Primitive::Binary(_, _, _, Binary::Div)) {
+                    return None;
+                }
+                Self::Primitive(op)
+            }
+        })
+    }
+
+    fn stack_effect(self, depth: usize) -> Option<usize> {
+        match self {
+            Self::Push(_) => Some(depth + 1),
+            Self::Pop(_) => depth.checked_sub(1),
+            Self::Call(argc) => depth.checked_sub(argc + 2).map(|depth| depth + 1),
+            _ => Some(depth),
+        }
+    }
+}
+
+struct Operation {
+    pc: u32,
+    next: u32,
+    target: Option<u32>,
+    depth: usize,
+    step: Step,
+}
+
+pub(super) struct Plan {
+    operations: Vec<Operation>,
+    stack: usize,
+    bytecodes: usize,
+}
+
+impl Plan {
+    pub(super) fn inlineable(&self) -> bool {
+        self.bytecodes <= MAX_INLINE_BYTECODES
+    }
+
+    pub(super) fn new(code: &CodeBlock) -> Option<Self> {
+        if !code.is_ordinary()
+            || code.is_class_constructor()
+            || !code.handlers.is_empty()
+            || code.has_function_scope()
+            || code.has_binding_identifier()
+            || code.this_mode == ThisMode::Lexical
+            || code.register_count as usize > MAX_REGISTERS
+        {
+            return None;
+        }
+
+        let baseline = super::super::Plan::new(code).ok()?;
+        if baseline.operations.len() > MAX_BYTECODES {
+            return None;
+        }
+        let mut depths = FxHashMap::default();
+        depths.insert(0, 0);
+        let mut plan = Self {
+            operations: Vec::new(),
+            stack: 0,
+            bytecodes: baseline.operations.len(),
+        };
+        for op in baseline.operations {
+            let Some(depth) = depths.remove(&op.pc) else {
+                continue;
+            };
+            let step = Step::decode(&op.instruction, code)?;
+            let after = step.stack_effect(depth)?;
+            if after > MAX_OPERANDS
+                || op.targets.len() > 1
+                || op.targets.iter().any(|&target| target <= op.pc)
+            {
+                return None;
+            }
+            let target = op.targets.first().copied();
+            let fallthrough = (!matches!(step, Step::Jump | Step::Return)).then_some(op.next);
+            for successor in target.into_iter().chain(fallthrough) {
+                if depths
+                    .insert(successor, after)
+                    .is_some_and(|previous| previous != after)
+                {
+                    return None;
+                }
+            }
+            plan.stack = plan.stack.max(depth).max(after);
+            plan.operations.push(Operation {
+                pc: op.pc,
+                next: op.next,
+                target,
+                depth,
+                step,
+            });
+        }
+        if !depths.is_empty() || plan.operations.is_empty() {
+            return None;
+        }
+        Some(plan)
+    }
+}
+
+enum Call {
+    Inline(Rc<Function>, Box<Selected>),
+    Native(Rc<Function>, Rc<Artifact>),
+}
+
+impl Call {
+    fn function(&self) -> &Rc<Function> {
+        match self {
+            Self::Inline(function, _) | Self::Native(function, _) => function,
+        }
+    }
+}
+
+pub(super) struct Selected {
+    calls: FxHashMap<u32, Vec<Call>>,
+    depth: usize,
+    stack: usize,
+}
+
+pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
+    let mut ancestors = vec![function.key];
+    let mut budget = MAX_EXPANDED_BYTECODES;
+    choose(tier, function, &mut ancestors, &mut budget)
+}
+
+fn choose(
+    tier: &Tier,
+    function: &Function,
+    ancestors: &mut Vec<super::Key>,
+    budget: &mut usize,
+) -> Option<Selected> {
+    *budget = budget.checked_sub(function.plan.operations.len())?;
+    let registers = function.code().register_count as usize;
+    let mut selected = Selected {
+        calls: FxHashMap::default(),
+        depth: 1,
+        stack: registers + function.plan.stack,
+    };
+    for op in &function.plan.operations {
+        let Step::Call(argc) = op.step else { continue };
+        let Some(Feedback::Targets(targets)) = tier.sites.get(&(function.code().debug_id, op.pc))
+        else {
+            continue;
+        };
+        let mut calls = Vec::with_capacity(targets.len());
+        for &key in targets {
+            if argc != key.arguments
+                || ancestors
+                    .iter()
+                    .any(|ancestor| ancestor.function == key.function)
+            {
+                continue;
+            }
+            let Some(Some(candidate)) = tier.functions.get(&key) else {
+                continue;
+            };
+            let callee = &candidate.function;
+            if !callee.same_origin(&function.realm, function.runnable.as_ref()) {
+                continue;
+            }
+            let inline = if ancestors.len() <= MAX_INLINE_DEPTH && callee.plan.inlineable() {
+                ancestors.push(key);
+                let mut inline_budget = *budget;
+                let result = choose(tier, callee, ancestors, &mut inline_budget);
+                ancestors.pop();
+                result.inspect(|_| *budget = inline_budget)
+            } else {
+                None
+            };
+            let (call, depth, stack) = if let Some(inline) = inline {
+                let (depth, stack) = (inline.depth, inline.stack);
+                (
+                    Call::Inline(Rc::clone(callee), Box::new(inline)),
+                    depth,
+                    stack,
+                )
+            } else if let Some(artifact) = &candidate.artifact
+                && artifact.enabled.get() != 0
+            {
+                (
+                    Call::Native(Rc::clone(callee), Rc::clone(artifact)),
+                    artifact.depth,
+                    artifact.stack,
+                )
+            } else {
+                continue;
+            };
+            if depth >= MAX_FRAMES {
+                continue;
+            }
+            selected.depth = selected.depth.max(1 + depth);
+            // The caller's call record is included in its current operand depth.
+            selected.stack = selected.stack.max(registers + op.depth + stack);
+            calls.push(call);
+        }
+        if !calls.is_empty() {
+            selected.calls.insert(op.pc, calls);
+        }
+    }
+    Some(selected)
+}
+
+extern "C" fn read(
+    activation: *mut Activation,
+    function: *const Function,
+    index: usize,
+    receiver: *const JsValue,
+) -> *const JsValue {
+    // SAFETY: the generated guard provides a live owner and rooted metadata.
+    let result = unsafe {
+        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+            return ptr::null();
+        };
+        if !object.uses_ordinary_property_reads() {
+            return ptr::null();
+        }
+        let Ok(object) = object.try_borrow() else {
+            return ptr::null();
+        };
+        (&*function).code().ic[index].read_data(&object)
+    };
+    // SAFETY: the activation is live and owns the next uninitialized slot.
+    result.map_or(ptr::null(), |value| unsafe {
+        (&*activation).roots.push(value)
+    })
+}
+
+extern "C" fn write(
+    function: *const Function,
+    index: usize,
+    receiver: *const JsValue,
+    bits: u64,
+    owner: *const JsValue,
+) -> u8 {
+    // SAFETY: both source owners, when present, belong to the native activation
+    // or its immutable entry record. Nothing can run JS or collect here.
+    unsafe {
+        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+            return 0;
+        };
+        if !object.uses_ordinary_named_writes() {
+            return 0;
+        }
+        let Ok(mut object) = object.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(slot) = (&*function).code().ic[index].get(object.shape()) else {
+            return 0;
+        };
+        if slot.attributes.contains(SlotAttributes::PROTOTYPE)
+            || !slot.attributes.contains(SlotAttributes::WRITABLE)
+        {
+            return 0;
+        }
+        let value = Value { bits, owner }.clone_value();
+        object.properties_mut().storage[slot.index as usize].overwrite(value);
+    }
+    1
+}
+
+extern "C" fn global(
+    activation: *mut Activation,
+    function: *const Function,
+    binding: usize,
+    cache: usize,
+) -> *const JsValue {
+    // SAFETY: metadata contains the actual strongly rooted ordinary callee.
+    let function = unsafe { &*function };
+    let object = function
+        .object
+        .as_object_borrowed()
+        .expect("ordinary callee");
+    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+        return ptr::null();
+    };
+    let realm = ordinary.realm();
+    let global = realm.environment();
+    if !ordinary
+        .environments
+        .current_declarative_ref(global)
+        .is_some_and(|environment| !environment.with() && !environment.poisoned())
+    {
+        return ptr::null();
+    }
+    let value = if cache == usize::MAX {
+        global.get(function.code().bindings[binding].binding_index())
+    } else {
+        let global = realm.global_object();
+        if !global.uses_ordinary_property_reads() {
+            return ptr::null();
+        }
+        let Ok(object) = global.try_borrow() else {
+            return ptr::null();
+        };
+        function.code().ic[cache].read_data(&object)
+    };
+    // SAFETY: the activation is live and owns the next uninitialized slot.
+    value.map_or(ptr::null(), |value| unsafe {
+        (&*activation).roots.push(value)
+    })
+}
+
+extern "C" fn read_indexed(
+    activation: *mut Activation,
+    receiver: *const JsValue,
+    index: i32,
+) -> *const JsValue {
+    // SAFETY: any receiver points to a live native owner.
+    let Some(array) = (unsafe { receiver.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return ptr::null();
+    };
+    if index < 0 || !array.is_array() {
+        return ptr::null();
+    }
+    let Ok(array) = array.try_borrow() else {
+        return ptr::null();
+    };
+    let value = array.properties().get_indexed_data_property(index as u32);
+    // SAFETY: the activation is live and owns the next uninitialized slot.
+    value.map_or(ptr::null(), |value| unsafe {
+        (&*activation).roots.push(value)
+    })
+}
+
+extern "C" fn write_indexed(
+    receiver: *const JsValue,
+    index: i32,
+    bits: u64,
+    owner: *const JsValue,
+) -> u8 {
+    // SAFETY: source owners stay live for the whole optimized activation.
+    let Some(array) = (unsafe { receiver.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return 0;
+    };
+    if index < 0 || !array.is_array() {
+        return 0;
+    }
+    let Ok(mut array) = array.try_borrow_mut() else {
+        return 0;
+    };
+    // SAFETY: a null owner denotes a valid non-owning primitive.
+    let value = unsafe { Value { bits, owner }.clone_value() };
+    let properties = array.properties_mut();
+    let same_kind = match &properties.indexed_properties {
+        IndexedProperties::DenseI32(_) => value.as_integer32().is_some(),
+        IndexedProperties::DenseF64(_) => value.is_number(),
+        IndexedProperties::DenseElement(_) => true,
+        _ => false,
+    };
+    u8::from(same_kind && properties.set_dense_property(index as u32, &value))
+}
+
+extern "C" fn truthy(bits: u64, owner: *const JsValue) -> u8 {
+    // SAFETY: a null owner denotes a valid non-owning primitive.
+    u8::from(unsafe {
+        owner.as_ref().map_or_else(
+            || JsValue::from_jit_primitive(bits).to_boolean(),
+            JsValue::to_boolean,
+        )
+    })
+}
+
+extern "C" fn equal(
+    left: u64,
+    left_owner: *const JsValue,
+    right: u64,
+    right_owner: *const JsValue,
+    mode: u8,
+) -> u8 {
+    // SAFETY: null owners denote valid non-owning primitives. Owned words are
+    // never reinterpreted as JsValues, even for comparisons.
+    unsafe {
+        let (left_primitive, right_primitive);
+        let left = if let Some(left) = left_owner.as_ref() {
+            left
+        } else {
+            left_primitive = JsValue::from_jit_primitive(left);
+            &left_primitive
+        };
+        let right = if let Some(right) = right_owner.as_ref() {
+            right
+        } else {
+            right_primitive = JsValue::from_jit_primitive(right);
+            &right_primitive
+        };
+        if mode == Equality::Value as u8 {
+            return u8::from(left == right);
+        }
+        if mode == Equality::Strict as u8 || left.get_type() == right.get_type() {
+            return u8::from(left.strict_equals(right));
+        }
+        if left.is_null_or_undefined() || right.is_null_or_undefined() {
+            #[cfg(feature = "annex-b")]
+            if left
+                .as_object_borrowed()
+                .or_else(|| right.as_object_borrowed())
+                .is_some_and(|object| object.is::<crate::builtins::is_html_dda::IsHTMLDDA>())
+            {
+                return 1;
+            }
+            return u8::from(left.is_null_or_undefined() && right.is_null_or_undefined());
+        }
+    }
+    2
+}

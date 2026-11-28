@@ -68,6 +68,15 @@ struct Inner {
 }
 
 impl Script {
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn same_record(&self, other: &Self) -> bool {
+        Gc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Gets the realm of this script.
     #[must_use]
     pub fn realm(&self) -> &Realm {

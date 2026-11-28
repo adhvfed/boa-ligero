@@ -1290,7 +1290,7 @@ impl Context {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_call_result(
+    pub(crate) fn jit_call_result(
         &mut self,
         depth: usize,
         code_id: u64,

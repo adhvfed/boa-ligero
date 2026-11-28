@@ -1,0 +1,628 @@
+//! Whole-function entry and interpreter reconstruction for the optimizing tier.
+
+use std::{
+    cell::{Cell, UnsafeCell},
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr,
+    rc::Rc,
+};
+
+use arrayvec::ArrayVec;
+use boa_gc::Gc;
+use cranelift_jit::JITModule;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    Context, JsValue,
+    builtins::function::{OrdinaryFunction, prepare_function_call},
+    jit::{JitBackend, OptimizingStats, with_native_backend},
+    native_function::NativeFunctionObject,
+    object::internal_methods::InternalMethodCallContext,
+    realm::Realm,
+    vm::{ActiveRunnable, CodeBlock},
+};
+
+mod graph;
+
+const MAX_ARGUMENTS: usize = 8;
+const MAX_FRAMES: usize = 8;
+const MAX_ROOTS: usize = 256;
+const MAX_FUNCTIONS: usize = 96;
+const MAX_SITES: usize = 256;
+const MAX_WORK: usize = 100_000;
+const MAX_CODE_BYTES: usize = 1024 * 1024;
+const EXIT_RESERVE: usize = 64 * 1024;
+const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
+
+type Entry = extern "C" fn(
+    *mut Activation,
+    *const Value,
+    u64,
+    u64,
+    u64,
+    *mut Value,
+    *const SavedFrame,
+    usize,
+) -> u8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Value {
+    bits: u64,
+    owner: *const JsValue,
+}
+
+impl Value {
+    fn borrowed(value: &JsValue) -> Self {
+        let bits = value.jit_bits();
+        Self {
+            bits,
+            owner: if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+                ptr::from_ref(value)
+            } else {
+                ptr::null()
+            },
+        }
+    }
+
+    /// A non-null owner must point to the original initialized value or to a
+    /// root slot. Null owners are emitted only for non-owning primitives.
+    unsafe fn clone_value(self) -> JsValue {
+        match unsafe { self.owner.as_ref() } {
+            Some(owner) => owner.clone(),
+            None => unsafe { JsValue::from_jit_primitive(self.bits) },
+        }
+    }
+}
+
+/// The native activation holds actual owners outside the traced heap. The
+/// backing array stays at a fixed address throughout the generated call chain.
+struct Activation {
+    roots: RootSlots,
+    context: *mut Context,
+    continuation: u32,
+    max_depth: usize,
+    stack_floor: usize,
+    profile: *const Profile,
+    #[cfg(test)]
+    collect: bool,
+}
+
+#[repr(C)]
+struct SavedFrame {
+    parent: *const Self,
+    function: *const Function,
+    inputs: *const Value,
+    pc: usize,
+    state: *const Value,
+    operands: usize,
+}
+
+struct RootSlots {
+    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
+    len: Cell<usize>,
+}
+
+impl RootSlots {
+    const fn new() -> Self {
+        Self {
+            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
+            len: Cell::new(0),
+        }
+    }
+
+    fn push(&self, value: JsValue) -> *const JsValue {
+        let index = self.len.get();
+        let Some(slot) = self.slots.get(index) else {
+            return ptr::null();
+        };
+        let address = slot.get().cast::<JsValue>();
+        // SAFETY: this index is uninitialized. Published slots are immutable
+        // until all generated code has returned.
+        unsafe { address.write(value) };
+        self.len.set(index + 1);
+        address
+    }
+}
+
+impl Drop for RootSlots {
+    fn drop(&mut self) {
+        for slot in &mut self.slots[..self.len.get()] {
+            // SAFETY: this prefix was initialized by push. Native code has
+            // returned, and any result or interpreter snapshot owns its copy.
+            unsafe { slot.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+extern "C" fn clone_root(activation: *mut Activation, value: *const JsValue) -> *const JsValue {
+    // SAFETY: the load's address is valid until the next heap operation. The
+    // activation owns its storage for the entire generated call chain.
+    unsafe { (&*activation).roots.push((&*value).clone()) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    function: u64,
+    arguments: usize,
+}
+
+struct Function {
+    key: Key,
+    object: JsValue,
+    code: Gc<CodeBlock>,
+    realm: Realm,
+    runnable: Option<ActiveRunnable>,
+    plan: graph::Plan,
+}
+
+impl Function {
+    fn new(key: Key, value: &JsValue) -> Option<Self> {
+        let object = value.as_object_borrowed()?;
+        let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
+        let code = ordinary.compiled_codeblock()?;
+        let plan = graph::Plan::new(code)?;
+        Some(Self {
+            key,
+            object: value.clone(),
+            code: ordinary.code.clone(),
+            plan,
+            realm: ordinary.realm().clone(),
+            runnable: ordinary.script_or_module.clone(),
+        })
+    }
+
+    fn code(&self) -> &CodeBlock {
+        self.code
+            .compiled_if_ready()
+            .expect("published function bytecode")
+    }
+
+    fn same_origin(&self, realm: &Realm, runnable: Option<&ActiveRunnable>) -> bool {
+        self.realm == *realm
+            && match (self.runnable.as_ref(), runnable) {
+                (None, None) => true,
+                (Some(ActiveRunnable::Script(left)), Some(ActiveRunnable::Script(right))) => {
+                    left.same_record(right)
+                }
+                (Some(ActiveRunnable::Module(left)), Some(ActiveRunnable::Module(right))) => {
+                    left == right
+                }
+                _ => false,
+            }
+    }
+}
+
+struct Artifact {
+    entry: Entry,
+    depth: usize,
+    stack: usize,
+    enabled: Cell<u8>,
+    misses: Cell<u8>,
+    samples: Cell<u64>,
+    sampled_exits: Cell<u64>,
+    _dependencies: graph::Dependencies,
+}
+
+struct Snapshot {
+    function: JsValue,
+    inputs: Vec<JsValue>,
+    registers: Vec<JsValue>,
+    operands: Vec<JsValue>,
+    accumulator: JsValue,
+    pc: u32,
+}
+
+extern "C" fn restore(activation: *mut Activation, frame: *const SavedFrame) {
+    // SAFETY: every continuation points into a live native caller. Generated
+    // callers propagate the exit status without examining these records again.
+    let activation = unsafe { &*activation };
+    let mut frames = ArrayVec::<_, MAX_FRAMES>::new();
+    let mut current = frame;
+    while let Some(frame) = unsafe { current.as_ref() } {
+        frames.push(unsafe { Snapshot::capture(frame) });
+        current = frame.parent;
+    }
+    // All indexed VM inputs and heap values have owners before stack growth.
+    // SAFETY: the bridge lends its exclusive context until native return.
+    let ctx = unsafe { &mut *activation.context };
+    ctx.vm.frame_mut().pc = activation.continuation;
+    for (index, frame) in frames.into_iter().rev().enumerate() {
+        frame.restore(ctx, index == 0);
+    }
+}
+
+impl Snapshot {
+    unsafe fn capture(frame: &SavedFrame) -> Self {
+        // SAFETY: the emitter initialized these spill ranges and all raw
+        // owners refer to slots in the still-live activation.
+        unsafe {
+            let function = &*frame.function;
+            let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 1);
+            let registers = function.code().register_count as usize;
+            let end = registers + frame.operands;
+            let state = std::slice::from_raw_parts(frame.state, end + 1);
+            let owned = |values: &[Value]| values.iter().map(|value| value.clone_value()).collect();
+            Self {
+                function: function.object.clone(),
+                inputs: owned(inputs),
+                registers: owned(&state[..registers]),
+                operands: owned(&state[registers..end]),
+                accumulator: state[end].clone_value(),
+                pc: frame.pc as u32,
+            }
+        }
+    }
+
+    fn restore(self, ctx: &mut Context, entry: bool) {
+        let argument_count = self.inputs.len() - 1;
+        let object = self.function.as_object().expect("ordinary callee");
+        let ordinary = object
+            .downcast_ref::<OrdinaryFunction>()
+            .expect("ordinary callee");
+        let normalized = ordinary.codeblock().strict() || self.inputs[0].is_object();
+        if !entry {
+            let mut inputs = self.inputs.into_iter();
+            ctx.vm.stack.push(inputs.next().expect("receiver"));
+            ctx.vm.stack.push(self.function.clone());
+            for argument in inputs {
+                ctx.vm.stack.push(argument);
+            }
+        }
+        prepare_function_call(
+            &object,
+            ordinary,
+            argument_count,
+            &mut InternalMethodCallContext::new(ctx),
+        )
+        .expect("optimized entry reserved the complete interpreter frame chain");
+        let frame = ctx.vm.frame_mut();
+        frame.pc = self.pc;
+        frame.mark_jit_entry_attempted();
+        frame.mark_jit_osr_closed();
+        if normalized {
+            frame.mark_this_value_cached();
+        }
+        for (index, value) in self.registers.into_iter().enumerate() {
+            ctx.vm.set_register(index, value);
+        }
+        for value in self.operands {
+            ctx.vm.stack.push(value);
+        }
+        ctx.vm.set_return_value(self.accumulator);
+    }
+}
+
+enum Outcome {
+    Return(JsValue),
+    Exit,
+}
+
+#[derive(Default)]
+struct Profile {
+    inlined: Cell<u64>,
+    direct: Cell<u64>,
+    inline_exits: Cell<u64>,
+    boundaries: Cell<u64>,
+    native_boundaries: Cell<u64>,
+    polymorphic: Cell<u64>,
+}
+
+extern "C" fn profile_event(activation: *mut Activation, event: u8) {
+    // SAFETY: the profiling backend and activation remain live.
+    let profile = unsafe { &*(*activation).profile };
+    let counter = match event {
+        0 => &profile.inlined,
+        1 => &profile.direct,
+        3 => &profile.inline_exits,
+        4 => &profile.polymorphic,
+        _ => unreachable!("optimizer profiling event"),
+    };
+    counter.set(counter.get().saturating_add(1));
+}
+
+extern "C" fn profile_boundary(activation: *mut Activation, callee: *const JsValue) {
+    // SAFETY: profiling code passes its live activation and callee owner.
+    let profile = unsafe { &*(*activation).profile };
+    profile
+        .boundaries
+        .set(profile.boundaries.get().saturating_add(1));
+    if unsafe { callee.as_ref() }
+        .and_then(JsValue::as_object_borrowed)
+        .is_some_and(|object| object.is::<NativeFunctionObject>())
+    {
+        profile
+            .native_boundaries
+            .set(profile.native_boundaries.get().saturating_add(1));
+    }
+}
+
+#[cfg(test)]
+extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
+    // SAFETY: generated code lends the activation for this pure GC poll.
+    if unsafe { (*activation).collect } {
+        boa_gc::force_collect();
+    }
+}
+
+struct Candidate {
+    function: Rc<Function>,
+    calls: u32,
+    next_compile: u32,
+    versions: u8,
+    artifact: Option<Rc<Artifact>>,
+}
+
+enum Feedback {
+    Targets(ArrayVec<Key, 4>),
+    Full,
+}
+
+pub(in crate::jit) struct Tier {
+    module: ManuallyDrop<JITModule>,
+    functions: FxHashMap<Key, Option<Candidate>>,
+    sites: FxHashMap<(u64, u32), Feedback>,
+    work: usize,
+    code_bytes: usize,
+    serial: usize,
+    threshold: u32,
+    profile: Option<Box<Profile>>,
+    stats: OptimizingStats,
+    #[cfg(test)]
+    collect: bool,
+}
+
+impl Drop for Tier {
+    fn drop(&mut self) {
+        // SAFETY: entries run synchronously under the backend borrow. No
+        // pointer from this module is reachable after the backend is dropped.
+        unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
+    }
+}
+
+impl Tier {
+    pub(in crate::jit) fn from_env() -> Option<Box<Self>> {
+        if cfg!(feature = "trace") {
+            return None;
+        }
+        let mode = std::env::var_os("BOA_JIT_OPTIMIZING")?;
+        match mode.to_str()? {
+            "1" => Self::new(256, false),
+            "force" => Self::new(2, false),
+            "profile" => Self::new(256, true),
+            _ => None,
+        }
+    }
+
+    fn new(threshold: u32, profile: bool) -> Option<Box<Self>> {
+        let module = JitBackend::make_module(cranelift_native::builder())?;
+        Some(Box::new(Self {
+            module: ManuallyDrop::new(module),
+            functions: FxHashMap::default(),
+            sites: FxHashMap::default(),
+            work: 0,
+            code_bytes: 0,
+            serial: 0,
+            threshold,
+            profile: profile.then(Box::default),
+            stats: OptimizingStats::default(),
+            #[cfg(test)]
+            collect: false,
+        }))
+    }
+
+    pub(in crate::jit) const fn stats(&self) -> OptimizingStats {
+        let mut stats = self.stats;
+        if let Some(profile) = &self.profile {
+            stats.inlined = profile.inlined.get();
+            stats.direct = profile.direct.get();
+            stats.inline_exits = profile.inline_exits.get();
+            stats.boundaries = profile.boundaries.get();
+            stats.native_boundaries = profile.native_boundaries.get();
+            stats.polymorphic = profile.polymorphic.get();
+        }
+        stats
+    }
+
+    fn observe(&mut self, caller: u64, pc: u32, key: Key) {
+        if let Some(target) = self.sites.get_mut(&(caller, pc)) {
+            if let Feedback::Targets(keys) = target
+                && !keys.contains(&key)
+                && keys.try_push(key).is_err()
+            {
+                *target = Feedback::Full;
+            }
+        } else if self.sites.len() < MAX_SITES {
+            let mut keys = ArrayVec::new();
+            keys.push(key);
+            self.sites.insert((caller, pc), Feedback::Targets(keys));
+        }
+    }
+
+    fn entry(&mut self, ctx: &Context, argc: usize, pc: u32) -> Option<Rc<Artifact>> {
+        let stack = &ctx.vm.stack;
+        let value = stack.calling_convention_get_function(argc);
+        let key = Key {
+            function: value.jit_bits(),
+            arguments: argc,
+        };
+        self.observe(ctx.vm.frame().code_block().debug_id, pc, key);
+        if argc > MAX_ARGUMENTS || !value.is_object() {
+            return None;
+        }
+        if !self.functions.contains_key(&key) && self.functions.len() < MAX_FUNCTIONS {
+            value
+                .as_object_borrowed()?
+                .downcast_ref::<OrdinaryFunction>()?
+                .compiled_codeblock()?;
+            let candidate = Function::new(key, value).map(|function| Candidate {
+                function: Rc::new(function),
+                calls: 0,
+                next_compile: self.threshold,
+                versions: 0,
+                artifact: None,
+            });
+            self.stats.inspected += 1;
+            if let Some(candidate) = &candidate {
+                self.stats.eligible += 1;
+                self.stats.small += u64::from(candidate.function.plan.inlineable());
+            }
+            self.functions.insert(key, candidate);
+        }
+        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        let caller = ctx.vm.frame();
+        if !candidate
+            .function
+            .same_origin(&caller.realm, caller.active_runnable.as_ref())
+        {
+            return None;
+        }
+        if let Some(artifact) = &candidate.artifact
+            && artifact.enabled.get() != 0
+        {
+            return Some(Rc::clone(artifact));
+        }
+        if candidate.versions >= 2 {
+            return None;
+        }
+        candidate.calls = candidate.calls.saturating_add(1);
+        if candidate.calls != candidate.next_compile
+            || self.work >= MAX_WORK
+            || self.code_bytes >= MAX_CODE_BYTES
+        {
+            return None;
+        }
+        if candidate.calls == self.threshold {
+            self.stats.hot += 1;
+            self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+        }
+        candidate.next_compile = candidate.next_compile.saturating_mul(2);
+        let function = Rc::clone(&candidate.function);
+        let plan = graph::select(self, &function)?;
+        let serial = self.serial;
+        self.serial += 1;
+        let artifact = graph::compile(self, &function, &plan, serial)?;
+        let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        candidate.versions += 1;
+        candidate.artifact = Some(Rc::clone(&artifact));
+        self.stats.compiled += 1;
+        Some(artifact)
+    }
+
+    fn invoke(
+        &mut self,
+        ctx: &mut Context,
+        argc: usize,
+        pc: u32,
+        continuation: u32,
+    ) -> Option<Outcome> {
+        let artifact = self.entry(ctx, argc, pc)?;
+        let limits = ctx.runtime_limits();
+        let depth = (ctx.vm.frames.len() - 1).saturating_add(
+            ctx.vm
+                .host_call_depth
+                .saturating_mul(limits.host_frame_cost()),
+        );
+        let max_depth = limits.recursion_limit().saturating_sub(depth);
+        if artifact.depth > max_depth
+            || ctx.vm.stack.len().saturating_add(artifact.stack) >= limits.stack_size_limit()
+        {
+            return None;
+        }
+
+        let marker = 0_u8;
+        let remaining = stacker::remaining_stack()?;
+        if remaining < 2 * EXIT_RESERVE {
+            return None;
+        }
+        let stack_floor = (&raw const marker as usize)
+            .saturating_sub(remaining)
+            .saturating_add(EXIT_RESERVE);
+        let mut activation = Activation {
+            roots: RootSlots::new(),
+            context: ptr::null_mut(),
+            continuation,
+            max_depth,
+            stack_floor,
+            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            #[cfg(test)]
+            collect: self.collect,
+        };
+        let root_input = |value: &JsValue| {
+            let mut input = Value::borrowed(value);
+            if !input.owner.is_null() {
+                input.owner = activation.roots.push(value.clone());
+            }
+            input
+        };
+        let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 1];
+        inputs[0] = root_input(ctx.vm.stack.calling_convention_get_this(argc));
+        for (index, input) in inputs[1..].iter_mut().take(argc).enumerate() {
+            *input = root_input(ctx.vm.stack.calling_convention_get_argument(argc, index)?);
+        }
+        let mut result = Value::undefined();
+        self.stats.entries += 1;
+        activation.context = ptr::from_mut(ctx);
+        let completed = (artifact.entry)(
+            &raw mut activation,
+            inputs.as_ptr(),
+            inputs[0].bits,
+            inputs[1].bits,
+            inputs[2].bits,
+            &raw mut result,
+            ptr::null(),
+            1,
+        );
+        let samples = artifact.samples.get().saturating_add(1);
+        artifact.samples.set(samples);
+        if completed != 0 {
+            artifact.misses.set(0);
+            // SAFETY: the VM inputs and activation roots are both still live.
+            return Some(Outcome::Return(unsafe { result.clone_value() }));
+        }
+        self.stats.exits += 1;
+        let exits = artifact.sampled_exits.get().saturating_add(1);
+        artifact.sampled_exits.set(exits);
+        let misses = artifact.misses.get().saturating_add(1);
+        artifact.misses.set(misses);
+        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+            artifact.enabled.set(0);
+        }
+        Some(Outcome::Exit)
+    }
+}
+
+#[cfg(all(test, not(feature = "trace")))]
+mod tests;
+
+impl Value {
+    fn undefined() -> Self {
+        Self::borrowed(&JsValue::undefined())
+    }
+}
+
+pub(in crate::jit) fn try_call(ctx: &mut Context, argc: usize, pc: u32, next: u32) -> Option<u64> {
+    if ctx.requires_execution_checkpoints()
+        || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    let depth = ctx.vm.frames.len();
+    let code_id = ctx.vm.frame().code_block().debug_id;
+    let outcome = with_native_backend(ctx, |ctx, backend| {
+        backend.optimizing.as_mut()?.invoke(ctx, argc, pc, next)
+    })??;
+    match outcome {
+        Outcome::Return(value) => {
+            ctx.vm.frame_mut().pc = next;
+            ctx.vm
+                .stack
+                .calling_convention_complete_fast_call(argc, value);
+            Some(u64::from(next))
+        }
+        Outcome::Exit => {
+            let result = ctx.run_interpreter_until_frame_depth(depth);
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
+    }
+}
