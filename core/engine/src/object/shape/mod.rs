@@ -76,6 +76,7 @@ pub struct Shape {
     not(feature = "jsvalue-enum")
 ))]
 impl Shape {
+    pub(crate) const JIT_UNIQUE_TAG: i64 = 0;
     pub(crate) const JIT_SHARED_TAG: i64 = 1;
     pub(crate) const JIT_SHARED_POINTER_OFFSET: usize = {
         #[repr(C)]
@@ -83,10 +84,35 @@ impl Shape {
             tag: u8,
             shape: SharedShape,
         }
+        #[repr(C)]
+        struct TaggedUnique {
+            tag: u8,
+            shape: UniqueShape,
+        }
 
         assert!(align_of::<TaggedShared>() == align_of::<Inner>());
+        assert!(
+            std::mem::offset_of!(TaggedUnique, shape) == std::mem::offset_of!(TaggedShared, shape)
+        );
         std::mem::offset_of!(TaggedShared, shape)
     };
+
+    pub(crate) fn jit_identity(&self) -> (i64, usize) {
+        match &self.inner {
+            Inner::Unique(shape) => (
+                Self::JIT_UNIQUE_TAG,
+                shape.to_addr_usize() - UniqueShape::JIT_VALUE_OFFSET,
+            ),
+            Inner::Shared(shape) => (
+                Self::JIT_SHARED_TAG,
+                shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET,
+            ),
+        }
+    }
+
+    pub(crate) fn jit_layout_version_ptr(&self) -> Option<*const u64> {
+        self.as_unique().map(UniqueShape::jit_layout_version_ptr)
+    }
 
     pub(crate) const fn as_shared(&self) -> Option<&SharedShape> {
         if let Inner::Shared(shape) = &self.inner {

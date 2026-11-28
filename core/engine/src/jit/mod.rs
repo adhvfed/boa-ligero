@@ -371,6 +371,8 @@ pub struct OptimizingStats {
     pub inherited_loads: u64,
     /// Method loads selecting an optimized call arm by receiver shape in profile mode.
     pub shape_dispatches: u64,
+    /// Global object loads that read a guarded slot in profile mode.
+    pub global_loads: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
 }

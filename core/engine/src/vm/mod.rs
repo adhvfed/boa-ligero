@@ -59,7 +59,9 @@ mod inline_cache;
     target_pointer_width = "64",
     not(feature = "jsvalue-enum")
 ))]
-pub(crate) use inline_cache::{NativeInheritedSlot, NativeOwnCache, NativeOwnSlot};
+pub(crate) use inline_cache::{
+    NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot,
+};
 mod pure_reader;
 mod runtime_limits;
 

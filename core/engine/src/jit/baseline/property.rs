@@ -20,7 +20,7 @@ use crate::{
         shape::Shape,
     },
     vm::{
-        CodeBlock, NativeInheritedSlot, NativeOwnCache, NativeOwnSlot,
+        CodeBlock, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot,
         opcode::{IndexOperand, Instruction, RegisterOperand},
     },
 };
@@ -223,21 +223,35 @@ pub(super) fn inherited_slot(
     miss: Block,
     entry: &NativeInheritedSlot,
 ) -> Value {
+    fixed_named_slot(builder, miss, entry.prototype, &entry.field)
+}
+
+pub(super) fn fixed_named_slot(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    object: usize,
+    field: &NativeNamedSlot,
+) -> Value {
     let mut emitter = Emitter { builder, miss };
-    let holder = emitter
-        .builder
-        .ins()
-        .iconst(types::I64, entry.prototype as i64);
-    emitter.require_shared(holder);
+    let holder = emitter.builder.ins().iconst(types::I64, object as i64);
+    emitter.require_unborrowed(holder);
+    let (tag, identity) = field.shape.jit_identity();
+    let actual_tag = emitter.load(types::I8, holder, Emitter::SHAPE_OFFSET);
+    emitter.require(actual_tag, tag);
     let shape = emitter.shape_identity(holder);
-    emitter.require(shape, entry.holder_shape() as i64);
+    emitter.require(shape, identity as i64);
+    if let Some(version) = field.shape.jit_layout_version_ptr() {
+        let version = emitter.builder.ins().iconst(types::I64, version as i64);
+        let actual = emitter.load(types::I64, version, 0);
+        emitter.require(actual, field.version as i64);
+    }
     let data = emitter.storage(holder, ObjectStorage::DATA_OFFSET);
-    // The owned shared layout fixes this slot's index and guarantees that
+    // The guarded layout fixes this slot's index and guarantees that
     // the current backing allocation contains it.
     emitter
         .builder
         .ins()
-        .iadd_imm(data, i64::from(entry.index) * size_of::<JsValue>() as i64)
+        .iadd_imm(data, i64::from(field.index) * size_of::<JsValue>() as i64)
 }
 
 pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
@@ -272,10 +286,14 @@ impl Emitter<'_, '_> {
     }
 
     fn require_shared(&mut self, object: Value) {
-        let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
-        self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
+        self.require_unborrowed(object);
         let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
         self.require(tag, Shape::JIT_SHARED_TAG);
+    }
+
+    fn require_unborrowed(&mut self, object: Value) {
+        let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
+        self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
     }
 
     fn shape_identity(&mut self, object: Value) -> Value {

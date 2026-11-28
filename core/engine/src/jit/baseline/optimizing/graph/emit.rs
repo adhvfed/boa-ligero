@@ -12,12 +12,12 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     JsValue,
-    vm::{NativeInheritedSlot, NativeOwnCache},
+    vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache},
 };
 
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
-    property::{ReadReceiver, inherited_slot, is_owning},
+    property::{ReadReceiver, fixed_named_slot, inherited_slot, is_owning},
 };
 use super::{
     super::{
@@ -36,6 +36,7 @@ pub(in super::super) struct Dependencies {
     functions: Vec<Rc<Function>>,
     caches: Vec<Rc<NativeOwnCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
+    global_slots: Vec<NativeNamedSlot>,
     callees: Vec<Rc<Artifact>>,
 }
 
@@ -565,16 +566,7 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(wrote, miss);
             }
             S::Global(dst, binding, cache) => {
-                let function = self.word(Rc::as_ptr(frame.function) as usize);
-                let binding = self.word(binding);
-                let cache = self.word(cache.unwrap_or(usize::MAX));
-                let owner = self.helper(
-                    self.signatures.global,
-                    global as *const () as usize,
-                    &[self.activation, function, binding, cache],
-                );
-                self.require_nonzero(owner, miss);
-                let value = self.root_value(owner);
+                let value = self.load_global(frame.function, binding, cache, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Equal(dst, left, right, mode, invert) => {
@@ -990,6 +982,78 @@ impl Emitter<'_, '_> {
         self.dependencies.inherited_slots.extend(inherited);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
+        self.retain_slot(slot, joined, miss);
+        self.builder.switch_to_block(fallback);
+        let function = self.word(Rc::as_ptr(function) as usize);
+        let index = self.word(index);
+        let owner = self.helper(
+            self.signatures.read,
+            read as *const () as usize,
+            &[self.activation, function, index, receiver.owner],
+        );
+        self.require_nonzero(owner, miss);
+        let found = self.root_value(owner);
+        self.builder
+            .ins()
+            .jump(joined, &[found.bits.into(), found.owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    fn load_global(
+        &mut self,
+        function: &Rc<Function>,
+        binding: usize,
+        cache: Option<usize>,
+        miss: Block,
+    ) -> Pair {
+        if let Some(access) = cache.and_then(|index| function.global_slot(index)) {
+            let fallback = self.builder.create_block();
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, WORD);
+            self.builder.append_block_param(joined, WORD);
+            let flag = self.word(access.poisoned as usize);
+            let poisoned = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), flag, 0);
+            self.check(poisoned, miss);
+            let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
+            self.dependencies.global_slots.push(access.field);
+            self.event(8);
+            self.retain_slot(slot, joined, miss);
+            self.builder.switch_to_block(fallback);
+            let value = self.load_global_slow(function, binding, cache, miss);
+            self.builder
+                .ins()
+                .jump(joined, &[value.bits.into(), value.owner.into()]);
+            self.builder.switch_to_block(joined);
+            Pair::block_params(self.builder, joined)
+        } else {
+            self.load_global_slow(function, binding, cache, miss)
+        }
+    }
+
+    fn load_global_slow(
+        &mut self,
+        function: &Rc<Function>,
+        binding: usize,
+        cache: Option<usize>,
+        miss: Block,
+    ) -> Pair {
+        let function = self.word(Rc::as_ptr(function) as usize);
+        let binding = self.word(binding);
+        let cache = self.word(cache.unwrap_or(usize::MAX));
+        let owner = self.helper(
+            self.signatures.global,
+            global as *const () as usize,
+            &[self.activation, function, binding, cache],
+        );
+        self.require_nonzero(owner, miss);
+        self.root_value(owner)
+    }
+
+    fn retain_slot(&mut self, slot: Value, joined: Block, miss: Block) {
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let owns = is_owning(self.builder, bits);
         let root = self.builder.create_block();
@@ -1024,21 +1088,6 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .jump(joined, &[bits.into(), owner.into()]);
-        self.builder.switch_to_block(fallback);
-        let function = self.word(Rc::as_ptr(function) as usize);
-        let index = self.word(index);
-        let owner = self.helper(
-            self.signatures.read,
-            read as *const () as usize,
-            &[self.activation, function, index, receiver.owner],
-        );
-        self.require_nonzero(owner, miss);
-        let found = self.root_value(owner);
-        self.builder
-            .ins()
-            .jump(joined, &[found.bits.into(), found.owner.into()]);
-        self.builder.switch_to_block(joined);
-        Pair::block_params(self.builder, joined)
     }
 
     fn borrow_object(&mut self, bits: Value, miss: Block) -> Value {

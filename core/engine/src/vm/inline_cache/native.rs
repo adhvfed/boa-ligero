@@ -22,9 +22,8 @@ use super::{InlineCache, PIC_CAPACITY};
 /// shape owns the prototype itself.
 pub(crate) struct NativeInheritedSlot {
     receiver: SharedShape,
-    holder: SharedShape,
+    pub(crate) field: NativeNamedSlot,
     pub(crate) prototype: usize,
-    pub(crate) index: u32,
     pub(crate) value_bits: u64,
 }
 
@@ -32,9 +31,23 @@ impl NativeInheritedSlot {
     pub(crate) fn receiver_shape(&self) -> usize {
         self.receiver.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
     }
+}
 
-    pub(crate) fn holder_shape(&self) -> usize {
-        self.holder.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+/// A fixed data slot guarded by its layout. Unique layouts also carry a
+/// revision because they can be edited in place.
+pub(crate) struct NativeNamedSlot {
+    pub(crate) shape: Shape,
+    pub(crate) index: u32,
+    pub(crate) version: u64,
+}
+
+impl NativeNamedSlot {
+    pub(crate) fn new(shape: &Shape, index: u32) -> Self {
+        Self {
+            shape: shape.clone(),
+            index,
+            version: shape.layout_version(),
+        }
     }
 }
 
@@ -102,21 +115,23 @@ impl InlineCache {
                 if !prototype.uses_ordinary_property_reads() {
                     return None;
                 }
-                let (holder, value_bits) = {
+                let (field, value_bits) = {
                     let object = prototype.try_borrow().ok()?;
                     let shape = object.shape();
                     if !expected.points_to(shape) {
                         return None;
                     }
                     let value = object.properties().storage.get(entry.slot.index as usize)?;
-                    (shape.as_shared()?.clone(), value.jit_bits())
+                    (
+                        NativeNamedSlot::new(shape, entry.slot.index),
+                        value.jit_bits(),
+                    )
                 };
                 Some(NativeInheritedSlot {
                     receiver,
-                    holder,
+                    field,
                     prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK)
                         as usize,
-                    index: entry.slot.index,
                     value_bits,
                 })
             })

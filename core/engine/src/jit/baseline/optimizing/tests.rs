@@ -188,6 +188,38 @@ fn inherited_slot_rechecks_the_holder_layout_and_receiver_shape() {
 }
 
 #[test]
+fn fixed_slots_recheck_unique_prototypes_and_global_properties() {
+    let stats = differential(
+        r#"
+        globalThis.optimizedGlobal = 7;
+        const prototype = { value: 17 };
+        for (let i = 0; i < 1040; ++i) prototype['slot' + i] = i;
+        const object = { __proto__: prototype };
+        function read(o) { return o.value + optimizedGlobal; }
+        function drive(o) { try { return read(o); } finally {} }
+        for (let i = 0; i < 80; ++i) drive(object);
+        const initial = drive(object);
+        prototype.extra = 1;
+        globalThis.optimizedGlobal = 13;
+        const written = drive(object);
+        let calls = 0;
+        Object.defineProperty(prototype, 'value', {
+            get() { ++calls; return 29; }
+        });
+        Object.defineProperty(globalThis, 'optimizedGlobal', {
+            get() { ++calls; return 3; }
+        });
+        [initial, written, drive(object), calls].join(',');
+        "#,
+        "24,30,32,2",
+    );
+    assert!(
+        stats.inherited_loads > 0 && stats.global_loads > 0 && stats.exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
 fn calls_guard_four_inherited_methods_and_a_replacement() {
     let stats = differential(
         r#"

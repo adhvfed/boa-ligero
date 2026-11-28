@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     JsValue,
-    builtins::function::{OrdinaryFunction, ThisMode},
+    builtins::function::ThisMode,
     object::{
         IndexedProperties,
         shape::{Shape, slot::SlotAttributes},
@@ -622,24 +622,18 @@ extern "C" fn global(
 ) -> *const JsValue {
     // SAFETY: metadata contains the actual strongly rooted ordinary callee.
     let function = unsafe { &*function };
-    let object = function
-        .object
-        .as_object_borrowed()
-        .expect("ordinary callee");
-    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
-        return ptr::null();
-    };
-    let realm = ordinary.realm();
-    let global = realm.environment();
-    if !ordinary
-        .environments
-        .current_declarative_ref(global)
-        .is_some_and(|environment| !environment.with() && !environment.poisoned())
+    if function
+        .binding_environment
+        .as_ref()
+        .is_none_or(|environment| environment.poisoned())
     {
         return ptr::null();
     }
+    let realm = &function.realm;
     let value = if cache == usize::MAX {
-        global.get(function.code().bindings[binding].binding_index())
+        realm
+            .environment()
+            .get(function.code().bindings[binding].binding_index())
     } else {
         let global = realm.global_object();
         if !global.uses_ordinary_property_reads() {

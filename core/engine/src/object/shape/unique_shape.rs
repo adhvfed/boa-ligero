@@ -36,8 +36,22 @@ struct Inner {
 ///
 /// Cloning this does a shallow clone.
 #[derive(Default, Debug, Clone, Trace, Finalize)]
+#[repr(transparent)]
 pub(crate) struct UniqueShape {
     inner: Gc<Inner>,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl UniqueShape {
+    pub(super) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
+
+    pub(super) fn jit_layout_version_ptr(&self) -> *const u64 {
+        self.inner.layout_version.as_ptr()
+    }
 }
 
 impl UniqueShape {

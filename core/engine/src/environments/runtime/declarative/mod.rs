@@ -134,6 +134,15 @@ impl DeclarativeEnvironment {
         self.poisoned.get()
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_poison_flag(&self) -> *const bool {
+        self.poisoned.as_ptr()
+    }
+
     /// Returns `true` if this environment is inside a `with` environment.
     pub(crate) fn with(&self) -> bool {
         self.with

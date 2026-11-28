@@ -15,11 +15,12 @@ use rustc_hash::FxHashMap;
 use crate::{
     Context, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
+    environments::DeclarativeEnvironment,
     jit::{JitBackend, OptimizingStats, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
     realm::Realm,
-    vm::{ActiveRunnable, CodeBlock},
+    vm::{ActiveRunnable, CodeBlock, NativeNamedSlot},
 };
 
 mod graph;
@@ -180,6 +181,7 @@ struct Function {
     object: JsValue,
     code: Gc<CodeBlock>,
     realm: Realm,
+    binding_environment: Option<Gc<DeclarativeEnvironment>>,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
 }
@@ -190,12 +192,18 @@ impl Function {
         let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_codeblock()?;
         let plan = graph::Plan::new(code)?;
+        let binding_environment = ordinary
+            .environments
+            .current_declarative_ref(ordinary.realm().environment())
+            .filter(|environment| !environment.with())
+            .cloned();
         Some(Self {
             key,
             object: value.clone(),
             code: ordinary.code.clone(),
             plan,
             realm: ordinary.realm().clone(),
+            binding_environment,
             runnable: ordinary.script_or_module.clone(),
         })
     }
@@ -204,6 +212,27 @@ impl Function {
         self.code
             .compiled_if_ready()
             .expect("published function bytecode")
+    }
+
+    fn global_slot(&self, cache: usize) -> Option<GlobalSlot> {
+        let environment = self.binding_environment.as_ref()?;
+        let object = self.realm.global_object();
+        if !object.uses_ordinary_property_reads() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let object = object.try_borrow().ok()?;
+        let key = self.code().ic[cache].name.clone().into();
+        let slot = object.shape().lookup(&key)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        object.properties().storage.get(slot.index as usize)?;
+        Some(GlobalSlot {
+            object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+            field: NativeNamedSlot::new(object.shape(), slot.index),
+            poisoned: environment.jit_poison_flag(),
+        })
     }
 
     fn same_origin(&self, realm: &Realm, runnable: Option<&ActiveRunnable>) -> bool {
@@ -219,6 +248,12 @@ impl Function {
                 _ => false,
             }
     }
+}
+
+struct GlobalSlot {
+    object: usize,
+    field: NativeNamedSlot,
+    poisoned: *const bool,
 }
 
 struct Artifact {
@@ -356,6 +391,7 @@ struct Profile {
     polymorphic: Cell<u64>,
     inherited_loads: Cell<u64>,
     shape_dispatches: Cell<u64>,
+    global_loads: Cell<u64>,
     borrowed_objects: Cell<u64>,
 }
 
@@ -369,6 +405,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         4 => &profile.polymorphic,
         6 => &profile.inherited_loads,
         7 => &profile.shape_dispatches,
+        8 => &profile.global_loads,
         5 => &profile.borrowed_objects,
         _ => unreachable!("optimizer profiling event"),
     };
@@ -477,6 +514,7 @@ impl Tier {
             stats.polymorphic = profile.polymorphic.get();
             stats.inherited_loads = profile.inherited_loads.get();
             stats.shape_dispatches = profile.shape_dispatches.get();
+            stats.global_loads = profile.global_loads.get();
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
