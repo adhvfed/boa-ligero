@@ -310,11 +310,10 @@ impl Call {
         }
         context.check_runtime_limits()?;
 
-        // The exact function proof fixes every path length: a 15- or
-        // 17-opcode prologue/first-comparison base (depending on the canonical
-        // statement form), 110 per complete four-code-unit chunk, then a
-        // remainder-specific switch/tail. The enclosing Call opcode has
-        // already been charged by the dispatcher.
+        // The exact function proof fixes every path length: a fixed charge,
+        // 110 opcodes per complete four-code-unit chunk, and a
+        // remainder-specific charge. The enclosing Call opcode has already
+        // been charged by the dispatcher.
         let tail = [40usize, 63, 77, 91][input.len() % 4];
         let instruction_count = usize::try_from(chunks)
             .ok()

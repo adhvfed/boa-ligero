@@ -2,7 +2,7 @@ use super::jump_control::{
     JumpControlInfo, JumpRecord, JumpRecordAction, JumpRecordKind, ReturnValueLocation,
 };
 use crate::{bytecompiler::ByteCompiler, vm::CallFrame};
-use boa_ast::Statement;
+use boa_ast::{Expression, Statement};
 
 mod block;
 mod r#break;
@@ -90,6 +90,25 @@ impl ByteCompiler<'_> {
                 } else {
                     None
                 };
+                let target = ret.target().map(Expression::flatten);
+                // Iterator closing can run JavaScript before the return. Calls and
+                // constructions already produce their result on the operand stack.
+                if slot.is_none()
+                    && !self.is_async_generator()
+                    && !self.jump_info.iter().any(JumpControlInfo::iterator_loop)
+                    && !matches!(target, Some(Expression::Call(_) | Expression::New(_)))
+                {
+                    if let Some(expr) = target {
+                        self.compile_expr_operand(expr, |compiler, value| {
+                            compiler.bytecode.emit_set_accumulator(value);
+                        });
+                    } else {
+                        self.bytecode
+                            .emit_set_accumulator(CallFrame::undefined_register().variable());
+                    }
+                    self.r#return(ReturnValueLocation::InAccumulator);
+                    return;
+                }
                 if let Some(expr) = ret.target() {
                     if self.is_async_generator() {
                         let value = self.register_allocator.alloc();

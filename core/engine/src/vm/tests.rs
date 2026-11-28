@@ -1012,6 +1012,47 @@ fn empty_return_values() {
 }
 
 #[test]
+fn returns_preserve_values_across_cleanup() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const marker = {};
+        let cleanups = 0;
+        const iterable = {
+            [Symbol.iterator]() {
+                return {
+                    next() { return { value: marker, done: false }; },
+                    return() { cleanups++; return {}; }
+                };
+            }
+        };
+        function direct(value) {
+            return value;
+        }
+        function throughIterator() {
+            for (const value of iterable) {
+                return value;
+            }
+        }
+        function throughFinally() {
+            try {
+                return marker;
+            } finally {
+                cleanups++;
+                direct({});
+            }
+        }
+        function empty() {
+            direct(marker);
+            return;
+        }
+        direct(marker) === marker
+            && throughIterator() === marker
+            && throughFinally() === marker
+            && empty() === undefined
+            && cleanups === 2;
+    "#})]);
+}
+
+#[test]
 fn truncate_environments_on_non_caught_native_error() {
     let source = "with (new Proxy({}, {has: p => false})) {a}";
     run_test_actions([
