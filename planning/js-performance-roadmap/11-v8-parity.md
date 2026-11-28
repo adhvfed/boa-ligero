@@ -149,27 +149,40 @@ any stage. Its target is regexp at or above the V8-without-JIT score.
 
 ## Progress
 
-Millions of instructions per iteration (`--instructions`), Boa `40455c9f`:
+Millions of instructions per iteration (`--instructions`), Boa `783d66b49`:
 
 | benchmark | boa | boa-jit | v8-jitless | v8 |
 |---|---:|---:|---:|---:|
-| crypto | 5,291 | 3,766 | 1,384 | 48 |
-| deltablue | 323 | 341 | 55 | 3.1 |
-| earley-boyer | 4,974 | 5,156 | 612 | 65 |
-| navier-stokes | 3,032 | 2,073 | 1,246 | 42 |
-| raytrace | 1,367 | 1,363 | 215 | 19 |
-| regexp | 676 | 667 | 337 | 110 |
-| richards | 156 | 153 | 30 | 2.9 |
-| splay | 72 | 75 | 15 | 1.3 |
+| crypto | 4,285 | 3,108 | 1,383 | 47 |
+| deltablue | 275 | 290 | 55 | 4.0 |
+| earley-boyer | 4,364 | 4,441 | 614 | 56 |
+| navier-stokes | 1,990 | 1,679 | 1,246 | 43 |
+| raytrace | 1,145 | 1,159 | 215 | 20 |
+| regexp | 501 | 511 | 336 | 112 |
+| richards | 130 | 120 | 30 | 0.5 |
+| splay | 63 | 62 | 15 | 1.4 |
 
 Geometric means, as how many times the work of the second engine:
 
-| ratio | start | `40455c9f` |
-|---|---:|---:|
-| boa / v8-jitless | 8.1 | 4.38 |
-| boa-jit / v8-jitless | 8.5 | 4.05 |
-| boa-jit / boa | 1.04 | 0.93 |
-| boa-jit / v8 | 150 | 51 |
+| ratio | start | `40455c9f` | `783d66b49` |
+|---|---:|---:|---:|
+| boa / v8-jitless | 8.1 | 4.38 | 3.55 |
+| boa-jit / v8-jitless | 8.5 | 4.05 | 3.34 |
+| boa-jit / boa | 1.04 | 0.93 | 0.94 |
+| boa-jit / v8 | 150 | 51 | 51 |
+
+V8's own counts move between runs by up to a factor of two on the small
+benchmarks (richards, splay), so the `boa-jit / v8` ratio is the least
+precise line. Compare Boa builds with each other by their raw counts.
+
+Where the time goes at `b564ddbcb` (self time by category, macOS `sample`):
+property reads and writes 13-35%, frames and calls 9-20%, `JsValue` drop
+glue 7-14%, dispatch 6-13% in the interpreter and 1-9% in the JIT,
+`malloc`/`free` up to 10% on raytrace and earley-boyer. Clones are inlined
+into the handlers, so drop and clone together are probably 10-20%. That is
+not enough to justify changing how values are kept alive, so the work stays
+on property access and calls, which the optimizing tier
+(`12-optimizing-tier.md`) removes.
 
 What made the difference:
 
@@ -185,7 +198,18 @@ What made the difference:
   a collection.
 - **JIT**: every hot function and loop compiles, with instructions the
   native lowering does not cover calling their interpreter handler in
-  place, and native control flow around them.
+  place, and native control flow around them. Compiles are budgeted in
+  generated IR instructions, so which functions compile does not depend on
+  machine load.
+- **Compiler**: fewer `Move`s, by reusing local operands for computed reads
+  and writing `var` initializers straight into their locals (navier-stokes
+  -22%). Binary operators snapshot a register operand when the right side
+  can write that binding, so `a + (a = 2)` evaluates in order.
+- **Garbage collector**: a young generation. Young-only collections skip old
+  objects, and an untraced old-to-young edge keeps the young object alive,
+  because the collector finds roots by reference counts.
+- **Upstream Boa**: 30 fixes ported from `boa-dev/boa` (187 more test262
+  passes).
 
 ## Rules for every stage
 
@@ -196,7 +220,10 @@ What made the difference:
 - test262 runs with the JIT forced on (`boa_tester run --jit`) and off,
   compared with the baseline. No new failures.
 - After changing GC or allocation lifetimes, run engine tests and all three
-  test262 modes with `--features gc-stress` and `BOA_GC_STRESS=128`.
+  test262 modes with `--features gc-stress` and a small `BOA_GC_STRESS`
+  interval. `BOA_GC_STRESS=1000` collects barely more often than a normal
+  run, so use 128 or less, and 1 (a collection on every allocation, about
+  ten times slower) before a collector change reaches Ligero.
 - No benchmark-specific shortcuts: no matching of benchmark source, function
   names or loop shapes taken from these programs.
 - Builds use at most 4 parallel jobs (`-j 4` or `CARGO_BUILD_JOBS=4`) and the
