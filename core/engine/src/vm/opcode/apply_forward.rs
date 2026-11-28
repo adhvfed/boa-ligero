@@ -36,7 +36,7 @@ enum Value {
 pub(super) struct ApplyForward {
     values: Box<[Value]>,
     operands: [usize; 3],
-    call_pc: u32,
+    pub(super) call_pc: u32,
 }
 
 impl ApplyForward {
@@ -269,28 +269,66 @@ impl CodeBlock {
     }
 }
 
+fn stage_arguments(context: &mut Context) -> Option<u32> {
+    if context.observes_interpreter_instructions()
+        || context.requires_execution_checkpoints()
+        || context.check_runtime_limits().is_err()
+    {
+        return None;
+    }
+
+    let plan = context
+        .vm
+        .frame()
+        .code_block()
+        .bytecode
+        .apply_forwarding()?;
+    let operands = plan.operands(context)?;
+    let call_pc = plan.call_pc;
+    context.vm.stack.stack.extend(operands);
+    context.vm.stack.push(JsValue::undefined());
+    context.vm.forward_apply_arguments = true;
+    Some(call_pc)
+}
+
 pub(super) unsafe fn enter(
     context: &mut Context,
     pc: u32,
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if !context.collects_jit_feedback()
-        && !context.requires_execution_checkpoints()
-        && context.check_runtime_limits().is_ok()
-    {
-        let plan = context.vm.frame().code_block().bytecode.apply_forwarding();
-        if let Some(operands) = plan.operands(context) {
-            let call_pc = plan.call_pc;
-            context.vm.stack.stack.extend(operands);
-            context.vm.stack.push(JsValue::undefined());
-            context.vm.forward_apply_arguments = true;
-            let completed = Opcode::dispatch_canonical(context, call_pc, completion);
-            context.vm.forward_apply_arguments = false;
-            return completed;
-        }
+    if let Some(call_pc) = stage_arguments(context) {
+        let completed = Opcode::dispatch_canonical(context, call_pc, completion);
+        context.vm.forward_apply_arguments = false;
+        return completed;
     }
     Opcode::dispatch_canonical(context, pc, completion)
+}
+
+#[cfg(feature = "jit")]
+pub(crate) extern "C" fn enter_native(
+    context: *mut Context,
+    _: u32,
+    register_slot: *mut *mut JsValue,
+) -> u64 {
+    // SAFETY: the unmetered boxed entry supplies an exclusively borrowed VM
+    // and its live register slot. The staged operands belong to this frame.
+    unsafe {
+        let Some(call_pc) = stage_arguments(&mut *context) else {
+            return 0;
+        };
+        #[cfg(test)]
+        {
+            (*context).vm.boxed_forwarded_apply_calls += 1;
+        }
+        let status = super::JIT_BASELINE_UNMETERED_OPS[Opcode::Call as usize](
+            context,
+            call_pc,
+            register_slot,
+        );
+        (*context).vm.forward_apply_arguments = false;
+        status
+    }
 }
 
 #[cfg(test)]

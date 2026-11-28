@@ -183,6 +183,11 @@ pub struct Vm {
     pub(crate) boxed_reused_argument_frames: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
     pub(crate) boxed_prepared_forward_calls: u64,
+    #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+    pub(crate) boxed_forwarded_apply_calls: u64,
+
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) boxed_instanceof_hits: u64,
 
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) prepared_forward_calls: u64,
@@ -701,6 +706,10 @@ impl Vm {
             boxed_reused_argument_frames: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
             boxed_prepared_forward_calls: 0,
+            #[cfg(all(test, feature = "jit", not(feature = "trace")))]
+            boxed_forwarded_apply_calls: 0,
+            #[cfg(all(test, feature = "jit"))]
+            boxed_instanceof_hits: 0,
             #[cfg(all(test, not(feature = "trace")))]
             prepared_forward_calls: 0,
             #[cfg(not(feature = "trace"))]
