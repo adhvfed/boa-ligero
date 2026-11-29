@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 
+use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use boa_string::JsString;
 
@@ -339,10 +340,22 @@ pub(crate) fn native_function_call(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    let args = context
-        .vm
-        .stack
-        .calling_convention_pop_arguments(argument_count);
+    let inline_args: ArrayVec<_, 4>;
+    let heap_args;
+    let args: &[_] = if argument_count <= 4 {
+        inline_args = context
+            .vm
+            .stack
+            .calling_convention_drain_arguments(argument_count)
+            .collect();
+        &inline_args
+    } else {
+        heap_args = context
+            .vm
+            .stack
+            .calling_convention_pop_arguments(argument_count);
+        &heap_args
+    };
     let _func = context.vm.stack.pop();
     let this = context.vm.stack.pop();
 
@@ -381,9 +394,9 @@ pub(crate) fn native_function_call(
     let previous_caller = context.vm.native_caller_realm.replace(realm.clone());
 
     let result = if constructor.is_some() {
-        function.call(&JsValue::undefined(), &args, context)
+        function.call(&JsValue::undefined(), args, context)
     } else {
-        function.call(&this, &args, context)
+        function.call(&this, args, context)
     }
     .map_err(|err| err.inject_realm(context.realm().clone()));
 

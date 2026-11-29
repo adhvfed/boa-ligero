@@ -440,6 +440,15 @@ impl Stack {
         self.stack.split_off(index)
     }
 
+    /// Move the function arguments out of the VM stack without allocating.
+    pub(crate) fn calling_convention_drain_arguments(
+        &mut self,
+        argument_count: usize,
+    ) -> impl Iterator<Item = JsValue> + '_ {
+        let index = self.stack.len() - argument_count;
+        self.stack.drain(index..)
+    }
+
     /// Push the function arguments according to the calling convention.
     /// This will push the given values onto the stack.
     pub(crate) fn calling_convention_push_arguments(&mut self, values: &[JsValue]) {
