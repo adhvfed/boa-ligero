@@ -388,3 +388,20 @@ expansion budget and can still call already compiled lean callees.
 Local loops carry an SSA iteration counter that the exit helper
 restores. An exit at an unresolved call can supply another ordinary
 target to the next version within the two-version limit.
+
+## Loops result
+
+At `58435d167`, the boxed baseline can enter a numeric kernel at a hot
+loop header. The kernel keeps values unboxed across branches and inner
+loops. It can write only existing elements of numeric arrays. Failed
+checks restore the live registers and resume at the pending bytecode.
+
+Crypto and Navier-Stokes use 0.61 and 0.044 times V8 jitless's instruction
+count. Raytrace still uses 3.63 times V8 jitless's count. Its profile over
+200 iterations recorded zero kernel entries, about 51,000 constructor
+boundaries and about 56,000 materialized calls per iteration. That points
+to reducing call and constructor costs for object-heavy workloads.
+
+The kernels run only when the loop iteration limit and execution
+checkpoints are disabled. Ligero's author scripts keep both active.
+The standalone JIT results measure throughput with those limits disabled.

@@ -149,32 +149,34 @@ any stage. Its target is regexp at or above the V8-without-JIT score.
 
 ## Progress
 
-Millions of instructions per iteration (`--instructions`), Boa `1d49c9b89`.
-`boa-jit` is the default JIT, with the optimizing tier on:
+Millions of instructions per iteration (`--instructions`), Boa `58435d167`.
+`boa-jit` is the default JIT with the optimizing tier on.
 
 | benchmark | boa | boa-jit | v8-jitless | v8 |
 |---|---:|---:|---:|---:|
-| crypto | 3,247 | 2,767 | 1,383 | 48 |
-| deltablue | 226 | 199 | 55 | 3.6 |
-| earley-boyer | 3,035 | 2,860 | 612 | 59 |
-| navier-stokes | 1,477 | 1,176 | 1,245 | 43 |
-| raytrace | 809 | 794 | 215 | 20 |
-| regexp | 492 | 474 | 335 | 110 |
-| richards | 118 | 24.3 | 30.5 | 2.9 |
-| splay | 61 | 59 | 15 | 1.8 |
+| crypto | 1,717.4 | 848.3 | 1,384.2 | 48.1 |
+| deltablue | 225.2 | 201.0 | 54.9 | 2.6 |
+| earley-boyer | 3,025.2 | 2,856.7 | 613.3 | 64.4 |
+| navier-stokes | 1,475.9 | 54.4 | 1,245.6 | 42.4 |
+| raytrace | 794.0 | 782.0 | 215.7 | 20.2 |
+| regexp | 487.8 | 470.5 | 336.3 | 110.3 |
+| richards | 118.0 | 24.3 | 30.7 | 3.2 |
+| splay | 60.8 | 58.9 | 15.0 | 1.2 |
 
-Geometric means, as how many times the work of the second engine:
+Each ratio is the geometric mean of the instruction counts relative to the second engine.
 
-| ratio | start | `40455c9f` | `783d66b49` | `1d49c9b89` |
-|---|---:|---:|---:|---:|
-| boa / v8-jitless | 8.1 | 4.38 | 3.55 | 2.89 |
-| boa-jit / v8-jitless | 8.5 | 4.05 | 3.34 | 2.18 |
-| boa-jit / boa | 1.04 | 0.93 | 0.94 | 0.76 |
-| boa-jit / v8 | 161 | 51 | 51 | 26 |
+| ratio | start | `40455c9f` | `783d66b49` | `1d49c9b89` | `58435d167` |
+|---|---:|---:|---:|---:|---:|
+| boa / v8-jitless | 8.1 | 4.38 | 3.55 | 2.89 | 2.66 |
+| boa-jit / v8-jitless | 8.5 | 4.05 | 3.34 | 2.18 | 1.28 |
+| boa-jit / boa | 1.04 | 0.93 | 0.94 | 0.76 | 0.48 |
+| boa-jit / v8 | 161 | 51 | 51 | 26 | 16.2 |
 
-Without the optimizing tier (`BOA_JIT_OPTIMIZING=0`), Richards takes 112M
-instructions and DeltaBlue 232M. Richards with the tier is the first
-benchmark below V8's interpreter.
+Against the preceding `5fd8ccea7` build, Crypto uses 47% fewer interpreter
+instructions and 69% fewer JIT instructions. Navier-Stokes uses 95% fewer
+JIT instructions. Each other benchmark changes by less than 1% in both
+Boa modes. Across the seven benchmarks besides RegExp, the interpreter
+uses 2.90 times the instructions of V8 jitless.
 
 V8's own counts move between runs by up to a factor of two on the small
 benchmarks (richards, splay), so the `boa-jit / v8` ratio is the least
@@ -206,6 +208,10 @@ What made the difference:
   place, and native control flow around them. Compiles are budgeted in
   generated IR instructions, so which functions compile does not depend on
   machine load.
+- **Numeric loops**: on-stack entry runs loops over bounded dense arrays
+  with unboxed values. Contiguous storage for arrays with small gaps and
+  integer results from integral `Math` operations also speed up Crypto
+  with the JIT off.
 - **Compiler**: fewer `Move`s, by reusing local operands for computed reads
   and writing `var` initializers straight into their locals (navier-stokes
   -22%). Binary operators snapshot a register operand when the right side
