@@ -405,3 +405,15 @@ to reducing call and constructor costs for object-heavy workloads.
 The kernels run only when the loop iteration limit and execution
 checkpoints are disabled. Ligero's author scripts keep both active.
 The standalone JIT results measure throughput with those limits disabled.
+
+## Calls and initializers result
+
+At `e7938232c`, short native argument lists stay on the stack, forwarded
+receiver methods resolve directly, guarded forwarded initializers stage
+their own data-property additions before committing, and compiler-planned
+call operands and result delivery run in both unmetered and metered modes.
+Raytrace drops from 3.63 to 2.90 times V8 jitless's count in the JIT
+(782.0M to 624.9M) and from 794.0M to 654.0M in the interpreter; Earley-Boyer
+drops 9.8% in the interpreter (3,025.2M to 2,728.2M) and 3.4% in the JIT.
+In Ligero's metered execution mode (instruction budget + deadline), the
+eight-benchmark geomean drops 14.2% against `1d49c9b89`.
