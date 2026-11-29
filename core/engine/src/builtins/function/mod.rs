@@ -1311,8 +1311,15 @@ fn function_construct(
             .patch_last_native(native_source_info);
     }
 
-    context.vm.push_frame(frame);
-    context.vm.set_return_value(JsValue::undefined());
+    if frame.code_block().argument_prologue_end != 0
+        && !cfg!(feature = "trace")
+        && !context.collects_jit_feedback()
+        && !context.requires_execution_checkpoints()
+    {
+        context.vm.push_frame_reusing_arguments(frame);
+    } else {
+        context.vm.push_frame(frame);
+    }
 
     let mut last_env = 0;
 
