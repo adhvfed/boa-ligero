@@ -33,9 +33,20 @@ enum Value {
 }
 
 #[derive(Clone, Debug)]
+enum Operands {
+    ReceiverMethod {
+        target: usize,
+        apply: usize,
+    },
+    Planned {
+        values: Box<[Value]>,
+        operands: [usize; 3],
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct ApplyForward {
-    values: Box<[Value]>,
-    operands: [usize; 3],
+    operands: Operands,
     pub(super) call_pc: u32,
 }
 
@@ -115,9 +126,30 @@ impl ApplyForward {
                     {
                         return None;
                     }
+                    // A receiver method needs only these two ordered property reads.
+                    let operands = if let Value::Property(source, target_ic) = values[target]
+                        && matches!(values[source], Value::Receiver)
+                        && matches!(values[receiver], Value::Receiver)
+                        && values.iter().enumerate().all(|(index, value)| {
+                            index == target
+                                || index == method
+                                || matches!(
+                                    value,
+                                    Value::Receiver | Value::Arguments | Value::Undefined
+                                )
+                        }) {
+                        Operands::ReceiverMethod {
+                            target: target_ic,
+                            apply: ic,
+                        }
+                    } else {
+                        Operands::Planned {
+                            values: values.into_boxed_slice(),
+                            operands: [target, method, receiver],
+                        }
+                    };
                     return Some(Self {
-                        values: values.into_boxed_slice(),
-                        operands: [target, method, receiver],
+                        operands,
                         call_pc: pc as u32,
                     });
                 }
@@ -155,12 +187,38 @@ impl ApplyForward {
         None
     }
 
+    fn receiver(context: &Context) -> Option<Local<'_>> {
+        let frame = context.vm.frame();
+        let receiver = &context.vm.stack.stack[frame.this_index()];
+        if receiver.is_object() || frame.code_block().strict() {
+            Some(Local::Borrowed(receiver))
+        } else if receiver.is_null_or_undefined() {
+            Some(Local::Owned(frame.realm.global_this().clone().into()))
+        } else {
+            None
+        }
+    }
+
     fn operands(&self, context: &Context) -> Option<[JsValue; 3]> {
         let frame = context.vm.frame();
         let code = frame.code_block();
         let undefined = JsValue::undefined();
+        let (plan, operands) = match &self.operands {
+            Operands::ReceiverMethod { target, apply } => {
+                let receiver = Self::receiver(context)?;
+                let receiver = receiver.value(&undefined);
+                let object = receiver.as_object_borrowed()?;
+                let target = read_named_data(&object, &code.ic[*target])?;
+                let target_object = target.as_object_borrowed()?;
+                let method = read_named_data(&target_object, &code.ic[*apply])?;
+                let method_object = method.as_object_borrowed()?;
+                return BuiltInFunctionObject::is_apply(&method_object)
+                    .then(|| [target, method, receiver.clone()]);
+            }
+            Operands::Planned { values, operands } => (values, operands),
+        };
         let mut values = ArrayVec::<Local<'_>, VALUE_LIMIT>::new();
-        for &value in &self.values {
+        for &value in plan {
             values.push(match value {
                 Value::Undefined | Value::Arguments => Local::Undefined,
                 Value::Null => Local::Owned(JsValue::null()),
@@ -169,16 +227,7 @@ impl ApplyForward {
                     Constant::BigInt(value) => value.clone().into(),
                     _ => return None,
                 }),
-                Value::Receiver => {
-                    let receiver = &context.vm.stack.stack[frame.this_index()];
-                    if receiver.is_object() || code.strict() {
-                        Local::Borrowed(receiver)
-                    } else if receiver.is_null_or_undefined() {
-                        Local::Owned(frame.realm.global_this().clone().into())
-                    } else {
-                        return None;
-                    }
-                }
+                Value::Receiver => Self::receiver(context)?,
                 Value::Argument(index) => context
                     .vm
                     .stack
@@ -196,16 +245,11 @@ impl ApplyForward {
                 }
             });
         }
-        let method = values[self.operands[1]]
-            .value(&undefined)
-            .as_object_borrowed()?;
+        let method = values[operands[1]].value(&undefined).as_object_borrowed()?;
         if !BuiltInFunctionObject::is_apply(&method) {
             return None;
         }
-        Some(
-            self.operands
-                .map(|index| values[index].value(&undefined).clone()),
-        )
+        Some(operands.map(|index| values[index].value(&undefined).clone()))
     }
 }
 
