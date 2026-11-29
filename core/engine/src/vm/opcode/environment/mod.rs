@@ -5,7 +5,7 @@ use crate::{
     environments::Environment,
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
-    vm::{BindingReference, CallFrameFlags, opcode::Operation},
+    vm::{BindingReference, CallFrame, CallFrameFlags, opcode::Operation},
 };
 use boa_ast::scope::BindingLocatorScope;
 
@@ -58,6 +58,32 @@ impl Operation for GetFunctionObject {
 pub(crate) struct This;
 
 impl This {
+    /// Find the receiver if it needs no conversion or environment lookup.
+    ///
+    /// # Safety
+    /// `stack` must be the start of the value stack that holds `frame`.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn try_read(
+        frame: &CallFrame,
+        stack: *const JsValue,
+    ) -> Option<*const JsValue> {
+        // SAFETY: The caller guarantees that the frame's slots are live.
+        let receiver = unsafe { stack.add(frame.this_index()) };
+        if !frame.has_this_value_cached() {
+            let code = frame.code_block();
+            // SAFETY: As above.
+            let is_object = unsafe { (*receiver).is_object() };
+            if code.has_function_scope()
+                || code.this_mode == ThisMode::Lexical
+                || (!code.strict() && !is_object)
+            {
+                return None;
+            }
+        }
+        Some(receiver)
+    }
+
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn try_load(dst: RegisterOperand, context: &mut Context) -> bool {

@@ -60,6 +60,22 @@ pub(super) const HANDLERS: [(Opcode, super::InterpreterHandler); 6] = [
     ),
 ];
 
+/// Whether this interpreter opcode calls or constructs with prepared operands.
+#[inline]
+pub(super) const fn calls(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Call
+            | Opcode::New
+            | CALL_TO_REGISTER
+            | CALL_AND_DISCARD
+            | CALL_TO_ACCUMULATOR
+            | NEW_TO_REGISTER
+            | NEW_AND_DISCARD
+            | NEW_TO_ACCUMULATOR
+    )
+}
+
 /// Interpret a planned call. A `PLACE` of zero stands for the register operand
 /// of the following `PopIntoRegister` instruction.
 unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(

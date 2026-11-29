@@ -37,6 +37,9 @@ mod apply_forward;
 pub(crate) use apply_forward::enter_native as enter_forwarded_apply;
 
 #[cfg(not(feature = "trace"))]
+mod call_operands;
+
+#[cfg(not(feature = "trace"))]
 mod planned_calls;
 #[cfg(not(feature = "trace"))]
 pub(crate) use planned_calls::ResultCollector;
@@ -172,6 +175,9 @@ pub(crate) struct BytecodeEmitter {
     bytes: Vec<u8>,
     #[cfg(not(feature = "trace"))]
     transfers: ThinVec<(usize, Opcode)>,
+    /// The offset of the latest instruction.
+    #[cfg(not(feature = "trace"))]
+    latest_instruction: usize,
     /// The offset of the latest `Call` or `New` instruction.
     #[cfg(not(feature = "trace"))]
     latest_call: Option<usize>,
@@ -184,6 +190,8 @@ impl BytecodeEmitter {
             bytes: Vec::new(),
             #[cfg(not(feature = "trace"))]
             transfers: ThinVec::new(),
+            #[cfg(not(feature = "trace"))]
+            latest_instruction: 0,
             #[cfg(not(feature = "trace"))]
             latest_call: None,
         }
@@ -222,8 +230,17 @@ impl BytecodeEmitter {
     /// Transfer a temporary to the stack at its final use.
     pub(crate) fn emit_take_register_to_stack(&mut self, src: RegisterOperand) {
         #[cfg(not(feature = "trace"))]
-        self.transfers
-            .push((self.bytes.len(), transfers::TAKE_TO_STACK));
+        {
+            let producer = self.latest_instruction;
+            if let Some(&opcode) = self.bytes.get(producer)
+                && let Some(marker) = call_operands::marker(Opcode::decode(opcode))
+                && read::<u32>(&self.bytes, producer + 1).0 == u32::from(src)
+            {
+                self.transfers.push((producer, marker));
+            }
+            self.transfers
+                .push((self.bytes.len(), transfers::TAKE_TO_STACK));
+        }
         self.emit_push_from_register(src);
     }
 
@@ -722,6 +739,10 @@ macro_rules! generate_opcodes {
                 pastey::paste! {
                     #[allow(unused)]
                     pub(crate) fn [<emit_ $Variant:snake>](&mut self $( $(, $FieldName: $FieldType)* )? ) {
+                        #[cfg(not(feature = "trace"))]
+                        {
+                            self.latest_instruction = self.bytes.len();
+                        }
                         encode_instruction(
                             Opcode::$Variant,
                             ($($($FieldName),*)?),
@@ -755,7 +776,11 @@ macro_rules! generate_opcodes {
             ];
             handlers[register_blocks::MARKER as usize] = register_blocks::enter;
             handlers[Opcode::Call as usize] = call::interpret_method_call;
-            handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;
+            let mut index = 0;
+            while index < call_operands::OPCODES.len() {
+                handlers[call_operands::OPCODES[index] as usize] = call_operands::evaluate;
+                index += 1;
+            }
             handlers[transfers::TAKE_TO_ACCUMULATOR as usize] = transfers::take_register::<false>;
             handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
             let mut index = 0;

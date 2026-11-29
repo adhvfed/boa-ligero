@@ -7,7 +7,7 @@ use crate::{
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
     vm::{
-        BindingReference,
+        BindingReference, CallFrame,
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -120,13 +120,13 @@ impl GetNameGlobal {
         {
             return None;
         }
-        Self::read_cached_global(ic_index, context)
+        Self::read_cached_global(context.vm.frame(), ic_index)
     }
 
     #[inline(always)]
-    fn read_cached_global(ic_index: IndexOperand, context: &Context) -> Option<JsValue> {
-        let object = context.realm().global_object();
-        let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
+    pub(crate) fn read_cached_global(frame: &CallFrame, ic_index: IndexOperand) -> Option<JsValue> {
+        let object = frame.realm.global_object();
+        let ic = &frame.code_block().ic[usize::from(ic_index)];
         if !object.uses_ordinary_property_reads() {
             return None;
         }
@@ -140,7 +140,7 @@ impl GetNameGlobal {
         ic_index: IndexOperand,
         context: &mut Context,
     ) -> JsResult<()> {
-        if let Some(value) = Self::read_cached_global(ic_index, context) {
+        if let Some(value) = Self::read_cached_global(context.vm.frame(), ic_index) {
             context.vm.set_register(dst.into(), value);
             return Ok(());
         }

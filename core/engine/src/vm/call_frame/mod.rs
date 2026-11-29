@@ -251,6 +251,14 @@ impl CallFrame {
         self
     }
 
+    /// Whether compiled binding locators are valid without a runtime lookup.
+    #[inline]
+    pub(crate) fn binding_locators_stable(&self) -> bool {
+        self.environments
+            .current_declarative_ref(self.realm.environment())
+            .is_some_and(|env| !env.with() && !env.poisoned())
+    }
+
     /// The resources of this frame's lexical scopes.
     pub(crate) fn disposable_resources(&mut self) -> &mut DisposableResourceStack {
         self.disposable_resources.get_or_insert_default()
