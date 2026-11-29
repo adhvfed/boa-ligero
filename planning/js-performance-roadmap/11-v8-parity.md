@@ -149,27 +149,32 @@ any stage. Its target is regexp at or above the V8-without-JIT score.
 
 ## Progress
 
-Millions of instructions per iteration (`--instructions`), Boa `783d66b49`:
+Millions of instructions per iteration (`--instructions`), Boa `1d49c9b89`.
+`boa-jit` is the default JIT, with the optimizing tier on:
 
 | benchmark | boa | boa-jit | v8-jitless | v8 |
 |---|---:|---:|---:|---:|
-| crypto | 4,285 | 3,108 | 1,383 | 47 |
-| deltablue | 275 | 290 | 55 | 4.0 |
-| earley-boyer | 4,364 | 4,441 | 614 | 56 |
-| navier-stokes | 1,990 | 1,679 | 1,246 | 43 |
-| raytrace | 1,145 | 1,159 | 215 | 20 |
-| regexp | 501 | 511 | 336 | 112 |
-| richards | 130 | 120 | 30 | 0.5 |
-| splay | 63 | 62 | 15 | 1.4 |
+| crypto | 3,247 | 2,767 | 1,383 | 48 |
+| deltablue | 226 | 199 | 55 | 3.6 |
+| earley-boyer | 3,035 | 2,860 | 612 | 59 |
+| navier-stokes | 1,477 | 1,176 | 1,245 | 43 |
+| raytrace | 809 | 794 | 215 | 20 |
+| regexp | 492 | 474 | 335 | 110 |
+| richards | 118 | 24.3 | 30.5 | 2.9 |
+| splay | 61 | 59 | 15 | 1.8 |
 
 Geometric means, as how many times the work of the second engine:
 
-| ratio | start | `40455c9f` | `783d66b49` |
-|---|---:|---:|---:|
-| boa / v8-jitless | 8.1 | 4.38 | 3.55 |
-| boa-jit / v8-jitless | 8.5 | 4.05 | 3.34 |
-| boa-jit / boa | 1.04 | 0.93 | 0.94 |
-| boa-jit / v8 | 150 | 51 | 51 |
+| ratio | start | `40455c9f` | `783d66b49` | `1d49c9b89` |
+|---|---:|---:|---:|---:|
+| boa / v8-jitless | 8.1 | 4.38 | 3.55 | 2.89 |
+| boa-jit / v8-jitless | 8.5 | 4.05 | 3.34 | 2.18 |
+| boa-jit / boa | 1.04 | 0.93 | 0.94 | 0.76 |
+| boa-jit / v8 | 161 | 51 | 51 | 26 |
+
+Without the optimizing tier (`BOA_JIT_OPTIMIZING=0`), Richards takes 112M
+instructions and DeltaBlue 232M. Richards with the tier is the first
+benchmark below V8's interpreter.
 
 V8's own counts move between runs by up to a factor of two on the small
 benchmarks (richards, splay), so the `boa-jit / v8` ratio is the least
