@@ -15,7 +15,7 @@ pub(crate) struct CreateDisposableResourceScope;
 impl CreateDisposableResourceScope {
     #[inline(always)]
     pub(crate) fn operation((): (), context: &mut Context) {
-        context.vm.frame_mut().disposable_resources.begin_scope();
+        context.vm.frame_mut().disposable_resources().begin_scope();
     }
 }
 
@@ -36,7 +36,7 @@ impl AddDisposableResource {
         let Some(resource) = DisposableResource::sync(value, context)? else {
             return Ok(());
         };
-        context.vm.frame_mut().disposable_resources.push(resource);
+        context.vm.frame_mut().disposable_resources().push(resource);
         Ok(())
     }
 }
@@ -50,7 +50,7 @@ impl AddAsyncDisposableResource {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let resource = DisposableResource::asynchronous(value, context)?;
-        context.vm.frame_mut().disposable_resources.push(resource);
+        context.vm.frame_mut().disposable_resources().push(resource);
         Ok(())
     }
 }
@@ -82,7 +82,7 @@ impl DisposeResources {
             .get_register(has_error.into())
             .to_boolean()
             .then(|| JsError::from_opaque(context.vm.get_register(error.into()).clone()));
-        let resources = context.vm.frame_mut().disposable_resources.take_scope();
+        let resources = context.vm.frame_mut().disposable_resources().take_scope();
 
         for resource in resources.into_iter().rev() {
             if let Err(error) = resource.invoke(context) {
@@ -117,7 +117,7 @@ impl DisposeResourcesAsync {
             .get_register(has_error.into())
             .to_boolean()
             .then(|| JsError::from_opaque(context.vm.get_register(error.into()).clone()));
-        let resources = context.vm.frame_mut().disposable_resources.take_scope();
+        let resources = context.vm.frame_mut().disposable_resources().take_scope();
 
         match begin_async_disposal(resources, completion, context)? {
             AsyncDisposal::Complete => {

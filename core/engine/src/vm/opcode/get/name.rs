@@ -208,9 +208,7 @@ impl GetNameGlobalAndLocator {
             GetNameGlobal::get_global(dst, ic_index.into(), context)?;
             context
                 .vm
-                .frame_mut()
-                .binding_stack
-                .push(BindingReference::Global { ic_index });
+                .push_binding_reference(BindingReference::Global { ic_index });
             return Ok(());
         }
 
@@ -223,9 +221,7 @@ impl GetNameGlobalAndLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         context.vm.set_register(dst.into(), result);
         Ok(())
     }
@@ -253,9 +249,7 @@ impl GetLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
 
         Ok(())
     }
@@ -280,9 +274,7 @@ impl GetLocatorGlobal {
         {
             context
                 .vm
-                .frame_mut()
-                .binding_stack
-                .push(BindingReference::Global { ic_index });
+                .push_binding_reference(BindingReference::Global { ic_index });
             return Ok(());
         }
 
@@ -290,9 +282,7 @@ impl GetLocatorGlobal {
         context.find_runtime_binding(&mut binding_locator)?;
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         Ok(())
     }
 }
@@ -333,9 +323,7 @@ impl GetNameAndLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         context.vm.set_register(value.into(), result);
         Ok(())
     }

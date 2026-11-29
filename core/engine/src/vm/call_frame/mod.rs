@@ -130,7 +130,7 @@ pub struct CallFrame {
     pub(crate) binding_stack: ThinVec<BindingReference>,
 
     /// Lexically scoped resources owned by this invocation.
-    pub(crate) disposable_resources: DisposableResourceStack,
+    pub(crate) disposable_resources: Option<Box<DisposableResourceStack>>,
 
     /// How many iterations a loop has done.
     pub(crate) loop_iteration_count: u64,
@@ -222,7 +222,7 @@ impl CallFrame {
             result_place: ResultPlace::STACK,
             iterators: ThinVec::new(),
             binding_stack: ThinVec::new(),
-            disposable_resources: DisposableResourceStack::default(),
+            disposable_resources: None,
             code_block,
             loop_iteration_count: 0,
             pure_loop_guard_misses: 0,
@@ -249,6 +249,11 @@ impl CallFrame {
     pub(crate) fn with_flags(mut self, flags: CallFrameFlags) -> Self {
         self.flags = flags;
         self
+    }
+
+    /// The resources of this frame's lexical scopes.
+    pub(crate) fn disposable_resources(&mut self) -> &mut DisposableResourceStack {
+        self.disposable_resources.get_or_insert_default()
     }
 
     /// Returns the index of `this` in the stack.

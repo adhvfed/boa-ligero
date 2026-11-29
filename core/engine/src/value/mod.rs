@@ -237,6 +237,18 @@ impl JsValue {
         *self = value;
     }
 
+    /// Releases this value. A value without a heap reference needs no drop glue.
+    #[inline]
+    pub(crate) fn release(self) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if !self.0.has_pointer() {
+            std::mem::forget(self);
+            return;
+        }
+
+        drop(self);
+    }
+
     /// Creates a new `undefined` value.
     ///
     /// # Examples

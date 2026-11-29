@@ -18,6 +18,7 @@ use crate::{
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
+use thin_vec::ThinVec;
 
 #[cfg(feature = "trace")]
 use crate::sys::time::Instant as TraceInstant;
@@ -105,6 +106,10 @@ pub struct Vm {
     pub(crate) stack: Stack,
 
     pub(crate) return_value: JsValue,
+
+    /// The empty binding stack of an earlier frame. The next frame that
+    /// assigns a binding by reference uses its allocation.
+    spare_binding_stack: ThinVec<BindingReference>,
 
     /// When an error is thrown, the pending exception is set.
     ///
@@ -291,6 +296,38 @@ impl Stack {
         self.stack.len()
     }
 
+    /// Release the values at and after `len`.
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        let end = self.stack.len();
+        if len >= end {
+            return;
+        }
+        // SAFETY: The values from `len` to `end` are initialized. The shorter
+        // length keeps the vector from dropping them again.
+        unsafe {
+            self.stack.set_len(len);
+            let values = self.stack.as_ptr();
+            for index in len..end {
+                values.add(index).read().release();
+            }
+        }
+    }
+
+    /// Append `undefined` values until the stack has `len` values.
+    #[inline]
+    fn extend_to(&mut self, len: usize) {
+        let start = self.stack.len();
+        self.stack.reserve(len.saturating_sub(start));
+        let values = self.stack.as_mut_ptr();
+        for index in start..len {
+            // SAFETY: The reservation above covers every index up to `len`.
+            unsafe { values.add(index).write(JsValue::undefined()) };
+        }
+        // SAFETY: Every value up to `len` is initialized.
+        unsafe { self.stack.set_len(len.max(start)) };
+    }
+
     /// Push the registers of a new frame after its arguments.
     fn push_registers(&mut self, frame: &mut CallFrame) {
         let current_stack_length = self.stack.len() as u32;
@@ -298,23 +335,21 @@ impl Stack {
 
         let register_count = frame.code_block.register_count as usize;
         frame.rp = current_stack_length;
-        self.stack
-            .resize_with(frame.rp as usize + register_count, JsValue::undefined);
+        self.extend_to(frame.rp as usize + register_count);
     }
 
     /// Turn a new frame's incoming argument slots into its parameter registers.
     fn reuse_arguments(&mut self, frame: &mut CallFrame) {
-        let stack = &mut self.stack;
         let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
-        let start = stack.len() - frame.argument_count as usize - header_size;
+        let start = self.stack.len() - frame.argument_count as usize - header_size;
         let register_count = frame.code_block.register_count as usize;
         let parameter_count = frame.code_block.parameter_length as usize;
 
         // These frames have no arguments object or rest parameter. The compiler
         // places the parameter registers immediately after the two header slots.
-        stack.truncate(start + header_size + parameter_count);
-        stack.resize_with(start + register_count + header_size, JsValue::undefined);
-        let (registers, header) = stack[start..].split_at_mut(register_count);
+        self.truncate(start + header_size + parameter_count);
+        self.extend_to(start + register_count + header_size);
+        let (registers, header) = self.stack[start..].split_at_mut(register_count);
         registers[..header_size].swap_with_slice(header);
 
         frame.fp = start as u32;
@@ -526,7 +561,7 @@ impl Stack {
         result: JsValue,
     ) {
         let record_start = self.stack.len() - argument_count - 2;
-        self.stack.truncate(record_start);
+        self.truncate(record_start);
         self.stack.push(result);
     }
 
@@ -705,6 +740,7 @@ impl Vm {
             current_frame_ptr,
             stack: Stack::new(1024),
             return_value: JsValue::undefined(),
+            spare_binding_stack: ThinVec::new(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
@@ -1078,11 +1114,29 @@ impl Vm {
         popped
     }
 
+    /// Save the reference of a binding that the current frame assigns later.
+    #[inline]
+    pub(crate) fn push_binding_reference(&mut self, binding: BindingReference) {
+        // SAFETY: The same invariant as `frame_mut`. The frame is not part of
+        // the spare stack.
+        let frame = unsafe { self.current_frame_ptr.as_mut() };
+        if frame.binding_stack.capacity() == 0 {
+            frame.binding_stack = std::mem::take(&mut self.spare_binding_stack);
+        }
+        frame.binding_stack.push(binding);
+    }
+
     /// Drop the current frame in place after an ordinary return.
     fn discard_frame(&mut self) {
         let caller_depth = self.frames.len() - 1;
         assert!(caller_depth > 0, "cannot discard the dummy frame");
         self.shadow_stack.pop();
+        let frame = self.frame_mut();
+        if frame.binding_stack.capacity() != 0 {
+            let mut bindings = std::mem::take(&mut frame.binding_stack);
+            bindings.clear();
+            self.spare_binding_stack = bindings;
+        }
         self.frames.truncate(caller_depth);
         self.current_frame_ptr =
             std::ptr::NonNull::from(self.frames.last_mut().expect("caller frame must exist"));
@@ -1605,15 +1659,15 @@ impl Context {
             return ControlFlow::Break(CompletionRecord::Return(result));
         }
         if result_place != ResultPlace::STACK {
-            self.vm.stack.stack.truncate(frame_pointer);
+            self.vm.stack.truncate(frame_pointer);
             self.vm.discard_frame();
             self.vm.deliver_result(result_place, result);
             return ControlFlow::Continue(());
         }
 
-        // The return value takes the place of the callee's receiver.
-        self.vm.stack.stack.truncate(frame_pointer + 1);
-        self.vm.stack.stack[frame_pointer] = result;
+        // The return value takes the place of the callee's frame.
+        self.vm.stack.truncate(frame_pointer);
+        self.vm.stack.push(result);
         self.vm.discard_frame();
         ControlFlow::Continue(())
     }
