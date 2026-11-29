@@ -6,7 +6,10 @@
 
 use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
-    builtins::promise::{PromiseCapability, ResolvingFunctions},
+    builtins::{
+        function::OrdinaryFunction,
+        promise::{PromiseCapability, ResolvingFunctions},
+    },
     environments::EnvironmentStack,
     error::RuntimeLimitError,
     object::JsFunction,
@@ -259,6 +262,16 @@ pub struct Vm {
     pub(crate) emotion_hash_fast_calls: u64,
 }
 
+/// The start offset of a call and its place on the stack.
+#[derive(Clone, Copy, Debug)]
+struct FrameSlots {
+    pc: u32,
+    fp: u32,
+    rp: u32,
+    argument_count: u32,
+    this_offset: u32,
+}
+
 /// The stack holds the [`JsValue`]s for the calling convention and registers.
 ///
 /// The stack is persistent across frames.
@@ -328,35 +341,41 @@ impl Stack {
         unsafe { self.stack.set_len(len.max(start)) };
     }
 
-    /// Push the registers of a new frame after its arguments.
-    fn push_registers(&mut self, frame: &mut CallFrame) {
-        let current_stack_length = self.stack.len() as u32;
-        frame.fp = current_stack_length - frame.argument_count - CallFrame::FUNCTION_PROLOGUE;
-
-        let register_count = frame.code_block.register_count as usize;
-        frame.rp = current_stack_length;
-        self.extend_to(frame.rp as usize + register_count);
+    /// Push the registers of a call after its arguments.
+    #[inline]
+    fn push_registers(&mut self, code: &CodeBlock, argument_count: u32) -> FrameSlots {
+        let rp = self.stack.len() as u32;
+        self.extend_to((rp + code.register_count) as usize);
+        FrameSlots {
+            pc: 0,
+            fp: rp - argument_count - CallFrame::FUNCTION_PROLOGUE,
+            rp,
+            argument_count,
+            this_offset: 0,
+        }
     }
 
-    /// Turn a new frame's incoming argument slots into its parameter registers.
-    fn reuse_arguments(&mut self, frame: &mut CallFrame) {
+    /// Turn a call's incoming argument slots into its parameter registers.
+    #[inline]
+    fn reuse_arguments(&mut self, code: &CodeBlock, argument_count: u32) -> FrameSlots {
         let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
-        let start = self.stack.len() - frame.argument_count as usize - header_size;
-        let register_count = frame.code_block.register_count as usize;
-        let parameter_count = frame.code_block.parameter_length as usize;
+        let start = self.stack.len() - argument_count as usize - header_size;
+        let register_count = code.register_count as usize;
 
-        // These frames have no arguments object or rest parameter. The compiler
+        // These calls have no arguments object or rest parameter. The compiler
         // places the parameter registers immediately after the two header slots.
-        self.truncate(start + header_size + parameter_count);
+        self.truncate(start + header_size + code.parameter_length as usize);
         self.extend_to(start + register_count + header_size);
         let (registers, header) = self.stack[start..].split_at_mut(register_count);
         registers[..header_size].swap_with_slice(header);
 
-        frame.fp = start as u32;
-        frame.rp = frame.fp;
-        frame.argument_count = frame.argument_count.min(frame.code_block.parameter_length);
-        frame.this_offset = frame.code_block.register_count;
-        frame.pc = frame.code_block.argument_prologue_end;
+        FrameSlots {
+            pc: code.argument_prologue_end,
+            fp: start as u32,
+            rp: start as u32,
+            argument_count: argument_count.min(code.parameter_length),
+            this_offset: code.register_count,
+        }
     }
 
     /// Get a register value by index, relative to the given frame's `rp`.
@@ -1039,7 +1058,11 @@ impl Vm {
         //       since generator-like functions push the same call
         //       frame with pre-built stack and registers (fp and rp already set).
         if !frame.registers_already_pushed() {
-            self.stack.push_registers(&mut frame);
+            let slots = self
+                .stack
+                .push_registers(&frame.code_block, frame.argument_count);
+            frame.fp = slots.fp;
+            frame.rp = slots.rp;
         }
 
         self.install_frame(frame);
@@ -1047,43 +1070,95 @@ impl Vm {
 
     /// Use the incoming argument slots as the local parameter registers.
     pub(crate) fn push_frame_reusing_arguments(&mut self, mut frame: CallFrame) {
-        self.stack.reuse_arguments(&mut frame);
+        let slots = self
+            .stack
+            .reuse_arguments(&frame.code_block, frame.argument_count);
+        frame.pc = slots.pc;
+        frame.fp = slots.fp;
+        frame.rp = slots.rp;
+        frame.argument_count = slots.argument_count;
+        frame.this_offset = slots.this_offset;
         self.install_frame(frame);
     }
 
-    /// Push a frame for a call that [enters directly](CodeBlock::enters_directly).
+    /// Enter a call to code that [enters directly](CodeBlock::enters_directly).
     #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(crate) fn push_direct_frame(&mut self, mut frame: CallFrame) {
-        if frame.code_block.argument_prologue_end == 0 {
-            self.stack.push_registers(&mut frame);
+    pub(crate) fn push_direct_frame(&mut self, function: &OrdinaryFunction, argument_count: usize) {
+        let code = &function.code;
+        let argument_count = argument_count as u32;
+        let slots = if code.argument_prologue_end == 0 {
+            self.stack.push_registers(code, argument_count)
         } else {
-            self.stack.reuse_arguments(&mut frame);
-        }
-        self.install_frame(frame);
+            self.stack.reuse_arguments(code, argument_count)
+        };
+
+        self.start_frame(code);
+        let active_runnable = function
+            .script_or_module
+            .clone()
+            .or_else(|| self.frame().active_runnable.clone());
+        let environments = function.environments.clone();
+        let env_fp = environments.len() as u32;
+        self.add_frame(CallFrame {
+            pc: slots.pc,
+            fp: slots.fp,
+            rp: slots.rp,
+            argument_count: slots.argument_count,
+            this_offset: slots.this_offset,
+            env_fp,
+            ..CallFrame::new(
+                code.clone(),
+                active_runnable,
+                environments,
+                function.realm().clone(),
+            )
+        });
     }
 
     fn install_frame(&mut self, mut frame: CallFrame) {
-        // Each function call starts with an implicit `undefined` return value.
-        self.return_value = JsValue::undefined();
-
         // Keep carrying the last active runnable in case the current callframe
         // yields.
         if frame.active_runnable.is_none() {
             let current = self.frame();
             frame.active_runnable.clone_from(&current.active_runnable);
         }
+        self.start_frame(&frame.code_block);
+        self.add_frame(frame);
+    }
+
+    /// Record a call to `code` from the current frame.
+    #[inline]
+    fn start_frame(&mut self, code: &CodeBlock) {
+        // Each function call starts with an implicit `undefined` return value.
+        self.return_value.overwrite(JsValue::undefined());
 
         let current_pc = self.frame().pc;
         self.shadow_stack
-            .push_bytecode(current_pc, frame.code_block().source_info.clone());
+            .push_bytecode(current_pc, code.source_info.clone());
+    }
 
-        self.frames.push(frame);
-        // Re-derive `current_frame_ptr` after the push: pushing onto `frames`
-        // can reallocate and invalidate any prior pointer into the buffer.
-        // SAFETY: we just pushed, so `last_mut()` is `Some`.
-        self.current_frame_ptr =
-            std::ptr::NonNull::from(unsafe { self.frames.last_mut().unwrap_unchecked() });
+    /// Make `frame` the current frame.
+    #[allow(
+        clippy::inline_always,
+        reason = "builds the frame in its place in the frame stack"
+    )]
+    #[inline(always)]
+    fn add_frame(&mut self, frame: CallFrame) {
+        // Reserving first leaves no unwinding path that needs a copy of the frame.
+        let depth = self.frames.len();
+        if depth == self.frames.capacity() {
+            self.frames.reserve(1);
+        }
+        // The current frame pointer follows the storage, which the reservation
+        // can move.
+        // SAFETY: The capacity covers the new frame, which is initialized
+        // before the length includes it.
+        unsafe {
+            let slot = self.frames.as_mut_ptr().add(depth);
+            slot.write(frame);
+            self.frames.set_len(depth + 1);
+            self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot);
+        }
     }
 
     pub(crate) fn push_frame_with_stack(

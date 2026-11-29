@@ -8,7 +8,7 @@ use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
     builtins::{
         Math, Number, Promise, String,
-        function::{OrdinaryFunction, direct_call_frame, prepare_function_call},
+        function::{OrdinaryFunction, prepare_function_call},
         promise::PromiseCapability,
         regexp::RegExp,
     },
@@ -470,9 +470,8 @@ impl Call {
                     && function.code.enters_directly()
                     && context.allows_direct_entry()
                 {
-                    let frame = direct_call_frame(&function, argument_count);
-                    drop(function);
-                    context.vm.push_direct_frame(frame);
+                    // The callee stays in the header of the new frame.
+                    context.vm.push_direct_frame(&function, argument_count);
                     return Ok(false);
                 }
                 if let Some(invocation) =
