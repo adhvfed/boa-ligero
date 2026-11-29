@@ -1648,6 +1648,36 @@ impl Context {
         true
     }
 
+    /// Maximum additional canonical instructions that can run without crossing
+    /// the instruction budget or the next execution deadline check.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn fused_instruction_allowance(&self) -> u8 {
+        let mut limit = u8::MAX;
+        if self.execution_deadline.is_some() {
+            limit = limit.min(self.execution_deadline_check_countdown);
+        }
+        if let Some(remaining) = self.instruction_budget_remaining {
+            limit = limit.min(u8::try_from(remaining).unwrap_or(u8::MAX));
+        }
+        limit
+    }
+
+    /// Charge `count` additional canonical instructions proven to fit within
+    /// [`Self::fused_instruction_allowance`].
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn charge_fused_instructions(&mut self, count: u8) {
+        if let Some(remaining) = &mut self.instruction_budget_remaining {
+            debug_assert!(*remaining >= usize::from(count));
+            *remaining -= usize::from(count);
+        }
+        if self.execution_deadline.is_some() {
+            debug_assert!(self.execution_deadline_check_countdown >= count);
+            self.execution_deadline_check_countdown -= count;
+        }
+    }
+
     #[inline(always)]
     fn check_execution_deadline(&mut self) -> Result<(), crate::error::EngineError> {
         const CHECK_INTERVAL: u8 = 128;

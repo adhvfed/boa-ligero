@@ -122,6 +122,12 @@ fn dispatch_canonical(
     Opcode::dispatch_canonical(context, pc, completion)
 }
 
+enum LoopExit {
+    Canonical,
+    YieldToVm,
+    Done(Opcode),
+}
+
 /// Evaluate a run of call operands, and the call if it follows them.
 ///
 /// # Safety
@@ -133,9 +139,37 @@ pub(super) unsafe fn evaluate(
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if context.requires_execution_checkpoints() || context.observes_interpreter_instructions() {
+    if context.observes_interpreter_instructions() {
         return dispatch_canonical(context, pc, completion);
     }
+    if context.requires_execution_checkpoints() {
+        // SAFETY: forwarded from `evaluate`'s contract.
+        unsafe { evaluate_inner::<true>(context, pc, completion) }
+    } else {
+        // SAFETY: forwarded from `evaluate`'s contract.
+        unsafe { evaluate_inner::<false>(context, pc, completion) }
+    }
+}
+
+/// Inner operand-run evaluator specialized for unmetered and metered execution.
+///
+/// When `METERED` is true, every fused step checks and charges the exact number
+/// of canonical instructions it replaces, stopping before any instruction-budget
+/// or execution-deadline checkpoint.
+///
+/// # Safety
+/// Same as [`evaluate`].
+unsafe fn evaluate_inner<const METERED: bool>(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    // The VM loop already charged 1 instruction for the opcode at `pc`.
+    let extra_allowance = if METERED {
+        context.fused_instruction_allowance()
+    } else {
+        u8::MAX
+    };
     let length = context.vm.stack.stack.len();
     if context.vm.stack.stack.capacity() - length < OPERAND_LIMIT {
         context.vm.stack.stack.reserve(OPERAND_LIMIT);
@@ -158,13 +192,37 @@ pub(super) unsafe fn evaluate(
             let operand = instruction.add(1 + index * size_of::<u32>());
             u32::from_le(operand.cast::<u32>().read_unaligned())
         };
+        let mut executed: u8 = 0;
 
-        let (opcode, hit) = loop {
+        let exit = loop {
             let opcode = Opcode::decode(*instruction);
             // A method appends two operands.
             if top >= limit {
-                break (opcode, false);
+                break LoopExit::YieldToVm;
             }
+            let step_cost: u8 = if METERED {
+                let cost = match opcode {
+                    Opcode::PushFromRegister
+                    | START_WITH_COPY
+                    | TAKE_TO_STACK
+                    | START_WITH_TRANSFER => 1,
+                    PUSH_ZERO | PUSH_NULL | PUSH_RECEIVER | PUSH_LITERAL | PUSH_NAMED
+                    | PUSH_GLOBAL => 2,
+                    PUSH_METHOD => 3,
+                    PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => 4,
+                    _ => 0,
+                };
+                if cost > 0 && executed + cost - 1 > extra_allowance {
+                    break if executed == 0 {
+                        LoopExit::Canonical
+                    } else {
+                        LoopExit::YieldToVm
+                    };
+                }
+                cost
+            } else {
+                0
+            };
             let register = |index| registers.add(operand(instruction, index) as usize);
             // A marked instruction also covers the transfer after it.
             let (value, width) = match opcode {
@@ -204,7 +262,7 @@ pub(super) unsafe fn evaluate(
                         }
                     };
                     let Some(object) = object else {
-                        break (opcode, false);
+                        break LoopExit::Canonical;
                     };
                     let prefix = match opcode {
                         PUSH_METHOD => 0,
@@ -217,37 +275,150 @@ pub(super) unsafe fn evaluate(
                         // Continue at the read, which finds its object in the register.
                         (*registers.add(operand(read, 1) as usize)).overwrite(object);
                         instruction = read;
-                        break (opcode, false);
+                        if METERED && prefix > 0 {
+                            executed += 1;
+                        }
+                        break LoopExit::Canonical;
                     };
                     top.write(object);
                     top = top.add(1);
                     let transfers = 2 * REGISTER_INSTRUCTION_WIDTH;
                     (Some(method), prefix + READ_WIDTH + transfers)
                 }
-                _ => break (opcode, true),
+                _ => break LoopExit::Done(opcode),
             };
             let Some(value) = value else {
-                break (opcode, false);
+                break LoopExit::Canonical;
             };
             top.write(value);
             top = top.add(1);
             instruction = instruction.add(width as usize);
+            if METERED {
+                executed += step_cost;
+            }
         };
 
         let stack = &mut context.vm.stack.stack;
         stack.set_len(top.offset_from(start) as usize);
         let pc = instruction.offset_from(bytes.as_ptr()) as u32;
-        if !hit {
-            return dispatch_canonical(context, pc, completion);
+        match exit {
+            LoopExit::Canonical => {
+                if METERED && executed > 0 {
+                    context.charge_fused_instructions(executed);
+                }
+                dispatch_canonical(context, pc, completion)
+            }
+            LoopExit::YieldToVm => {
+                if METERED && executed > 1 {
+                    context.charge_fused_instructions(executed - 1);
+                }
+                context.vm.frame_mut().pc = pc;
+                false
+            }
+            LoopExit::Done(opcode) => {
+                if super::planned_calls::calls(opcode) && (!METERED || executed <= extra_allowance)
+                {
+                    if METERED {
+                        context.charge_fused_instructions(executed);
+                    }
+                    let length = bytes.len() - pc as usize - 1;
+                    let operands =
+                        std::ptr::slice_from_raw_parts_mut(instruction.add(1).cast_mut(), length);
+                    let operands = NonNull::new_unchecked(operands);
+                    return opcode.dispatch_interpreter(context, pc, operands, completion);
+                }
+                if METERED && executed > 1 {
+                    context.charge_fused_instructions(executed - 1);
+                }
+                context.vm.frame_mut().pc = pc;
+                false
+            }
         }
-        if super::planned_calls::calls(opcode) {
-            let length = bytes.len() - pc as usize - 1;
-            let operands =
-                std::ptr::slice_from_raw_parts_mut(instruction.add(1).cast_mut(), length);
-            let operands = NonNull::new_unchecked(operands);
-            return opcode.dispatch_interpreter(context, pc, operands, completion);
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use indoc::indoc;
+
+    use crate::{Context, Source};
+
+    #[test]
+    fn metered_operand_runs_match_canonical_instruction_accounting() {
+        let source = indoc! {r#"
+            var globalFactor = 3;
+            const helper = {
+                bias: 5,
+                compute(a, b, c, d, e) {
+                    return a + b + (c === null ? 1 : 2) + d + e;
+                },
+                run(x) {
+                    const direct = this.compute(x, 0, null, "ok".length, globalFactor);
+                    const named = helper.compute(direct, this.bias, null, 0, globalFactor);
+                    return named;
+                }
+            };
+            function driver() {
+                let sum = 0;
+                for (let i = 0; i < 6; i++) {
+                    if (i === 3) {
+                        Object.defineProperty(helper, "bias", { get() { return 7; } });
+                    }
+                    sum += helper.run(i);
+                }
+                return sum;
+            }
+            driver();
+        "#};
+
+        let eval_with = |budget: usize, canonical: bool, deadline_countdown: Option<u8>| {
+            let mut context = Context::default();
+            context.disable_jit();
+            if canonical {
+                context.active_jit_observes_interpreted_sites = true;
+            }
+            context.set_instruction_budget(budget);
+            if let Some(countdown) = deadline_countdown {
+                context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
+                context.execution_deadline_check_countdown = countdown;
+            }
+            let outcome = context.eval(Source::from_bytes(source));
+            (
+                outcome.is_ok(),
+                outcome.ok(),
+                context.instruction_budget_remaining(),
+                context.execution_deadline_check_countdown,
+            )
+        };
+
+        let (ok, full_value, rem_fast, _) = eval_with(20_000, false, None);
+        let (ok_obs, obs_value, rem_obs, _) = eval_with(20_000, true, None);
+        assert!(ok && ok_obs);
+        assert_eq!(full_value, obs_value);
+        assert_eq!(rem_fast, rem_obs);
+
+        let exact_needed = 20_000 - rem_obs.expect("remaining budget");
+        assert!(exact_needed > 20);
+        // Check a dense sweep across the entire execution plus exact boundaries.
+        for budget in (1..=exact_needed + 2).step_by(5) {
+            let fast = eval_with(budget, false, None);
+            let canonical = eval_with(budget, true, None);
+            assert_eq!(fast.0, canonical.0, "budget {budget} completion mismatch");
+            assert_eq!(fast.1, canonical.1, "budget {budget} value mismatch");
+            assert_eq!(fast.2, canonical.2, "budget {budget} remaining mismatch");
         }
-        context.vm.frame_mut().pc = pc;
-        false
+        for budget in exact_needed.saturating_sub(12)..=exact_needed + 2 {
+            for countdown in [0u8, 1, 2, 3, 4, 5, 127] {
+                let fast = eval_with(budget, false, Some(countdown));
+                let canonical = eval_with(budget, true, Some(countdown));
+                assert_eq!(
+                    fast, canonical,
+                    "mismatch at budget={budget} countdown={countdown}"
+                );
+            }
+        }
+        assert!(full_value.and_then(|value| value.as_i32()).is_some());
     }
 }
