@@ -1250,3 +1250,72 @@ fn array_prototype_find_edge_cases() {
         "#}),
     ]);
 }
+
+#[test]
+fn elements_filled_from_the_end_keep_their_holes_until_filled() {
+    run_test_actions([
+        TestAction::run_harness(),
+        TestAction::run(indoc! {r#"
+            function descending(length, stop, value) {
+                const a = [];
+                for (let i = length - 1; i >= stop; --i) a[i] = value(i);
+                return a;
+            }
+            const holey = descending(6, 2, i => i);
+            const full = descending(200, 0, i => i / 2);
+            const mixed = descending(5, 1, i => i % 2 ? String(i) : i);
+        "#}),
+        TestAction::assert("holey.length === 6 && !(0 in holey) && 2 in holey"),
+        TestAction::assert("Object.keys(holey).join() === '2,3,4,5'"),
+        TestAction::assert("holey.join() === ',,2,3,4,5'"),
+        TestAction::assert("holey.indexOf(undefined) === -1 && holey.includes(undefined)"),
+        TestAction::assert("full.length === 200 && full.every((v, i) => v === i / 2)"),
+        TestAction::assert("mixed.join() === ',1,2,3,4' && Object.keys(mixed).length === 4"),
+        TestAction::assert("[...holey].length === 6 && [...holey][0] === undefined"),
+    ]);
+}
+
+#[test]
+fn holes_use_the_prototype_and_observable_property_definitions() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            let log = '';
+            const a = [];
+            a[4] = 4;
+            a[2] = 2;
+            Object.defineProperty(Array.prototype, 1, {
+                get() { log += 'get,'; return 'inherited'; },
+                set(value) { log += 'set ' + value; },
+                configurable: true,
+            });
+            const inherited = a[1];
+            a[1] = 'ignored';
+            const own = Object.hasOwn(a, 1);
+            delete Array.prototype[1];
+            a[1] = 1;
+            a.length = 3;
+            const shortened = JSON.stringify(a) + a.length;
+            a[4] = 4;
+            Object.defineProperty(a, 2, { writable: false });
+            a[2] = 'ignored';
+            const readonly = a[2];
+
+            const fixed = [];
+            fixed[3] = 3;
+            Object.preventExtensions(fixed);
+            fixed[1] = 1;
+            fixed[3] = 'replaced';
+
+            const removed = [0, 1, 2, 3, 4];
+            delete removed[1];
+            delete removed[4];
+            delete removed[3];
+        "#}),
+        TestAction::assert("inherited === 'inherited' && !own"),
+        TestAction::assert("log === 'get,set ignored'"),
+        TestAction::assert("shortened === '[null,1,2]3'"),
+        TestAction::assert("readonly === 2 && a.length === 5 && !(0 in a) && !(3 in a)"),
+        TestAction::assert("!(1 in fixed) && fixed[3] === 'replaced'"),
+        TestAction::assert("removed.length === 5 && Object.keys(removed).join() === '0,2'"),
+    ]);
+}

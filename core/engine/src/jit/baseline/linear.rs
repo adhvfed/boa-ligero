@@ -762,7 +762,7 @@ extern "C" fn write_indexed_data(context: *mut Context, value: u32, object: u32,
     u8::from(
         array
             .properties_mut()
-            .set_dense_property(index, vm.get_register(value as usize)),
+            .replace_element(index, vm.get_register(value as usize)),
     )
 }
 
