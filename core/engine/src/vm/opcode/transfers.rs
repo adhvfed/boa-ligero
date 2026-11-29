@@ -84,7 +84,7 @@ pub(super) unsafe fn checked_return(
 mod tests {
     use indoc::indoc;
 
-    use super::*;
+    use super::{super::call_operands::START_WITH_TRANSFER, *};
     use crate::{
         JsValue, Source, builtins::function::OrdinaryFunction, js_string,
         vm::opcode::InstructionIterator,
@@ -135,7 +135,7 @@ mod tests {
         let mut pops = 0;
         for (pc, canonical, _) in InstructionIterator::new(bytes) {
             let active = Opcode::decode(bytes.interpreter_bytes()[pc]);
-            if active == TAKE_TO_STACK {
+            if active == TAKE_TO_STACK || active == START_WITH_TRANSFER {
                 assert_eq!(canonical, Opcode::PushFromRegister);
                 take += 1;
             }

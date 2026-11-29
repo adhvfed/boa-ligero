@@ -140,7 +140,8 @@ fn both_tiers_use_canonical_arguments_and_returns_after_marked_final_uses() {
         let mut fused_return = false;
         for (pc, opcode, _) in InstructionIterator::new(bytecode) {
             match Opcode::decode(bytecode.interpreter_bytes()[pc]) {
-                Opcode::Reserved15 => {
+                // A lone transfer, and one that starts a run of operands.
+                Opcode::Reserved15 | Opcode::Reserved33 => {
                     assert_eq!(opcode, Opcode::PushFromRegister);
                     transfers += 1;
                 }
