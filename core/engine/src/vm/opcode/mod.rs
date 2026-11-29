@@ -178,6 +178,9 @@ pub(crate) struct BytecodeEmitter {
     /// The offset of the latest instruction.
     #[cfg(not(feature = "trace"))]
     latest_instruction: usize,
+    /// The offset of the instruction before the latest one.
+    #[cfg(not(feature = "trace"))]
+    previous_instruction: usize,
     /// The interpreter opcode of the latest call operand, and its start and end.
     #[cfg(not(feature = "trace"))]
     latest_operand: Option<(Opcode, usize, usize)>,
@@ -195,6 +198,8 @@ impl BytecodeEmitter {
             transfers: ThinVec::new(),
             #[cfg(not(feature = "trace"))]
             latest_instruction: 0,
+            #[cfg(not(feature = "trace"))]
+            previous_instruction: 0,
             #[cfg(not(feature = "trace"))]
             latest_operand: None,
             #[cfg(not(feature = "trace"))]
@@ -275,6 +280,57 @@ impl BytecodeEmitter {
                 (transfers::TAKE_TO_STACK, transfer)
             };
             self.continue_operands(start);
+            self.latest_operand = Some((opcode, start, self.bytes.len()));
+        }
+    }
+
+    /// Transfer a method call's receiver and function to the stack.
+    pub(crate) fn emit_take_method_to_stack(
+        &mut self,
+        receiver: RegisterOperand,
+        function: RegisterOperand,
+    ) {
+        #[cfg(not(feature = "trace"))]
+        let (object, load, transfer) = (
+            self.previous_instruction,
+            self.latest_instruction,
+            self.bytes.len(),
+        );
+        self.emit_push_from_register(receiver);
+        self.emit_push_from_register(function);
+        #[cfg(not(feature = "trace"))]
+        {
+            self.transfers.push((transfer, transfers::TAKE_TO_STACK));
+            self.transfers.push((
+                transfer + REGISTER_INSTRUCTION_WIDTH as usize,
+                transfers::TAKE_TO_STACK,
+            ));
+            let operand = |instruction: usize, index: usize| {
+                read::<u32>(&self.bytes, instruction + 1 + index * size_of::<u32>()).0
+            };
+            let mut start = transfer;
+            let mut opcode = transfers::TAKE_TO_STACK;
+            if Opcode::decode(self.bytes[load]) == Opcode::GetPropertyByName
+                && operand(load, 0) == u32::from(function)
+                && operand(load, 1) == u32::from(receiver)
+            {
+                (start, opcode) = (load, call_operands::PUSH_METHOD);
+                if let Some(marker) =
+                    call_operands::method_marker(Opcode::decode(self.bytes[object]))
+                    && operand(object, 0) == u32::from(receiver)
+                {
+                    self.transfers.push((load, opcode));
+                    (start, opcode) = (object, marker);
+                }
+                self.transfers.push((start, opcode));
+            }
+            self.continue_operands(start);
+            // The two transfers form a run even without a marked read.
+            if opcode == transfers::TAKE_TO_STACK {
+                self.transfers
+                    .push((transfer, call_operands::START_WITH_TRANSFER));
+                start = transfer + REGISTER_INSTRUCTION_WIDTH as usize;
+            }
             self.latest_operand = Some((opcode, start, self.bytes.len()));
         }
     }
@@ -779,6 +835,7 @@ macro_rules! generate_opcodes {
                     pub(crate) fn [<emit_ $Variant:snake>](&mut self $( $(, $FieldName: $FieldType)* )? ) {
                         #[cfg(not(feature = "trace"))]
                         {
+                            self.previous_instruction = self.latest_instruction;
                             self.latest_instruction = self.bytes.len();
                         }
                         encode_instruction(

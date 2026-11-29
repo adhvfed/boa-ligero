@@ -3098,8 +3098,10 @@ impl<'ctx> ByteCompiler<'ctx> {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_access_preserve_this(access, &this, &dst);
-                self.push_temporary(this);
-                self.push_temporary(dst);
+                self.bytecode
+                    .emit_take_method_to_stack(this.variable(), dst.variable());
+                self.register_allocator.dealloc(this);
+                self.register_allocator.dealloc(dst);
             }
             Expression::Optional(opt) if kind == CallKind::Call => {
                 let this = self.register_allocator.alloc();

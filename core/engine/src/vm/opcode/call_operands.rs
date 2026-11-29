@@ -21,16 +21,29 @@ const PUSH_ZERO: Opcode = Opcode::Reserved29;
 const PUSH_NULL: Opcode = Opcode::Reserved30;
 const PUSH_LITERAL: Opcode = Opcode::Reserved31;
 
+/// A property read that a transfer of its object and a transfer of its result
+/// follow. The second and third opcodes also cover the instruction that puts
+/// a local or the receiver in the object's register.
+pub(super) const PUSH_METHOD: Opcode = Opcode::Reserved34;
+const PUSH_LOCAL_METHOD: Opcode = Opcode::Reserved35;
+const PUSH_RECEIVER_METHOD: Opcode = Opcode::Reserved36;
+
 /// A copy or a transfer that another operand or the call follows. A lone one
 /// keeps its own handler.
 const START_WITH_COPY: Opcode = Opcode::Reserved32;
 pub(super) const START_WITH_TRANSFER: Opcode = Opcode::Reserved33;
 
+/// The width of an instruction with two operands of four bytes.
+const MOVE_WIDTH: u32 = 1 + 2 * size_of::<u32>() as u32;
+
+/// The width of a cached property read or global read.
+const READ_WIDTH: u32 = 1 + 3 * size_of::<u32>() as u32;
+
 /// The number of operands that one dispatch can append.
 const OPERAND_LIMIT: usize = 16;
 
 /// The opcodes that start a run of operands.
-pub(super) const OPCODES: [Opcode; 8] = [
+pub(super) const OPCODES: [Opcode; 11] = [
     START_WITH_COPY,
     START_WITH_TRANSFER,
     PUSH_GLOBAL,
@@ -39,6 +52,9 @@ pub(super) const OPCODES: [Opcode; 8] = [
     PUSH_ZERO,
     PUSH_NULL,
     PUSH_LITERAL,
+    PUSH_METHOD,
+    PUSH_LOCAL_METHOD,
+    PUSH_RECEIVER_METHOD,
 ];
 
 /// The interpreter opcode for an instruction that writes a temporary
@@ -51,6 +67,16 @@ pub(super) const fn marker(producer: Opcode) -> Option<Opcode> {
         Opcode::StoreZero => Some(PUSH_ZERO),
         Opcode::StoreNull => Some(PUSH_NULL),
         Opcode::StoreLiteral => Some(PUSH_LITERAL),
+        _ => None,
+    }
+}
+
+/// The interpreter opcode for an instruction that stores a method's object
+/// immediately before the method read.
+pub(super) const fn method_marker(opcode: Opcode) -> Option<Opcode> {
+    match opcode {
+        Opcode::Move => Some(PUSH_LOCAL_METHOD),
+        Opcode::This => Some(PUSH_RECEIVER_METHOD),
         _ => None,
     }
 }
@@ -126,7 +152,7 @@ pub(super) unsafe fn evaluate(
         let bytes = frame.code_block.bytecode.interpreter_bytes();
         let registers = start.add(frame.rp as usize);
         let mut top = start.add(length);
-        let limit = top.add(OPERAND_LIMIT);
+        let limit = top.add(OPERAND_LIMIT - 1);
         let mut instruction = bytes.as_ptr().add(pc as usize);
         let operand = |instruction: *const u8, index: usize| {
             let operand = instruction.add(1 + index * size_of::<u32>());
@@ -135,7 +161,8 @@ pub(super) unsafe fn evaluate(
 
         let (opcode, hit) = loop {
             let opcode = Opcode::decode(*instruction);
-            if top == limit {
+            // A method appends two operands.
+            if top >= limit {
                 break (opcode, false);
             }
             let register = |index| registers.add(operand(instruction, index) as usize);
@@ -156,14 +183,45 @@ pub(super) unsafe fn evaluate(
                 ),
                 PUSH_LITERAL => {
                     let literal = operand(instruction, 1).into();
-                    (Some(frame.code_block.literal(literal)), 14)
+                    let width = MOVE_WIDTH + REGISTER_INSTRUCTION_WIDTH;
+                    (Some(frame.code_block.literal(literal)), width)
                 }
                 PUSH_NAMED => {
                     let code = &frame.code_block;
                     let value = read_named(&*register(1), code, operand(instruction, 2));
-                    (value, 18)
+                    (value, READ_WIDTH + REGISTER_INSTRUCTION_WIDTH)
                 }
-                PUSH_GLOBAL => (read_global(frame, operand(instruction, 2)), 18),
+                PUSH_GLOBAL => (
+                    read_global(frame, operand(instruction, 2)),
+                    READ_WIDTH + REGISTER_INSTRUCTION_WIDTH,
+                ),
+                PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => {
+                    let object = match opcode {
+                        PUSH_METHOD => Some(std::mem::take(&mut *register(1))),
+                        PUSH_LOCAL_METHOD => Some((*register(1)).clone()),
+                        _ => This::try_read(frame, start).map(|receiver| (*receiver).clone()),
+                    };
+                    let Some(object) = object else {
+                        break (opcode, false);
+                    };
+                    let prefix = match opcode {
+                        PUSH_METHOD => 0,
+                        PUSH_LOCAL_METHOD => MOVE_WIDTH,
+                        _ => REGISTER_INSTRUCTION_WIDTH,
+                    };
+                    let read = instruction.add(prefix as usize);
+                    let code = &frame.code_block;
+                    let Some(method) = read_named(&object, code, operand(read, 2)) else {
+                        // Continue at the read, which finds its object in the register.
+                        (*registers.add(operand(read, 1) as usize)).overwrite(object);
+                        instruction = read;
+                        break (opcode, false);
+                    };
+                    top.write(object);
+                    top = top.add(1);
+                    let transfers = 2 * REGISTER_INSTRUCTION_WIDTH;
+                    (Some(method), prefix + READ_WIDTH + transfers)
+                }
                 _ => break (opcode, true),
             };
             let Some(value) = value else {
