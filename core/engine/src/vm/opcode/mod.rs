@@ -15,7 +15,9 @@
 //! [spec]: https://tc39.es/ecma262/#sec-runtime-semantics-evaluation
 use crate::{
     Context,
-    vm::{completion_record::CompletionRecord, completion_record::IntoCompletionRecord},
+    vm::{
+        ResultPlace, completion_record::CompletionRecord, completion_record::IntoCompletionRecord,
+    },
 };
 use args::{Argument, read};
 use std::ops::ControlFlow;
@@ -33,6 +35,11 @@ mod args;
 mod apply_forward;
 #[cfg(all(feature = "jit", not(feature = "trace")))]
 pub(crate) use apply_forward::enter_native as enter_forwarded_apply;
+
+#[cfg(not(feature = "trace"))]
+mod planned_calls;
+#[cfg(not(feature = "trace"))]
+pub(crate) use planned_calls::ResultCollector;
 
 #[cfg(not(feature = "trace"))]
 mod register_blocks;
@@ -165,6 +172,9 @@ pub(crate) struct BytecodeEmitter {
     bytes: Vec<u8>,
     #[cfg(not(feature = "trace"))]
     transfers: ThinVec<(usize, Opcode)>,
+    /// The offset of the latest `Call` or `New` instruction.
+    #[cfg(not(feature = "trace"))]
+    latest_call: Option<usize>,
 }
 
 impl BytecodeEmitter {
@@ -174,6 +184,8 @@ impl BytecodeEmitter {
             bytes: Vec::new(),
             #[cfg(not(feature = "trace"))]
             transfers: ThinVec::new(),
+            #[cfg(not(feature = "trace"))]
+            latest_call: None,
         }
     }
 
@@ -223,11 +235,54 @@ impl BytecodeEmitter {
         self.emit_set_accumulator(src);
     }
 
+    /// Emit a call whose result the compiler can plan.
+    pub(crate) fn emit_planned_call(&mut self, construct: bool, argument_count: IndexOperand) {
+        #[cfg(not(feature = "trace"))]
+        {
+            self.latest_call = Some(self.bytes.len());
+        }
+        if construct {
+            self.emit_new(argument_count);
+        } else {
+            self.emit_call(argument_count);
+        }
+    }
+
+    /// Plan the latest call with the instructions that collect its result.
+    /// The caller emits those instructions next.
+    #[cfg(not(feature = "trace"))]
+    fn plan_call_result(&mut self, collector: ResultCollector) {
+        if let Some(pc) = self.latest_call.take()
+            && pc + REGISTER_INSTRUCTION_WIDTH as usize == self.bytes.len()
+        {
+            let construct = Opcode::decode(self.bytes[pc]) == Opcode::New;
+            self.transfers
+                .push((pc, planned_calls::marker(construct, collector)));
+        }
+    }
+
+    /// Store the result of the latest planned call in a register.
+    pub(crate) fn emit_call_result(&mut self, dst: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        self.plan_call_result(ResultCollector::PopIntoRegister);
+        self.emit_pop_into_register(dst);
+    }
+
+    /// Discard the result of the latest planned call.
+    pub(crate) fn emit_discard_call_result(&mut self) {
+        #[cfg(not(feature = "trace"))]
+        self.plan_call_result(ResultCollector::Pop);
+        self.emit_pop();
+    }
+
     /// Return an operand-stack value through the accumulator.
     pub(crate) fn emit_pop_to_accumulator(&mut self, temporary: RegisterOperand) {
         #[cfg(not(feature = "trace"))]
-        self.transfers
-            .push((self.bytes.len(), transfers::POP_TO_ACCUMULATOR));
+        {
+            self.plan_call_result(ResultCollector::PopToAccumulator);
+            self.transfers
+                .push((self.bytes.len(), transfers::POP_TO_ACCUMULATOR));
+        }
         self.emit_pop_into_register(temporary);
         self.emit_set_accumulator(temporary);
     }
@@ -553,6 +608,21 @@ impl std::fmt::Display for IndexOperand {
     }
 }
 
+/// The width of an instruction with one register or index operand.
+const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
+
+impl ResultPlace {
+    /// The width of the instructions that collect a result for this place.
+    pub(crate) const fn collector_width(self) -> u32 {
+        match self {
+            Self::STACK => 0,
+            Self::DISCARD => 1,
+            Self::ACCUMULATOR => 2 * REGISTER_INSTRUCTION_WIDTH,
+            _ => REGISTER_INSTRUCTION_WIDTH,
+        }
+    }
+}
+
 impl Opcode {
     pub(crate) fn encode(self) -> u8 {
         self as u8
@@ -688,6 +758,12 @@ macro_rules! generate_opcodes {
             handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;
             handlers[transfers::TAKE_TO_ACCUMULATOR as usize] = transfers::take_register::<false>;
             handlers[transfers::POP_TO_ACCUMULATOR as usize] = transfers::pop_to_accumulator;
+            let mut index = 0;
+            while index < planned_calls::HANDLERS.len() {
+                let (opcode, handler) = planned_calls::HANDLERS[index];
+                handlers[opcode as usize] = handler;
+                index += 1;
+            }
             handlers[apply_forward::ENTRY as usize] = apply_forward::enter;
             handlers[transfers::CHECKED_RETURN as usize] = transfers::checked_return;
             handlers

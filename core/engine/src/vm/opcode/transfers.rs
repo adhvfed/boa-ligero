@@ -2,14 +2,13 @@
 
 use std::{ops::ControlFlow, ptr::NonNull};
 
-use super::{Argument, Opcode, RegisterOperand};
+use super::{Argument, Opcode, REGISTER_INSTRUCTION_WIDTH, RegisterOperand};
 use crate::{Context, vm::CompletionRecord};
 
 pub(super) const TAKE_TO_STACK: Opcode = Opcode::Reserved15;
 pub(super) const TAKE_TO_ACCUMULATOR: Opcode = Opcode::Reserved16;
 pub(super) const POP_TO_ACCUMULATOR: Opcode = Opcode::Reserved17;
 pub(super) const CHECKED_RETURN: Opcode = Opcode::Reserved19;
-const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
 
 #[inline]
 fn use_canonical(context: &Context) -> bool {

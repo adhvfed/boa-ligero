@@ -73,6 +73,31 @@ pub(crate) enum BindingReference {
     Locator(BindingLocator),
 }
 
+/// The place in the caller that receives a frame's result.
+///
+/// Each place other than the stack stands for the instructions that would
+/// collect the result from the stack, so delivering it also skips them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResultPlace(u32);
+
+impl ResultPlace {
+    pub(crate) const STACK: Self = Self(u32::MAX);
+    pub(crate) const DISCARD: Self = Self(u32::MAX - 1);
+    pub(crate) const ACCUMULATOR: Self = Self(u32::MAX - 2);
+
+    pub(crate) const fn register(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub(crate) const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) const fn to_bits(self) -> u32 {
+        self.0
+    }
+}
+
 /// A `CallFrame` holds the state of a function call.
 #[derive(Clone, Debug, Finalize, Trace)]
 // SAFETY: The frame has an empty finalizer and its fields manage their own drops.
@@ -90,6 +115,10 @@ pub struct CallFrame {
 
     /// The receiver's offset from the frame pointer.
     pub(crate) this_offset: u32,
+
+    // SAFETY: `ResultPlace` holds no garbage-collected values.
+    #[unsafe_ignore_trace]
+    pub(crate) result_place: ResultPlace,
 
     // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
     pub(crate) iterators: ThinVec<IteratorRecord>,
@@ -190,6 +219,7 @@ impl CallFrame {
             argument_count: 0,
             rp: 0,
             this_offset: 0,
+            result_place: ResultPlace::STACK,
             iterators: ThinVec::new(),
             binding_stack: ThinVec::new(),
             disposable_resources: DisposableResourceStack::default(),

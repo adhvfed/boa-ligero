@@ -44,7 +44,7 @@ pub use {
     source_info::{NativeSourceInfo, SourcePath},
 };
 
-pub(crate) use call_frame::BindingReference;
+pub(crate) use call_frame::{BindingReference, ResultPlace};
 
 pub(crate) use code_block::{GlobalFunctionBinding, PureNumericLoopCache};
 #[cfg(feature = "jit")]
@@ -1067,6 +1067,18 @@ impl Vm {
             std::ptr::NonNull::from(self.frames.last_mut().expect("caller frame must exist"));
     }
 
+    /// Store a call's result and skip the instructions that would collect it.
+    #[inline]
+    pub(crate) fn deliver_result(&mut self, place: ResultPlace, value: JsValue) {
+        self.frame_mut().pc += place.collector_width();
+        match place {
+            ResultPlace::STACK => self.stack.push(value),
+            ResultPlace::DISCARD => drop(value),
+            ResultPlace::ACCUMULATOR => self.set_return_value(value),
+            register => self.set_register(register.to_bits() as usize, value),
+        }
+    }
+
     /// Handles an exception thrown at position `pc`.
     ///
     /// Returns `true` if the exception was handled, `false` otherwise.
@@ -1565,10 +1577,17 @@ impl Context {
         let frame = self.vm.frame();
         let exit_early = frame.exit_early();
         let frame_pointer = frame.frame_pointer();
+        let result_place = frame.result_place;
         let result = self.vm.take_return_value();
         if exit_early {
             self.vm.stack.stack.truncate(frame_pointer);
             return ControlFlow::Break(CompletionRecord::Return(result));
+        }
+        if result_place != ResultPlace::STACK {
+            self.vm.stack.stack.truncate(frame_pointer);
+            self.vm.discard_frame();
+            self.vm.deliver_result(result_place, result);
+            return ControlFlow::Continue(());
         }
 
         // The return value takes the place of the callee's receiver.

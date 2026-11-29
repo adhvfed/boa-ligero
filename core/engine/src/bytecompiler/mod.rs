@@ -3198,19 +3198,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
             }
             CallKind::Call if contains_spread => compiler.bytecode.emit_call_spread(),
-            CallKind::Call => {
-                compiler
-                    .bytecode
-                    .emit_call((call.args().len() as u32).into());
-            }
             CallKind::New if contains_spread => compiler.bytecode.emit_new_spread(),
-            CallKind::New => compiler
+            CallKind::Call | CallKind::New => compiler
                 .bytecode
-                .emit_new((call.args().len() as u32).into()),
+                .emit_planned_call(kind == CallKind::New, (call.args().len() as u32).into()),
         }
         match dst {
-            CallResultDest::Register(dst) => compiler.pop_into_register(dst),
-            CallResultDest::Discard => compiler.bytecode.emit_pop(),
+            CallResultDest::Register(dst) => compiler.bytecode.emit_call_result(dst.variable()),
+            CallResultDest::Discard => compiler.bytecode.emit_discard_call_result(),
             CallResultDest::Stack => {} // leave result on stack
         }
     }

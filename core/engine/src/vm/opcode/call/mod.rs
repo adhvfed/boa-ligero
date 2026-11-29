@@ -17,7 +17,7 @@ use crate::{
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::opcode::Operation,
+    vm::{ResultPlace, opcode::Operation},
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
@@ -433,14 +433,15 @@ impl Call {
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
         match Self::try_call::<SHORT_METHODS, BOXED>(argument_count, context) {
-            Ok(false) => Self::run_denied_leaf(context),
+            Ok(false) => Self::enter_callee(ResultPlace::STACK, context),
             Ok(true) => ControlFlow::Continue(()),
             Err(error) => context.handle_error(error),
         }
     }
 
+    /// Call the prepared operands. Returns whether the result is complete.
     #[inline(always)]
-    fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
+    pub(super) fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> JsResult<bool> {
@@ -623,12 +624,26 @@ impl Call {
         object.__call__(argument_count).resolve(context)
     }
 
+    /// Set the place of the new frame's result. A denied leaf also runs here.
     #[cfg(feature = "jit")]
-    fn run_denied_leaf(context: &mut Context) -> ControlFlow<crate::vm::CompletionRecord> {
-        let backend_id = context.active_jit_backend_id;
-        if backend_id == 0 {
+    #[inline(always)]
+    pub(super) fn enter_callee(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        if context.active_jit_backend_id == 0 {
+            context.vm.frame_mut().result_place = result;
             return ControlFlow::Continue(());
         }
+        Self::run_denied_leaf(result, context)
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_denied_leaf(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        let backend_id = context.active_jit_backend_id;
         let admission = context.vm.frame().code_block.jit_admission(backend_id);
         let frame_depth = context.vm.frames.len();
         if admission == crate::vm::JitAdmissionState::DeniedSmall {
@@ -656,6 +671,8 @@ impl Call {
                 );
             }
         }
+        // A prepared native leaf leaves its result on the stack.
+        context.vm.frame_mut().result_place = result;
         let may_run_directly = admission == crate::vm::JitAdmissionState::DeniedLeaf
             || admission == crate::vm::JitAdmissionState::DeniedSmall
             || (admission == crate::vm::JitAdmissionState::DeniedNoLoop
@@ -671,7 +688,11 @@ impl Call {
 
     #[cfg(not(feature = "jit"))]
     #[inline(always)]
-    fn run_denied_leaf(_: &mut Context) -> ControlFlow<crate::vm::CompletionRecord> {
+    pub(super) fn enter_callee(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        context.vm.frame_mut().result_place = result;
         ControlFlow::Continue(())
     }
 
