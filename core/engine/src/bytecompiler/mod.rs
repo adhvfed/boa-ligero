@@ -937,7 +937,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     pub(crate) fn push_from_register(&mut self, src: &Register) {
-        self.bytecode.emit_push_from_register(src.variable());
+        self.bytecode.emit_copy_register_to_stack(src.variable());
     }
 
     fn push_temporary(&mut self, src: Register) {
@@ -2132,7 +2132,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     if this.register_allocator.is_temporary(op) {
                         this.bytecode.emit_take_register_to_stack(op);
                     } else {
-                        this.bytecode.emit_push_from_register(op);
+                        this.bytecode.emit_copy_register_to_stack(op);
                     }
                 });
             }

@@ -1,10 +1,7 @@
 use crate::{
-    Context, JsResult, JsValue,
+    Context, JsResult,
     object::JsRegExp,
-    vm::{
-        Constant,
-        opcode::{IndexOperand, Operation, RegisterOperand},
-    },
+    vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
 /// `StoreLiteral` implements the Opcode Operation for `Opcode::StoreLiteral`
@@ -17,12 +14,7 @@ pub(crate) struct StoreLiteral;
 impl StoreLiteral {
     #[inline(always)]
     pub(crate) fn operation((dst, index): (RegisterOperand, IndexOperand), context: &mut Context) {
-        let constant = &context.vm.frame().code_block().constants[usize::from(index)];
-        let value: JsValue = match constant {
-            Constant::BigInt(v) => v.clone().into(),
-            Constant::String(v) => v.clone().into(),
-            _ => unreachable!("constant should be a string or bigint"),
-        };
+        let value = context.vm.frame().code_block().literal(index);
         context.vm.set_register(dst.into(), value);
     }
 }

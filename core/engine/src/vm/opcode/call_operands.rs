@@ -8,7 +8,7 @@
 
 use std::ptr::NonNull;
 
-use super::{GetNameGlobal, Opcode, REGISTER_INSTRUCTION_WIDTH, This, transfers};
+use super::{GetNameGlobal, Opcode, REGISTER_INSTRUCTION_WIDTH, This, transfers::TAKE_TO_STACK};
 use crate::{
     Context, JsValue,
     vm::{CallFrame, CodeBlock, CompletionRecord},
@@ -19,19 +19,26 @@ const PUSH_NAMED: Opcode = Opcode::Reserved27;
 const PUSH_RECEIVER: Opcode = Opcode::Reserved28;
 const PUSH_ZERO: Opcode = Opcode::Reserved29;
 const PUSH_NULL: Opcode = Opcode::Reserved30;
+const PUSH_LITERAL: Opcode = Opcode::Reserved31;
+
+/// A copy or a transfer that another operand or the call follows. A lone one
+/// keeps its own handler.
+const START_WITH_COPY: Opcode = Opcode::Reserved32;
+pub(super) const START_WITH_TRANSFER: Opcode = Opcode::Reserved33;
 
 /// The number of operands that one dispatch can append.
 const OPERAND_LIMIT: usize = 16;
 
 /// The opcodes that start a run of operands.
-pub(super) const OPCODES: [Opcode; 7] = [
-    Opcode::PushFromRegister,
-    transfers::TAKE_TO_STACK,
+pub(super) const OPCODES: [Opcode; 8] = [
+    START_WITH_COPY,
+    START_WITH_TRANSFER,
     PUSH_GLOBAL,
     PUSH_NAMED,
     PUSH_RECEIVER,
     PUSH_ZERO,
     PUSH_NULL,
+    PUSH_LITERAL,
 ];
 
 /// The interpreter opcode for an instruction that writes a temporary
@@ -43,9 +50,23 @@ pub(super) const fn marker(producer: Opcode) -> Option<Opcode> {
         Opcode::This => Some(PUSH_RECEIVER),
         Opcode::StoreZero => Some(PUSH_ZERO),
         Opcode::StoreNull => Some(PUSH_NULL),
+        Opcode::StoreLiteral => Some(PUSH_LITERAL),
         _ => None,
     }
 }
+
+/// Find the opcode that starts a run with this operand, which another operand
+/// or the call follows.
+pub(super) const fn run_start(operand: Opcode) -> Option<Opcode> {
+    match operand {
+        Opcode::PushFromRegister => Some(START_WITH_COPY),
+        TAKE_TO_STACK => Some(START_WITH_TRANSFER),
+        _ => None,
+    }
+}
+
+// The reads stay out of line, so a run of other operands does not need the
+// registers that their guards use.
 
 #[inline(never)]
 fn read_global(frame: &CallFrame, ic_index: u32) -> Option<JsValue> {
@@ -55,11 +76,7 @@ fn read_global(frame: &CallFrame, ic_index: u32) -> Option<JsValue> {
     GetNameGlobal::read_cached_global(frame, ic_index.into())
 }
 
-#[inline(always)]
-#[allow(
-    clippy::inline_always,
-    reason = "keeps the own-slot guard and load in the operand loop"
-)]
+#[inline(never)]
 fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsValue> {
     let object = source.as_object_borrowed()?;
     if !object.uses_ordinary_property_reads() {
@@ -68,16 +85,22 @@ fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsVal
     code.ic[ic_index as usize].read_data(&object.borrow())
 }
 
-/// The reason that the operand loop stopped at an instruction.
-enum Stop {
-    /// Another handler continues with this instruction.
-    Dispatch,
-    /// The instruction needs its canonical handler.
-    Miss,
-    /// The instruction calls a function.
-    Call(Opcode),
+/// Continue at `pc` after a run of operands.
+#[cold]
+#[inline(never)]
+fn dispatch_canonical(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    Opcode::dispatch_canonical(context, pc, completion)
 }
 
+/// Evaluate a run of call operands, and the call if it follows them.
+///
+/// # Safety
+/// `pc` must be the offset of one of [`OPCODES`] in the execution image of the
+/// current frame.
 pub(super) unsafe fn evaluate(
     context: &mut Context,
     pc: u32,
@@ -85,96 +108,86 @@ pub(super) unsafe fn evaluate(
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     if context.requires_execution_checkpoints() || context.observes_interpreter_instructions() {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical(context, pc, completion);
     }
-
-    let vm = &mut context.vm;
-    let frame = vm.frames.last().expect("active frame");
-    let code = frame.code_block.as_ref();
-    let bytes = code.bytecode.interpreter_bytes();
-    let stack = &mut vm.stack.stack;
-    stack.reserve(OPERAND_LIMIT);
+    let length = context.vm.stack.stack.len();
+    if context.vm.stack.stack.capacity() - length < OPERAND_LIMIT {
+        context.vm.stack.stack.reserve(OPERAND_LIMIT);
+    }
 
     // SAFETY: The compiler ends every code block with a return, so the loop
     // stops inside the bytecode, and each opcode has its complete operands.
     // Register operands are in bounds for the current frame. The reservation
-    // covers every appended operand, and no step runs user code, so the stack
-    // storage does not move.
+    // covers every appended operand, and no step runs user code, so neither
+    // the frame nor the stack storage moves.
     unsafe {
-        let registers = stack.as_mut_ptr().add(frame.rp as usize);
-        let mut top = stack.as_mut_ptr().add(stack.len());
+        let start = context.vm.stack.stack.as_mut_ptr();
+        let frame = context.vm.current_frame_ptr.as_ref();
+        let bytes = frame.code_block.bytecode.interpreter_bytes();
+        let registers = start.add(frame.rp as usize);
+        let mut top = start.add(length);
         let limit = top.add(OPERAND_LIMIT);
         let mut instruction = bytes.as_ptr().add(pc as usize);
         let operand = |instruction: *const u8, index: usize| {
-            u32::from_le(
-                instruction
-                    .add(1 + index * size_of::<u32>())
-                    .cast::<u32>()
-                    .read_unaligned(),
-            )
+            let operand = instruction.add(1 + index * size_of::<u32>());
+            u32::from_le(operand.cast::<u32>().read_unaligned())
         };
 
-        let stop = loop {
-            if top == limit {
-                break Stop::Dispatch;
-            }
+        let (opcode, hit) = loop {
             let opcode = Opcode::decode(*instruction);
+            if top == limit {
+                break (opcode, false);
+            }
+            let register = |index| registers.add(operand(instruction, index) as usize);
+            // A marked instruction also covers the transfer after it.
             let (value, width) = match opcode {
-                Opcode::PushFromRegister => {
-                    let source = registers.add(operand(instruction, 0) as usize);
-                    ((*source).clone(), 1)
+                Opcode::PushFromRegister | START_WITH_COPY => {
+                    (Some((*register(0)).clone()), REGISTER_INSTRUCTION_WIDTH)
                 }
-                transfers::TAKE_TO_STACK => {
-                    let source = registers.add(operand(instruction, 0) as usize);
-                    (std::mem::take(&mut *source), 1)
+                TAKE_TO_STACK | START_WITH_TRANSFER => (
+                    Some(std::mem::take(&mut *register(0))),
+                    REGISTER_INSTRUCTION_WIDTH,
+                ),
+                PUSH_ZERO => (Some(JsValue::new(0)), 2 * REGISTER_INSTRUCTION_WIDTH),
+                PUSH_NULL => (Some(JsValue::null()), 2 * REGISTER_INSTRUCTION_WIDTH),
+                PUSH_RECEIVER => (
+                    This::try_read(frame, start).map(|receiver| (*receiver).clone()),
+                    2 * REGISTER_INSTRUCTION_WIDTH,
+                ),
+                PUSH_LITERAL => {
+                    let literal = operand(instruction, 1).into();
+                    (Some(frame.code_block.literal(literal)), 14)
                 }
-                PUSH_ZERO => (JsValue::new(0), 2),
-                PUSH_NULL => (JsValue::null(), 2),
                 PUSH_NAMED => {
-                    let source = registers.add(operand(instruction, 1) as usize);
-                    let Some(value) = read_named(&*source, code, operand(instruction, 2)) else {
-                        break Stop::Miss;
-                    };
-                    (value, 4)
+                    let code = &frame.code_block;
+                    let value = read_named(&*register(1), code, operand(instruction, 2));
+                    (value, 18)
                 }
-                PUSH_GLOBAL => {
-                    let Some(value) = read_global(frame, operand(instruction, 2)) else {
-                        break Stop::Miss;
-                    };
-                    (value, 4)
-                }
-                PUSH_RECEIVER => {
-                    let Some(value) = This::try_read(frame, registers.sub(frame.rp as usize))
-                    else {
-                        break Stop::Miss;
-                    };
-                    ((*value).clone(), 2)
-                }
-                _ if super::planned_calls::calls(opcode) => break Stop::Call(opcode),
-                _ => break Stop::Dispatch,
+                PUSH_GLOBAL => (read_global(frame, operand(instruction, 2)), 18),
+                _ => break (opcode, true),
+            };
+            let Some(value) = value else {
+                break (opcode, false);
             };
             top.write(value);
             top = top.add(1);
-            // A marked instruction also covers the transfer after it.
-            instruction = instruction.add(match width {
-                1 => REGISTER_INSTRUCTION_WIDTH as usize,
-                2 => 2 * REGISTER_INSTRUCTION_WIDTH as usize,
-                _ => 1 + 3 * size_of::<u32>() + REGISTER_INSTRUCTION_WIDTH as usize,
-            });
+            instruction = instruction.add(width as usize);
         };
 
-        stack.set_len(top.offset_from(stack.as_ptr()) as usize);
+        let stack = &mut context.vm.stack.stack;
+        stack.set_len(top.offset_from(start) as usize);
         let pc = instruction.offset_from(bytes.as_ptr()) as u32;
-        match stop {
-            Stop::Dispatch => {
-                context.vm.frame_mut().pc = pc;
-                false
-            }
-            Stop::Miss => Opcode::dispatch_canonical(context, pc, completion),
-            Stop::Call(opcode) => {
-                let operands = NonNull::from(&bytes[pc as usize + 1..]);
-                opcode.dispatch_interpreter(context, pc, operands, completion)
-            }
+        if !hit {
+            return dispatch_canonical(context, pc, completion);
         }
+        if super::planned_calls::calls(opcode) {
+            let length = bytes.len() - pc as usize - 1;
+            let operands =
+                std::ptr::slice_from_raw_parts_mut(instruction.add(1).cast_mut(), length);
+            let operands = NonNull::new_unchecked(operands);
+            return opcode.dispatch_interpreter(context, pc, operands, completion);
+        }
+        context.vm.frame_mut().pc = pc;
+        false
     }
 }

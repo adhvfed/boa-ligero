@@ -178,6 +178,9 @@ pub(crate) struct BytecodeEmitter {
     /// The offset of the latest instruction.
     #[cfg(not(feature = "trace"))]
     latest_instruction: usize,
+    /// The interpreter opcode of the latest call operand, and its start and end.
+    #[cfg(not(feature = "trace"))]
+    latest_operand: Option<(Opcode, usize, usize)>,
     /// The offset of the latest `Call` or `New` instruction.
     #[cfg(not(feature = "trace"))]
     latest_call: Option<usize>,
@@ -192,6 +195,8 @@ impl BytecodeEmitter {
             transfers: ThinVec::new(),
             #[cfg(not(feature = "trace"))]
             latest_instruction: 0,
+            #[cfg(not(feature = "trace"))]
+            latest_operand: None,
             #[cfg(not(feature = "trace"))]
             latest_call: None,
         }
@@ -227,21 +232,51 @@ impl BytecodeEmitter {
         }
     }
 
+    /// Continue a run of call operands if the latest one ends at `start`.
+    #[cfg(not(feature = "trace"))]
+    fn continue_operands(&mut self, start: usize) {
+        if let Some((operand, operand_start, end)) = self.latest_operand
+            && end == start
+            && let Some(opcode) = call_operands::run_start(operand)
+        {
+            self.transfers.push((operand_start, opcode));
+        }
+    }
+
+    /// Copy a register to the stack.
+    pub(crate) fn emit_copy_register_to_stack(&mut self, src: RegisterOperand) {
+        #[cfg(not(feature = "trace"))]
+        let start = self.bytes.len();
+        self.emit_push_from_register(src);
+        #[cfg(not(feature = "trace"))]
+        {
+            self.continue_operands(start);
+            self.latest_operand = Some((Opcode::PushFromRegister, start, self.bytes.len()));
+        }
+    }
+
     /// Transfer a temporary to the stack at its final use.
     pub(crate) fn emit_take_register_to_stack(&mut self, src: RegisterOperand) {
         #[cfg(not(feature = "trace"))]
+        let (producer, transfer) = (self.latest_instruction, self.bytes.len());
+        self.emit_push_from_register(src);
+        #[cfg(not(feature = "trace"))]
         {
-            let producer = self.latest_instruction;
-            if let Some(&opcode) = self.bytes.get(producer)
-                && let Some(marker) = call_operands::marker(Opcode::decode(opcode))
+            self.transfers.push((transfer, transfers::TAKE_TO_STACK));
+            // Append the producer's result directly if it only passes through
+            // the temporary. A jump can still enter at the transfer.
+            let (opcode, start) = if let Some(marker) =
+                call_operands::marker(Opcode::decode(self.bytes[producer]))
                 && read::<u32>(&self.bytes, producer + 1).0 == u32::from(src)
             {
                 self.transfers.push((producer, marker));
-            }
-            self.transfers
-                .push((self.bytes.len(), transfers::TAKE_TO_STACK));
+                (marker, producer)
+            } else {
+                (transfers::TAKE_TO_STACK, transfer)
+            };
+            self.continue_operands(start);
+            self.latest_operand = Some((opcode, start, self.bytes.len()));
         }
-        self.emit_push_from_register(src);
     }
 
     /// Transfer a temporary to the return accumulator at its final use.
@@ -257,6 +292,7 @@ impl BytecodeEmitter {
         #[cfg(not(feature = "trace"))]
         {
             self.latest_call = Some(self.bytes.len());
+            self.continue_operands(self.bytes.len());
         }
         if construct {
             self.emit_new(argument_count);
@@ -388,7 +424,9 @@ impl Bytecode {
         {
             let opcode = self.transfer_image.as_deref()?.get(pc as usize).copied()?;
             match Opcode::decode(opcode) {
-                transfers::TAKE_TO_STACK => Some(RegisterTransfer::Stack),
+                transfers::TAKE_TO_STACK | call_operands::START_WITH_TRANSFER => {
+                    Some(RegisterTransfer::Stack)
+                }
                 transfers::TAKE_TO_ACCUMULATOR => Some(RegisterTransfer::Accumulator),
                 transfers::POP_TO_ACCUMULATOR => Some(RegisterTransfer::PopAccumulator),
                 _ => None,
@@ -776,6 +814,7 @@ macro_rules! generate_opcodes {
             ];
             handlers[register_blocks::MARKER as usize] = register_blocks::enter;
             handlers[Opcode::Call as usize] = call::interpret_method_call;
+            handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;
             let mut index = 0;
             while index < call_operands::OPCODES.len() {
                 handlers[call_operands::OPCODES[index] as usize] = call_operands::evaluate;

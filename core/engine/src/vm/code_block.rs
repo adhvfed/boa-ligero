@@ -129,7 +129,7 @@ impl JitTieringCache {
 
 use super::{
     ElementIC, InlineCache,
-    opcode::{Address, Bytecode, Instruction, InstructionIterator, Opcode},
+    opcode::{Address, Bytecode, IndexOperand, Instruction, InstructionIterator, Opcode},
     pure_reader::{
         PureAffineLoopPlan, PureClosureAffineLoopPlan, PureClosureAffineStepPlan, PureFunctionPlan,
         PureGlobalAffineLoopPlan, PureGlobalAffineStepPlan, PureIndexedReaderLoopPlan,
@@ -525,6 +525,16 @@ impl CodeBlock {
     /// Returns true if this function an async function.
     pub(crate) fn is_ordinary(&self) -> bool {
         !self.is_async() && !self.is_generator()
+    }
+
+    /// Create the value of a literal in the constant pool.
+    #[inline]
+    pub(crate) fn literal(&self, index: IndexOperand) -> JsValue {
+        match &self.constants[usize::from(index)] {
+            Constant::BigInt(value) => value.clone().into(),
+            Constant::String(value) => value.clone().into(),
+            _ => unreachable!("constant should be a string or bigint"),
+        }
     }
 
     /// Whether an interpreted call needs only a frame and the runtime limit checks.
