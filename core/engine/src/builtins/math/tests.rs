@@ -329,3 +329,16 @@ fn trunc() {
         TestAction::assert_eq("Math.trunc(0.123)", 0.0),
     ]);
 }
+
+#[test]
+fn integral_results_keep_negative_zero() {
+    run_test_actions([
+        TestAction::assert("Object.is(Math.floor(-0), -0) && Object.is(Math.ceil(-0.5), -0)"),
+        TestAction::assert("Object.is(Math.trunc(-0.5), -0) && Object.is(Math.round(-0.5), -0)"),
+        TestAction::assert("Object.is(Math.min(0, -0), -0) && Object.is(Math.max(0, -0), 0)"),
+        TestAction::assert("Object.is(Math.abs(-0), 0) && Number.isNaN(Math.floor(NaN))"),
+        TestAction::assert("Math.floor(-2147483648.5) === -2147483649"),
+        TestAction::assert("Math.abs(-2147483648) === 2147483648 && Math.max() === -Infinity"),
+        TestAction::assert("Math.floor(2147483647.5) + 1 === 2147483648"),
+    ]);
+}

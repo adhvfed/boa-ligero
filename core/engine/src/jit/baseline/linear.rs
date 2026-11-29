@@ -724,7 +724,7 @@ extern "C" fn read_indexed_data(context: *mut Context, dst: u32, object: u32, ke
     let context = unsafe { &mut *context };
     let vm = &mut context.vm;
     let value = (|| {
-        let index = u32::try_from(vm.get_register(key as usize).as_integer32()?).ok()?;
+        let index = vm.get_register(key as usize).as_index()?;
         let object = vm.get_register(object as usize).as_object_borrowed()?;
         if !object.is_array() {
             return None;
@@ -743,11 +743,7 @@ extern "C" fn write_indexed_data(context: *mut Context, value: u32, object: u32,
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     let vm = &context.vm;
-    let Some(index) = vm
-        .get_register(key as usize)
-        .as_integer32()
-        .and_then(|index| u32::try_from(index).ok())
-    else {
+    let Some(index) = vm.get_register(key as usize).as_index() else {
         return 0;
     };
     let Some(array) = vm.get_register(object as usize).as_object_borrowed() else {
