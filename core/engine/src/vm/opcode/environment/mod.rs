@@ -61,25 +61,31 @@ impl This {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn try_load(dst: RegisterOperand, context: &mut Context) -> bool {
+        let Some(receiver) = Self::try_read(context) else {
+            return false;
+        };
+        // The raw receiver is already the ordinary `this` value.
+        context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
+        context.vm.set_register(dst.into(), receiver);
+        true
+    }
+
+    /// Read `this` if the frame already holds its final value.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn try_read(context: &Context) -> Option<JsValue> {
         let frame = context.vm.frame();
         let receiver = &context.vm.stack.stack[frame.this_index()];
-        let needs_cache = !frame.has_this_value_cached();
-        if needs_cache {
+        if !frame.has_this_value_cached() {
             let code = frame.code_block();
             if code.has_function_scope()
                 || code.this_mode == ThisMode::Lexical
                 || (!code.strict() && !receiver.is_object())
             {
-                return false;
+                return None;
             }
         }
-        let receiver = receiver.clone();
-        if needs_cache {
-            // The raw receiver is already the ordinary `this` value.
-            context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
-        }
-        context.vm.set_register(dst.into(), receiver);
-        true
+        Some(receiver.clone())
     }
 
     #[inline(always)]
