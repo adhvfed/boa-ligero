@@ -1084,13 +1084,18 @@ impl Vm {
 
     /// Enter a call to code that [enters directly](CodeBlock::enters_directly).
     #[cfg(not(feature = "trace"))]
-    pub(crate) fn push_direct_frame(&mut self, function: &OrdinaryFunction, argument_count: usize) {
+    pub(crate) fn push_direct_frame(
+        &mut self,
+        function: &OrdinaryFunction,
+        argument_count: usize,
+        reuse_arguments: bool,
+    ) {
         let code = &function.code;
         let argument_count = argument_count as u32;
-        let slots = if code.argument_prologue_end == 0 {
-            self.stack.push_registers(code, argument_count)
-        } else {
+        let slots = if reuse_arguments && code.argument_prologue_end != 0 {
             self.stack.reuse_arguments(code, argument_count)
+        } else {
+            self.stack.push_registers(code, argument_count)
         };
 
         self.start_frame(code);
@@ -1610,6 +1615,26 @@ impl Context {
         Ok(())
     }
 
+    /// Charge an instruction run if it ends before the next deadline check and
+    /// fits the remaining allowance. A miss leaves both counters untouched.
+    #[inline]
+    fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
+        let has_deadline = self.execution_deadline.is_some();
+        if has_deadline && self.execution_deadline_check_countdown < count {
+            return false;
+        }
+        if let Some(remaining) = &mut self.instruction_budget_remaining {
+            let Some(left) = remaining.checked_sub(usize::from(count)) else {
+                return false;
+            };
+            *remaining = left;
+        }
+        if has_deadline {
+            self.execution_deadline_check_countdown -= count;
+        }
+        true
+    }
+
     #[inline(always)]
     fn check_execution_deadline(&mut self) -> Result<(), crate::error::EngineError> {
         const CHECK_INTERVAL: u8 = 128;
@@ -1737,7 +1762,7 @@ impl Context {
         if result_place != ResultPlace::STACK {
             self.vm.stack.truncate(frame_pointer);
             self.vm.discard_frame();
-            self.vm.deliver_result(result_place, result);
+            self.deliver_call_result(result_place, result);
             return ControlFlow::Continue(());
         }
 
@@ -1746,6 +1771,22 @@ impl Context {
         self.vm.stack.push(result);
         self.vm.discard_frame();
         ControlFlow::Continue(())
+    }
+
+    /// Store a planned result when its collecting instructions can be skipped.
+    /// Otherwise the interpreter picks it up at the original continuation.
+    #[inline]
+    fn deliver_call_result(&mut self, place: ResultPlace, value: JsValue) {
+        let count = if place == ResultPlace::ACCUMULATOR {
+            2
+        } else {
+            1
+        };
+        if self.requires_execution_checkpoints() && !self.try_charge_fused_instructions(count) {
+            self.vm.stack.push(value);
+        } else {
+            self.vm.deliver_result(place, value);
+        }
     }
 
     /// Perform the normal VM return transition for generated code.
@@ -2695,9 +2736,7 @@ impl Context {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn allows_direct_entry(&self) -> bool {
-        !self.requires_execution_checkpoints()
-            && !self.observes_interpreter_instructions()
-            && !self.exceeds_runtime_limits()
+        !self.observes_interpreter_instructions() && !self.exceeds_runtime_limits()
     }
 }
 

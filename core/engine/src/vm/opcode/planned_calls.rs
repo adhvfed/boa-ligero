@@ -84,7 +84,7 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
     operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if context.requires_execution_checkpoints() || context.observes_interpreter_instructions() {
+    if context.observes_interpreter_instructions() {
         return Opcode::dispatch_canonical(context, pc, completion);
     }
     // SAFETY: The interpreter owns the operand stream through decoding.
@@ -107,7 +107,7 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
     let control = match completed {
         Ok(true) => {
             let value = context.vm.stack.pop();
-            context.vm.deliver_result(result, value);
+            context.deliver_call_result(result, value);
             ControlFlow::Continue(())
         }
         Ok(false) if CONSTRUCT => {
@@ -127,9 +127,43 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use indoc::indoc;
 
-    use crate::{Context, JsValue, Source, js_string};
+    use crate::{Context, JsValue, Source, js_string, vm::ResultPlace};
+
+    #[test]
+    fn fused_result_stops_at_the_original_budget_or_deadline_boundary() {
+        let mut context = Context::default();
+        let pc = context.vm.frame().pc;
+        let value = JsValue::new(25);
+
+        context.set_instruction_budget(1);
+        context.deliver_call_result(ResultPlace::ACCUMULATOR, value.clone());
+        assert_eq!(context.vm.frame().pc, pc);
+        assert_eq!(context.instruction_budget_remaining(), Some(1));
+        assert_eq!(context.vm.stack.pop(), value);
+
+        context.set_instruction_budget(2);
+        context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(1)));
+        context.execution_deadline_check_countdown = 1;
+        context.deliver_call_result(ResultPlace::ACCUMULATOR, value.clone());
+        assert_eq!(context.vm.frame().pc, pc);
+        assert_eq!(context.instruction_budget_remaining(), Some(2));
+        assert_eq!(context.execution_deadline_check_countdown, 1);
+        assert_eq!(context.vm.stack.pop(), value);
+
+        context.execution_deadline_check_countdown = 2;
+        context.deliver_call_result(ResultPlace::ACCUMULATOR, value.clone());
+        assert_eq!(
+            context.vm.frame().pc,
+            pc + ResultPlace::ACCUMULATOR.collector_width()
+        );
+        assert_eq!(context.instruction_budget_remaining(), Some(0));
+        assert_eq!(context.execution_deadline_check_countdown, 0);
+        assert_eq!(context.vm.get_return_value(), value);
+    }
 
     #[test]
     fn planned_calls_preserve_operand_order_and_continuations() {

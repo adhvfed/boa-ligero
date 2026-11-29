@@ -471,7 +471,10 @@ impl Call {
                     && context.allows_direct_entry()
                 {
                     // The callee stays in the header of the new frame.
-                    context.vm.push_direct_frame(&function, argument_count);
+                    let reuse_arguments = !context.requires_execution_checkpoints();
+                    context
+                        .vm
+                        .push_direct_frame(&function, argument_count, reuse_arguments);
                     return Ok(false);
                 }
                 if let Some(invocation) =
