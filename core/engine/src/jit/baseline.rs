@@ -240,6 +240,15 @@ impl Plan {
         let property_copy = property::copy_signature(&mut builder, &*backend.module);
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut property_caches = Vec::new();
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let loops = backend
+            .optimizing
+            .as_ref()
+            .filter(|_| inline && !backend.observes_interpreted_sites())
+            .map(|tier| tier.loops.collect(code, &self.operations))
+            .unwrap_or_default();
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let loop_signature = optimizing::loops::Site::signature(&mut builder, &*backend.module);
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
@@ -319,6 +328,10 @@ impl Plan {
                 None
             };
             builder.switch_to_block(blocks[&operation.pc]);
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(site) = loops.iter().find(|site| site.header == operation.pc) {
+                site.emit(&mut builder, loop_signature, ctx, &blocks);
+            }
             #[cfg(not(feature = "trace"))]
             if operation.pc == 0
                 && let Some(forwarded) = forwarded_apply
@@ -610,6 +623,10 @@ impl Plan {
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         backend.property_caches.extend(property_caches);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if let Some(tier) = backend.optimizing.as_mut().filter(|_| !loops.is_empty()) {
+            tier.loops.retain(loops);
+        }
         if let Some(call_sites) = call_sites {
             backend.boxed_call_sites.push(call_sites);
         }
