@@ -331,6 +331,17 @@ impl InlineCache {
         Ok(())
     }
 
+    /// Validate a cached ordinary addition against a proposed receiver layout.
+    /// The caller must check that the receiver can add properties.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn addition_shape(&self, shape: &Shape) -> Option<Shape> {
+        self.transition
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.destination_for_shape(shape))
+    }
+
     pub(crate) fn cache_addition(
         &self,
         key: &crate::property::PropertyKey,

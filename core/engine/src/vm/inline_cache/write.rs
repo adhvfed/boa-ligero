@@ -102,11 +102,14 @@ impl WriteTransition {
     }
 
     pub(super) fn destination(&self, object: &ErasedObject) -> Option<Shape> {
-        let shape = object.shape();
-        if !object.extensible
-            || !self.before.points_to(shape)
-            || !Self::prototypes_match(shape, &self.prototypes)
-        {
+        if !object.extensible {
+            return None;
+        }
+        self.destination_for_shape(object.shape())
+    }
+
+    pub(super) fn destination_for_shape(&self, shape: &Shape) -> Option<Shape> {
+        if !self.before.points_to(shape) || !Self::prototypes_match(shape, &self.prototypes) {
             return None;
         }
         self.after.upgrade()
