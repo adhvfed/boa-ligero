@@ -67,7 +67,7 @@ impl This {
     /// `stack` must be the start of the value stack that holds `frame`.
     #[cfg(not(feature = "trace"))]
     #[inline]
-    pub(super) unsafe fn try_read(
+    pub(super) unsafe fn try_read_operand(
         frame: &CallFrame,
         stack: *const JsValue,
     ) -> Option<*const JsValue> {

@@ -178,7 +178,7 @@ pub(super) unsafe fn evaluate(
                 PUSH_ZERO => (Some(JsValue::new(0)), 2 * REGISTER_INSTRUCTION_WIDTH),
                 PUSH_NULL => (Some(JsValue::null()), 2 * REGISTER_INSTRUCTION_WIDTH),
                 PUSH_RECEIVER => (
-                    This::try_read(frame, start).map(|receiver| (*receiver).clone()),
+                    This::try_read_operand(frame, start).map(|receiver| (*receiver).clone()),
                     2 * REGISTER_INSTRUCTION_WIDTH,
                 ),
                 PUSH_LITERAL => {
@@ -199,7 +199,9 @@ pub(super) unsafe fn evaluate(
                     let object = match opcode {
                         PUSH_METHOD => Some(std::mem::take(&mut *register(1))),
                         PUSH_LOCAL_METHOD => Some((*register(1)).clone()),
-                        _ => This::try_read(frame, start).map(|receiver| (*receiver).clone()),
+                        _ => {
+                            This::try_read_operand(frame, start).map(|receiver| (*receiver).clone())
+                        }
                     };
                     let Some(object) = object else {
                         break (opcode, false);
