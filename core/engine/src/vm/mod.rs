@@ -18,7 +18,10 @@ use crate::{
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
+use thin_vec::ThinVec;
 
+#[cfg(not(feature = "trace"))]
+use crate::builtins::function::OrdinaryFunction;
 #[cfg(feature = "trace")]
 use crate::sys::time::Instant as TraceInstant;
 #[cfg(any(feature = "jit", feature = "trace"))]
@@ -44,8 +47,10 @@ pub use {
     source_info::{NativeSourceInfo, SourcePath},
 };
 
-pub(crate) use call_frame::BindingReference;
+pub(crate) use call_frame::{BindingReference, ResultPlace};
 
+#[cfg(not(feature = "trace"))]
+pub(crate) use code_block::CallEntry;
 pub(crate) use code_block::{GlobalFunctionBinding, PureNumericLoopCache};
 #[cfg(feature = "jit")]
 pub(crate) use code_block::{JitAdmissionState, JitLeafEntryCache, JitTieringCache};
@@ -105,6 +110,10 @@ pub struct Vm {
     pub(crate) stack: Stack,
 
     pub(crate) return_value: JsValue,
+
+    /// The empty binding stack of an earlier frame. The next frame that
+    /// assigns a binding by reference uses its allocation.
+    spare_binding_stack: ThinVec<BindingReference>,
 
     /// When an error is thrown, the pending exception is set.
     ///
@@ -256,6 +265,16 @@ pub struct Vm {
     pub(crate) emotion_hash_fast_calls: u64,
 }
 
+/// The start offset of a call and its place on the stack.
+#[derive(Clone, Copy, Debug)]
+struct FrameSlots {
+    pc: u32,
+    fp: u32,
+    rp: u32,
+    argument_count: u32,
+    this_offset: u32,
+}
+
 /// The stack holds the [`JsValue`]s for the calling convention and registers.
 ///
 /// The stack is persistent across frames.
@@ -291,6 +310,75 @@ impl Stack {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
+    }
+
+    /// Release the values at and after `len`.
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        let end = self.stack.len();
+        if len >= end {
+            return;
+        }
+        // SAFETY: The values from `len` to `end` are initialized. The shorter
+        // length keeps the vector from dropping them again.
+        unsafe {
+            self.stack.set_len(len);
+            let values = self.stack.as_ptr();
+            for index in len..end {
+                values.add(index).read().release();
+            }
+        }
+    }
+
+    /// Append `undefined` values until the stack has `len` values.
+    #[inline]
+    fn extend_to(&mut self, len: usize) {
+        let start = self.stack.len();
+        self.stack.reserve(len.saturating_sub(start));
+        let values = self.stack.as_mut_ptr();
+        for index in start..len {
+            // SAFETY: The reservation above covers every index up to `len`.
+            unsafe { values.add(index).write(JsValue::undefined()) };
+        }
+        // SAFETY: Every value up to `len` is initialized.
+        unsafe { self.stack.set_len(len.max(start)) };
+    }
+
+    /// Push the registers of a call after its arguments.
+    #[inline]
+    fn push_registers(&mut self, code: &CodeBlock, argument_count: u32) -> FrameSlots {
+        let rp = self.stack.len() as u32;
+        self.extend_to((rp + code.register_count) as usize);
+        FrameSlots {
+            pc: 0,
+            fp: rp - argument_count - CallFrame::FUNCTION_PROLOGUE,
+            rp,
+            argument_count,
+            this_offset: 0,
+        }
+    }
+
+    /// Turn a call's incoming argument slots into its parameter registers.
+    #[inline]
+    fn reuse_arguments(&mut self, code: &CodeBlock, argument_count: u32) -> FrameSlots {
+        let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
+        let start = self.stack.len() - argument_count as usize - header_size;
+        let register_count = code.register_count as usize;
+
+        // These calls have no arguments object or rest parameter. The compiler
+        // places the parameter registers immediately after the two header slots.
+        self.truncate(start + header_size + code.parameter_length as usize);
+        self.extend_to(start + register_count + header_size);
+        let (registers, header) = self.stack[start..].split_at_mut(register_count);
+        registers[..header_size].swap_with_slice(header);
+
+        FrameSlots {
+            pc: code.argument_prologue_end,
+            fp: start as u32,
+            rp: start as u32,
+            argument_count: argument_count.min(code.parameter_length),
+            this_offset: code.register_count,
+        }
     }
 
     /// Get a register value by index, relative to the given frame's `rp`.
@@ -504,7 +592,7 @@ impl Stack {
         result: JsValue,
     ) {
         let record_start = self.stack.len() - argument_count - 2;
-        self.stack.truncate(record_start);
+        self.truncate(record_start);
         self.stack.push(result);
     }
 
@@ -683,6 +771,7 @@ impl Vm {
             current_frame_ptr,
             stack: Stack::new(1024),
             return_value: JsValue::undefined(),
+            spare_binding_stack: ThinVec::new(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
@@ -983,14 +1072,11 @@ impl Vm {
         //       since generator-like functions push the same call
         //       frame with pre-built stack and registers (fp and rp already set).
         if !frame.registers_already_pushed() {
-            let current_stack_length = self.stack.stack.len() as u32;
-            frame.fp = current_stack_length - frame.argument_count - CallFrame::FUNCTION_PROLOGUE;
-
-            let register_count = frame.code_block.register_count as usize;
-            frame.rp = self.stack.stack.len() as u32;
-            self.stack
+            let slots = self
                 .stack
-                .resize_with(frame.rp as usize + register_count, JsValue::undefined);
+                .push_registers(&frame.code_block, frame.argument_count);
+            frame.fp = slots.fp;
+            frame.rp = slots.rp;
         }
 
         self.install_frame(frame);
@@ -998,48 +1084,100 @@ impl Vm {
 
     /// Use the incoming argument slots as the local parameter registers.
     pub(crate) fn push_frame_reusing_arguments(&mut self, mut frame: CallFrame) {
-        let stack = &mut self.stack.stack;
-        let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
-        let start = stack.len() - frame.argument_count as usize - header_size;
-        let register_count = frame.code_block.register_count as usize;
-        let parameter_count = frame.code_block.parameter_length as usize;
-
-        // These frames have no arguments object or rest parameter. The compiler
-        // places the parameter registers immediately after the two header slots.
-        stack.truncate(start + header_size + parameter_count);
-        stack.resize_with(start + register_count + header_size, JsValue::undefined);
-        let (registers, header) = stack[start..].split_at_mut(register_count);
-        registers[..header_size].swap_with_slice(header);
-
-        frame.fp = start as u32;
-        frame.rp = frame.fp;
-        frame.argument_count = frame.argument_count.min(frame.code_block.parameter_length);
-        frame.this_offset = frame.code_block.register_count;
-        frame.pc = frame.code_block.argument_prologue_end;
+        let slots = self
+            .stack
+            .reuse_arguments(&frame.code_block, frame.argument_count);
+        frame.pc = slots.pc;
+        frame.fp = slots.fp;
+        frame.rp = slots.rp;
+        frame.argument_count = slots.argument_count;
+        frame.this_offset = slots.this_offset;
         self.install_frame(frame);
     }
 
-    fn install_frame(&mut self, mut frame: CallFrame) {
-        // Each function call starts with an implicit `undefined` return value.
-        self.return_value = JsValue::undefined();
+    /// Enter a call to code that [enters directly](CodeBlock::enters_directly).
+    #[cfg(not(feature = "trace"))]
+    pub(crate) fn push_direct_frame(
+        &mut self,
+        function: &OrdinaryFunction,
+        argument_count: usize,
+        reuse_arguments: bool,
+    ) {
+        let code = &function.code;
+        let argument_count = argument_count as u32;
+        let slots = if reuse_arguments && code.argument_prologue_end != 0 {
+            self.stack.reuse_arguments(code, argument_count)
+        } else {
+            self.stack.push_registers(code, argument_count)
+        };
 
+        self.start_frame(code);
+        let active_runnable = function
+            .script_or_module
+            .clone()
+            .or_else(|| self.frame().active_runnable.clone());
+        let environments = function.environments.clone();
+        let env_fp = environments.len() as u32;
+        self.add_frame(CallFrame {
+            pc: slots.pc,
+            fp: slots.fp,
+            rp: slots.rp,
+            argument_count: slots.argument_count,
+            this_offset: slots.this_offset,
+            env_fp,
+            ..CallFrame::new(
+                code.clone(),
+                active_runnable,
+                environments,
+                function.realm().clone(),
+            )
+        });
+    }
+
+    fn install_frame(&mut self, mut frame: CallFrame) {
         // Keep carrying the last active runnable in case the current callframe
         // yields.
         if frame.active_runnable.is_none() {
             let current = self.frame();
             frame.active_runnable.clone_from(&current.active_runnable);
         }
+        self.start_frame(&frame.code_block);
+        self.add_frame(frame);
+    }
+
+    /// Record a call to `code` from the current frame.
+    #[inline]
+    fn start_frame(&mut self, code: &CodeBlock) {
+        // Each function call starts with an implicit `undefined` return value.
+        self.return_value.overwrite(JsValue::undefined());
 
         let current_pc = self.frame().pc;
         self.shadow_stack
-            .push_bytecode(current_pc, frame.code_block().source_info.clone());
+            .push_bytecode(current_pc, code.source_info.clone());
+    }
 
-        self.frames.push(frame);
-        // Re-derive `current_frame_ptr` after the push: pushing onto `frames`
-        // can reallocate and invalidate any prior pointer into the buffer.
-        // SAFETY: we just pushed, so `last_mut()` is `Some`.
-        self.current_frame_ptr =
-            std::ptr::NonNull::from(unsafe { self.frames.last_mut().unwrap_unchecked() });
+    /// Make `frame` the current frame.
+    #[allow(
+        clippy::inline_always,
+        reason = "builds the frame in its place in the frame stack"
+    )]
+    #[inline(always)]
+    fn add_frame(&mut self, frame: CallFrame) {
+        // Reserving first leaves no unwinding path that needs a copy of the frame.
+        let depth = self.frames.len();
+        if depth == self.frames.capacity() {
+            self.frames.reserve(1);
+        }
+        // The current frame pointer follows the storage, which the reservation
+        // can move.
+        // SAFETY: The capacity covers the new frame, which is initialized
+        // before the length includes it.
+        unsafe {
+            let slot = self.frames.as_mut_ptr().add(depth);
+            slot.write(frame);
+            self.frames.set_len(depth + 1);
+            self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot);
+        }
     }
 
     pub(crate) fn push_frame_with_stack(
@@ -1070,14 +1208,44 @@ impl Vm {
         popped
     }
 
+    /// Save the reference of a binding that the current frame assigns later.
+    #[inline]
+    pub(crate) fn push_binding_reference(&mut self, binding: BindingReference) {
+        // SAFETY: The same invariant as `frame_mut`. The frame is not part of
+        // the spare stack.
+        let frame = unsafe { self.current_frame_ptr.as_mut() };
+        if frame.binding_stack.capacity() == 0 {
+            frame.binding_stack = std::mem::take(&mut self.spare_binding_stack);
+        }
+        frame.binding_stack.push(binding);
+    }
+
     /// Drop the current frame in place after an ordinary return.
     fn discard_frame(&mut self) {
         let caller_depth = self.frames.len() - 1;
         assert!(caller_depth > 0, "cannot discard the dummy frame");
         self.shadow_stack.pop();
+        let frame = self.frame_mut();
+        if frame.binding_stack.capacity() != 0 {
+            let mut bindings = std::mem::take(&mut frame.binding_stack);
+            bindings.clear();
+            self.spare_binding_stack = bindings;
+        }
         self.frames.truncate(caller_depth);
         self.current_frame_ptr =
             std::ptr::NonNull::from(self.frames.last_mut().expect("caller frame must exist"));
+    }
+
+    /// Store a call's result and skip the instructions that would collect it.
+    #[inline]
+    pub(crate) fn deliver_result(&mut self, place: ResultPlace, value: JsValue) {
+        self.frame_mut().pc += place.collector_width();
+        match place {
+            ResultPlace::STACK => self.stack.push(value),
+            ResultPlace::DISCARD => drop(value),
+            ResultPlace::ACCUMULATOR => self.set_return_value(value),
+            register => self.set_register(register.to_bits() as usize, value),
+        }
     }
 
     /// Handles an exception thrown at position `pc`.
@@ -1460,6 +1628,26 @@ impl Context {
         Ok(())
     }
 
+    /// Charge an instruction run if it ends before the next deadline check and
+    /// fits the remaining allowance. A miss leaves both counters untouched.
+    #[inline]
+    fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
+        let has_deadline = self.execution_deadline.is_some();
+        if has_deadline && self.execution_deadline_check_countdown < count {
+            return false;
+        }
+        if let Some(remaining) = &mut self.instruction_budget_remaining {
+            let Some(left) = remaining.checked_sub(usize::from(count)) else {
+                return false;
+            };
+            *remaining = left;
+        }
+        if has_deadline {
+            self.execution_deadline_check_countdown -= count;
+        }
+        true
+    }
+
     #[inline(always)]
     fn check_execution_deadline(&mut self) -> Result<(), crate::error::EngineError> {
         const CHECK_INTERVAL: u8 = 128;
@@ -1578,17 +1766,40 @@ impl Context {
         let frame = self.vm.frame();
         let exit_early = frame.exit_early();
         let frame_pointer = frame.frame_pointer();
+        let result_place = frame.result_place;
         let result = self.vm.take_return_value();
         if exit_early {
             self.vm.stack.stack.truncate(frame_pointer);
             return ControlFlow::Break(CompletionRecord::Return(result));
         }
+        if result_place != ResultPlace::STACK {
+            self.vm.stack.truncate(frame_pointer);
+            self.vm.discard_frame();
+            self.deliver_call_result(result_place, result);
+            return ControlFlow::Continue(());
+        }
 
-        // The return value takes the place of the callee's receiver.
-        self.vm.stack.stack.truncate(frame_pointer + 1);
-        self.vm.stack.stack[frame_pointer] = result;
+        // The return value takes the place of the callee's frame.
+        self.vm.stack.truncate(frame_pointer);
+        self.vm.stack.push(result);
         self.vm.discard_frame();
         ControlFlow::Continue(())
+    }
+
+    /// Store a planned result when its collecting instructions can be skipped.
+    /// Otherwise the interpreter picks it up at the original continuation.
+    #[inline]
+    fn deliver_call_result(&mut self, place: ResultPlace, value: JsValue) {
+        let count = if place == ResultPlace::ACCUMULATOR {
+            2
+        } else {
+            1
+        };
+        if self.requires_execution_checkpoints() && !self.try_charge_fused_instructions(count) {
+            self.vm.stack.push(value);
+        } else {
+            self.vm.deliver_result(place, value);
+        }
     }
 
     /// Perform the normal VM return transition for generated code.
@@ -2511,21 +2722,34 @@ impl Context {
         // two independent limits (the costs are additive: a page can
         // interleave both kinds of recursion freely).
         //
-        // Subtract 1 to exclude the dummy frame at index 0.
-        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(
-            self.vm
-                .host_call_depth
-                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
-        );
-        if self.vm.runtime_limits.recursion_limit() <= recursion_depth
-            || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
-        {
+        if self.exceeds_runtime_limits() {
             return Err(JsNativeError::range()
                 .with_message("Maximum call stack size exceeded")
                 .into());
         }
 
         Ok(())
+    }
+
+    /// Whether a new frame would exceed the call depth or the value stack limit.
+    #[inline]
+    fn exceeds_runtime_limits(&self) -> bool {
+        // Subtract 1 to exclude the dummy frame at index 0.
+        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(
+            self.vm
+                .host_call_depth
+                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
+        );
+        self.vm.runtime_limits.recursion_limit() <= recursion_depth
+            || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
+    }
+
+    /// Whether a call to code that [enters directly](CodeBlock::enters_directly)
+    /// can skip the general checks.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn allows_direct_entry(&self) -> bool {
+        !self.observes_interpreter_instructions() && !self.exceeds_runtime_limits()
     }
 }
 

@@ -7,7 +7,7 @@ use crate::{
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
     vm::{
-        BindingReference,
+        BindingReference, CallFrame,
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -120,13 +120,13 @@ impl GetNameGlobal {
         {
             return None;
         }
-        Self::read_cached_global(ic_index, context)
+        Self::read_cached_global(context.vm.frame(), ic_index)
     }
 
     #[inline(always)]
-    fn read_cached_global(ic_index: IndexOperand, context: &Context) -> Option<JsValue> {
-        let object = context.realm().global_object();
-        let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
+    pub(crate) fn read_cached_global(frame: &CallFrame, ic_index: IndexOperand) -> Option<JsValue> {
+        let object = frame.realm.global_object();
+        let ic = &frame.code_block().ic[usize::from(ic_index)];
         if !object.uses_ordinary_property_reads() {
             return None;
         }
@@ -140,7 +140,7 @@ impl GetNameGlobal {
         ic_index: IndexOperand,
         context: &mut Context,
     ) -> JsResult<()> {
-        if let Some(value) = Self::read_cached_global(ic_index, context) {
+        if let Some(value) = Self::read_cached_global(context.vm.frame(), ic_index) {
             context.vm.set_register(dst.into(), value);
             return Ok(());
         }
@@ -208,9 +208,7 @@ impl GetNameGlobalAndLocator {
             GetNameGlobal::get_global(dst, ic_index.into(), context)?;
             context
                 .vm
-                .frame_mut()
-                .binding_stack
-                .push(BindingReference::Global { ic_index });
+                .push_binding_reference(BindingReference::Global { ic_index });
             return Ok(());
         }
 
@@ -223,9 +221,7 @@ impl GetNameGlobalAndLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         context.vm.set_register(dst.into(), result);
         Ok(())
     }
@@ -253,9 +249,7 @@ impl GetLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
 
         Ok(())
     }
@@ -280,9 +274,7 @@ impl GetLocatorGlobal {
         {
             context
                 .vm
-                .frame_mut()
-                .binding_stack
-                .push(BindingReference::Global { ic_index });
+                .push_binding_reference(BindingReference::Global { ic_index });
             return Ok(());
         }
 
@@ -290,9 +282,7 @@ impl GetLocatorGlobal {
         context.find_runtime_binding(&mut binding_locator)?;
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         Ok(())
     }
 }
@@ -333,9 +323,7 @@ impl GetNameAndLocator {
 
         context
             .vm
-            .frame_mut()
-            .binding_stack
-            .push(BindingReference::Locator(binding_locator));
+            .push_binding_reference(BindingReference::Locator(binding_locator));
         context.vm.set_register(value.into(), result);
         Ok(())
     }

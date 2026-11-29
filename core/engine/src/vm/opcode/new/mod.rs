@@ -11,6 +11,16 @@ pub(crate) struct New;
 impl New {
     #[inline(always)]
     pub(super) fn operation(argument_count: IndexOperand, context: &mut Context) -> JsResult<()> {
+        Self::try_construct(argument_count, context)?;
+        Ok(())
+    }
+
+    /// Construct with the prepared operands. Returns whether the result is complete.
+    #[inline(always)]
+    pub(super) fn try_construct(
+        argument_count: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         let func = context
             .vm
             .stack
@@ -26,8 +36,7 @@ impl New {
 
         context.vm.stack.push(cons.clone()); // Push new.target
 
-        cons.__construct__(argument_count.into()).resolve(context)?;
-        Ok(())
+        cons.__construct__(argument_count.into()).resolve(context)
     }
 
     #[cfg(feature = "jit")]

@@ -1710,7 +1710,7 @@ fn interpreter_reuses_slots_for_unobservable_simple_arguments() {
     assert_eq!(
         result,
         JsValue::from(js_str!(
-            "true,receiver,left,missing|true,receiver,left,right|false,changed,2|false,default|false,object,rest|false,capture|false,eval|false,duplicate|false,construct|throw"
+            "true,receiver,left,missing|true,receiver,left,right|false,changed,2|false,default|false,object,rest|false,capture|false,eval|false,duplicate|true,construct|throw"
         ))
     );
 

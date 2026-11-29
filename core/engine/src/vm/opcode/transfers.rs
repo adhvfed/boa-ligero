@@ -2,14 +2,13 @@
 
 use std::{ops::ControlFlow, ptr::NonNull};
 
-use super::{Argument, Opcode, RegisterOperand};
+use super::{Argument, Opcode, REGISTER_INSTRUCTION_WIDTH, RegisterOperand};
 use crate::{Context, vm::CompletionRecord};
 
 pub(super) const TAKE_TO_STACK: Opcode = Opcode::Reserved15;
 pub(super) const TAKE_TO_ACCUMULATOR: Opcode = Opcode::Reserved16;
 pub(super) const POP_TO_ACCUMULATOR: Opcode = Opcode::Reserved17;
 pub(super) const CHECKED_RETURN: Opcode = Opcode::Reserved19;
-const REGISTER_INSTRUCTION_WIDTH: u32 = 1 + size_of::<u32>() as u32;
 
 #[inline]
 fn use_canonical(context: &Context) -> bool {
@@ -85,7 +84,7 @@ pub(super) unsafe fn checked_return(
 mod tests {
     use indoc::indoc;
 
-    use super::*;
+    use super::{super::call_operands::START_WITH_TRANSFER, *};
     use crate::{
         JsValue, Source, builtins::function::OrdinaryFunction, js_string,
         vm::opcode::InstructionIterator,
@@ -136,7 +135,7 @@ mod tests {
         let mut pops = 0;
         for (pc, canonical, _) in InstructionIterator::new(bytes) {
             let active = Opcode::decode(bytes.interpreter_bytes()[pc]);
-            if active == TAKE_TO_STACK {
+            if active == TAKE_TO_STACK || active == START_WITH_TRANSFER {
                 assert_eq!(canonical, Opcode::PushFromRegister);
                 take += 1;
             }

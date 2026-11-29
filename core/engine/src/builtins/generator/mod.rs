@@ -22,7 +22,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::JsValue,
-    vm::{CallFrame, CallFrameFlags, CompletionRecord, GeneratorResumeKind, Stack},
+    vm::{CallFrame, CallFrameFlags, CompletionRecord, GeneratorResumeKind, ResultPlace, Stack},
 };
 use boa_gc::{Finalize, Trace, custom_trace};
 
@@ -69,6 +69,9 @@ impl GeneratorContext {
         let mut frame = context.vm.frame().clone();
         frame.environments = context.vm.frame().environments.clone();
         frame.realm = context.realm().clone();
+        // Creating or suspending a generator leaves its result on the caller's
+        // stack. A resumed frame returns to the host.
+        frame.result_place = ResultPlace::STACK;
 
         // Split the stack at fp. The split-off portion starts at what was fp,
         // so adjust rp and fp to be relative to the new base.

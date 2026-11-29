@@ -17,7 +17,7 @@ use crate::{
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::opcode::Operation,
+    vm::{ResultPlace, opcode::Operation},
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
@@ -433,106 +433,137 @@ impl Call {
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
         match Self::try_call::<SHORT_METHODS, BOXED>(argument_count, context) {
-            Ok(false) => Self::run_denied_leaf(context),
+            Ok(false) => Self::enter_callee(ResultPlace::STACK, context),
             Ok(true) => ControlFlow::Continue(()),
             Err(error) => context.handle_error(error),
         }
     }
 
+    /// Call the prepared operands. Returns whether the result is complete.
     #[inline(always)]
-    fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
+    pub(super) fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> JsResult<bool> {
         let argument_count = usize::from(argument_count);
-        let func = context
-            .vm
-            .stack
-            .calling_convention_get_function(argument_count);
-
-        let Some(object) = func.as_object() else {
+        let func = std::ptr::from_ref(
+            context
+                .vm
+                .stack
+                .calling_convention_get_function(argument_count),
+        );
+        // SAFETY: The stack slot is live here, and the borrow copies its object
+        // pointer. Each path below ends its uses of that pointer, or holds its
+        // own reference to the callee, before the slot can change.
+        let Some(object) = (unsafe { (*func).as_object_borrowed() }) else {
             return Err(Self::handle_not_callable());
         };
 
-        if let Some(function) = object.downcast_ref::<OrdinaryFunction>() {
+        if object.is::<OrdinaryFunction>() {
+            // SAFETY: The type was checked above.
+            let function = unsafe { object.downcast_ref_unchecked::<OrdinaryFunction>() };
             #[cfg(not(feature = "trace"))]
-            if SHORT_METHODS
-                && let Some(invocation) =
+            if SHORT_METHODS {
+                // Tiering counts entries and can start native code from a
+                // frame with separate argument slots.
+                if !context.collects_jit_feedback()
+                    && function.code.enters_directly()
+                    && context.allows_direct_entry()
+                {
+                    // The callee stays in the header of the new frame.
+                    let reuse_arguments = !context.requires_execution_checkpoints();
+                    context
+                        .vm
+                        .push_direct_frame(&function, argument_count, reuse_arguments);
+                    return Ok(false);
+                }
+                if let Some(invocation) =
                     super::short_methods::invocation(&function, argument_count, context)
-            {
-                match invocation.plan {
-                    super::short_methods::Plan::Body(body)
-                        if context.check_runtime_limits().is_ok() =>
-                    {
-                        let result = body.execute(
-                            invocation.code,
-                            &function,
-                            argument_count,
-                            context,
-                            invocation.receiver,
-                            &invocation.object.borrow(),
-                        );
-                        if let Some(result) = result {
-                            drop(function);
-                            #[cfg(test)]
-                            {
-                                context.vm.short_method_calls += 1;
-                            }
-                            context.vm.set_return_value(JsValue::undefined());
-                            context
-                                .vm
-                                .stack
-                                .calling_convention_complete_fast_call(argument_count, result);
-                            return Ok(true);
-                        }
-                    }
-                    super::short_methods::Plan::Forward(call) => {
-                        let prepared = invocation.object.try_borrow().ok().and_then(|receiver| {
-                            call.prepare(
+                {
+                    match invocation.plan {
+                        super::short_methods::Plan::Body(body)
+                            if context.check_runtime_limits().is_ok() =>
+                        {
+                            let result = body.execute(
                                 invocation.code,
                                 &function,
                                 argument_count,
                                 context,
                                 invocation.receiver,
-                                &receiver,
-                            )
-                        });
-                        if let Some(prepared) = prepared {
-                            // The prepared operands resume at the terminal bytecode.
-                            prepare_function_call::<false>(
-                                &object,
-                                function,
-                                argument_count,
-                                &mut InternalMethodCallContext::new(context),
-                            )?;
-                            prepared.install(context);
-                            #[cfg(test)]
-                            {
-                                context.vm.prepared_forward_calls += 1;
-                                #[cfg(feature = "jit")]
-                                if BOXED {
-                                    context.vm.boxed_prepared_forward_calls += 1;
+                                &invocation.object.borrow(),
+                            );
+                            if let Some(result) = result {
+                                drop(function);
+                                #[cfg(test)]
+                                {
+                                    context.vm.short_method_calls += 1;
                                 }
+                                context.vm.set_return_value(JsValue::undefined());
+                                context
+                                    .vm
+                                    .stack
+                                    .calling_convention_complete_fast_call(argument_count, result);
+                                return Ok(true);
                             }
-                            return Ok(false);
                         }
+                        super::short_methods::Plan::Forward(call) => {
+                            let prepared =
+                                invocation.object.try_borrow().ok().and_then(|receiver| {
+                                    call.prepare(
+                                        invocation.code,
+                                        &function,
+                                        argument_count,
+                                        context,
+                                        invocation.receiver,
+                                        &receiver,
+                                    )
+                                });
+                            if let Some(prepared) = prepared {
+                                // The prepared operands resume at the terminal bytecode.
+                                let callee = JsObject::clone(&object);
+                                prepare_function_call::<false>(
+                                    &callee,
+                                    function,
+                                    argument_count,
+                                    &mut InternalMethodCallContext::new(context),
+                                )?;
+                                prepared.install(context);
+                                #[cfg(test)]
+                                {
+                                    context.vm.prepared_forward_calls += 1;
+                                    #[cfg(feature = "jit")]
+                                    if BOXED {
+                                        context.vm.boxed_prepared_forward_calls += 1;
+                                    }
+                                }
+                                return Ok(false);
+                            }
+                        }
+                        super::short_methods::Plan::Body(_)
+                        | super::short_methods::Plan::Apply(_)
+                        | super::short_methods::Plan::Initializer(_) => {}
                     }
-                    super::short_methods::Plan::Body(_)
-                    | super::short_methods::Plan::Apply(_)
-                    | super::short_methods::Plan::Initializer(_) => {}
                 }
             }
-            if Self::try_emotion_hash(&function, argument_count, context)? {
-                return Ok(true);
+
+            // The general path can complete the call and release the stack's
+            // reference to the callee.
+            let callee = JsObject::clone(&object);
+            let completed = Self::try_emotion_hash(&function, argument_count, context);
+            if !matches!(completed, Ok(false)) {
+                // End the borrow before the callee's reference.
+                drop(function);
+                return completed;
             }
             prepare_function_call::<BOXED>(
-                &object,
+                &callee,
                 function,
                 argument_count,
                 &mut InternalMethodCallContext::new(context),
             )?;
             return Ok(false);
         }
+        let object = JsObject::clone(&object);
 
         // Emotion's generated-style hash and many other production bundles
         // call these two side-effect-free built-ins in tight loops. Going
@@ -625,12 +656,26 @@ impl Call {
         object.__call__(argument_count).resolve(context)
     }
 
+    /// Set the place of the new frame's result. A denied leaf also runs here.
     #[cfg(feature = "jit")]
-    fn run_denied_leaf(context: &mut Context) -> ControlFlow<crate::vm::CompletionRecord> {
-        let backend_id = context.active_jit_backend_id;
-        if backend_id == 0 {
+    #[inline(always)]
+    pub(super) fn enter_callee(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        if context.active_jit_backend_id == 0 {
+            context.vm.frame_mut().result_place = result;
             return ControlFlow::Continue(());
         }
+        Self::run_denied_leaf(result, context)
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_denied_leaf(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        let backend_id = context.active_jit_backend_id;
         let admission = context.vm.frame().code_block.jit_admission(backend_id);
         let frame_depth = context.vm.frames.len();
         if admission == crate::vm::JitAdmissionState::DeniedSmall {
@@ -658,6 +703,8 @@ impl Call {
                 );
             }
         }
+        // A prepared native leaf leaves its result on the stack.
+        context.vm.frame_mut().result_place = result;
         let may_run_directly = admission == crate::vm::JitAdmissionState::DeniedLeaf
             || admission == crate::vm::JitAdmissionState::DeniedSmall
             || (admission == crate::vm::JitAdmissionState::DeniedNoLoop
@@ -673,7 +720,11 @@ impl Call {
 
     #[cfg(not(feature = "jit"))]
     #[inline(always)]
-    fn run_denied_leaf(_: &mut Context) -> ControlFlow<crate::vm::CompletionRecord> {
+    pub(super) fn enter_callee(
+        result: ResultPlace,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        context.vm.frame_mut().result_place = result;
         ControlFlow::Continue(())
     }
 

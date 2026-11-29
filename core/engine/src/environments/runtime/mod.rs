@@ -481,12 +481,7 @@ impl Context {
     /// every access).
     #[inline]
     pub(crate) fn binding_locator_stable(&self) -> bool {
-        let global = self.vm.frame().realm.environment();
-        self.vm
-            .frame()
-            .environments
-            .current_declarative_ref(global)
-            .is_some_and(|env| !env.with() && !env.poisoned())
+        self.vm.frame().binding_locators_stable()
     }
 
     /// Gets the corresponding runtime binding of the provided `BindingLocator`, modifying

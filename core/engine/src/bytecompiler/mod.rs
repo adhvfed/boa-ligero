@@ -937,7 +937,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     pub(crate) fn push_from_register(&mut self, src: &Register) {
-        self.bytecode.emit_push_from_register(src.variable());
+        self.bytecode.emit_copy_register_to_stack(src.variable());
     }
 
     fn push_temporary(&mut self, src: Register) {
@@ -2132,7 +2132,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     if this.register_allocator.is_temporary(op) {
                         this.bytecode.emit_take_register_to_stack(op);
                     } else {
-                        this.bytecode.emit_push_from_register(op);
+                        this.bytecode.emit_copy_register_to_stack(op);
                     }
                 });
             }
@@ -3098,8 +3098,10 @@ impl<'ctx> ByteCompiler<'ctx> {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_access_preserve_this(access, &this, &dst);
-                self.push_temporary(this);
-                self.push_temporary(dst);
+                self.bytecode
+                    .emit_take_method_to_stack(this.variable(), dst.variable());
+                self.register_allocator.dealloc(this);
+                self.register_allocator.dealloc(dst);
             }
             Expression::Optional(opt) if kind == CallKind::Call => {
                 let this = self.register_allocator.alloc();
@@ -3198,19 +3200,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
             }
             CallKind::Call if contains_spread => compiler.bytecode.emit_call_spread(),
-            CallKind::Call => {
-                compiler
-                    .bytecode
-                    .emit_call((call.args().len() as u32).into());
-            }
             CallKind::New if contains_spread => compiler.bytecode.emit_new_spread(),
-            CallKind::New => compiler
+            CallKind::Call | CallKind::New => compiler
                 .bytecode
-                .emit_new((call.args().len() as u32).into()),
+                .emit_planned_call(kind == CallKind::New, (call.args().len() as u32).into()),
         }
         match dst {
-            CallResultDest::Register(dst) => compiler.pop_into_register(dst),
-            CallResultDest::Discard => compiler.bytecode.emit_pop(),
+            CallResultDest::Register(dst) => compiler.bytecode.emit_call_result(dst.variable()),
+            CallResultDest::Discard => compiler.bytecode.emit_discard_call_result(),
             CallResultDest::Stack => {} // leave result on stack
         }
     }
@@ -3244,6 +3241,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             argument_prologue_end: self.argument_prologue_end,
+            #[cfg(not(feature = "trace"))]
+            call_entry: Cell::new(crate::vm::CallEntry::default()),
             mapped_arguments_binding_indices,
             bytecode: self.bytecode.into_bytecode(),
             constants: self.constants,
