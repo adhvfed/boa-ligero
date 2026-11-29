@@ -1319,3 +1319,28 @@ fn holes_use_the_prototype_and_observable_property_definitions() {
         TestAction::assert("removed.length === 5 && Object.keys(removed).join() === '0,2'"),
     ]);
 }
+
+#[test]
+fn number_keys_match_their_string_keys() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const numbers = [
+                0.5 + 0.5, -0, 1.5, -1, NaN, Infinity, 1e21,
+                4294967294, 4294967295, 4294967296, 2147483648,
+            ];
+            function roundTrip(target, key) {
+                target[key] = 'value';
+                const found = target[String(key)] === 'value' && key in target;
+                const index = Array.isArray(target) && target.length;
+                delete target[String(key)];
+                return found && !(key in target) && target[key] === undefined ? index : 'wrong';
+            }
+            const lengths = numbers.map(key => roundTrip([], key)).join();
+            const objects = numbers.map(key => roundTrip({}, key)).join();
+        "#}),
+        TestAction::assert("lengths === '2,1,0,0,0,0,0,4294967295,0,0,2147483649'"),
+        TestAction::assert("objects === numbers.map(() => false).join()"),
+        TestAction::assert("[7, 8][0.5 + 0.5] === 8 && [7, 8][-0] === 7"),
+        TestAction::assert("[7, 8][0.5] === undefined && 'ab'[0.5 + 0.5] === 'b'"),
+    ]);
+}

@@ -120,6 +120,15 @@ pub use boa_macros::js_value;
 #[repr(transparent)]
 pub struct JsValue(inner::InnerValue);
 
+#[inline]
+fn float_to_index(float: f64) -> Option<u32> {
+    let index = float as u32;
+    // `u32::MAX` is not an array index. Its key is an ordinary string.
+    #[allow(clippy::float_cmp)]
+    let exact = f64::from(index) == float && index != u32::MAX;
+    exact.then_some(index)
+}
+
 #[cfg(all(
     feature = "jit",
     target_pointer_width = "64",
@@ -825,6 +834,17 @@ impl JsValue {
         }
     }
 
+    /// Returns a number whose property key is an integer index. Both zeros
+    /// have the key `"0"`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn as_index(&self) -> Option<u32> {
+        if let Some(integer) = self.0.as_integer32() {
+            return u32::try_from(integer).ok();
+        }
+        float_to_index(self.0.as_float64()?)
+    }
+
     /// Returns an integer stored in the 32-bit integer representation.
     #[inline]
     pub(crate) fn as_integer32(&self) -> Option<i32> {
@@ -1168,7 +1188,10 @@ impl JsValue {
 
             // We also inline the call to `to_string`, removing the
             // double match against `self.variant()`.
-            JsVariant::Float64(float) => Ok(JsString::from(float).into()),
+            JsVariant::Float64(float) => Ok(match float_to_index(float) {
+                Some(index) => index.into(),
+                None => JsString::from(float).into(),
+            }),
             JsVariant::Undefined => Ok(js_string!("undefined").into()),
             JsVariant::Null => Ok(js_string!("null").into()),
             JsVariant::Boolean(true) => Ok(js_string!("true").into()),

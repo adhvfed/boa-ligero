@@ -22,6 +22,13 @@ use super::{BuiltInBuilder, IntrinsicObject};
 #[cfg(test)]
 mod tests;
 
+/// Return an exact int32 in the integer representation, so that later
+/// arithmetic and element accesses can use their integer paths.
+fn number(value: f64) -> JsValue {
+    let value = JsValue::new(value);
+    value.as_i32().map_or(value, JsValue::new)
+}
+
 /// Javascript `Math` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Math;
@@ -111,17 +118,17 @@ impl Math {
     /// [spec]: https://tc39.es/ecma262/#sec-math.abs
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/abs
     pub(crate) fn abs(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Ok(args
-            .get_or_undefined(0)
-            // 1. Let n be ? ToNumber(x).
-            .to_number(context)?
-            // 3. If n is -0𝔽, return +0𝔽.
-            // 2. If n is NaN, return NaN.
-            // 4. If n is -∞𝔽, return +∞𝔽.
-            // 5. If n < +0𝔽, return -n.
-            // 6. Return n.
-            .abs()
-            .into())
+        Ok(number(
+            args.get_or_undefined(0)
+                // 1. Let n be ? ToNumber(x).
+                .to_number(context)?
+                // 3. If n is -0𝔽, return +0𝔽.
+                // 2. If n is NaN, return NaN.
+                // 4. If n is -∞𝔽, return +∞𝔽.
+                // 5. If n < +0𝔽, return -n.
+                // 6. Return n.
+                .abs(),
+        ))
     }
 
     /// Get the arccos of a number.
@@ -328,16 +335,16 @@ impl Math {
     /// [spec]: https://tc39.es/ecma262/#sec-math.ceil
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/ceil
     pub(crate) fn ceil(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Ok(args
-            .get_or_undefined(0)
-            // 1. Let n be ? ToNumber(x).
-            .to_number(context)?
-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
-            // 3. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
-            // 4. If n is an integral Number, return n.
-            // 5. Return the smallest (closest to -∞) integral Number value that is not less than n.
-            .ceil()
-            .into())
+        Ok(number(
+            args.get_or_undefined(0)
+                // 1. Let n be ? ToNumber(x).
+                .to_number(context)?
+                // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+                // 3. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
+                // 4. If n is an integral Number, return n.
+                // 5. Return the smallest (closest to -∞) integral Number value that is not less than n.
+                .ceil(),
+        ))
     }
 
     /// Get the number of leading zeros in the 32 bit representation of a number
@@ -452,16 +459,16 @@ impl Math {
     /// [spec]: https://tc39.es/ecma262/#sec-math.floor
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/floor
     pub(crate) fn floor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Ok(args
-            .get_or_undefined(0)
-            // 1. Let n be ? ToNumber(x).
-            .to_number(context)?
-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
-            // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
-            // 4. If n is an integral Number, return n.
-            // 5. Return the greatest (closest to +∞) integral Number value that is not greater than n.
-            .floor()
-            .into())
+        Ok(number(
+            args.get_or_undefined(0)
+                // 1. Let n be ? ToNumber(x).
+                .to_number(context)?
+                // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+                // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
+                // 4. If n is an integral Number, return n.
+                // 5. Return the greatest (closest to +∞) integral Number value that is not greater than n.
+                .floor(),
+        ))
     }
 
     /// The `Math.f16round()` static method returns the nearest 16-bit half precision
@@ -689,7 +696,7 @@ impl Math {
             };
         }
         // 5. Return highest.
-        Ok(highest.into())
+        Ok(number(highest))
     }
 
     /// Get the minimum of several numbers.
@@ -727,7 +734,7 @@ impl Math {
             };
         }
         // 5. Return lowest.
-        Ok(lowest.into())
+        Ok(number(lowest))
     }
 
     /// Raise a number to a power.
@@ -807,9 +814,9 @@ impl Math {
         //5. Return the integral Number closest to n, preferring the Number closer to +∞ in the case of a tie.
 
         if num.fract() == -0.5 {
-            Ok(num.ceil().into())
+            Ok(number(num.ceil()))
         } else {
-            Ok(num.round().into())
+            Ok(number(num.round()))
         }
     }
 
@@ -943,16 +950,16 @@ impl Math {
     /// [spec]: https://tc39.es/ecma262/#sec-math.trunc
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/trunc
     pub(crate) fn trunc(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Ok(args
-            .get_or_undefined(0)
-            // 1. Let n be ? ToNumber(x).
-            .to_number(context)?
-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
-            // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
-            // 4. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
-            // 5. Return the integral Number nearest n in the direction of +0𝔽.
-            .trunc()
-            .into())
+        Ok(number(
+            args.get_or_undefined(0)
+                // 1. Let n be ? ToNumber(x).
+                .to_number(context)?
+                // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+                // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
+                // 4. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
+                // 5. Return the integral Number nearest n in the direction of +0𝔽.
+                .trunc(),
+        ))
     }
 
     /// Sum each value in an iterable
