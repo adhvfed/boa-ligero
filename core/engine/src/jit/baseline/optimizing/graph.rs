@@ -768,7 +768,7 @@ extern "C" fn write_indexed(
         &primitive
     };
     let index = index as u32;
-    if array.properties_mut().set_dense_property(index, value) {
+    if array.properties_mut().replace_element(index, value) {
         return 1;
     }
 

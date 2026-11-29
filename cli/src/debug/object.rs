@@ -40,6 +40,7 @@ fn indexed_storage_type(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsRes
         IndexProperties::DenseF64(_) => "DenseF64",
         IndexProperties::DenseElement(_) => "DenseElement",
         IndexProperties::DenseReadOnlyElement(_) => "DenseReadOnlyElement",
+        IndexProperties::HoleyElement(_) => "HoleyElement",
         IndexProperties::SparseElement(_) => "SparseElement",
         IndexProperties::SparseProperty(_) => "SparseProperty",
     };

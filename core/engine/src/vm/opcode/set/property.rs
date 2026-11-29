@@ -157,7 +157,7 @@ impl Operation for SetPropertyByName {
 pub(crate) struct SetPropertyByValue;
 
 /// Map the current `IndexedProperties` kind to an [`IndexedKind`] discriminant,
-/// or `None` if the storage is sparse.
+/// or `None` if it has absent elements.
 #[inline]
 fn indexed_properties_write_kind(props: &IndexedProperties) -> Option<IndexedKind> {
     match props {
@@ -165,6 +165,7 @@ fn indexed_properties_write_kind(props: &IndexedProperties) -> Option<IndexedKin
         IndexedProperties::DenseF64(_) => Some(IndexedKind::DenseF64),
         IndexedProperties::DenseElement(_) => Some(IndexedKind::DenseElement),
         IndexedProperties::DenseReadOnlyElement(_)
+        | IndexedProperties::HoleyElement(_)
         | IndexedProperties::SparseElement(_)
         | IndexedProperties::SparseProperty(_) => None,
     }
@@ -195,7 +196,7 @@ impl SetPropertyByValue {
                     .is_some())
             && target
                 .properties_mut()
-                .set_dense_property(index as u32, context.vm.get_register(value.into()))
+                .replace_element(index as u32, context.vm.get_register(value.into()))
         {
             return Ok(());
         }
@@ -220,9 +221,7 @@ impl SetPropertyByValue {
             && object.is_array()
             && let PropertyKey::Index(index) = &key
             && let Ok(mut target) = object.try_borrow_mut()
-            && target
-                .properties_mut()
-                .set_dense_property(index.get(), &value)
+            && target.properties_mut().replace_element(index.get(), &value)
         {
             if context.collects_jit_feedback()
                 && let Some(kind) =

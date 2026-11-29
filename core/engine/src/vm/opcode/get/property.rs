@@ -71,6 +71,7 @@ fn indexed_properties_read_kind(props: &IndexedProperties) -> IndexedKind {
         IndexedProperties::DenseF64(_) => IndexedKind::DenseF64,
         IndexedProperties::DenseElement(_) => IndexedKind::DenseElement,
         IndexedProperties::DenseReadOnlyElement(_)
+        | IndexedProperties::HoleyElement(_)
         | IndexedProperties::SparseElement(_)
         | IndexedProperties::SparseProperty(_) => IndexedKind::SparseData,
     }
