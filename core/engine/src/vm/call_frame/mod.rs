@@ -85,10 +85,12 @@ impl ResultPlace {
     pub(crate) const DISCARD: Self = Self(u32::MAX - 1);
     pub(crate) const ACCUMULATOR: Self = Self(u32::MAX - 2);
 
+    #[cfg(not(feature = "trace"))]
     pub(crate) const fn register(index: u32) -> Self {
         Self(index)
     }
 
+    #[cfg(not(feature = "trace"))]
     pub(crate) const fn from_bits(bits: u32) -> Self {
         Self(bits)
     }

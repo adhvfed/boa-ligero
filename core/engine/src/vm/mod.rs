@@ -6,10 +6,7 @@
 
 use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
-    builtins::{
-        function::OrdinaryFunction,
-        promise::{PromiseCapability, ResolvingFunctions},
-    },
+    builtins::promise::{PromiseCapability, ResolvingFunctions},
     environments::EnvironmentStack,
     error::RuntimeLimitError,
     object::JsFunction,
@@ -23,6 +20,8 @@ use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
 use thin_vec::ThinVec;
 
+#[cfg(not(feature = "trace"))]
+use crate::builtins::function::OrdinaryFunction;
 #[cfg(feature = "trace")]
 use crate::sys::time::Instant as TraceInstant;
 #[cfg(any(feature = "jit", feature = "trace"))]
@@ -50,7 +49,9 @@ pub use {
 
 pub(crate) use call_frame::{BindingReference, ResultPlace};
 
-pub(crate) use code_block::{CallEntry, GlobalFunctionBinding, PureNumericLoopCache};
+#[cfg(not(feature = "trace"))]
+pub(crate) use code_block::CallEntry;
+pub(crate) use code_block::{GlobalFunctionBinding, PureNumericLoopCache};
 #[cfg(feature = "jit")]
 pub(crate) use code_block::{JitAdmissionState, JitLeafEntryCache, JitTieringCache};
 

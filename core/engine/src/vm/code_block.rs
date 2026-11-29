@@ -239,6 +239,7 @@ pub(crate) struct GlobalFunctionBinding {
 }
 
 /// The checks that an interpreted call needs before it enters a code block.
+#[cfg(not(feature = "trace"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallEntry {
     /// The code has not been classified and has this many calls left until it is.
@@ -249,6 +250,7 @@ pub(crate) enum CallEntry {
     General,
 }
 
+#[cfg(not(feature = "trace"))]
 impl Default for CallEntry {
     fn default() -> Self {
         // Classifying code can parse its call plan, so skip code that runs rarely.
@@ -278,6 +280,7 @@ pub struct CodeBlock {
     pub(crate) register_count: u32,
 
     /// How interpreted calls enter this code.
+    #[cfg(not(feature = "trace"))]
     #[unsafe_ignore_trace]
     pub(crate) call_entry: Cell<CallEntry>,
 
@@ -398,6 +401,7 @@ impl CodeBlock {
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
             argument_prologue_end: 0,
+            #[cfg(not(feature = "trace"))]
             call_entry: Cell::new(CallEntry::default()),
             handlers: ThinVec::default(),
             ic: Box::default(),

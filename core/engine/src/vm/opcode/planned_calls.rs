@@ -124,3 +124,86 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+
+    use crate::{Context, JsValue, Source, js_string};
+
+    #[test]
+    fn planned_calls_preserve_operand_order_and_continuations() {
+        let source = indoc! {r#"
+            const events = [];
+            const receiver = {
+                method(value, suffix) {
+                    if (this !== receiver) throw "receiver";
+                    return value + suffix;
+                }
+            };
+            function argument() {
+                events.push("argument");
+                return 10;
+            }
+            function raises() { throw "argument throw"; }
+            function intoRegister(object, next) {
+                const value = object.method(next(), 0);
+                return value + 1;
+            }
+            function intoAccumulator(object, next) {
+                return object.method(next(), null);
+            }
+            function discard(object, next) {
+                object.method(next(), "discard");
+                return "finished";
+            }
+            for (let i = 0; i < 10; i++) intoRegister(receiver, argument);
+            events.length = 0;
+
+            Object.defineProperty(receiver, "method", {
+                get() {
+                    events.push("getter");
+                    return function (value, suffix) {
+                        if (this !== receiver) throw "receiver";
+                        events.push(String(suffix));
+                        return value + 1;
+                    };
+                }
+            });
+            function Construct(value) { this.value = value; return 1; }
+            const virtual = new Proxy(Construct, {
+                construct(_, values) { return { value: values[0] * 2 }; }
+            });
+            function construct(target, next) { return new target(next()); }
+
+            const results = [
+                intoRegister(receiver, argument),
+                intoAccumulator(receiver, argument),
+                discard(receiver, argument),
+                construct(Construct, argument).value,
+                construct(virtual, argument).value,
+            ];
+            try { intoRegister(receiver, raises); } catch (error) { results.push(error); }
+
+            const throwing = { method() { throw "callee throw"; } };
+            try { intoRegister(throwing, argument); } catch (error) { results.push(error); }
+            results.join(",") + "|" + events.join(",");
+        "#};
+        let expected = JsValue::from(js_string!(
+            "12,11,finished,10,20,argument throw,callee throw|getter,argument,0,getter,argument,null,getter,argument,discard,argument,argument,getter,argument"
+        ));
+
+        for metered in [false, true] {
+            let mut context = Context::default();
+            #[cfg(feature = "jit")]
+            context.disable_jit();
+            if metered {
+                context.set_instruction_budget(100_000);
+            }
+            let result = context
+                .eval(Source::from_bytes(source))
+                .expect("evaluate calls through each continuation");
+            assert_eq!(result, expected);
+        }
+    }
+}

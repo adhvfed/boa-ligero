@@ -5,9 +5,12 @@ use crate::{
     environments::Environment,
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
-    vm::{BindingReference, CallFrame, CallFrameFlags, opcode::Operation},
+    vm::{BindingReference, CallFrameFlags, opcode::Operation},
 };
 use boa_ast::scope::BindingLocatorScope;
+
+#[cfg(not(feature = "trace"))]
+use crate::vm::CallFrame;
 
 /// `GetFunctionObject` implements the Opcode Operation for `Opcode::GetFunctionObject`
 ///
