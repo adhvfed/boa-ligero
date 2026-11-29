@@ -7,7 +7,7 @@ use crate::{
     vm::CodeBlock,
 };
 
-use super::{Instruction, InstructionIterator};
+use super::{Bytecode, Instruction, InstructionIterator};
 
 const BYTECODE_LIMIT: usize = 240;
 const REGISTER_LIMIT: usize = 12;
@@ -459,6 +459,19 @@ impl Plan {
     }
 }
 
+impl Bytecode {
+    fn short_method(&self, code: &CodeBlock) -> Option<&Plan> {
+        self.short_method
+            .get_or_init(|| Plan::parse(code))
+            .as_deref()
+    }
+
+    /// Whether calls to this code can use a short method plan.
+    pub(crate) fn has_short_method(&self, code: &CodeBlock) -> bool {
+        self.canonical_bytes().len() <= BYTECODE_LIMIT && self.short_method(code).is_some()
+    }
+}
+
 pub(super) struct Invocation<'a> {
     pub(super) plan: &'a Plan,
     pub(super) code: &'a CodeBlock,
@@ -477,11 +490,7 @@ pub(super) fn invocation<'a>(
     }
     let receiver = context.vm.stack.calling_convention_get_this(count);
     let object = receiver.as_object_borrowed()?;
-    let plan = code
-        .bytecode
-        .short_method
-        .get_or_init(|| Plan::parse(code))
-        .as_ref()?;
+    let plan = code.bytecode.short_method(code)?;
     if !object.uses_ordinary_property_reads()
         || context.observes_interpreter_instructions()
         || context.requires_execution_checkpoints()

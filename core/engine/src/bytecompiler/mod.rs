@@ -3239,6 +3239,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             argument_prologue_end: self.argument_prologue_end,
+            call_entry: Cell::new(crate::vm::CallEntry::default()),
             mapped_arguments_binding_indices,
             bytecode: self.bytecode.into_bytecode(),
             constants: self.constants,

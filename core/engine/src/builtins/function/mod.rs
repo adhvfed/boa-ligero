@@ -1195,6 +1195,20 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
     Ok(())
 }
 
+/// Create the frame of a call that [enters directly](CodeBlock::enters_directly).
+#[cfg(not(feature = "trace"))]
+#[inline]
+pub(crate) fn direct_call_frame(function: &OrdinaryFunction, argument_count: usize) -> CallFrame {
+    CallFrame::new(
+        function.code.clone(),
+        function.script_or_module.clone(),
+        function.environments.clone(),
+        function.realm.clone(),
+    )
+    .with_argument_count(argument_count as u32)
+    .with_env_fp(function.environments.len() as u32)
+}
+
 /// Apply `OrdinaryCallBindThis` coercion to the current frame's raw receiver.
 ///
 /// Returns the bound value and whether it needs to replace the raw receiver.

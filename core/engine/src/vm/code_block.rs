@@ -238,6 +238,24 @@ pub(crate) struct GlobalFunctionBinding {
     pub(crate) function_index: u32,
 }
 
+/// The checks that an interpreted call needs before it enters a code block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallEntry {
+    /// The code has not been classified and has this many calls left until it is.
+    Cold(u8),
+    /// A call only needs a frame and the runtime limit checks.
+    Direct,
+    /// A call can need a scope, an error, or a call plan.
+    General,
+}
+
+impl Default for CallEntry {
+    fn default() -> Self {
+        // Classifying code can parse its call plan, so skip code that runs rarely.
+        Self::Cold(4)
+    }
+}
+
 /// The internal representation of a JavaScript function.
 ///
 /// A `CodeBlock` is generated for each function compiled by the
@@ -258,6 +276,10 @@ pub struct CodeBlock {
     pub(crate) argument_prologue_end: u32,
 
     pub(crate) register_count: u32,
+
+    /// How interpreted calls enter this code.
+    #[unsafe_ignore_trace]
+    pub(crate) call_entry: Cell<CallEntry>,
 
     /// `[[ThisMode]]`
     pub(crate) this_mode: ThisMode,
@@ -376,6 +398,7 @@ impl CodeBlock {
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
             argument_prologue_end: 0,
+            call_entry: Cell::new(CallEntry::default()),
             handlers: ThinVec::default(),
             ic: Box::default(),
             pure_function_plan: OnceCell::new(),
@@ -502,6 +525,39 @@ impl CodeBlock {
     /// Returns true if this function an async function.
     pub(crate) fn is_ordinary(&self) -> bool {
         !self.is_async() && !self.is_generator()
+    }
+
+    /// Whether an interpreted call needs only a frame and the runtime limit checks.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn enters_directly(&self) -> bool {
+        match self.call_entry.get() {
+            CallEntry::Direct => true,
+            CallEntry::General => false,
+            CallEntry::Cold(calls) => {
+                self.classify_call_entry(calls);
+                false
+            }
+        }
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    fn classify_call_entry(&self, calls: u8) {
+        self.call_entry.set(if calls > 0 {
+            CallEntry::Cold(calls - 1)
+        } else if self.is_lazy()
+            || !self.is_ordinary()
+            || self.is_class_constructor()
+            || self.has_binding_identifier()
+            || self.has_function_scope()
+            || self.emotion_hash_instruction_base().is_some()
+            || self.bytecode.has_short_method(self)
+        {
+            CallEntry::General
+        } else {
+            CallEntry::Direct
+        });
     }
 
     /// Return this code block's admission decision for `backend_id`.

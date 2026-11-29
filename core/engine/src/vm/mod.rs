@@ -46,7 +46,7 @@ pub use {
 
 pub(crate) use call_frame::{BindingReference, ResultPlace};
 
-pub(crate) use code_block::{GlobalFunctionBinding, PureNumericLoopCache};
+pub(crate) use code_block::{CallEntry, GlobalFunctionBinding, PureNumericLoopCache};
 #[cfg(feature = "jit")]
 pub(crate) use code_block::{JitAdmissionState, JitLeafEntryCache, JitTieringCache};
 
@@ -289,6 +289,39 @@ impl Stack {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
+    }
+
+    /// Push the registers of a new frame after its arguments.
+    fn push_registers(&mut self, frame: &mut CallFrame) {
+        let current_stack_length = self.stack.len() as u32;
+        frame.fp = current_stack_length - frame.argument_count - CallFrame::FUNCTION_PROLOGUE;
+
+        let register_count = frame.code_block.register_count as usize;
+        frame.rp = current_stack_length;
+        self.stack
+            .resize_with(frame.rp as usize + register_count, JsValue::undefined);
+    }
+
+    /// Turn a new frame's incoming argument slots into its parameter registers.
+    fn reuse_arguments(&mut self, frame: &mut CallFrame) {
+        let stack = &mut self.stack;
+        let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
+        let start = stack.len() - frame.argument_count as usize - header_size;
+        let register_count = frame.code_block.register_count as usize;
+        let parameter_count = frame.code_block.parameter_length as usize;
+
+        // These frames have no arguments object or rest parameter. The compiler
+        // places the parameter registers immediately after the two header slots.
+        stack.truncate(start + header_size + parameter_count);
+        stack.resize_with(start + register_count + header_size, JsValue::undefined);
+        let (registers, header) = stack[start..].split_at_mut(register_count);
+        registers[..header_size].swap_with_slice(header);
+
+        frame.fp = start as u32;
+        frame.rp = frame.fp;
+        frame.argument_count = frame.argument_count.min(frame.code_block.parameter_length);
+        frame.this_offset = frame.code_block.register_count;
+        frame.pc = frame.code_block.argument_prologue_end;
     }
 
     /// Get a register value by index, relative to the given frame's `rp`.
@@ -970,14 +1003,7 @@ impl Vm {
         //       since generator-like functions push the same call
         //       frame with pre-built stack and registers (fp and rp already set).
         if !frame.registers_already_pushed() {
-            let current_stack_length = self.stack.stack.len() as u32;
-            frame.fp = current_stack_length - frame.argument_count - CallFrame::FUNCTION_PROLOGUE;
-
-            let register_count = frame.code_block.register_count as usize;
-            frame.rp = self.stack.stack.len() as u32;
-            self.stack
-                .stack
-                .resize_with(frame.rp as usize + register_count, JsValue::undefined);
+            self.stack.push_registers(&mut frame);
         }
 
         self.install_frame(frame);
@@ -985,24 +1011,19 @@ impl Vm {
 
     /// Use the incoming argument slots as the local parameter registers.
     pub(crate) fn push_frame_reusing_arguments(&mut self, mut frame: CallFrame) {
-        let stack = &mut self.stack.stack;
-        let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
-        let start = stack.len() - frame.argument_count as usize - header_size;
-        let register_count = frame.code_block.register_count as usize;
-        let parameter_count = frame.code_block.parameter_length as usize;
+        self.stack.reuse_arguments(&mut frame);
+        self.install_frame(frame);
+    }
 
-        // These frames have no arguments object or rest parameter. The compiler
-        // places the parameter registers immediately after the two header slots.
-        stack.truncate(start + header_size + parameter_count);
-        stack.resize_with(start + register_count + header_size, JsValue::undefined);
-        let (registers, header) = stack[start..].split_at_mut(register_count);
-        registers[..header_size].swap_with_slice(header);
-
-        frame.fp = start as u32;
-        frame.rp = frame.fp;
-        frame.argument_count = frame.argument_count.min(frame.code_block.parameter_length);
-        frame.this_offset = frame.code_block.register_count;
-        frame.pc = frame.code_block.argument_prologue_end;
+    /// Push a frame for a call that [enters directly](CodeBlock::enters_directly).
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn push_direct_frame(&mut self, mut frame: CallFrame) {
+        if frame.code_block.argument_prologue_end == 0 {
+            self.stack.push_registers(&mut frame);
+        } else {
+            self.stack.reuse_arguments(&mut frame);
+        }
         self.install_frame(frame);
     }
 
@@ -2517,21 +2538,36 @@ impl Context {
         // two independent limits (the costs are additive: a page can
         // interleave both kinds of recursion freely).
         //
-        // Subtract 1 to exclude the dummy frame at index 0.
-        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(
-            self.vm
-                .host_call_depth
-                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
-        );
-        if self.vm.runtime_limits.recursion_limit() <= recursion_depth
-            || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
-        {
+        if self.exceeds_runtime_limits() {
             return Err(JsNativeError::range()
                 .with_message("Maximum call stack size exceeded")
                 .into());
         }
 
         Ok(())
+    }
+
+    /// Whether a new frame would exceed the call depth or the value stack limit.
+    #[inline]
+    fn exceeds_runtime_limits(&self) -> bool {
+        // Subtract 1 to exclude the dummy frame at index 0.
+        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(
+            self.vm
+                .host_call_depth
+                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
+        );
+        self.vm.runtime_limits.recursion_limit() <= recursion_depth
+            || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
+    }
+
+    /// Whether a call to code that [enters directly](CodeBlock::enters_directly)
+    /// can skip the general checks.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn allows_direct_entry(&self) -> bool {
+        !self.requires_execution_checkpoints()
+            && !self.observes_interpreter_instructions()
+            && !self.exceeds_runtime_limits()
     }
 }
 
