@@ -40,6 +40,171 @@ fn differential_with_setup(
     optimized.jit_stats().expect("JIT counters").optimizing
 }
 
+fn enable_dense_loops(context: &mut Context) {
+    if let Some(tier) = context
+        .jit_backend
+        .as_mut()
+        .and_then(|backend| backend.optimizing.as_deref_mut())
+    {
+        tier.loops.enabled = true;
+        tier.loops.threshold = 8;
+    }
+}
+
+#[test]
+fn dense_loop_enters_on_stack_in_a_single_call_with_aliased_arrays() {
+    let stats = differential_with_setup(
+        r#"
+        const width = 127;
+        const values = [];
+        for (let i = 0; i <= width; ++i) values[i] = Math.abs(i) + 0.25;
+        function stencil(a, b) {
+            let previous = 0.25;
+            for (let i = 1; i <= width; ++i) {
+                a[i] = (previous + b[i - 1] + b[i]) * 0.5;
+                previous = a[i];
+            }
+            return previous;
+        }
+        [stencil(values, values), values[127], values[0]].join(',');
+        "#,
+        "4080.125,4080.125,0.25",
+        |context| {
+            enable_dense_loops(context);
+            context.set_jit_thresholds(JitThresholds {
+                function_entries: 10_000,
+                loop_backedges: 1,
+            });
+        },
+    );
+    assert_eq!(stats.loop_compiled, 1, "{stats:?}");
+    assert!(
+        stats.loop_iterations > 64 && stats.loop_exits == 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn dense_loop_resumes_at_a_missing_element_after_a_committed_store() {
+    let stats = differential_with_setup(
+        r#"
+        function values(length) {
+            const a = [];
+            for (let i = 0; i < length; ++i) a[i] = Math.abs(i) | 0;
+            return a;
+        }
+        function update(a, b, n) {
+            let sum = 0;
+            for (let i = 0; i < n; ++i) {
+                a[i] = a[i] + 1;
+                sum = sum + b[i];
+            }
+            return sum;
+        }
+        const a = values(64), b = values(64), short = values(5);
+        const ready = update(a, b, 64);
+        let reads = 0, result = '', finished = 0;
+        Object.defineProperty(Array.prototype, '5', {
+            get() { ++reads; throw new Error('missing'); }, configurable: true
+        });
+        try { update(a, short, 64); }
+        catch (error) { result = error.message; }
+        finally { ++finished; delete Array.prototype[5]; }
+        [ready, result, reads, finished, a[4], a[5], a[6]].join(',');
+        "#,
+        "2016,missing,1,1,6,7,7",
+        enable_dense_loops,
+    );
+    assert!(
+        stats.loop_iterations > 32 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn dense_loop_replays_int32_representation_changes() {
+    let stats = differential_with_setup(
+        r#"
+        function values() {
+            const a = [];
+            for (let i = 0; i < 64; ++i) a[i] = Math.abs(i) | 0;
+            return a;
+        }
+        function update(a, b, n, factor) {
+            for (let i = 0; i < n; ++i) {
+                b[i] = b[i] + 1;
+                a[i] = a[i] * factor;
+            }
+        }
+        const a = values(), b = values();
+        update(a, b, 64, 2);
+        update(a, b, 64, -1);
+        const negativeZero = Object.is(a[0], -0);
+        const c = values();
+        c[5] = 2147483647;
+        update(c, b, 64, 2);
+        [negativeZero, c[5], b[0], b[5], c[63]].join(',');
+        "#,
+        "true,4294967294,3,8,126",
+        enable_dense_loops,
+    );
+    assert!(
+        stats.loop_iterations > 32 && stats.loop_exits >= 2,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn dense_loop_rejects_changed_shapes_holes_and_non_numbers() {
+    let stats = differential_with_setup(
+        r#"
+        function values() {
+            const a = [];
+            for (let i = 0; i < 64; ++i) a[i] = Math.abs(i) | 0;
+            return a;
+        }
+        function sum(a, n) {
+            let result = 0;
+            for (let i = 0; i < n; ++i) result = result + a[i];
+            return result;
+        }
+        const a = values();
+        const ready = sum(a, 64);
+        const changed = values(), holes = values(), mixed = values();
+        changed.named = true;
+        delete holes[3];
+        mixed[3] = 'x';
+        [ready, sum(changed, 64), sum(holes, 8), sum(mixed, 8)].join(',');
+        "#,
+        "2016,2016,NaN,3x4567",
+        enable_dense_loops,
+    );
+    assert_eq!(stats.loop_entries, 1, "{stats:?}");
+    assert_eq!(stats.loop_exits, 0, "{stats:?}");
+}
+
+#[test]
+fn dense_loop_refuses_finite_loop_limits() {
+    let stats = differential_with_setup(
+        r#"
+        const a = [];
+        for (let i = 0; i < 64; ++i) a[i] = i;
+        function sum(a, n) {
+            let result = 0;
+            for (let i = 0; i < n; ++i) result = result + a[i];
+            return result;
+        }
+        String(sum(a, 64));
+        "#,
+        "2016",
+        |context| {
+            enable_dense_loops(context);
+            context.runtime_limits_mut().set_loop_iteration_limit(128);
+        },
+    );
+    assert_eq!(stats.loop_entries, 0, "{stats:?}");
+}
+
 #[test]
 fn boxed_call_probes_resume_after_the_site_changes_target() {
     const WARM: &str = r#"

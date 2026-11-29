@@ -336,7 +336,7 @@ pub struct JitStats {
     pub optimizing: OptimizingStats,
 }
 
-/// Coverage counters for the whole-function call experiment.
+/// Coverage counters for the optimizing tier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptimizingStats {
     /// Ordinary callees inspected by the eligibility planner.
@@ -389,6 +389,14 @@ pub struct OptimizingStats {
     pub prepared_entries: u64,
     /// Object slots copied into the collector root area in profile mode.
     pub borrowed_objects: u64,
+    /// Compiled on-stack loop entries installed in the optimizing tier.
+    pub loop_compiled: u64,
+    /// Entries into an optimized loop body.
+    pub loop_entries: u64,
+    /// Loop bodies charged in optimized code.
+    pub loop_iterations: u64,
+    /// Optimized loop entries that resumed at a failed guard.
+    pub loop_exits: u64,
 }
 
 /// Source-free counters for backend-lifetime JIT resource admission.

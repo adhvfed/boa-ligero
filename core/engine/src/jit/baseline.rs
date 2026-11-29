@@ -240,6 +240,16 @@ impl Plan {
         let property_copy = property::copy_signature(&mut builder, &*backend.module);
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut property_caches = Vec::new();
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let optimized_loops = backend
+            .optimizing
+            .as_ref()
+            .filter(|_| inline)
+            .map(|tier| tier.loops.collect(code, &self.operations))
+            .unwrap_or_default();
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let loop_signature = (!optimized_loops.is_empty())
+            .then(|| optimizing::loops::Site::signature(&mut builder, &*backend.module));
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
@@ -319,6 +329,14 @@ impl Plan {
                 None
             };
             builder.switch_to_block(blocks[&operation.pc]);
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(signature) = loop_signature
+                && let Some(site) = optimized_loops
+                    .iter()
+                    .find(|site| site.header == operation.pc)
+            {
+                site.emit(&mut builder, signature, ctx, blocks[&site.exit], exit);
+            }
             #[cfg(not(feature = "trace"))]
             if operation.pc == 0
                 && let Some(forwarded) = forwarded_apply
@@ -434,6 +452,13 @@ impl Plan {
                 && !cfg!(feature = "trace")
                 && let Instruction::Jump { address } = operation.instruction
             {
+                #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+                if let Some(site) = optimized_loops
+                    .iter()
+                    .find(|site| site.backedge == operation.pc)
+                {
+                    site.emit_backedge(&mut builder);
+                }
                 builder.ins().jump(blocks[&address.as_u32()], &[]);
                 continue;
             }
@@ -612,6 +637,16 @@ impl Plan {
         backend.property_caches.extend(property_caches);
         if let Some(call_sites) = call_sites {
             backend.boxed_call_sites.push(call_sites);
+        }
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        if !optimized_loops.is_empty() {
+            backend
+                .optimizing
+                .as_mut()
+                .expect("loop tier")
+                .loops
+                .sites
+                .push(optimized_loops);
         }
         Ok((entry, code_bytes))
     }

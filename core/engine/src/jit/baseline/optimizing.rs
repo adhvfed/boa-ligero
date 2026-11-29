@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod graph;
+pub(super) mod loops;
 
 const MAX_ARGUMENTS: usize = 8;
 const MAX_FRAMES: usize = 8;
@@ -763,6 +764,7 @@ pub(in crate::jit) struct Tier {
     threshold: u32,
     profile: Option<Box<Profile>>,
     stats: OptimizingStats,
+    pub(super) loops: loops::Tier,
     #[cfg(test)]
     collect: bool,
 }
@@ -801,6 +803,7 @@ impl Tier {
             threshold,
             profile: profile.then(Box::default),
             stats: OptimizingStats::default(),
+            loops: loops::Tier::from_env(),
             #[cfg(test)]
             collect: false,
         }))
