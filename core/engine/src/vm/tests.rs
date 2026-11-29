@@ -1573,6 +1573,39 @@ fn super_construction_with_parameter_expression() {
 }
 
 #[test]
+fn native_call_arguments_survive_collection_and_reentry() {
+    let mut context = Context::default();
+    context
+        .register_global_callable(
+            js_string!("nativeArguments"),
+            0,
+            NativeFunction::from_copy_closure(|_, args, context| {
+                boa_gc::force_collect();
+                let mut result = args.len() as i32;
+                for arg in args {
+                    let object = arg.as_object().expect("object argument");
+                    let value = object.get(js_string!("number"), context)?;
+                    result = result * 10 + value.as_i32().expect("integer property");
+                }
+                Ok(result.into())
+            }),
+        )
+        .expect("register native callable");
+
+    let result = context
+        .eval(Source::from_bytes(indoc! {r#"
+            const make = digit => ({ get number() { return digit; } });
+            [
+                nativeArguments(),
+                nativeArguments(make(1), make(2), make(3), make(4)),
+                nativeArguments(make(1), make(2), make(3), make(4), make(5)),
+            ].join(",")
+        "#}))
+        .expect("native calls return");
+    assert_eq!(result, js_string!("0,41234,512345").into());
+}
+
+#[test]
 fn ordinary_call_frames_preserve_this_and_return_to_the_caller() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"
