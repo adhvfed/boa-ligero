@@ -91,12 +91,8 @@ pub(super) fn parse(
     context: &mut Context,
 ) -> Result<Parsed, Failure> {
     match text.variant() {
-        JsStrVariant::Latin1(units) => {
-            Parser::new(units, want_source, context).parse()
-        }
-        JsStrVariant::Utf16(units) => {
-            Parser::new(units, want_source, context).parse()
-        }
+        JsStrVariant::Latin1(units) => Parser::new(units, want_source, context).parse(),
+        JsStrVariant::Utf16(units) => Parser::new(units, want_source, context).parse(),
     }
 }
 
@@ -222,7 +218,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     if self.peek() == Some(0x5D) {
                         self.position += 1;
                         self.count_value()?;
-                        let array = Array::create_array_from_list(std::iter::empty::<JsValue>(), self.context);
+                        let array = Array::create_array_from_list(
+                            std::iter::empty::<JsValue>(),
+                            self.context,
+                        );
                         Item {
                             value: array.into(),
                             node: self.want_source.then(|| JsonNode::Array(Vec::new())),
@@ -298,7 +297,11 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                         key_text,
                         entries,
                     }) => {
-                        object.create_data_property_or_throw(key.clone(), item.value, self.context)?;
+                        object.create_data_property_or_throw(
+                            key.clone(),
+                            item.value,
+                            self.context,
+                        )?;
                         if let Some(node) = item.node {
                             entries.push((std::mem::take(key_text), node));
                         }
@@ -524,8 +527,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 }
                 // The magnitude has at most 15 digits.
                 let value = -(magnitude as i64);
-                return Ok(i32::try_from(value)
-                    .map_or_else(|_| JsValue::new(value as f64), JsValue::new));
+                return Ok(
+                    i32::try_from(value).map_or_else(|_| JsValue::new(value as f64), JsValue::new)
+                );
             }
             return Ok(i32::try_from(magnitude)
                 .map_or_else(|_| JsValue::new(magnitude as f64), JsValue::new));

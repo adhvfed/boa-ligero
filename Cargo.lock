@@ -727,6 +727,7 @@ dependencies = [
  "futures-lite",
  "indoc",
  "rustc-hash 2.1.3",
+ "stacker",
  "textwrap",
 ]
 
@@ -3644,6 +3645,7 @@ version = "0.11.1"
 dependencies = [
  "hashbrown 0.16.1",
  "memchr",
+ "stacker",
 ]
 
 [[package]]

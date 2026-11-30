@@ -21,6 +21,7 @@ use boa_gc::{Finalize, Trace};
 use boa_macros::utf16;
 use itertools::Itertools;
 
+use super::{BuiltInBuilder, IntrinsicObject};
 use crate::JsExpect;
 use crate::{
     Context, JsArgs, JsBigInt, JsData, JsError, JsResult, JsString, JsValue,
@@ -35,7 +36,6 @@ use crate::{
     symbol::JsSymbol,
     value::IntegerOrInfinity,
 };
-use super::{BuiltInBuilder, IntrinsicObject};
 
 /// Converts a nibble (0-15) to its lowercase hex digit as a UTF-16 code unit.
 const fn to_hex_digit(val: u16) -> u16 {
@@ -141,7 +141,11 @@ impl Json {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse
     pub(crate) fn parse(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let jsonString be ? ToString(text).
-        let json_string = args.first().cloned().unwrap_or_default().to_string(context)?;
+        let json_string = args
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .to_string(context)?;
 
         // The source text of the primitive values is only needed for a reviver.
         let has_reviver = args.get_or_undefined(1).is_callable();
@@ -192,6 +196,18 @@ impl Json {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-internalizejsonproperty
     fn internalize_json_property(
+        holder: &JsObject,
+        name: JsString,
+        reviver: &JsObject,
+        source_node: Option<&JsonNode>,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        context.nested_data(|context| {
+            Self::internalize_json_property_unchecked(holder, name, reviver, source_node, context)
+        })
+    }
+
+    fn internalize_json_property_unchecked(
         holder: &JsObject,
         name: JsString,
         reviver: &JsObject,
@@ -790,6 +806,14 @@ impl Json {
         value: &JsObject,
         context: &mut Context,
     ) -> JsResult<JsString> {
+        context.nested_data(|context| Self::serialize_json_object_unchecked(state, value, context))
+    }
+
+    fn serialize_json_object_unchecked(
+        state: &mut StateRecord,
+        value: &JsObject,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
         // 1. If state.[[Stack]] contains value, throw a TypeError exception because the structure is cyclical.
         if !state.stack_set.insert(value.clone()) {
             return Err(JsNativeError::typ()
@@ -945,6 +969,14 @@ impl Json {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-serializejsonarray
     fn serialize_json_array(
+        state: &mut StateRecord,
+        value: &JsObject,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        context.nested_data(|context| Self::serialize_json_array_unchecked(state, value, context))
+    }
+
+    fn serialize_json_array_unchecked(
         state: &mut StateRecord,
         value: &JsObject,
         context: &mut Context,

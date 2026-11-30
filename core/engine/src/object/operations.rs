@@ -481,7 +481,18 @@ impl JsObject {
     ) -> JsResult<JsValue> {
         // 3. Return ? F.[[Call]](V, argumentsList).
         let frame_index = context.vm.frames.len();
-        if self.__call__(argument_count).resolve(context)? {
+        // A native function runs in this call without pushing a frame. Its depth counts
+        // like a host call, so that native functions that call each other, like
+        // `Array.prototype.toString` and `Array.prototype.join` for nested arrays, run
+        // into the call depth limit.
+        let native = self.is::<NativeFunctionObject>();
+        context.vm.host_call_depth += usize::from(native);
+        let completed = self.__call__(argument_count).resolve(context);
+        context.vm.host_call_depth = context
+            .vm
+            .host_call_depth
+            .saturating_sub(usize::from(native));
+        if completed? {
             return Ok(context.vm.stack.pop());
         }
 
@@ -533,7 +544,14 @@ impl JsObject {
         // 3. Return ? F.[[Construct]](argumentsList, newTarget).
         let frame_index = context.vm.frames.len();
 
-        if self.__construct__(argument_count).resolve(context)? {
+        let native = self.is::<NativeFunctionObject>();
+        context.vm.host_call_depth += usize::from(native);
+        let completed = self.__construct__(argument_count).resolve(context);
+        context.vm.host_call_depth = context
+            .vm
+            .host_call_depth
+            .saturating_sub(usize::from(native));
+        if completed? {
             let result = context.vm.stack.pop();
             return Ok(result
                 .as_object()
@@ -888,48 +906,55 @@ impl JsObject {
         // Note: The spec specifies this function for JsValue.
         // It is implemented for JsObject for convenience.
 
-        // 2. If argument is an Array exotic object, return true.
-        if self.is_array() {
-            return Ok(true);
-        }
+        // The loop follows the proxies, so that a chain of proxies does not use native stack.
+        let mut current = self.clone();
+        loop {
+            // 2. If argument is an Array exotic object, return true.
+            if current.is_array() {
+                return Ok(true);
+            }
 
-        // 3. If argument is a Proxy exotic object, then
-        if let Some(proxy) = self.downcast_ref::<Proxy>() {
+            // 3. If argument is a Proxy exotic object, then
+            let Some(proxy) = current.downcast_ref::<Proxy>() else {
+                // 4. Return false.
+                return Ok(false);
+            };
             // a. If argument.[[ProxyHandler]] is null, throw a TypeError exception.
             // b. Let target be argument.[[ProxyTarget]].
             let (target, _) = proxy.try_data()?;
+            drop(proxy);
 
             // c. Return ? IsArray(target).
-            return target.is_array_abstract();
+            current = target;
         }
-
-        // 4. Return false.
-        Ok(false)
     }
 
     /// Abstract operation [`GetFunctionRealm`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getfunctionrealm
     pub(crate) fn get_function_realm(&self, context: &mut Context) -> JsResult<Realm> {
-        if let Some(fun) = self.downcast_ref::<OrdinaryFunction>() {
-            return Ok(fun.realm().clone());
-        }
+        // The loop follows bound functions and proxies, so that a long chain of them does
+        // not use native stack.
+        let mut current = self.clone();
+        loop {
+            if let Some(fun) = current.downcast_ref::<OrdinaryFunction>() {
+                return Ok(fun.realm().clone());
+            }
 
-        if let Some(f) = self.downcast_ref::<NativeFunctionObject>() {
-            return Ok(f.realm.clone().unwrap_or_else(|| context.realm().clone()));
-        }
+            if let Some(f) = current.downcast_ref::<NativeFunctionObject>() {
+                return Ok(f.realm.clone().unwrap_or_else(|| context.realm().clone()));
+            }
 
-        if let Some(bound) = self.downcast_ref::<BoundFunction>() {
-            let fun = bound.target_function().clone();
-            return fun.get_function_realm(context);
+            let next = if let Some(bound) = current.downcast_ref::<BoundFunction>() {
+                bound.target_function().clone()
+            } else if let Some(proxy) = current.downcast_ref::<Proxy>() {
+                let (fun, _) = proxy.try_data()?;
+                fun
+            } else {
+                return Ok(context.realm().clone());
+            };
+            current = next;
         }
-
-        if let Some(proxy) = self.downcast_ref::<Proxy>() {
-            let (fun, _) = proxy.try_data()?;
-            return fun.get_function_realm(context);
-        }
-
-        Ok(context.realm().clone())
     }
 
     /// `7.3.26 CopyDataProperties ( target, source, excludedItems )`
