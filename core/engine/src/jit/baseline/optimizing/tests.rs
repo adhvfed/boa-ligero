@@ -904,3 +904,37 @@ fn optimized_direct_callee_adapts_to_three_execution_phases() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn int32_arithmetic_keeps_negative_zero_and_overflow() {
+    // Every operand goes through `| 0`, so the values are int32 and not the
+    // doubles that a negative literal can produce.
+    let stats = differential(
+        r#"
+        function div(a, b) { return a / b; }
+        function rem(a, b) { return a % b; }
+        function mul(a, b) { return a * b; }
+        function neg(a, b) { return -a; }
+        function drive(f, a, b) { try { return f(a | 0, b | 0); } finally {} }
+        function show(v) { return Object.is(v, -0) ? "-0" : String(v); }
+        const MIN = ~2147483647;
+        let warm = 0;
+        for (let i = 0; i < 80; ++i) {
+            warm += drive(div, 12, 4) + drive(rem, 7, 4) + drive(mul, 3, 4) + drive(neg, 3, 0);
+        }
+        function sweep(f, pairs) { return pairs.map(([a, b]) => show(drive(f, a, b))).join(","); }
+        const results = [warm];
+        for (let round = 0; round < 2; ++round) {
+            results.push(
+                sweep(div, [[12, 4], [0, -1], [0, -5], [0, MIN], [0, 5], [MIN, -1], [MIN, 2],
+                    [MIN, 1], [6, -3], [7, 2], [5, 0], [-5, 0], [0, 0], [1, 3], [-7, 2]]),
+                sweep(rem, [[MIN, -1], [-6, 3], [6, 3], [5, 0], [-7, 2], [0, -3], [7, -2]]),
+                sweep(mul, [[0, -5], [-5, 0], [3, 4], [MIN, -1], [65536, 65536], [0, 5]]),
+                sweep(neg, [[0, 0], [MIN, 0], [5, 0], [-5, 0]]));
+        }
+        results.join("|");
+        "#,
+        "1200|3,-0,-0,-0,0,2147483648,-1073741824,-2147483648,-2,3.5,Infinity,-Infinity,NaN,0.3333333333333333,-3.5|-0,-0,0,NaN,-1,0,1|-0,-0,12,2147483648,4294967296,0|-0,2147483648,-5,5|3,-0,-0,-0,0,2147483648,-1073741824,-2147483648,-2,3.5,Infinity,-Infinity,NaN,0.3333333333333333,-3.5|-0,-0,0,NaN,-1,0,1|-0,-0,12,2147483648,4294967296,0|-0,2147483648,-5,5",
+    );
+    assert!(stats.entries > 60 && stats.compiled >= 3, "{stats:?}");
+}

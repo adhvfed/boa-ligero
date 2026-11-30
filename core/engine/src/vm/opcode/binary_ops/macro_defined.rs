@@ -100,7 +100,10 @@ implement_bin_ops!(
     Div,
     div,
     Div,
-    |x: i32, y: i32| x.checked_div(y).as_ref().is_none_or(|div| y * div != x),
+    |x: i32, y: i32| x
+        .checked_div(y)
+        .as_ref()
+        .is_none_or(|div| y * div != x || (x == 0 && y < 0)),
     "Binary `/` operator.",
     div_fast
 );

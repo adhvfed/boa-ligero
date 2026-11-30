@@ -458,3 +458,36 @@ fn double_indices_and_remainders_match_the_interpreter() {
     );
     assert!(stats.loop_entries > 0, "{stats:?}");
 }
+
+#[test]
+fn int32_kernels_keep_negative_zero_and_overflow() {
+    // The operands are int32 values from `| 0`, in a plain array and in an
+    // `Int32Array`. A negative literal can be a double instead.
+    let stats = differential(
+        &program(
+            r#"
+            function kdiv(a, b, o, n) { for (var i = 0; i < n; ++i) o[i] = a[i] / b[i]; }
+            function kmul(a, b, o, n) { for (var i = 0; i < n; ++i) o[i] = a[i] * b[i]; }
+            function krem(a, b, o, n) { for (var i = 0; i < n; ++i) o[i] = a[i] % b[i]; }
+            function kneg(a, b, o, n) { for (var i = 0; i < n; ++i) o[i] = -a[i]; }
+            function show(v) { return Object.is(v, -0) ? "-0" : String(v); }
+            const MIN = ~2147483647;
+            const left = [0, 0, 0, MIN, 6, -6, 5, 0, -5, MIN, 7].map(x => x | 0);
+            const right = [-1, -5, 5, -1, 3, 3, 0, 0, 0, 2, -2].map(x => x | 0);
+            const results = [];
+            for (const typed of [false, true]) {
+                const a = typed ? new Int32Array(left) : left.slice();
+                const b = typed ? new Int32Array(right) : right.slice();
+                for (const [name, kernel] of [["div", kdiv], ["mul", kmul], ["rem", krem], ["neg", kneg]]) {
+                    const out = ints(left.length);
+                    for (let round = 0; round < 8; ++round) kernel(a, b, out, left.length);
+                    results.push(name + ":" + out.map(show).join(","));
+                }
+            }
+            results.join("|");
+            "#,
+        ),
+        "div:-0,-0,0,2147483648,2,-2,Infinity,NaN,-Infinity,-1073741824,-3.5|mul:-0,-0,0,2147483648,18,-18,0,0,-0,-4294967296,-14|rem:0,0,0,-0,0,-0,NaN,NaN,NaN,-0,1|neg:-0,-0,-0,2147483648,-6,6,-5,-0,5,2147483648,-7|div:-0,-0,0,2147483648,2,-2,Infinity,NaN,-Infinity,-1073741824,-3.5|mul:-0,-0,0,2147483648,18,-18,0,0,-0,-4294967296,-14|rem:0,0,0,-0,0,-0,NaN,NaN,NaN,-0,1|neg:-0,-0,-0,2147483648,-6,6,-5,-0,5,2147483648,-7",
+    );
+    assert!(stats.loop_entries > 0, "{stats:?}");
+}
