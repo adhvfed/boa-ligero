@@ -417,3 +417,60 @@ Raytrace drops from 3.63 to 2.90 times V8 jitless's count in the JIT
 drops 9.8% in the interpreter (3,025.2M to 2,728.2M) and 3.4% in the JIT.
 In Ligero's metered execution mode (instruction budget + deadline), the
 eight-benchmark geomean drops 14.2% against `1d49c9b89`.
+
+## Object-heavy code at `2709e234f`
+
+The next milestone targets DeltaBlue, Earley-Boyer, Raytrace and Splay. To
+find where their instructions go, a throwaway counter recorded for each
+function when the tier planned it, why it refused it, how often optimized
+code entered and exited it, and when it retired the version. MacOS
+`sample` gave the self time of the Rust helpers. Both ran the JIT for 40
+iterations. The counter is not part of the tree.
+
+| Cause | Evidence | Status |
+|---|---|---|
+| Constructor calls, `new C(...)`, and the `function () { this.initialize.apply(this, arguments); }` wrapper. They never reach the tier as entries, and a `new` inside optimized code leaves through a frame-materializing boundary. | Raytrace: 2.7 million VM frames per context for the wrappers, and about a quarter of the samples in `Initializer::apply`, `native_function_call`, `function_construct`, `install_frame` and the boundary helpers. Earley-Boyer: 10.6 million `new sc_Pair` frames. | Open. The largest item. |
+| Hot functions the tier refuses, or that exit and retire. | Earley-Boyer's `one_way_unify1` (8.1 million frames) holds `instanceof`, a global read-modify-write (`GetNameGlobalAndLocator`) and `new`. `typeof` blocks `sc_isNumber`. The 96-entry function table fills with one-use closures and refused 604,000 calls. | Tried: `instanceof` through a leaf helper, a call from a function to itself, a larger table with eviction. The counts stayed equal or rose (Earley-Boyer +7.5% once more functions were admitted and still left at `new`). Not kept. |
+| A call to a native function (`Math.sqrt`, `Array.prototype.push`) leaves optimized code. Eight exits retire the version. | Raytrace `magnitude`, 259,000 calls per context. DeltaBlue `OrderedCollection` `add` and `remove`, about 140,000. | Open. |
+| A property read served by the second prototype. | DeltaBlue: 2.3 million generic lookups of `output` and `input`, and the optimized `execute` methods left at the load until they retired. | Fixed. |
+| `int32 / int32` always left optimized code. | DeltaBlue's scale and offset constraints. | Fixed. |
+| Each optimized entry copied a 4 KB activation record with `memmove`. | About one in eight instructions in DeltaBlue's profile. | Fixed. |
+| Allocation and collection. | Splay: `malloc` and `free` 24%, collection 13%, drop glue 7% of the samples. | Open, outside `jit/`. |
+| A property addition uses a one-entry transition cache per site. | Splay: 12,500 generic additions of `left` and `right` per context. | Open. |
+
+A larger polymorphic cache is not a remedy. With eight entries instead of
+four, Raytrace and Splay stayed within 0.1% of the old counts.
+
+### Result at `7fbd91bd0`
+
+Millions of instructions per iteration, `--release` builds of
+`2709e234f` and `7fbd91bd0`, with the V8 columns of the progress table.
+
+| benchmark | boa before | boa after | boa-jit before | boa-jit after | v8 |
+|---|---:|---:|---:|---:|---:|
+| crypto | 1,693.1 | 1,698.5 | 848.5 | 850.5 | 47.4 |
+| deltablue | 216.1 | 179.2 | 199.4 | 139.7 | 3.3 |
+| earley-boyer | 2,775.8 | 2,793.2 | 2,806.6 | 2,814.6 | 59.1 |
+| navier-stokes | 1,478.5 | 1,477.1 | 54.5 | 54.5 | 42.4 |
+| raytrace | 661.1 | 665.5 | 632.5 | 635.0 | 19.6 |
+| regexp | 490.5 | 490.4 | 472.4 | 473.2 | 110.4 |
+| richards | 110.5 | 111.4 | 24.3 | 24.2 | 3.0 |
+| splay | 60.5 | 60.3 | 60.0 | 58.9 | 1.7 |
+
+The JIT geomean falls from 15.0 to 14.4 times V8's count, which is far
+from the target of 10. Only DeltaBlue improves by more than 2%: −17.0% in
+the interpreter and −29.9% in the JIT. Three commits made that change:
+
+- The inline cache serves a property that the second prototype owns
+  (DeltaBlue −17.0% in the interpreter, −13% in the JIT).
+- The tier divides `int32` values (DeltaBlue JIT −2%).
+- The activation record is built in place (in `release-fast` builds,
+  DeltaBlue JIT −17% and Raytrace JIT −4%). Whether the compiler copies
+  the record depends on its inlining choices, so the attribute fixes the
+  choice.
+
+The other seven benchmarks stay within 1% of their old counts. Reaching 10
+times V8's count needs about 2.2 times fewer instructions on each of the
+four target programs. The first two rows of the table above are the only
+candidates of that size, and each needs allocation or frame work that does
+not fit in the tier's current boundary design.

@@ -182,6 +182,13 @@ the eight-benchmark geometric mean drops 14.2% against `1d49c9b89`
 (Crypto −35.1%, RayTrace −15.6%, Earley-Boyer −14.5%, Richards −14.1%,
 DeltaBlue −13.0%, Splay −10.9%, RegExp −4.9%).
 
+At `7fbd91bd0`, the JIT counts are 14.4 times V8's geometric mean, against
+15.0 for `2709e234f` measured on the same machine with `--release` builds.
+DeltaBlue falls 17.0% in the interpreter and 29.9% in the JIT. Every other
+benchmark stays within 1% of its old count in both modes, except Splay in
+the JIT (−1.9%). `12-optimizing-tier.md` lists the profile of the four
+object-heavy programs and the causes that remain.
+
 V8's own counts move between runs by up to a factor of two on the small
 benchmarks (richards, splay), so the `boa-jit / v8` ratio is the least
 precise line. Compare Boa builds with each other by their raw counts.
