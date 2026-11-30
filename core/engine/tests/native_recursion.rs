@@ -198,7 +198,10 @@ fn deep_yield_star_and_eval_work_below_the_limit() {
         function f(n) { return n >= 300 ? 0 : eval('f(' + (n + 1) + ')'); }
         [...g(300)].length + ',' + f(0)
     ";
-    assert_eq!(run_on_stack(2 * 1024, script.to_owned()), "1,0");
+    // With the JIT, each level uses more native stack: in a test build, 2 `MiB` fits about
+    // 280 levels of `yield*` or 230 of `eval`.
+    let kib = if cfg!(feature = "jit") { 4 } else { 2 } * 1024;
+    assert_eq!(run_on_stack(kib, script.to_owned()), "1,0");
 }
 
 #[test]
