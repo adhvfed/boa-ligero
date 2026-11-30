@@ -101,6 +101,11 @@ struct ObjectRoots {
 }
 
 impl ObjectRoots {
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "builds the uninitialized slot array in the activation, not in a copy"
+    )]
     const fn new() -> Self {
         Self {
             slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
@@ -144,6 +149,11 @@ struct RootSlots {
 }
 
 impl RootSlots {
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "builds the uninitialized slot array in the activation, not in a copy"
+    )]
     const fn new() -> Self {
         Self {
             slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
