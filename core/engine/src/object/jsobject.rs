@@ -3,9 +3,10 @@
 //! The `JsObject` is a garbage collected Object.
 
 use super::{
-    JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap, WeakJsObject,
+    IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
+    WeakJsObject,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
-    shape::RootShape,
+    shape::{RootShape, Shape},
 };
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
@@ -264,6 +265,22 @@ impl JsObject {
                     root_shape,
                     prototype.into(),
                 ),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: internal_methods,
+        });
+
+        JsObject { inner }
+    }
+
+    /// Creates a new extensible object without properties that has `shape`.
+    pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
+        let internal_methods = data.internal_methods();
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::new(shape, IndexedProperties::default()),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
@@ -1010,6 +1027,12 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     pub fn equals(lhs: &Self, rhs: &Self) -> bool {
         Gc::ptr_eq(lhs.inner(), rhs.inner())
+    }
+
+    /// The address that identifies this object while it is alive.
+    #[inline]
+    pub(crate) fn addr(&self) -> usize {
+        std::ptr::from_ref(&self.inner.object).addr()
     }
 
     /// Get the prototype of the object.

@@ -1220,6 +1220,66 @@ pub(crate) fn ordinary_this_value(context: &mut Context) -> JsResult<(JsValue, b
     }
 }
 
+/// The index of the `prototype` property in the properties of a function made from
+/// the function template: `length`, `name`, `prototype`.
+const TEMPLATE_PROTOTYPE_INDEX: usize = 2;
+
+/// Reads the `prototype` of `constructor` without a lookup when it is a function
+/// that was made from the function template and still has its own data property.
+#[inline]
+fn template_function_prototype(constructor: &JsObject, context: &Context) -> Option<JsObject> {
+    let constructor = constructor.try_borrow().ok()?;
+    let template = context.intrinsics().templates().function_with_prototype();
+    if !template.has_shape(constructor.shape()) {
+        return None;
+    }
+    constructor
+        .properties()
+        .storage
+        .get(TEMPLATE_PROTOTYPE_INDEX)?
+        .as_object()
+}
+
+/// Creates the `this` value of a base constructor: an ordinary object whose
+/// prototype is the `prototype` of `new_target`, as in `OrdinaryCreateFromConstructor`.
+///
+/// The place of `prototype` in `new_target` and the layout of the new object come from
+/// earlier constructions, which saves a lookup of `prototype` and a search for the layout
+/// that has this prototype. The cache reads the live `prototype` on each call.
+///
+/// <https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor>
+fn construct_receiver(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    let own_prototype = new_target.as_object_borrowed().and_then(|target| {
+        template_function_prototype(&target, context)
+            .or_else(|| context.constructor_prototypes().own_prototype(&target))
+    });
+    let Some(prototype) = own_prototype else {
+        let prototype =
+            get_prototype_from_constructor(new_target, StandardConstructors::object, context)?;
+        return Ok(JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            prototype,
+            OrdinaryObject,
+        )
+        .upcast());
+    };
+
+    if let Some(shape) = context.constructor_prototypes().instance_shape(&prototype) {
+        return Ok(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast());
+    }
+
+    let this = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        prototype.clone(),
+        OrdinaryObject,
+    )
+    .upcast();
+    context
+        .constructor_prototypes()
+        .remember_instance_shape(&prototype, this.borrow().shape());
+    Ok(this)
+}
+
 /// Construct an instance of this object with the specified arguments.
 ///
 /// # Panics
@@ -1270,14 +1330,7 @@ fn function_construct(
         // prototype as prototype for the new object
         // see <https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor>
         // see <https://tc39.es/ecma262/#sec-getprototypefromconstructor>
-        let prototype =
-            get_prototype_from_constructor(&new_target, StandardConstructors::object, context)?;
-        let this = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            prototype,
-            OrdinaryObject,
-        )
-        .upcast();
+        let this = construct_receiver(&new_target, context)?;
 
         this.initialize_instance_elements(this_function_object, context)?;
 
