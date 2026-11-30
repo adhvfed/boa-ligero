@@ -401,6 +401,18 @@ impl AlternativePath {
     }
 }
 
+/// The most groups, lookarounds and nested classes that can be inside each other in a
+/// pattern. The nesting of real patterns is far lower.
+pub const MAX_NESTING_DEPTH: u32 = 500;
+
+/// Grow the native stack when less than this much remains while parsing.
+#[cfg(feature = "std")]
+const STACK_RED_ZONE: usize = 256 * 1024;
+
+/// The size of a new native stack segment while parsing.
+#[cfg(feature = "std")]
+const STACK_SEGMENT_SIZE: usize = 2 * 1024 * 1024;
+
 /// Represents the state used to parse a regex.
 struct Parser<I>
 where
@@ -428,6 +440,9 @@ where
 
     /// Whether a lookbehind was encountered.
     has_lookbehind: bool,
+
+    /// The number of groups, lookarounds and nested classes that are open.
+    depth: u32,
 }
 
 impl<I> Parser<I>
@@ -500,8 +515,31 @@ where
         }
     }
 
+    /// Runs `parse` one level deeper in groups, lookarounds and nested classes.
+    ///
+    /// The passes over the tree that the parser builds recurse once for each level,
+    /// so the number of levels is limited.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return error("Regular expression is nested too deeply");
+        }
+        self.depth += 1;
+        // Parsing a level uses native stack, and a small stack is not enough for the
+        // levels that are allowed.
+        #[cfg(feature = "std")]
+        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT_SIZE, || parse(self));
+        #[cfg(not(feature = "std"))]
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     /// ES6 21.2.2.3 Disjunction.
     fn consume_disjunction(&mut self) -> Result<ir::Node, Error> {
+        self.nested(Self::consume_disjunction_unchecked)
+    }
+
+    fn consume_disjunction_unchecked(&mut self) -> Result<ir::Node, Error> {
         let mut terms = vec![self.consume_term()?];
         while self.try_consume('|') {
             terms.push(self.consume_term()?)
@@ -1021,6 +1059,13 @@ where
 
     // CharacterClass :: ClassContents :: ClassSetExpression
     fn consume_class_set_expression(&mut self, negate_set: bool) -> Result<ClassSet, Error> {
+        self.nested(|parser| parser.consume_class_set_expression_unchecked(negate_set))
+    }
+
+    fn consume_class_set_expression_unchecked(
+        &mut self,
+        negate_set: bool,
+    ) -> Result<ClassSet, Error> {
         let mut result = ClassSet::new();
 
         let first = match self.peek() {
@@ -1954,6 +1999,9 @@ where
 
                     // Entering a new group.
                     paren_depth += 1;
+                    if paren_depth > MAX_NESTING_DEPTH as usize {
+                        return error("Regular expression is nested too deeply");
+                    }
                     alt_indices.insert(paren_depth, 0);
                 }
                 Some(')') => {
@@ -2063,6 +2111,7 @@ where
         named_group_indices: HashMap::new(),
         group_count_max: 0,
         has_lookbehind: false,
+        depth: 0,
     };
     p.try_parse()
 }

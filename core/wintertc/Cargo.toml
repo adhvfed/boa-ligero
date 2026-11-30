@@ -16,6 +16,7 @@ boa_gc.workspace = true
 base64.workspace = true
 comfy-table.workspace = true
 rustc-hash = { workspace = true, features = ["std"] }
+stacker.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true

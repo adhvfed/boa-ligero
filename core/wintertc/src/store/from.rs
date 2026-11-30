@@ -1,6 +1,8 @@
 //! All methods for serializing a [`JsValue`] into a [`JsValueStore`].
 
-use crate::store::{JsValueStore, StringStore, ValueStoreInner, unsupported_type};
+use crate::store::{
+    JsValueStore, StringStore, ValueStoreInner, nested_too_deeply, unsupported_type,
+};
 use boa_engine::builtins::array_buffer::{AlignedVec, ArrayBuffer};
 use boa_engine::builtins::error::Error;
 use boa_engine::object::builtins::{
@@ -14,17 +16,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// A Map of seen objects when walking through the value. We use the address
 /// of the inner object as it is unique per JavaScript value.
 #[derive(Default)]
-pub(super) struct SeenMap(FxHashMap<usize, JsValueStore>);
+pub(super) struct SeenMap {
+    objects: FxHashMap<usize, JsValueStore>,
+    /// How many values are being cloned inside each other.
+    depth: usize,
+}
 
 impl SeenMap {
     fn get(&self, object: &JsObject) -> Option<JsValueStore> {
         let addr = std::ptr::from_ref(object.as_ref()).addr();
-        self.0.get(&addr).cloned()
+        self.objects.get(&addr).cloned()
     }
 
     fn insert(&mut self, original: &JsObject, object: JsValueStore) {
         let addr = std::ptr::from_ref(original.as_ref()).addr();
-        self.0.insert(addr, object);
+        self.objects.insert(addr, object);
     }
 }
 
@@ -296,6 +302,21 @@ fn try_from_js_object_clone(
 }
 
 pub(super) fn try_from_js_value(
+    value: &JsValue,
+    transfer: &FxHashSet<JsObject>,
+    seen: &mut SeenMap,
+    context: &mut Context,
+) -> JsResult<JsValueStore> {
+    if seen.depth >= super::MAX_NESTING_DEPTH {
+        return Err(nested_too_deeply());
+    }
+    seen.depth += 1;
+    let result = super::grow_stack(|| try_from_js_value_unchecked(value, transfer, seen, context));
+    seen.depth -= 1;
+    result
+}
+
+fn try_from_js_value_unchecked(
     value: &JsValue,
     transfer: &FxHashSet<JsObject>,
     seen: &mut SeenMap,

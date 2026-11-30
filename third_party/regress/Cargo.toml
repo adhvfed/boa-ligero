@@ -12,7 +12,7 @@ readme = "README.md"
 [features]
 default = ["backend-pikevm", "std"]
 
-std = ["memchr/std"]
+std = ["memchr/std", "dep:stacker"]
 
 # Enables the PikeVM backend.
 backend-pikevm = []
@@ -29,4 +29,5 @@ utf16 = []
 
 [dependencies]
 hashbrown = "0.16.0"
+stacker = { workspace = true, optional = true }
 memchr = { version = "2.4.0", default-features = false }

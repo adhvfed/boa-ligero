@@ -44,6 +44,9 @@ pub mod js_module {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 /// Register the `structuredClone` function in the global context.
 ///
 /// # Errors
