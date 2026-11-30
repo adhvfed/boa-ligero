@@ -14,6 +14,7 @@ mod job;
 mod lazy_functions;
 mod operators;
 mod promise;
+pub(crate) mod realm_free;
 mod shareable_scripts;
 mod spread;
 mod to_string;
