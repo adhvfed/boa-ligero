@@ -1815,9 +1815,30 @@ impl Emitter<'_, '_> {
         let left = self.integer(lhs, float);
         let right = self.integer(rhs, float);
         if matches!(operation, Binary::Div) {
-            // The VM's integer division returns integer zero for exact quotients.
-            // Preserve its representation and signed-zero behavior on this path.
-            self.builder.ins().jump(miss, &[]);
+            // An exact int32 quotient stays an int32, as in the VM. A zero
+            // dividend with a negative divisor gives `-0`, so it divides as
+            // doubles with every other inexact pair. The hardware division
+            // is skipped for the pairs that trap, a zero divisor and
+            // `i32::MIN / -1`.
+            let divisor_zero = self.builder.ins().icmp_imm(IntCC::Equal, right, 0);
+            let minimum = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, left, i64::from(i32::MIN));
+            let negative_one = self.builder.ins().icmp_imm(IntCC::Equal, right, -1);
+            let overflow = self.builder.ins().band(minimum, negative_one);
+            let dividend_zero = self.builder.ins().icmp_imm(IntCC::Equal, left, 0);
+            let divisor_negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, right, 0);
+            let negative_zero = self.builder.ins().band(dividend_zero, divisor_negative);
+            let traps = self.builder.ins().bor(divisor_zero, overflow);
+            let traps = self.builder.ins().bor(traps, negative_zero);
+            self.check(traps, float);
+            let quotient = self.builder.ins().sdiv(left, right);
+            let product = self.builder.ins().imul(quotient, right);
+            let inexact = self.builder.ins().icmp(IntCC::NotEqual, product, left);
+            self.check(inexact, float);
+            let bits = self.integer_value(quotient).bits;
+            self.builder.ins().jump(joined, &[bits.into()]);
         } else {
             let (result, needs_float) =
                 checked_integer_arithmetic(self.builder, operation, left, right);
