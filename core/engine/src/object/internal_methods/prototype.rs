@@ -31,14 +31,128 @@ struct ConstructorSlots {
     inherits_has_instance: bool,
 }
 
+/// The layout that `new` gives to an object whose prototype is `prototype`.
+#[derive(Debug)]
+struct InstanceShape {
+    prototype: usize,
+    shape: WeakShape,
+}
+
+const INSTANCE_SHAPES: usize = 16;
+
+/// Where the own `prototype` data property of a constructor with a given layout is stored.
+#[derive(Debug)]
+struct PrototypeSlot {
+    shape_address: usize,
+    shape: WeakShape,
+    layout_version: u64,
+    index: u32,
+}
+
+const PROTOTYPE_SLOTS: usize = 16;
+
 /// Cache slot locations while reloading the live values on every access.
 #[derive(Debug, Default)]
 pub(crate) struct ConstructorPrototypeCache {
     constructor: ShapeCache<ConstructorSlots>,
     has_instance: ShapeCache<u32>,
+    instances: RefCell<[Option<InstanceShape>; INSTANCE_SHAPES]>,
+    prototype_slots: RefCell<[Option<PrototypeSlot>; PROTOTYPE_SLOTS]>,
 }
 
 impl ConstructorPrototypeCache {
+    #[inline]
+    fn instance_index(prototype: usize) -> usize {
+        // Objects are at least 16 bytes apart, so the low bits carry no information.
+        (prototype >> 4) % INSTANCE_SHAPES
+    }
+
+    /// The object in the own `prototype` data property of `constructor`, read
+    /// from the slot that an earlier read found for this layout. It is `None`
+    /// when `constructor` has no such property, when the property holds
+    /// something other than an object, or when `constructor` does not use
+    /// ordinary property reads. The caller then does the general `[[Get]]`.
+    #[inline]
+    pub(crate) fn own_prototype(&self, constructor: &JsObject) -> Option<JsObject> {
+        if !constructor.uses_ordinary_property_reads() {
+            return None;
+        }
+        let constructor = constructor.try_borrow().ok()?;
+        let shape = constructor.shape();
+        let address = shape.to_addr_usize();
+        let hit = match &self.prototype_slots.borrow()[(address >> 4) % PROTOTYPE_SLOTS] {
+            Some(slot)
+                if slot.shape_address == address
+                    && slot.layout_version == shape.layout_version()
+                    && slot.shape.points_to(shape) =>
+            {
+                Some(slot.index)
+            }
+            _ => None,
+        };
+        let Some(index) = hit else {
+            return self.find_prototype_slot(&constructor);
+        };
+        constructor
+            .properties()
+            .storage
+            .get(index as usize)?
+            .as_object()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_prototype_slot(&self, constructor: &ErasedObject) -> Option<JsObject> {
+        let shape = constructor.shape();
+        let index = constructor
+            .properties()
+            .get_own_named_data_property_index(&PropertyKey::String(PROTOTYPE))?;
+        // Creating a weak shape can collect, so prepare it outside the cache borrow.
+        let address = shape.to_addr_usize();
+        let entry = PrototypeSlot {
+            shape_address: address,
+            shape: shape.into(),
+            layout_version: shape.layout_version(),
+            index,
+        };
+        self.prototype_slots.borrow_mut()[(address >> 4) % PROTOTYPE_SLOTS] = Some(entry);
+        constructor
+            .properties()
+            .storage
+            .get(index as usize)?
+            .as_object()
+    }
+
+    /// The layout of an empty ordinary object with `prototype`, if an earlier
+    /// construction recorded it. A live shape owns its prototype, so a shape
+    /// that can still be upgraded belongs to the object at its address.
+    #[inline]
+    pub(crate) fn instance_shape(&self, prototype: &JsObject) -> Option<Shape> {
+        let address = prototype.addr();
+        let entries = self.instances.borrow();
+        let entry = entries[Self::instance_index(address)].as_ref()?;
+        if entry.prototype != address {
+            return None;
+        }
+        let shape = entry.shape.upgrade()?;
+        debug_assert!(shape.has_prototype(prototype));
+        Some(shape)
+    }
+
+    /// Records the layout of an empty ordinary object with `prototype`.
+    pub(crate) fn remember_instance_shape(&self, prototype: &JsObject, shape: &Shape) {
+        if !shape.is_shared() || !shape.has_prototype(prototype) {
+            return;
+        }
+        // Creating a weak shape can collect, so prepare it outside the cache borrow.
+        let address = prototype.addr();
+        let entry = InstanceShape {
+            prototype: address,
+            shape: shape.into(),
+        };
+        self.instances.borrow_mut()[Self::instance_index(address)] = Some(entry);
+    }
+
     pub(crate) fn instance_of(&self, value: &JsValue, target: &JsValue) -> Option<bool> {
         let constructor = target.as_object_borrowed()?;
         if !OrdinaryFunction::has_ordinary_call(&constructor) {
@@ -416,5 +530,245 @@ mod tests {
                 .to_string()
                 .contains("Maximum call stack size exceeded")
         );
+    }
+
+    /// The layout of the objects that `new C()` makes comes from a cache, so
+    /// each test builds its constructor from the function template.
+    #[test]
+    fn construction_remembers_the_layout_of_each_prototype() {
+        let mut context = Context::default();
+        eval(
+            &mut context,
+            "function C() { this.a = 1; } const first = new C(); const second = new C();",
+        );
+        let prototype = eval(&mut context, "C.prototype");
+        let prototype = prototype.as_object().unwrap().clone();
+        let cached = context
+            .constructor_prototypes()
+            .instance_shape(&prototype)
+            .expect("the first construction records the layout");
+        assert!(cached.has_prototype(&prototype));
+        assert_eq!(
+            eval(
+                &mut context,
+                "Object.getPrototypeOf(first) === C.prototype && Object.getPrototypeOf(second) === C.prototype && second.a === 1"
+            ),
+            true.into()
+        );
+
+        // A replaced `prototype` has no recorded layout until it is used.
+        eval(&mut context, "C.prototype = { tag: 1 };");
+        let replaced = eval(&mut context, "C.prototype");
+        assert!(
+            context
+                .constructor_prototypes()
+                .instance_shape(&replaced.as_object().unwrap().clone())
+                .is_none()
+        );
+        assert_eq!(
+            eval(
+                &mut context,
+                "const third = new C(); Object.getPrototypeOf(third) === C.prototype && third.tag === 1 && !(first instanceof C)"
+            ),
+            true.into()
+        );
+        assert!(
+            context
+                .constructor_prototypes()
+                .instance_shape(&replaced.as_object().unwrap().clone())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn construction_reads_a_replaced_prototype_every_time() {
+        let mut context = Context::default();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            function C() {}
+            const out = [];
+            for (let i = 0; i < 4; i++) {
+                out.push(i === 2 ? Object.getPrototypeOf(new C()) === Object.prototype
+                                 : Object.getPrototypeOf(new C()) === C.prototype);
+                C.prototype = i === 1 ? 7 : { i };
+                const made = new C();
+                out.push(i === 1 ? Object.getPrototypeOf(made) === Object.prototype
+                                 : Object.getPrototypeOf(made) === C.prototype);
+            }
+            out.every(Boolean)
+        "#}
+            ),
+            true.into()
+        );
+    }
+
+    #[test]
+    fn construction_honours_new_target_proxies_bound_functions_and_classes() {
+        let mut context = Context::default();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            function C() { this.fromC = true; }
+            function D() {}
+            new C(); new C();
+            const out = [];
+            const viaD = Reflect.construct(C, [], D);
+            out.push(Object.getPrototypeOf(viaD) === D.prototype, viaD.fromC);
+
+            const log = [];
+            const target = new Proxy(D, { get(t, k, r) { log.push(String(k)); return Reflect.get(t, k, r); } });
+            const viaProxy = Reflect.construct(C, [], target);
+            out.push(Object.getPrototypeOf(viaProxy) === D.prototype, log.join() === "prototype");
+
+            const Bound = C.bind(null);
+            out.push(Object.getPrototypeOf(new Bound()) === C.prototype);
+
+            class E extends C { constructor() { super(); this.fromE = true; } }
+            const e = new E();
+            out.push(Object.getPrototypeOf(e) === E.prototype, e.fromC, e.fromE);
+
+            function F() { return Reflect.construct(C, [], new.target); }
+            F.prototype = Object.create(C.prototype);
+            out.push(Object.getPrototypeOf(new F()) === F.prototype);
+
+            Object.defineProperty(C, "prototype", { writable: false });
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            out.every(Boolean)
+        "#}
+            ),
+            true.into()
+        );
+    }
+
+    #[test]
+    fn construction_keeps_working_while_prototypes_are_collected() {
+        let mut context = Context::default();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            let ok = true;
+            for (let i = 0; i < 3000; i++) {
+                function F() { this.i = i; }
+                F.prototype = { marker: i };
+                const a = new F();
+                const b = new F();
+                ok = ok && Object.getPrototypeOf(a) === F.prototype && b.marker === i
+                    && Object.getPrototypeOf(b) === Object.getPrototypeOf(a);
+            }
+            ok
+        "#}
+            ),
+            true.into()
+        );
+    }
+
+    #[test]
+    fn construction_in_another_realm_uses_the_realm_of_the_function() {
+        let mut context = Context::default();
+        let realm = context.create_realm().expect("create a Realm");
+        eval(&mut context, "function C() {} new C(); new C();");
+        let previous = context.enter_realm(realm);
+        eval(
+            &mut context,
+            "function Other() {} Other.prototype = 1; globalThis.OtherObject = Object.prototype;",
+        );
+        let other = eval(&mut context, "Other");
+        let other_object_prototype = eval(&mut context, "OtherObject");
+        context.enter_realm(previous);
+        context
+            .global_object()
+            .set(js_string!("Other"), other, true, &mut context)
+            .unwrap();
+        context
+            .global_object()
+            .set(
+                js_string!("OtherObjectPrototype"),
+                other_object_prototype,
+                true,
+                &mut context,
+            )
+            .unwrap();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            new Other(); new Other();
+            const made = new Other();
+            Object.getPrototypeOf(made) === OtherObjectPrototype
+                && OtherObjectPrototype !== Object.prototype
+                && Object.getPrototypeOf(new C()) === C.prototype
+        "#}
+            ),
+            true.into()
+        );
+    }
+
+    #[test]
+    fn construction_follows_the_prototype_slot_of_classes_and_changed_layouts() {
+        let mut context = Context::default();
+        assert_eq!(
+            eval(
+                &mut context,
+                indoc! {r#"
+            class A { constructor() { this.a = 1; } static s1 = 1; }
+            class B extends A { constructor() { super(); this.b = 2; } static s2 = 2; }
+            const out = [];
+            for (let i = 0; i < 3; i++) {
+                const b = new B();
+                out.push(Object.getPrototypeOf(b) === B.prototype, b.a === 1, b.b === 2);
+            }
+            // More properties on the constructor move `prototype` into a layout of its own.
+            function C() {}
+            new C();
+            for (let i = 0; i < 40; i++) C["static" + i] = i;
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            C.prototype = { replaced: true };
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            delete C.static3;
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            Object.defineProperty(C, "prototype", { value: { again: 1 } });
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            Object.freeze(C);
+            out.push(Object.getPrototypeOf(new C()) === C.prototype);
+            // Built-in constructors and subclasses of them use the same lookup.
+            class M extends Map { constructor() { super(); this.x = 1; } }
+            out.push(new M() instanceof M, Object.getPrototypeOf(new Map()) === Map.prototype);
+            // Several constructors in turn, more than the table holds apart.
+            const makers = [];
+            for (let i = 0; i < 40; i++) {
+                const F = function () { this.i = i; };
+                F["k" + i] = i;
+                makers.push(F);
+            }
+            for (let round = 0; round < 3; round++) {
+                for (const F of makers) out.push(Object.getPrototypeOf(new F()) === F.prototype);
+            }
+            out.every(Boolean)
+        "#}
+            ),
+            true.into()
+        );
+    }
+
+    #[test]
+    fn construction_of_a_class_remembers_where_its_prototype_is() {
+        let mut context = Context::default();
+        eval(
+            &mut context,
+            "class A { constructor() { this.a = 1; } } class B extends A { constructor() { super(); } } new B(); new B();",
+        );
+        let class = eval(&mut context, "B");
+        let class = class.as_object().unwrap().clone();
+        let expected = eval(&mut context, "A.prototype");
+        // `new B()` runs the constructor of `A` with `B` as `new.target`.
+        let prototype = eval(&mut context, "B.prototype");
+        let cache = context.constructor_prototypes();
+        assert!(cache.prototype_slots.borrow().iter().flatten().count() > 0);
+        assert_eq!(cache.own_prototype(&class), prototype.as_object());
+        assert_ne!(prototype, expected);
     }
 }

@@ -46,6 +46,14 @@ impl ObjectTemplate {
         self
     }
 
+    /// Tests whether `shape` is the shape of the template, so that an object
+    /// of that shape has the template's properties in the template's order.
+    pub(crate) fn has_shape(&self, shape: &crate::object::shape::Shape) -> bool {
+        shape
+            .as_shared()
+            .is_some_and(|shape| shape.to_addr_usize() == self.shape.to_addr_usize())
+    }
+
     /// Returns the inner shape of the [`ObjectTemplate`].
     pub(crate) const fn shape(&self) -> &SharedShape {
         &self.shape

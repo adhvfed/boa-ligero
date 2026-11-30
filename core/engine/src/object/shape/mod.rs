@@ -113,14 +113,6 @@ impl Shape {
     pub(crate) fn jit_layout_version_ptr(&self) -> Option<*const u64> {
         self.as_unique().map(UniqueShape::jit_layout_version_ptr)
     }
-
-    pub(crate) const fn as_shared(&self) -> Option<&SharedShape> {
-        if let Inner::Shared(shape) = &self.inner {
-            Some(shape)
-        } else {
-            None
-        }
-    }
 }
 
 impl Default for Shape {
@@ -144,11 +136,25 @@ impl Shape {
         matches!(self.inner, Inner::Shared(_))
     }
 
+    /// Tests whether `prototype` is the prototype that this shape gives to its objects.
+    #[inline]
+    pub(crate) fn has_prototype(&self, prototype: &crate::JsObject) -> bool {
+        self.with_prototype(|own| own.is_some_and(|own| crate::JsObject::equals(own, prototype)))
+    }
+
     /// Returns `true` if it's a unique shape, `false` otherwise.
     #[inline]
     #[must_use]
     pub const fn is_unique(&self) -> bool {
         matches!(self.inner, Inner::Unique(_))
+    }
+
+    pub(crate) const fn as_shared(&self) -> Option<&SharedShape> {
+        if let Inner::Shared(shape) = &self.inner {
+            Some(shape)
+        } else {
+            None
+        }
     }
 
     pub(crate) const fn as_unique(&self) -> Option<&UniqueShape> {
