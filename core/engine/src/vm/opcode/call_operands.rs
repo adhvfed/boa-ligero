@@ -108,7 +108,7 @@ fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsVal
     if !object.uses_ordinary_property_reads() {
         return None;
     }
-    code.ic[ic_index as usize].read_data(&object.borrow())
+    code.ic[ic_index as usize].read_data_deep(&object.borrow())
 }
 
 /// Continue at `pc` after a run of operands.
