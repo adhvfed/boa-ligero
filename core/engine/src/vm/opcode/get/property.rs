@@ -6,6 +6,7 @@ use crate::{
     property::PropertyKey,
     vm::{
         IndexedKind,
+        inline_cache::read_data_through_chain,
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -38,6 +39,18 @@ fn get_by_name<const LENGTH: bool>(
         context
             .vm
             .set_register(dst.into(), (string.len() as u32).into());
+        return Ok(());
+    }
+
+    // Methods on a shared prototype, read through many receiver shapes, miss
+    // the cache every time. Ordinary data properties need no descriptor.
+    if let Some(object) = source.as_object_borrowed()
+        && let Some(value) = read_data_through_chain(
+            &object,
+            &context.vm.frame().code_block().ic[usize::from(index)],
+        )
+    {
+        context.vm.set_register(dst.into(), value);
         return Ok(());
     }
 

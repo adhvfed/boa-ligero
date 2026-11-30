@@ -6,12 +6,10 @@ use arrayvec::ArrayVec;
 
 use super::{Instruction, InstructionIterator, Opcode, short_methods::Local};
 use crate::{
-    Context, JsObject, JsValue,
+    Context, JsValue,
     builtins::function::{BuiltInFunctionObject, ThisMode},
     js_string,
-    object::{ErasedObject, shape::slot::SlotAttributes},
-    property::PropertyKey,
-    vm::{CodeBlock, CompletionRecord, Constant, InlineCache},
+    vm::{CodeBlock, CompletionRecord, Constant, inline_cache::read_data_through_chain},
 };
 
 pub(super) const ENTRY: Opcode = Opcode::Reserved18;
@@ -217,9 +215,9 @@ impl ApplyForward {
                 let receiver = Self::receiver(context)?;
                 let receiver = receiver.value(&undefined);
                 let object = receiver.as_object_borrowed()?;
-                let target = read_named_data(&object, &code.ic[*target])?;
+                let target = read_data_through_chain(&object, &code.ic[*target])?;
                 let target_object = target.as_object_borrowed()?;
-                let method = read_named_data(&target_object, &code.ic[*apply])?;
+                let method = read_data_through_chain(&target_object, &code.ic[*apply])?;
                 let method_object = method.as_object_borrowed()?;
                 return BuiltInFunctionObject::is_apply(&method_object)
                     .then(|| [target, method, receiver.clone()]);
@@ -246,11 +244,14 @@ impl ApplyForward {
                     if !context.binding_locator_stable() {
                         return None;
                     }
-                    Local::Owned(read_named_data(frame.realm.global_object(), &code.ic[ic])?)
+                    Local::Owned(read_data_through_chain(
+                        frame.realm.global_object(),
+                        &code.ic[ic],
+                    )?)
                 }
                 Value::Property(source, ic) => {
                     let object = values[source].value(&undefined).as_object_borrowed()?;
-                    Local::Owned(read_named_data(&object, &code.ic[ic])?)
+                    Local::Owned(read_data_through_chain(&object, &code.ic[ic])?)
                 }
             });
         }
@@ -259,58 +260,6 @@ impl ApplyForward {
             return None;
         }
         Some(operands.map(|index| values[index].value(&undefined).clone()))
-    }
-}
-
-fn read_named_data(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
-    if !object.uses_ordinary_property_reads() {
-        return None;
-    }
-    let object = object.try_borrow().ok()?;
-    cache
-        .read_data(&object)
-        .or_else(|| read_uncached_data(&object, cache))
-}
-
-/// Resolve ordinary data properties even when many receivers share the site.
-#[cold]
-fn read_uncached_data(object: &ErasedObject, cache: &InlineCache) -> Option<JsValue> {
-    let key = PropertyKey::from(cache.name.clone());
-    if matches!(key, PropertyKey::Index(_)) {
-        return None;
-    }
-
-    let mut current: Option<JsObject> = None;
-    let mut depth = 0;
-    loop {
-        let borrowed = match &current {
-            Some(holder) => {
-                if !holder.uses_ordinary_property_reads() {
-                    return None;
-                }
-                Some(holder.try_borrow().ok()?)
-            }
-            None => None,
-        };
-        let holder = borrowed.as_deref().unwrap_or(object);
-        if let Some(mut slot) = holder.shape().lookup(&key) {
-            if slot.attributes.is_accessor_descriptor() {
-                return None;
-            }
-            let value = holder.properties().storage[slot.index as usize].clone();
-            if depth <= 1 {
-                slot.attributes |= SlotAttributes::FOUND;
-                if depth == 1 {
-                    slot.attributes |= SlotAttributes::PROTOTYPE;
-                }
-                cache.set(object.shape(), slot);
-            }
-            return Some(value);
-        }
-        let parent = holder.shape().prototype()?;
-        drop(borrowed);
-        current = Some(parent);
-        depth += 1;
     }
 }
 

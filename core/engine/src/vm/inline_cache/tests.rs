@@ -1009,3 +1009,53 @@ fn element_ic_get_sparse_array_correct() -> JsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn megamorphic_reads_match_the_generic_lookup() {
+    let mut context = Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    let script = r#"
+        function read(object) { return object.target; }
+        const shared = { target: "proto" };
+        const grand = Object.create(shared);
+        const accessor = Object.create({ get target() { return "getter:" + this.own; } });
+        const shapes = [];
+        for (let i = 0; i < 9; i++) {
+            const object = Object.create(i % 2 ? shared : grand);
+            object["key" + i] = i;
+            shapes.push(object);
+        }
+        // The site has seen more shapes than the cache holds.
+        const warm = shapes.map(read).join();
+        accessor.own = "a";
+        const withProxy = new Proxy(shapes[0], { get: (t, k, r) => "proxy:" + String(k) });
+        const inherited = Object.create(withProxy);
+        const results = [
+            warm,
+            read(accessor),
+            read(withProxy),
+            read(inherited),
+            read(Object.create(null)),
+            read("text"),
+            read(Object.assign(Object.create(shared), { target: "own" })),
+        ];
+        // Shadow, delete and redefine on the shared prototype.
+        shared.target = "changed";
+        results.push(read(shapes[1]));
+        delete shared.target;
+        results.push(String(read(shapes[1])));
+        Object.defineProperty(shared, "target", { get() { return "late getter"; }, configurable: true });
+        results.push(read(shapes[1]));
+        results.join("|")
+    "#;
+    let value = context
+        .eval(Source::from_bytes(script))
+        .expect("script runs");
+    assert_eq!(
+        value,
+        JsValue::from(js_string!(
+            "proto,proto,proto,proto,proto,proto,proto,proto,proto|getter:a|proxy:target|proxy:target|||own|changed|undefined|late getter"
+        ))
+    );
+}

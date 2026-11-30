@@ -6,7 +6,7 @@ use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
 
 use crate::{
-    JsString, JsValue,
+    JsObject, JsString, JsValue,
     object::{
         ErasedObject,
         shape::{
@@ -14,6 +14,7 @@ use crate::{
             slot::{Slot, SlotAttributes},
         },
     },
+    property::PropertyKey,
 };
 
 mod write;
@@ -342,12 +343,7 @@ impl InlineCache {
             .and_then(|entry| entry.destination_for_shape(shape))
     }
 
-    pub(crate) fn cache_addition(
-        &self,
-        key: &crate::property::PropertyKey,
-        before: &Shape,
-        object: &ErasedObject,
-    ) {
+    pub(crate) fn cache_addition(&self, key: &PropertyKey, before: &Shape, object: &ErasedObject) {
         if let Some(transition) = WriteTransition::new(key, before, object) {
             *self.transition.borrow_mut() = Some(Box::new(transition));
         }
@@ -422,5 +418,60 @@ impl InlineCache {
         shape: &Shape,
     ) -> Option<&'a CacheEntry> {
         entries.iter().find(|entry| entry.shape.points_to(shape))
+    }
+}
+
+/// Read a named data property from an ordinary object or its ordinary
+/// prototype chain. Returns `None` for accessors, exotic objects and missing
+/// properties, which need the generic lookup.
+pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
+    if !object.uses_ordinary_property_reads() {
+        return None;
+    }
+    let object = object.try_borrow().ok()?;
+    cache
+        .read_data(&object)
+        .or_else(|| read_uncached_data(&object, cache))
+}
+
+/// Resolve ordinary data properties even when many receivers share the site.
+#[cold]
+fn read_uncached_data(object: &ErasedObject, cache: &InlineCache) -> Option<JsValue> {
+    let key = PropertyKey::from(cache.name.clone());
+    if matches!(key, PropertyKey::Index(_)) {
+        return None;
+    }
+
+    let mut current: Option<JsObject> = None;
+    let mut depth = 0;
+    loop {
+        let borrowed = match &current {
+            Some(holder) => {
+                if !holder.uses_ordinary_property_reads() {
+                    return None;
+                }
+                Some(holder.try_borrow().ok()?)
+            }
+            None => None,
+        };
+        let holder = borrowed.as_deref().unwrap_or(object);
+        if let Some(mut slot) = holder.shape().lookup(&key) {
+            if slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            let value = holder.properties().storage[slot.index as usize].clone();
+            if depth <= 1 {
+                slot.attributes |= SlotAttributes::FOUND;
+                if depth == 1 {
+                    slot.attributes |= SlotAttributes::PROTOTYPE;
+                }
+                cache.set(object.shape(), slot);
+            }
+            return Some(value);
+        }
+        let parent = holder.shape().prototype()?;
+        drop(borrowed);
+        current = Some(parent);
+        depth += 1;
     }
 }
