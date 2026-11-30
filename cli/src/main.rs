@@ -110,7 +110,8 @@ struct Opt {
     #[allow(clippy::option_option)]
     dump_ast: Option<Option<DumpFormat>>,
 
-    /// Dump the AST to stdout with the given format.
+    /// Print each instruction as it runs.
+    #[cfg(feature = "trace")]
     #[arg(long, short, conflicts_with = "graph")]
     trace: bool,
 
@@ -600,6 +601,7 @@ fn main() -> Result<()> {
     add_runtime(printer.clone(), context);
 
     // Trace Output
+    #[cfg(feature = "trace")]
     context.set_trace(args.trace);
 
     if args.debug_object {

@@ -111,6 +111,7 @@ fn bytecode(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
     Ok(JsValue::undefined())
 }
 
+#[cfg(feature = "trace")]
 fn set_trace_flag_in_function_object(
     object: &JsObject,
     value: bool,
@@ -127,6 +128,7 @@ fn set_trace_flag_in_function_object(
 }
 
 /// Trace function.
+#[cfg(feature = "trace")]
 fn trace(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let value = args.get_or_undefined(0);
     let this = args.get_or_undefined(1);
@@ -146,6 +148,7 @@ fn trace(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVal
     result
 }
 
+#[cfg(feature = "trace")]
 fn traceable(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let value = args.get_or_undefined(0);
     let traceable = args.get_or_undefined(1).to_boolean();
@@ -162,7 +165,8 @@ fn traceable(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
 }
 
 pub(super) fn create_object(context: &mut Context) -> JsObject {
-    ObjectInitializer::new(context)
+    let mut object = ObjectInitializer::new(context);
+    object
         .function(
             NativeFunction::from_fn_ptr(flowgraph),
             js_string!("flowgraph"),
@@ -172,12 +176,14 @@ pub(super) fn create_object(context: &mut Context) -> JsObject {
             NativeFunction::from_fn_ptr(bytecode),
             js_string!("bytecode"),
             1,
-        )
+        );
+    #[cfg(feature = "trace")]
+    object
         .function(NativeFunction::from_fn_ptr(trace), js_string!("trace"), 1)
         .function(
             NativeFunction::from_fn_ptr(traceable),
             js_string!("traceable"),
             2,
-        )
-        .build()
+        );
+    object.build()
 }

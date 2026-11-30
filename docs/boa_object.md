@@ -63,6 +63,9 @@ Handlers: <empty>
 
 ### Function `$boa.function.trace(func, this, ...args)`
 
+This function and `$boa.function.traceable` need a CLI built with `--features trace`. That build
+leaves out most of the engine's fast paths, so do not measure performance with it.
+
 It only traces the specified function. If the specified function calls other functions,
 their instructions aren't traced.
 

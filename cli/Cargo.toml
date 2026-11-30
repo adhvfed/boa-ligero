@@ -12,7 +12,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-boa_engine = { workspace = true, features = ["deser", "float16", "flowgraph", "temporal", "trace", "xsum"] }
+boa_engine = { workspace = true, features = ["deser", "float16", "flowgraph", "temporal", "xsum"] }
 boa_parser.workspace = true
 boa_gc.workspace = true
 boa_runtime = { workspace = true, default-features = false, features = ["test262"] }
@@ -46,6 +46,9 @@ dhat = ["dep:dhat"]
 fast-allocator = ["dep:mimalloc-safe", "dep:jemallocator"]
 fetch = ["boa_runtime/fetch", "boa_runtime/reqwest-blocking"]
 jit = ["boa_engine/jit", "boa_runtime/jit"]
+# Adds `--trace` and `$boa.function.trace`, which print each instruction. The
+# engine leaves out most of its fast paths in this build, so it is much slower.
+trace = ["boa_engine/trace"]
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 jemallocator = { workspace = true, optional = true }
