@@ -454,7 +454,8 @@ impl JsObject {
         this: &JsValue,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        if crate::vm::opcode::try_forwarded_initializer(self, this, context).is_some() {
+        if let Some(executed) = crate::vm::opcode::try_forwarded_initializer(self, this, context) {
+            context.charge_fused_instructions(executed);
             #[cfg(test)]
             {
                 context.vm.forwarded_initializer_calls += 1;

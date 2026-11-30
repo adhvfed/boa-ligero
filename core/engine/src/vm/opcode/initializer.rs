@@ -121,18 +121,21 @@ impl Initializer {
             .then(|| Self(steps.into_boxed_slice()))
     }
 
+    /// Stages the writes and commits them when the initializer returns.
+    /// Returns the number of canonical instructions it replaces.
     fn apply(
         &self,
         code: &CodeBlock,
         receiver: &JsValue,
         object: &mut ErasedObject,
         args: &[JsValue],
-    ) -> Option<()> {
+    ) -> Option<u8> {
         if !object.extensible || !object.properties().storage.is_empty() {
             return None;
         }
 
         let mut pc = 0;
+        let mut executed = 0u8;
         let mut shape = object.shape().clone();
         let undefined = JsValue::undefined();
         let yes = JsValue::from(true);
@@ -141,6 +144,8 @@ impl Initializer {
         let mut locals = [&undefined; REGISTER_LIMIT];
         while let Some(step) = self.0.get(pc) {
             pc += 1;
+            // Every step is one canonical instruction.
+            executed += 1;
             match *step {
                 Step::Receiver(dst) => locals[dst] = receiver,
                 Step::Argument(dst, index) => locals[dst] = args.get(index).unwrap_or(&undefined),
@@ -173,7 +178,7 @@ impl Initializer {
                     let properties = object.properties_mut();
                     properties.storage = writes.into_iter().cloned().collect::<Vec<_>>().into();
                     properties.shape = shape;
-                    return Some(());
+                    return Some(executed);
                 }
             }
         }
@@ -181,11 +186,14 @@ impl Initializer {
     }
 }
 
+/// Runs a forwarded constructor-style initializer without a frame. Returns the
+/// number of canonical instructions it replaced, which the caller must charge
+/// with [`Context::charge_fused_instructions`].
 pub(crate) fn try_forwarded_initializer(
     callee: &JsObject,
     receiver: &JsValue,
     context: &Context,
-) -> Option<()> {
+) -> Option<u8> {
     let frame = context.vm.frame();
     if !frame.construct() {
         return None;
@@ -201,8 +209,11 @@ pub(crate) fn try_forwarded_initializer(
     if code.bytecode.canonical_bytes().len() > BYTECODE_LIMIT
         || function.realm() != context.realm()
         || context.observes_interpreter_instructions()
-        || context.requires_execution_checkpoints()
         || cfg!(feature = "arith-instrument")
+        // The initializer cannot start unless every instruction it can run
+        // fits before the instruction limit and the next deadline check.
+        || (context.requires_execution_checkpoints()
+            && usize::from(context.fused_instruction_allowance()) < INSTRUCTION_LIMIT)
     {
         return None;
     }

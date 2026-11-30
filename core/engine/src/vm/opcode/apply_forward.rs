@@ -48,6 +48,9 @@ enum Operands {
 pub(super) struct ApplyForward {
     operands: Operands,
     pub(super) call_pc: u32,
+    /// The canonical instructions the entry runs in place of the ones before
+    /// the call, and the call itself.
+    entry_instructions: u8,
 }
 
 impl ApplyForward {
@@ -84,7 +87,10 @@ impl ApplyForward {
 
         // The prefix can inspect data and copy locals. No instruction can
         // read the arguments object except for the final, direct push to apply.
+        let mut before_call = 1usize;
         while let Some((pc, _, instruction)) = instructions.next() {
+            let index = before_call;
+            before_call += 1;
             let (dst, value) = match instruction {
                 Instruction::Move { dst, src } => {
                     registers[usize::from(dst)] = registers[usize::from(src)];
@@ -151,6 +157,9 @@ impl ApplyForward {
                     return Some(Self {
                         operands,
                         call_pc: pc as u32,
+                        // The first instruction is the entry, already charged
+                        // by the interpreter loop. The call is dispatched next.
+                        entry_instructions: u8::try_from(index).ok()?,
                     });
                 }
                 Instruction::This { dst } => (dst, Value::Receiver),
@@ -314,10 +323,7 @@ impl CodeBlock {
 }
 
 fn stage_arguments(context: &mut Context) -> Option<u32> {
-    if context.observes_interpreter_instructions()
-        || context.requires_execution_checkpoints()
-        || context.check_runtime_limits().is_err()
-    {
+    if context.observes_interpreter_instructions() || context.check_runtime_limits().is_err() {
         return None;
     }
 
@@ -329,6 +335,12 @@ fn stage_arguments(context: &mut Context) -> Option<u32> {
         .apply_forwarding()?;
     let operands = plan.operands(context)?;
     let call_pc = plan.call_pc;
+    let entry_instructions = plan.entry_instructions;
+    // The operands are computed without side effects, so a miss here leaves the
+    // canonical instructions to run one at a time.
+    if !context.try_charge_callee_instructions(entry_instructions) {
+        return None;
+    }
     context.vm.stack.stack.extend(operands);
     context.vm.stack.push(JsValue::undefined());
     context.vm.forward_apply_arguments = true;
@@ -358,6 +370,10 @@ pub(crate) extern "C" fn enter_native(
     // SAFETY: the unmetered boxed entry supplies an exclusively borrowed VM
     // and its live register slot. The staged operands belong to this frame.
     unsafe {
+        // The unmetered entry cannot charge instructions.
+        if (*context).requires_execution_checkpoints() {
+            return 0;
+        }
         let Some(call_pc) = stage_arguments(&mut *context) else {
             return 0;
         };
@@ -561,5 +577,52 @@ mod tests {
         assert_eq!(stack, eval(&mut canonical, source));
         let stack = stack.as_string().unwrap().to_std_string_escaped();
         assert!(stack.contains("initialize") && stack.contains("Wrapper"));
+    }
+
+    const WRAPPERS: &str = indoc! {r#"
+        function Point() { this.initialize.apply(this, arguments); }
+        Point.prototype.initialize = function (x, y) {
+            this.x = x ? x : 0;
+            this.y = y;
+            this.flag = !x;
+        };
+        function Branchy() { this.initialize.apply(this, arguments); }
+        Branchy.prototype.initialize = function (a) {
+            if (a) { this.a = a; } else { this.a = 1; this.b = 2; }
+        };
+        function Thrower() { this.initialize.apply(this, arguments); }
+        Thrower.prototype.initialize = function (a) {
+            if (a < 0) throw new Error("bad");
+            this.a = a;
+        };
+        function build(n) {
+            let out = 0;
+            for (let i = 0; i < n; i++) {
+                const p = new Point(i, i + 1);
+                const b = new Branchy(i % 2);
+                out += p.x + p.y + (p.flag ? 1 : 0) + b.a + (b.b || 0);
+                try { new Thrower(i === 2 ? -1 : i); } catch (e) { out += 100; }
+            }
+            return out;
+        }
+    "#};
+
+    #[test]
+    fn metered_apply_wrappers_run_without_frames() {
+        let mut context = interpreter();
+        eval(&mut context, WRAPPERS);
+        context.set_instruction_budget(1_000_000);
+        context.replace_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        eval(&mut context, "build(8)");
+        assert!(context.vm.forwarded_apply_calls > 10);
+        assert!(context.vm.forwarded_initializer_calls > 5);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn apply_wrappers_stop_at_the_canonical_instruction_under_metering() {
+        super::super::metering_tests::assert_fused_matches_canonical(WRAPPERS, "build(4)");
     }
 }
