@@ -67,7 +67,7 @@ pub mod operator;
 /// See the [module level documentation][self] for more information.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Expression {
     /// The ECMAScript `this` keyword refers to the object it belongs to.
     ///
@@ -178,6 +178,55 @@ pub enum Expression {
 
     /// See [`Parenthesized`].
     Parenthesized(Parenthesized),
+}
+
+impl Clone for Expression {
+    /// Clones the node on a native stack that has room for it, because the node
+    /// can hold a deep tree and cloning recurses once for each level.
+    fn clone(&self) -> Self {
+        // The nodes without children do not recurse, and most nodes are such.
+        match self {
+            Self::This(value) => return Self::This(*value),
+            Self::Identifier(value) => return Self::Identifier(*value),
+            Self::Literal(value) => return Self::Literal(value.clone()),
+            _ => {}
+        }
+        crate::stack::maybe_grow(|| match self {
+            Self::This(value) => Self::This(*value),
+            Self::Identifier(value) => Self::Identifier(*value),
+            Self::Literal(value) => Self::Literal(value.clone()),
+            Self::RegExpLiteral(value) => Self::RegExpLiteral(*value),
+            Self::ArrayLiteral(value) => Self::ArrayLiteral(value.clone()),
+            Self::ObjectLiteral(value) => Self::ObjectLiteral(value.clone()),
+            Self::Spread(value) => Self::Spread(value.clone()),
+            Self::FunctionExpression(value) => Self::FunctionExpression(value.clone()),
+            Self::ArrowFunction(value) => Self::ArrowFunction(value.clone()),
+            Self::AsyncArrowFunction(value) => Self::AsyncArrowFunction(value.clone()),
+            Self::GeneratorExpression(value) => Self::GeneratorExpression(value.clone()),
+            Self::AsyncFunctionExpression(value) => Self::AsyncFunctionExpression(value.clone()),
+            Self::AsyncGeneratorExpression(value) => Self::AsyncGeneratorExpression(value.clone()),
+            Self::ClassExpression(value) => Self::ClassExpression(value.clone()),
+            Self::TemplateLiteral(value) => Self::TemplateLiteral(value.clone()),
+            Self::PropertyAccess(value) => Self::PropertyAccess(value.clone()),
+            Self::New(value) => Self::New(value.clone()),
+            Self::Call(value) => Self::Call(value.clone()),
+            Self::SuperCall(value) => Self::SuperCall(value.clone()),
+            Self::ImportCall(value) => Self::ImportCall(value.clone()),
+            Self::Optional(value) => Self::Optional(value.clone()),
+            Self::TaggedTemplate(value) => Self::TaggedTemplate(value.clone()),
+            Self::NewTarget(value) => Self::NewTarget(*value),
+            Self::ImportMeta(value) => Self::ImportMeta(*value),
+            Self::Assign(value) => Self::Assign(value.clone()),
+            Self::Unary(value) => Self::Unary(value.clone()),
+            Self::Update(value) => Self::Update(value.clone()),
+            Self::Binary(value) => Self::Binary(value.clone()),
+            Self::BinaryInPrivate(value) => Self::BinaryInPrivate(value.clone()),
+            Self::Conditional(value) => Self::Conditional(value.clone()),
+            Self::Await(value) => Self::Await(value.clone()),
+            Self::Yield(value) => Self::Yield(value.clone()),
+            Self::Parenthesized(value) => Self::Parenthesized(value.clone()),
+        })
+    }
 }
 
 impl Expression {
@@ -337,7 +386,15 @@ impl VisitWith for Expression {
     where
         V: Visitor<'a>,
     {
+        // The nodes without children do not recurse, and most nodes are such.
         match self {
+            Self::This(this) => return visitor.visit_this(this),
+            Self::Identifier(id) => return visitor.visit_identifier(id),
+            Self::Literal(lit) => return visitor.visit_literal(lit),
+            Self::RegExpLiteral(regexp) => return visitor.visit_reg_exp_literal(regexp),
+            _ => {}
+        }
+        crate::stack::maybe_grow(|| match self {
             Self::This(this) => visitor.visit_this(this),
             Self::Identifier(id) => visitor.visit_identifier(id),
             Self::Literal(lit) => visitor.visit_literal(lit),
@@ -371,7 +428,7 @@ impl VisitWith for Expression {
             Self::Parenthesized(e) => visitor.visit_parenthesized(e),
             Self::NewTarget(new_target) => visitor.visit_new_target(new_target),
             Self::ImportMeta(import_meta) => visitor.visit_import_meta(import_meta),
-        }
+        })
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
@@ -379,6 +436,13 @@ impl VisitWith for Expression {
         V: VisitorMut<'a>,
     {
         match self {
+            Self::This(this) => return visitor.visit_this_mut(this),
+            Self::Identifier(id) => return visitor.visit_identifier_mut(id),
+            Self::Literal(lit) => return visitor.visit_literal_mut(lit),
+            Self::RegExpLiteral(regexp) => return visitor.visit_reg_exp_literal_mut(regexp),
+            _ => {}
+        }
+        crate::stack::maybe_grow(|| match self {
             Self::This(this) => visitor.visit_this_mut(this),
             Self::Identifier(id) => visitor.visit_identifier_mut(id),
             Self::Literal(lit) => visitor.visit_literal_mut(lit),
@@ -412,6 +476,6 @@ impl VisitWith for Expression {
             Self::Parenthesized(e) => visitor.visit_parenthesized_mut(e),
             Self::NewTarget(new_target) => visitor.visit_new_target_mut(new_target),
             Self::ImportMeta(import_meta) => visitor.visit_import_meta_mut(import_meta),
-        }
+        })
     }
 }

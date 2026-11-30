@@ -32,5 +32,5 @@ pub mod source;
 
 pub use error::Error;
 pub use lexer::Lexer;
-pub use parser::Parser;
+pub use parser::{MAX_NESTING_DEPTH, MAX_TREE_HEIGHT, Parser};
 pub use source::Source;

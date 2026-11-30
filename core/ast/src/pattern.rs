@@ -36,12 +36,23 @@ use core::{fmt::Write as _, ops::ControlFlow};
 /// See the [module level documentation][self] for more information.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Pattern {
     /// An object pattern (`let {a, b, c} = object`).
     Object(ObjectPattern),
     /// An array pattern (`[a, b, c] = array`).
     Array(ArrayPattern),
+}
+
+impl Clone for Pattern {
+    /// Clones the node on a native stack that has room for it, because the node
+    /// can hold a deep tree and cloning recurses once for each level.
+    fn clone(&self) -> Self {
+        crate::stack::maybe_grow(|| match self {
+            Self::Object(value) => Self::Object(value.clone()),
+            Self::Array(value) => Self::Array(value.clone()),
+        })
+    }
 }
 
 impl Spanned for Pattern {
@@ -80,20 +91,20 @@ impl VisitWith for Pattern {
     where
         V: Visitor<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Object(op) => visitor.visit_object_pattern(op),
             Self::Array(ap) => visitor.visit_array_pattern(ap),
-        }
+        })
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Object(op) => visitor.visit_object_pattern_mut(op),
             Self::Array(ap) => visitor.visit_array_pattern_mut(ap),
-        }
+        })
     }
 }
 

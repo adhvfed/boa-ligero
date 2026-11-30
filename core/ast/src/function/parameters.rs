@@ -19,6 +19,17 @@ pub struct FormalParameterList {
     length: u32,
 }
 
+impl Drop for FormalParameterList {
+    fn drop(&mut self) {
+        // The default values of the parameters can hold a tree as tall as the
+        // parser allows. Dropping it recurses once for each level of its height.
+        let parameters = std::mem::take(&mut self.parameters);
+        if !parameters.is_empty() {
+            crate::stack::maybe_grow_deep(move || drop(parameters));
+        }
+    }
+}
+
 impl FormalParameterList {
     /// Creates a new empty formal parameter list.
     #[must_use]

@@ -101,7 +101,7 @@ where
     type Output = Expression;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Expression> {
-        crate::parser::maybe_grow_stack(move || {
+        cursor.nested(move |cursor| {
             cursor.set_goal(InputElement::RegExp);
 
             let first_token = cursor.peek(0, interner).or_abrupt()?;

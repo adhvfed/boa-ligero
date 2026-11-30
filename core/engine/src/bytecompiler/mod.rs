@@ -2054,13 +2054,10 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// Compile an [`Expression`].
     #[inline]
     pub(crate) fn compile_expr(&mut self, expr: &Expression, dst: &'_ Register) {
-        // Guard against native-stack overflow on deeply nested expressions: the
-        // AST walk recurses one frame per nesting level, so a deep-but-valid tree
-        // (common in minified bundles) would otherwise abort the process. Grow the
-        // stack on demand instead — mirrors the parser-side guard. Once parsing
-        // can build such trees, compilation must survive them too. The red zone
-        // must exceed one level's frame cost (see boa_parser's STACK_RED_ZONE).
-        stacker::maybe_grow(1024 * 1024, 8 * 1024 * 1024, || {
+        // Compiling recurses once for each level of a nested expression, and the
+        // parser limits how many levels that can be. The stack grows when
+        // it is nearly used up, so that those levels fit on any stack size.
+        boa_ast::stack::maybe_grow(|| {
             self.compile_expr_impl(expr, dst);
         });
     }

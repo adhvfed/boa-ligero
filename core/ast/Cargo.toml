@@ -27,6 +27,7 @@ serde = { workspace = true, features = ["derive", "rc"], optional = true }
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 indexmap.workspace = true
 strum.workspace = true
+stacker.workspace = true
 
 [lints]
 workspace = true

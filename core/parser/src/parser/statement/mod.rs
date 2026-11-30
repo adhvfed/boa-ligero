@@ -119,7 +119,7 @@ where
     type Output = ast::Statement;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
-        crate::parser::maybe_grow_stack(move || {
+        cursor.nested(move |cursor| {
             // TODO: add BreakableStatement and divide Whiles, fors and so on to another place.
             let tok = cursor.peek(0, interner).or_abrupt()?;
 
@@ -667,8 +667,10 @@ where
                         if let Some(peek_token) = cursor.peek(0, interner)? {
                             match peek_token.kind() {
                                 TokenKind::Punctuator(Punctuator::OpenBlock) => {
-                                    let bindings = Self::new(self.allow_yield, self.allow_await)
-                                        .parse(cursor, interner)?;
+                                    let bindings = cursor.nested(|cursor| {
+                                        Self::new(self.allow_yield, self.allow_await)
+                                            .parse(cursor, interner)
+                                    })?;
 
                                     if let Some(peek_token) = cursor.peek(0, interner)? {
                                         match peek_token.kind() {
@@ -696,11 +698,10 @@ where
                                     }
                                 }
                                 TokenKind::Punctuator(Punctuator::OpenBracket) => {
-                                    let bindings = ArrayBindingPattern::new(
-                                        self.allow_yield,
-                                        self.allow_await,
-                                    )
-                                    .parse(cursor, interner)?;
+                                    let bindings = cursor.nested(|cursor| {
+                                        ArrayBindingPattern::new(self.allow_yield, self.allow_await)
+                                            .parse(cursor, interner)
+                                    })?;
 
                                     if let Some(peek_token) = cursor.peek(0, interner)? {
                                         match peek_token.kind() {
@@ -885,16 +886,19 @@ where
 
                     match cursor.peek(0, interner).or_abrupt()?.kind() {
                         TokenKind::Punctuator(Punctuator::OpenBlock) => {
-                            let bindings =
+                            let bindings = cursor.nested(|cursor| {
                                 ObjectBindingPattern::new(self.allow_yield, self.allow_await)
-                                    .parse(cursor, interner)?;
+                                    .parse(cursor, interner)
+                            })?;
                             patterns.push(ArrayPatternElement::PatternRest {
                                 pattern: bindings.into(),
                             });
                         }
                         TokenKind::Punctuator(Punctuator::OpenBracket) => {
-                            let bindings = Self::new(self.allow_yield, self.allow_await)
-                                .parse(cursor, interner)?;
+                            let bindings = cursor.nested(|cursor| {
+                                Self::new(self.allow_yield, self.allow_await)
+                                    .parse(cursor, interner)
+                            })?;
                             patterns.push(ArrayPatternElement::PatternRest {
                                 pattern: bindings.into(),
                             });
@@ -926,8 +930,10 @@ where
                 TokenKind::Punctuator(Punctuator::OpenBlock) => {
                     last_elision_or_first = false;
 
-                    let bindings = ObjectBindingPattern::new(self.allow_yield, self.allow_await)
-                        .parse(cursor, interner)?;
+                    let bindings = cursor.nested(|cursor| {
+                        ObjectBindingPattern::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)
+                    })?;
 
                     match cursor.peek(0, interner).or_abrupt()?.kind() {
                         TokenKind::Punctuator(Punctuator::Assign) => {
@@ -950,8 +956,9 @@ where
                 TokenKind::Punctuator(Punctuator::OpenBracket) => {
                     last_elision_or_first = false;
 
-                    let bindings =
-                        Self::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+                    let bindings = cursor.nested(|cursor| {
+                        Self::new(self.allow_yield, self.allow_await).parse(cursor, interner)
+                    })?;
 
                     match cursor.peek(0, interner).or_abrupt()?.kind() {
                         TokenKind::Punctuator(Punctuator::Assign) => {

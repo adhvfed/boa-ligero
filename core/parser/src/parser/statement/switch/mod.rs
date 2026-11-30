@@ -111,12 +111,17 @@ where
 
         // It is a Syntax Error if any element of the LexicallyDeclaredNames of CaseBlock also occurs
         // in the VarDeclaredNames of CaseBlock.
-        for name in var_declared_names(&switch) {
-            if lexical_names.contains_key(&name) {
-                return Err(Error::general(
-                    "lexical name declared in var declared names",
-                    position,
-                ));
+        //
+        // Without lexical declarations there is nothing to conflict with, so the search
+        // through the nested blocks is skipped.
+        if !lexical_names.is_empty() {
+            for name in var_declared_names(&switch) {
+                if lexical_names.contains_key(&name) {
+                    return Err(Error::general(
+                        "lexical name declared in var declared names",
+                        position,
+                    ));
+                }
             }
         }
 

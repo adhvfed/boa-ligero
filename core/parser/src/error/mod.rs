@@ -143,6 +143,9 @@ pub enum Error {
         err: &'static str,
     },
 
+    /// The source is nested too deeply to parse.
+    NestingTooDeep,
+
     /// Catch all General Error
     General {
         /// The error message.
@@ -199,6 +202,11 @@ impl Error {
             message: message.into(),
             position: position.into(),
         }
+    }
+
+    /// Creates an error for source that is nested too deeply.
+    pub(crate) const fn nesting_too_deep() -> Self {
+        Self::NestingTooDeep
     }
 
     /// Creates a "general" parsing error with the specific error message for a misplaced function declaration.
@@ -276,6 +284,7 @@ impl fmt::Display for Error {
                 error.span.start().column_number()
             ),
             Self::AbruptEnd => f.write_str("abrupt end"),
+            Self::NestingTooDeep => f.write_str("source is nested too deeply"),
             Self::General { message, position } => write!(
                 f,
                 "{message} at line {}, col {}",

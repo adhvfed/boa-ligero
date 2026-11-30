@@ -71,7 +71,9 @@ where
             TokenKind::Keyword((Keyword::Delete, false)) => {
                 cursor.advance(interner);
                 let position = cursor.peek(0, interner).or_abrupt()?.span().start();
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
 
                 match target.flatten() {
                     Expression::Identifier(_) if cursor.strict() => {
@@ -99,7 +101,9 @@ where
             }
             TokenKind::Keyword((Keyword::Void, false)) => {
                 cursor.advance(interner);
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::Void,
@@ -111,7 +115,9 @@ where
             TokenKind::Keyword((Keyword::TypeOf, false)) => {
                 cursor.advance(interner);
 
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::TypeOf,
@@ -123,7 +129,9 @@ where
             TokenKind::Punctuator(Punctuator::Add) => {
                 cursor.advance(interner);
 
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::Plus,
@@ -135,7 +143,9 @@ where
             TokenKind::Punctuator(Punctuator::Sub) => {
                 cursor.advance(interner);
 
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::Minus,
@@ -147,7 +157,9 @@ where
             TokenKind::Punctuator(Punctuator::Neg) => {
                 cursor.advance(interner);
 
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::Tilde,
@@ -159,7 +171,9 @@ where
             TokenKind::Punctuator(Punctuator::Not) => {
                 cursor.advance(interner);
 
-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+                let target = cursor
+                    .nested(|cursor| self.parse(cursor, interner))?
+                    .try_into_expression()?;
                 let target_span_end = target.span().end();
                 Ok(Unary::new(
                     UnaryOp::Not,
