@@ -16,14 +16,12 @@ impl ByteCompiler<'_> {
                 PropertyDefinition::IdentifierReference(ident) => {
                     let index = self.get_or_insert_name(ident.sym());
                     let dst_op = dst.variable();
-                    let idx_op = index.into();
                     // `{ x }` shorthand — `x` is an Identifier expression.
                     // `compile_expr_operand` resolves it to the binding's
                     // register without a temporary Move when the binding is
                     // local or const-cached.
                     self.compile_expr_operand(&Expression::Identifier(*ident), |c, value_op| {
-                        c.bytecode
-                            .emit_define_own_property_by_name(dst_op, value_op, idx_op);
+                        c.emit_define_own_property_by_name_ic(dst_op, value_op, index);
                     });
                 }
                 PropertyDefinition::Property(name, expr) => match name {
@@ -40,10 +38,8 @@ impl ByteCompiler<'_> {
                             // directly — `DefineOwnPropertyByName` accepts an
                             // arbitrary register operand for `value`.
                             let index = self.get_or_insert_name(name.sym());
-                            let idx_op = index.into();
                             self.compile_expr_operand(expr, |c, value_op| {
-                                c.bytecode
-                                    .emit_define_own_property_by_name(dst_op, value_op, idx_op);
+                                c.emit_define_own_property_by_name_ic(dst_op, value_op, index);
                             });
                         }
                     }
@@ -94,10 +90,10 @@ impl ByteCompiler<'_> {
                                     index.into(),
                                 ),
                                 MethodKind::Ordinary => {
-                                    self.bytecode.emit_define_own_property_by_name(
+                                    self.emit_define_own_property_by_name_ic(
                                         dst.variable(),
                                         method.variable(),
-                                        index.into(),
+                                        index,
                                     );
                                 }
                             }
