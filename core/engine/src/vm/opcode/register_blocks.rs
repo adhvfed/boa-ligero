@@ -190,13 +190,22 @@ impl Step {
 }
 
 impl RegisterRun {
+    #[cfg(feature = "jit")]
+    #[inline]
     fn execute(&self, registers: &mut [JsValue], code: &CodeBlock) -> u32 {
-        for step in &self.steps {
+        self.execute_counted(registers, code).0
+    }
+
+    /// Runs the steps until one fails its guard. Returns the next offset and
+    /// the number of steps that completed.
+    #[inline]
+    fn execute_counted(&self, registers: &mut [JsValue], code: &CodeBlock) -> (u32, usize) {
+        for (completed, step) in self.steps.iter().enumerate() {
             if step.execute(registers, code).is_none() {
-                return step.pc;
+                return (step.pc, completed);
             }
         }
-        self.end
+        (self.end, self.steps.len())
     }
 
     #[cfg(feature = "jit")]
@@ -327,7 +336,6 @@ pub(super) fn observe_loop_iteration(context: &Context) {
     if !cfg!(feature = "arith-instrument")
         && frame.loop_iteration_count == WARMUP_ITERATIONS
         && !context.observes_interpreter_instructions()
-        && !context.requires_execution_checkpoints()
     {
         frame
             .code_block
@@ -347,9 +355,20 @@ pub(super) unsafe fn enter(
     operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if !context.requires_execution_checkpoints() && !context.observes_interpreter_instructions() {
+    if !context.observes_interpreter_instructions() {
         // SAFETY: the interpreter owns this instruction's operand stream.
         let (index, _) = read::<u32>(unsafe { operands.as_ref() }, 0);
+        // The interpreter loop charged the first instruction of the run. The
+        // others are charged below, and only when all of them fit before the
+        // instruction limit and the next deadline check. Otherwise the run
+        // does not start, so the canonical instructions stop at the same
+        // point as with one dispatch per instruction.
+        let metered = context.requires_execution_checkpoints();
+        let allowance = if metered {
+            usize::from(context.fused_instruction_allowance())
+        } else {
+            usize::MAX
+        };
         let vm = &mut context.vm;
         let frame = vm.frames.last_mut().expect("active frame");
         let code = frame.code_block.as_ref();
@@ -361,13 +380,19 @@ pub(super) unsafe fn enter(
             .expect("execution image")
             .runs[u32::from_le(index) as usize];
         let misses = run.entry_misses.get();
-        if misses < ENTRY_MISS_LIMIT {
-            let next = run.execute(&mut vm.stack.stack[frame.rp as usize..], code);
+        if misses < ENTRY_MISS_LIMIT && (!metered || run.steps.len() - 1 <= allowance) {
+            let (next, completed) =
+                run.execute_counted(&mut vm.stack.stack[frame.rp as usize..], code);
             if next != pc {
                 if misses != 0 {
                     run.entry_misses.set(0);
                 }
                 frame.pc = next;
+                if metered {
+                    // `completed` is at least one: a failure of the first
+                    // step leaves the offset at `pc`.
+                    context.charge_fused_instructions((completed - 1) as u8);
+                }
                 return false;
             }
             run.entry_misses.set(misses + 1);
@@ -523,30 +548,49 @@ mod tests {
     }
 
     #[test]
-    fn installed_blocks_preserve_instruction_budget_accounting() {
-        let mut warm = interpreter();
-        eval(&mut warm, COMPUTE);
-        eval(&mut warm, "compute(7, 3)");
-        warm.set_instruction_budget(10_000);
-
-        let mut cold = interpreter();
-        eval(&mut cold, COMPUTE);
-        cold.set_instruction_budget(10_000);
-
-        assert_eq!(
-            eval(&mut warm, "compute(7, 3)"),
-            eval(&mut cold, "compute(7, 3)")
-        );
-        assert_eq!(
-            warm.instruction_budget_remaining(),
-            cold.instruction_budget_remaining(),
-        );
+    fn metered_blocks_install_and_run_when_the_loop_gets_hot() {
+        let mut context = interpreter();
+        eval(&mut context, COMPUTE);
+        context.set_instruction_budget(10_000);
+        context.replace_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        assert_eq!(eval(&mut context, "compute(7, 3)"), JsValue::new(360));
         assert!(
-            function_code(&mut cold, "compute")
+            function_code(&mut context, "compute")
                 .bytecode
                 .register_blocks
                 .get()
-                .is_none()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn blocks_stop_at_the_canonical_instruction_under_metering() {
+        super::super::metering_tests::assert_fused_matches_canonical(
+            COMPUTE,
+            "compute(7, 3) + compute(2, 'x')",
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn blocks_with_failing_guards_keep_canonical_accounting() {
+        super::super::metering_tests::assert_fused_matches_canonical(
+            indoc! {r#"
+                globalThis.mixed = function (list) {
+                    let sum = 0;
+                    for (let i = 0; i < list.length; ++i) {
+                        const item = list[i];
+                        const doubled = item * 2;
+                        const shifted = (doubled + i) | 1;
+                        sum += shifted - 1;
+                    }
+                    return sum;
+                };
+            "#},
+            "mixed([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1.5, 2147483647, 3, 4, 'a', 5]) + mixed([1,2,3,4,5,6,7,8,9,10])",
         );
     }
 
