@@ -101,6 +101,7 @@ struct ObjectRoots {
 }
 
 impl ObjectRoots {
+    #[inline(always)]
     const fn new() -> Self {
         Self {
             slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
@@ -144,6 +145,7 @@ struct RootSlots {
 }
 
 impl RootSlots {
+    #[inline(always)]
     const fn new() -> Self {
         Self {
             slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
