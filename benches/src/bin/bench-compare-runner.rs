@@ -226,8 +226,13 @@ fn run_interpreter(script_path: &str, code: &str, runs: usize, warmup: usize, me
     }
     let elapsed_ns = start.elapsed().as_nanos();
 
+    // The budget spent is the number of bytecode instructions run, so it must
+    // not change when the interpreter does the same work in fewer steps.
+    let instructions = context
+        .instruction_budget_remaining()
+        .map_or(0, |left| usize::MAX - left);
     println!(
-        "elapsed_ns={elapsed_ns} runs={runs} ns_per_run={} acc={acc} mode={}",
+        "elapsed_ns={elapsed_ns} runs={runs} ns_per_run={} acc={acc} instructions={instructions} mode={}",
         elapsed_ns / runs as u128,
         if metered { "interp-metered" } else { "interp" }
     );
