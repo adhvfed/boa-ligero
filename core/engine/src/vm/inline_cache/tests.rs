@@ -1186,3 +1186,177 @@ fn a_full_second_prototype_list_keeps_first_level_caching() -> JsResult<()> {
     assert_eq!(code.ic[0].entries.borrow().len(), 2);
     Ok(())
 }
+
+#[test]
+fn object_literal_sites_cache_the_layout_change_of_each_property() -> JsResult<()> {
+    let context = &mut Context::default();
+    let function = context.eval(Source::from_bytes(
+        "(function (a, b) { return { x: a, y: b, z() { return 3; } }; })",
+    ))?;
+    let (function, code) = get_codeblock(&function, context).unwrap();
+    assert_eq!(code.ic.len(), 3);
+    assert!(code.ic.iter().all(|ic| ic.transition.borrow().is_none()));
+
+    let first = function
+        .call(&JsValue::undefined(), &[1.into(), 2.into()], context)?
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(code.ic.iter().all(|ic| ic.transition.borrow().is_some()));
+
+    // The cache of the first definition serves an empty literal object itself.
+    let fresh = context
+        .intrinsics()
+        .templates()
+        .ordinary_object()
+        .create(OrdinaryObject, Vec::new());
+    assert!(code.ic[0].define_data(&mut fresh.borrow_mut(), &7.into()));
+    assert_eq!(fresh.get(js_string!("x"), context)?, 7.into());
+
+    let second = function
+        .call(&JsValue::undefined(), &[3.into(), 4.into()], context)?
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        first.borrow().shape().to_addr_usize(),
+        second.borrow().shape().to_addr_usize()
+    );
+    assert_eq!(second.get(js_string!("x"), context)?, 3.into());
+    assert_eq!(second.get(js_string!("y"), context)?, 4.into());
+    let keys = context.eval(Source::from_bytes(
+        "(function (o) { return Object.keys(o).join(); })",
+    ))?;
+    let keys = keys
+        .as_object()
+        .unwrap()
+        .call(&JsValue::undefined(), &[second.into()], context)?;
+    assert_eq!(keys, js_string!("x,y,z").into());
+    Ok(())
+}
+
+#[test]
+fn object_literal_cache_handles_repeated_keys_and_varied_layouts() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function build(base, v) { return { ...base, z: v, w: v + 1 }; }
+        function twice(v) { return { a: v, a: v + 1, b: v }; }
+        function describe(o) {
+            return Object.getOwnPropertyNames(o).map(k => k + "=" + o[k]).join();
+        }
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            out.push(describe(build({}, round)));
+            out.push(describe(build({ z: 9 }, round)));
+            out.push(describe(build({ q: 1 }, round)));
+            out.push(describe(build({ w: 9, z: 8 }, round)));
+            out.push(describe(twice(round)));
+        }
+        out.join("|")
+        "#,
+    ))?;
+    let expected = (0..3)
+        .map(|r| {
+            let n = r + 1;
+            format!("z={r},w={n}|z={r},w={n}|q=1,z={r},w={n}|w={n},z={r}|a={n},b={r}")
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    assert_eq!(result, js_string!(expected).into());
+    Ok(())
+}
+
+#[test]
+fn object_literal_cache_keeps_getters_setters_and_computed_keys_in_source_order() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function make(k, v) {
+            return { a: 1, get b() { return v; }, [k]: v, a: 2, set c(x) {}, d: v };
+        }
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+            const o = make(i % 2 ? "b" : "e", i);
+            const keys = Object.getOwnPropertyNames(o).join();
+            const d = Object.getOwnPropertyDescriptor(o, "b");
+            out.push(keys + ":" + o.a + ":" + ("get" in d) + ":" + o.b);
+        }
+        out.join("|")
+        "#,
+    ))?;
+    assert_eq!(
+        result,
+        js_string!("a,b,e,c,d:2:true:0|a,b,c,d:2:false:1|a,b,e,c,d:2:true:2").into()
+    );
+    Ok(())
+}
+
+#[test]
+fn object_literal_cache_leaves_an_error_in_the_middle_as_it_was() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        let leaked;
+        function make(i) {
+            return { a: 1, b: (leaked = i, i > 1 ? (() => { throw new Error("x" + i); })() : i), c: 3 };
+        }
+        const out = [];
+        for (let i = 0; i < 4; i++) {
+            try { out.push(JSON.stringify(make(i))); } catch (e) { out.push(e.message); }
+        }
+        out.join("|") + "|" + leaked
+        "#,
+    ))?;
+    assert_eq!(
+        result,
+        js_string!(r#"{"a":1,"b":0,"c":3}|{"a":1,"b":1,"c":3}|x2|x3|3"#).into()
+    );
+    Ok(())
+}
+
+#[test]
+fn class_static_fields_cache_their_definitions_without_changing_order() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function make(v) { return class { static a = v; static name = "n" + v; static b = v + 1; }; }
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+            const C = make(i);
+            out.push(Object.getOwnPropertyNames(C).join() + ":" + C.a + ":" + C.name + ":" + C.b);
+        }
+        out.join("|")
+        "#,
+    ))?;
+    assert_eq!(
+        result,
+        js_string!(
+            "length,name,prototype,a,b:0:n0:1|length,name,prototype,a,b:1:n1:2|length,name,prototype,a,b:2:n2:3"
+        )
+        .into()
+    );
+    Ok(())
+}
+
+#[test]
+fn object_literal_cache_survives_collection_of_its_shapes() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function make(v) { return { p: v, q: v }; }
+        let sum = 0;
+        for (let i = 0; i < 2000; i++) {
+            sum += make(i).q;
+            if (i % 500 === 0) {
+                // Shapes that nothing else holds die with their objects.
+                let o = {};
+                for (let j = 0; j < 50; j++) o["k" + i + "_" + j] = j;
+            }
+        }
+        sum
+        "#,
+    ))?;
+    assert_eq!(result, 1_999_000.into());
+    Ok(())
+}

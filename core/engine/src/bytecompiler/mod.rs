@@ -1222,6 +1222,23 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    /// Emits `DefineOwnPropertyByName` with its own inline cache for the name
+    /// at `name_index` in the constants.
+    fn emit_define_own_property_by_name_ic(
+        &mut self,
+        object: RegisterOperand,
+        value: RegisterOperand,
+        name_index: u32,
+    ) {
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        let ic_index = self.ic.len() as u32;
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode
+            .emit_define_own_property_by_name(object, value, ic_index.into());
+    }
+
     fn emit_type_error(&mut self, message: &str) {
         let error_msg = self.get_or_insert_literal(Literal::String(js_string!(message)));
         self.bytecode.emit_throw_new_type_error(error_msg.into());
