@@ -2803,6 +2803,36 @@ impl Context {
         self.vm.host_call_depth = self.vm.host_call_depth.saturating_sub(1);
     }
 
+    /// Runs the current frame like [`Context::run`], as one more nested host call if a native
+    /// function is running.
+    ///
+    /// Use it where the host starts the interpreter and it may be inside the interpreter
+    /// already, like when it evaluates a script. A run that no native function started, like
+    /// the first one on a context, does not nest in anything, so it does not count.
+    #[inline]
+    pub(crate) fn run_counted(&mut self) -> CompletionRecord {
+        self.run_as_host_call(self.vm.native_active_function.is_some())
+    }
+
+    /// Runs the current frame like [`Context::run`], as one more nested host call.
+    ///
+    /// Use it where code that the interpreter runs starts the interpreter, like `eval` does,
+    /// so that the nesting counts in the call depth limit. The caller checks the limit before
+    /// it changes any state.
+    #[inline]
+    pub(crate) fn run_nested(&mut self) -> CompletionRecord {
+        self.run_as_host_call(true)
+    }
+
+    #[inline]
+    fn run_as_host_call(&mut self, nested: bool) -> CompletionRecord {
+        let nested = usize::from(nested);
+        self.vm.host_call_depth += nested;
+        let record = self.run();
+        self.vm.host_call_depth = self.vm.host_call_depth.saturating_sub(nested);
+        record
+    }
+
     /// Runs `f` as one more level of a native algorithm that recurses over the
     /// nesting of data, like `JSON.stringify` of nested arrays. The recursion
     /// continues on a new native stack segment when the current one is nearly

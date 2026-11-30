@@ -111,6 +111,9 @@ impl Eval {
         // and of the eval function itself.
         let eval_realm = context.realm().clone();
 
+        // The code runs nested in the caller, so a chain of evals nests native stack.
+        context.check_runtime_limits()?;
+
         // 5. Perform ? HostEnsureCanCompileStrings(evalRealm, « », x, direct).
         context
             .host_hooks()
@@ -365,7 +368,7 @@ impl Eval {
                 context.vm.pop_frame();
             })?;
 
-        let record = context.run();
+        let record = context.run_nested();
         context.vm.pop_frame();
 
         record.consume()

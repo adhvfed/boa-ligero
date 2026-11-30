@@ -122,7 +122,7 @@ impl GeneratorContext {
         }
         context.vm.stack.push(resume_kind);
 
-        let result = context.run();
+        let result = context.run_nested();
 
         std::mem::swap(&mut context.vm.stack, &mut self.stack);
         self.call_frame = context.vm.pop_frame();
@@ -276,6 +276,10 @@ impl Generator {
             JsNativeError::typ().with_message("generator resumed on non generator object")
         })?;
 
+        // A generator that resumes another generator, like `yield*` does, nests native
+        // stack. Checking before the state changes leaves the generator suspended.
+        context.check_runtime_limits()?;
+
         // 4. Let genContext be generator.[[GeneratorContext]].
         // 5. Let methodContext be the running execution context.
         // 6. Suspend methodContext.
@@ -355,6 +359,10 @@ impl Generator {
         let mut r#gen = generator_obj.downcast_mut::<Self>().ok_or_else(|| {
             JsNativeError::typ().with_message("generator resumed on non generator object")
         })?;
+
+        // A generator that resumes another generator, like `yield*` does, nests native
+        // stack. Checking before the state changes leaves the generator suspended.
+        context.check_runtime_limits()?;
 
         // 4. Assert: state is suspendedYield.
         // 5. Let genContext be generator.[[GeneratorContext]].
