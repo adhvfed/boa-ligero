@@ -621,7 +621,7 @@ extern "C" fn read(
         let Ok(object) = object.try_borrow() else {
             return ptr::null();
         };
-        (&*function).code().ic[index].read_data(&object)
+        (&*function).code().ic[index].read_data_deep(&object)
     };
     // SAFETY: the activation is live and owns the next uninitialized slot.
     result.map_or(ptr::null(), |value| unsafe {
