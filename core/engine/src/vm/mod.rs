@@ -1648,6 +1648,15 @@ impl Context {
         true
     }
 
+    /// Charge the canonical instructions of a callee that ran without a frame.
+    /// Returns `false`, and charges nothing, when they do not fit before the
+    /// instruction limit and the next deadline check.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn try_charge_callee_instructions(&mut self, count: u8) -> bool {
+        !self.requires_execution_checkpoints() || self.try_charge_fused_instructions(count)
+    }
+
     /// Maximum additional canonical instructions that can run without crossing
     /// the instruction budget or the next execution deadline check.
     #[cfg(not(feature = "trace"))]

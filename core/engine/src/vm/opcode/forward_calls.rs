@@ -35,6 +35,8 @@ pub(super) struct ForwardCall {
     operands: Box<[(usize, bool)]>,
     direct: Option<Box<DirectForward>>,
     pc: u32,
+    /// The canonical instructions that run before the terminal call.
+    skipped: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +143,11 @@ impl PreparedCall {
 }
 
 impl ForwardCall {
+    /// The number of canonical instructions that a prepared call skips.
+    pub(super) const fn skipped_instructions(&self) -> u8 {
+        self.skipped
+    }
+
     pub(super) fn parse(code: &CodeBlock) -> Option<Self> {
         if code.register_count as usize > REGISTER_LIMIT
             || !code.is_ordinary()
@@ -156,7 +163,10 @@ impl ForwardCall {
         let mut registers = [0usize; REGISTER_LIMIT];
         let mut operands = Vec::new();
         let mut iter = InstructionIterator::new(&code.bytecode);
+        let mut skipped = 0usize;
         while let Some((pc, _, instruction)) = iter.next() {
+            let before = skipped;
+            skipped += 1;
             let binary = |dst, lhs: super::RegisterOperand, rhs: super::RegisterOperand, op| {
                 (
                     dst,
@@ -214,6 +224,7 @@ impl ForwardCall {
                             .collect(),
                         direct,
                         pc: pc as u32,
+                        skipped: u8::try_from(before).ok()?,
                     });
                 }
                 Instruction::GetArgument { dst, index } => (dst, Node::Argument(index.into())),

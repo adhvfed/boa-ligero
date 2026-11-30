@@ -492,7 +492,13 @@ impl Call {
                                 invocation.receiver,
                                 &invocation.object.borrow(),
                             );
-                            if let Some(result) = result {
+                            // Under a budget or deadline the call must be able to
+                            // charge the callee's instructions. If they do not fit,
+                            // the callee runs as a frame and stops at its own
+                            // instruction.
+                            if let Some((result, executed)) = result
+                                && context.try_charge_callee_instructions(executed)
+                            {
                                 drop(function);
                                 #[cfg(test)]
                                 {
@@ -507,6 +513,7 @@ impl Call {
                             }
                         }
                         super::short_methods::Plan::Forward(call) => {
+                            let skipped = call.skipped_instructions();
                             let prepared =
                                 invocation.object.try_borrow().ok().and_then(|receiver| {
                                     call.prepare(
@@ -518,7 +525,9 @@ impl Call {
                                         &receiver,
                                     )
                                 });
-                            if let Some(prepared) = prepared {
+                            if let Some(prepared) = prepared
+                                && context.try_charge_callee_instructions(skipped)
+                            {
                                 // The prepared operands resume at the terminal bytecode.
                                 let callee = JsObject::clone(&object);
                                 prepare_function_call::<false>(

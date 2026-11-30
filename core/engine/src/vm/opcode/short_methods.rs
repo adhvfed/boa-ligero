@@ -287,6 +287,9 @@ impl ShortMethod {
         })
     }
 
+    /// Runs the body without changing any state. Returns the result and the
+    /// number of canonical instructions the call replaces, or `None` when a
+    /// guard fails and the call must run as an ordinary frame.
     pub(super) fn execute(
         &self,
         code: &CodeBlock,
@@ -295,7 +298,7 @@ impl ShortMethod {
         context: &Context,
         receiver: &JsValue,
         receiver_object: &ErasedObject,
-    ) -> Option<JsValue> {
+    ) -> Option<(JsValue, u8)> {
         let global = if self.reads_global {
             let realm = function.realm();
             let env = function
@@ -313,9 +316,13 @@ impl ShortMethod {
         let undefined = JsValue::undefined();
         let mut locals: [Local<'_>; REGISTER_LIMIT] = std::array::from_fn(|_| Local::Undefined);
         let mut pc = 0;
+        let mut executed = 0u8;
         let mut result = Local::Undefined;
         while let Some(step) = self.steps.get(pc) {
             pc += 1;
+            // Every step is one canonical instruction. A fused step counts
+            // the instructions it absorbed below.
+            executed += 1;
             let (dst, value) =
                 match *step {
                     Step::Receiver(dst) => (dst, Local::Borrowed(receiver)),
@@ -361,7 +368,9 @@ impl ShortMethod {
                             cache.read_data(receiver_object)?
                         };
                         locals[local] = Local::Borrowed(receiver);
+                        // The read that follows the receiver load.
                         pc += 1;
+                        executed += 1;
                         (dst, Local::Owned(loaded))
                     }
                     Step::Read(dst, src, ic, length) => {
@@ -424,14 +433,17 @@ impl ShortMethod {
                         continue;
                     }
                     Step::ReturnRegister(index) => {
-                        return Some(locals[index].value(&undefined).clone());
+                        // This step stands for the result transfer, the
+                        // return check and the return.
+                        return Some((locals[index].value(&undefined).clone(), executed + 2));
                     }
                     Step::Return => {
-                        return Some(match result {
+                        let value = match result {
                             Local::Owned(value) => value,
                             Local::Borrowed(value) => value.clone(),
                             Local::Undefined => undefined,
-                        });
+                        };
+                        return Some((value, executed));
                     }
                     Step::Nop => continue,
                 };
@@ -498,7 +510,6 @@ pub(super) fn invocation<'a>(
     let plan = code.bytecode.short_method(code)?;
     if !object.uses_ordinary_property_reads()
         || context.observes_interpreter_instructions()
-        || context.requires_execution_checkpoints()
         || cfg!(feature = "arith-instrument")
     {
         return None;
@@ -639,6 +650,7 @@ mod tests {
 
         context.set_instruction_budget(1_000);
         assert_eq!(eval(&mut context, "o.read()"), JsValue::new(11));
+        let hits = hits + 1;
         assert_eq!(context.vm.short_method_calls, hits);
         context.clear_instruction_budget();
         context.runtime_limits_mut().set_recursion_limit(1);
@@ -682,5 +694,74 @@ mod tests {
             JsValue::from(js_string!("7|1")),
         );
         assert_eq!(context.vm.short_method_calls, hits);
+    }
+
+    const METHODS: &str = indoc! {r#"
+        globalThis.bias = 2;
+        const point = {
+            x: 3,
+            y: 4,
+            list: [5, 6, 7],
+            norm(scale) { return this.x * this.x + this.y * this.y + scale; },
+            pick(flag) { return flag ? this.x : this.y; },
+            nested(a, b) {
+                if (a > b) { return a - b; }
+                return this.list[1] + bias;
+            },
+            twice() { return this.x + this.x; },
+            nothing() { },
+            forward(a, b) { return this.norm(a + b); },
+            forwardGlobal(a) { return point.pick(a); },
+        };
+        function drive(n) {
+            let out = 0;
+            for (let i = 0; i < n; i++) {
+                out += point.norm(i) + point.pick(i & 1) + point.nested(i, 3);
+                out += point.twice() + point.forward(i, 1) + point.forwardGlobal(i);
+                out += point.nothing() === undefined ? 1 : 0;
+            }
+            return out;
+        }
+    "#};
+
+    #[test]
+    fn metered_short_methods_run_without_frames() {
+        let mut context = interpreter();
+        eval(&mut context, METHODS);
+        context.set_instruction_budget(1_000_000);
+        context.replace_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        eval(&mut context, "drive(10)");
+        assert!(context.vm.short_method_calls > 20);
+        assert!(context.vm.prepared_forward_calls > 5);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn short_methods_stop_at_the_canonical_instruction_under_metering() {
+        super::super::metering_tests::assert_fused_matches_canonical(METHODS, "drive(4)");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn short_methods_that_miss_their_guards_keep_canonical_accounting() {
+        super::super::metering_tests::assert_fused_matches_canonical(
+            indoc! {r#"
+                const plain = { x: 3, get y() { return 4; }, norm() { return this.x + this.y; } };
+                const proxied = new Proxy({ x: 1, y: 2, norm: plain.norm }, {});
+                function drive() {
+                    let out = 0;
+                    plain.x = 3;
+                    for (let i = 0; i < 3; i++) {
+                        out += plain.norm() + proxied.norm();
+                        plain.x = i % 2 ? "a" : i;
+                        out += String(plain.norm()).length;
+                    }
+                    return out;
+                }
+            "#},
+            "drive()",
+        );
     }
 }
