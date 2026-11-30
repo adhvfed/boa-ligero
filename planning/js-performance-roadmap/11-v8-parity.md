@@ -232,6 +232,81 @@ What made the difference:
 - **Upstream Boa**: 30 fixes ported from `boa-dev/boa` (187 more test262
   passes).
 
+## Interpreter round: metered mode
+
+Ligero runs scripts with an instruction budget and an execution deadline
+(metered mode). `v8-suite.mjs --instructions` now adds a `boa-metered` column
+for it: the runner's `interp-metered` mode sets a budget that no run can
+exhaust and a deadline a day away. `--no-metered` skips the column. The runner
+also prints `instructions=`, the bytecode instructions the script ran. A change
+that fuses instructions must leave that number unchanged, because metered
+execution must stop at the same instruction as one dispatch per instruction.
+
+Millions of instructions per iteration, `release-fast`, before this round
+(`2709e234f`) and after it:
+
+| benchmark | boa before | boa after | metered before | metered after | boa-jit before | boa-jit after | v8-jitless |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| crypto | 1,887.5 | 1,891.4 | 3,245.0 | 2,430.3 | 899.6 | 899.9 | 1,384.0 |
+| deltablue | 234.6 | 218.0 | 320.7 | 247.9 | 218.7 | 201.3 | 54.9 |
+| earley-boyer | 2,991.3 | 3,003.1 | 3,636.4 | 3,558.4 | 3,077.3 | 3,087.7 | 611.7 |
+| navier-stokes | 1,591.2 | 1,595.2 | 2,355.5 | 1,862.9 | 54.6 | 54.7 | 1,246.8 |
+| raytrace | 721.8 | 725.5 | 1,261.7 | 875.6 | 709.6 | 714.2 | 216.5 |
+| regexp | 503.8 | 504.3 | 542.2 | 539.2 | 491.4 | 493.7 | 336.5 |
+| richards | 117.3 | 116.9 | 146.9 | 136.9 | 24.5 | 24.6 | 30.4 |
+| splay | 63.4 | 61.5 | 69.9 | 69.2 | 62.4 | 62.7 | 14.9 |
+| geomean change | | −1.2% | | −14.5% | | −0.7% | |
+
+Metered mode did 1.35 times the work of the normal interpreter before, and
+1.17 times after. The normal interpreter is 2.69 times V8 jitless, and the JIT
+1.31 times.
+
+### What the profile showed
+
+macOS `sample` on deltablue, earley-boyer, raytrace, richards and splay, in
+both modes. In metered mode the interpreter loop itself (`run_interpreter`,
+which holds the per-instruction budget and deadline check) was 9-18% of
+samples against 4-7% in normal mode. The rest of the gap came from fast paths
+that need `!requires_execution_checkpoints()`. Without them, Ligero built a
+callee frame for every short method, an arguments object for every forwarding
+wrapper, and ran every leaf instruction through its own dispatch.
+
+Causes of the metered gap, ranked by the instructions saved (geometric mean
+over the eight benchmarks, metered mode):
+
+| rank | cause | saved | where |
+|---:|---|---:|---|
+| 1 | register blocks never installed or entered, and the register transfers (`take`, `pop to accumulator`, `checked return`), measured together | 8.1% (crypto −25%, navier-stokes −21%) | `register_blocks.rs`, `transfers.rs` |
+| 2 | forwarded `apply` wrappers and initializers | 4.0% (raytrace −30%) | `apply_forward.rs`, `initializer.rs` |
+| 3 | short method bodies and forwarders, which also lost direct entry | 2.1% (deltablue −17%, richards −6%) | `short_methods.rs`, `forward_calls.rs` |
+
+In both modes, deltablue's method reads missed the four-entry inline cache
+for every receiver and built property descriptors on each prototype level
+(about 12% of its samples). Reading the ordinary data property directly
+removes −7% there, in the interpreter and the JIT.
+
+Not done, in order of size:
+
+- The per-instruction budget and deadline check. `richards` spends 17.7% of
+  its metered samples in `run_interpreter`, against 6.9% in normal mode.
+  Folding both counters into one needs `instruction_budget_remaining` to stay
+  exact for the JIT, which decrements it directly (`jit/native.rs`).
+- Argument-slot reuse (`reuse_arguments`) needs the count of prologue
+  instructions it skips, which the code block does not record.
+- Normal mode. The largest self times in the profile are
+  `get_property_by_name` (5-15%), frame setup and return (`handle_return`,
+  `push_direct_frame`, 5-10%) and `JsValue` drop glue (4-10%).
+
+### How a fused path stays exact
+
+Each fused path asks `try_charge_fused_instructions` (or the allowance check)
+before it commits. The charge fails when the instructions would cross the
+instruction budget or the next deadline check. The path then does not run, and
+the canonical instructions run one at a time. `metering_tests.rs` sweeps every
+instruction budget and every deadline countdown for a call, with warm and cold
+code, and compares the budget left, the countdown and the result with canonical
+dispatch. Each fused path has a call in that sweep.
+
 ## Rules for every stage
 
 - Correctness first. A wrong result from native code is worse than a slow
