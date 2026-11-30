@@ -18,12 +18,23 @@ use std::ops::Deref;
 /// [spec]: https://tc39.es/ecma262/#prod-StatementListItem
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum StatementListItem {
     /// See [`Statement`].
     Statement(Box<Statement>),
     /// See [`Declaration`].
     Declaration(Box<Declaration>),
+}
+
+impl Clone for StatementListItem {
+    /// Clones the node on a native stack that has room for it, because the node
+    /// can hold a deep tree and cloning recurses once for each level.
+    fn clone(&self) -> Self {
+        crate::stack::maybe_grow(|| match self {
+            Self::Statement(value) => Self::Statement(value.clone()),
+            Self::Declaration(value) => Self::Declaration(value.clone()),
+        })
+    }
 }
 
 impl ToIndentedString for StatementListItem {
@@ -72,20 +83,20 @@ impl VisitWith for StatementListItem {
     where
         V: Visitor<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Statement(statement) => visitor.visit_statement(statement),
             Self::Declaration(declaration) => visitor.visit_declaration(declaration),
-        }
+        })
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Statement(statement) => visitor.visit_statement_mut(statement),
             Self::Declaration(declaration) => visitor.visit_declaration_mut(declaration),
-        }
+        })
     }
 }
 
@@ -101,6 +112,17 @@ pub struct StatementList {
     pub(crate) statements: Box<[StatementListItem]>,
     linear_pos_end: LinearPosition,
     strict: bool,
+}
+
+impl Drop for StatementList {
+    fn drop(&mut self) {
+        // The statements can hold a tree as tall as the parser allows. Dropping
+        // it recurses once for each level of its height.
+        let statements = std::mem::take(&mut self.statements);
+        if !statements.is_empty() {
+            crate::stack::maybe_grow_deep(move || drop(statements));
+        }
+    }
 }
 
 impl PartialEq for StatementList {

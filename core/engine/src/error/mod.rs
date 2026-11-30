@@ -1426,7 +1426,12 @@ impl JsNativeError {
 impl From<boa_parser::Error> for JsNativeError {
     #[cfg_attr(feature = "native-backtrace", track_caller)]
     fn from(err: boa_parser::Error) -> Self {
-        Self::syntax().with_message(err.to_string())
+        match err {
+            // Like the call stack limit, the nesting limit is not a mistake in the
+            // syntax, so scripts see the same error type that other engines use.
+            boa_parser::Error::NestingTooDeep => Self::range().with_message(err.to_string()),
+            err => Self::syntax().with_message(err.to_string()),
+        }
     }
 }
 

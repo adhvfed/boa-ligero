@@ -369,6 +369,7 @@ dependencies = [
  "num-bigint 0.5.1",
  "rustc-hash 2.1.3",
  "serde",
+ "stacker",
  "strum",
 ]
 

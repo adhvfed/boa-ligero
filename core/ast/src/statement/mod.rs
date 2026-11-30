@@ -41,7 +41,7 @@ use super::{declaration::VarDeclaration, expression::Expression};
 /// See the [module level documentation][self] for more information.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Statement {
     /// See [`Block`].
     Block(Block),
@@ -117,6 +117,34 @@ pub enum Statement {
     /// [spec]: https://tc39.es/ecma262/#sec-debugger-statement
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/debugger
     Debugger,
+}
+
+impl Clone for Statement {
+    /// Clones the node on a native stack that has room for it, because the node
+    /// can hold a deep tree and cloning recurses once for each level.
+    fn clone(&self) -> Self {
+        crate::stack::maybe_grow(|| match self {
+            Self::Block(value) => Self::Block(value.clone()),
+            Self::Var(value) => Self::Var(value.clone()),
+            Self::Empty => Self::Empty,
+            Self::Expression(value) => Self::Expression(value.clone()),
+            Self::If(value) => Self::If(value.clone()),
+            Self::DoWhileLoop(value) => Self::DoWhileLoop(value.clone()),
+            Self::WhileLoop(value) => Self::WhileLoop(value.clone()),
+            Self::ForLoop(value) => Self::ForLoop(value.clone()),
+            Self::ForInLoop(value) => Self::ForInLoop(value.clone()),
+            Self::ForOfLoop(value) => Self::ForOfLoop(value.clone()),
+            Self::Switch(value) => Self::Switch(value.clone()),
+            Self::Continue(value) => Self::Continue(value.clone()),
+            Self::Break(value) => Self::Break(value.clone()),
+            Self::Return(value) => Self::Return(value.clone()),
+            Self::Labelled(value) => Self::Labelled(value.clone()),
+            Self::Throw(value) => Self::Throw(value.clone()),
+            Self::Try(value) => Self::Try(value.clone()),
+            Self::With(value) => Self::With(value.clone()),
+            Self::Debugger => Self::Debugger,
+        })
+    }
 }
 
 impl Statement {
@@ -205,7 +233,7 @@ impl VisitWith for Statement {
     where
         V: Visitor<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Block(b) => visitor.visit_block(b),
             Self::Var(v) => visitor.visit_var_declaration(v),
             Self::Empty | Self::Debugger => {
@@ -227,14 +255,14 @@ impl VisitWith for Statement {
             Self::Throw(th) => visitor.visit_throw(th),
             Self::Try(tr) => visitor.visit_try(tr),
             Self::With(with) => visitor.visit_with(with),
-        }
+        })
     }
 
     fn visit_with_mut<'a, V>(&'a mut self, visitor: &mut V) -> ControlFlow<V::BreakTy>
     where
         V: VisitorMut<'a>,
     {
-        match self {
+        crate::stack::maybe_grow(|| match self {
             Self::Block(b) => visitor.visit_block_mut(b),
             Self::Var(v) => visitor.visit_var_declaration_mut(v),
             Self::Empty | Self::Debugger => {
@@ -256,6 +284,6 @@ impl VisitWith for Statement {
             Self::Throw(th) => visitor.visit_throw_mut(th),
             Self::Try(tr) => visitor.visit_try_mut(tr),
             Self::With(with) => visitor.visit_with_mut(with),
-        }
+        })
     }
 }

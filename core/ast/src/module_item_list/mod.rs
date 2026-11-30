@@ -34,6 +34,17 @@ pub struct ModuleItemList {
     items: Box<[ModuleItem]>,
 }
 
+impl Drop for ModuleItemList {
+    fn drop(&mut self) {
+        // The items can hold a tree as tall as the parser allows. Dropping it
+        // recurses once for each level of its height.
+        let items = std::mem::take(&mut self.items);
+        if !items.is_empty() {
+            crate::stack::maybe_grow_deep(move || drop(items));
+        }
+    }
+}
+
 impl ModuleItemList {
     /// Gets the list of module items.
     #[inline]

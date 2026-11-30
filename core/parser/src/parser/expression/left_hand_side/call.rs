@@ -120,9 +120,12 @@ where
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let mut lhs = self.call;
 
+        let mut chain_length = 0;
         while let Some(token) = cursor.peek(0, interner)? {
             match token.kind() {
                 TokenKind::Punctuator(Punctuator::OpenParen) => {
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
                     let (args, args_span, trailing_comma) =
                         Arguments::new(self.allow_yield, self.allow_await)
                             .parse(cursor, interner)?;
@@ -131,6 +134,8 @@ where
                 }
                 TokenKind::Punctuator(Punctuator::Dot) => {
                     cursor.advance(interner);
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
 
                     let token = cursor.next(interner).or_abrupt()?;
                     let access = match token.kind() {
@@ -179,6 +184,8 @@ where
                 }
                 TokenKind::Punctuator(Punctuator::OpenBracket) => {
                     cursor.advance(interner);
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
                     let idx = Expression::new(true, self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?;
                     cursor.expect(Punctuator::CloseBracket, "call expression", interner)?;
@@ -186,10 +193,13 @@ where
                         ast::Expression::PropertyAccess(SimplePropertyAccess::new(lhs, idx).into());
                 }
                 TokenKind::TemplateNoSubstitution { .. } | TokenKind::TemplateMiddle { .. } => {
+                    let start_group = token.start_group();
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
                     lhs = TaggedTemplateLiteral::new(
                         self.allow_yield,
                         self.allow_await,
-                        token.start_group(),
+                        start_group,
                         lhs,
                     )
                     .parse(cursor, interner)?
@@ -199,6 +209,7 @@ where
             }
         }
 
+        cursor.add_chain(chain_length);
         Ok(lhs)
     }
 }

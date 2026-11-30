@@ -92,22 +92,25 @@ where
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let mut lhs = AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
             .parse(cursor, interner)?;
+        let mut chain_length = 0;
         while let Some(tok) = cursor.peek(0, interner)? {
             match *tok.kind() {
                 TokenKind::Punctuator(Punctuator::Comma) => {
                     if cursor.peek(1, interner).or_abrupt()?.kind()
                         == &TokenKind::Punctuator(Punctuator::CloseParen)
                     {
-                        return Ok(lhs);
+                        break;
                     }
 
                     if cursor.peek(1, interner).or_abrupt()?.kind()
                         == &TokenKind::Punctuator(Punctuator::Spread)
                     {
-                        return Ok(lhs);
+                        break;
                     }
 
                     cursor.advance(interner);
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
 
                     lhs = Binary::new(
                         Punctuator::Comma
@@ -127,6 +130,7 @@ where
             }
         }
 
+        cursor.add_chain(chain_length);
         Ok(lhs)
     }
 }
@@ -218,6 +222,7 @@ impl ShortCircuitExpression {
         interner: &mut Interner,
     ) -> ParseResult<ast::Expression> {
         let mut previous = self.previous;
+        let mut chain_length = 0;
 
         while let Some(tok) = cursor.peek(0, interner)? {
             match tok.kind() {
@@ -232,10 +237,14 @@ impl ShortCircuitExpression {
                     }
                     cursor.advance(interner);
                     previous = PreviousExpr::Logical;
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
+                    let operands = cursor.take_operands();
                     let rhs =
                         BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                             .parse(cursor, interner)?
                             .try_into_expression()?;
+                    cursor.fold_operand(operands);
 
                     current_node =
                         Binary::new(BinaryOp::Logical(LogicalOp::And), current_node, rhs).into();
@@ -251,14 +260,17 @@ impl ShortCircuitExpression {
                     }
                     cursor.advance(interner);
                     previous = PreviousExpr::Logical;
-                    let rhs = Self::with_previous(
-                        self.allow_in,
-                        self.allow_yield,
-                        self.allow_await,
-                        PreviousExpr::Logical,
-                    )
-                    .parse(cursor, interner)?
-                    .try_into_expression()?;
+                    let rhs = cursor
+                        .nested(|cursor| {
+                            Self::with_previous(
+                                self.allow_in,
+                                self.allow_yield,
+                                self.allow_await,
+                                PreviousExpr::Logical,
+                            )
+                            .parse(cursor, interner)
+                        })?
+                        .try_into_expression()?;
                     current_node =
                         Binary::new(BinaryOp::Logical(LogicalOp::Or), current_node, rhs).into();
                 }
@@ -273,10 +285,14 @@ impl ShortCircuitExpression {
                     }
                     cursor.advance(interner);
                     previous = PreviousExpr::Coalesce;
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
+                    let operands = cursor.take_operands();
                     let rhs =
                         BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                             .parse(cursor, interner)?
                             .try_into_expression()?;
+                    cursor.fold_operand(operands);
                     current_node =
                         Binary::new(BinaryOp::Logical(LogicalOp::Coalesce), current_node, rhs)
                             .into();
@@ -284,6 +300,7 @@ impl ShortCircuitExpression {
                 _ => break,
             }
         }
+        cursor.add_chain(chain_length);
         Ok(current_node)
     }
 }
@@ -492,6 +509,7 @@ impl BitwiseORExpression {
         cursor: &mut Cursor<R>,
         interner: &mut Interner,
     ) -> ParseResult<ast::Expression> {
+        let mut chain_length = 0;
         while let Some(tok) = cursor.peek(0, interner)? {
             if let TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true)) = tok.kind() {
                 // Only a relational expression reads `in` and `instanceof`.
@@ -510,13 +528,18 @@ impl BitwiseORExpression {
                 break;
             }
             cursor.advance(interner);
+            chain_length += 1;
+            cursor.check_chain(chain_length)?;
+            let operands = cursor.take_operands();
             let rhs = self
                 .parse_from(precedence + 1, cursor, interner)?
                 .try_into_expression()?;
+            cursor.fold_operand(operands);
             lhs = Binary::new(op, lhs, rhs).into();
             max_precedence = precedence;
         }
 
+        cursor.add_chain(chain_length);
         Ok(lhs)
     }
 

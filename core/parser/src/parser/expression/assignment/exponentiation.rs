@@ -92,12 +92,10 @@ where
             && tok.kind() == &TokenKind::Punctuator(Punctuator::Exp)
         {
             cursor.advance(interner);
-            return Ok(Binary::new(
-                ArithmeticOp::Exp.into(),
-                lhs,
-                self.parse(cursor, interner)?.try_into_expression()?,
-            )
-            .into());
+            let rhs = cursor
+                .nested(|cursor| self.parse(cursor, interner))?
+                .try_into_expression()?;
+            return Ok(Binary::new(ArithmeticOp::Exp.into(), lhs, rhs).into());
         }
         Ok(lhs.into())
     }
