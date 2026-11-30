@@ -40,6 +40,7 @@ pub mod pattern;
 pub mod property;
 pub mod scope;
 pub mod scope_analyzer;
+pub mod stack;
 pub mod statement;
 pub mod visitor;
 

@@ -565,9 +565,11 @@ impl BuiltInFunctionObject {
             // 18. If parameters is a List of errors, throw a SyntaxError exception.
             let parameters = parser
                 .parse_formal_parameters(&mut context.interner_mut(), generator, r#async)
-                .map_err(|e| {
-                    JsNativeError::syntax()
-                        .with_message(format!("failed to parse function parameters: {e}"))
+                .map_err(|e| match e {
+                    // The nesting limit is a `RangeError`, like the one for a script.
+                    boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
+                    e => JsNativeError::syntax()
+                        .with_message(format!("failed to parse function parameters: {e}")),
                 })?;
 
             // It is a Syntax Error if FormalParameters Contains YieldExpression is true.
@@ -614,9 +616,11 @@ impl BuiltInFunctionObject {
             // 20. If body is a List of errors, throw a SyntaxError exception.
             let body = parser
                 .parse_function_body(&mut context.interner_mut(), generator, r#async)
-                .map_err(|e| {
-                    JsNativeError::syntax()
-                        .with_message(format!("failed to parse function body: {e}"))
+                .map_err(|e| match e {
+                    // The nesting limit is a `RangeError`, like the one for a script.
+                    boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
+                    e => JsNativeError::syntax()
+                        .with_message(format!("failed to parse function body: {e}")),
                 })?;
 
             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with argument « »

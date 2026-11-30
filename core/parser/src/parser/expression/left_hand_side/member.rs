@@ -137,7 +137,9 @@ where
                         }
                     }
                 } else {
-                    let lhs_inner = self.parse(cursor, interner)?.try_into_expression()?;
+                    let lhs_inner = cursor
+                        .nested(|cursor| self.parse(cursor, interner))?
+                        .try_into_expression()?;
                     let (args, args_span, _) = match cursor.peek(0, interner)? {
                         Some(next)
                             if next.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) =>
@@ -235,12 +237,15 @@ where
 
         cursor.set_goal(InputElement::TemplateTail);
 
+        let mut chain_length = 0;
         while let Some(tok) = cursor.peek(0, interner)? {
             match tok.kind() {
                 TokenKind::Punctuator(Punctuator::Dot) => {
                     cursor
                         .next(interner)?
                         .expect("dot punctuator token disappeared"); // We move the parser forward.
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
 
                     let token = cursor.next(interner).or_abrupt()?;
 
@@ -292,6 +297,8 @@ where
                     cursor
                         .next(interner)?
                         .expect("open bracket punctuator token disappeared"); // We move the parser forward.
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
                     let idx = Expression::new(true, self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?;
                     cursor.expect(Punctuator::CloseBracket, "member expression", interner)?;
@@ -299,10 +306,13 @@ where
                         ast::Expression::PropertyAccess(SimplePropertyAccess::new(lhs, idx).into());
                 }
                 TokenKind::TemplateNoSubstitution { .. } | TokenKind::TemplateMiddle { .. } => {
+                    let start_group = tok.start_group();
+                    chain_length += 1;
+                    cursor.check_chain(chain_length)?;
                     lhs = TaggedTemplateLiteral::new(
                         self.allow_yield,
                         self.allow_await,
-                        tok.start_group(),
+                        start_group,
                         lhs,
                     )
                     .parse(cursor, interner)?
@@ -312,6 +322,9 @@ where
             }
         }
 
+        if chain_length != 0 {
+            cursor.add_chain(chain_length);
+        }
         Ok(lhs.into())
     }
 }

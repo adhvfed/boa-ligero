@@ -225,6 +225,33 @@ impl FunctionCompiler {
     /// Compile a function statement list and it's parameters into bytecode.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile(
+        self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        variable_environment: Scope,
+        lexical_environment: Scope,
+        scopes: &FunctionScopes,
+        contains_direct_eval: bool,
+        interner: &Interner,
+    ) -> Gc<CodeBlock> {
+        // A function that holds function declarations compiles them before its own
+        // statements, which compile on a stack that grows, so this is where the
+        // stack has to grow for the nesting of function declarations.
+        boa_ast::stack::maybe_grow(move || {
+            self.compile_on_stack(
+                parameters,
+                body,
+                variable_environment,
+                lexical_environment,
+                scopes,
+                contains_direct_eval,
+                interner,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_on_stack(
         mut self,
         parameters: &FormalParameterList,
         body: &FunctionBody,

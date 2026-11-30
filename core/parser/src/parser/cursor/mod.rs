@@ -4,7 +4,7 @@ mod buffered_lexer;
 use crate::{
     Error,
     lexer::{InputElement, Lexer, Token, TokenKind},
-    parser::{OrAbrupt, ParseResult},
+    parser::{OrAbrupt, ParseResult, nesting::Nesting},
     source::ReadChar,
 };
 use boa_ast::{LinearPosition, Position, PositionGroup, Punctuator, Spanned};
@@ -50,6 +50,9 @@ pub(super) struct Cursor<R> {
     /// last. Each list moves its items into a slice of the exact length when
     /// it ends.
     statement_list_items: Vec<boa_ast::StatementListItem>,
+
+    /// How deeply the source being parsed is nested.
+    nesting: Nesting,
 }
 
 impl<R> Cursor<R>
@@ -67,7 +70,61 @@ where
             saw_cover_initialized_name: false,
             arguments: Vec::new(),
             statement_list_items: Vec::new(),
+            nesting: Nesting::default(),
         }
+    }
+
+    /// Runs `parse` one nesting level deeper, on a native stack that has room
+    /// for it. Fails if the source is nested too deeply.
+    ///
+    /// Use it for each grammar rule that can end up calling itself.
+    #[inline]
+    pub(super) fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        if !self.nesting.enter() {
+            return Err(Error::nesting_too_deep());
+        }
+        let taken = self.nesting.take();
+        let result = boa_ast::stack::maybe_grow_deep(|| parse(self));
+        self.nesting.leave();
+        if result.is_ok() && !self.nesting.finish_node(taken) {
+            return Err(Error::nesting_too_deep());
+        }
+        result
+    }
+
+    /// Fails if a chain of `length` nodes, like `1+1+1`, `a.b.c` or `f()()()`,
+    /// is too tall. A loop that builds such a chain calls this each time it
+    /// adds a node, and [`Self::add_chain`] when it ends.
+    #[inline]
+    pub(super) fn check_chain(&self, length: u32) -> ParseResult<()> {
+        if self.nesting.fits_chain(length) {
+            Ok(())
+        } else {
+            Err(Error::nesting_too_deep())
+        }
+    }
+
+    /// Puts the chain that a loop built on top of the operands that it parsed.
+    #[inline]
+    pub(super) const fn add_chain(&mut self, length: u32) {
+        self.nesting.add_chain(length);
+    }
+
+    /// Sets the operands that a loop parsed so far aside while it parses the
+    /// next one that is not a [nested](Self::nested) rule. Hand the result to
+    /// [`Self::fold_operand`] afterwards.
+    #[inline]
+    pub(super) const fn take_operands(&mut self) -> u32 {
+        self.nesting.take()
+    }
+
+    /// Adds the operands that [`Self::take_operands`] set aside back.
+    #[inline]
+    pub(super) const fn fold_operand(&mut self, taken: u32) {
+        self.nesting.fold(taken);
     }
 
     /// Sets the goal symbol of the cursor to `Module`.

@@ -95,8 +95,11 @@ where
                     .next(interner)?
                     .expect("Punctuator::Inc token disappeared");
 
-                let target = UnaryExpression::new(self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?
+                let target = cursor
+                    .nested(|cursor| {
+                        UnaryExpression::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)
+                    })?
                     .try_into_expression()?;
                 let target_span_end = target.span().end();
 
@@ -123,8 +126,11 @@ where
                     .next(interner)?
                     .expect("Punctuator::Dec token disappeared");
 
-                let target = UnaryExpression::new(self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?
+                let target = cursor
+                    .nested(|cursor| {
+                        UnaryExpression::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)
+                    })?
                     .try_into_expression()?;
                 let target_span_end = target.span().end();
 

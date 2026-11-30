@@ -469,6 +469,17 @@ where
     type Output = AstFunctionBody;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        cursor.nested(move |cursor| self.parse_nested(cursor, interner))
+    }
+}
+
+impl FunctionStatementList {
+    /// Parses the function body, one nesting level deeper than its function.
+    fn parse_nested<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<AstFunctionBody> {
         let start = if self.parse_full_input {
             cursor
                 .peek(0, interner)?
