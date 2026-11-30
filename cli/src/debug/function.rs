@@ -1,5 +1,7 @@
+#[cfg(feature = "trace")]
+use boa_engine::JsArgs;
 use boa_engine::{
-    Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
+    Context, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
     builtins::function::OrdinaryFunction,
     js_string,
     object::ObjectInitializer,
