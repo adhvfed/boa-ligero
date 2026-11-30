@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// Instructions retired per operation (call, `new`, closure, array push, ...),
+// for Boa's interpreter, its metered interpreter (Ligero's mode), its JIT, V8
+// without its JIT, and full V8. Each cost excludes the loop around it.
+//
+//   cargo build --release -p boa_benches --bin bench-compare-runner
+//   node tools/bench-compare/unit-costs.mjs [names...] [--boa-only] [--json PATH]
+//
+// BOA_RUNNER selects another runner. macOS only: it reads `/usr/bin/time -l`.
+// Use it to find what is slow and to check a change to one operation.
+// `v8-suite.mjs` decides whether whole programs got faster.
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const boa = process.env.BOA_RUNNER ?? join(root, "target/release/bench-compare-runner");
+const only = [];
+let json = null;
+let boaOnly = false;
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === "--json") json = process.argv[++i];
+  else if (arg === "--boa-only") boaOnly = true;
+  else only.push(arg);
+}
+const dir = mkdtempSync(join(tmpdir(), "boa-units-"));
+
+// Each operation is [setup, body]. The setup runs once. The body runs in each iteration, and must use `i` and `s`.
+const ops = {
+  "empty loop": ["", "s = (s + i) | 0;"],
+  "property read": ["var o = {w: 1, x: 2, y: 3};", "s = (s + o.x + i) | 0;"],
+  "property read, 4 shapes": ["var os = [{x: 1}, {a: 1, x: 2}, {b: 1, c: 1, x: 3}, {d: 1, e: 1, f: 1, x: 4}];", "s = (s + os[i & 3].x + i) | 0;"],
+  "property write": ["var o = {w: 1, x: 2, y: 3};", "o.x = i; s = (s + i) | 0;"],
+  "inherited read": ["function P() { this.a = 1; } P.prototype.x = 2; var o = new P();", "s = (s + o.x + i) | 0;"],
+  "function call": ["function f(a, b) { var t = a + b; if (t < 0) t = t + 1; return t | 0; }", "s = f(s, i);"],
+  "method call": ["function P(k) { this.k = k; } P.prototype.m = function (a) { var t = this.k + a; if (t < 0) this.k = 1; return t | 0; }; var o = new P(3);", "s = o.m(s ^ i);"],
+  "recursive call": ["function r(n) { return n < 2 ? n : r(n - 1) + r(n - 2); }", "s = (s + r(i & 3) + i) | 0;"],
+  "new with 2 fields": ["function P(x, y) { this.x = x; this.y = y; }", "var p = new P(i, s); s = (s + p.x + p.y) | 0;"],
+  "new, kept": ["function P(x, y) { this.x = x; this.y = y; } var keep = new Array(64).fill(null);", "keep[i & 63] = new P(i, s); s = (s + keep[(i + 1) & 63 & i].x) | 0;"],
+  "class with super": ["class A { constructor(x) { this.x = x; } } class B extends A { constructor(x, y) { super(x); this.y = y; } }", "var p = new B(i, s); s = (s + p.x + p.y) | 0;"],
+  "object literal": ["", "var p = {x: i, y: s}; s = (s + p.x + p.y) | 0;"],
+  "array literal": ["", "var p = [i, s]; s = (s + p[0] + p[1]) | 0;"],
+  "array read and write": ["var a = []; for (var k = 0; k < 16; k++) a.push(k);", "a[i & 15] = s; s = (s + a[(i + 1) & 15] + i) | 0;"],
+  "push and pop": ["var a = [1, 2, 3];", "a.push(i); s = (s + a.pop() + i) | 0;"],
+  "create and call closure": ["", "var g = function (a) { return (a + i) | 0; }; s = g(s);"],
+  "captured variable": ["var c = (function () { var n = 0; return function (a) { n = (n + a) | 0; return n; }; })();", "s = (c(i) + i) | 0;"],
+  "Math.sqrt": ["", "s = (s + Math.sqrt(i) + i) | 0;"],
+  "Math.floor": ["", "s = (s + Math.floor(i / 3) + i) | 0;"],
+  "charCodeAt": ["var t = 'hello world, this is text';", "s = (s + t.charCodeAt(i & 15) + i) | 0;"],
+  "string concat": ["var t = '';", "t = 'ab' + (i & 7); s = (s + t.length + i) | 0;"],
+  "typeof and ===": ["var v = [1, 'a', null, {}];", "if (typeof v[i & 3] === 'object') s = (s + 1) | 0; s = (s + i) | 0;"],
+  "instanceof": ["function P() {} function Q() {} var v = [new P(), new Q()];", "if (v[i & 1] instanceof P) s = (s + 1) | 0; s = (s + i) | 0;"],
+  "forEach callback": ["var a = [1, 2, 3, 4];", "a.forEach(function (x) { s = (s + x) | 0; }); s = (s + i) | 0;"],
+  "apply with arguments": ["function f(a, b) { return (a + b) | 0; } function w() { return f.apply(this, arguments); }", "s = w(s, i);"],
+  "Map get and set": ["var m = new Map(); for (var k = 0; k < 16; k++) m.set(k, k);", "m.set(i & 15, s); s = (s + m.get((i + 1) & 15) + i) | 0;"],
+  "try and catch, no throw": ["", "try { s = (s + i) | 0; } catch (e) { s = 0; }"],
+};
+// Each run of main() does 1,000 iterations. Two run counts cancel out startup and compiling.
+const LOOP = 1000, WARM = 300;
+const engines = [["boa", "interp", 400], ["metered", "interp-metered", 400], ["jit", "jit", 1000], ["v8-jitless", "node", 400], ["v8", "node", 20000]].filter(e => !boaOnly || e[1] !== "node");
+function count(args) {
+  const r = spawnSync("/usr/bin/time", ["-l", ...args], { encoding: "utf8", timeout: 300000 });
+  const m = r.stderr.match(/(\d+)\s+instructions retired/);
+  if (!m || r.status !== 0) throw new Error(`${args.join(" ")} failed: ${r.error ?? r.stderr.slice(0, 400)}`);
+  return Number(m[1]);
+}
+function cost(name, [label, mode, runs]) {
+  const [setup, body] = ops[name], file = `${dir}/unit.js`, nodeFile = `${dir}/unit-node.js`;
+  const main = `var main = (function () {\n${setup}\nreturn function () { var s = 1; for (var i = 0; i < ${LOOP}; i++) { ${body} } return s; };\n})();\n`;
+  const totals = [runs, 3 * runs].map(n => {
+    if (mode !== "node") { writeFileSync(file, main); return Math.min(...[0, 1].map(() => count([boa, file, String(n), String(WARM), mode]))); }
+    writeFileSync(nodeFile, `${main}var r; for (var k = 0; k < ${n + WARM}; k++) r = main(); if (r === 0.5) console.log(r);\n`);
+    return Math.min(...[0, 1].map(() => count(["node", ...(label === "v8-jitless" ? ["--jitless"] : []), nodeFile])));
+  });
+  return (totals[1] - totals[0]) / (2 * runs * LOOP);
+}
+for (const name of only) {
+  if (!(name in ops)) throw new Error(`no operation called "${name}". Operations: ${Object.keys(ops).join(", ")}`);
+}
+const names = Object.keys(ops).filter(n => n === "empty loop" || !only.length || only.includes(n));
+const results = {};
+const show = x => x.toFixed(Math.abs(x) < 10 ? 1 : 0).padStart(11);
+console.log("operation".padEnd(25) + engines.map(e => e[0].padStart(11)).join(""));
+try {
+  for (const name of names) {
+    const row = (results[name] = {});
+    for (const engine of engines) {
+      const base = name === "empty loop" ? 0 : results["empty loop"][engine[0]];
+      row[engine[0]] = cost(name, engine) - base;
+    }
+    console.log(name.padEnd(25) + engines.map(e => show(row[e[0]])).join(""));
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
+if (json) writeFileSync(json, JSON.stringify(results, null, 1) + "\n");
