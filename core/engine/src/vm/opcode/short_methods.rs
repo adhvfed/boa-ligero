@@ -9,9 +9,9 @@ use crate::{
 
 use super::{Instruction, InstructionIterator};
 
-const BYTECODE_LIMIT: usize = 240;
-const REGISTER_LIMIT: usize = 12;
-const INSTRUCTION_LIMIT: usize = 32;
+pub(super) const BYTECODE_LIMIT: usize = 240;
+pub(super) const REGISTER_LIMIT: usize = 12;
+pub(super) const INSTRUCTION_LIMIT: usize = 32;
 const SLOT_GROUP_LIMIT: usize = INSTRUCTION_LIMIT / 4;
 
 #[derive(Clone, Copy, Debug)]
@@ -446,15 +446,20 @@ pub(super) enum Plan {
     Body(ShortMethod),
     Forward(super::forward_calls::ForwardCall),
     Apply(super::apply_forward::ApplyForward),
+    Initializer(super::initializer::Initializer),
 }
 
 impl Plan {
-    fn parse(code: &CodeBlock) -> Option<Box<Self>> {
+    pub(super) fn parse(code: &CodeBlock) -> Option<Box<Self>> {
         ShortMethod::parse(code)
             .map(|body| Box::new(Self::Body(body)))
             .or_else(|| {
                 super::forward_calls::ForwardCall::parse(code)
                     .map(|call| Box::new(Self::Forward(call)))
+            })
+            .or_else(|| {
+                super::initializer::Initializer::compile(code)
+                    .map(|plan| Box::new(Self::Initializer(plan)))
             })
     }
 }
