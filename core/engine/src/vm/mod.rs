@@ -1148,6 +1148,8 @@ impl Vm {
     /// Record a call to `code` from the current frame.
     #[inline]
     fn start_frame(&mut self, code: &CodeBlock) {
+        #[cfg(feature = "jit")]
+        crate::jit::object_probe::note(code, "vm-frame", 0);
         // Each function call starts with an implicit `undefined` return value.
         self.return_value.overwrite(JsValue::undefined());
 

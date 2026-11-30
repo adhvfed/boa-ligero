@@ -27,6 +27,7 @@ use crate::{
     },
 };
 
+use crate::jit::object_probe::note as probe;
 mod graph;
 pub(super) mod loops;
 
@@ -213,6 +214,7 @@ impl Function {
         let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_codeblock()?;
         let plan = graph::Plan::new(code)?;
+        probe(code, "planned", code.register_count);
         let binding_environment = ordinary
             .environments
             .current_declarative_ref(ordinary.realm().environment())
@@ -861,6 +863,20 @@ impl Tier {
         key: Key,
         value: &JsValue,
     ) -> Option<&'a mut Candidate> {
+        if key.arguments > MAX_ARGUMENTS || !functions.contains_key(&key) {
+            if let Some(code) = value.as_object_borrowed().and_then(|value| {
+                let fun = value.downcast_ref::<OrdinaryFunction>()?;
+                fun.compiled_codeblock().map(|_| fun.code.clone())
+            }) {
+                if key.arguments > MAX_ARGUMENTS {
+                    probe(&code, "arity-cap", key.arguments as u32);
+                } else if functions.len() >= MAX_FUNCTIONS {
+                    probe(&code, "function-cap", key.arguments as u32);
+                } else {
+                    probe(&code, "identity", key.arguments as u32);
+                }
+            }
+        }
         let full = functions.len() >= MAX_FUNCTIONS;
         let entry = match functions.entry(key) {
             HashEntry::Occupied(entry) => return entry.into_mut().as_mut(),
@@ -975,11 +991,16 @@ impl Tier {
             value,
         )?;
         let caller = ctx.vm.frame();
+        probe(candidate.function.code(), "probe", argc as u32);
         if !candidate
             .function
             .same_origin(&caller.realm, caller.active_runnable.as_ref())
         {
+            probe(candidate.function.code(), "foreign-origin", 0);
             return None;
+        }
+        if self.sites.len() >= MAX_SITES && !self.sites.contains_key(&(caller.code_block().debug_id, pc)) {
+            probe(caller.code_block(), "call-site-cap", pc);
         }
         Self::observe(&mut self.sites, caller.code_block().debug_id, pc, key);
         if candidate.function.plan.has_loop_count
@@ -996,11 +1017,16 @@ impl Tier {
                 return Some((key, Rc::clone(artifact)));
             }
             if !artifact.retry.get() {
+                probe(candidate.function.code(), "retired-no-payback", 0);
                 return None;
             }
         }
         if candidate.versions >= candidate.version_limit() {
+            probe(candidate.function.code(), "versions-cap", 0);
             return None;
+        }
+        if self.work >= MAX_WORK || self.code_bytes >= MAX_CODE_BYTES {
+            probe(candidate.function.code(), "resource-cap", self.work as u32);
         }
         *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
         candidate.calls = candidate.calls.saturating_add(1);
@@ -1092,6 +1118,7 @@ impl Tier {
         candidate.versions += 1;
         candidate.artifact = Some(Rc::clone(&artifact));
         self.stats.compiled += 1;
+        probe(function.code(), "compiled", 0);
         Some(artifact)
     }
 
@@ -1192,6 +1219,12 @@ impl Tier {
 
     fn record(&mut self, entry: &PreparedEntry, execution: &Execution, from_loop: bool) {
         self.stats.entries += 1;
+        if let Some(Some(candidate)) = self.functions.get(&entry.key) {
+            probe(candidate.function.code(), "optimized-entry", 0);
+            if matches!(execution, Execution::GuardExit(_)) {
+                probe(candidate.function.code(), "optimized-entry-exit", 0);
+            }
+        }
         let artifact = &entry.artifact;
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
@@ -1337,6 +1370,8 @@ impl PreparedEntry {
                 }
             }
         });
+        let frame = ctx.vm.frame();
+        probe(frame.code_block(), if activation.call_exit.is_some() { "exit-call" } else { "exit" }, frame.pc);
         Some(Execution::GuardExit(activation.call_exit))
     }
 }
