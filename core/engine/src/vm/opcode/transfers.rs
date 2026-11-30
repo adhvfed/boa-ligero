@@ -12,7 +12,17 @@ pub(super) const CHECKED_RETURN: Opcode = Opcode::Reserved19;
 
 #[inline]
 fn use_canonical(context: &Context) -> bool {
-    context.requires_execution_checkpoints() || context.observes_interpreter_instructions()
+    context.observes_interpreter_instructions()
+}
+
+/// Charge the canonical instructions that a fused handler runs after the one
+/// the interpreter loop already charged. Returns `false` when they do not fit
+/// before the instruction limit or the next deadline check. The caller then
+/// runs the canonical instruction, so a limit stops at the same point as with
+/// one dispatch per instruction.
+#[inline]
+fn charge_extra(context: &mut Context, count: u8) -> bool {
+    !context.requires_execution_checkpoints() || context.try_charge_fused_instructions(count)
 }
 
 pub(super) unsafe fn take_register<const PUSH: bool>(
@@ -42,7 +52,7 @@ pub(super) unsafe fn pop_to_accumulator(
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if use_canonical(context) {
+    if use_canonical(context) || !charge_extra(context, 1) {
         return Opcode::dispatch_canonical(context, pc, completion);
     }
     context.vm.frame_mut().pc = pc + 2 * REGISTER_INSTRUCTION_WIDTH;
@@ -71,6 +81,9 @@ pub(super) unsafe fn checked_return(
         context.vm.return_value = std::mem::take(receiver);
     }
 
+    if !charge_extra(context, 1) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
     context.vm.frame_mut().pc = pc + 2;
     if let ControlFlow::Break(record) = context.handle_return() {
         *completion = Some(record);
@@ -225,5 +238,39 @@ mod tests {
         drop(base);
         context.set_instruction_budget(10_000);
         assert_eq!(eval(&mut context, "inspect()"), expected);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn transfers_stop_at_the_canonical_instruction_under_metering() {
+        super::super::metering_tests::assert_fused_matches_canonical(
+            indoc! {r#"
+                function inner(a, b) { return { v: a + b }; }
+                function pass(a) {
+                    const mine = { v: a };
+                    return inner(mine.v, { v: 2 }.v);
+                }
+                function Base(result) {
+                    this.original = true;
+                    return result;
+                }
+                class Derived extends Base {
+                    constructor(mode) {
+                        if (mode === 0) return;
+                        super(mode);
+                    }
+                }
+                function build(n) {
+                    let out = 0;
+                    for (let i = 0; i < n; i++) {
+                        out += pass(i).v + new Base(i).original + new Base({ x: 1 }).x;
+                        try { new Derived(0); } catch (e) { out += 1; }
+                        out += new Derived(2).original;
+                    }
+                    return out;
+                }
+            "#},
+            "build(6)",
+        );
     }
 }

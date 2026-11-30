@@ -1631,7 +1631,7 @@ impl Context {
     /// Charge an instruction run if it ends before the next deadline check and
     /// fits the remaining allowance. A miss leaves both counters untouched.
     #[inline]
-    fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
+    pub(crate) fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
         let has_deadline = self.execution_deadline.is_some();
         if has_deadline && self.execution_deadline_check_countdown < count {
             return false;
