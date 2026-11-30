@@ -904,3 +904,27 @@ fn optimized_direct_callee_adapts_to_three_execution_phases() {
         "{stats:?}"
     );
 }
+
+/// Entries of the optimizing tier do not keep a Realm alive once nothing references it.
+#[test]
+#[ignore = "compiled code frees no Realm before its backend: see \
+            `boa_frees_a_realm_that_ran_hot_code_in_the_baseline_jit`"]
+fn optimized_code_does_not_keep_a_realm_alive() {
+    use crate::tests::realm_free::{HOT_SCRIPT, REALMS, counted_realm, live_realms, run_in};
+
+    REALMS.set((0, 0));
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    for _ in 0..3 {
+        let realm = counted_realm(&mut context);
+        run_in(&mut context, &realm, HOT_SCRIPT).expect("run the script");
+    }
+    let stats = context.jit_stats().expect("JIT counters").optimizing;
+    assert!(stats.compiled > 0, "the optimizing tier compiled nothing");
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+}

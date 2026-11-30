@@ -208,7 +208,15 @@ impl SharedShape {
     /// Create a [`SharedShape`] change prototype transition.
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
         if let Some(shape) = self.forward_transitions().get_prototype(&prototype) {
-            if let Some(inner) = shape.upgrade() {
+            // A shape that can be upgraded is alive, so it owns its prototype and the address the
+            // entry was stored under still belongs to that prototype. A shape that was collected
+            // cannot be upgraded: the collector clears its weak references before it frees the
+            // shape, and the prototype with it. So an entry left behind by a freed prototype never
+            // returns a shape, even when a new object is allocated at the same address.
+            // The comparison states this invariant and costs one pointer comparison.
+            if let Some(inner) = shape.upgrade()
+                && inner.prototype == prototype
+            {
                 return Self { inner };
             }
 
@@ -226,7 +234,7 @@ impl SharedShape {
         let new_shape = Self::new(new_inner_shape);
 
         self.forward_transitions()
-            .insert_prototype(prototype, &new_shape.inner);
+            .insert_prototype(&prototype, &new_shape.inner);
 
         new_shape
     }
