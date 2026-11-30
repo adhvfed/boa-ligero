@@ -904,3 +904,20 @@ fn optimized_direct_callee_adapts_to_three_execution_phases() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn integer_division_keeps_exact_quotients_and_widens_the_rest() {
+    let stats = differential(
+        r#"
+        function divide(a, b) { return a / b; }
+        function drive(a, b) { try { return divide(a, b); } finally {} }
+        let warm;
+        for (let i = 0; i < 80; ++i) warm = drive(12, 4);
+        [warm, drive(7, 2), drive(5, 0), drive(-5, 0), drive(0, 0),
+         drive(-2147483648, -1), drive(-2147483648, 2), drive(6, -3), drive(1, 3),
+         typeof drive(8, 2), drive(1.5, 0.5), drive(9, 1.5), drive("9", 3)].join(',');
+        "#,
+        "3,3.5,Infinity,-Infinity,NaN,2147483648,-1073741824,-2,0.3333333333333333,number,3,6,3",
+    );
+    assert!(stats.entries > 60 && stats.exits <= 2, "{stats:?}");
+}
