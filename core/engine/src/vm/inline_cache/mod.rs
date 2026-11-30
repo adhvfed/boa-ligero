@@ -186,6 +186,18 @@ pub(crate) struct CacheEntry {
     pub(crate) slot: Slot,
 }
 
+/// A data property that the receiver's second prototype owns, as in `instance`
+/// -> `Derived.prototype` -> `Base.prototype`. All three layouts are shared.
+/// The receiver's layout fixes the first prototype, and the first prototype's
+/// layout fixes the owner, so together the shapes fix where the value lives.
+#[derive(Clone, Debug, Trace, Finalize)]
+struct SecondPrototypeEntry {
+    shape: WeakShape,
+    prototype_shape: WeakShape,
+    holder_shape: WeakShape,
+    index: u32,
+}
+
 /// An inline cache entry for a property access.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct InlineCache {
@@ -197,6 +209,10 @@ pub(crate) struct InlineCache {
 
     /// The last observed named-property addition at this site.
     transition: GcRefCell<Option<Box<WriteTransition>>>,
+
+    /// Reads that the second prototype serves. They are rare, so they stay
+    /// out of `entries` to keep that hot path and its entries small.
+    second_prototype: GcRefCell<Option<Box<ArrayVec<SecondPrototypeEntry, PIC_CAPACITY>>>>,
 
     #[cfg(all(
         feature = "jit",
@@ -232,6 +248,7 @@ impl InlineCache {
             name,
             entries: GcRefCell::new(ArrayVec::new()),
             transition: GcRefCell::new(None),
+            second_prototype: GcRefCell::new(None),
             #[cfg(all(
                 feature = "jit",
                 target_pointer_width = "64",
@@ -296,6 +313,63 @@ impl InlineCache {
             } else {
                 native.observe(shape, slot);
             }
+        }
+    }
+
+    /// Cache a data property that the second prototype of the receiver owns.
+    /// The receiver and the first prototype must be shared layouts without
+    /// the property, and both prototypes must use ordinary property reads.
+    pub(crate) fn set_second_prototype(&self, receiver: &ErasedObject) {
+        let shape = receiver.shape();
+        if self.megamorphic.get() || !shape.is_shared() {
+            return;
+        }
+        let key = crate::property::PropertyKey::from(self.name.clone());
+        if shape.lookup(&key).is_some() {
+            return;
+        }
+        let Some((prototype_shape, holder_shape, index)) = shape.with_prototype(|prototype| {
+            let prototype = prototype?;
+            if !prototype.uses_ordinary_property_reads() {
+                return None;
+            }
+            let prototype = prototype.try_borrow().ok()?;
+            let prototype_shape = prototype.shape();
+            if !prototype_shape.is_shared() || prototype_shape.lookup(&key).is_some() {
+                return None;
+            }
+            prototype_shape.with_prototype(|holder| {
+                let holder = holder?;
+                if !holder.uses_ordinary_property_reads() {
+                    return None;
+                }
+                let holder = holder.try_borrow().ok()?;
+                let holder_shape = holder.shape();
+                let slot = holder_shape.lookup(&key)?;
+                (holder_shape.is_shared() && !slot.attributes.is_accessor_descriptor()).then(|| {
+                    (
+                        WeakShape::from(prototype_shape),
+                        WeakShape::from(holder_shape),
+                        slot.index,
+                    )
+                })
+            })
+        }) else {
+            return;
+        };
+
+        let mut entries = self.second_prototype.borrow_mut();
+        let entries = entries.get_or_insert_with(Box::default);
+        entries.retain(|entry| entry.shape.is_upgradable() && !entry.shape.points_to(shape));
+        let new_entry = SecondPrototypeEntry {
+            shape: shape.into(),
+            prototype_shape,
+            holder_shape,
+            index,
+        };
+        if entries.try_push(new_entry).is_err() {
+            self.megamorphic.set(true);
+            entries.clear();
         }
     }
 
@@ -368,6 +442,7 @@ impl InlineCache {
             }
             Some(object.properties().storage[index].clone())
         })
+        .or_else(|| self.read_second_prototype(object.shape()))
     }
 
     #[inline(never)]
@@ -381,6 +456,36 @@ impl InlineCache {
             prototype_shape
                 .points_to(prototype.shape())
                 .then(|| prototype.properties().storage[index].clone())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_second_prototype(&self, shape: &Shape) -> Option<JsValue> {
+        let entries = self.second_prototype.borrow();
+        let entry = entries
+            .as_ref()?
+            .iter()
+            .find(|entry| entry.shape.points_to(shape))?;
+        shape.with_prototype(|prototype| {
+            let prototype = prototype?.try_borrow().ok()?;
+            if !entry.prototype_shape.points_to(prototype.shape()) {
+                return None;
+            }
+            prototype.shape().with_prototype(|holder| {
+                let holder = holder?.try_borrow().ok()?;
+                entry
+                    .holder_shape
+                    .points_to(holder.shape())
+                    .then(|| {
+                        holder
+                            .properties()
+                            .storage
+                            .get(entry.index as usize)
+                            .cloned()
+                    })
+                    .flatten()
+            })
         })
     }
 

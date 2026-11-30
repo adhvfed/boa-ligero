@@ -1009,3 +1009,86 @@ fn element_ic_get_sparse_array_correct() -> JsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn second_prototype_property_reads_follow_every_layout_change() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function read(object) { return object.value; }
+        function call(object) { return object.method(); }
+        function Base() {}
+        Base.prototype.value = 1;
+        Base.prototype.method = function () { return "base" + this.tag; };
+        function Middle() {}
+        Middle.prototype = Object.create(Base.prototype);
+        function Leaf() { this.tag = "!"; }
+        Leaf.prototype = Object.create(Middle.prototype);
+        const leaf = new Leaf();
+        const values = [];
+        for (let i = 0; i < 4; i++) values.push(read(leaf), call(leaf));
+
+        // The value changes in place, then the holder gains an accessor.
+        Base.prototype.value = 2;
+        values.push(read(leaf));
+        Object.defineProperty(Base.prototype, "value", {
+            get() { return "get" + this.tag; },
+            configurable: true,
+        });
+        values.push(read(leaf));
+        Object.defineProperty(Base.prototype, "value", {
+            value: 3, writable: true, configurable: true,
+        });
+        values.push(read(leaf), read(leaf));
+
+        // A closer owner hides the holder, then disappears.
+        Middle.prototype.value = 4;
+        values.push(read(leaf), read(leaf));
+        delete Middle.prototype.value;
+        values.push(read(leaf), read(leaf));
+
+        // The receiver shadows the property, then stops doing so.
+        leaf.value = 5;
+        values.push(read(leaf));
+        delete leaf.value;
+        values.push(read(leaf));
+
+        // The chain is rewired above and below the cached holder.
+        Object.setPrototypeOf(Middle.prototype, { value: 6 });
+        values.push(read(leaf), read(leaf));
+        Object.setPrototypeOf(Middle.prototype, Base.prototype);
+        values.push(read(leaf));
+        Object.setPrototypeOf(leaf, { value: 7 });
+        values.push(read(leaf));
+
+        // Removing the property gives undefined, and a proxy in the chain
+        // is consulted for every read.
+        const other = new Leaf();
+        values.push(read(other), read(other));
+        delete Base.prototype.value;
+        values.push(read(other), read(other));
+        let traps = 0;
+        const proxied = Object.create(new Proxy(Object.create(Base.prototype), {
+            get(target, key, receiver) { traps++; return key === "value" ? 8 : undefined; },
+        }));
+        Base.prototype.value = 9;
+        values.push(read(proxied), read(proxied), traps);
+
+        // A holder with a dictionary-style layout is still read correctly.
+        Base.prototype.a = 1; Base.prototype.b = 2; delete Base.prototype.a;
+        values.push(read(other), call(other));
+        delete Base.prototype.b;
+        values.push(read(other));
+        values.join(",");
+        "#,
+    ))?;
+
+    assert_eq!(
+        result,
+        js_string!(
+            "1,base!,1,base!,1,base!,1,base!,2,get!,3,3,4,4,3,3,5,3,6,6,3,7,3,3,,,8,8,2,9,base!,9"
+        )
+        .into()
+    );
+    Ok(())
+}

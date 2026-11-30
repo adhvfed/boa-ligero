@@ -57,6 +57,13 @@ fn get_by_name<const LENGTH: bool>(
     if slot.is_cacheable() && !slot.attributes.is_accessor_descriptor() {
         let ic = &context.vm.frame().code_block.ic[usize::from(index)];
         ic.set(object.borrow().shape(), slot);
+    } else if source.is_object() && !slot.attributes.is_accessor_descriptor() {
+        // A property on the second prototype, as inherited methods of a
+        // derived class are, fails the one-level rule above.
+        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
+        if object.uses_ordinary_property_reads() {
+            ic.set_second_prototype(&object.borrow());
+        }
     }
 
     context.vm.set_register(dst.into(), result);
