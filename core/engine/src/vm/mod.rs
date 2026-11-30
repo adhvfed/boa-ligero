@@ -83,6 +83,10 @@ pub mod flowgraph;
 #[cfg(test)]
 mod tests;
 
+/// The most levels of nested data that a native algorithm recurses over, like the
+/// levels of arrays in an array that `JSON.stringify` writes.
+pub(crate) const MAX_NESTED_DATA_DEPTH: usize = 10_000;
+
 /// Virtual Machine.
 #[derive(Debug)]
 pub struct Vm {
@@ -138,7 +142,15 @@ pub struct Vm {
     /// This is incremented by high-level host entry points such as
     /// [`JsObject::call`](crate::object::JsObject::call) and
     /// [`JsObject::construct`](crate::object::JsObject::construct).
+    ///
+    /// It also counts the native functions that call another native function
+    /// without entering the VM, and the steps of native algorithms that
+    /// recurse through objects, like the internal methods of a proxy.
     pub(crate) host_call_depth: usize,
+
+    /// Number of steps of native algorithms that are active and that recurse
+    /// over the nesting of data, see [`Context::nested_data`].
+    pub(crate) nested_data_depth: usize,
 
     pub(crate) shadow_stack: ShadowStack,
 
@@ -777,6 +789,7 @@ impl Vm {
             native_active_function: None,
             native_caller_realm: None,
             host_call_depth: 0,
+            nested_data_depth: 0,
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "jit")]
             jit_pending: None,
@@ -2768,6 +2781,46 @@ impl Context {
         }
 
         Ok(())
+    }
+
+    /// Enters one more level of a native algorithm that calls itself through the objects
+    /// that it visits, like the internal methods of a proxy that has another proxy as its
+    /// target. Native code that does not run the interpreter does not push frames, so
+    /// the level counts like a host call.
+    ///
+    /// Fails with a catchable `RangeError` if the call depth is over its limit. Pair it
+    /// with [`Context::leave_native_nesting`].
+    #[inline]
+    pub(crate) fn enter_native_nesting(&mut self) -> JsResult<()> {
+        self.check_runtime_limits()?;
+        self.vm.host_call_depth += 1;
+        Ok(())
+    }
+
+    /// Leaves a level that [`Context::enter_native_nesting`] entered.
+    #[inline]
+    pub(crate) fn leave_native_nesting(&mut self) {
+        self.vm.host_call_depth = self.vm.host_call_depth.saturating_sub(1);
+    }
+
+    /// Runs `f` as one more level of a native algorithm that recurses over the
+    /// nesting of data, like `JSON.stringify` of nested arrays. The recursion
+    /// continues on a new native stack segment when the current one is nearly
+    /// used up. Fails with a catchable `RangeError` when the nesting is more than
+    /// [`MAX_NESTED_DATA_DEPTH`] levels deep.
+    pub(crate) fn nested_data<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> JsResult<R>,
+    ) -> JsResult<R> {
+        if self.vm.nested_data_depth >= MAX_NESTED_DATA_DEPTH {
+            return Err(JsNativeError::range()
+                .with_message("Maximum call stack size exceeded")
+                .into());
+        }
+        self.vm.nested_data_depth += 1;
+        let result = boa_ast::stack::maybe_grow(|| f(self));
+        self.vm.nested_data_depth -= 1;
+        result
     }
 
     /// Whether a new frame would exceed the call depth or the value stack limit.

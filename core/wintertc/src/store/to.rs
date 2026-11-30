@@ -1,5 +1,7 @@
 //! All methods for deserializing a [`JsValueStore`] into a [`JsValue`].
-use crate::store::{JsValueStore, StringStore, ValueStoreInner, unsupported_type};
+use crate::store::{
+    JsValueStore, StringStore, ValueStoreInner, nested_too_deeply, unsupported_type,
+};
 use boa_engine::builtins::array_buffer::{AlignedVec, SharedArrayBuffer};
 use boa_engine::builtins::typed_array::TypedArrayKind;
 use boa_engine::object::builtins::{
@@ -10,17 +12,21 @@ use boa_engine::{Context, JsBigInt, JsObject, JsResult, JsString, JsValue, js_er
 use rustc_hash::FxHashMap;
 
 #[derive(Default)]
-pub(super) struct ReverseSeenMap(FxHashMap<usize, JsObject>);
+pub(super) struct ReverseSeenMap {
+    objects: FxHashMap<usize, JsObject>,
+    /// How many values are being created inside each other.
+    depth: usize,
+}
 
 impl ReverseSeenMap {
     fn get(&self, object: &JsValueStore) -> Option<JsObject> {
         let addr = std::ptr::from_ref(object.0.as_ref()).addr();
-        self.0.get(&addr).cloned()
+        self.objects.get(&addr).cloned()
     }
 
     fn insert(&mut self, original: &JsValueStore, object: JsObject) {
         let addr = std::ptr::from_ref(original.0.as_ref()).addr();
-        self.0.insert(addr, object);
+        self.objects.insert(addr, object);
     }
 }
 
@@ -183,6 +189,20 @@ fn try_into_data_view(
 }
 
 pub(super) fn try_value_into_js(
+    store: &JsValueStore,
+    seen: &mut ReverseSeenMap,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if seen.depth >= super::MAX_NESTING_DEPTH {
+        return Err(nested_too_deeply());
+    }
+    seen.depth += 1;
+    let result = super::grow_stack(|| try_value_into_js_unchecked(store, seen, context));
+    seen.depth -= 1;
+    result
+}
+
+fn try_value_into_js_unchecked(
     store: &JsValueStore,
     seen: &mut ReverseSeenMap,
     context: &mut Context,

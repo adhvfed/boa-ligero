@@ -4,12 +4,30 @@ use boa_engine::builtins::array_buffer::{AlignedVec, SharedArrayBuffer};
 use boa_engine::builtins::error::ErrorKind;
 use boa_engine::builtins::typed_array::TypedArrayKind;
 use boa_engine::value::TryIntoJs;
-use boa_engine::{Context, JsError, JsResult, JsString, JsValue, JsVariant, js_error};
+use boa_engine::{
+    Context, JsError, JsNativeError, JsResult, JsString, JsValue, JsVariant, js_error,
+};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
 mod from;
 mod to;
+
+/// The most values that `structuredClone` clones inside each other. Dropping the
+/// copy that it builds recurses once for each level, so the nesting is limited.
+const MAX_NESTING_DEPTH: usize = 1_000;
+
+/// Runs `f` on a native stack that has room for one more level of nesting.
+fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, f)
+}
+
+/// The error for a value that is nested too deeply to clone.
+fn nested_too_deeply() -> JsError {
+    JsNativeError::range()
+        .with_message("Value is nested too deeply to clone")
+        .into()
+}
 
 /// Convenience method to avoid copy-pasting the same message.
 #[inline]
