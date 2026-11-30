@@ -1,11 +1,35 @@
 use std::fmt::Debug;
 
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc, empty_trace};
 use rustc_hash::FxHashMap;
 
 use crate::object::JsPrototype;
 
 use super::{Inner as SharedShapeInner, TransitionKey};
+
+/// The address of the prototype object of a transition, or `0` for a null prototype.
+///
+/// The transition map must not own the prototype. A map key is traced, so an owned prototype
+/// stays alive as long as the root shape does, and with it everything the prototype reaches,
+/// such as its [`Realm`](crate::realm::Realm). Instead, the target shape owns its prototype and
+/// a lookup compares it with the requested one, see
+/// [`SharedShape::change_prototype_transition`](super::SharedShape::change_prototype_transition).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Finalize)]
+pub(super) struct PrototypeAddress(usize);
+
+// SAFETY: The address is a plain integer and owns nothing.
+unsafe impl Trace for PrototypeAddress {
+    empty_trace!();
+}
+
+impl PrototypeAddress {
+    pub(super) fn of(prototype: &JsPrototype) -> Self {
+        Self(prototype.as_ref().map_or(0, |object| {
+            // An object is identified by the address of its `GcRefCell`, as in `JsObject::eq`.
+            std::ptr::from_ref(AsRef::<GcRefCell<_>>::as_ref(object)).addr()
+        }))
+    }
+}
 
 /// Maps transition key type to a [`SharedShapeInner`] transition.
 #[derive(Debug, Trace, Finalize)]
@@ -41,7 +65,7 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
 #[derive(Default, Debug, Trace, Finalize)]
 struct Inner {
     properties: Option<Box<TransitionMap<TransitionKey>>>,
-    prototypes: Option<Box<TransitionMap<JsPrototype>>>,
+    prototypes: Option<Box<TransitionMap<PrototypeAddress>>>,
 }
 
 /// Holds a forward reference to a previously created transition.
@@ -66,7 +90,7 @@ impl ForwardTransition {
     }
 
     /// Insert a prototype transition.
-    pub(super) fn insert_prototype(&self, key: JsPrototype, value: &Gc<SharedShapeInner>) {
+    pub(super) fn insert_prototype(&self, key: &JsPrototype, value: &Gc<SharedShapeInner>) {
         let mut this = self.inner.borrow_mut();
         let prototypes = this.prototypes.get_or_insert_with(Box::default);
 
@@ -74,7 +98,9 @@ impl ForwardTransition {
             prototypes.map.retain(|_, v| v.is_upgradable());
         }
 
-        prototypes.map.insert(key, WeakGc::new(value));
+        prototypes
+            .map
+            .insert(PrototypeAddress::of(key), WeakGc::new(value));
     }
 
     /// Get a property transition, return [`None`] otherwise.
@@ -84,11 +110,13 @@ impl ForwardTransition {
         transitions.map.get(key).cloned()
     }
 
-    /// Get a prototype transition, return [`None`] otherwise.
+    /// Get the prototype transition recorded for the address of `key`, return [`None`] otherwise.
+    ///
+    /// The caller must check that the shape it upgrades has `key` as its prototype.
     pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<WeakGc<SharedShapeInner>> {
         let this = self.inner.borrow();
         let transitions = this.prototypes.as_ref()?;
-        transitions.map.get(key).cloned()
+        transitions.map.get(&PrototypeAddress::of(key)).cloned()
     }
 
     /// Prunes the [`WeakGc`]s that have been garbage collected.
