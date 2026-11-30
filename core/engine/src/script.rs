@@ -252,8 +252,9 @@ impl Script {
     ///
     /// [`JobExecutor::run_jobs`]: crate::job::JobExecutor::run_jobs
     pub fn evaluate(&self, context: &mut Context) -> JsResult<JsValue> {
+        context.check_runtime_limits()?;
         self.prepare_run(context)?;
-        let record = context.run();
+        let record = context.run_counted();
 
         context.vm.pop_frame();
 
