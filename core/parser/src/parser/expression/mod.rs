@@ -263,7 +263,7 @@ impl ShortCircuitExpression {
                     cursor.advance(interner);
                     previous = PreviousExpr::Logical;
                     let rhs = cursor
-                        .nested(|cursor| {
+                        .nested_light(|cursor| {
                             Self::with_previous(
                                 self.allow_in,
                                 self.allow_yield,

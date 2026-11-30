@@ -83,23 +83,8 @@ const NESTING_KINDS: &[Kind] = &[
         levels: 1,
     },
     Kind {
-        name: "conditional",
-        source: |n| format!("{}1", "1?1:".repeat(n)),
-        levels: 1,
-    },
-    Kind {
-        name: "else if",
-        source: |n| format!("{};", "if(0){}else ".repeat(n)),
-        levels: 1,
-    },
-    Kind {
         name: "template",
         source: |n| format!("{}1{}", "`${".repeat(n), "}`".repeat(n)),
-        levels: 1,
-    },
-    Kind {
-        name: "logical or",
-        source: |n| format!("0{}", "||0".repeat(n)),
         levels: 1,
     },
     Kind {
@@ -110,11 +95,6 @@ const NESTING_KINDS: &[Kind] = &[
     Kind {
         name: "new",
         source: |n| format!("{}Object", "new ".repeat(n)),
-        levels: 1,
-    },
-    Kind {
-        name: "assignment",
-        source: |n| format!("var x;{}1", "x=".repeat(n)),
         levels: 1,
     },
     Kind {
@@ -269,4 +249,41 @@ fn a_wide_expression_does_not_count_as_a_tall_one() {
     let element = "a.b.c.d.e.f.g.h.i.j";
     assert!(parse(format!("[{}]", format!("{element},").repeat(5_000))).is_ok());
     assert!(parse(format!("1{}", format!("+{element}").repeat(3_000))).is_ok());
+}
+
+#[test]
+fn long_chains_that_the_grammar_makes_with_recursion_parse() {
+    // Each part of these chains is a recursive call of the parser, but a light one, so
+    // as many parts as the tree allows can follow each other.
+    let parts = 9_000;
+    let kinds: [(&str, String); 4] = [
+        ("else if", format!("{};", "if(0){}else ".repeat(parts))),
+        ("logical or", format!("0{}", "||0".repeat(parts))),
+        ("conditional", format!("{}1", "1?1:".repeat(parts))),
+        ("assignment", format!("var x;{}1", "x=".repeat(parts))),
+    ];
+    for (name, source) in kinds {
+        assert!(
+            parse(source).is_ok(),
+            "{name} of {parts} parts should parse"
+        );
+    }
+}
+
+#[test]
+fn recursive_chains_over_the_limit_are_an_error() {
+    let kinds: [Chain; 4] = [
+        ("else if", |n| format!("{};", "if(0){}else ".repeat(n))),
+        ("logical or", |n| format!("0{}", "||0".repeat(n))),
+        ("conditional", |n| format!("{}1", "1?1:".repeat(n))),
+        ("assignment", |n| format!("var x;{}1", "x=".repeat(n))),
+    ];
+    for (name, source) in kinds {
+        for n in [MAX_TREE_HEIGHT as usize + 10, 100_000] {
+            assert!(
+                matches!(parse(source(n)), Err(Error::NestingTooDeep)),
+                "{name} of {n} parts should be too deep"
+            );
+        }
+    }
 }

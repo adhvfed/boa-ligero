@@ -24,7 +24,9 @@
 /// `((((x))))` or `[[[[x]]]]`. A source text that nests deeper is a
 /// `RangeError`.
 ///
-/// A level of nesting holds a few nodes of the tree. The parser uses about 8 `KiB` of native
+/// A level of nesting holds a few nodes of the tree. Chains that the grammar makes with one
+/// recursive call for each part, like `else if`, `a||b||c`, `c?x:c?x:y` and `a=b=c`, use less
+/// native stack for each part than parentheses do, so each part counts as half a level. The parser uses about 8 `KiB` of native
 /// stack for each level in an optimized build, so the limit makes it use about 40 `MiB`.
 pub const MAX_NESTING_DEPTH: u32 = 5_000;
 
@@ -36,33 +38,57 @@ pub const MAX_NESTING_DEPTH: u32 = 5_000;
 /// is higher than what nested source needs.
 pub const MAX_TREE_HEIGHT: u32 = 10_000;
 
+/// The cost of a level of nesting that uses the most native stack, like a pair of parentheses.
+pub(super) const HEAVY_COST: u32 = 2;
+
+/// The cost of a level of a chain that the grammar makes with recursive calls.
+pub(super) const LIGHT_COST: u32 = 1;
+
+/// The most cost that the open levels can have in total.
+const MAX_NESTING_COST: u32 = MAX_NESTING_DEPTH * HEAVY_COST;
+
 /// What the parser keeps to enforce [`MAX_NESTING_DEPTH`] and
 /// [`MAX_TREE_HEIGHT`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Nesting {
-    /// The number of grammar rules that are active, see [`MAX_NESTING_DEPTH`].
+    /// The cost of the grammar rules that are active, see [`MAX_NESTING_DEPTH`].
     depth: u32,
 
     /// The largest height among the finished nodes that the rule being parsed
     /// has built so far, not counting the nodes of other rules that wait for it.
     height: u32,
+
+    /// Whether the next level counts as half, see [`Self::mark_light`].
+    light: bool,
 }
 
 impl Nesting {
-    /// Enters one more level of nested grammar rules.
+    /// Makes the next level of nesting count as half.
+    #[inline]
+    pub(super) const fn mark_light(&mut self) {
+        self.light = true;
+    }
+
+    /// Whether the next level counts as half. The mark is for one level only.
+    #[inline]
+    pub(super) const fn take_light(&mut self) -> bool {
+        std::mem::replace(&mut self.light, false)
+    }
+
+    /// Enters one more level of nested grammar rules, which costs `cost`.
     ///
     /// Returns `false` if that is too deep.
     #[inline]
     #[must_use]
-    pub(super) const fn enter(&mut self) -> bool {
-        self.depth += 1;
-        self.depth <= MAX_NESTING_DEPTH
+    pub(super) const fn enter(&mut self, cost: u32) -> bool {
+        self.depth += cost;
+        self.depth <= MAX_NESTING_COST
     }
 
     /// Leaves a level that [`Self::enter`] entered.
     #[inline]
-    pub(super) const fn leave(&mut self) {
-        self.depth -= 1;
+    pub(super) const fn leave(&mut self, cost: u32) {
+        self.depth -= cost;
     }
 
     /// Takes the height of the nodes that the current rule has finished, and

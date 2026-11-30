@@ -4,7 +4,10 @@ mod buffered_lexer;
 use crate::{
     Error,
     lexer::{InputElement, Lexer, Token, TokenKind},
-    parser::{OrAbrupt, ParseResult, nesting::Nesting},
+    parser::{
+        OrAbrupt, ParseResult,
+        nesting::{HEAVY_COST, LIGHT_COST, Nesting},
+    },
     source::ReadChar,
 };
 use boa_ast::{LinearPosition, Position, PositionGroup, Punctuator, Spanned};
@@ -77,18 +80,49 @@ where
     /// Runs `parse` one nesting level deeper, on a native stack that has room
     /// for it. Fails if the source is nested too deeply.
     ///
-    /// Use it for each grammar rule that can end up calling itself.
+    /// Use it for each grammar rule that can end up calling itself. The level
+    /// counts as half if [`Self::mark_next_light`] was called before.
     #[inline]
     pub(super) fn nested<T>(
         &mut self,
         parse: impl FnOnce(&mut Self) -> ParseResult<T>,
     ) -> ParseResult<T> {
-        if !self.nesting.enter() {
+        let cost = if self.nesting.take_light() {
+            LIGHT_COST
+        } else {
+            HEAVY_COST
+        };
+        self.nested_with_cost(cost, parse)
+    }
+
+    /// Makes the next level of nesting count as half. Call it before parsing the
+    /// next part of a chain that the grammar makes with recursive calls.
+    #[inline]
+    pub(super) const fn mark_next_light(&mut self) {
+        self.nesting.mark_light();
+    }
+
+    /// Like [`Self::nested`], for a level that counts as half.
+    #[inline]
+    pub(super) fn nested_light<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        self.nested_with_cost(LIGHT_COST, parse)
+    }
+
+    #[inline]
+    fn nested_with_cost<T>(
+        &mut self,
+        cost: u32,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        if !self.nesting.enter(cost) {
             return Err(Error::nesting_too_deep());
         }
         let taken = self.nesting.take();
         let result = boa_ast::stack::maybe_grow_deep(|| parse(self));
-        self.nesting.leave();
+        self.nesting.leave(cost);
         if result.is_ok() && !self.nesting.finish_node(taken) {
             return Err(Error::nesting_too_deep());
         }

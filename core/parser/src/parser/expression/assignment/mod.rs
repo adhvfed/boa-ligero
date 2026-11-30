@@ -287,6 +287,7 @@ where
                         };
 
                         if let Some(target) = AssignTarget::from_expression(&lhs, cursor.strict()) {
+                            cursor.mark_next_light();
                             let mut expr = self.parse(cursor, interner)?;
                             if let Some(ident) = lhs_name {
                                 expr.set_anonymous_function_definition_name(&ident);
@@ -319,6 +320,7 @@ where
                                 )));
                             }
 
+                            cursor.mark_next_light();
                             let mut rhs = self.parse(cursor, interner)?;
                             if (assignop == AssignOp::BoolAnd
                                 || assignop == AssignOp::BoolOr

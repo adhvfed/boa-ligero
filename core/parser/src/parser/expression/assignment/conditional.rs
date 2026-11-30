@@ -75,6 +75,7 @@ where
                 .parse(cursor, interner)?;
             cursor.expect(Punctuator::Colon, "conditional expression", interner)?;
 
+            cursor.mark_next_light();
             let else_clause =
                 AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
                     .parse(cursor, interner)?;
