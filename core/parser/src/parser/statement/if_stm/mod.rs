@@ -144,8 +144,14 @@ where
                             ))
                             .into()
                         }
-                        _ => Statement::new(self.allow_yield, self.allow_await, self.allow_return)
-                            .parse(cursor, interner)?,
+                        kind => {
+                            // A chain of `else if` is one level for each part.
+                            if matches!(kind, TokenKind::Keyword((Keyword::If, _))) {
+                                cursor.mark_next_light();
+                            }
+                            Statement::new(self.allow_yield, self.allow_await, self.allow_return)
+                                .parse(cursor, interner)?
+                        }
                     };
 
                     // Early Error: It is a Syntax Error if IsLabelledFunction(the second Statement) is true.

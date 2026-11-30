@@ -98,10 +98,7 @@ const NESTING_KINDS: &str = r"[
     ['function declaration', n => 'function f(){'.repeat(n) + '}'.repeat(n), 1],
     ['arrow function', n => '()=>'.repeat(n) + '1', 1],
     ['unary operator', n => '!'.repeat(n) + '1', 1],
-    ['conditional', n => '1?1:'.repeat(n) + '1', 1],
-    ['else if', n => 'if(0){}else '.repeat(n) + ';', 1],
     ['template', n => '`${'.repeat(n) + '1' + '}`'.repeat(n), 1],
-    ['logical or', n => '0' + '||0'.repeat(n), 1],
     ['new', n => 'new '.repeat(n) + 'Object', 1],
     ['binding pattern', n => 'var ' + '['.repeat(n) + 'a' + ']'.repeat(n) + '=[]', 1],
     ['call argument', n => '(function(x){return x})('.repeat(n) + '1' + ')'.repeat(n), 1],
@@ -192,6 +189,29 @@ fn function_constructor_and_modules_reject_deep_nesting() {
         r.join()
     ";
     assert_eq!(run(script), "RangeError,RangeError,RangeError");
+}
+
+#[test]
+fn long_recursive_chains_run_and_longer_ones_are_a_range_error() {
+    let script = "
+        var kinds = {
+            'else if': n => 'var n = 0;' + 'if (n === -1) {} else '.repeat(n) + 'n = 7; n',
+            'logical or': n => '0' + '||0'.repeat(n - 1) + '||7',
+            'conditional': n => 'var n = 0;' + 'n === -1 ? 1 : '.repeat(n) + '7',
+            'assignment': n => 'var x, y;' + 'x = '.repeat(n) + '7',
+        };
+        var r = [];
+        for (var name in kinds) {
+            var result = (0, eval)(kinds[name](9000));
+            r.push(result);
+            try { (0, eval)(kinds[name](100000)); r.push('no error'); } catch (e) { r.push(e.name); }
+        }
+        r.join()
+    ";
+    assert_eq!(
+        run(script),
+        "7,RangeError,7,RangeError,7,RangeError,7,RangeError"
+    );
 }
 
 #[test]
