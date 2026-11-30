@@ -16,7 +16,12 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
-use std::{env, fs, path::Path, process, time::Instant};
+use std::{
+    env, fs,
+    path::Path,
+    process,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "jit")]
 use boa_engine::jit::JIT_DIAGNOSTIC_SCHEMA_VERSION;
@@ -27,6 +32,9 @@ use boa_engine::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunnerMode {
     Interpreter,
+    /// The interpreter with an instruction budget and an execution deadline,
+    /// as an embedder that bounds untrusted scripts runs it.
+    InterpreterMetered,
     Jit,
     OsrCold,
 }
@@ -35,10 +43,11 @@ impl RunnerMode {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "interp" => Ok(Self::Interpreter),
+            "interp-metered" => Ok(Self::InterpreterMetered),
             "jit" => Ok(Self::Jit),
             "osr-cold" => Ok(Self::OsrCold),
             other => Err(format!(
-                "unknown runner mode `{other}`; expected `interp`, `jit`, or `osr-cold`"
+                "unknown runner mode `{other}`; expected `interp`, `interp-metered`, `jit`, or `osr-cold`"
             )),
         }
     }
@@ -77,9 +86,12 @@ fn main() {
 
     match mode {
         RunnerMode::Interpreter if diagnostic_options == JitDiagnosticOptions::default() => {
-            run_interpreter(script_path, &code, runs, warmup);
+            run_interpreter(script_path, &code, runs, warmup, false);
         }
-        RunnerMode::Interpreter => {
+        RunnerMode::InterpreterMetered if diagnostic_options == JitDiagnosticOptions::default() => {
+            run_interpreter(script_path, &code, runs, warmup, true);
+        }
+        RunnerMode::Interpreter | RunnerMode::InterpreterMetered => {
             eprintln!("--jit-diagnostics-out is only valid in a JIT mode");
             process::exit(2);
         }
@@ -120,7 +132,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "usage: runner-boa <script.js> [runs] [warmup] [interp|jit|osr-cold] \
+        "usage: runner-boa <script.js> [runs] [warmup] [interp|interp-metered|jit|osr-cold] \
          [--jit-diagnostics-out <path>] \
          [--jit-diagnostic-record-limit <count>]"
     );
@@ -181,8 +193,15 @@ fn parse_jit_diagnostic_options(args: &[String]) -> Result<JitDiagnosticOptions<
     Ok(options)
 }
 
-fn run_interpreter(script_path: &str, code: &str, runs: usize, warmup: usize) {
+fn run_interpreter(script_path: &str, code: &str, runs: usize, warmup: usize, metered: bool) {
     let context = &mut interpreter_context();
+    if metered {
+        // A budget the run cannot exhaust and a deadline a day away keep the
+        // per-instruction accounting and deadline checks active without
+        // ever stopping the script.
+        context.set_instruction_budget(usize::MAX);
+        context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(86_400)));
+    }
     context.set_optimizer_options(OptimizerOptions::empty());
     register_runtime(context);
 
@@ -208,8 +227,9 @@ fn run_interpreter(script_path: &str, code: &str, runs: usize, warmup: usize) {
     let elapsed_ns = start.elapsed().as_nanos();
 
     println!(
-        "elapsed_ns={elapsed_ns} runs={runs} ns_per_run={} acc={acc} mode=interp",
-        elapsed_ns / runs as u128
+        "elapsed_ns={elapsed_ns} runs={runs} ns_per_run={} acc={acc} mode={}",
+        elapsed_ns / runs as u128,
+        if metered { "interp-metered" } else { "interp" }
     );
 }
 

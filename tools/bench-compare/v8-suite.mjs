@@ -27,15 +27,19 @@ const USAGE = `usage: node tools/bench-compare/v8-suite.mjs [names...] [--rounds
                 timing (macOS /usr/bin/time -l). Machine load barely changes the
                 count, so use it to compare two builds on a busy machine.
 --boa-only      with --instructions, skip the two V8 engines.
+--no-metered    with --instructions, skip the boa-metered column: the interpreter
+                with an instruction budget and an execution deadline set, as an
+                embedder that bounds untrusted scripts runs it.
 BOA_RUNNER overrides the Boa runner (default target/release/bench-compare-runner).`;
 
-const options = { rounds: 3, json: null, names: [], instructions: false, boaOnly: false };
+const options = { rounds: 3, json: null, names: [], instructions: false, boaOnly: false, metered: true };
 for (let index = 2; index < process.argv.length; index++) {
   const argument = process.argv[index];
   if (argument === "--rounds") options.rounds = Number(process.argv[++index]);
   else if (argument === "--json") options.json = process.argv[++index];
   else if (argument === "--instructions") options.instructions = true;
   else if (argument === "--boa-only") options.boaOnly = true;
+  else if (argument === "--no-metered") options.metered = false;
   else if (argument === "--help" || argument === "-h") {
     console.log(USAGE);
     process.exit(0);
@@ -146,6 +150,7 @@ function countInstructions() {
   // on the first call and once with the normal thresholds.
   const counters = {
     "boa": (file) => retired(RUNNER, [file, "1", "0", "interp"]),
+    ...(options.metered ? { "boa-metered": (file) => retired(RUNNER, [file, "1", "0", "interp-metered"]) } : {}),
     "boa-jit": (file) => retired(RUNNER, [file, "1", "0", "jit"]) / 2,
   };
   if (!options.boaOnly) {
@@ -168,6 +173,7 @@ function countInstructions() {
   for (const row of rows) console.log([row.name.padEnd(14), ...engines.map((engine) => row[engine].toFixed(1).padStart(11))].join(" "));
   console.log("\nMillions of instructions per iteration: lower is faster.");
   console.log(`geomean  boa-jit / boa         ${geomean(rows.map((row) => row["boa-jit"] / row.boa)).toFixed(2)}x`);
+  if (options.metered) console.log(`geomean  boa-metered / boa     ${geomean(rows.map((row) => row["boa-metered"] / row.boa)).toFixed(2)}x`);
   if (!options.boaOnly) {
     console.log(`geomean  boa / v8-jitless      ${geomean(rows.map((row) => row.boa / row["v8-jitless"])).toFixed(2)}x`);
     console.log(`geomean  boa-jit / v8-jitless  ${geomean(rows.map((row) => row["boa-jit"] / row["v8-jitless"])).toFixed(2)}x`);
