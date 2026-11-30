@@ -28,6 +28,25 @@ pub(super) struct WriteTransition {
 
 impl WriteTransition {
     pub(super) fn new(key: &PropertyKey, before: &Shape, object: &ErasedObject) -> Option<Self> {
+        Self::new_checking_prototypes(key, before, object, true)
+    }
+
+    /// A transition for a definition of an own property, which never reads
+    /// the prototypes, so it has no prototype guards.
+    pub(super) fn new_definition(
+        key: &PropertyKey,
+        before: &Shape,
+        object: &ErasedObject,
+    ) -> Option<Self> {
+        Self::new_checking_prototypes(key, before, object, false)
+    }
+
+    fn new_checking_prototypes(
+        key: &PropertyKey,
+        before: &Shape,
+        object: &ErasedObject,
+        check_prototypes: bool,
+    ) -> Option<Self> {
         let after = object.shape();
         if !after.appends_to(before) {
             return None;
@@ -43,7 +62,9 @@ impl WriteTransition {
         }
 
         let mut prototypes = ArrayVec::new();
-        Self::capture_prototypes(before, key, &mut prototypes)?;
+        if check_prototypes {
+            Self::capture_prototypes(before, key, &mut prototypes)?;
+        }
         Some(Self {
             before: before.into(),
             after: after.into(),

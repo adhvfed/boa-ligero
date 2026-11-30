@@ -20,23 +20,30 @@ impl DefineOwnPropertyByName {
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into());
         let value = context.vm.get_register(value.into());
-        let name: PropertyKey = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into())
-            .into();
+        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
         if let Some(target) = object.as_object_borrowed()
             && target.uses_ordinary_named_writes()
             && let Ok(mut target) = target.try_borrow_mut()
-            && target.extensible
-            && target
-                .properties_mut()
-                .try_insert_default_named(&name, value)
         {
-            return Ok(());
+            if ic.define_data(&mut target, value) {
+                return Ok(());
+            }
+            if target.extensible {
+                let name: PropertyKey = ic.name.clone().into();
+                let before = target.shape().is_shared().then(|| target.shape().clone());
+                if target
+                    .properties_mut()
+                    .try_insert_default_named(&name, value)
+                {
+                    if let Some(before) = before {
+                        ic.cache_definition(&name, &before, &target);
+                    }
+                    return Ok(());
+                }
+            }
         }
 
+        let name: PropertyKey = ic.name.clone().into();
         let object = object.clone();
         let value = value.clone();
         let object = object.to_object(context)?;

@@ -425,6 +425,39 @@ impl InlineCache {
         }
     }
 
+    /// Append a data property with the default attributes when the receiver
+    /// has the layout that this site added the property to last time. The
+    /// caller must have checked that the receiver uses ordinary definitions.
+    #[inline]
+    pub(crate) fn define_data(&self, object: &mut ErasedObject, value: &JsValue) -> bool {
+        let Some(shape) = self
+            .transition
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.destination(object))
+        else {
+            return false;
+        };
+
+        let properties = object.properties_mut();
+        properties.storage.push(value.clone());
+        properties.shape = shape;
+        true
+    }
+
+    /// Remember the layout change of a definition at this site. `before` is
+    /// the layout of `object` before the property was appended.
+    pub(crate) fn cache_definition(
+        &self,
+        key: &PropertyKey,
+        before: &Shape,
+        object: &ErasedObject,
+    ) {
+        if let Some(transition) = WriteTransition::new_definition(key, before, object) {
+            *self.transition.borrow_mut() = Some(Box::new(transition));
+        }
+    }
+
     /// Load a cached property from its own or inherited storage slot.
     #[inline(always)]
     #[allow(
