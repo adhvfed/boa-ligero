@@ -366,6 +366,7 @@ dependencies = [
  "boa_string",
  "hashbrown 0.17.1",
  "indexmap",
+ "libc",
  "num-bigint 0.5.1",
  "rustc-hash 2.1.3",
  "serde",

@@ -21,22 +21,68 @@ pub const SEGMENT_SIZE: usize = 8 * 1024 * 1024;
 /// recurses over a whole subtree of a syntax tree without calling
 /// [`maybe_grow`] at each level, such as the `Drop` code that Rust generates.
 ///
-/// The parser rejects trees that are taller than the size that this much
-/// stack fits. The stack that such code needs for the tallest tree is about
-/// 400 bytes for each level of height.
-pub const DEEP_RED_ZONE: usize = 4 * 1024 * 1024;
+/// The parser rejects trees that are taller than 10,000 nodes. Dropping such a tree used at
+/// most 1.9 MiB of stack in a build without optimizations, so this is more than three times
+/// the stack that it needs.
+pub const DEEP_RED_ZONE: usize = 6 * 1024 * 1024;
 
 /// The size of a new native stack segment for [`maybe_grow_deep`].
 pub const DEEP_SEGMENT_SIZE: usize = 16 * 1024 * 1024;
 
+/// Stack at the low end of the native stack that is not counted as free, for the guard page and
+/// for the stack that the system maps when it is first used.
+const GUARD: usize = 64 * 1024;
+
 thread_local! {
-    /// The addresses `(low, high)` of the native stack segment that the thread is on, as far
-    /// as the thread knows. Inside this range, `low` is the lowest address that the segment
-    /// can use. `(0, 0)` means that the thread has not measured its stack yet.
+    /// The addresses `(low, high)` of the native stack that the thread started with. `(0, 0)`
+    /// means that they are not known.
     ///
     /// Asking the system how much stack remains costs much more than reading this cell, and
-    /// the passes over a tree ask once for each node.
-    static SEGMENT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// the passes over a tree ask once for each node. Only the stack of the thread is cached.
+    /// The segments that [`stacker`] makes live at other addresses, and a stale range for a
+    /// segment that was freed could count as free stack, so code that runs on a segment
+    /// always asks [`stacker`].
+    static NATIVE_STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+
+    /// Whether [`NATIVE_STACK`] was looked up.
+    static LOOKED_UP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The addresses `(low, high)` of the stack of the current thread, if the system tells them.
+fn lookup_native_stack() -> Option<(usize, usize)> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: These functions only read the properties of the calling thread.
+        let (top, size) = unsafe {
+            let thread = libc::pthread_self();
+            (
+                libc::pthread_get_stackaddr_np(thread) as usize,
+                libc::pthread_get_stacksize_np(thread),
+            )
+        };
+        (top > size).then(|| (top - size, top))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: The attribute is initialized by `pthread_getattr_np` before it is read and
+        // destroyed after, and the functions only read the properties of the calling thread.
+        unsafe {
+            let mut attributes: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attributes) != 0 {
+                return None;
+            }
+            let mut base: *mut libc::c_void = std::ptr::null_mut();
+            let mut size: libc::size_t = 0;
+            let result =
+                libc::pthread_attr_getstack(&raw const attributes, &raw mut base, &raw mut size);
+            libc::pthread_attr_destroy(&raw mut attributes);
+            (result == 0 && !base.is_null()).then(|| (base as usize, base as usize + size))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// An address on the native stack of the caller.
@@ -67,49 +113,25 @@ pub fn maybe_grow_deep<R>(f: impl FnOnce() -> R) -> R {
 #[allow(clippy::inline_always)]
 fn maybe_grow_with<R>(red_zone: usize, segment_size: usize, f: impl FnOnce() -> R) -> R {
     let address = stack_address();
-    let (low, high) = SEGMENT.with(Cell::get);
+    let (low, high) = NATIVE_STACK.with(Cell::get);
+    // The stack of the thread has its lowest address at `low`, so the stack that remains is
+    // the distance to it.
     if low < address && address <= high && address - low >= red_zone {
         f()
     } else {
-        measure_or_grow(red_zone, segment_size, f)
-    }
-}
-
-/// Puts back the segment that the thread was on, also when the code unwinds.
-struct Restore((usize, usize));
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        SEGMENT.with(|segment| segment.set(self.0));
+        grow_or_look_up(red_zone, segment_size, f)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn measure_or_grow<R>(red_zone: usize, segment_size: usize, f: impl FnOnce() -> R) -> R {
-    let address = stack_address();
-    match stacker::remaining_stack() {
-        Some(remaining) if remaining >= red_zone => {
-            let low = address - remaining;
-            SEGMENT.with(|segment| {
-                let (known_low, known_high) = segment.get();
-                segment.set(if known_low == low {
-                    (low, known_high.max(address))
-                } else {
-                    (low, address)
-                });
-            });
-            f()
-        }
-        _ => {
-            let _restore = Restore(SEGMENT.with(Cell::get));
-            stacker::grow(segment_size, || {
-                let address = stack_address();
-                let segment = stacker::remaining_stack()
-                    .map_or((0, 0), |remaining| (address - remaining, address));
-                SEGMENT.with(|cell| cell.set(segment));
-                f()
-            })
+fn grow_or_look_up<R>(red_zone: usize, segment_size: usize, f: impl FnOnce() -> R) -> R {
+    if !LOOKED_UP.with(Cell::get) {
+        LOOKED_UP.with(|looked_up| looked_up.set(true));
+        // The range is of the thread, whatever stack this call is on.
+        if let Some((low, high)) = lookup_native_stack() {
+            NATIVE_STACK.with(|native| native.set((low + GUARD, high)));
         }
     }
+    stacker::maybe_grow(red_zone, segment_size, f)
 }

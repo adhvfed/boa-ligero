@@ -29,6 +29,9 @@ indexmap.workspace = true
 strum.workspace = true
 stacker.workspace = true
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
 
