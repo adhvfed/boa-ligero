@@ -417,3 +417,78 @@ Raytrace drops from 3.63 to 2.90 times V8 jitless's count in the JIT
 drops 9.8% in the interpreter (3,025.2M to 2,728.2M) and 3.4% in the JIT.
 In Ligero's metered execution mode (instruction budget + deadline), the
 eight-benchmark geomean drops 14.2% against `1d49c9b89`.
+
+## Object-heavy code at `2709e234f`
+
+The next milestone targets DeltaBlue, Earley-Boyer, Raytrace and Splay. To
+find where their instructions go, a throwaway counter recorded for each
+function when the tier planned it, why it refused it, how often optimized
+code entered and exited it, and when it retired the version. MacOS
+`sample` gave the self time of the Rust helpers. Both ran the JIT for 40
+iterations. The counter is not part of the tree.
+
+| Cause | Evidence | Status |
+|---|---|---|
+| Constructor calls, `new C(...)`, and the `function () { this.initialize.apply(this, arguments); }` wrapper. They never reach the tier as entries, and a `new` inside optimized code leaves through a frame-materializing boundary. | Raytrace: 2.7 million VM frames per context for the wrappers, and about a quarter of the samples in `Initializer::apply`, `native_function_call`, `function_construct`, `install_frame` and the boundary helpers. Earley-Boyer: 10.6 million `new sc_Pair` frames. | Open. The largest item. |
+| Hot functions the tier refuses, or that exit and retire. | Earley-Boyer's `one_way_unify1` (8.1 million frames) holds `instanceof`, a global read-modify-write (`GetNameGlobalAndLocator`) and `new`. `typeof` blocks `sc_isNumber`. The 96-entry function table fills with one-use closures and refused 604,000 calls. | Tried: `instanceof` through a leaf helper, a call from a function to itself, a larger table with eviction. The counts stayed equal or rose (Earley-Boyer +7.5% once more functions were admitted and still left at `new`). Not kept. |
+| A call to a native function (`Math.sqrt`, `Array.prototype.push`) leaves optimized code. Eight exits retire the version. | Raytrace `magnitude`, 259,000 calls per context. DeltaBlue `OrderedCollection` `add` and `remove`, about 140,000. | Open. |
+| A property read served by the second prototype. | DeltaBlue: 2.3 million generic lookups of `output` and `input`, and the optimized `execute` methods left at the load until they retired. | Fixed. |
+| `int32 / int32` always left optimized code. | DeltaBlue's scale and offset constraints. | Fixed. |
+| Each optimized entry copied a 4 KB activation record with `memmove`. | About one in eight instructions in DeltaBlue's profile. | Fixed. |
+| Allocation and collection. | Splay: `malloc` and `free` 24%, collection 13%, drop glue 7% of the samples. | Open, outside `jit/`. |
+| A property addition uses a one-entry transition cache per site. | Splay: 12,500 generic additions of `left` and `right` per context. | Open. |
+
+A larger polymorphic cache is not a remedy. With eight entries instead of
+four, Raytrace and Splay stayed within 0.1% of the old counts.
+
+### Result at `b993804d4`
+
+Millions of instructions per iteration, `--release` builds of `98bd6cfee`
+(the base, with the metered mode) and `b993804d4`. The metered column is the
+interpreter under an instruction budget and a deadline, which Ligero uses.
+
+| benchmark | boa before | boa after | metered before | metered after | JIT before | JIT after | v8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| crypto | 1,755.4 | 1,754.0 | 2,316.7 | 2,313.4 | 849.1 | 848.0 | 47.4 |
+| deltablue | 202.8 | 177.7 | 233.0 | 207.3 | 183.9 | 139.7 | 3.3 |
+| earley-boyer | 2,779.8 | 2,780.9 | 3,319.6 | 3,319.4 | 2,806.9 | 2,802.2 | 59.1 |
+| navier-stokes | 1,512.4 | 1,511.1 | 1,782.0 | 1,781.3 | 54.3 | 54.5 | 42.4 |
+| raytrace | 664.6 | 666.8 | 809.3 | 810.0 | 633.6 | 636.1 | 19.6 |
+| regexp | 490.6 | 489.9 | 525.9 | 523.7 | 472.9 | 472.1 | 110.4 |
+| richards | 111.1 | 111.1 | 130.7 | 130.7 | 24.4 | 24.3 | 3.0 |
+| splay | 60.0 | 59.9 | 66.5 | 65.9 | 59.0 | 58.9 | 1.7 |
+
+Geometric mean against V8's count: interpreter 30.5 to 30.0, metered
+35.9 to 35.3, JIT 14.9 to 14.3. The target is 10. Only DeltaBlue
+moves by more than 1% (interpreter −12.4%, metered −11.0%, JIT −24.1%), and
+no benchmark is more than 0.4% worse in any mode. Four commits made the
+change:
+
+- The inline cache serves a property that the second prototype owns. On the
+  same tree without this commit, DeltaBlue falls from 218.4 to 195.2 in the
+  interpreter, from 248.2 to 224.9 metered and from 200.8 to 151.2 in the JIT
+  (`release-fast` builds). The cache is filled from the uncached read, which
+  finds data properties at any depth. Its entries live in their own list, so a
+  full list does not turn the site megamorphic. A first version added the
+  lookup to `read_data` itself and cost the interpreter up to 1.4% on code
+  that never meets a second prototype.
+- `0 / -N` on int32 values gives `-0`. This is a correctness fix with no
+  performance effect.
+- The tier divides `int32` values (DeltaBlue JIT −2%).
+- The activation record is built in place (DeltaBlue JIT −17% and Raytrace JIT
+  −4% in `release-fast` builds). Whether the compiler copies the record
+  depends on its inlining choices, and the attribute fixes the choice.
+
+### Negative zero
+
+`JsValue::div` and `div_fast` kept an exact int32 quotient even for a zero
+dividend with a negative divisor, so `(0 | 0) / ~4` gave `0` instead of `-0`.
+A sweep of 14 int32 values on each side (3,900 cases, plus loops, literals
+and forwarded calls) was compared with Node through `Object.is`, in the
+interpreter, the baseline tier and the optimizing tier (default, forced and
+off), and in the numeric loop kernels. It found no other wrong result: `*`,
+`%`, unary minus, compound assignment, `**`, `Math.floor`, `ceil`, `round`,
+`trunc`, `abs`, `sign`, `sqrt`, `min`, `max`, `imul`, `clz32`, constant
+expressions, `call`, `apply`, register blocks, short methods and pure
+loops are correct. Test operands must come from `| 0`, `~` or an
+`Int32Array`, because a negative literal can be a double.
