@@ -416,6 +416,7 @@ impl JsObject {
     /// JavaScript or any other code that can reach the object.
     #[must_use]
     #[inline]
+    #[cfg(not(feature = "trace"))]
     pub(crate) unsafe fn downcast_ref_unguarded<T: NativeObject>(&self) -> Option<&T> {
         debug_assert!(self.is::<T>());
         // SAFETY: The caller keeps the object from being borrowed mutably.
