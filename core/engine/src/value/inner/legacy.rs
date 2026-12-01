@@ -282,6 +282,18 @@ impl EnumBasedValue {
         }
     }
 
+    /// Returns the string of the value without taking a reference. The caller must not drop
+    /// the result, and it must not outlive the value.
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_string_borrowed(&self) -> Option<ManuallyDrop<JsString>> {
+        match self {
+            // SAFETY: The copy is never dropped, so the reference count stays the same.
+            Self::String(value) => Some(ManuallyDrop::new(unsafe { std::ptr::read(value) })),
+            _ => None,
+        }
+    }
+
     /// Returns the value as a boxed `[JsString]`.
     #[must_use]
     #[inline]

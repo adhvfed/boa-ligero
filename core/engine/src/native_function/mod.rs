@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod continuation;
+pub(crate) mod leaf;
 
 pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
 
@@ -134,7 +135,8 @@ pub struct NativeFunction {
 
 #[derive(Clone)]
 enum Inner {
-    PointerFn(NativeFunctionPointer),
+    /// A function pointer, and the leaf of the built-in if it has one.
+    PointerFn(NativeFunctionPointer, Option<leaf::LeafFunction>),
     Closure(Gc<dyn TraceableClosure>),
 }
 
@@ -159,7 +161,7 @@ impl NativeFunction {
     #[inline]
     pub fn from_fn_ptr(function: NativeFunctionPointer) -> Self {
         Self {
-            inner: Inner::PointerFn(function),
+            inner: Inner::PointerFn(function, leaf::leaf_for(function)),
         }
     }
 
@@ -301,7 +303,7 @@ impl NativeFunction {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         match self.inner {
-            Inner::PointerFn(f) => f(this, args, context),
+            Inner::PointerFn(f, _) => f(this, args, context),
             Inner::Closure(ref c) => c.call(this, args, context),
         }
     }
@@ -314,6 +316,15 @@ impl NativeFunction {
         FunctionObjectBuilder::new(realm, self).build()
     }
 
+    /// The leaf of this function, if its built-in has one.
+    #[inline]
+    pub(crate) fn leaf(&self) -> Option<leaf::LeafFunction> {
+        match self.inner {
+            Inner::PointerFn(_, leaf) => leaf,
+            Inner::Closure(_) => None,
+        }
+    }
+
     /// Whether this native function stores exactly `function` as its pointer
     /// implementation.
     ///
@@ -323,10 +334,56 @@ impl NativeFunction {
     #[inline]
     pub(crate) fn is_pointer(&self, function: NativeFunctionPointer) -> bool {
         match self.inner {
-            Inner::PointerFn(candidate) => std::ptr::fn_addr_eq(candidate, function),
+            Inner::PointerFn(candidate, _) => std::ptr::fn_addr_eq(candidate, function),
             Inner::Closure(_) => false,
         }
     }
+}
+
+/// The leaf of a native function object, if it has one and is called as a function.
+#[inline]
+pub(crate) fn leaf_of(native: &NativeFunctionObject) -> Option<leaf::LeafFunction> {
+    if native.constructor.is_none() {
+        native.f.leaf()
+    } else {
+        None
+    }
+}
+
+/// Complete a call to a built-in with its leaf, if the leaf accepts the arguments. A leaf runs
+/// on the arguments where they are on the stack, and the call replaces them with the result.
+/// Returns `false` when the call is still to run, with the stack unchanged.
+#[inline]
+pub(crate) fn run_leaf(
+    leaf: leaf::LeafFunction,
+    argument_count: usize,
+    context: &mut Context,
+) -> bool {
+    #[cfg(test)]
+    if context.vm.leaves_disabled {
+        return false;
+    }
+    // The same limits as for a call that runs the built-in.
+    if context.check_runtime_limits().is_err() {
+        return false;
+    }
+    let stack = &context.vm.stack;
+    let Some(result) = leaf(
+        stack.calling_convention_get_this(argument_count),
+        stack.calling_convention_get_arguments(argument_count),
+        context,
+    ) else {
+        return false;
+    };
+    context
+        .vm
+        .stack
+        .calling_convention_complete_fast_call(argument_count, result);
+    #[cfg(test)]
+    {
+        context.vm.native_builtin_fast_calls += 1;
+    }
+    true
 }
 
 /// Call this object.

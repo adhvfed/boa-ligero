@@ -33,6 +33,7 @@ use std::{
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
+mod leaves;
 mod string_iterator;
 pub(crate) use string_iterator::StringIterator;
 

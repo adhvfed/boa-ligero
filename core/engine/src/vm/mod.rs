@@ -273,6 +273,10 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) native_builtin_fast_calls: u64,
 
+    /// Makes calls skip the leaf functions of built-ins, so that a test can compare them.
+    #[cfg(test)]
+    pub(crate) leaves_disabled: bool,
+
     #[cfg(test)]
     pub(crate) emotion_hash_fast_calls: u64,
 }
@@ -579,6 +583,12 @@ impl Stack {
             .expect("invalid calling convention this index")
     }
 
+    /// Get the arguments of a pending call without consuming its stack record.
+    #[track_caller]
+    pub(crate) fn calling_convention_get_arguments(&self, argument_count: usize) -> &[JsValue] {
+        &self.stack[self.stack.len() - argument_count..]
+    }
+
     /// Get one argument for a pending call without consuming its stack record.
     #[track_caller]
     pub(crate) fn calling_convention_get_argument(
@@ -863,6 +873,8 @@ impl Vm {
             pure_numeric_loop_cache_hits: 0,
             #[cfg(test)]
             native_builtin_fast_calls: 0,
+            #[cfg(test)]
+            leaves_disabled: false,
             #[cfg(test)]
             emotion_hash_fast_calls: 0,
         }

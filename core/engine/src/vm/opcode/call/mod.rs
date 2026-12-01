@@ -7,7 +7,7 @@ use super::{IndexOperand, Opcode, RegisterOperand};
 use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
     builtins::{
-        Math, Number, Promise, String,
+        Number, Promise, String,
         function::{OrdinaryFunction, prepare_function_call},
         promise::PromiseCapability,
         regexp::RegExp,
@@ -15,7 +15,7 @@ use crate::{
     error::JsNativeError,
     job::NativeAsyncJob,
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
+    native_function::{NativeFunctionObject, NativeFunctionPointer, leaf_of, run_leaf},
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
     vm::{ResultPlace, opcode::Operation},
 };
@@ -572,25 +572,32 @@ impl Call {
             )?;
             return Ok(false);
         }
-        let object = JsObject::clone(&object);
+        Self::call_other(&object, argument_count, context)
+    }
 
-        // Emotion's generated-style hash and many other production bundles
-        // call these two side-effect-free built-ins in tight loops. Going
-        // through the generic native-function path clones the function
-        // object, allocates an argument Vec, swaps realms, and maintains a
-        // native shadow frame for every code unit or integer multiply. When
-        // the resolved function still is the realm's original pointer and the
-        // operands already have the exact primitive types required by the
-        // algorithms, complete the call directly on the VM stack. Any
-        // monkey-patch, coercion, missing argument, or exceptional input falls
-        // through unchanged.
+    /// Call a function that is not interpreted, mostly a built-in. The interpreter loop does not
+    /// need this code inline.
+    #[inline(never)]
+    fn call_other(
+        object: &JsObject,
+        argument_count: usize,
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
+        // `Math.imul`, completes here without a native call. The leaf runs after the borrow of
+        // the function object ends, because it can borrow any object, this one among them.
         let native = object.downcast_ref::<NativeFunctionObject>();
-        let is_char_code_at = native
-            .as_ref()
-            .is_some_and(|native| native.f.is_pointer(String::char_code_at));
-        let is_imul = native
-            .as_ref()
-            .is_some_and(|native| native.f.is_pointer(Math::imul));
+        if let Some(leaf) = native.as_ref().and_then(|native| leaf_of(native)) {
+            drop(native);
+            if run_leaf(leaf, argument_count, context) {
+                return Ok(true);
+            }
+        } else {
+            drop(native);
+        }
+        let object = JsObject::clone(object);
+
+        let native = object.downcast_ref::<NativeFunctionObject>();
         let is_realm_builtin = |function| {
             native.as_ref().is_some_and(|native| {
                 native.f.is_pointer(function)
@@ -607,58 +614,6 @@ impl Call {
         }
 
         if is_string_replace && Self::try_literal_regexp_replace(argument_count, context) {
-            return Ok(true);
-        }
-
-        if is_char_code_at
-            && argument_count >= 1
-            && let Some(string) = context
-                .vm
-                .stack
-                .calling_convention_get_this(argument_count)
-                .as_string()
-            && let Some(index) = context
-                .vm
-                .stack
-                .calling_convention_get_argument(argument_count, 0)
-                .and_then(JsValue::as_i32)
-            && index >= 0
-            && let Some(code_unit) = string.code_unit_at(index as usize)
-        {
-            context
-                .vm
-                .stack
-                .calling_convention_complete_fast_call(argument_count, JsValue::from(code_unit));
-            #[cfg(test)]
-            {
-                context.vm.native_builtin_fast_calls =
-                    context.vm.native_builtin_fast_calls.saturating_add(1);
-            }
-            return Ok(true);
-        }
-
-        if is_imul
-            && argument_count >= 2
-            && let Some(left) = context
-                .vm
-                .stack
-                .calling_convention_get_argument(argument_count, 0)
-                .and_then(JsValue::as_i32)
-            && let Some(right) = context
-                .vm
-                .stack
-                .calling_convention_get_argument(argument_count, 1)
-                .and_then(JsValue::as_i32)
-        {
-            context.vm.stack.calling_convention_complete_fast_call(
-                argument_count,
-                JsValue::from(left.wrapping_mul(right)),
-            );
-            #[cfg(test)]
-            {
-                context.vm.native_builtin_fast_calls =
-                    context.vm.native_builtin_fast_calls.saturating_add(1);
-            }
             return Ok(true);
         }
 

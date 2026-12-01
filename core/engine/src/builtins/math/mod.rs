@@ -19,6 +19,7 @@ use crate::{
 
 use super::{BuiltInBuilder, IntrinsicObject};
 
+mod leaves;
 #[cfg(test)]
 mod tests;
 
