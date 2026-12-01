@@ -843,6 +843,11 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
     "#;
     let run = |enabled| {
         let mut context = context(enabled, 1, 1);
+        // The counts below are those of the boxed baseline. A forced
+        // optimizing tier runs `update` itself and serves the layouts.
+        if let Some(backend) = context.jit_backend.as_mut() {
+            backend.optimizing = None;
+        }
         context
             .register_global_callable(
                 js_string!("collect"),
