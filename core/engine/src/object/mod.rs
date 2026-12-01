@@ -46,7 +46,9 @@ pub(crate) use builtins::*;
 
 pub use datatypes::JsData;
 pub use jsobject::*;
-pub use legacy_platform_object::{IndexedGetter, IndexedLength, LegacyPlatformObjectType};
+pub use legacy_platform_object::{
+    IndexedGetter, IndexedLength, IndexedSetter, LegacyPlatformObjectType,
+};
 pub(crate) use storage::ObjectStorage;
 pub use weak::WeakJsObject;
 

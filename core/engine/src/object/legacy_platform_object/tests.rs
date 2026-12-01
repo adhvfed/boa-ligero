@@ -10,6 +10,8 @@ use crate::{
 };
 
 thread_local! {
+    /// How often the indexed setter ran.
+    static SET_CALLS: Cell<usize> = const { Cell::new(0) };
     /// How often a lookup of an own property fell back to the ordinary operation.
     pub(super) static ORDINARY_LOOKUPS: Cell<usize> = const { Cell::new(0) };
     /// How often the indexed getter ran.
@@ -21,11 +23,12 @@ thread_local! {
 struct Items {
     #[unsafe_ignore_trace]
     items: Vec<i32>,
+    writable: bool,
 }
 
 impl JsData for Items {
     fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType> {
-        Some(&ITEMS)
+        Some(if self.writable { &CELLS } else { &ITEMS })
     }
 }
 
@@ -35,8 +38,18 @@ struct Reentrant;
 
 impl JsData for Reentrant {
     fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType> {
-        static REENTRANT: LegacyPlatformObjectType =
-            LegacyPlatformObjectType::new().indexed(reentrant_item, |_, _| Ok(1));
+        static REENTRANT: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+            .indexed(reentrant_item, |_, _| Ok(1))
+            .indexed_setter(|this, _, _, context| {
+                let function = context
+                    .global_object()
+                    .get(js_string!("reenterSet"), context)?;
+                function
+                    .as_callable()
+                    .expect("a function")
+                    .call(&this.clone().into(), &[], context)
+                    .map(drop)
+            });
         Some(&REENTRANT)
     }
 }
@@ -65,6 +78,33 @@ fn length(this: &JsObject, _: &mut Context) -> JsResult<u32> {
 
 static ITEMS: LegacyPlatformObjectType = LegacyPlatformObjectType::new().indexed(item, length);
 
+/// Like [`ITEMS`], and a script can write the items.
+static CELLS: LegacyPlatformObjectType = ITEMS.indexed_setter(set_item);
+
+/// Stores a number. A missing item before `index` becomes 0. Then the function calls the script
+/// function `onset(index, value)` if there is one, like an operation with `[CEReactions]` does.
+fn set_item(this: &JsObject, index: u32, value: &JsValue, context: &mut Context) -> JsResult<()> {
+    SET_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let number = value.to_i32(context)?;
+    {
+        let mut items = this.downcast_mut::<Items>().expect("an `Items` object");
+        let index = index as usize;
+        if items.items.len() <= index {
+            items.items.resize(index + 1, 0);
+        }
+        items.items[index] = number;
+    }
+    let onset = context.global_object().get(js_string!("onset"), context)?;
+    if let Some(onset) = onset.as_callable() {
+        onset.call(
+            &this.clone().into(),
+            &[index.into(), value.clone()],
+            context,
+        )?;
+    }
+    Ok(())
+}
+
 fn numbers(value: &JsValue, context: &mut Context) -> JsResult<Vec<i32>> {
     let array = value.as_object().expect("an array");
     let len = array.length_of_array_like(context)?;
@@ -78,7 +118,8 @@ fn install(context: &mut Context) {
     let make = NativeFunction::from_fn_ptr(|_, args, context| {
         let prototype = args[0].as_object().expect("a prototype");
         let items = numbers(&args[1], context)?;
-        let list = JsObject::new(context.root_shape(), prototype, Items { items });
+        let writable = args[2].to_boolean();
+        let list = JsObject::new(context.root_shape(), prototype, Items { items, writable });
         Ok(list.upcast().into())
     });
     let set = NativeFunction::from_fn_ptr(|_, args, context| {
@@ -87,6 +128,11 @@ fn install(context: &mut Context) {
         list.downcast_mut::<Items>().expect("an `Items`").items = items;
         Ok(JsValue::undefined())
     });
+    let sets =
+        NativeFunction::from_fn_ptr(|_, _, _| Ok(SET_CALLS.with(|calls| calls.get()).into()));
+    context
+        .register_global_callable(js_string!("__sets"), 0, sets)
+        .unwrap();
     let calls =
         NativeFunction::from_fn_ptr(|_, _, _| Ok(ITEM_CALLS.with(|calls| calls.get()).into()));
     let len = NativeFunction::from_fn_ptr(|_, args, context| {
@@ -106,7 +152,7 @@ fn install(context: &mut Context) {
         .register_global_callable(js_string!("__reentrant"), 1, reentrant)
         .unwrap();
     context
-        .register_global_callable(js_string!("__make"), 2, make)
+        .register_global_callable(js_string!("__make"), 3, make)
         .unwrap();
     context
         .register_global_callable(js_string!("__set"), 2, set)
@@ -126,7 +172,8 @@ fn install(context: &mut Context) {
             });
             proto.item = function (i) { return this[i]; };
             proto[Symbol.iterator] = Array.prototype.values;
-            function makeList() { return __make(proto, Array.prototype.slice.call(arguments)); }
+            function makeList() { return __make(proto, Array.prototype.slice.call(arguments), false); }
+            function makeCells() { return __make(proto, Array.prototype.slice.call(arguments), true); }
             var $ = String;
             function row() { return Array.prototype.map.call(arguments, $).join(); }
             "#,
@@ -445,4 +492,139 @@ fn warm_reads_of_names_skip_the_internal_methods() {
             );
         }
     }
+}
+
+#[test]
+fn indexed_writes_reach_the_setter() {
+    check(
+        r#"
+        var out = [];
+        var cells = makeCells(1, 2, 3);
+        function write(l, i, v) { l[i] = v; return v; }
+        for (var i = 0; i < 300; i++) write(cells, i % 3, i);
+        out.push(row(cells[0], cells[1], cells[2]));
+        write(cells, 5, 50);
+        out.push(row(cells[3], cells[4], cells[5], cells.length));
+        write(cells, '1', '77');
+        write(cells, 2.0, 88);
+        write(cells, 0, 99.7);
+        out.push(row(cells[0], cells[1], cells[2]));
+        out.push(cells.item(5));
+        var d = Object.getOwnPropertyDescriptor(cells, 0);
+        out.push(row(d.value, d.writable, d.enumerable, d.configurable));
+        out.join(';');
+        "#,
+        "297,298,299;0,0,50,6;99,77,88;50;99,true,true,true",
+    );
+}
+
+#[test]
+fn write_sites_that_saw_plain_objects_still_reach_the_setter() {
+    check(
+        r#"
+        var out = [];
+        function write(l, i, v) { l[i] = v; }
+        function readBack(l) { return l[0]; }
+        var plain = Object.create(proto);
+        for (var i = 0; i < 300; i++) { write(plain, 0, i); readBack(plain); }
+        var cells = makeCells(1);
+        var before = __sets();
+        write(cells, 0, 5);
+        out.push(row(readBack(cells), readBack(plain), __sets() - before));
+        for (var i = 0; i < 300; i++) { write(cells, 0, i); write(plain, 0, -i); }
+        out.push(row(readBack(cells), readBack(plain), __sets() - before));
+        out.join(';');
+        "#,
+        "5,299,1;299,-299,301",
+    );
+}
+
+#[test]
+fn define_and_set_with_other_receivers() {
+    check(
+        r#"
+        var out = [];
+        var cells = makeCells(1, 2);
+        function threw(f) { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } }
+        out.push(row(Reflect.defineProperty(cells, 0, { value: 10 }),
+                     Reflect.defineProperty(cells, 4, { value: 40 }),
+                     Reflect.defineProperty(cells, 1, { value: 20, writable: false })));
+        out.push(row(cells[0], cells[1], cells[4], cells.length));
+        out.push(row(Reflect.defineProperty(cells, 0, { get() {} }),
+                     Reflect.defineProperty(cells, 0, { enumerable: true }),
+                     Reflect.defineProperty(cells, 0, {})));
+        out.push(threw(() => Object.defineProperty(cells, 0, { get() {} })));
+        var other = {};
+        out.push(row(Reflect.set(cells, 0, 5, other), other[0], cells[0]));
+        var frozen = Object.freeze({});
+        out.push(row(Reflect.set(cells, 0, 5, frozen), frozen[0]));
+        out.push(row(Reflect.set(cells, 0, 5, 1), Reflect.set(cells, 0, 6, cells), cells[0]));
+        var child = Object.create(cells);
+        child[1] = 'x';
+        out.push(row(child.hasOwnProperty(1), cells[1]));
+        out.push(row(Object.assign(cells, [7, 8, 9]) === cells, cells[0], cells[1], cells[2]));
+        out.push(row(delete cells[0], Reflect.deleteProperty(cells, 99)));
+        out.join(';');
+        "#,
+        "true,true,true;10,20,40,5;false,false,false;TypeError;true,5,10;false,undefined;false,true,6;true,20;true,7,8,9;false,true",
+    );
+}
+
+#[test]
+fn the_setter_can_run_script_that_changes_the_object() {
+    check(
+        r#"
+        var out = [];
+        var cells = makeCells(1, 2, 3);
+        function write(l, i, v) { l[i] = v; }
+        var calls = [];
+        // The value conversion changes the list and the prototype before the item is stored.
+        write(cells, 0, { valueOf() { __set(cells, [9, 9, 9, 9, 9]); Object.setPrototypeOf(cells, null); return 42; } });
+        out.push(row(cells[0], cells[4], cells.length, cells.item));
+        // A callback after the store replaces the prototype and the items.
+        var cells2 = makeCells(1);
+        for (var i = 0; i < 200; i++) write(cells2, 0, i);
+        var proto2 = { length: 'p2', item: 'p2item' };
+        onset = function (index, value) {
+            Object.setPrototypeOf(this, proto2);
+            __set(this, [value + 1000]);
+            calls.push(index);
+        };
+        write(cells2, 0, 5);
+        out.push(row(cells2[0], cells2.length, cells2.item, calls.join('/')));
+        write(cells2, 3, 6);
+        out.push(row(cells2[0], cells2[3], calls.join('/')));
+        // The callback throws: the exception reaches the writer, and the item is stored.
+        onset = function () { throw new RangeError('from the callback'); };
+        var err;
+        try { write(cells2, 1, 77); } catch (e) { err = e.message; }
+        out.push(row(err, cells2[1]));
+        // The value conversion throws before anything is stored.
+        onset = undefined;
+        try { write(cells2, 1, { valueOf() { throw new TypeError('conv'); } }); } catch (e) { err = e.message; }
+        out.push(row(err, cells2[1]));
+        out.join(';');
+        "#,
+        "42,9,undefined,undefined;1005,p2,p2item,0;1006,undefined,0/3;from the callback,77;conv,77",
+    );
+}
+
+#[test]
+fn deep_recursion_through_the_setter_is_a_range_error() {
+    check(
+        r#"
+        var list = __reentrant(proto);
+        function reenterSet() { this[0] = 1; }
+        var result = 'no error';
+        try { list[0] = 1; } catch (e) { result = e.constructor.name; }
+        result;
+        "#,
+        "RangeError",
+    );
+}
+
+#[test]
+#[should_panic(expected = "an indexed setter needs an indexed getter")]
+fn a_setter_without_a_getter_does_not_compile_in_a_static() {
+    let _ = LegacyPlatformObjectType::new().indexed_setter(|_, _, _, _| Ok(()));
 }

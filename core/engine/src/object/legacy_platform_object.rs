@@ -31,17 +31,28 @@ pub type IndexedGetter =
 /// Returns the number of supported indexed properties. The supported indices are `0..length`.
 pub type IndexedLength = fn(this: &JsObject, context: &mut Context) -> JsResult<u32>;
 
+/// Stores `value` as the indexed property `index`, which can be a new one.
+///
+/// The function converts `value` to the IDL type of the property first, and then sets or adds the
+/// item. The conversion can run script that changes the object. The setter can run script too, so
+/// do not hold a borrow of the data of `this` while it runs. After the setter returns, the engine
+/// does not use anything that it knew about the object before.
+pub type IndexedSetter =
+    fn(this: &JsObject, index: u32, value: &JsValue, context: &mut Context) -> JsResult<()>;
+
 /// The functions of a legacy platform object. Empty for every other object.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LegacyHooks {
     pub(crate) indexed_getter: Option<IndexedGetter>,
     pub(crate) indexed_length: Option<IndexedLength>,
+    pub(crate) indexed_setter: Option<IndexedSetter>,
 }
 
 impl LegacyHooks {
     pub(crate) const NONE: Self = Self {
         indexed_getter: None,
         indexed_length: None,
+        indexed_setter: None,
     };
 }
 
@@ -129,6 +140,28 @@ impl LegacyPlatformObjectType {
                 legacy: LegacyHooks {
                     indexed_getter: Some(getter),
                     indexed_length: Some(length),
+                    ..self.methods.legacy
+                },
+                ..self.methods
+            },
+        }
+    }
+
+    /// Lets scripts write the indexed properties, with `setter`.
+    ///
+    /// Web IDL allows a setter only for an interface that has a getter, so this panics, at
+    /// compile time in a `static`, when [`indexed`](Self::indexed) did not come first.
+    #[must_use]
+    pub const fn indexed_setter(self, setter: IndexedSetter) -> Self {
+        assert!(
+            self.methods.legacy.indexed_getter.is_some(),
+            "an indexed setter needs an indexed getter: call `indexed` first"
+        );
+        Self {
+            methods: InternalObjectMethods {
+                legacy: LegacyHooks {
+                    indexed_setter: Some(setter),
+                    ..self.methods.legacy
                 },
                 ..self.methods
             },
@@ -186,7 +219,10 @@ fn legacy_get_own_property(
         && let Some(getter) = hooks.indexed_getter
         && let Some(value) = indexed_value(obj, getter, index.get(), context)?
     {
-        return Ok(Some(indexed_descriptor(value, false)));
+        return Ok(Some(indexed_descriptor(
+            value,
+            hooks.indexed_setter.is_some(),
+        )));
     }
     #[cfg(test)]
     tests::ORDINARY_LOOKUPS.with(|count| count.set(count.get() + 1));
@@ -204,8 +240,15 @@ fn legacy_define_own_property(
 ) -> JsResult<bool> {
     let hooks = obj.vtable().legacy;
     // An object that supports indexed properties never gets an own property with an index.
-    if matches!(key, PropertyKey::Index(_)) && hooks.indexed_getter.is_some() {
-        return Ok(false);
+    if let PropertyKey::Index(index) = key
+        && hooks.indexed_getter.is_some()
+    {
+        let (true, Some(setter)) = (desc.is_data_descriptor(), hooks.indexed_setter) else {
+            return Ok(false);
+        };
+        let value = desc.value().cloned().unwrap_or_default();
+        call_hook(context, |context| setter(obj, index.get(), &value, context))?;
+        return Ok(true);
     }
     ordinary_define_own_property(obj, key, desc, context)
 }
@@ -292,9 +335,18 @@ fn legacy_set(
         return ordinary_set(obj, key, value, receiver, context);
     };
 
+    if let Some(setter) = hooks.indexed_setter
+        && receiver
+            .as_object()
+            .is_some_and(|receiver| JsObject::equals(&receiver, obj))
+    {
+        call_hook(context, |context| setter(obj, index.get(), &value, context))?;
+        return Ok(true);
+    }
+
     // `LegacyPlatformObjectGetOwnProperty(O, P, true)`: an index that the object supports.
     let own = match indexed_value(obj, getter, index.get(), context)? {
-        Some(value) => Some(indexed_descriptor(value, false)),
+        Some(value) => Some(indexed_descriptor(value, hooks.indexed_setter.is_some())),
         None => ordinary_get_own_property(obj, &key, context)?,
     };
     set_with_own_descriptor(obj, key, value, receiver, own, context)
