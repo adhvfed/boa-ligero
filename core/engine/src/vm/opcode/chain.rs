@@ -11,7 +11,8 @@
     missing_docs,
     unsafe_op_in_unsafe_fn,
     dead_code,
-    dangerous_implicit_autorefs
+    dangerous_implicit_autorefs,
+    static_mut_refs
 )]
 
 use std::{ptr, ptr::NonNull};
