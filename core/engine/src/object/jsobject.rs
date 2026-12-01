@@ -927,6 +927,22 @@ impl<T: NativeObject> JsObject<T> {
         self.try_borrow().expect("Object already mutably borrowed")
     }
 
+    /// THROWAWAY: reads the object without taking a borrow.
+    ///
+    /// # Safety
+    /// Nothing may write the object while the reference lives.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_borrow_unguarded(&self) -> Option<&Object<T>> {
+        // SAFETY: the caller upholds the contract above.
+        unsafe { self.inner.object.borrow_unguarded() }
+    }
+
+    /// THROWAWAY: gives up one counted reference without the check of the sweep.
+    #[inline(always)]
+    pub(crate) fn chain_dec(&self) {
+        boa_gc::Finalize::finalize(&self.inner);
+    }
+
     /// Mutably borrows the Object.
     ///
     /// The borrow lasts until the returned `RefMut` exits scope.

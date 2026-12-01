@@ -906,7 +906,7 @@ impl NanBoxedValue {
     pub(crate) unsafe fn chain_release_object(&self) {
         // SAFETY: the caller checked the class. Dropping the handle gives up one reference.
         unsafe {
-            drop(ManuallyDrop::into_inner(self.as_object_unchecked()));
+            self.as_object_unchecked().chain_dec();
         }
     }
 }

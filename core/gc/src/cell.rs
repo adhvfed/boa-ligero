@@ -137,6 +137,19 @@ impl<T: ?Sized> GcRefCell<T> {
         }
     }
 
+    /// THROWAWAY: reads the value if nobody borrows it mutably, and takes no borrow.
+    ///
+    /// # Safety
+    /// Nothing may write the cell, or give out a mutable borrow of it, while the reference lives.
+    #[inline(always)]
+    pub unsafe fn borrow_unguarded(&self) -> Option<&T> {
+        if self.borrow.get().borrowed() == BorrowState::Writing {
+            return None;
+        }
+        // SAFETY: the caller upholds the contract above.
+        Some(unsafe { &*self.cell.get() })
+    }
+
     /// Mutably borrows the wrapped value.
     ///
     /// The borrow lasts until the returned `GcCellRefMut` exits scope.

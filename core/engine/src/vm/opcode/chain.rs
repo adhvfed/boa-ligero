@@ -27,6 +27,9 @@ pub(crate) const CHAIN_LIMIT: u32 = 16;
 /// 0: off. 1: lean handlers with the old signature. 2: chained handlers.
 pub(crate) const MODE: u8 = 2;
 
+/// Whether the cached read skips the borrow flags and the bounds checks.
+pub(crate) const B_UNGUARDED: bool = false;
+
 pub(super) type ChainFn = unsafe fn(
     &mut Context,
     *mut CallFrame,
@@ -269,6 +272,25 @@ unsafe fn fast_get_property_by_name(
         if !object.uses_ordinary_property_reads() {
             return ptr::null();
         }
+        if B_UNGUARDED {
+            // SAFETY: no code runs between the reads and the end of this body, so nothing writes
+            // the object or the cache. The bytecode compiler emits cache indices below the length.
+            let cache = (*frame).code_block.ic.as_ptr().add(rd(ip, 8));
+            let Some(borrowed) = object.chain_borrow_unguarded() else {
+                return ptr::null();
+            };
+            let Some(index) = (*cache).chain_own_index_unguarded(borrowed.shape()) else {
+                return ptr::null();
+            };
+            let Some(slot) = borrowed.properties().storage.get(index) else {
+                return ptr::null();
+            };
+            let Some(value) = copy_value(slot) else {
+                return ptr::null();
+            };
+            put(dst, dst_class, value);
+            return ip.add(12);
+        }
         let cache = (*frame).code_block.ic.get_unchecked(rd(ip, 8));
         let borrowed = object.borrow();
         let Some(index) = cache.chain_own_index(borrowed.shape()) else {
@@ -361,6 +383,7 @@ unsafe fn leave(
 }
 
 /// Runs the opcode with the general handler and leaves the chain.
+#[inline(never)]
 unsafe fn fallback(
     ctx: &mut Context,
     frame: *mut CallFrame,

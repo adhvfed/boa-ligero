@@ -478,6 +478,22 @@ impl InlineCache {
         })
     }
 
+    /// THROWAWAY: like `chain_own_index`, without the borrow of the entries, for the first entry only.
+    ///
+    /// # Safety
+    /// Nothing may write the cache while the result is used.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_own_index_unguarded(&self, shape: &Shape) -> Option<usize> {
+        // SAFETY: the caller upholds the contract above.
+        let entries = unsafe { self.entries.borrow_unguarded()? };
+        let first = entries.first()?;
+        if first.shape.points_to(shape) && first.prototype_shape.is_none() {
+            Some(first.slot.index as usize)
+        } else {
+            None
+        }
+    }
+
     /// THROWAWAY: the storage index of an own property cached for this shape.
     #[inline(always)]
     pub(crate) fn chain_own_index(&self, shape: &Shape) -> Option<usize> {
