@@ -67,3 +67,31 @@ pub(crate) fn run_with_and_without_leaves(script: &str) -> u64 {
     assert_eq!(without.vm.native_builtin_fast_calls, 0);
     with.vm.native_builtin_fast_calls
 }
+
+/// A leaf needs as much room under the call depth limit as the call that it replaces.
+#[test]
+fn leaves_stop_at_the_call_depth_limit() {
+    let completed = run_with_and_without_leaves(
+        r#"
+        const results = [];
+        const list = [];
+        const calls = {
+            sqrt() { return Math.sqrt(4); },
+            push() { return list.push(1); },
+            char() { return "abc".charCodeAt(1); },
+        };
+        for (const name in calls) {
+            let entered = 0, finished = 0;
+            const run = name === "sqrt" ? () => { entered++; Math.sqrt(4); finished++; run(); }
+                : name === "push" ? () => { entered++; list.push(1); finished++; run(); }
+                : () => { entered++; "abc".charCodeAt(1); finished++; run(); };
+            for (let i = 0; i < 3; i++) calls[name]();
+            (function () { try { run(); } catch (e) { results.push(name, e.name); } })();
+            // The deepest frame calls the built-in and gets the error from that call.
+            results.push(entered - finished);
+        }
+        results.join()
+        "#,
+    );
+    assert!(completed > 300, "{completed} calls ran as leaves");
+}

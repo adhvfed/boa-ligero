@@ -1510,3 +1510,35 @@ fn a_read_from_a_primitive_hits_its_cache() {
         crate::TestAction::assert_eq("'a'.charCodeAt(0)", 7),
     ]);
 }
+
+#[test]
+fn static_fields_of_a_class_that_is_not_extensible_throw() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        function make(stop) {
+            return class {
+                static a = stop ? Object.preventExtensions(this) : 1;
+                static b = 2;
+            };
+        }
+        const out = [];
+        // The second definition's site caches its layout change before it has to reject one.
+        for (let i = 0; i < 20; i++) out.push(make(false).b);
+        for (const stop of [true, false, true]) {
+            try { out.push(make(stop).b); } catch (e) { out.push(e.constructor.name); }
+        }
+        // The first field cannot be defined either.
+        try {
+            class First { static { Object.freeze(this); } static x = 1; }
+            out.push("no error");
+        } catch (e) { out.push(e.constructor.name); }
+        out.slice(19).join()
+        "#,
+    ))?;
+    assert_eq!(
+        result,
+        js_string!("2,TypeError,2,TypeError,TypeError").into()
+    );
+    Ok(())
+}

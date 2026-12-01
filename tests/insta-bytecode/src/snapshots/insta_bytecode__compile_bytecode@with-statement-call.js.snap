@@ -8,9 +8,9 @@ Location     Handler      Opcode                            Operands
   000000                    StoreEmptyObject                  dst:r01
   000005                    GetFunction                       index:0, dst:r02
   00000e                    SetHomeObject                     function:r02, home:r01
-  000017                    DefineOwnPropertyByName           object:r01, value:r02, name_index:1
+  000017                    DefineOwnPropertyByName           object:r01, value:r02, ic_index:0
   000024                    PushObjectEnvironment             src:r01
-  000029                    GetNameGlobalAndLocator           dst:r02, binding_index:0, ic_index:0
+  000029                    GetNameGlobalAndLocator           dst:r02, binding_index:0, ic_index:1
   000036                    ThisForObjectEnvironmentName      dst:r03
   00003b                    PushFromRegister                  src:r03
   000040                    PushFromRegister                  src:r02
