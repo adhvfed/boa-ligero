@@ -1219,26 +1219,39 @@ impl Vm {
         };
 
         self.start_frame();
+        // Reserving first lets the frame be built in its place, with no copy.
+        let depth = self.frames.len();
+        if depth == self.frames.capacity() {
+            self.frames.reserve(1);
+        }
         let active_runnable = function
             .script_or_module
             .clone()
             .or_else(|| self.frame().active_runnable.clone());
         let environments = function.environments.clone();
         let env_fp = environments.len() as u32;
-        self.add_frame(CallFrame {
-            pc: slots.pc,
-            fp: slots.fp,
-            rp: slots.rp,
-            argument_count: slots.argument_count,
-            this_offset: slots.this_offset,
-            env_fp,
-            ..CallFrame::new(
-                code.clone(),
-                active_runnable,
-                environments,
-                function.realm().clone(),
-            )
-        });
+        // SAFETY: The capacity covers the new frame, which is initialized
+        // before the length includes it. The current frame pointer follows the
+        // storage, which the reservation can move.
+        unsafe {
+            let slot = self.frames.as_mut_ptr().add(depth);
+            slot.write(CallFrame {
+                pc: slots.pc,
+                fp: slots.fp,
+                rp: slots.rp,
+                argument_count: slots.argument_count,
+                this_offset: slots.this_offset,
+                env_fp,
+                ..CallFrame::new(
+                    code.clone(),
+                    active_runnable,
+                    environments,
+                    function.realm().clone(),
+                )
+            });
+            self.frames.set_len(depth + 1);
+            self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot);
+        }
     }
 
     fn install_frame(&mut self, mut frame: CallFrame) {
@@ -1323,18 +1336,26 @@ impl Vm {
     }
 
     /// Drop the current frame in place after an ordinary return.
+    #[inline]
     fn discard_frame(&mut self) {
-        let caller_depth = self.frames.len() - 1;
-        assert!(caller_depth > 0, "cannot discard the dummy frame");
-        let frame = self.frame_mut();
-        if frame.binding_stack.capacity() != 0 {
-            let mut bindings = std::mem::take(&mut frame.binding_stack);
-            bindings.clear();
-            self.spare_binding_stack = bindings;
+        let depth = self.frames.len();
+        assert!(depth > 1, "cannot discard the dummy frame");
+        // SAFETY: The current frame pointer points to the last of the frames.
+        // The frames are contiguous, and the dummy frame below this one makes
+        // the previous slot a frame. The shorter length keeps the vector from
+        // dropping this frame again.
+        unsafe {
+            let slot = self.current_frame_ptr.as_ptr();
+            let frame = &mut *slot;
+            if frame.binding_stack.capacity() != 0 {
+                let mut bindings = std::mem::take(&mut frame.binding_stack);
+                bindings.clear();
+                self.spare_binding_stack = bindings;
+            }
+            self.frames.set_len(depth - 1);
+            self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot.sub(1));
+            std::ptr::drop_in_place(slot);
         }
-        self.frames.truncate(caller_depth);
-        self.current_frame_ptr =
-            std::ptr::NonNull::from(self.frames.last_mut().expect("caller frame must exist"));
     }
 
     /// Store a call's result and skip the instructions that would collect it.
