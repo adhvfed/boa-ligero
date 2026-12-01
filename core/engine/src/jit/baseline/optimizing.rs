@@ -784,6 +784,9 @@ pub(in crate::jit) struct Tier {
     module: ManuallyDrop<JITModule>,
     functions: FxHashMap<Key, Option<Candidate>>,
     sites: FxHashMap<(u64, u32), Feedback>,
+    /// The built-in function that a call site called when its optimized
+    /// version left. The next version replaces the call.
+    intrinsics: FxHashMap<(u64, u32), (JsValue, graph::Intrinsic)>,
     hot_loops: FxHashSet<u64>,
     work: usize,
     code_bytes: usize,
@@ -825,6 +828,7 @@ impl Tier {
             module: ManuallyDrop::new(module),
             functions: FxHashMap::default(),
             sites: FxHashMap::default(),
+            intrinsics: FxHashMap::default(),
             hot_loops: FxHashSet::default(),
             work: 0,
             code_bytes: 0,
@@ -921,6 +925,20 @@ impl Tier {
     }
 
     fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
+        if let Some(kind) = graph::Intrinsic::of(&exit.callee, exit.arguments) {
+            let site = (exit.code, exit.pc);
+            if self.intrinsics.len() < MAX_SITES && !self.intrinsics.contains_key(&site) {
+                self.intrinsics.insert(site, (exit.callee.clone(), kind));
+                // The caller and the entry both embedded the exit.
+                if let Some(Some(caller)) = self.functions.get(&exit.caller)
+                    && let Some(previous) = &caller.artifact
+                {
+                    previous.refresh_call_targets();
+                }
+                artifact.refresh_call_targets();
+            }
+            return;
+        }
         let key = Key {
             function: exit.callee.jit_bits(),
             arguments: exit.arguments,
