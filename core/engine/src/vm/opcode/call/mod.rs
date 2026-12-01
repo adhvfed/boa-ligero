@@ -471,7 +471,7 @@ impl Call {
                     && context.allows_direct_entry()
                 {
                     // The callee stays in the header of the new frame.
-                    let reuse_arguments = !context.requires_execution_checkpoints();
+                    let reuse_arguments = context.try_charge_argument_prologue(&function.code);
                     context
                         .vm
                         .push_direct_frame(&function, argument_count, reuse_arguments);
@@ -1155,4 +1155,49 @@ impl Operation for ImportCall {
     const NAME: &'static str = "ImportCall";
     const INSTRUCTION: &'static str = "INST - ImportCall";
     const COST: u8 = 15;
+}
+
+#[cfg(all(test, not(feature = "trace"), not(feature = "arith-instrument")))]
+mod tests {
+    use crate::{Context, JsValue, Source};
+
+    /// Functions with a loop do not run as short methods, so a call to one enters a frame.
+    const FUNCTIONS: &str = r#"
+        function one(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return t; }
+        function two(a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a - (b | 0); } return t; }
+        function three(a, b, c) { var t = 0; for (var i = 0; i < 2; i++) { t += a + b + c; } return t; }
+        function drive(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                s += one(i) + two(i, 1) + three(i, 2, 3) + two(i) + one(i, 2, 3);
+            }
+            return s;
+        }
+    "#;
+
+    fn interpreter() -> Context {
+        let mut context = Context::default();
+        #[cfg(feature = "jit")]
+        context.disable_jit();
+        context
+    }
+
+    #[test]
+    fn metered_calls_start_after_the_instructions_that_set_up_the_parameters() {
+        let mut context = interpreter();
+        context.eval(Source::from_bytes(FUNCTIONS)).unwrap();
+        context.set_instruction_budget(1_000_000);
+        context.replace_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        let result = context.eval(Source::from_bytes("drive(10)")).unwrap();
+        assert_eq!(result, JsValue::new(530));
+        assert!(context.vm.direct_calls_reusing_arguments > 30);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn calls_that_skip_their_parameter_setup_stop_at_the_canonical_instruction() {
+        super::super::metering_tests::assert_fused_matches_canonical(FUNCTIONS, "drive(4)");
+    }
 }

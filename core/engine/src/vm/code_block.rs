@@ -288,6 +288,11 @@ pub struct CodeBlock {
     /// Zero denotes a function that requires its bytecode prologue.
     pub(crate) argument_prologue_end: u32,
 
+    /// The number of instructions before [`Self::argument_prologue_end`].
+    ///
+    /// A call that skips them charges them, so metered execution stops at the same instruction.
+    pub(crate) argument_prologue_instructions: u32,
+
     pub(crate) register_count: u32,
 
     /// How interpreted calls enter this code.
@@ -412,6 +417,7 @@ impl CodeBlock {
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
             argument_prologue_end: 0,
+            argument_prologue_instructions: 0,
             #[cfg(not(feature = "trace"))]
             call_entry: Cell::new(CallEntry::default()),
             handlers: ThinVec::default(),

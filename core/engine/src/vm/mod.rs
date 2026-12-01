@@ -232,6 +232,8 @@ pub struct Vm {
 
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) short_method_calls: u64,
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) direct_calls_reusing_arguments: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
     pub(crate) boxed_register_hits: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -891,6 +893,8 @@ impl Vm {
             pure_reader_loop_calls_elided: 0,
             #[cfg(all(test, not(feature = "trace")))]
             short_method_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            direct_calls_reusing_arguments: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
             boxed_register_hits: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -1205,6 +1209,10 @@ impl Vm {
         let code = &function.code;
         let argument_count = argument_count as u32;
         let slots = if reuse_arguments && code.argument_prologue_end != 0 {
+            #[cfg(test)]
+            {
+                self.direct_calls_reusing_arguments += 1;
+            }
             self.stack.reuse_arguments(code, argument_count)
         } else {
             self.stack.push_registers(code, argument_count)
@@ -1773,6 +1781,25 @@ impl Context {
         }
         self.prepaid_instructions = 0;
         true
+    }
+
+    /// Whether a call can start after the instructions that move the incoming
+    /// arguments into parameter registers, which the call skips.
+    ///
+    /// Under a budget or deadline, the call charges the skipped instructions. If they do not
+    /// fit before the instruction limit and the next deadline check, the callee runs them.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn try_charge_argument_prologue(&mut self, code: &CodeBlock) -> bool {
+        !self.requires_execution_checkpoints() || self.charge_argument_prologue(code)
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    fn charge_argument_prologue(&mut self, code: &CodeBlock) -> bool {
+        u8::try_from(code.argument_prologue_instructions)
+            .is_ok_and(|count| self.try_charge_fused_instructions(count))
     }
 
     /// Charge the canonical instructions of a callee that ran without a frame.

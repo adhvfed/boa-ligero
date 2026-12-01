@@ -48,7 +48,7 @@ use crate::{
     vm::{
         CallFrame, CodeBlock, CodeBlockFlags, Constant, ElementIC, GeneratorResumeKind,
         GlobalFunctionBinding, Handler, InlineCache,
-        opcode::{Address, BindingOpcode, BytecodeEmitter, RegisterOperand},
+        opcode::{Address, BindingOpcode, BytecodeEmitter, InstructionIterator, RegisterOperand},
         source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
     },
 };
@@ -3286,6 +3286,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             argument_prologue_end: self.argument_prologue_end,
+            argument_prologue_instructions: 0,
             #[cfg(not(feature = "trace"))]
             call_entry: Cell::new(crate::vm::CallEntry::default()),
             mapped_arguments_binding_indices,
@@ -3320,6 +3321,11 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         };
+        if code.argument_prologue_end != 0 {
+            code.argument_prologue_instructions = InstructionIterator::new(&code.bytecode)
+                .take_while(|(pc, ..)| *pc < code.argument_prologue_end as usize)
+                .count() as u32;
+        }
         #[cfg(not(feature = "trace"))]
         code.initialize_apply_forwarding();
         code.initialize_pure_loop_plans();
