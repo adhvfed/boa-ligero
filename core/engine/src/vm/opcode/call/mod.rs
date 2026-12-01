@@ -482,6 +482,7 @@ impl Call {
             // SAFETY: The type was checked above.
             let function = unsafe { object.downcast_ref_unchecked::<OrdinaryFunction>() };
             #[cfg(not(feature = "trace"))]
+            #[allow(clippy::collapsible_if, reason = "the block keeps its shape")]
             if SHORT_METHODS {
                 if let Some(invocation) =
                     super::short_methods::invocation(&function, argument_count, context)
