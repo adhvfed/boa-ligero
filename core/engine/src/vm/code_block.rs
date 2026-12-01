@@ -171,6 +171,12 @@ bitflags! {
         /// first call or construct, see [`compiled_function`].
         const LAZY = 0b10_0000_0000;
 
+        /// The function contains a direct `eval` and is not strict. The `eval`
+        /// can declare variables in the function's environment, and in the
+        /// environments of the closures that it creates, see
+        /// [`DeclarativeEnvironment`](crate::environments::DeclarativeEnvironment).
+        const HAS_SLOPPY_DIRECT_EVAL = 0b100_0000_0000;
+
         /// Trace instruction execution to `stdout`.
         #[cfg(feature = "trace")]
         const TRACEABLE = 0b1000_0000_0000_0000;
@@ -654,6 +660,14 @@ impl CodeBlock {
     /// Returns true if this function requires a function scope.
     pub(crate) fn has_function_scope(&self) -> bool {
         self.flags.get().has_function_scope()
+    }
+
+    /// Returns true if a direct `eval` in this function can declare variables
+    /// in its environment.
+    pub(crate) fn has_sloppy_direct_eval(&self) -> bool {
+        self.flags
+            .get()
+            .contains(CodeBlockFlags::HAS_SLOPPY_DIRECT_EVAL)
     }
 
     /// Return the cached proof for this code's accepted pure function subset.

@@ -962,3 +962,33 @@ fn int32_arithmetic_keeps_negative_zero_and_overflow() {
     );
     assert!(stats.entries > 60 && stats.compiled >= 3, "{stats:?}");
 }
+
+mod eval_scopes {
+    use super::{Context, JitThresholds, Tier};
+    use crate::tests::eval_scopes::{cases, run};
+
+    fn assert_every_case(optimizing: bool) {
+        for (name, program, expected) in cases() {
+            let mut context = Context::builder().jit(true).build().expect("JIT context");
+            context.set_jit_thresholds(JitThresholds {
+                function_entries: 1,
+                loop_backedges: 1,
+            });
+            if optimizing {
+                let backend = context.jit_backend.as_mut().expect("baseline");
+                backend.optimizing = Tier::new(2, false);
+            }
+            assert_eq!(run(&mut context, &program), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn closures_see_variables_that_an_eval_declares_in_the_baseline_tier() {
+        assert_every_case(false);
+    }
+
+    #[test]
+    fn closures_see_variables_that_an_eval_declares_in_the_optimizing_tier() {
+        assert_every_case(true);
+    }
+}

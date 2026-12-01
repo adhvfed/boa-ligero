@@ -160,6 +160,12 @@ impl FunctionCompiler {
             flags |= CodeBlockFlags::HAS_BINDING_IDENTIFIER;
         }
 
+        // A strict `eval` declares its variables in an environment of its own.
+        flags.set(
+            CodeBlockFlags::HAS_SLOPPY_DIRECT_EVAL,
+            contains_direct_eval && !flags.contains(CodeBlockFlags::STRICT),
+        );
+
         if contains_direct_eval || !scopes.function_scope().all_bindings_local() {
             flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
         } else if !self.arrow {
