@@ -1022,6 +1022,7 @@ mod captured_bindings {
         // that optimized code reads differs between the closures.
         let stats = differential(SOURCE, "36120");
         assert!(stats.entries >= 600, "{stats:?}");
+        assert!(stats.captured_loads >= 600, "{stats:?}");
     }
 
     #[test]

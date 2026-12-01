@@ -375,6 +375,8 @@ pub struct OptimizingStats {
     pub polymorphic: u64,
     /// Inherited data loads that reached a native prototype-slot read in profile mode.
     pub inherited_loads: u64,
+    /// Reads of a captured variable from a fixed address in profile mode.
+    pub captured_loads: u64,
     /// Own data loads served by one of several receiver layouts in profile mode.
     pub own_layout_loads: u64,
     /// Method loads selecting an optimized call arm by receiver shape in profile mode.
