@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
-    environments::DeclarativeEnvironment,
+    environments::{DeclarativeEnvironment, EnvironmentStack},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
@@ -213,6 +213,9 @@ struct Function {
     code: Gc<CodeBlock>,
     realm: Realm,
     binding_environment: Option<Gc<DeclarativeEnvironment>>,
+    /// The environments the closure captured. A binding that lives in one of
+    /// them has the same address in every call of the closure.
+    environments: EnvironmentStack,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
 }
@@ -235,6 +238,7 @@ impl Function {
             plan,
             realm: ordinary.realm().clone(),
             binding_environment,
+            environments: ordinary.environments.clone(),
             runnable: ordinary.script_or_module.clone(),
         })
     }

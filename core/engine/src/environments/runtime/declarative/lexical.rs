@@ -15,6 +15,21 @@ impl LexicalEnvironment {
         }
     }
 
+    /// The address of an initialized binding, for optimized code that reads
+    /// the value before anything can resize or replace it.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
+        let bindings = self.bindings.try_borrow().ok()?;
+        bindings
+            .get(index as usize)?
+            .as_ref()
+            .map(std::ptr::from_ref)
+    }
+
     /// Gets the binding value from the environment by it's index.
     ///
     /// # Panics
