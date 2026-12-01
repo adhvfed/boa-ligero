@@ -28,6 +28,7 @@ use super::{
     iterable::if_abrupt_close_iterator,
 };
 
+mod leaves;
 mod map_iterator;
 pub(crate) use map_iterator::MapIterator;
 

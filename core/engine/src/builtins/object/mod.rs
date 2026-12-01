@@ -39,6 +39,7 @@ use boa_macros::js_str;
 use tap::{Conv, Pipe};
 
 pub(crate) mod for_in_iterator;
+mod leaves;
 #[cfg(test)]
 mod tests;
 
