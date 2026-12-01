@@ -884,12 +884,30 @@ extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -
             primitive = JsValue::from_jit_primitive(bits);
             &primitive
         };
-        names.add(
-            TYPE_NAMES
-                .iter()
-                .position(|name| *name == value.type_of())
-                .expect("typeof gives one of the known names"),
-        )
+        let index = if value.is_object() {
+            // Only an object can be callable, or behave as `undefined`. The
+            // three names that an object can have differ in length.
+            match value.type_of().len() {
+                6 => 1,
+                8 => 6,
+                _ => 0,
+            }
+        } else if value.is_number() {
+            3
+        } else if value.is_string() {
+            4
+        } else if value.is_boolean() {
+            2
+        } else if value.is_undefined() {
+            0
+        } else if value.is_null() {
+            1
+        } else if value.is_symbol() {
+            5
+        } else {
+            7
+        };
+        names.add(index)
     }
 }
 
