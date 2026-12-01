@@ -6,7 +6,7 @@ use crate::{
     property::PropertyKey,
     vm::{
         IndexedKind,
-        inline_cache::read_data_through_chain,
+        inline_cache::{read_data_of_primitive, read_data_through_chain},
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -30,6 +30,38 @@ pub(crate) fn try_read_by_name<const LENGTH: bool>(
     ic.read_data(&object.borrow())
 }
 
+/// Load a named data property of a primitive receiver, such as a method of `String.prototype`
+/// read from a string.
+#[inline(never)]
+fn try_read_of_primitive(
+    source: &JsValue,
+    context: &Context,
+    index: IndexOperand,
+) -> Option<JsValue> {
+    let constructors = context.intrinsics().constructors();
+    let prototype = if source.is_string() {
+        constructors.string().prototype_ref()
+    } else if source.is_number() {
+        constructors.number().prototype_ref()
+    } else if source.is_boolean() {
+        constructors.boolean().prototype_ref()
+    } else {
+        return None;
+    };
+    let value = read_data_of_primitive(
+        prototype,
+        &context.vm.frame().code_block().ic[usize::from(index)],
+    );
+    #[cfg(test)]
+    if value.is_some() {
+        context
+            .vm
+            .primitive_reads
+            .set(context.vm.primitive_reads.get() + 1);
+    }
+    value
+}
+
 #[cold]
 fn get_by_name<const LENGTH: bool>(
     (dst, source, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
@@ -39,6 +71,13 @@ fn get_by_name<const LENGTH: bool>(
         context
             .vm
             .set_register(dst.into(), (string.len() as u32).into());
+        return Ok(());
+    }
+
+    if !source.is_object()
+        && let Some(value) = try_read_of_primitive(source, context, index)
+    {
+        context.vm.set_register(dst.into(), value);
         return Ok(());
     }
 

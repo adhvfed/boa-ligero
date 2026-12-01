@@ -118,6 +118,12 @@ impl StandardConstructor {
         self.prototype.clone()
     }
 
+    /// Borrow the prototype of the constructor object, without taking a reference to it.
+    #[inline]
+    pub(crate) fn prototype_ref(&self) -> &JsObject {
+        &self.prototype
+    }
+
     /// Return the constructor object.
     ///
     /// This is the same as `Object`, `Array`, etc.

@@ -1186,3 +1186,153 @@ fn a_full_second_prototype_list_keeps_first_level_caching() -> JsResult<()> {
     assert_eq!(code.ic[0].entries.borrow().len(), 2);
     Ok(())
 }
+
+/// Methods and values that a primitive receiver reads from its prototype. The expected text is
+/// what other engines print for the same script.
+#[test]
+fn reads_from_a_primitive_follow_every_change_of_its_prototypes() {
+    const SCRIPT: &str = r#"(function () {
+  var out = [];
+  function t(name, f) {
+    try { out.push(name + ":" + JSON.stringify(f())); }
+    catch (e) { out.push(name + ":throws " + e.name); }
+  }
+  function read(v) { return v.probe; }
+  function method(v) { return v.charCodeAt; }
+  function readLen(v) { return v.toFixed; }
+  t("method-same", function () { var a = "x"; var r = []; for (var i = 0; i < 4; i++) r.push(method(a) === String.prototype.charCodeAt); return r; });
+  t("replaced", function () {
+    var saved = String.prototype.charCodeAt; var r = [];
+    for (var i = 0; i < 3; i++) r.push("a".charCodeAt(0));
+    String.prototype.charCodeAt = function () { return "new"; };
+    for (var i = 0; i < 3; i++) r.push("a".charCodeAt(0));
+    String.prototype.charCodeAt = saved;
+    r.push("a".charCodeAt(0));
+    return r;
+  });
+  t("deleted", function () {
+    var saved = String.prototype.charCodeAt; var r = [];
+    for (var i = 0; i < 3; i++) r.push(typeof method("a"));
+    delete String.prototype.charCodeAt;
+    for (var i = 0; i < 3; i++) r.push(typeof method("a"));
+    String.prototype.charCodeAt = saved;
+    r.push(typeof method("a"));
+    return r;
+  });
+  t("added", function () {
+    var r = [];
+    for (var i = 0; i < 3; i++) r.push(typeof read("a"));
+    String.prototype.probe = 5;
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    delete String.prototype.probe;
+    r.push(typeof read("a"));
+    return r;
+  });
+  t("object-proto", function () {
+    var r = [];
+    for (var i = 0; i < 3; i++) r.push(typeof read("a"));
+    Object.prototype.probe = "op";
+    for (var i = 0; i < 3; i++) r.push(read("a"), read(1), read(true));
+    delete Object.prototype.probe;
+    r.push(typeof read("a"));
+    return r;
+  });
+  t("getter-sloppy", function () {
+    Object.defineProperty(String.prototype, "probe", { configurable: true, get: function () { return typeof this; } });
+    try { return [read("a"), read("b"), read("a")]; } finally { delete String.prototype.probe; }
+  });
+  t("getter-strict", function () {
+    Object.defineProperty(String.prototype, "probe", { configurable: true, get: function () { "use strict"; return typeof this + ":" + this; } });
+    try { return [read("a"), read("b"), read("a")]; } finally { delete String.prototype.probe; }
+  });
+  t("getter-number-strict", function () {
+    Object.defineProperty(Number.prototype, "probe", { configurable: true, get: function () { "use strict"; return typeof this + ":" + this; } });
+    try { return [read(1), read(2.5), read(1)]; } finally { delete Number.prototype.probe; }
+  });
+  t("value-then-getter", function () {
+    var r = [];
+    String.prototype.probe = 1;
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    delete String.prototype.probe;
+    Object.defineProperty(String.prototype, "probe", { configurable: true, get: function () { return "g"; } });
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    delete String.prototype.probe;
+    return r;
+  });
+  t("proto-changed", function () {
+    var r = [];
+    var saved = Object.getPrototypeOf(String.prototype);
+    Object.prototype.probe = "op";
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    Object.setPrototypeOf(String.prototype, { probe: "other" });
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    Object.setPrototypeOf(String.prototype, null);
+    for (var i = 0; i < 3; i++) r.push(typeof read("a"));
+    Object.setPrototypeOf(String.prototype, saved);
+    delete Object.prototype.probe;
+    return r;
+  });
+  t("proxy-in-chain", function () {
+    var r = [];
+    var saved = Object.getPrototypeOf(String.prototype);
+    for (var i = 0; i < 3; i++) r.push(typeof read("a"));
+    Object.setPrototypeOf(String.prototype, new Proxy({}, { get: function (t, k, rc) { return k === "probe" ? "proxied:" + typeof rc : undefined; } }));
+    for (var i = 0; i < 3; i++) r.push(read("a"));
+    Object.setPrototypeOf(String.prototype, saved);
+    return r;
+  });
+  t("length", function () { function len(v) { return v["length"]; } var r = []; for (var i = 0; i < 3; i++) r.push(len("abc"), len(""), len("😀")); return r; });
+  t("length-by-name", function () { var r = []; for (var i = 0; i < 3; i++) { var { length } = "abcd"; r.push(length); } return r; });
+  t("index-by-name", function () { function at(v) { return v["1"]; } var r = []; for (var i = 0; i < 3; i++) r.push(at("abc"), at("a")); return r; });
+  t("number-methods", function () { var r = []; for (var i = 0; i < 3; i++) r.push((1.5).toFixed(1), (255).toString(16), readLen(2) === Number.prototype.toFixed); return r; });
+  t("boolean", function () { var r = []; for (var i = 0; i < 3; i++) r.push(true.toString(), false.toString()); return r; });
+  t("symbol-bigint", function () { var r = []; for (var i = 0; i < 3; i++) r.push(Symbol("x").toString(), (5n).toString()); return r; });
+  t("undefined-receiver", function () { function m(v) { return v.charCodeAt; } m(undefined); });
+  t("null-receiver", function () { function m(v) { return v.probe; } m(null); });
+  t("many-types-one-site", function () { function m(v) { return typeof v.toString; } var r = []; for (var i = 0; i < 3; i++) r.push(m("a"), m(1), m(true), m({}), m([]), m(1n)); return r; });
+  t("data-property-on-string-proto", function () { String.prototype.k = "v"; try { var r = []; for (var i = 0; i < 3; i++) r.push("a".k, ("b").k); return r; } finally { delete String.prototype.k; } });
+  t("frozen-string-proto", function () { var r = []; Object.freeze(String.prototype); for (var i = 0; i < 3; i++) r.push("a".charCodeAt(0)); return r; });
+  return out.join("\n");
+})()"#;
+    const EXPECTED: &str = r#"method-same:[true,true,true,true]
+replaced:[97,97,97,"new","new","new",97]
+deleted:["function","function","function","undefined","undefined","undefined","function"]
+added:["undefined","undefined","undefined",5,5,5,"undefined"]
+object-proto:["undefined","undefined","undefined","op","op","op","op","op","op","op","op","op","undefined"]
+getter-sloppy:["object","object","object"]
+getter-strict:["string:a","string:b","string:a"]
+getter-number-strict:["number:1","number:2.5","number:1"]
+value-then-getter:[1,1,1,"g","g","g"]
+proto-changed:["op","op","op","other","other","other","undefined","undefined","undefined"]
+proxy-in-chain:["undefined","undefined","undefined","proxied:string","proxied:string","proxied:string"]
+length:[3,0,2,3,0,2,3,0,2]
+length-by-name:[4,4,4]
+index-by-name:["b",null,"b",null,"b",null]
+number-methods:["1.5","ff",true,"1.5","ff",true,"1.5","ff",true]
+boolean:["true","false","true","false","true","false"]
+symbol-bigint:["Symbol(x)","5","Symbol(x)","5","Symbol(x)","5"]
+undefined-receiver:throws TypeError
+null-receiver:throws TypeError
+many-types-one-site:["function","function","function","function","function","function","function","function","function","function","function","function","function","function","function","function","function","function"]
+data-property-on-string-proto:["v","v","v","v","v","v"]
+frozen-string-proto:[97,97,97]"#;
+    crate::run_test_actions([crate::TestAction::assert_eq(SCRIPT, js_string!(EXPECTED))]);
+}
+
+#[test]
+fn a_read_from_a_primitive_hits_its_cache() {
+    // After the first read, a site reads the method from the cache. Replacing the cached
+    // property makes the cache give the new value, and a plain call still reaches the leaf.
+    crate::run_test_actions([
+        crate::TestAction::run(
+            "function m(v) { return v.charCodeAt; }
+             var saved = String.prototype.charCodeAt;
+             for (var i = 0; i < 5; i++) m('a');",
+        ),
+        crate::TestAction::assert_eq("m('a') === saved", true),
+        crate::TestAction::assert_context(|context| context.vm.primitive_reads.get() >= 5),
+        crate::TestAction::run("String.prototype.charCodeAt = function () { return 7; };"),
+        crate::TestAction::assert_eq("m('a')()", 7),
+        crate::TestAction::assert_eq("'a'.charCodeAt(0)", 7),
+    ]);
+}
