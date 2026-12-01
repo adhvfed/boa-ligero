@@ -668,22 +668,21 @@ fn set_with_own_descriptor(
     own: Option<PropertyDescriptor>,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    let own = match own {
-        Some(own) => own,
-        None => {
-            // a. Let parent be ? O.[[GetPrototypeOf]]().
-            // b. If parent is not null, return ? parent.[[Set]](P, V, Receiver).
-            if let Some(parent) = obj.__get_prototype_of__(context)? {
-                return parent.__set__(key, value, receiver, context);
-            }
-            // c. Else, set ownDesc to a writable, enumerable, configurable data property.
-            PropertyDescriptor::builder()
-                .value(JsValue::undefined())
-                .writable(true)
-                .enumerable(true)
-                .configurable(true)
-                .build()
+    let own = if let Some(own) = own {
+        own
+    } else {
+        // a. Let parent be ? O.[[GetPrototypeOf]]().
+        // b. If parent is not null, return ? parent.[[Set]](P, V, Receiver).
+        if let Some(parent) = obj.__get_prototype_of__(context)? {
+            return parent.__set__(key, value, receiver, context);
         }
+        // c. Else, set ownDesc to a writable, enumerable, configurable data property.
+        PropertyDescriptor::builder()
+            .value(JsValue::undefined())
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
     };
 
     if own.is_data_descriptor() {

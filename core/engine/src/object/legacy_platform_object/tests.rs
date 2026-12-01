@@ -1,5 +1,8 @@
 //! Tests of legacy platform objects, run in every execution mode of the engine.
 
+// The functions of a legacy platform object return a `JsResult`, whatever they do.
+#![allow(clippy::unnecessary_wraps)]
+
 use std::cell::Cell;
 
 use boa_gc::{Finalize, Trace};
@@ -130,8 +133,7 @@ fn install(context: &mut Context) {
         list.downcast_mut::<Items>().expect("an `Items`").items = items;
         Ok(JsValue::undefined())
     });
-    let sets =
-        NativeFunction::from_fn_ptr(|_, _, _| Ok(SET_CALLS.with(|calls| calls.get()).into()));
+    let sets = NativeFunction::from_fn_ptr(|_, _, _| Ok(SET_CALLS.with(Cell::get).into()));
     context
         .register_global_callable(js_string!("__sets"), 0, sets)
         .unwrap();
@@ -205,7 +207,11 @@ fn contexts() -> Vec<(&'static str, Context)> {
     install(&mut metered);
     all.push(("metered", metered));
 
-    #[cfg(feature = "jit")]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     for (name, optimizing) in [("baseline", false), ("optimizing", true)] {
         let mut context = Context::builder().jit(true).build().unwrap();
         crate::jit::configure_for_tests(&mut context, optimizing);
@@ -474,7 +480,7 @@ fn warm_reads_of_names_skip_the_internal_methods() {
                 for (var i = 0; i < 20; i++) { own(list); inherited(list); call(list); }
                 "#,
             ))
-            .and_then(|_| Ok(ORDINARY_LOOKUPS.with(Cell::get)));
+            .map(|_| ORDINARY_LOOKUPS.with(Cell::get));
         let warm = result.unwrap_or_else(|error| panic!("{mode}: {error}"));
         context
             .eval(Source::from_bytes(
@@ -486,7 +492,11 @@ fn warm_reads_of_names_skip_the_internal_methods() {
             after, warm,
             "{mode}: warm reads called the ordinary operation"
         );
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
         if let Some(stats) = context.jit_stats() {
             assert!(stats.native_entries > 0, "{mode}: no native code ran");
             assert!(

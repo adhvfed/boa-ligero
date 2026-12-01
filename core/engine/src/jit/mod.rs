@@ -11016,7 +11016,7 @@ mod tests {
 }
 
 /// Makes `context` compile every function and loop at once, with the optimizing tier on or off.
-#[cfg(test)]
+#[cfg(all(test, target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 pub(crate) fn configure_for_tests(context: &mut Context, optimizing: bool) {
     if let Some(backend) = &mut context.jit_backend {
         backend.optimizing = if optimizing {
