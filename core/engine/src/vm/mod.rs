@@ -420,24 +420,51 @@ impl Stack {
     }
 
     /// Turn a call's incoming argument slots into its parameter registers.
+    ///
+    /// The slots `[this, function, argument 0, ...]` become the registers of the callee,
+    /// and `this` and the function move behind them:
+    /// `[undefined, undefined, parameter 0, ..., other registers..., this, function]`.
     #[inline]
     fn reuse_arguments(&mut self, code: &CodeBlock, argument_count: u32) -> FrameSlots {
         let header_size = CallFrame::FUNCTION_PROLOGUE as usize;
-        let start = self.stack.len() - argument_count as usize - header_size;
+        let argument_count = argument_count as usize;
+        let parameter_length = code.parameter_length as usize;
         let register_count = code.register_count as usize;
+        let start = self.stack.len() - argument_count - header_size;
 
         // These calls have no arguments object or rest parameter. The compiler
         // places the parameter registers immediately after the two header slots.
-        self.truncate(start + header_size + code.parameter_length as usize);
-        self.extend_to(start + register_count + header_size);
-        let (registers, header) = self.stack[start..].split_at_mut(register_count);
-        registers[..header_size].swap_with_slice(header);
+        debug_assert!(register_count >= header_size + parameter_length);
+        if argument_count > parameter_length {
+            self.truncate(start + header_size + parameter_length);
+        }
+        let filled = argument_count.min(parameter_length);
+        let end = start + register_count + header_size;
+        self.stack.reserve(end - self.stack.len());
+        // SAFETY: The reservation covers every slot up to `end`. The slots from
+        // `start` to `start + header_size + filled` are initialized, and the fill
+        // below initializes the rest up to `end`. The length covers a slot only
+        // after it holds a value. `header_size + filled <= register_count`, so the
+        // two slots after the registers are not part of the fill.
+        unsafe {
+            let base = self.stack.as_mut_ptr().add(start);
+            let this = base.read();
+            let function = base.add(1).read();
+            for index in header_size + filled..register_count {
+                base.add(index).write(JsValue::undefined());
+            }
+            base.write(JsValue::undefined());
+            base.add(1).write(JsValue::undefined());
+            base.add(register_count).write(this);
+            base.add(register_count + 1).write(function);
+            self.stack.set_len(end);
+        }
 
         FrameSlots {
             pc: code.argument_prologue_end,
             fp: start as u32,
             rp: start as u32,
-            argument_count: argument_count.min(code.parameter_length),
+            argument_count: (argument_count as u32).min(code.parameter_length),
             this_offset: code.register_count,
         }
     }
