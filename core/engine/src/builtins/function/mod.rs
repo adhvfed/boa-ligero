@@ -1117,10 +1117,11 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
     #[cfg(feature = "native-backtrace")]
     {
         let native_source_info = context.native_source_info();
+        let depth = context.vm.frames.len();
         context
             .vm
             .shadow_stack
-            .patch_last_native(native_source_info);
+            .patch_last_native(depth, native_source_info);
     }
 
     #[cfg(feature = "jit")]
@@ -1351,10 +1352,11 @@ fn function_construct(
     #[cfg(feature = "native-backtrace")]
     {
         let native_source_info = context.native_source_info();
+        let depth = context.vm.frames.len();
         context
             .vm
             .shadow_stack
-            .patch_last_native(native_source_info);
+            .patch_last_native(depth, native_source_info);
     }
 
     if frame.code_block().argument_prologue_end != 0

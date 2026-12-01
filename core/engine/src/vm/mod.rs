@@ -1183,7 +1183,7 @@ impl Vm {
             self.stack.push_registers(code, argument_count)
         };
 
-        self.start_frame(code);
+        self.start_frame();
         let active_runnable = function
             .script_or_module
             .clone()
@@ -1213,19 +1213,15 @@ impl Vm {
             let current = self.frame();
             frame.active_runnable.clone_from(&current.active_runnable);
         }
-        self.start_frame(&frame.code_block);
+        self.start_frame();
         self.add_frame(frame);
     }
 
-    /// Record a call to `code` from the current frame.
+    /// Start a call from the current frame.
     #[inline]
-    fn start_frame(&mut self, code: &CodeBlock) {
+    fn start_frame(&mut self) {
         // Each function call starts with an implicit `undefined` return value.
         self.return_value.overwrite(JsValue::undefined());
-
-        let current_pc = self.frame().pc;
-        self.shadow_stack
-            .push_bytecode(current_pc, code.source_info.clone());
     }
 
     /// Make `frame` the current frame.
@@ -1269,7 +1265,6 @@ impl Vm {
         if self.frames.len() <= 1 {
             return None;
         }
-        self.shadow_stack.pop();
         let popped = self.frames.pop();
         // After popping, the previous frame is the new tip. Re-derive
         // `current_frame_ptr` so subsequent `frame()` calls see it.
@@ -1296,7 +1291,6 @@ impl Vm {
     fn discard_frame(&mut self) {
         let caller_depth = self.frames.len() - 1;
         assert!(caller_depth > 0, "cannot discard the dummy frame");
-        self.shadow_stack.pop();
         let frame = self.frame_mut();
         if frame.binding_stack.capacity() != 0 {
             let mut bindings = std::mem::take(&mut frame.binding_stack);
@@ -1887,7 +1881,7 @@ impl Context {
             err.backtrace = Some(
                 self.vm
                     .shadow_stack
-                    .take(self.vm.runtime_limits.backtrace_limit(), self.vm.frame().pc),
+                    .take(&self.vm.frames, self.vm.runtime_limits.backtrace_limit()),
             );
         }
     }
@@ -1926,8 +1920,8 @@ impl Context {
             && let ErrorStack::Position(position) = &mut native.stack.0
         {
             let backtrace = self.vm.shadow_stack.take_and_push(
+                &self.vm.frames,
                 self.vm.runtime_limits.backtrace_limit(),
-                self.vm.frame().pc,
                 position.clone(),
             );
             native.stack.0 = ErrorStack::Backtrace(backtrace);
@@ -2049,9 +2043,8 @@ impl Context {
             .as_ref()
             .is_some_and(|err| err.backtrace.is_none())
         {
-            let pc = self.vm.frames.last().expect("frame must exist").pc;
             let limit = self.vm.runtime_limits.backtrace_limit();
-            let backtrace = self.vm.shadow_stack.take(limit, pc);
+            let backtrace = self.vm.shadow_stack.take(&self.vm.frames, limit);
             self.vm
                 .pending_exception
                 .as_mut()

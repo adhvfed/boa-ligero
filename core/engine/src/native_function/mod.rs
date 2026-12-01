@@ -434,12 +434,12 @@ pub(crate) fn native_function_call(
         .expect("the object should be a native function object")
         .clone();
 
-    let pc = context.vm.frame().pc;
+    let depth = context.vm.frames.len();
     let native_source_info = context.native_source_info();
     context
         .vm
         .shadow_stack
-        .push_native(pc, name, native_source_info);
+        .push_native(depth, name, native_source_info);
 
     let mut realm = realm.unwrap_or_else(|| context.realm().clone());
 
@@ -497,12 +497,12 @@ fn native_function_construct(
         .expect("the object should be a native function object")
         .clone();
 
-    let pc = context.vm.frame().pc;
+    let depth = context.vm.frames.len();
     let native_source_info = context.native_source_info();
     context
         .vm
         .shadow_stack
-        .push_native(pc, name, native_source_info);
+        .push_native(depth, name, native_source_info);
 
     let mut realm = realm.unwrap_or_else(|| context.realm().clone());
 
