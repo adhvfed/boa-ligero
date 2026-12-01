@@ -1415,6 +1415,7 @@ impl Emitter<'_, '_> {
                 .ins()
                 .load(types::I8, MemFlags::trusted(), flag, 0);
             self.check(poisoned, miss);
+            self.event(11);
             self.word(address)
         } else {
             let function = self.word(Rc::as_ptr(function) as usize);
