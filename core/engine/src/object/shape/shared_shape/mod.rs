@@ -4,11 +4,10 @@ pub(crate) mod template;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::hash_map::RandomState, hash::Hash};
+use std::hash::Hash;
 
 use bitflags::bitflags;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
-use indexmap::IndexMap;
 
 use crate::{JsObject, object::JsPrototype, property::PropertyKey};
 
@@ -67,8 +66,8 @@ impl ShapeFlags {
     const fn is_insert_transition_type(self) -> bool {
         self.intersection(Self::TRANSITION_TYPE).bits() == INSERT_PROPERTY_TRANSITION_TYPE
     }
-    const fn is_prototype_transition_type(self) -> bool {
-        self.intersection(Self::TRANSITION_TYPE).bits() == PROTOTYPE_TRANSITION_TYPE
+    const fn is_configure_transition_type(self) -> bool {
+        self.intersection(Self::TRANSITION_TYPE).bits() == CONFIGURE_PROPERTY_TRANSITION_TYPE
     }
 }
 
@@ -129,10 +128,6 @@ impl SharedShape {
     fn property_count(&self) -> u32 {
         self.inner.property_count
     }
-    /// Return the index to the property in the [`PropertyTable`].
-    fn property_index(&self) -> u32 {
-        self.inner.property_count.saturating_sub(1)
-    }
     /// Getter for the transition count field.
     #[must_use]
     pub fn transition_count(&self) -> u16 {
@@ -152,15 +147,6 @@ impl SharedShape {
     #[inline]
     pub(super) fn prototype_ref(&self) -> Option<&JsObject> {
         self.inner.prototype.as_ref()
-    }
-    /// Get the property this [`SharedShape`] refers to.
-    pub(crate) fn property(&self) -> (PropertyKey, Slot) {
-        let inner = self.property_table().inner().borrow();
-        let (key, slot) = inner
-            .keys
-            .get(self.property_index() as usize)
-            .expect("There should be a property");
-        (key.clone(), *slot)
     }
     /// Get the flags of the shape.
     fn flags(&self) -> ShapeFlags {
@@ -325,23 +311,14 @@ impl SharedShape {
             };
         }
 
-        // Rollback before the property has added.
-        let (mut base, prototype, transitions) = self.rollback_before(&key.property_key);
-
-        // Apply prototype transition, if it was found.
-        if let Some(prototype) = prototype {
-            base = base.change_prototype_transition(prototype);
-        }
+        // Rollback to before the property was added.
+        let (mut base, transitions) = self.rollback_before(&key.property_key);
 
         // Apply this property.
         base = base.insert_property_transition(key);
 
-        // Apply previous properties.
-        for (property_key, attributes) in transitions.into_iter().rev() {
-            let transition = TransitionKey {
-                property_key,
-                attributes,
-            };
+        // Apply the properties that were added after it.
+        for transition in transitions {
             base = base.insert_property_transition(transition);
         }
 
@@ -360,100 +337,79 @@ impl SharedShape {
         }
     }
 
-    /// Rollback to shape before the insertion of the [`PropertyKey`] that is provided.
+    /// Rollback to the shape before the insertion of the property with the given key.
     ///
-    /// This returns the shape before the insertion, if it sees a prototype transition it will return the latest one,
-    /// ignoring any others, [`None`] otherwise. It also will return the property transitions ordered from
-    /// latest to oldest that it sees.
+    /// This returns a shape that has the prototype of this shape, and the properties that were
+    /// inserted before `key`. It also returns the transitions that insert the properties that come
+    /// after `key`, in insertion order. Every property has its current attributes.
     ///
-    /// NOTE: In the transitions it does not include the property that we are rolling back.
+    /// For example, with the following chain:
     ///
-    /// NOTE: The prototype transitions if it sees a property insert and then later an attribute change it will condense
-    /// into one property insert transition with the new attribute in the change attribute transition,
-    /// in the same place that the property was inserted initially.
-    //
-    // For example with the following chain:
-    //
-    //        INSERT(x)             INSERT(y)                INSERT(z)
-    // { }  ------------>  { x }  ------------>  { x, y }  ------------>  { x, y, z }
-    //
-    // Then we call rollback on `y`:
-    //
-    //        INSERT(x)             INSERT(y)                INSERT(z)
-    // { }  ------------>  { x }  ------------>  { x, y }  ------------>  { x, y, z }
-    //                       ^
-    //                       \--- base (with array of transitions to be performed: INSERT(z),
-    //                                                 and protortype: None )
-    fn rollback_before(
-        &self,
-        key: &PropertyKey,
-    ) -> (
-        Self,
-        Option<JsPrototype>,
-        IndexMap<PropertyKey, SlotAttributes>,
-    ) {
-        let mut prototype = None;
-        let mut transitions: IndexMap<PropertyKey, SlotAttributes, RandomState> =
-            IndexMap::default();
-
-        let mut current = Some(self);
-        let base = loop {
-            let Some(current_shape) = current else {
-                unreachable!("The chain should have insert transition type!")
-            };
-
-            // We only take the latest prototype change it, if it exists.
-            if current_shape.flags().is_prototype_transition_type() {
-                if prototype.is_none() {
-                    prototype = Some(current_shape.prototype().clone());
-                }
-
-                // Skip when it is a prototype transition.
-                current = current_shape.previous();
-                continue;
-            }
-
-            let (current_property_key, slot) = current_shape.property();
-
-            if current_shape.flags().is_insert_transition_type() && &current_property_key == key {
-                let base = if let Some(base) = current_shape.previous() {
-                    base.clone()
-                } else {
-                    // It's the root, because it doesn't have previous.
-                    current_shape.clone()
-                };
-                break base;
-            }
-
-            // Do not add property that we are trying to delete.
-            // this can happen if a configure was called after inserting it into the shape
-            if &current_property_key != key {
-                // Only take the latest changes to a property. To try to build a smaller tree.
-                transitions
-                    .entry(current_property_key)
-                    .or_insert(slot.attributes);
-            }
-
-            current = current_shape.previous();
+    /// ```text
+    ///        INSERT(x)             INSERT(y)                INSERT(z)                  CONFIGURE(x)
+    /// { }  ------------>  { x }  ------------>  { x, y }  ------------>  { x, y, z }  -------------->  { x, y, z }
+    /// ```
+    ///
+    /// A rollback of `y` finds the shape `{ x }`, applies `CONFIGURE(x)` to it, and returns the
+    /// result with the transition `INSERT(z)`.
+    ///
+    /// The attributes come from the property table. A transition that changed the attributes of a
+    /// property does not store which property it changed.
+    fn rollback_before(&self, key: &PropertyKey) -> (Self, Vec<TransitionKey>) {
+        let transition = |(property_key, slot): &(PropertyKey, Slot)| TransitionKey {
+            property_key: property_key.clone(),
+            attributes: slot.attributes,
         };
 
-        (base, prototype, transitions)
+        // The borrow ends before the transitions below, which can add to this table.
+        let (index, transitions) = {
+            let table = self.property_table().inner().borrow();
+            let (index, _) = table.map.get(key).expect("the property must exist");
+            let index = *index as usize;
+            let after = &table.keys[index + 1..self.property_count() as usize];
+            (index, after.iter().map(transition).collect())
+        };
+
+        // Only an insertion adds to the property count.
+        let mut configured = false;
+        let mut base = self;
+        while base.property_count() as usize > index {
+            configured |= base.flags().is_configure_transition_type();
+            base = base
+                .previous()
+                .expect("the root shape does not have properties");
+        }
+        let mut base = base.clone();
+
+        if base.inner.prototype != self.inner.prototype {
+            base = base.change_prototype_transition(self.prototype());
+        }
+
+        // The attributes of an earlier property can have changed after `key` was inserted.
+        if configured {
+            let changed: Vec<_> = {
+                let table = self.property_table().inner().borrow();
+                let base_table = base.property_table().inner().borrow();
+                table.keys[..index]
+                    .iter()
+                    .zip(&base_table.keys[..index])
+                    .filter(|((_, slot), (_, base_slot))| slot.attributes != base_slot.attributes)
+                    .map(|(property, _)| transition(property))
+                    .collect()
+            };
+            for key in changed {
+                base = base.change_attributes_transition(key).shape;
+            }
+        }
+
+        (base, transitions)
     }
 
     /// Remove a property from [`SharedShape`], returning the new [`SharedShape`].
     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
-        let (mut base, prototype, transitions) = self.rollback_before(key);
+        let (mut base, transitions) = self.rollback_before(key);
 
-        // Apply prototype transition, if it was found.
-        if let Some(prototype) = prototype {
-            base = base.change_prototype_transition(prototype);
-        }
-
-        for (property_key, attributes) in transitions.into_iter().rev() {
-            let transition = TransitionKey {
-                property_key,
-                attributes,
-            };
+        for transition in transitions {
             base = base.insert_property_transition(transition);
         }
 

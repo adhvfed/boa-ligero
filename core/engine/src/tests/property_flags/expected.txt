@@ -1,0 +1,486 @@
+object later 0: a 1 ---, b 2 wec; false false; a 1 ---, b 2 wec
+object middle 0: a 1 ---, c 3 wec; false false; a 1 ---, c 3 wec
+object earlier 0: b 2 ---, c 3 wec
+object last 0: c 3 ---
+object several 0: a 1 ---, b 2 ---, e 5 wec; false; a 1 ---, b 2 ---, e 5 wec
+object then added 0: a 1 ---, b 2 ---
+object prototype 0: a 1 ---, b 2 ---; 1
+object prototype first 0: a 1 ---, b 2 wec; null
+object to accessor 0: a 1 ---, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 0: a 1 ---, b accessor -ec; 7
+object to data 0: a 1 ---, b 8 -ec, c 3 wec; 3
+object accessor flags 0: a accessor ---, b 2 wec; 1 2
+object later 1: a 1 w--, b 2 wec; true false; a 5 w--, b 2 wec
+object middle 1: a 1 w--, c 3 wec; true false; a 5 w--, c 3 wec
+object earlier 1: b 2 w--, c 3 wec
+object last 1: c 3 w--
+object several 1: a 1 w--, b 2 w--, e 5 wec; false; a 1 w--, b 2 w--, e 5 wec
+object then added 1: a 1 w--, b 2 w--
+object prototype 1: a 1 w--, b 2 w--; 1
+object prototype first 1: a 1 w--, b 2 wec; null
+object to accessor 1: a 1 w--, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 1: a 1 w--, b accessor -ec; 7
+object to data 1: a 1 w--, b 8 -ec, c 3 wec; 3
+object accessor flags 1: a accessor ---, b 2 wec; 1 2
+object later 2: a 1 -e-, b 2 wec; false false; a 1 -e-, b 2 wec
+object middle 2: a 1 -e-, c 3 wec; false false; a 1 -e-, c 3 wec
+object earlier 2: b 2 -e-, c 3 wec
+object last 2: c 3 -e-
+object several 2: a 1 -e-, b 2 -e-, e 5 wec; false; a 1 -e-, b 2 -e-, e 5 wec
+object then added 2: a 1 -e-, b 2 -e-
+object prototype 2: a 1 -e-, b 2 -e-; 1
+object prototype first 2: a 1 -e-, b 2 wec; null
+object to accessor 2: a 1 -e-, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 2: a 1 -e-, b accessor -ec; 7
+object to data 2: a 1 -e-, b 8 -ec, c 3 wec; 3
+object accessor flags 2: a accessor -e-, b 2 wec; 1 2
+object later 3: a 1 we-, b 2 wec; true false; a 5 we-, b 2 wec
+object middle 3: a 1 we-, c 3 wec; true false; a 5 we-, c 3 wec
+object earlier 3: b 2 we-, c 3 wec
+object last 3: c 3 we-
+object several 3: a 1 we-, b 2 we-, e 5 wec; false; a 1 we-, b 2 we-, e 5 wec
+object then added 3: a 1 we-, b 2 we-
+object prototype 3: a 1 we-, b 2 we-; 1
+object prototype first 3: a 1 we-, b 2 wec; null
+object to accessor 3: a 1 we-, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 3: a 1 we-, b accessor -ec; 7
+object to data 3: a 1 we-, b 8 -ec, c 3 wec; 3
+object accessor flags 3: a accessor -e-, b 2 wec; 1 2
+object later 4: a 1 --c, b 2 wec; false true; b 2 wec
+object middle 4: a 1 --c, c 3 wec; false true; c 3 wec
+object earlier 4: b 2 --c, c 3 wec
+object last 4: c 3 --c
+object several 4: a 1 --c, b 2 --c, e 5 wec; true; a 1 --c, e 5 wec
+object then added 4: a 1 --c, b 2 --c
+object prototype 4: a 1 --c, b 2 --c; 1
+object prototype first 4: a 1 --c, b 2 wec; null
+object to accessor 4: a 1 --c, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 4: a 1 --c, b accessor -ec; 7
+object to data 4: a 1 --c, b 8 -ec, c 3 wec; 3
+object accessor flags 4: a accessor --c, b 2 wec; 1 2
+object later 5: a 1 w-c, b 2 wec; true true; b 2 wec
+object middle 5: a 1 w-c, c 3 wec; true true; c 3 wec
+object earlier 5: b 2 w-c, c 3 wec
+object last 5: c 3 w-c
+object several 5: a 1 w-c, b 2 w-c, e 5 wec; true; a 1 w-c, e 5 wec
+object then added 5: a 1 w-c, b 2 w-c
+object prototype 5: a 1 w-c, b 2 w-c; 1
+object prototype first 5: a 1 w-c, b 2 wec; null
+object to accessor 5: a 1 w-c, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 5: a 1 w-c, b accessor -ec; 7
+object to data 5: a 1 w-c, b 8 -ec, c 3 wec; 3
+object accessor flags 5: a accessor --c, b 2 wec; 1 2
+object later 6: a 1 -ec, b 2 wec; false true; b 2 wec
+object middle 6: a 1 -ec, c 3 wec; false true; c 3 wec
+object earlier 6: b 2 -ec, c 3 wec
+object last 6: c 3 -ec
+object several 6: a 1 -ec, b 2 -ec, e 5 wec; true; a 1 -ec, e 5 wec
+object then added 6: a 1 -ec, b 2 -ec
+object prototype 6: a 1 -ec, b 2 -ec; 1
+object prototype first 6: a 1 -ec, b 2 wec; null
+object to accessor 6: a 1 -ec, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 6: a 1 -ec, b accessor -ec; 7
+object to data 6: a 1 -ec, b 8 -ec, c 3 wec; 3
+object accessor flags 6: a accessor -ec, b 2 wec; 1 2
+object later 7: a 1 wec, b 2 wec; true true; b 2 wec
+object middle 7: a 1 wec, c 3 wec; true true; c 3 wec
+object earlier 7: b 2 wec, c 3 wec
+object last 7: c 3 wec
+object several 7: a 1 wec, b 2 wec, e 5 wec; true; a 1 wec, e 5 wec
+object then added 7: a 1 wec, b 2 wec
+object prototype 7: a 1 wec, b 2 wec; 1
+object prototype first 7: a 1 wec, b 2 wec; null
+object to accessor 7: a 1 wec, b accessor -ec, c 3 wec; 7 3
+object to accessor and delete 7: a 1 wec, b accessor -ec; 7
+object to data 7: a 1 wec, b 8 -ec, c 3 wec; 3
+object accessor flags 7: a accessor -ec, b 2 wec; 1 2
+class later 0: constructor function w-c, a 1 ---, b 2 wec; false false; constructor function w-c, a 1 ---, b 2 wec
+class middle 0: constructor function w-c, a 1 ---, c 3 wec; false false; constructor function w-c, a 1 ---, c 3 wec
+class earlier 0: constructor function w-c, b 2 ---, c 3 wec
+class last 0: constructor function w-c, c 3 ---
+class several 0: constructor function w-c, a 1 ---, b 2 ---, e 5 wec; false; constructor function w-c, a 1 ---, b 2 ---, e 5 wec
+class then added 0: constructor function w-c, a 1 ---, b 2 ---
+class prototype 0: constructor function w-c, a 1 ---, b 2 ---; 1
+class prototype first 0: constructor function w-c, a 1 ---, b 2 wec; null
+class to accessor 0: constructor function w-c, a 1 ---, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 0: constructor function w-c, a 1 ---, b accessor -ec; 7
+class to data 0: constructor function w-c, a 1 ---, b 8 -ec, c 3 wec; 3
+class accessor flags 0: constructor function w-c, a accessor ---, b 2 wec; 1 2
+class later 1: constructor function w-c, a 1 w--, b 2 wec; true false; constructor function w-c, a 5 w--, b 2 wec
+class middle 1: constructor function w-c, a 1 w--, c 3 wec; true false; constructor function w-c, a 5 w--, c 3 wec
+class earlier 1: constructor function w-c, b 2 w--, c 3 wec
+class last 1: constructor function w-c, c 3 w--
+class several 1: constructor function w-c, a 1 w--, b 2 w--, e 5 wec; false; constructor function w-c, a 1 w--, b 2 w--, e 5 wec
+class then added 1: constructor function w-c, a 1 w--, b 2 w--
+class prototype 1: constructor function w-c, a 1 w--, b 2 w--; 1
+class prototype first 1: constructor function w-c, a 1 w--, b 2 wec; null
+class to accessor 1: constructor function w-c, a 1 w--, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 1: constructor function w-c, a 1 w--, b accessor -ec; 7
+class to data 1: constructor function w-c, a 1 w--, b 8 -ec, c 3 wec; 3
+class accessor flags 1: constructor function w-c, a accessor ---, b 2 wec; 1 2
+class later 2: constructor function w-c, a 1 -e-, b 2 wec; false false; constructor function w-c, a 1 -e-, b 2 wec
+class middle 2: constructor function w-c, a 1 -e-, c 3 wec; false false; constructor function w-c, a 1 -e-, c 3 wec
+class earlier 2: constructor function w-c, b 2 -e-, c 3 wec
+class last 2: constructor function w-c, c 3 -e-
+class several 2: constructor function w-c, a 1 -e-, b 2 -e-, e 5 wec; false; constructor function w-c, a 1 -e-, b 2 -e-, e 5 wec
+class then added 2: constructor function w-c, a 1 -e-, b 2 -e-
+class prototype 2: constructor function w-c, a 1 -e-, b 2 -e-; 1
+class prototype first 2: constructor function w-c, a 1 -e-, b 2 wec; null
+class to accessor 2: constructor function w-c, a 1 -e-, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 2: constructor function w-c, a 1 -e-, b accessor -ec; 7
+class to data 2: constructor function w-c, a 1 -e-, b 8 -ec, c 3 wec; 3
+class accessor flags 2: constructor function w-c, a accessor -e-, b 2 wec; 1 2
+class later 3: constructor function w-c, a 1 we-, b 2 wec; true false; constructor function w-c, a 5 we-, b 2 wec
+class middle 3: constructor function w-c, a 1 we-, c 3 wec; true false; constructor function w-c, a 5 we-, c 3 wec
+class earlier 3: constructor function w-c, b 2 we-, c 3 wec
+class last 3: constructor function w-c, c 3 we-
+class several 3: constructor function w-c, a 1 we-, b 2 we-, e 5 wec; false; constructor function w-c, a 1 we-, b 2 we-, e 5 wec
+class then added 3: constructor function w-c, a 1 we-, b 2 we-
+class prototype 3: constructor function w-c, a 1 we-, b 2 we-; 1
+class prototype first 3: constructor function w-c, a 1 we-, b 2 wec; null
+class to accessor 3: constructor function w-c, a 1 we-, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 3: constructor function w-c, a 1 we-, b accessor -ec; 7
+class to data 3: constructor function w-c, a 1 we-, b 8 -ec, c 3 wec; 3
+class accessor flags 3: constructor function w-c, a accessor -e-, b 2 wec; 1 2
+class later 4: constructor function w-c, a 1 --c, b 2 wec; false true; constructor function w-c, b 2 wec
+class middle 4: constructor function w-c, a 1 --c, c 3 wec; false true; constructor function w-c, c 3 wec
+class earlier 4: constructor function w-c, b 2 --c, c 3 wec
+class last 4: constructor function w-c, c 3 --c
+class several 4: constructor function w-c, a 1 --c, b 2 --c, e 5 wec; true; constructor function w-c, a 1 --c, e 5 wec
+class then added 4: constructor function w-c, a 1 --c, b 2 --c
+class prototype 4: constructor function w-c, a 1 --c, b 2 --c; 1
+class prototype first 4: constructor function w-c, a 1 --c, b 2 wec; null
+class to accessor 4: constructor function w-c, a 1 --c, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 4: constructor function w-c, a 1 --c, b accessor -ec; 7
+class to data 4: constructor function w-c, a 1 --c, b 8 -ec, c 3 wec; 3
+class accessor flags 4: constructor function w-c, a accessor --c, b 2 wec; 1 2
+class later 5: constructor function w-c, a 1 w-c, b 2 wec; true true; constructor function w-c, b 2 wec
+class middle 5: constructor function w-c, a 1 w-c, c 3 wec; true true; constructor function w-c, c 3 wec
+class earlier 5: constructor function w-c, b 2 w-c, c 3 wec
+class last 5: constructor function w-c, c 3 w-c
+class several 5: constructor function w-c, a 1 w-c, b 2 w-c, e 5 wec; true; constructor function w-c, a 1 w-c, e 5 wec
+class then added 5: constructor function w-c, a 1 w-c, b 2 w-c
+class prototype 5: constructor function w-c, a 1 w-c, b 2 w-c; 1
+class prototype first 5: constructor function w-c, a 1 w-c, b 2 wec; null
+class to accessor 5: constructor function w-c, a 1 w-c, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 5: constructor function w-c, a 1 w-c, b accessor -ec; 7
+class to data 5: constructor function w-c, a 1 w-c, b 8 -ec, c 3 wec; 3
+class accessor flags 5: constructor function w-c, a accessor --c, b 2 wec; 1 2
+class later 6: constructor function w-c, a 1 -ec, b 2 wec; false true; constructor function w-c, b 2 wec
+class middle 6: constructor function w-c, a 1 -ec, c 3 wec; false true; constructor function w-c, c 3 wec
+class earlier 6: constructor function w-c, b 2 -ec, c 3 wec
+class last 6: constructor function w-c, c 3 -ec
+class several 6: constructor function w-c, a 1 -ec, b 2 -ec, e 5 wec; true; constructor function w-c, a 1 -ec, e 5 wec
+class then added 6: constructor function w-c, a 1 -ec, b 2 -ec
+class prototype 6: constructor function w-c, a 1 -ec, b 2 -ec; 1
+class prototype first 6: constructor function w-c, a 1 -ec, b 2 wec; null
+class to accessor 6: constructor function w-c, a 1 -ec, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 6: constructor function w-c, a 1 -ec, b accessor -ec; 7
+class to data 6: constructor function w-c, a 1 -ec, b 8 -ec, c 3 wec; 3
+class accessor flags 6: constructor function w-c, a accessor -ec, b 2 wec; 1 2
+class later 7: constructor function w-c, a 1 wec, b 2 wec; true true; constructor function w-c, b 2 wec
+class middle 7: constructor function w-c, a 1 wec, c 3 wec; true true; constructor function w-c, c 3 wec
+class earlier 7: constructor function w-c, b 2 wec, c 3 wec
+class last 7: constructor function w-c, c 3 wec
+class several 7: constructor function w-c, a 1 wec, b 2 wec, e 5 wec; true; constructor function w-c, a 1 wec, e 5 wec
+class then added 7: constructor function w-c, a 1 wec, b 2 wec
+class prototype 7: constructor function w-c, a 1 wec, b 2 wec; 1
+class prototype first 7: constructor function w-c, a 1 wec, b 2 wec; null
+class to accessor 7: constructor function w-c, a 1 wec, b accessor -ec, c 3 wec; 7 3
+class to accessor and delete 7: constructor function w-c, a 1 wec, b accessor -ec; 7
+class to data 7: constructor function w-c, a 1 wec, b 8 -ec, c 3 wec; 3
+class accessor flags 7: constructor function w-c, a accessor -ec, b 2 wec; 1 2
+function later 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 wec; false false; length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 wec
+function middle 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, c 3 wec; false false; length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, c 3 wec
+function earlier 0: length 0 --c, name f --c, prototype [object Object] w--, b 2 ---, c 3 wec
+function last 0: length 0 --c, name f --c, prototype [object Object] w--, c 3 ---
+function several 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 ---, e 5 wec; false; length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 ---, e 5 wec
+function then added 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 ---
+function prototype 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 ---; 1
+function prototype first 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 2 wec; null
+function to accessor 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b accessor -ec; 7
+function to data 0: length 0 --c, name f --c, prototype [object Object] w--, a 1 ---, b 8 -ec, c 3 wec; 3
+function accessor flags 0: length 0 --c, name f --c, prototype [object Object] w--, a accessor ---, b 2 wec; 1 2
+function later 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 wec; true false; length 0 --c, name f --c, prototype [object Object] w--, a 5 w--, b 2 wec
+function middle 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, c 3 wec; true false; length 0 --c, name f --c, prototype [object Object] w--, a 5 w--, c 3 wec
+function earlier 1: length 0 --c, name f --c, prototype [object Object] w--, b 2 w--, c 3 wec
+function last 1: length 0 --c, name f --c, prototype [object Object] w--, c 3 w--
+function several 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 w--, e 5 wec; false; length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 w--, e 5 wec
+function then added 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 w--
+function prototype 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 w--; 1
+function prototype first 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 2 wec; null
+function to accessor 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b accessor -ec; 7
+function to data 1: length 0 --c, name f --c, prototype [object Object] w--, a 1 w--, b 8 -ec, c 3 wec; 3
+function accessor flags 1: length 0 --c, name f --c, prototype [object Object] w--, a accessor ---, b 2 wec; 1 2
+function later 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 wec; false false; length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 wec
+function middle 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, c 3 wec; false false; length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, c 3 wec
+function earlier 2: length 0 --c, name f --c, prototype [object Object] w--, b 2 -e-, c 3 wec
+function last 2: length 0 --c, name f --c, prototype [object Object] w--, c 3 -e-
+function several 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 -e-, e 5 wec; false; length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 -e-, e 5 wec
+function then added 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 -e-
+function prototype 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 -e-; 1
+function prototype first 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 2 wec; null
+function to accessor 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b accessor -ec; 7
+function to data 2: length 0 --c, name f --c, prototype [object Object] w--, a 1 -e-, b 8 -ec, c 3 wec; 3
+function accessor flags 2: length 0 --c, name f --c, prototype [object Object] w--, a accessor -e-, b 2 wec; 1 2
+function later 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 wec; true false; length 0 --c, name f --c, prototype [object Object] w--, a 5 we-, b 2 wec
+function middle 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, c 3 wec; true false; length 0 --c, name f --c, prototype [object Object] w--, a 5 we-, c 3 wec
+function earlier 3: length 0 --c, name f --c, prototype [object Object] w--, b 2 we-, c 3 wec
+function last 3: length 0 --c, name f --c, prototype [object Object] w--, c 3 we-
+function several 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 we-, e 5 wec; false; length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 we-, e 5 wec
+function then added 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 we-
+function prototype 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 we-; 1
+function prototype first 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 2 wec; null
+function to accessor 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b accessor -ec; 7
+function to data 3: length 0 --c, name f --c, prototype [object Object] w--, a 1 we-, b 8 -ec, c 3 wec; 3
+function accessor flags 3: length 0 --c, name f --c, prototype [object Object] w--, a accessor -e-, b 2 wec; 1 2
+function later 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 2 wec; false true; length 0 --c, name f --c, prototype [object Object] w--, b 2 wec
+function middle 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, c 3 wec; false true; length 0 --c, name f --c, prototype [object Object] w--, c 3 wec
+function earlier 4: length 0 --c, name f --c, prototype [object Object] w--, b 2 --c, c 3 wec
+function last 4: length 0 --c, name f --c, prototype [object Object] w--, c 3 --c
+function several 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 2 --c, e 5 wec; true; length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, e 5 wec
+function then added 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 2 --c
+function prototype 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 2 --c; 1
+function prototype first 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 2 wec; null
+function to accessor 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b accessor -ec; 7
+function to data 4: length 0 --c, name f --c, prototype [object Object] w--, a 1 --c, b 8 -ec, c 3 wec; 3
+function accessor flags 4: length 0 --c, name f --c, prototype [object Object] w--, a accessor --c, b 2 wec; 1 2
+function later 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 2 wec; true true; length 0 --c, name f --c, prototype [object Object] w--, b 2 wec
+function middle 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, c 3 wec; true true; length 0 --c, name f --c, prototype [object Object] w--, c 3 wec
+function earlier 5: length 0 --c, name f --c, prototype [object Object] w--, b 2 w-c, c 3 wec
+function last 5: length 0 --c, name f --c, prototype [object Object] w--, c 3 w-c
+function several 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 2 w-c, e 5 wec; true; length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, e 5 wec
+function then added 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 2 w-c
+function prototype 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 2 w-c; 1
+function prototype first 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 2 wec; null
+function to accessor 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b accessor -ec; 7
+function to data 5: length 0 --c, name f --c, prototype [object Object] w--, a 1 w-c, b 8 -ec, c 3 wec; 3
+function accessor flags 5: length 0 --c, name f --c, prototype [object Object] w--, a accessor --c, b 2 wec; 1 2
+function later 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 2 wec; false true; length 0 --c, name f --c, prototype [object Object] w--, b 2 wec
+function middle 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, c 3 wec; false true; length 0 --c, name f --c, prototype [object Object] w--, c 3 wec
+function earlier 6: length 0 --c, name f --c, prototype [object Object] w--, b 2 -ec, c 3 wec
+function last 6: length 0 --c, name f --c, prototype [object Object] w--, c 3 -ec
+function several 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 2 -ec, e 5 wec; true; length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, e 5 wec
+function then added 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 2 -ec
+function prototype 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 2 -ec; 1
+function prototype first 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 2 wec; null
+function to accessor 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b accessor -ec; 7
+function to data 6: length 0 --c, name f --c, prototype [object Object] w--, a 1 -ec, b 8 -ec, c 3 wec; 3
+function accessor flags 6: length 0 --c, name f --c, prototype [object Object] w--, a accessor -ec, b 2 wec; 1 2
+function later 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 2 wec; true true; length 0 --c, name f --c, prototype [object Object] w--, b 2 wec
+function middle 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, c 3 wec; true true; length 0 --c, name f --c, prototype [object Object] w--, c 3 wec
+function earlier 7: length 0 --c, name f --c, prototype [object Object] w--, b 2 wec, c 3 wec
+function last 7: length 0 --c, name f --c, prototype [object Object] w--, c 3 wec
+function several 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 2 wec, e 5 wec; true; length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, e 5 wec
+function then added 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 2 wec
+function prototype 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 2 wec; 1
+function prototype first 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 2 wec; null
+function to accessor 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b accessor -ec, c 3 wec; 7 3
+function to accessor and delete 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b accessor -ec; 7
+function to data 7: length 0 --c, name f --c, prototype [object Object] w--, a 1 wec, b 8 -ec, c 3 wec; 3
+function accessor flags 7: length 0 --c, name f --c, prototype [object Object] w--, a accessor -ec, b 2 wec; 1 2
+array later 0: 0 9 wec, length 1 w--, a 1 ---, b 2 wec; false false; 0 9 wec, length 1 w--, a 1 ---, b 2 wec
+array middle 0: 0 9 wec, length 1 w--, a 1 ---, c 3 wec; false false; 0 9 wec, length 1 w--, a 1 ---, c 3 wec
+array earlier 0: 0 9 wec, length 1 w--, b 2 ---, c 3 wec
+array last 0: 0 9 wec, length 1 w--, c 3 ---
+array several 0: 0 9 wec, length 1 w--, a 1 ---, b 2 ---, e 5 wec; false; 0 9 wec, length 1 w--, a 1 ---, b 2 ---, e 5 wec
+array then added 0: 0 9 wec, length 1 w--, a 1 ---, b 2 ---
+array prototype 0: 0 9 wec, length 1 w--, a 1 ---, b 2 ---; 1
+array prototype first 0: 0 9 wec, length 1 w--, a 1 ---, b 2 wec; null
+array to accessor 0: 0 9 wec, length 1 w--, a 1 ---, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 0: 0 9 wec, length 1 w--, a 1 ---, b accessor -ec; 7
+array to data 0: 0 9 wec, length 1 w--, a 1 ---, b 8 -ec, c 3 wec; 3
+array accessor flags 0: 0 9 wec, length 1 w--, a accessor ---, b 2 wec; 1 2
+array later 1: 0 9 wec, length 1 w--, a 1 w--, b 2 wec; true false; 0 9 wec, length 1 w--, a 5 w--, b 2 wec
+array middle 1: 0 9 wec, length 1 w--, a 1 w--, c 3 wec; true false; 0 9 wec, length 1 w--, a 5 w--, c 3 wec
+array earlier 1: 0 9 wec, length 1 w--, b 2 w--, c 3 wec
+array last 1: 0 9 wec, length 1 w--, c 3 w--
+array several 1: 0 9 wec, length 1 w--, a 1 w--, b 2 w--, e 5 wec; false; 0 9 wec, length 1 w--, a 1 w--, b 2 w--, e 5 wec
+array then added 1: 0 9 wec, length 1 w--, a 1 w--, b 2 w--
+array prototype 1: 0 9 wec, length 1 w--, a 1 w--, b 2 w--; 1
+array prototype first 1: 0 9 wec, length 1 w--, a 1 w--, b 2 wec; null
+array to accessor 1: 0 9 wec, length 1 w--, a 1 w--, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 1: 0 9 wec, length 1 w--, a 1 w--, b accessor -ec; 7
+array to data 1: 0 9 wec, length 1 w--, a 1 w--, b 8 -ec, c 3 wec; 3
+array accessor flags 1: 0 9 wec, length 1 w--, a accessor ---, b 2 wec; 1 2
+array later 2: 0 9 wec, length 1 w--, a 1 -e-, b 2 wec; false false; 0 9 wec, length 1 w--, a 1 -e-, b 2 wec
+array middle 2: 0 9 wec, length 1 w--, a 1 -e-, c 3 wec; false false; 0 9 wec, length 1 w--, a 1 -e-, c 3 wec
+array earlier 2: 0 9 wec, length 1 w--, b 2 -e-, c 3 wec
+array last 2: 0 9 wec, length 1 w--, c 3 -e-
+array several 2: 0 9 wec, length 1 w--, a 1 -e-, b 2 -e-, e 5 wec; false; 0 9 wec, length 1 w--, a 1 -e-, b 2 -e-, e 5 wec
+array then added 2: 0 9 wec, length 1 w--, a 1 -e-, b 2 -e-
+array prototype 2: 0 9 wec, length 1 w--, a 1 -e-, b 2 -e-; 1
+array prototype first 2: 0 9 wec, length 1 w--, a 1 -e-, b 2 wec; null
+array to accessor 2: 0 9 wec, length 1 w--, a 1 -e-, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 2: 0 9 wec, length 1 w--, a 1 -e-, b accessor -ec; 7
+array to data 2: 0 9 wec, length 1 w--, a 1 -e-, b 8 -ec, c 3 wec; 3
+array accessor flags 2: 0 9 wec, length 1 w--, a accessor -e-, b 2 wec; 1 2
+array later 3: 0 9 wec, length 1 w--, a 1 we-, b 2 wec; true false; 0 9 wec, length 1 w--, a 5 we-, b 2 wec
+array middle 3: 0 9 wec, length 1 w--, a 1 we-, c 3 wec; true false; 0 9 wec, length 1 w--, a 5 we-, c 3 wec
+array earlier 3: 0 9 wec, length 1 w--, b 2 we-, c 3 wec
+array last 3: 0 9 wec, length 1 w--, c 3 we-
+array several 3: 0 9 wec, length 1 w--, a 1 we-, b 2 we-, e 5 wec; false; 0 9 wec, length 1 w--, a 1 we-, b 2 we-, e 5 wec
+array then added 3: 0 9 wec, length 1 w--, a 1 we-, b 2 we-
+array prototype 3: 0 9 wec, length 1 w--, a 1 we-, b 2 we-; 1
+array prototype first 3: 0 9 wec, length 1 w--, a 1 we-, b 2 wec; null
+array to accessor 3: 0 9 wec, length 1 w--, a 1 we-, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 3: 0 9 wec, length 1 w--, a 1 we-, b accessor -ec; 7
+array to data 3: 0 9 wec, length 1 w--, a 1 we-, b 8 -ec, c 3 wec; 3
+array accessor flags 3: 0 9 wec, length 1 w--, a accessor -e-, b 2 wec; 1 2
+array later 4: 0 9 wec, length 1 w--, a 1 --c, b 2 wec; false true; 0 9 wec, length 1 w--, b 2 wec
+array middle 4: 0 9 wec, length 1 w--, a 1 --c, c 3 wec; false true; 0 9 wec, length 1 w--, c 3 wec
+array earlier 4: 0 9 wec, length 1 w--, b 2 --c, c 3 wec
+array last 4: 0 9 wec, length 1 w--, c 3 --c
+array several 4: 0 9 wec, length 1 w--, a 1 --c, b 2 --c, e 5 wec; true; 0 9 wec, length 1 w--, a 1 --c, e 5 wec
+array then added 4: 0 9 wec, length 1 w--, a 1 --c, b 2 --c
+array prototype 4: 0 9 wec, length 1 w--, a 1 --c, b 2 --c; 1
+array prototype first 4: 0 9 wec, length 1 w--, a 1 --c, b 2 wec; null
+array to accessor 4: 0 9 wec, length 1 w--, a 1 --c, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 4: 0 9 wec, length 1 w--, a 1 --c, b accessor -ec; 7
+array to data 4: 0 9 wec, length 1 w--, a 1 --c, b 8 -ec, c 3 wec; 3
+array accessor flags 4: 0 9 wec, length 1 w--, a accessor --c, b 2 wec; 1 2
+array later 5: 0 9 wec, length 1 w--, a 1 w-c, b 2 wec; true true; 0 9 wec, length 1 w--, b 2 wec
+array middle 5: 0 9 wec, length 1 w--, a 1 w-c, c 3 wec; true true; 0 9 wec, length 1 w--, c 3 wec
+array earlier 5: 0 9 wec, length 1 w--, b 2 w-c, c 3 wec
+array last 5: 0 9 wec, length 1 w--, c 3 w-c
+array several 5: 0 9 wec, length 1 w--, a 1 w-c, b 2 w-c, e 5 wec; true; 0 9 wec, length 1 w--, a 1 w-c, e 5 wec
+array then added 5: 0 9 wec, length 1 w--, a 1 w-c, b 2 w-c
+array prototype 5: 0 9 wec, length 1 w--, a 1 w-c, b 2 w-c; 1
+array prototype first 5: 0 9 wec, length 1 w--, a 1 w-c, b 2 wec; null
+array to accessor 5: 0 9 wec, length 1 w--, a 1 w-c, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 5: 0 9 wec, length 1 w--, a 1 w-c, b accessor -ec; 7
+array to data 5: 0 9 wec, length 1 w--, a 1 w-c, b 8 -ec, c 3 wec; 3
+array accessor flags 5: 0 9 wec, length 1 w--, a accessor --c, b 2 wec; 1 2
+array later 6: 0 9 wec, length 1 w--, a 1 -ec, b 2 wec; false true; 0 9 wec, length 1 w--, b 2 wec
+array middle 6: 0 9 wec, length 1 w--, a 1 -ec, c 3 wec; false true; 0 9 wec, length 1 w--, c 3 wec
+array earlier 6: 0 9 wec, length 1 w--, b 2 -ec, c 3 wec
+array last 6: 0 9 wec, length 1 w--, c 3 -ec
+array several 6: 0 9 wec, length 1 w--, a 1 -ec, b 2 -ec, e 5 wec; true; 0 9 wec, length 1 w--, a 1 -ec, e 5 wec
+array then added 6: 0 9 wec, length 1 w--, a 1 -ec, b 2 -ec
+array prototype 6: 0 9 wec, length 1 w--, a 1 -ec, b 2 -ec; 1
+array prototype first 6: 0 9 wec, length 1 w--, a 1 -ec, b 2 wec; null
+array to accessor 6: 0 9 wec, length 1 w--, a 1 -ec, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 6: 0 9 wec, length 1 w--, a 1 -ec, b accessor -ec; 7
+array to data 6: 0 9 wec, length 1 w--, a 1 -ec, b 8 -ec, c 3 wec; 3
+array accessor flags 6: 0 9 wec, length 1 w--, a accessor -ec, b 2 wec; 1 2
+array later 7: 0 9 wec, length 1 w--, a 1 wec, b 2 wec; true true; 0 9 wec, length 1 w--, b 2 wec
+array middle 7: 0 9 wec, length 1 w--, a 1 wec, c 3 wec; true true; 0 9 wec, length 1 w--, c 3 wec
+array earlier 7: 0 9 wec, length 1 w--, b 2 wec, c 3 wec
+array last 7: 0 9 wec, length 1 w--, c 3 wec
+array several 7: 0 9 wec, length 1 w--, a 1 wec, b 2 wec, e 5 wec; true; 0 9 wec, length 1 w--, a 1 wec, e 5 wec
+array then added 7: 0 9 wec, length 1 w--, a 1 wec, b 2 wec
+array prototype 7: 0 9 wec, length 1 w--, a 1 wec, b 2 wec; 1
+array prototype first 7: 0 9 wec, length 1 w--, a 1 wec, b 2 wec; null
+array to accessor 7: 0 9 wec, length 1 w--, a 1 wec, b accessor -ec, c 3 wec; 7 3
+array to accessor and delete 7: 0 9 wec, length 1 w--, a 1 wec, b accessor -ec; 7
+array to data 7: 0 9 wec, length 1 w--, a 1 wec, b 8 -ec, c 3 wec; 3
+array accessor flags 7: 0 9 wec, length 1 w--, a accessor -ec, b 2 wec; 1 2
+constructed later 0: a 1 ---, b 2 wec; false false; a 1 ---, b 2 wec
+constructed middle 0: a 1 ---, c 3 wec; false false; a 1 ---, c 3 wec
+constructed earlier 0: b 2 ---, c 3 wec
+constructed last 0: c 3 ---
+constructed several 0: a 1 ---, b 2 ---, e 5 wec; false; a 1 ---, b 2 ---, e 5 wec
+constructed then added 0: a 1 ---, b 2 ---
+constructed prototype 0: a 1 ---, b 2 ---; 1
+constructed prototype first 0: a 1 ---, b 2 wec; null
+constructed to accessor 0: a 1 ---, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 0: a 1 ---, b accessor -ec; 7
+constructed to data 0: a 1 ---, b 8 -ec, c 3 wec; 3
+constructed accessor flags 0: a accessor ---, b 2 wec; 1 2
+constructed later 1: a 1 w--, b 2 wec; true false; a 5 w--, b 2 wec
+constructed middle 1: a 1 w--, c 3 wec; true false; a 5 w--, c 3 wec
+constructed earlier 1: b 2 w--, c 3 wec
+constructed last 1: c 3 w--
+constructed several 1: a 1 w--, b 2 w--, e 5 wec; false; a 1 w--, b 2 w--, e 5 wec
+constructed then added 1: a 1 w--, b 2 w--
+constructed prototype 1: a 1 w--, b 2 w--; 1
+constructed prototype first 1: a 1 w--, b 2 wec; null
+constructed to accessor 1: a 1 w--, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 1: a 1 w--, b accessor -ec; 7
+constructed to data 1: a 1 w--, b 8 -ec, c 3 wec; 3
+constructed accessor flags 1: a accessor ---, b 2 wec; 1 2
+constructed later 2: a 1 -e-, b 2 wec; false false; a 1 -e-, b 2 wec
+constructed middle 2: a 1 -e-, c 3 wec; false false; a 1 -e-, c 3 wec
+constructed earlier 2: b 2 -e-, c 3 wec
+constructed last 2: c 3 -e-
+constructed several 2: a 1 -e-, b 2 -e-, e 5 wec; false; a 1 -e-, b 2 -e-, e 5 wec
+constructed then added 2: a 1 -e-, b 2 -e-
+constructed prototype 2: a 1 -e-, b 2 -e-; 1
+constructed prototype first 2: a 1 -e-, b 2 wec; null
+constructed to accessor 2: a 1 -e-, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 2: a 1 -e-, b accessor -ec; 7
+constructed to data 2: a 1 -e-, b 8 -ec, c 3 wec; 3
+constructed accessor flags 2: a accessor -e-, b 2 wec; 1 2
+constructed later 3: a 1 we-, b 2 wec; true false; a 5 we-, b 2 wec
+constructed middle 3: a 1 we-, c 3 wec; true false; a 5 we-, c 3 wec
+constructed earlier 3: b 2 we-, c 3 wec
+constructed last 3: c 3 we-
+constructed several 3: a 1 we-, b 2 we-, e 5 wec; false; a 1 we-, b 2 we-, e 5 wec
+constructed then added 3: a 1 we-, b 2 we-
+constructed prototype 3: a 1 we-, b 2 we-; 1
+constructed prototype first 3: a 1 we-, b 2 wec; null
+constructed to accessor 3: a 1 we-, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 3: a 1 we-, b accessor -ec; 7
+constructed to data 3: a 1 we-, b 8 -ec, c 3 wec; 3
+constructed accessor flags 3: a accessor -e-, b 2 wec; 1 2
+constructed later 4: a 1 --c, b 2 wec; false true; b 2 wec
+constructed middle 4: a 1 --c, c 3 wec; false true; c 3 wec
+constructed earlier 4: b 2 --c, c 3 wec
+constructed last 4: c 3 --c
+constructed several 4: a 1 --c, b 2 --c, e 5 wec; true; a 1 --c, e 5 wec
+constructed then added 4: a 1 --c, b 2 --c
+constructed prototype 4: a 1 --c, b 2 --c; 1
+constructed prototype first 4: a 1 --c, b 2 wec; null
+constructed to accessor 4: a 1 --c, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 4: a 1 --c, b accessor -ec; 7
+constructed to data 4: a 1 --c, b 8 -ec, c 3 wec; 3
+constructed accessor flags 4: a accessor --c, b 2 wec; 1 2
+constructed later 5: a 1 w-c, b 2 wec; true true; b 2 wec
+constructed middle 5: a 1 w-c, c 3 wec; true true; c 3 wec
+constructed earlier 5: b 2 w-c, c 3 wec
+constructed last 5: c 3 w-c
+constructed several 5: a 1 w-c, b 2 w-c, e 5 wec; true; a 1 w-c, e 5 wec
+constructed then added 5: a 1 w-c, b 2 w-c
+constructed prototype 5: a 1 w-c, b 2 w-c; 1
+constructed prototype first 5: a 1 w-c, b 2 wec; null
+constructed to accessor 5: a 1 w-c, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 5: a 1 w-c, b accessor -ec; 7
+constructed to data 5: a 1 w-c, b 8 -ec, c 3 wec; 3
+constructed accessor flags 5: a accessor --c, b 2 wec; 1 2
+constructed later 6: a 1 -ec, b 2 wec; false true; b 2 wec
+constructed middle 6: a 1 -ec, c 3 wec; false true; c 3 wec
+constructed earlier 6: b 2 -ec, c 3 wec
+constructed last 6: c 3 -ec
+constructed several 6: a 1 -ec, b 2 -ec, e 5 wec; true; a 1 -ec, e 5 wec
+constructed then added 6: a 1 -ec, b 2 -ec
+constructed prototype 6: a 1 -ec, b 2 -ec; 1
+constructed prototype first 6: a 1 -ec, b 2 wec; null
+constructed to accessor 6: a 1 -ec, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 6: a 1 -ec, b accessor -ec; 7
+constructed to data 6: a 1 -ec, b 8 -ec, c 3 wec; 3
+constructed accessor flags 6: a accessor -ec, b 2 wec; 1 2
+constructed later 7: a 1 wec, b 2 wec; true true; b 2 wec
+constructed middle 7: a 1 wec, c 3 wec; true true; c 3 wec
+constructed earlier 7: b 2 wec, c 3 wec
+constructed last 7: c 3 wec
+constructed several 7: a 1 wec, b 2 wec, e 5 wec; true; a 1 wec, e 5 wec
+constructed then added 7: a 1 wec, b 2 wec
+constructed prototype 7: a 1 wec, b 2 wec; 1
+constructed prototype first 7: a 1 wec, b 2 wec; null
+constructed to accessor 7: a 1 wec, b accessor -ec, c 3 wec; 7 3
+constructed to accessor and delete 7: a 1 wec, b accessor -ec; 7
+constructed to data 7: a 1 wec, b 8 -ec, c 3 wec; 3
+constructed accessor flags 7: a accessor -ec, b 2 wec; 1 2
+class method: constructor function w-c, m function ---
+global: 1,false,false,true,undefined
+symbol: Symbol(s) 1 -ec
+name of a function: true
+warm stores: 1,TypeError,1,1,TypeError,1,1,TypeError,1,1,TypeError,1,1,TypeError,1,1,TypeError,1
+many properties: k0 0 ---, k2 2 w--, k3 3 wec, k4 4 -e-, k6 6 we-, k7 7 wec, k8 8 --c, k10 10 w-c, k11 11 wec, k12 12 -ec, k14 14 wec, k15 15 wec, k16 16 ---, k18 18 w--, k19 19 wec, k20 20 -e-, k22 22 we-, k23 23 wec, k24 24 --c, k26 26 w-c, k27 27 wec, k28 28 -ec, k30 30 wec, k31 31 wec, k32 32 ---, k34 34 w--, k35 35 wec, k36 36 -e-, k38 38 we-, k39 39 wec
