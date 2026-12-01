@@ -1633,3 +1633,37 @@ fn a_collection_during_a_hook_keeps_everything_alive() {
         "5,6,7,2,6;name",
     );
 }
+
+#[test]
+fn a_long_prototype_chain_of_legacy_platform_objects_does_not_overflow_the_stack() {
+    check(
+        r#"
+        function outcome(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+        function longChain(make, length) {
+            var current = bproto;
+            for (var i = 0; i < length; i++) current = make(current);
+            return current;
+        }
+        var out = [];
+        // Lists whose indices are not supported: every level asks the getter.
+        var lists = longChain((p) => __make(p, [], true), 100000);
+        out.push(outcome(() => lists[5]));
+        out.push(outcome(() => 5 in lists));
+        out.push(outcome(() => lists.nothing));
+        out.push(outcome(() => { lists.nothing = 1; return 'set'; }));
+        out.push(outcome(() => { lists[5] = 1; return 'set'; }));
+        out.push(outcome(() => Reflect.get(lists, 7)));
+        // Storage-like objects that all have the same name: every level looks at the next one.
+        var stores = longChain((p) => { var o = __bag('storage', p, []); __put(o, 'q', 1); return o; }, 20000);
+        out.push(outcome(() => stores.q));
+        out.push(outcome(() => Reflect.ownKeys(stores).length));
+        out.push(outcome(() => delete stores.q));
+        out.push(outcome(() => { stores.z = 1; return 'set'; }));
+        out.join(';');
+        "#,
+        // The reads and `in` loop over the chain. The writes and the lookups of names nest, and reach
+        // the call depth limit, which is a `RangeError` and not a crash. A write to the first object
+        // of the chain is the object's own setter.
+        "undefined;false;undefined;RangeError;set;undefined;RangeError;RangeError;RangeError;set",
+    );
+}

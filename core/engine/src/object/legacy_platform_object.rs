@@ -16,9 +16,8 @@ use crate::{
         JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_METHODS, READS_NAMED,
-            READS_NONE, ordinary_define_own_property, ordinary_delete, ordinary_get,
-            ordinary_get_own_property, ordinary_has_property, ordinary_own_property_keys,
-            ordinary_set, ordinary_try_get,
+            READS_NONE, ordinary_define_own_property, ordinary_delete, ordinary_get_own_property,
+            ordinary_own_property_keys, ordinary_set,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
@@ -175,9 +174,6 @@ impl LegacyPlatformObjectType {
         Self::pair(InternalObjectMethods {
             __get_own_property__: legacy_get_own_property,
             __define_own_property__: legacy_define_own_property,
-            __has_property__: legacy_has_property,
-            __get__: legacy_get,
-            __try_get__: legacy_try_get,
             __set__: legacy_set,
             __delete__: legacy_delete,
             __own_property_keys__: legacy_own_property_keys,
@@ -406,6 +402,20 @@ fn indexed_value(
     call_hook(context, |context| getter(obj, index, context))
 }
 
+/// Reads the indexed property `index` of a legacy platform object for `object[index]`, without a
+/// property descriptor. Returns `None` when the object has no indexed properties, or does not
+/// support `index`. Then the ordinary lookup goes on.
+pub(crate) fn read_index(
+    obj: &JsObject,
+    index: u32,
+    context: &mut Context,
+) -> JsResult<Option<JsValue>> {
+    match obj.vtable().legacy.indexed_getter {
+        Some(getter) => indexed_value(obj, getter, index, context),
+        None => Ok(None),
+    }
+}
+
 /// `LegacyPlatformObjectGetOwnProperty` for an index that the object supports.
 fn indexed_descriptor(value: JsValue, writable: bool) -> PropertyDescriptor {
     PropertyDescriptor::builder()
@@ -433,6 +443,20 @@ fn name_of(key: &PropertyKey, hooks: &LegacyHooks) -> Option<JsString> {
 /// This is the second half of the spec's named property visibility algorithm. The lookups start
 /// with a context of their own, because they must not leave a cache slot behind.
 fn hidden_by_properties(
+    obj: &JsObject,
+    key: &PropertyKey,
+    hooks: &LegacyHooks,
+    context: &mut Context,
+) -> JsResult<bool> {
+    // The lookups of the prototypes can come back here for another legacy platform object, so a
+    // long prototype chain of them would use a lot of native stack.
+    context.enter_native_nesting()?;
+    let hidden = hidden_by_properties_unguarded(obj, key, hooks, context);
+    context.leave_native_nesting();
+    hidden
+}
+
+fn hidden_by_properties_unguarded(
     obj: &JsObject,
     key: &PropertyKey,
     hooks: &LegacyHooks,
@@ -569,74 +593,26 @@ fn legacy_define_own_property(
     ordinary_define_own_property(obj, key, desc, context)
 }
 
-/// `[[HasProperty]]` of a legacy platform object. This is the ordinary operation, without the
-/// descriptor that it would build for an index.
-fn legacy_has_property(
-    obj: &JsObject,
-    key: &PropertyKey,
-    context: &mut InternalMethodPropertyContext<'_>,
-) -> JsResult<bool> {
-    if let PropertyKey::Index(index) = key
-        && let Some(getter) = obj.vtable().legacy.indexed_getter
-    {
-        if indexed_value(obj, getter, index.get(), context)?.is_some() {
-            return Ok(true);
-        }
-        return match obj.__get_prototype_of__(context)? {
-            Some(parent) => parent.__has_property__(key, context),
-            None => Ok(false),
-        };
-    }
-    ordinary_has_property(obj, key, context)
-}
-
-/// `[[Get]]` of a legacy platform object. This is the ordinary operation, without the descriptor
-/// that it would build for an index.
-fn legacy_get(
-    obj: &JsObject,
-    key: &PropertyKey,
-    receiver: JsValue,
-    context: &mut InternalMethodPropertyContext<'_>,
-) -> JsResult<JsValue> {
-    if let PropertyKey::Index(index) = key
-        && let Some(getter) = obj.vtable().legacy.indexed_getter
-    {
-        if let Some(value) = indexed_value(obj, getter, index.get(), context)? {
-            return Ok(value);
-        }
-        return match obj.__get_prototype_of__(context)? {
-            Some(parent) => parent.__get__(key, receiver, context),
-            None => Ok(JsValue::undefined()),
-        };
-    }
-    ordinary_get(obj, key, receiver, context)
-}
-
-/// The combination of `[[HasProperty]]` and `[[Get]]` that the ordinary operations offer.
-fn legacy_try_get(
-    obj: &JsObject,
-    key: &PropertyKey,
-    receiver: JsValue,
-    context: &mut InternalMethodPropertyContext<'_>,
-) -> JsResult<Option<JsValue>> {
-    if let PropertyKey::Index(index) = key
-        && let Some(getter) = obj.vtable().legacy.indexed_getter
-    {
-        if let Some(value) = indexed_value(obj, getter, index.get(), context)? {
-            return Ok(Some(value));
-        }
-        return match obj.__get_prototype_of__(context)? {
-            Some(parent) => parent.__try_get__(key, receiver, context),
-            None => Ok(None),
-        };
-    }
-    ordinary_try_get(obj, key, receiver, context)
-}
-
 /// [`[[Set]]`][spec] of a legacy platform object.
+///
+/// The set of an object whose prototype is another legacy platform object calls this function
+/// again, so each level counts as a nested native call.
 ///
 /// [spec]: https://webidl.spec.whatwg.org/#legacy-platform-object-set
 fn legacy_set(
+    obj: &JsObject,
+    key: PropertyKey,
+    value: JsValue,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    context.enter_native_nesting()?;
+    let result = legacy_set_unguarded(obj, key, value, receiver, context);
+    context.leave_native_nesting();
+    result
+}
+
+fn legacy_set_unguarded(
     obj: &JsObject,
     key: PropertyKey,
     value: JsValue,

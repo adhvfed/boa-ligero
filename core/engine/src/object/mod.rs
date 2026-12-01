@@ -30,7 +30,7 @@ use std::{
 mod tests;
 
 pub(crate) mod internal_methods;
-mod legacy_platform_object;
+pub(crate) mod legacy_platform_object;
 
 pub mod builtins;
 mod datatypes;
