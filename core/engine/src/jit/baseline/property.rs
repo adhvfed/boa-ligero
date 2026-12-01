@@ -14,9 +14,8 @@ use crate::{
     object::{
         ErasedObject, ObjectStorage, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_NAMED,
-            ordinary_define_own_property, ordinary_get_own_property, ordinary_get_prototype_of,
-            ordinary_set,
+            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_define_own_property,
+            ordinary_get_own_property, ordinary_get_prototype_of, ordinary_set,
         },
         shape::Shape,
     },
@@ -364,11 +363,8 @@ impl Emitter<'_, '_> {
             vtable,
             offset_of!(InternalObjectMethods, property_reads),
         );
-        let named = self
-            .builder
-            .ins()
-            .band_imm(ordinary, i64::from(READS_NAMED));
-        self.require(named, i64::from(READS_NAMED));
+        // `READS_NAMED` and `READS_ALL` both allow a cached read of a name. `READS_NONE` is 0.
+        self.guard(ordinary);
     }
 
     fn storage(&mut self, object: Value, field: usize) -> Value {

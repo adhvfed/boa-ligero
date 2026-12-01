@@ -405,6 +405,7 @@ fn indexed_value(
 /// Reads the indexed property `index` of a legacy platform object for `object[index]`, without a
 /// property descriptor. Returns `None` when the object has no indexed properties, or does not
 /// support `index`. Then the ordinary lookup goes on.
+#[inline(never)]
 pub(crate) fn read_index(
     obj: &JsObject,
     index: u32,
