@@ -231,6 +231,18 @@ impl JsValue {
     /// [spec]: https://tc39.es/ecma262/#sec-samevaluezero
     #[must_use]
     pub fn same_value_zero(x: &Self, y: &Self) -> bool {
+        // The keys of a `Map` or a `Set` are mostly integers, strings and objects. Compare them
+        // where they are, without a reference to a string or an object.
+        if let (Some(x), Some(y)) = (x.as_i32(), y.as_i32()) {
+            return x == y;
+        }
+        if let (Some(x), Some(y)) = (x.as_string_borrowed(), y.as_string_borrowed()) {
+            return *x == *y;
+        }
+        if let (Some(x), Some(y)) = (x.as_object_borrowed(), y.as_object_borrowed()) {
+            return JsObject::equals(&x, &y);
+        }
+
         if x.get_type() != y.get_type() {
             return false;
         }
