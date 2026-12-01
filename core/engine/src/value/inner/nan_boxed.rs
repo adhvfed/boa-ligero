@@ -899,16 +899,14 @@ impl NanBoxedValue {
     }
 
     /// Gives up the reference of an object. Nothing is freed here: only the collector frees.
-    /// Skips the check that tells a sweep apart, which is sound because no sweep runs while a
-    /// handler overwrites a register.
     ///
     /// # Safety
     /// The value must hold an object and must be overwritten right after.
     #[inline(always)]
     pub(crate) unsafe fn chain_release_object(&self) {
-        // SAFETY: the caller checked the class.
+        // SAFETY: the caller checked the class. Dropping the handle gives up one reference.
         unsafe {
-            Finalize::finalize(&*self.as_object_unchecked());
+            drop(ManuallyDrop::into_inner(self.as_object_unchecked()));
         }
     }
 }

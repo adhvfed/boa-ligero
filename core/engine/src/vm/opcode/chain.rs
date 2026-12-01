@@ -25,7 +25,7 @@ use crate::{
 pub(crate) const CHAIN_LIMIT: u32 = 16;
 
 /// 0: off. 1: lean handlers with the old signature. 2: chained handlers.
-pub(crate) const MODE: u8 = 1;
+pub(crate) const MODE: u8 = 2;
 
 pub(super) type ChainFn = unsafe fn(
     &mut Context,
