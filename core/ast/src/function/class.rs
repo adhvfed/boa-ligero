@@ -374,6 +374,7 @@ impl VisitWith for ClassExpression {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StaticBlockBody {
     pub(crate) body: FunctionBody,
+    pub(crate) contains_direct_eval: bool,
 
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) scopes: FunctionScopes,
@@ -384,8 +385,10 @@ impl StaticBlockBody {
     #[inline]
     #[must_use]
     pub fn new(body: FunctionBody) -> Self {
+        let contains_direct_eval = contains(&body, ContainsSymbol::DirectEval);
         Self {
             body,
+            contains_direct_eval,
             scopes: FunctionScopes::default(),
         }
     }
@@ -447,6 +450,8 @@ pub enum ClassElement {
 pub struct ClassFieldDefinition {
     pub(crate) name: PropertyName,
     pub(crate) initializer: Option<Expression>,
+    /// Whether the initializer contains a direct `eval`.
+    pub(crate) contains_direct_eval: bool,
 
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) scope: Scope,
@@ -457,9 +462,13 @@ impl ClassFieldDefinition {
     #[inline]
     #[must_use]
     pub fn new(name: PropertyName, initializer: Option<Expression>) -> Self {
+        let contains_direct_eval = initializer
+            .as_ref()
+            .is_some_and(|initializer| contains(initializer, ContainsSymbol::DirectEval));
         Self {
             name,
             initializer,
+            contains_direct_eval,
             scope: Scope::default(),
         }
     }
@@ -498,6 +507,8 @@ impl ClassFieldDefinition {
 pub struct PrivateFieldDefinition {
     pub(crate) name: PrivateName,
     pub(crate) initializer: Option<Expression>,
+    /// Whether the initializer contains a direct `eval`.
+    pub(crate) contains_direct_eval: bool,
 
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) scope: Scope,
@@ -508,9 +519,13 @@ impl PrivateFieldDefinition {
     #[inline]
     #[must_use]
     pub fn new(name: PrivateName, initializer: Option<Expression>) -> Self {
+        let contains_direct_eval = initializer
+            .as_ref()
+            .is_some_and(|initializer| contains(initializer, ContainsSymbol::DirectEval));
         Self {
             name,
             initializer,
+            contains_direct_eval,
             scope: Scope::default(),
         }
     }

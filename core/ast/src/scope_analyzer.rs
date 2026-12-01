@@ -22,9 +22,8 @@ use crate::{
         FunctionExpression, GeneratorDeclaration, GeneratorExpression,
     },
     operations::{
-        ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclarationRef, bound_names, contains,
-        lexically_declared_names, lexically_scoped_declarations, var_declared_names,
-        var_scoped_declaration_refs,
+        LexicallyScopedDeclaration, VarScopedDeclarationRef, bound_names, lexically_declared_names,
+        lexically_scoped_declarations, var_declared_names, var_scoped_declaration_refs,
     },
     property::PropertyName,
     scope::{FunctionScopes, IdentifierReference, Scope, name_hash},
@@ -490,7 +489,6 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             }
             ClassElement::StaticBlock(node) => {
                 let strict = node.body.strict();
-                let contains_direct_eval = contains(node.statements(), ContainsSymbol::DirectEval);
                 self.visit_function_like(
                     &mut node.body,
                     &mut FormalParameterList::default(),
@@ -499,7 +497,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                     &mut None,
                     strict,
                     false,
-                    contains_direct_eval,
+                    node.contains_direct_eval,
                     true,
                 )
             }

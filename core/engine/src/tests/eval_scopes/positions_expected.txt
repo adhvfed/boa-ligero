@@ -1,0 +1,657 @@
+plain read none: ,x-value,x-value,other-value,
+plain read other: other-value,x-value,x-value,other-value,other-value
+plain read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+plain write none: ,written,written,other-value,
+plain write other: other-value,written,written,other-value,other-value
+plain write both: other-value/x-value,written,written,other-value,other-value/written
+nestedFunction read none: ,x-value,x-value,other-value,
+nestedFunction read other: other-value,x-value,x-value,other-value,other-value
+nestedFunction read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+nestedFunction write none: ,written,written,other-value,
+nestedFunction write other: other-value,written,written,other-value,other-value
+nestedFunction write both: other-value/x-value,written,written,other-value,other-value/written
+arrow read none: ,x-value,x-value,other-value,
+arrow read other: other-value,x-value,x-value,other-value,other-value
+arrow read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arrow write none: ,written,written,other-value,
+arrow write other: other-value,written,written,other-value,other-value
+arrow write both: other-value/x-value,written,written,other-value,other-value/written
+arrowInArrow read none: ,x-value,x-value,other-value,
+arrowInArrow read other: other-value,x-value,x-value,other-value,other-value
+arrowInArrow read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arrowInArrow write none: ,written,written,other-value,
+arrowInArrow write other: other-value,written,written,other-value,other-value
+arrowInArrow write both: other-value/x-value,written,written,other-value,other-value/written
+functionDefault read none: ,x-value,x-value,other-value,
+functionDefault read other: other-value,x-value,x-value,other-value,other-value
+functionDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+functionDefault write none: ,written,written,other-value,
+functionDefault write other: other-value,written,written,other-value,other-value
+functionDefault write both: other-value/x-value,written,written,other-value,other-value/written
+arrowDefault read none: ,x-value,x-value,other-value,
+arrowDefault read other: other-value,x-value,x-value,other-value,other-value
+arrowDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arrowDefault write none: ,written,written,other-value,
+arrowDefault write other: other-value,written,written,other-value,other-value
+arrowDefault write both: other-value/x-value,written,written,other-value,other-value/written
+generator read none: ,x-value,x-value,other-value,
+generator read other: other-value,x-value,x-value,other-value,other-value
+generator read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+generator write none: ,written,written,other-value,
+generator write other: other-value,written,written,other-value,other-value
+generator write both: other-value/x-value,written,written,other-value,other-value/written
+generatorDefault read none: ,x-value,x-value,other-value,
+generatorDefault read other: other-value,x-value,x-value,other-value,other-value
+generatorDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+generatorDefault write none: ,written,written,other-value,
+generatorDefault write other: other-value,written,written,other-value,other-value
+generatorDefault write both: other-value/x-value,written,written,other-value,other-value/written
+asyncFunction read none: ,x-value,x-value,other-value,
+asyncFunction read other: other-value,x-value,x-value,other-value,other-value
+asyncFunction read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+asyncFunction write none: ,written,written,other-value,
+asyncFunction write other: other-value,written,written,other-value,other-value
+asyncFunction write both: other-value/x-value,written,written,other-value,other-value/written
+asyncArrow read none: ,x-value,x-value,other-value,
+asyncArrow read other: other-value,x-value,x-value,other-value,other-value
+asyncArrow read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+asyncArrow write none: ,written,written,other-value,
+asyncArrow write other: other-value,written,written,other-value,other-value
+asyncArrow write both: other-value/x-value,written,written,other-value,other-value/written
+asyncGenerator read none: ,x-value,x-value,other-value,
+asyncGenerator read other: other-value,x-value,x-value,other-value,other-value
+asyncGenerator read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+asyncGenerator write none: ,written,written,other-value,
+asyncGenerator write other: other-value,written,written,other-value,other-value
+asyncGenerator write both: other-value/x-value,written,written,other-value,other-value/written
+objectMethod read none: ,x-value,x-value,other-value,
+objectMethod read other: other-value,x-value,x-value,other-value,other-value
+objectMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectMethod write none: ,written,written,other-value,
+objectMethod write other: other-value,written,written,other-value,other-value
+objectMethod write both: other-value/x-value,written,written,other-value,other-value/written
+objectMethodDefault read none: ,x-value,x-value,other-value,
+objectMethodDefault read other: other-value,x-value,x-value,other-value,other-value
+objectMethodDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectMethodDefault write none: ,written,written,other-value,
+objectMethodDefault write other: other-value,written,written,other-value,other-value
+objectMethodDefault write both: other-value/x-value,written,written,other-value,other-value/written
+objectGetter read none: ,x-value,x-value,other-value,
+objectGetter read other: other-value,x-value,x-value,other-value,other-value
+objectGetter read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectGetter write none: ,written,written,other-value,
+objectGetter write other: other-value,written,written,other-value,other-value
+objectGetter write both: other-value/x-value,written,written,other-value,other-value/written
+objectSetter read none: ,x-value,x-value,other-value,
+objectSetter read other: other-value,x-value,x-value,other-value,other-value
+objectSetter read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectSetter write none: ,written,written,other-value,
+objectSetter write other: other-value,written,written,other-value,other-value
+objectSetter write both: other-value/x-value,written,written,other-value,other-value/written
+objectGenerator read none: ,x-value,x-value,other-value,
+objectGenerator read other: other-value,x-value,x-value,other-value,other-value
+objectGenerator read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectGenerator write none: ,written,written,other-value,
+objectGenerator write other: other-value,written,written,other-value,other-value
+objectGenerator write both: other-value/x-value,written,written,other-value,other-value/written
+objectAsyncMethod read none: ,x-value,x-value,other-value,
+objectAsyncMethod read other: other-value,x-value,x-value,other-value,other-value
+objectAsyncMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectAsyncMethod write none: ,written,written,other-value,
+objectAsyncMethod write other: other-value,written,written,other-value,other-value
+objectAsyncMethod write both: other-value/x-value,written,written,other-value,other-value/written
+objectAsyncGenerator read none: ,x-value,x-value,other-value,
+objectAsyncGenerator read other: other-value,x-value,x-value,other-value,other-value
+objectAsyncGenerator read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectAsyncGenerator write none: ,written,written,other-value,
+objectAsyncGenerator write other: other-value,written,written,other-value,other-value
+objectAsyncGenerator write both: other-value/x-value,written,written,other-value,other-value/written
+objectArrowInMethod read none: ,x-value,x-value,other-value,
+objectArrowInMethod read other: other-value,x-value,x-value,other-value,other-value
+objectArrowInMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectArrowInMethod write none: ,written,written,other-value,
+objectArrowInMethod write other: other-value,written,written,other-value,other-value
+objectArrowInMethod write both: other-value/x-value,written,written,other-value,other-value/written
+objectMethodInMethod read none: ,x-value,x-value,other-value,
+objectMethodInMethod read other: other-value,x-value,x-value,other-value,other-value
+objectMethodInMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectMethodInMethod write none: ,written,written,other-value,
+objectMethodInMethod write other: other-value,written,written,other-value,other-value
+objectMethodInMethod write both: other-value/x-value,written,written,other-value,other-value/written
+objectKey read none: ,v,x-value,other-value,
+objectKey read other: other-value,v,x-value,other-value,other-value
+objectKey read both: other-value/x-value,v,x-value,other-value,other-value/x-value
+objectKey write none: ,v,written,other-value,
+objectKey write other: other-value,v,written,other-value,other-value
+objectKey write both: other-value/x-value,v,written,other-value,other-value/written
+objectMethodKey read none: ,x-value,x-value,other-value,
+objectMethodKey read other: other-value,x-value,x-value,other-value,other-value
+objectMethodKey read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectMethodKey write none: ,written,written,other-value,
+objectMethodKey write other: other-value,written,written,other-value,other-value
+objectMethodKey write both: other-value/x-value,written,written,other-value,other-value/written
+objectGetterKey read none: ,x-value,x-value,other-value,
+objectGetterKey read other: other-value,x-value,x-value,other-value,other-value
+objectGetterKey read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectGetterKey write none: ,written,written,other-value,
+objectGetterKey write other: other-value,written,written,other-value,other-value
+objectGetterKey write both: other-value/x-value,written,written,other-value,other-value/written
+objectSetterKey read none: ,x-value,x-value,other-value,
+objectSetterKey read other: other-value,x-value,x-value,other-value,other-value
+objectSetterKey read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectSetterKey write none: ,written,written,other-value,
+objectSetterKey write other: other-value,written,written,other-value,other-value
+objectSetterKey write both: other-value/x-value,written,written,other-value,other-value/written
+objectGeneratorKey read none: ,x-value,x-value,other-value,
+objectGeneratorKey read other: other-value,x-value,x-value,other-value,other-value
+objectGeneratorKey read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectGeneratorKey write none: ,written,written,other-value,
+objectGeneratorKey write other: other-value,written,written,other-value,other-value
+objectGeneratorKey write both: other-value/x-value,written,written,other-value,other-value/written
+objectAsyncKey read none: ,x-value,x-value,other-value,
+objectAsyncKey read other: other-value,x-value,x-value,other-value,other-value
+objectAsyncKey read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectAsyncKey write none: ,written,written,other-value,
+objectAsyncKey write other: other-value,written,written,other-value,other-value
+objectAsyncKey write both: other-value/x-value,written,written,other-value,other-value/written
+objectValue read none: ,x-value,x-value,other-value,
+objectValue read other: other-value,x-value,x-value,other-value,other-value
+objectValue read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectValue write none: ,written,written,other-value,
+objectValue write other: other-value,written,written,other-value,other-value
+objectValue write both: other-value/x-value,written,written,other-value,other-value/written
+objectSpread read none: ,x-value,x-value,other-value,
+objectSpread read other: other-value,x-value,x-value,other-value,other-value
+objectSpread read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+objectSpread write none: ,written,written,other-value,
+objectSpread write other: other-value,written,written,other-value,other-value
+objectSpread write both: other-value/x-value,written,written,other-value,other-value/written
+classMethod read none: ,x-value,x-value,other-value,
+classMethod read other: other-value,x-value,x-value,other-value,other-value
+classMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classMethod write none: ,written,written,other-value,
+classMethod write other: other-value,written,written,other-value,other-value
+classMethod write both: other-value/x-value,written,written,other-value,other-value/written
+classMethodDefault read none: ,x-value,x-value,other-value,
+classMethodDefault read other: other-value,x-value,x-value,other-value,other-value
+classMethodDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classMethodDefault write none: ,written,written,other-value,
+classMethodDefault write other: other-value,written,written,other-value,other-value
+classMethodDefault write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticMethod read none: ,x-value,x-value,other-value,
+classStaticMethod read other: other-value,x-value,x-value,other-value,other-value
+classStaticMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticMethod write none: ,written,written,other-value,
+classStaticMethod write other: other-value,written,written,other-value,other-value
+classStaticMethod write both: other-value/x-value,written,written,other-value,other-value/written
+classPrivateMethod read none: ,x-value,x-value,other-value,
+classPrivateMethod read other: other-value,x-value,x-value,other-value,other-value
+classPrivateMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classPrivateMethod write none: ,written,written,other-value,
+classPrivateMethod write other: other-value,written,written,other-value,other-value
+classPrivateMethod write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticPrivateMethod read none: ,x-value,x-value,other-value,
+classStaticPrivateMethod read other: other-value,x-value,x-value,other-value,other-value
+classStaticPrivateMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticPrivateMethod write none: ,written,written,other-value,
+classStaticPrivateMethod write other: other-value,written,written,other-value,other-value
+classStaticPrivateMethod write both: other-value/x-value,written,written,other-value,other-value/written
+classGetter read none: ,x-value,x-value,other-value,
+classGetter read other: other-value,x-value,x-value,other-value,other-value
+classGetter read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classGetter write none: ,written,written,other-value,
+classGetter write other: other-value,written,written,other-value,other-value
+classGetter write both: other-value/x-value,written,written,other-value,other-value/written
+classSetter read none: ,x-value,x-value,other-value,
+classSetter read other: other-value,x-value,x-value,other-value,other-value
+classSetter read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classSetter write none: ,written,written,other-value,
+classSetter write other: other-value,written,written,other-value,other-value
+classSetter write both: other-value/x-value,written,written,other-value,other-value/written
+classGenerator read none: ,x-value,x-value,other-value,
+classGenerator read other: other-value,x-value,x-value,other-value,other-value
+classGenerator read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classGenerator write none: ,written,written,other-value,
+classGenerator write other: other-value,written,written,other-value,other-value
+classGenerator write both: other-value/x-value,written,written,other-value,other-value/written
+classAsyncMethod read none: ,x-value,x-value,other-value,
+classAsyncMethod read other: other-value,x-value,x-value,other-value,other-value
+classAsyncMethod read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classAsyncMethod write none: ,written,written,other-value,
+classAsyncMethod write other: other-value,written,written,other-value,other-value
+classAsyncMethod write both: other-value/x-value,written,written,other-value,other-value/written
+classField read none: ,x-value,x-value,other-value,
+classField read other: other-value,x-value,x-value,other-value,other-value
+classField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classField write none: ,written,written,other-value,
+classField write other: other-value,written,written,other-value,other-value
+classField write both: other-value/x-value,written,written,other-value,other-value/written
+classArrowInField read none: ,x-value,x-value,other-value,
+classArrowInField read other: other-value,x-value,x-value,other-value,other-value
+classArrowInField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classArrowInField write none: ,written,written,other-value,
+classArrowInField write other: other-value,written,written,other-value,other-value
+classArrowInField write both: other-value/x-value,written,written,other-value,other-value/written
+classMethodInField read none: ,x-value,x-value,other-value,
+classMethodInField read other: other-value,x-value,x-value,other-value,other-value
+classMethodInField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classMethodInField write none: ,written,written,other-value,
+classMethodInField write other: other-value,written,written,other-value,other-value
+classMethodInField write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticField read none: ,x-value,x-value,other-value,
+classStaticField read other: other-value,x-value,x-value,other-value,other-value
+classStaticField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticField write none: ,written,written,other-value,
+classStaticField write other: other-value,written,written,other-value,other-value
+classStaticField write both: other-value/x-value,written,written,other-value,other-value/written
+classPrivateField read none: ,x-value,x-value,other-value,
+classPrivateField read other: other-value,x-value,x-value,other-value,other-value
+classPrivateField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classPrivateField write none: ,written,written,other-value,
+classPrivateField write other: other-value,written,written,other-value,other-value
+classPrivateField write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticPrivateField read none: ,x-value,x-value,other-value,
+classStaticPrivateField read other: other-value,x-value,x-value,other-value,other-value
+classStaticPrivateField read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticPrivateField write none: ,written,written,other-value,
+classStaticPrivateField write other: other-value,written,written,other-value,other-value
+classStaticPrivateField write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticBlock read none: ,x-value,x-value,other-value,
+classStaticBlock read other: other-value,x-value,x-value,other-value,other-value
+classStaticBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticBlock write none: ,written,written,other-value,
+classStaticBlock write other: other-value,written,written,other-value,other-value
+classStaticBlock write both: other-value/x-value,written,written,other-value,other-value/written
+classArrowInStaticBlock read none: ,x-value,x-value,other-value,
+classArrowInStaticBlock read other: other-value,x-value,x-value,other-value,other-value
+classArrowInStaticBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classArrowInStaticBlock write none: ,written,written,other-value,
+classArrowInStaticBlock write other: other-value,written,written,other-value,other-value
+classArrowInStaticBlock write both: other-value/x-value,written,written,other-value,other-value/written
+classStaticBlockInStaticBlock read none: ,x-value,x-value,other-value,
+classStaticBlockInStaticBlock read other: other-value,x-value,x-value,other-value,other-value
+classStaticBlockInStaticBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classStaticBlockInStaticBlock write none: ,written,written,other-value,
+classStaticBlockInStaticBlock write other: other-value,written,written,other-value,other-value
+classStaticBlockInStaticBlock write both: other-value/x-value,written,written,other-value,other-value/written
+classConstructor read none: ,x-value,x-value,other-value,
+classConstructor read other: other-value,x-value,x-value,other-value,other-value
+classConstructor read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classConstructor write none: ,written,written,other-value,
+classConstructor write other: other-value,written,written,other-value,other-value
+classConstructor write both: other-value/x-value,written,written,other-value,other-value/written
+classDerivedConstructor read none: ,x-value,x-value,other-value,
+classDerivedConstructor read other: other-value,x-value,x-value,other-value,other-value
+classDerivedConstructor read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classDerivedConstructor write none: ,written,written,other-value,
+classDerivedConstructor write other: other-value,written,written,other-value,other-value
+classDerivedConstructor write both: other-value/x-value,written,written,other-value,other-value/written
+classNamed read none: ,functionx-value,x-value,other-value,
+classNamed read other: other-value,functionx-value,x-value,other-value,other-value
+classNamed read both: other-value/x-value,functionx-value,x-value,other-value,other-value/x-value
+classNamed write none: ,functionwritten,written,other-value,
+classNamed write other: other-value,functionwritten,written,other-value,other-value
+classNamed write both: other-value/x-value,functionwritten,written,other-value,other-value/written
+classDeclaration read none: ,x-value,x-value,other-value,
+classDeclaration read other: other-value,x-value,x-value,other-value,other-value
+classDeclaration read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+classDeclaration write none: ,written,written,other-value,
+classDeclaration write other: other-value,written,written,other-value,other-value
+classDeclaration write both: other-value/x-value,written,written,other-value,other-value/written
+callArgument read none: ,x-value,x-value,other-value,
+callArgument read other: other-value,x-value,x-value,other-value,other-value
+callArgument read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+callArgument write none: ,written,written,other-value,
+callArgument write other: other-value,written,written,other-value,other-value
+callArgument write both: other-value/x-value,written,written,other-value,other-value/written
+spreadArgument read none: ,x-value,x-value,other-value,
+spreadArgument read other: other-value,x-value,x-value,other-value,other-value
+spreadArgument read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+spreadArgument write none: ,written,written,other-value,
+spreadArgument write other: other-value,written,written,other-value,other-value
+spreadArgument write both: other-value/x-value,written,written,other-value,other-value/written
+newArgument read none: ,x-value,x-value,other-value,
+newArgument read other: other-value,x-value,x-value,other-value,other-value
+newArgument read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+newArgument write none: ,written,written,other-value,
+newArgument write other: other-value,written,written,other-value,other-value
+newArgument write both: other-value/x-value,written,written,other-value,other-value/written
+template read none: ,x-value,x-value,other-value,
+template read other: other-value,x-value,x-value,other-value,other-value
+template read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+template write none: ,written,written,other-value,
+template write other: other-value,written,written,other-value,other-value
+template write both: other-value/x-value,written,written,other-value,other-value/written
+taggedTemplate read none: ,x-value,x-value,other-value,
+taggedTemplate read other: other-value,x-value,x-value,other-value,other-value
+taggedTemplate read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+taggedTemplate write none: ,written,written,other-value,
+taggedTemplate write other: other-value,written,written,other-value,other-value
+taggedTemplate write both: other-value/x-value,written,written,other-value,other-value/written
+arrayElement read none: ,x-value,x-value,other-value,
+arrayElement read other: other-value,x-value,x-value,other-value,other-value
+arrayElement read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arrayElement write none: ,written,written,other-value,
+arrayElement write other: other-value,written,written,other-value,other-value
+arrayElement write both: other-value/x-value,written,written,other-value,other-value/written
+arraySpread read none: ,x-value,x-value,other-value,
+arraySpread read other: other-value,x-value,x-value,other-value,other-value
+arraySpread read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arraySpread write none: ,written,written,other-value,
+arraySpread write other: other-value,written,written,other-value,other-value
+arraySpread write both: other-value/x-value,written,written,other-value,other-value/written
+conditional read none: ,x-value,x-value,other-value,
+conditional read other: other-value,x-value,x-value,other-value,other-value
+conditional read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+conditional write none: ,written,written,other-value,
+conditional write other: other-value,written,written,other-value,other-value
+conditional write both: other-value/x-value,written,written,other-value,other-value/written
+logical read none: ,x-value,x-value,other-value,
+logical read other: other-value,x-value,x-value,other-value,other-value
+logical read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+logical write none: ,written,written,other-value,
+logical write other: other-value,written,written,other-value,other-value
+logical write both: other-value/x-value,written,written,other-value,other-value/written
+nullish read none: ,x-value,x-value,other-value,
+nullish read other: other-value,x-value,x-value,other-value,other-value
+nullish read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+nullish write none: ,written,written,other-value,
+nullish write other: other-value,written,written,other-value,other-value
+nullish write both: other-value/x-value,written,written,other-value,other-value/written
+comma read none: ,x-value,x-value,other-value,
+comma read other: other-value,x-value,x-value,other-value,other-value
+comma read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+comma write none: ,written,written,other-value,
+comma write other: other-value,written,written,other-value,other-value
+comma write both: other-value/x-value,written,written,other-value,other-value/written
+computedRead read none: ,undefined,x-value,other-value,
+computedRead read other: other-value,undefined,x-value,other-value,other-value
+computedRead read both: other-value/x-value,undefined,x-value,other-value,other-value/x-value
+computedRead write none: ,undefined,written,other-value,
+computedRead write other: other-value,undefined,written,other-value,other-value
+computedRead write both: other-value/x-value,undefined,written,other-value,other-value/written
+optionalCall read none: ,x-value,x-value,other-value,
+optionalCall read other: other-value,x-value,x-value,other-value,other-value
+optionalCall read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+optionalCall write none: ,written,written,other-value,
+optionalCall write other: other-value,written,written,other-value,other-value
+optionalCall write both: other-value/x-value,written,written,other-value,other-value/written
+optionalRead read none: ,undefined,x-value,other-value,
+optionalRead read other: other-value,undefined,x-value,other-value,other-value
+optionalRead read both: other-value/x-value,undefined,x-value,other-value,other-value/x-value
+optionalRead write none: ,undefined,written,other-value,
+optionalRead write other: other-value,undefined,written,other-value,other-value
+optionalRead write both: other-value/x-value,undefined,written,other-value,other-value/written
+unary read none: ,string,x-value,other-value,
+unary read other: other-value,string,x-value,other-value,other-value
+unary read both: other-value/x-value,string,x-value,other-value,other-value/x-value
+unary write none: ,string,written,other-value,
+unary write other: other-value,string,written,other-value,other-value
+unary write both: other-value/x-value,string,written,other-value,other-value/written
+binary read none: ,x-value,x-value,other-value,
+binary read other: other-value,x-value,x-value,other-value,other-value
+binary read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+binary write none: ,written,written,other-value,
+binary write other: other-value,written,written,other-value,other-value
+binary write both: other-value/x-value,written,written,other-value,other-value/written
+destructuringDefault read none: ,x-value,x-value,other-value,
+destructuringDefault read other: other-value,x-value,x-value,other-value,other-value
+destructuringDefault read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+destructuringDefault write none: ,written,written,other-value,
+destructuringDefault write other: other-value,written,written,other-value,other-value
+destructuringDefault write both: other-value/x-value,written,written,other-value,other-value/written
+destructuringKey read none: ,undefined,x-value,other-value,
+destructuringKey read other: other-value,undefined,x-value,other-value,other-value
+destructuringKey read both: other-value/x-value,undefined,x-value,other-value,other-value/x-value
+destructuringKey write none: ,undefined,written,other-value,
+destructuringKey write other: other-value,undefined,written,other-value,other-value
+destructuringKey write both: other-value/x-value,undefined,written,other-value,other-value/written
+destructuringAssignment read none: ,x-value,x-value,other-value,
+destructuringAssignment read other: other-value,x-value,x-value,other-value,other-value
+destructuringAssignment read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+destructuringAssignment write none: ,written,written,other-value,
+destructuringAssignment write other: other-value,written,written,other-value,other-value
+destructuringAssignment write both: other-value/x-value,written,written,other-value,other-value/written
+arrayDestructuring read none: ,x-value,x-value,other-value,
+arrayDestructuring read other: other-value,x-value,x-value,other-value,other-value
+arrayDestructuring read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+arrayDestructuring write none: ,written,written,other-value,
+arrayDestructuring write other: other-value,written,written,other-value,other-value
+arrayDestructuring write both: other-value/x-value,written,written,other-value,other-value/written
+parameterPattern read none: ,x-value,x-value,other-value,
+parameterPattern read other: other-value,x-value,x-value,other-value,other-value
+parameterPattern read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+parameterPattern write none: ,written,written,other-value,
+parameterPattern write other: other-value,written,written,other-value,other-value
+parameterPattern write both: other-value/x-value,written,written,other-value,other-value/written
+restPattern read none: ,x-value,x-value,other-value,
+restPattern read other: other-value,x-value,x-value,other-value,other-value
+restPattern read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+restPattern write none: ,written,written,other-value,
+restPattern write other: other-value,written,written,other-value,other-value
+restPattern write both: other-value/x-value,written,written,other-value,other-value/written
+ifTest read none: ,x-value,x-value,other-value,
+ifTest read other: other-value,x-value,x-value,other-value,other-value
+ifTest read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+ifTest write none: ,written,written,other-value,
+ifTest write other: other-value,written,written,other-value,other-value
+ifTest write both: other-value/x-value,written,written,other-value,other-value/written
+block read none: ,x-value,x-value,other-value,
+block read other: other-value,x-value,x-value,other-value,other-value
+block read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+block write none: ,written,written,other-value,
+block write other: other-value,written,written,other-value,other-value
+block write both: other-value/x-value,written,written,other-value,other-value/written
+forInit read none: ,x-value,x-value,other-value,
+forInit read other: other-value,x-value,x-value,other-value,other-value
+forInit read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forInit write none: ,written,written,other-value,
+forInit write other: other-value,written,written,other-value,other-value
+forInit write both: other-value/x-value,written,written,other-value,other-value/written
+forTest read none: ,x-value,x-value,other-value,
+forTest read other: other-value,x-value,x-value,other-value,other-value
+forTest read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forTest write none: ,written,written,other-value,
+forTest write other: other-value,written,written,other-value,other-value
+forTest write both: other-value/x-value,written,written,other-value,other-value/written
+forUpdate read none: ,x-value,x-value,other-value,
+forUpdate read other: other-value,x-value,x-value,other-value,other-value
+forUpdate read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forUpdate write none: ,written,written,other-value,
+forUpdate write other: other-value,written,written,other-value,other-value
+forUpdate write both: other-value/x-value,written,written,other-value,other-value/written
+forBody read none: ,x-value,x-value,other-value,
+forBody read other: other-value,x-value,x-value,other-value,other-value
+forBody read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forBody write none: ,written,written,other-value,
+forBody write other: other-value,written,written,other-value,other-value
+forBody write both: other-value/x-value,written,written,other-value,other-value/written
+forIn read none: ,x-value,x-value,other-value,
+forIn read other: other-value,x-value,x-value,other-value,other-value
+forIn read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forIn write none: ,written,written,other-value,
+forIn write other: other-value,written,written,other-value,other-value
+forIn write both: other-value/x-value,written,written,other-value,other-value/written
+forInBody read none: ,x-value,x-value,other-value,
+forInBody read other: other-value,x-value,x-value,other-value,other-value
+forInBody read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forInBody write none: ,written,written,other-value,
+forInBody write other: other-value,written,written,other-value,other-value
+forInBody write both: other-value/x-value,written,written,other-value,other-value/written
+forOf read none: ,x-value,x-value,other-value,
+forOf read other: other-value,x-value,x-value,other-value,other-value
+forOf read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forOf write none: ,written,written,other-value,
+forOf write other: other-value,written,written,other-value,other-value
+forOf write both: other-value/x-value,written,written,other-value,other-value/written
+forOfPattern read none: ,x-value,x-value,other-value,
+forOfPattern read other: other-value,x-value,x-value,other-value,other-value
+forOfPattern read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forOfPattern write none: ,written,written,other-value,
+forOfPattern write other: other-value,written,written,other-value,other-value
+forOfPattern write both: other-value/x-value,written,written,other-value,other-value/written
+forOfBody read none: ,x-value,x-value,other-value,
+forOfBody read other: other-value,x-value,x-value,other-value,other-value
+forOfBody read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+forOfBody write none: ,written,written,other-value,
+forOfBody write other: other-value,written,written,other-value,other-value
+forOfBody write both: other-value/x-value,written,written,other-value,other-value/written
+whileTest read none: ,x-value,x-value,other-value,
+whileTest read other: other-value,x-value,x-value,other-value,other-value
+whileTest read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+whileTest write none: ,written,written,other-value,
+whileTest write other: other-value,written,written,other-value,other-value
+whileTest write both: other-value/x-value,written,written,other-value,other-value/written
+doWhile read none: ,x-value,x-value,other-value,
+doWhile read other: other-value,x-value,x-value,other-value,other-value
+doWhile read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+doWhile write none: ,written,written,other-value,
+doWhile write other: other-value,written,written,other-value,other-value
+doWhile write both: other-value/x-value,written,written,other-value,other-value/written
+switchValue read none: ,d,x-value,other-value,
+switchValue read other: other-value,d,x-value,other-value,other-value
+switchValue read both: other-value/x-value,d,x-value,other-value,other-value/x-value
+switchValue write none: ,d,written,other-value,
+switchValue write other: other-value,d,written,other-value,other-value
+switchValue write both: other-value/x-value,d,written,other-value,other-value/written
+switchCase read none: ,d,x-value,other-value,
+switchCase read other: other-value,d,x-value,other-value,other-value
+switchCase read both: other-value/x-value,d,x-value,other-value,other-value/x-value
+switchCase write none: ,d,written,other-value,
+switchCase write other: other-value,d,written,other-value,other-value
+switchCase write both: other-value/x-value,d,written,other-value,other-value/written
+switchBody read none: ,x-value,x-value,other-value,
+switchBody read other: other-value,x-value,x-value,other-value,other-value
+switchBody read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+switchBody write none: ,written,written,other-value,
+switchBody write other: other-value,written,written,other-value,other-value
+switchBody write both: other-value/x-value,written,written,other-value,other-value/written
+tryBlock read none: ,x-value,x-value,other-value,
+tryBlock read other: other-value,x-value,x-value,other-value,other-value
+tryBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+tryBlock write none: ,written,written,other-value,
+tryBlock write other: other-value,written,written,other-value,other-value
+tryBlock write both: other-value/x-value,written,written,other-value,other-value/written
+catchBlock read none: ,x-value,x-value,other-value,
+catchBlock read other: other-value,x-value,x-value,other-value,other-value
+catchBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+catchBlock write none: ,written,written,other-value,
+catchBlock write other: other-value,written,written,other-value,other-value
+catchBlock write both: other-value/x-value,written,written,other-value,other-value/written
+catchPattern read none: ,x-value,x-value,other-value,
+catchPattern read other: other-value,x-value,x-value,other-value,other-value
+catchPattern read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+catchPattern write none: ,written,written,other-value,
+catchPattern write other: other-value,written,written,other-value,other-value
+catchPattern write both: other-value/x-value,written,written,other-value,other-value/written
+finallyBlock read none: ,x-value,x-value,other-value,
+finallyBlock read other: other-value,x-value,x-value,other-value,other-value
+finallyBlock read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+finallyBlock write none: ,written,written,other-value,
+finallyBlock write other: other-value,written,written,other-value,other-value
+finallyBlock write both: other-value/x-value,written,written,other-value,other-value/written
+throwValue read none: ,x-value,x-value,other-value,
+throwValue read other: other-value,x-value,x-value,other-value,other-value
+throwValue read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+throwValue write none: ,written,written,other-value,
+throwValue write other: other-value,written,written,other-value,other-value
+throwValue write both: other-value/x-value,written,written,other-value,other-value/written
+labelled read none: ,x-value,x-value,other-value,
+labelled read other: other-value,x-value,x-value,other-value,other-value
+labelled read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+labelled write none: ,written,written,other-value,
+labelled write other: other-value,written,written,other-value,other-value
+labelled write both: other-value/x-value,written,written,other-value,other-value/written
+withObject read none: ,x-value,x-value,other-value,
+withObject read other: other-value,x-value,x-value,other-value,other-value
+withObject read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+withObject write none: ,written,written,other-value,
+withObject write other: other-value,written,written,other-value,other-value
+withObject write both: other-value/x-value,written,written,other-value,other-value/written
+withBody read none: ,x-value,x-value,other-value,
+withBody read other: other-value,x-value,x-value,other-value,other-value
+withBody read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+withBody write none: ,written,written,other-value,
+withBody write other: other-value,written,written,other-value,other-value
+withBody write both: other-value/x-value,written,written,other-value,other-value/written
+parenthesized read none: ,x-value,x-value,other-value,
+parenthesized read other: other-value,x-value,x-value,other-value,other-value
+parenthesized read both: other-value/x-value,x-value,x-value,other-value,other-value/x-value
+parenthesized write none: ,written,written,other-value,
+parenthesized write other: other-value,written,written,other-value,other-value
+parenthesized write both: other-value/x-value,written,written,other-value,other-value/written
+plain declare: number1,undefined1,number1,undefined1
+nestedFunction declare: undefined1,undefined1,undefined1,undefined1
+arrow declare: undefined1,undefined1,undefined1,undefined1
+arrowInArrow declare: undefined1,undefined1,undefined1,undefined1
+functionDefault declare: undefined1,undefined1,undefined1,undefined1
+arrowDefault declare: undefined1,undefined1,undefined1,undefined1
+generator declare: undefined1,undefined1,undefined1,undefined1
+generatorDefault declare: undefined1,undefined1,undefined1,undefined1
+asyncFunction declare: undefined1,undefined1,undefined1,undefined1
+asyncArrow declare: undefined1,undefined1,undefined1,undefined1
+asyncGenerator declare: undefined1,undefined1,undefined1,undefined1
+objectMethod declare: undefined1,undefined1,undefined1,undefined1
+objectMethodDefault declare: undefined1,undefined1,undefined1,undefined1
+objectGetter declare: undefined1,undefined1,undefined1,undefined1
+objectSetter declare: undefined1,undefined1,undefined1,undefined1
+objectGenerator declare: undefined1,undefined1,undefined1,undefined1
+objectAsyncMethod declare: undefined1,undefined1,undefined1,undefined1
+objectAsyncGenerator declare: undefined1,undefined1,undefined1,undefined1
+objectArrowInMethod declare: undefined1,undefined1,undefined1,undefined1
+objectMethodInMethod declare: undefined1,undefined1,undefined1,undefined1
+objectKey declare: number1,undefined1,number1,undefined1
+objectMethodKey declare: number1,undefined1,number1,undefined1
+objectGetterKey declare: number1,undefined1,number1,undefined1
+objectSetterKey declare: number1,undefined1,number1,undefined1
+objectGeneratorKey declare: number1,undefined1,number1,undefined1
+objectAsyncKey declare: number1,undefined1,number1,undefined1
+objectValue declare: number1,undefined1,number1,undefined1
+objectSpread declare: number1,undefined1,number1,undefined1
+callArgument declare: number1,undefined1,number1,undefined1
+spreadArgument declare: number1,undefined1,number1,undefined1
+newArgument declare: number1,undefined1,number1,undefined1
+template declare: number1,undefined1,number1,undefined1
+taggedTemplate declare: number1,undefined1,number1,undefined1
+arrayElement declare: number1,undefined1,number1,undefined1
+arraySpread declare: number1,undefined1,number1,undefined1
+conditional declare: number1,undefined1,number1,undefined1
+logical declare: number1,undefined1,number1,undefined1
+nullish declare: number1,undefined1,number1,undefined1
+comma declare: number1,undefined1,number1,undefined1
+computedRead declare: number1,undefined1,number1,undefined1
+optionalCall declare: number1,undefined1,number1,undefined1
+optionalRead declare: number1,undefined1,number1,undefined1
+unary declare: number1,undefined1,number1,undefined1
+binary declare: number1,undefined1,number1,undefined1
+destructuringDefault declare: number1,undefined1,number1,undefined1
+destructuringKey declare: number1,undefined1,number1,undefined1
+destructuringAssignment declare: number1,undefined1,number1,undefined1
+arrayDestructuring declare: number1,undefined1,number1,undefined1
+parameterPattern declare: undefined1,undefined1,undefined1,undefined1
+restPattern declare: undefined1,undefined1,undefined1,undefined1
+ifTest declare: number1,undefined1,number1,undefined1
+block declare: number1,undefined1,number1,undefined1
+forInit declare: number1,undefined1,number1,undefined1
+forTest declare: number1,undefined1,number1,undefined1
+forUpdate declare: number1,undefined1,number1,undefined1
+forBody declare: number1,undefined1,number1,undefined1
+forIn declare: number1,undefined1,number1,undefined1
+forInBody declare: number1,undefined1,number1,undefined1
+forOf declare: number1,undefined1,number1,undefined1
+forOfPattern declare: number1,undefined1,number1,undefined1
+forOfBody declare: number1,undefined1,number1,undefined1
+whileTest declare: number1,undefined1,number1,undefined1
+doWhile declare: number1,undefined1,number1,undefined1
+switchValue declare: number1,undefined1,number1,undefined1
+switchCase declare: number1,undefined1,number1,undefined1
+switchBody declare: number1,undefined1,number1,undefined1
+tryBlock declare: number1,undefined1,number1,undefined1
+catchBlock declare: number1,undefined1,number1,undefined1
+catchPattern declare: number1,undefined1,number1,undefined1
+finallyBlock declare: number1,undefined1,number1,undefined1
+throwValue declare: number1,undefined1,number1,undefined1
+labelled declare: number1,undefined1,number1,undefined1
+withObject declare: number1,undefined1,number1,undefined1
+withBody declare: number1,undefined1,number1,undefined1
+parenthesized declare: number1,undefined1,number1,undefined1

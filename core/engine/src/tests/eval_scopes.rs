@@ -10,6 +10,11 @@
 //! `eval_scopes/calls_expected.txt` holds the results that Node gives. The
 //! `calls_annex_b` files do the same for function declarations in blocks, which
 //! need the `annex-b` feature.
+//!
+//! `eval_scopes/positions.js` puts an `eval` in each kind of place that can hold
+//! one, with the results that Node gives in `eval_scopes/positions_expected.txt`.
+//! The compiler has to find each of them, because it keeps variables in
+//! registers when no `eval` can use them.
 
 use std::time::{Duration, Instant};
 
@@ -20,6 +25,9 @@ const EXPECTED: &str = include_str!("eval_scopes/expected.txt");
 
 const CALLS: &str = include_str!("eval_scopes/calls.js");
 const CALLS_EXPECTED: &str = include_str!("eval_scopes/calls_expected.txt");
+
+const POSITIONS: &str = include_str!("eval_scopes/positions.js");
+const POSITIONS_EXPECTED: &str = include_str!("eval_scopes/positions_expected.txt");
 
 #[cfg(feature = "annex-b")]
 const CALLS_ANNEX_B: &str = include_str!("eval_scopes/calls_annex_b.js");
@@ -99,6 +107,7 @@ pub(crate) fn cases() -> Vec<(String, String, String)> {
         .chain(
             [
                 ("calls", CALLS, CALLS_EXPECTED),
+                ("positions", POSITIONS, POSITIONS_EXPECTED),
                 #[cfg(feature = "annex-b")]
                 ("calls_annex_b", CALLS_ANNEX_B, CALLS_ANNEX_B_EXPECTED),
             ]

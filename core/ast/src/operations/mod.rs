@@ -100,9 +100,12 @@ where
             node.statement().visit_with(self)
         }
 
-        // Functions, blocks, loops, `switch` and `catch` store whether they
-        // contain a direct `eval` when they are built. Reading that answer
-        // keeps an enclosing node from searching the same subtree again.
+        // Functions, methods, class fields, static blocks, blocks, loops,
+        // `switch` and `catch` store whether they contain a direct `eval` when
+        // they are built. Reading that answer keeps an enclosing node from
+        // searching the same subtree again. An `eval` inside of a function can
+        // use every variable around that function, so the enclosing nodes
+        // contain it as well.
 
         fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
             if self.0 == ContainsSymbol::DirectEval {
@@ -273,9 +276,7 @@ where
         fn visit_class_element(&mut self, node: &'ast ClassElement) -> ControlFlow<Self::BreakTy> {
             match node {
                 ClassElement::MethodDefinition(m) => {
-                    if self.0 == ContainsSymbol::DirectEval {
-                        return ControlFlow::Continue(());
-                    }
+                    self.visit_contains_eval(m.contains_direct_eval)?;
 
                     if let ClassElementName::PropertyName(name) = m.name() {
                         name.visit_with(self)
@@ -284,8 +285,17 @@ where
                     }
                 }
                 ClassElement::FieldDefinition(field)
-                | ClassElement::StaticFieldDefinition(field) => field.name.visit_with(self),
-                _ => ControlFlow::Continue(()),
+                | ClassElement::StaticFieldDefinition(field) => {
+                    self.visit_contains_eval(field.contains_direct_eval)?;
+                    field.name.visit_with(self)
+                }
+                ClassElement::PrivateFieldDefinition(field)
+                | ClassElement::PrivateStaticFieldDefinition(field) => {
+                    self.visit_contains_eval(field.contains_direct_eval)
+                }
+                ClassElement::StaticBlock(block) => {
+                    self.visit_contains_eval(block.contains_direct_eval)
+                }
             }
         }
 
@@ -294,9 +304,7 @@ where
             node: &'ast PropertyDefinition,
         ) -> ControlFlow<Self::BreakTy> {
             if let PropertyDefinition::MethodDefinition(m) = node {
-                if self.0 == ContainsSymbol::DirectEval {
-                    return ControlFlow::Continue(());
-                }
+                self.visit_contains_eval(m.contains_direct_eval)?;
 
                 if self.0 == ContainsSymbol::MethodDefinition {
                     return ControlFlow::Break(());
