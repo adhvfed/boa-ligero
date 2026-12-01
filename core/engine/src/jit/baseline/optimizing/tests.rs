@@ -1086,3 +1086,39 @@ fn optimized_code_computes_typeof_and_loads_string_literals() {
     );
     assert!(stats.entries >= 2_000, "{stats:?}");
 }
+
+#[test]
+fn optimized_code_computes_int32_remainders_and_leaves_for_the_rest() {
+    const SOURCE: &str = r#"
+function make() {
+    const lefts = [0, 1, -1, 7, -7, 2147483647, -2147483648, 10, -10, 5.5, NaN, Infinity, 100];
+    const rights = [1, 2, 3, -1, -3, 0, 2147483647, -2147483648, 4, 0.5, Infinity, 7, 5];
+    function mod(i) {
+        const a = lefts[i % 13];
+        const b = rights[(i >> 2) % 13];
+        return a % b;
+    }
+    return mod;
+}
+const mod = make();
+const seen = [];
+for (let i = 0; i < 1500; ++i) {
+    const r = mod(i);
+    if (i < 169 * 3) seen.push(Object.is(r, -0) ? '-0' : String(r));
+}
+function plain(i) { return (i * 7 + 3) % 13; }
+function negative(i) { return (-(i & 7) - 1) % 9; }
+let plainTotal = 0;
+for (let i = 0; i < 2000; ++i) plainTotal += plain(i) + negative(i) * 3;
+plainTotal + '#' + seen.join(',').length + ':' + seen.slice(0, 40).join(',') + '|' + seen.slice(300, 340).join(',');
+    "#;
+    // Negative dividends, a zero divisor, `-0`, the smallest int32, doubles
+    // and `NaN` give the same results as in the interpreter. The ones that
+    // give `-0` or `NaN` leave optimized code, and the plain and the negative
+    // remainder stay in it.
+    let stats = differential(
+        SOURCE,
+        "-14999#1543:0,0,-0,0,-1,1,-0,0,-1,2.5,NaN,NaN,0,0,0,-0,1,-1,1,-2,NaN,NaN,NaN,NaN,NaN,100,0,1,-1,7,-7,2147483647,-0,2,-2,1.5,NaN,NaN,0,0|1,-1,7,-7,1,-2,3,-3,0.5,NaN,NaN,0,0,0,-0,0,-1,1,-0,0,-1,2.5,NaN,NaN,0,0,0,-0,1,-1,1,-2,NaN,NaN,NaN,NaN,NaN,100,0,1",
+    );
+    assert!(stats.entries >= 1_000, "{stats:?}");
+}
