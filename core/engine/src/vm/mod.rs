@@ -273,6 +273,11 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) native_builtin_fast_calls: u64,
 
+    /// The reads of a property of a primitive that its inline cache or its prototype chain
+    /// served.
+    #[cfg(test)]
+    pub(crate) primitive_reads: std::cell::Cell<u64>,
+
     /// Makes calls skip the leaf functions of built-ins, so that a test can compare them.
     #[cfg(test)]
     pub(crate) leaves_disabled: bool,
@@ -873,6 +878,8 @@ impl Vm {
             pure_numeric_loop_cache_hits: 0,
             #[cfg(test)]
             native_builtin_fast_calls: 0,
+            #[cfg(test)]
+            primitive_reads: std::cell::Cell::new(0),
             #[cfg(test)]
             leaves_disabled: false,
             #[cfg(test)]

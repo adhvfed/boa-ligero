@@ -15,6 +15,7 @@ use crate::{
         },
     },
     property::PropertyKey,
+    string::StaticJsStrings,
 };
 
 mod write;
@@ -580,6 +581,24 @@ pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) ->
     cache
         .read_data_deep(&object)
         .or_else(|| read_uncached_data(&object, cache))
+}
+
+/// Read a named data property for a primitive receiver, from the prototype that its type has
+/// (`String.prototype` for a string) or from the objects after it. Returns `None` for accessors,
+/// exotic objects after the first one, and missing properties, which need the generic lookup.
+///
+/// The first object may be a string wrapper, like `String.prototype`. A wrapper answers for
+/// its indices and for `length`, so those names are not read here. Any other name works as it
+/// does for an ordinary object.
+pub(crate) fn read_data_of_primitive(prototype: &JsObject, cache: &InlineCache) -> Option<JsValue> {
+    let object = prototype.try_borrow().ok()?;
+    if let Some(value) = cache.read_data(&object) {
+        return Some(value);
+    }
+    if !prototype.uses_ordinary_property_reads() && cache.name == StaticJsStrings::LENGTH {
+        return None;
+    }
+    read_uncached_data(&object, cache)
 }
 
 /// Resolve ordinary data properties even when many receivers share the site.
