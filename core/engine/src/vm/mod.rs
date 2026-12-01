@@ -2134,7 +2134,8 @@ impl Context {
                         let regs = self.vm.stack.stack.as_mut_ptr().add((*frame).rp as usize);
                         let ip = operands.as_ptr().cast::<u8>().cast_const();
                         let base = ip.sub(pc as usize + 1);
-                        chain(self, frame, ip, regs, base, steps, &mut completion)
+                        let end = base.add((&(*frame).code_block).bytecode.interpreter_bytes().len());
+                        chain(self, frame, ip, regs, base, end, steps, &mut completion)
                     } else {
                         opcode.dispatch_interpreter(self, pc, operands, &mut completion)
                     }

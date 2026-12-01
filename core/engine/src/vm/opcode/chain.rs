@@ -35,10 +35,11 @@ pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
 pub(crate) const B_UNGUARDED: bool = false;
 
 /// Counts how often each chained handler ran its fast body and how often it gave up.
-pub(crate) const STATS: bool = false;
+pub(crate) const STATS: bool = true;
 
 pub(crate) static mut HITS: [u64; 256] = [0; 256];
 pub(crate) static mut MISSES: [u64; 256] = [0; 256];
+pub(crate) static mut FALLBACKS: [u64; 256] = [0; 256];
 pub(crate) static mut ENTRIES: u64 = 0;
 
 unsafe extern "C" {
@@ -51,13 +52,17 @@ extern "C" fn print_stats() {
         let hits: u64 = HITS.iter().sum();
         let misses: u64 = MISSES.iter().sum();
         eprintln!("chain_entries={ENTRIES} chain_hits={hits} chain_misses={misses}");
+        let falls: u64 = FALLBACKS.iter().sum();
+        eprintln!("chain_fallbacks={falls}");
         for op in 0..256usize {
-            if HITS[op] + MISSES[op] > 0 {
+            if HITS[op] + MISSES[op] + FALLBACKS[op] > 0 {
                 eprintln!(
-                    "chain_op {} hits={} misses={}",
+                    "chain_op {} {} hits={} misses={} fallbacks={}",
+                    op,
                     super::Opcode::decode(op as u8).as_str(),
                     HITS[op],
-                    MISSES[op]
+                    MISSES[op],
+                    FALLBACKS[op]
                 );
             }
         }
@@ -76,6 +81,7 @@ pub(super) type ChainFn = unsafe fn(
     *mut CallFrame,
     *const u8,
     *mut JsValue,
+    *const u8,
     *const u8,
     u32,
     &mut Option<CompletionRecord>,
@@ -643,17 +649,21 @@ unsafe fn fallback(
     ip: *const u8,
     _regs: *mut JsValue,
     base: *const u8,
+    end: *const u8,
     steps: u32,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     // SAFETY: `ip` is just after an opcode of the current image.
     unsafe {
         let opcode = *ip.sub(1) as usize;
+        if STATS {
+            MISSES[opcode] += 0;
+            FALLBACKS[opcode] += 1;
+        }
         let pc = ip.sub(1).offset_from(base) as usize;
-        let length = (*frame).code_block.bytecode.interpreter_bytes().len();
         let operands = NonNull::slice_from_raw_parts(
             NonNull::new_unchecked(ip.cast_mut()),
-            length - pc - 1,
+            end.offset_from(ip) as usize,
         );
         if INTERPRETER_HANDLERS[opcode](ctx, pc as u32, operands, completion) {
             return true;
@@ -662,7 +672,7 @@ unsafe fn fallback(
             let next = base.add((*frame).pc as usize);
             let regs = ctx.vm.stack.stack.as_mut_ptr().add((*frame).rp as usize);
             let opcode = *next as usize;
-            return CHAIN_NEXT[opcode](ctx, frame, next.add(1), regs, base, steps - 1, completion);
+            return CHAIN_NEXT[opcode](ctx, frame, next.add(1), regs, base, end, steps - 1, completion);
         }
         if steps != 0 && ctx.requires_execution_checkpoints() {
             ctx.refund_fused_instructions(steps);
@@ -679,6 +689,7 @@ macro_rules! chained {
             ip: *const u8,
             regs: *mut JsValue,
             base: *const u8,
+            end: *const u8,
             steps: u32,
             completion: &mut Option<CompletionRecord>,
         ) -> bool {
@@ -689,7 +700,7 @@ macro_rules! chained {
                     if STATS {
                         MISSES[*ip.sub(1) as usize] += 1;
                     }
-                    return fallback(ctx, frame, ip, regs, base, steps, completion);
+                    return fallback(ctx, frame, ip, regs, base, end, steps, completion);
                 }
                 if STATS {
                     HITS[*ip.sub(1) as usize] += 1;
@@ -704,6 +715,7 @@ macro_rules! chained {
                     next.add(1),
                     regs,
                     base,
+                    end,
                     steps - 1,
                     completion,
                 );
