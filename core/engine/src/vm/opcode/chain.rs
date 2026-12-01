@@ -30,6 +30,43 @@ pub(crate) const MODE: u8 = 2;
 /// Whether the cached read skips the borrow flags and the bounds checks.
 pub(crate) const B_UNGUARDED: bool = false;
 
+/// Counts how often each chained handler ran its fast body and how often it gave up.
+pub(crate) const STATS: bool = true;
+
+pub(crate) static mut HITS: [u64; 256] = [0; 256];
+pub(crate) static mut MISSES: [u64; 256] = [0; 256];
+pub(crate) static mut ENTRIES: u64 = 0;
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+extern "C" fn print_stats() {
+    // SAFETY: single thread, at exit.
+    unsafe {
+        let hits: u64 = HITS.iter().sum();
+        let misses: u64 = MISSES.iter().sum();
+        eprintln!("chain_entries={ENTRIES} chain_hits={hits} chain_misses={misses}");
+        for op in 0..256usize {
+            if HITS[op] + MISSES[op] > 0 {
+                eprintln!(
+                    "chain_op {} hits={} misses={}",
+                    super::Opcode::decode(op as u8).as_str(),
+                    HITS[op],
+                    MISSES[op]
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn register_stats() {
+    // SAFETY: registering a plain function.
+    unsafe {
+        atexit(print_stats);
+    }
+}
+
 pub(super) type ChainFn = unsafe fn(
     &mut Context,
     *mut CallFrame,
@@ -379,7 +416,7 @@ unsafe fn leave(
     if unused != 0 && ctx.requires_execution_checkpoints() {
         ctx.refund_fused_instructions(unused);
     }
-    false
+    std::hint::black_box(false)
 }
 
 /// Runs the opcode with the general handler and leaves the chain.
@@ -424,7 +461,13 @@ macro_rules! chained {
             unsafe {
                 let next = $fast(ctx, frame, regs, base, ip);
                 if next.is_null() {
+                    if STATS {
+                        MISSES[*ip.sub(1) as usize] += 1;
+                    }
                     return fallback(ctx, frame, ip, regs, base, steps, completion);
+                }
+                if STATS {
+                    HITS[*ip.sub(1) as usize] += 1;
                 }
                 if steps == 0 {
                     return leave(ctx, frame, next, base, 0);

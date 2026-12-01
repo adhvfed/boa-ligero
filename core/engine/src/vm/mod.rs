@@ -2124,6 +2124,12 @@ impl Context {
                         } else {
                             opcode::chain::CHAIN_LIMIT
                         };
+                        if opcode::chain::STATS {
+                            opcode::chain::ENTRIES += 1;
+                            if opcode::chain::ENTRIES == 1 {
+                                opcode::chain::register_stats();
+                            }
+                        }
                         let frame = self.vm.current_frame_ptr.as_ptr();
                         let regs = self.vm.stack.stack.as_mut_ptr().add((*frame).rp as usize);
                         let ip = operands.as_ptr().cast::<u8>().cast_const();
