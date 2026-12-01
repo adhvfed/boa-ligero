@@ -16,7 +16,10 @@ use std::{
 
 use boa_gc::{Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap};
 
-use super::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
+use super::{
+    internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
+    legacy_platform_object::LegacyPlatformObjectType,
+};
 
 /// Represents a type that can be stored inside a `JsObject`.
 ///
@@ -39,12 +42,27 @@ use super::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 /// assert_eq!(object.downcast_ref::<CustomStruct>().unwrap().counter, 5);
 /// ```
 pub trait JsData {
+    /// Gives objects that hold this data their own indexed and named properties, as Web IDL
+    /// describes for "legacy platform objects". The default is an ordinary object.
+    ///
+    /// The function runs once for each object that is created, so one Rust type can serve several
+    /// interfaces. See [`LegacyPlatformObjectType`] for an example.
+    fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType>
+    where
+        Self: Sized, // Avoids adding this method to `NativeObject`'s vtable.
+    {
+        None
+    }
+
     #[doc(hidden)]
     fn internal_methods(&self) -> &'static InternalObjectMethods
     where
         Self: Sized, // Avoids adding this method to `NativeObject`'s vtable.
     {
-        &ORDINARY_INTERNAL_METHODS
+        match self.legacy_platform_object_type() {
+            Some(legacy) => &legacy.methods,
+            None => &ORDINARY_INTERNAL_METHODS,
+        }
     }
 }
 

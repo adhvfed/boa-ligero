@@ -21,6 +21,8 @@ use crate::{
     vm::source_info::NativeSourceInfo,
 };
 
+pub(crate) use super::legacy_platform_object::LegacyHooks;
+
 pub(crate) mod immutable_prototype;
 pub(crate) mod prototype;
 pub(crate) mod string;
@@ -376,7 +378,10 @@ impl JsObject {
 /// Then, reference this static in the creation phase of an `ObjectData`.
 ///
 /// E.g. `ObjectData::string`
-pub(crate) static ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+pub(crate) static ORDINARY_INTERNAL_METHODS: InternalObjectMethods = ORDINARY_METHODS;
+
+/// The value of [`ORDINARY_INTERNAL_METHODS`], for constants that start from it.
+pub(crate) const ORDINARY_METHODS: InternalObjectMethods = InternalObjectMethods {
     __get_prototype_of__: ordinary_get_prototype_of,
     __set_prototype_of__: ordinary_set_prototype_of,
     __is_extensible__: ordinary_is_extensible,
@@ -391,7 +396,8 @@ pub(crate) static ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObj
     __own_property_keys__: ordinary_own_property_keys,
     __call__: non_existent_call,
     __construct__: non_existent_construct,
-    ordinary_property_reads: true,
+    property_reads: READS_ALL,
+    legacy: LegacyHooks::NONE,
 };
 
 /// The internal representation of the internal methods of a `JsObject`.
@@ -454,9 +460,23 @@ pub struct InternalObjectMethods {
         argument_count: usize,
         context: &mut InternalMethodCallContext<'_>,
     ) -> JsResult<CallValue>,
-    /// Clear this for vtables that override property reads or own-property lookup.
-    pub(crate) ordinary_property_reads: bool,
+    /// Which keys [`JsObject::uses_ordinary_property_reads`] and [`JsObject::uses_ordinary_named_reads`]
+    /// may treat as ordinary: [`READS_ALL`], [`READS_NAMED`] or [`READS_NONE`]. Clear it for vtables
+    /// that override property reads or own-property lookup.
+    pub(crate) property_reads: u8,
+    /// The functions of a legacy platform object. Empty for every other vtable.
+    pub(crate) legacy: LegacyHooks,
 }
+
+/// Reads of no key are known to be ordinary.
+pub(crate) const READS_NONE: u8 = 0;
+
+/// Reads of a string or symbol key that is not an index are ordinary: the object has no
+/// own or inherited surprise for them, including a miss.
+pub(crate) const READS_NAMED: u8 = 1;
+
+/// Reads of every key are ordinary.
+pub(crate) const READS_ALL: u8 = 3;
 
 /// The return value of an internal method (`[[Call]]` or `[[Construct]]`).
 ///

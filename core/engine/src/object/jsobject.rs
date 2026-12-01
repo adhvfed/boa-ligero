@@ -5,7 +5,7 @@
 use super::{
     IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
     WeakJsObject,
-    internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
+    internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
     shape::{RootShape, Shape},
 };
 use crate::{
@@ -499,7 +499,15 @@ impl JsObject {
     #[inline]
     #[must_use]
     pub(crate) fn uses_ordinary_property_reads(&self) -> bool {
-        self.vtable().ordinary_property_reads
+        self.vtable().property_reads == READS_ALL
+    }
+
+    /// Whether reads of a string or symbol key that is not an index use the ordinary internal
+    /// methods. A legacy platform object with only indexed properties does, for the keys that
+    /// its indexed properties cannot answer for. The key must not be an index.
+    #[inline]
+    pub(crate) fn uses_ordinary_named_reads(&self) -> bool {
+        self.vtable().property_reads & READS_NAMED != 0
     }
 
     /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.

@@ -125,7 +125,7 @@ impl InlineCache {
                 let expected = entry.prototype_shape.as_ref()?;
                 let receiver = entry.shape.upgrade()?.as_shared()?.clone();
                 let prototype = receiver.prototype()?;
-                if !prototype.uses_ordinary_property_reads() {
+                if !prototype.uses_ordinary_named_reads() {
                     return None;
                 }
                 let (field, value_bits) = {

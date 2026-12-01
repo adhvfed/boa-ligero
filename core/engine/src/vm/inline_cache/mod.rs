@@ -334,7 +334,7 @@ impl InlineCache {
         }
         let Some((prototype_shape, holder_shape, index)) = shape.with_prototype(|prototype| {
             let prototype = prototype?;
-            if !prototype.uses_ordinary_property_reads() {
+            if !prototype.uses_ordinary_named_reads() {
                 return None;
             }
             let prototype = prototype.try_borrow().ok()?;
@@ -344,7 +344,7 @@ impl InlineCache {
             }
             prototype_shape.with_prototype(|holder| {
                 let holder = holder?;
-                if !holder.uses_ordinary_property_reads() {
+                if !holder.uses_ordinary_named_reads() {
                     return None;
                 }
                 let holder = holder.try_borrow().ok()?;
@@ -576,7 +576,7 @@ impl InlineCache {
 /// prototype chain. Returns `None` for accessors, exotic objects and missing
 /// properties, which need the generic lookup.
 pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
-    if !object.uses_ordinary_property_reads() {
+    if !object.uses_ordinary_named_reads() {
         return None;
     }
     let object = object.try_borrow().ok()?;
@@ -616,7 +616,7 @@ fn read_uncached_data(object: &ErasedObject, cache: &InlineCache) -> Option<JsVa
     loop {
         let borrowed = match &current {
             Some(holder) => {
-                if !holder.uses_ordinary_property_reads() {
+                if !holder.uses_ordinary_named_reads() {
                     return None;
                 }
                 Some(holder.try_borrow().ok()?)

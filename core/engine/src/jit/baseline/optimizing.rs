@@ -869,7 +869,7 @@ impl Tier {
         }
     }
 
-    fn new(threshold: u32, profile: bool) -> Option<Box<Self>> {
+    pub(in crate::jit) fn new(threshold: u32, profile: bool) -> Option<Box<Self>> {
         let module = JitBackend::make_module(cranelift_native::builder())?;
         Some(Box::new(Self {
             module: ManuallyDrop::new(module),

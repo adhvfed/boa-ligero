@@ -11014,3 +11014,19 @@ mod tests {
         assert_eq!(top.as_i32(), Some(7));
     }
 }
+
+/// Makes `context` compile every function and loop at once, with the optimizing tier on or off.
+#[cfg(test)]
+pub(crate) fn configure_for_tests(context: &mut Context, optimizing: bool) {
+    if let Some(backend) = &mut context.jit_backend {
+        backend.optimizing = if optimizing {
+            baseline::OptimizingTier::new(8, true)
+        } else {
+            None
+        };
+    }
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+}

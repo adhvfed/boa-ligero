@@ -384,7 +384,7 @@ impl ShortMethod {
                             }
                         } else if length && object.is_array() {
                             object.borrow().properties().storage[0].clone()
-                        } else if object.uses_ordinary_property_reads() {
+                        } else if object.uses_ordinary_named_reads() {
                             code.ic[ic].read_data(&object.borrow())?
                         } else {
                             return None;
@@ -508,7 +508,7 @@ pub(super) fn invocation<'a>(
     let receiver = context.vm.stack.calling_convention_get_this(count);
     let object = receiver.as_object_borrowed()?;
     let plan = code.bytecode.short_method(code)?;
-    if !object.uses_ordinary_property_reads()
+    if !object.uses_ordinary_named_reads()
         || context.observes_interpreter_instructions()
         || cfg!(feature = "arith-instrument")
     {

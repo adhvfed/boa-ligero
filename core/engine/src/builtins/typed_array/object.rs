@@ -39,7 +39,7 @@ pub struct TypedArray {
 impl JsData for TypedArray {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static METHODS: InternalObjectMethods = InternalObjectMethods {
-            ordinary_property_reads: false,
+            property_reads: crate::object::internal_methods::READS_NONE,
             __get_own_property__: typed_array_exotic_get_own_property,
             __has_property__: typed_array_exotic_has_property,
             __define_own_property__: typed_array_exotic_define_own_property,

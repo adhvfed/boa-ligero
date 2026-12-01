@@ -739,7 +739,7 @@ extern "C" fn read(
         let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
             return ptr::null();
         };
-        if !object.uses_ordinary_property_reads() {
+        if !object.uses_ordinary_named_reads() {
             return ptr::null();
         }
         let Ok(object) = object.try_borrow() else {

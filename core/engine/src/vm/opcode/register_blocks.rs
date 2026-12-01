@@ -167,7 +167,7 @@ impl Step {
             Action::Update(src, delta) => registers[src].as_integer32()?.checked_add(delta)?.into(),
             Action::ReadNamed(object, ic_index) => {
                 let object = registers[object].as_object_borrowed()?;
-                if !object.uses_ordinary_property_reads() {
+                if !object.uses_ordinary_named_reads() {
                     return None;
                 }
                 code.ic[ic_index].read_data(&object.borrow())?

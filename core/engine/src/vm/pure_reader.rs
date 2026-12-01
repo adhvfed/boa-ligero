@@ -486,7 +486,7 @@ impl PureFunctionPlan {
         if !matches!(self.kind, PureFunctionKind::Reader) {
             return None;
         }
-        if !object.uses_ordinary_property_reads() {
+        if !object.uses_ordinary_named_reads() {
             return None;
         }
 

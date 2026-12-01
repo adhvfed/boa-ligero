@@ -30,6 +30,7 @@ use std::{
 mod tests;
 
 pub(crate) mod internal_methods;
+mod legacy_platform_object;
 
 pub mod builtins;
 mod datatypes;
@@ -45,6 +46,7 @@ pub(crate) use builtins::*;
 
 pub use datatypes::JsData;
 pub use jsobject::*;
+pub use legacy_platform_object::{IndexedGetter, IndexedLength, LegacyPlatformObjectType};
 pub(crate) use storage::ObjectStorage;
 pub use weak::WeakJsObject;
 

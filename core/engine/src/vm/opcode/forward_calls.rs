@@ -96,7 +96,7 @@ impl DirectForward {
         let (base, method) = if let Some(index) = self.base {
             let value = code.ic[index].read_data(receiver_object)?;
             let object = value.as_object_borrowed()?;
-            if !object.uses_ordinary_property_reads() {
+            if !object.uses_ordinary_named_reads() {
                 return None;
             }
             let method = {
@@ -320,7 +320,7 @@ impl ForwardCall {
                         Local::Owned(code.ic[ic].read_data(receiver_object)?)
                     } else {
                         let object = evaluated[src].value(&undefined).as_object_borrowed()?;
-                        if !object.uses_ordinary_property_reads() {
+                        if !object.uses_ordinary_named_reads() {
                             return None;
                         }
                         let object = object.try_borrow().ok()?;

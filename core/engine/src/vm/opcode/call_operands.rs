@@ -105,7 +105,7 @@ fn read_global(frame: &CallFrame, ic_index: u32) -> Option<JsValue> {
 #[inline(never)]
 fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsValue> {
     let object = source.as_object_borrowed()?;
-    if !object.uses_ordinary_property_reads() {
+    if !object.uses_ordinary_named_reads() {
         return None;
     }
     code.ic[ic_index as usize].read_data_deep(&object.borrow())

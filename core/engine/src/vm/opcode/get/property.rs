@@ -22,7 +22,7 @@ pub(crate) fn try_read_by_name<const LENGTH: bool>(
     if LENGTH && object.is_array() {
         return Some(object.borrow().properties().storage[0].clone());
     }
-    if !object.uses_ordinary_property_reads() {
+    if !object.uses_ordinary_named_reads() {
         return None;
     }
 
