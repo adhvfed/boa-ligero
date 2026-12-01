@@ -1002,6 +1002,29 @@ mod captured_bindings {
     }
 
     #[test]
+    fn each_closure_of_a_factory_reads_its_own_captured_binding() {
+        const SOURCE: &str = r#"
+            function factory(seed) {
+                let value = seed;
+                function read() { return value; }
+                function write(next) { value = next; }
+                return [read, write];
+            }
+            const pairs = [];
+            for (let i = 0; i < 20; i++) pairs.push(factory(i * 10));
+            let sum = 0;
+            for (let round = 0; round < 60; ++round) {
+                for (const [read, write] of pairs) { sum += read(); write(round); }
+            }
+            String(sum);
+        "#;
+        // Each closure has its own environment, so the address of the binding
+        // that optimized code reads differs between the closures.
+        let stats = differential(SOURCE, "36120");
+        assert!(stats.entries >= 600, "{stats:?}");
+    }
+
+    #[test]
     fn optimized_code_leaves_for_uninitialized_and_poisoned_captured_bindings() {
         const SOURCE: &str = r#"
             function early() {

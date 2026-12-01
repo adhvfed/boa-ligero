@@ -1386,14 +1386,29 @@ impl Emitter<'_, '_> {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let function = self.word(Rc::as_ptr(function) as usize);
-        let binding = self.word(binding);
-        let slot = self.helper(
-            self.signatures.captured,
-            captured_slot as *const () as usize,
-            &[function, binding],
-        );
-        self.require_nonzero(slot, miss);
+        let slot = if let Some(address) = function.captured_address(binding)
+            && let Some(environment) = &function.binding_environment
+        {
+            // Only `eval` can resize the bindings, and it poisons the
+            // environment first.
+            let flag = self.word(environment.jit_poison_flag() as usize);
+            let poisoned = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), flag, 0);
+            self.check(poisoned, miss);
+            self.word(address)
+        } else {
+            let function = self.word(Rc::as_ptr(function) as usize);
+            let binding = self.word(binding);
+            let slot = self.helper(
+                self.signatures.captured,
+                captured_slot as *const () as usize,
+                &[function, binding],
+            );
+            self.require_nonzero(slot, miss);
+            slot
+        };
         self.retain_slot(slot, joined, miss);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)

@@ -9,6 +9,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use boa_ast::scope::BindingLocatorScope;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use cranelift_jit::JITModule;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
-    environments::{DeclarativeEnvironment, EnvironmentStack},
+    environments::{DeclarativeEnvironment, Environment, EnvironmentStack},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
@@ -281,6 +282,23 @@ impl Function {
             field: NativeNamedSlot::new(object.shape(), slot.index),
             poisoned: environment.jit_poison_flag(),
         })
+    }
+
+    /// The address of a captured binding that is initialized now. The address
+    /// stays valid while the environment is not poisoned, because only an
+    /// `eval` can resize its bindings. The closure keeps the environment alive.
+    fn captured_address(&self, binding: usize) -> Option<usize> {
+        let locator = &self.code().bindings[binding];
+        let BindingLocatorScope::Stack(index) = locator.scope() else {
+            return None;
+        };
+        let Some(Environment::Declarative(environment)) = self.environments.get(index as usize)
+        else {
+            return None;
+        };
+        environment
+            .jit_slot(locator.binding_index())
+            .map(|slot| slot as usize)
     }
 
     fn same_origin(&self, realm: &Realm, runnable: Option<&ActiveRunnable>) -> bool {
