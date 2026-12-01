@@ -4,11 +4,26 @@
 // without its JIT, and full V8. Each cost excludes the loop around it.
 //
 //   cargo build --release -p boa_benches --bin bench-compare-runner
-//   node tools/bench-compare/unit-costs.mjs [names...] [--boa-only] [--json PATH]
+//   node tools/bench-compare/unit-costs.mjs [names...] [--boa-only] [--host-loop] [--json PATH]
 //
 // BOA_RUNNER selects another runner. macOS only: it reads `/usr/bin/time -l`.
 // Use it to find what is slow and to check a change to one operation.
 // `v8-suite.mjs` decides whether whole programs got faster.
+//
+// Where the loop runs matters for Boa's JIT. Its optimizing tier only compiles
+// a function that JavaScript calls, so a loop in a function that the host
+// calls (the runner's `main`) never gets it. By default the loop is in a
+// function that `main` calls four times, which is how real code runs.
+// `--host-loop` puts the loop in `main` itself instead.
+//
+// Every row subtracts the loop around the operation. A loop with an empty
+// body, or one that only adds `i`, collapses to a few instructions in some
+// tiers, so the operation would pay for the loop that it prevents from
+// collapsing. The baseline loop here updates a second variable with a shift and an
+// exclusive or, which no tier folds into a closed form or removes, because the result
+// is returned. Each operation runs in that same loop. With `--host-loop` the baseline is the
+// old empty loop (`s = (s + i) | 0`) and the operations do not carry the
+// second variable, as before.
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -21,17 +36,18 @@ const boa = process.env.BOA_RUNNER ?? join(root, "target/release/bench-compare-r
 const only = [];
 let json = null;
 let boaOnly = false;
+let hostLoop = false;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   if (arg === "--json") json = process.argv[++i];
   else if (arg === "--boa-only") boaOnly = true;
+  else if (arg === "--host-loop") hostLoop = true;
   else only.push(arg);
 }
 const dir = mkdtempSync(join(tmpdir(), "boa-units-"));
 
 // Each operation is [setup, body]. The setup runs once. The body runs in each iteration, and must use `i` and `s`.
 const ops = {
-  "empty loop": ["", "s = (s + i) | 0;"],
   "property read": ["var o = {w: 1, x: 2, y: 3};", "s = (s + o.x + i) | 0;"],
   "property read, 4 shapes": ["var os = [{x: 1}, {a: 1, x: 2}, {b: 1, c: 1, x: 3}, {d: 1, e: 1, f: 1, x: 4}];", "s = (s + os[i & 3].x + i) | 0;"],
   "property write": ["var o = {w: 1, x: 2, y: 3};", "o.x = i; s = (s + i) | 0;"],
@@ -60,7 +76,12 @@ const ops = {
   "try and catch, no throw": ["", "try { s = (s + i) | 0; } catch (e) { s = 0; }"],
 };
 // Each run of main() does 1,000 iterations. Two run counts cancel out startup and compiling.
-const LOOP = 1000, WARM = 300;
+// In the default layout `main` calls the function with the loop four times, so the function
+// runs often enough for every tier (Boa's optimizing tier starts at 256 calls, in warm-up).
+const LOOP = 1000, WARM = 300, CALLS = 4;
+const BASELINE = "baseline loop";
+const baselineBody = hostLoop ? "s = (s + i) | 0;" : "";
+const MIX = "mix_ = ((mix_ << 1) ^ i) | 0;";
 const engines = [["boa", "interp", 400], ["metered", "interp-metered", 400], ["jit", "jit", 1000], ["v8-jitless", "node", 400], ["v8", "node", 20000]].filter(e => !boaOnly || e[1] !== "node");
 function count(args) {
   const r = spawnSync("/usr/bin/time", ["-l", ...args], { encoding: "utf8", timeout: 300000 });
@@ -68,9 +89,17 @@ function count(args) {
   if (!m || r.status !== 0) throw new Error(`${args.join(" ")} failed: ${r.error ?? r.stderr.slice(0, 400)}`);
   return Number(m[1]);
 }
+function program(name) {
+  const [setup, body] = name === BASELINE ? ["", baselineBody] : ops[name];
+  if (hostLoop) {
+    return `var main = (function () {\n${setup}\nreturn function () { var s = 1; for (var i = 0; i < ${LOOP}; i++) { ${body} } return s; };\n})();\n`;
+  }
+  return `var run = (function () {\n${setup}\nreturn function () { var s = 1, mix_ = 1; for (var i = 0; i < ${LOOP / CALLS}; i++) { ${MIX} ${body} } return s ^ mix_; };\n})();\n` +
+    `var main = function () { var t = 0; for (var k = 0; k < ${CALLS}; k++) t = (t + run()) | 0; return t; };\n`;
+}
 function cost(name, [label, mode, runs]) {
-  const [setup, body] = ops[name], file = `${dir}/unit.js`, nodeFile = `${dir}/unit-node.js`;
-  const main = `var main = (function () {\n${setup}\nreturn function () { var s = 1; for (var i = 0; i < ${LOOP}; i++) { ${body} } return s; };\n})();\n`;
+  const file = `${dir}/unit.js`, nodeFile = `${dir}/unit-node.js`;
+  const main = program(name);
   const totals = [runs, 3 * runs].map(n => {
     if (mode !== "node") { writeFileSync(file, main); return Math.min(...[0, 1].map(() => count([boa, file, String(n), String(WARM), mode]))); }
     writeFileSync(nodeFile, `${main}var r; for (var k = 0; k < ${n + WARM}; k++) r = main(); if (r === 0.5) console.log(r);\n`);
@@ -81,7 +110,7 @@ function cost(name, [label, mode, runs]) {
 for (const name of only) {
   if (!(name in ops)) throw new Error(`no operation called "${name}". Operations: ${Object.keys(ops).join(", ")}`);
 }
-const names = Object.keys(ops).filter(n => n === "empty loop" || !only.length || only.includes(n));
+const names = [BASELINE, ...Object.keys(ops).filter(n => !only.length || only.includes(n))];
 const results = {};
 const show = x => x.toFixed(Math.abs(x) < 10 ? 1 : 0).padStart(11);
 console.log("operation".padEnd(25) + engines.map(e => e[0].padStart(11)).join(""));
@@ -89,7 +118,7 @@ try {
   for (const name of names) {
     const row = (results[name] = {});
     for (const engine of engines) {
-      const base = name === "empty loop" ? 0 : results["empty loop"][engine[0]];
+      const base = name === BASELINE ? 0 : results[BASELINE][engine[0]];
       row[engine[0]] = cost(name, engine) - base;
     }
     console.log(name.padEnd(25) + engines.map(e => show(row[e[0]])).join(""));
