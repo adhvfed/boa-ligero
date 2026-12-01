@@ -866,6 +866,11 @@ extern "C" fn captured_slot(function: *const Function, binding: usize) -> *const
     else {
         return ptr::null();
     };
+    // An `eval` poisons a function environment before it resizes or deletes
+    // its bindings, whichever environment the closure itself runs in.
+    if environment.is_function() && environment.poisoned() {
+        return ptr::null();
+    }
     environment
         .jit_slot(locator.binding_index())
         .unwrap_or(ptr::null())

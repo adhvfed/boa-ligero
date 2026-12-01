@@ -1025,6 +1025,77 @@ mod captured_bindings {
         assert!(stats.captured_loads >= 600, "{stats:?}");
     }
 
+    /// The optimizing tier compiles a closure only when no function around it
+    /// can `eval`, because a scope with a direct `eval` gives every function in
+    /// it a function scope of its own. So no program can resize the
+    /// environment of such a closure. This test resizes it from Rust, as an
+    /// `eval` in a function that the analysis missed would.
+    #[test]
+    fn a_resized_environment_does_not_leave_a_stale_address() {
+        use super::{Context, JitThresholds, JsValue, Source, Tier};
+        use crate::{builtins::function::OrdinaryFunction, js_string};
+
+        let mut context = Context::builder().jit(true).build().expect("JIT context");
+        context.set_jit_thresholds(JitThresholds {
+            function_entries: 1,
+            loop_backedges: 1,
+        });
+        context.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
+        context
+            .eval(Source::from_bytes(
+                r#"
+                function make(a) {
+                    let reader;
+                    { let b = 10; reader = function () { return a + b; }; }
+                    return [reader, function (value) { a = value; }];
+                }
+                var pair = make(1);
+                var read = pair[0], write = pair[1];
+                function readAll(count) {
+                    var sum = 0;
+                    for (var i = 0; i < count; ++i) sum += read();
+                    return sum;
+                }
+                readAll(400);
+                "#,
+            ))
+            .expect("warm the closure");
+        let before = context.jit_stats().expect("stats").optimizing;
+        assert!(
+            before.captured_loads > 0,
+            "the reads must use a fixed address: {before:?}"
+        );
+
+        // Grow the environment that holds `a`, the way a sloppy `eval` does:
+        // poison it, add bindings to its scope, and extend its bindings.
+        let read = context
+            .global_object()
+            .get(js_string!("read"), &mut context)
+            .expect("read")
+            .as_object()
+            .expect("a function");
+        let (environment, scope) = read
+            .downcast_ref::<OrdinaryFunction>()
+            .expect("an ordinary function")
+            .environments
+            .outer_function_environment()
+            .expect("the closure's function environment");
+        environment.poison();
+        for index in 0..4096 {
+            scope.create_mutable_binding(js_string!(format!("added{index}")), true);
+        }
+        environment.extend_from_compile();
+
+        let result = context
+            .eval(Source::from_bytes("write(500); readAll(20)"))
+            .expect("read after the resize");
+        let after = context.jit_stats().expect("stats").optimizing;
+        // Optimized code was entered after the resize, and the guard sent it
+        // to the interpreter, which reads the current value of `a`.
+        assert!(after.entries > before.entries, "{before:?} {after:?}");
+        assert_eq!(result, JsValue::new(20 * 510), "{after:?}");
+    }
+
     #[test]
     fn optimized_code_leaves_for_uninitialized_and_poisoned_captured_bindings() {
         const SOURCE: &str = r#"

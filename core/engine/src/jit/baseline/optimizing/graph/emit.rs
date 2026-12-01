@@ -1404,19 +1404,24 @@ impl Emitter<'_, '_> {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let slot = if let Some(address) = function.captured_address(binding)
+        let slot = if let Some(captured) = function.captured_address(binding)
             && let Some(environment) = &function.binding_environment
         {
-            // Only `eval` can resize the bindings, and it poisons the
-            // environment first.
-            let flag = self.word(environment.jit_poison_flag() as usize);
-            let poisoned = self
-                .builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), flag, 0);
-            self.check(poisoned, miss);
+            // An `eval` poisons an environment before it resizes the
+            // bindings of that environment.
+            let innermost = self.word(environment.jit_poison_flag() as usize);
+            for flag in std::iter::once(innermost)
+                .chain(captured.owner_poisoned.map(|flag| self.word(flag)))
+                .collect::<Vec<_>>()
+            {
+                let poisoned = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), flag, 0);
+                self.check(poisoned, miss);
+            }
             self.event(11);
-            self.word(address)
+            self.word(captured.slot)
         } else {
             let function = self.word(Rc::as_ptr(function) as usize);
             let binding = self.word(binding);
