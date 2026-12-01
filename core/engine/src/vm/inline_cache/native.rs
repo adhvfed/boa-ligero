@@ -33,6 +33,19 @@ impl NativeInheritedSlot {
     }
 }
 
+/// A snapshot of an own data read at one receiver layout. The shape owner
+/// protects the numeric identity from reuse.
+pub(crate) struct NativeOwnSnapshot {
+    owner: SharedShape,
+    pub(crate) index: u32,
+}
+
+impl NativeOwnSnapshot {
+    pub(crate) fn shape(&self) -> usize {
+        self.owner.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+}
+
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
 /// revision because they can be edited in place.
 pub(crate) struct NativeNamedSlot {
@@ -133,6 +146,27 @@ impl InlineCache {
                     prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK)
                         as usize,
                     value_bits,
+                })
+            })
+            .collect()
+    }
+
+    /// The own data properties that the site read from each of its receiver
+    /// layouts, so that generated code can serve a site with several shapes.
+    pub(crate) fn native_own_snapshots(&self) -> ArrayVec<NativeOwnSnapshot, PIC_CAPACITY> {
+        self.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| {
+                if entry.prototype_shape.is_some()
+                    || entry.slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                    || entry.slot.attributes.is_accessor_descriptor()
+                {
+                    return None;
+                }
+                Some(NativeOwnSnapshot {
+                    owner: entry.shape.upgrade()?.as_shared()?.clone(),
+                    index: entry.slot.index,
                 })
             })
             .collect()

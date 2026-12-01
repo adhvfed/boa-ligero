@@ -1216,3 +1216,43 @@ fn a_loop_that_constructs_objects_stays_in_baseline_code() {
     let stats = differential(SOURCE, "1800");
     assert_eq!(stats.compiled, 0, "{stats:?}");
 }
+
+#[test]
+fn optimized_loads_serve_a_site_that_read_four_layouts() {
+    const SOURCE: &str = r#"
+function make() {
+    const shapes = [{ x: 1 }, { a: 1, x: 2 }, { b: 1, c: 1, x: 3 }, { d: 1, e: 1, f: 1, x: 4 }];
+    function read(i) { return shapes[i & 3].x; }
+    return [read, shapes];
+}
+const [read, shapes] = make();
+let total = 0;
+for (let i = 0; i < 3000; ++i) total += read(i);
+const log = [total];
+delete shapes[1].x;
+Object.setPrototypeOf(shapes[1], { x: 100 });
+log.push(read(1));
+Object.defineProperty(shapes[2], 'x', { get() { return 7; } });
+log.push(read(2));
+shapes[3] = { z: 1, x: 9, y: 1 };
+log.push(read(3));
+shapes[0] = { get x() { return 'getter'; } };
+log.push(read(0));
+shapes[1] = Object.create({ x: 'inherited' });
+log.push(read(1));
+shapes[2] = new Proxy({ x: 'proxy' }, {});
+log.push(read(2));
+shapes[3] = 'text';
+log.push(read(3));
+let later = 0;
+for (let i = 0; i < 3000; ++i) later += typeof read(i) === 'string' ? 1 : 0;
+log.push(later);
+log.join(',');
+    "#;
+    // The site reads an own property from four layouts. Later the property
+    // disappears, becomes a getter, moves to a prototype, or belongs to a
+    // proxy or a string.
+    let stats = differential(SOURCE, "7500,100,7,9,getter,inherited,proxy,,2250");
+    assert!(stats.entries >= 2_000, "{stats:?}");
+    assert!(stats.own_layout_loads >= 1_000, "{stats:?}");
+}
