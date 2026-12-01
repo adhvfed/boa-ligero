@@ -1050,7 +1050,7 @@ extern "C" fn equal(
             if left
                 .as_object_borrowed()
                 .or_else(|| right.as_object_borrowed())
-                .is_some_and(|object| object.is::<crate::builtins::is_html_dda::IsHTMLDDA>())
+                .is_some_and(|object| object.is_html_dda())
             {
                 return 1;
             }

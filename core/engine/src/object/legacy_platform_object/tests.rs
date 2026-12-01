@@ -651,6 +651,8 @@ enum Kind {
     Options,
     /// `HTMLFormControlsCollection`: a collection whose named getter is another one.
     Controls,
+    /// `HTMLAllCollection`: a collection with `[[IsHTMLDDA]]`.
+    All,
     /// `Document`: named getter, `[LegacyOverrideBuiltIns]`, an unforgeable name.
     Document,
 }
@@ -693,6 +695,8 @@ static OPTIONS: LegacyPlatformObjectType = COLLECTION.indexed_setter(bag_set_ite
 
 static CONTROLS: LegacyPlatformObjectType = COLLECTION.named(bag_get_prefixed, bag_names);
 
+static ALL: LegacyPlatformObjectType = COLLECTION.html_dda();
+
 static DOCUMENT: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
     .named(bag_get, bag_names)
     .legacy_override_builtins()
@@ -707,6 +711,7 @@ impl JsData for Bag {
             Kind::Collection => &COLLECTION,
             Kind::Options => &OPTIONS,
             Kind::Controls => &CONTROLS,
+            Kind::All => &ALL,
             Kind::Document => &DOCUMENT,
         })
     }
@@ -812,6 +817,7 @@ fn install_bags(context: &mut Context) {
             "collection" => Kind::Collection,
             "options" => Kind::Options,
             "controls" => Kind::Controls,
+            "all" => Kind::All,
             "document" => Kind::Document,
             other => panic!("unknown kind {other}"),
         };
@@ -1146,4 +1152,60 @@ fn the_declared_reads_decide_what_the_caches_may_serve() {
         );
         assert_eq!(NAMED_CALLS.with(Cell::get), calls + 100, "{mode}: dataset");
     }
+}
+
+#[test]
+fn a_type_that_inherits_operations_and_replaces_some() {
+    check(
+        r#"
+        var out = [];
+        var col = makeBag('collection', 1, 2);
+        var opts = makeBag('options', 1, 2);
+        var ctl = makeBag('controls', 1, 2);
+        for (var o of [col, opts, ctl]) __put(o, 'n', 3);
+        function desc(o, k) {
+            var d = Object.getOwnPropertyDescriptor(o, k);
+            return row(d.value, d.writable, d.enumerable, d.configurable);
+        }
+        // The parent has no indexed setter, the child adds one and keeps the rest.
+        out.push(row(desc(col, 1), '|', desc(opts, 1), '|', desc(ctl, 1)));
+        col[1] = 9; opts[1] = 9; ctl[1] = 9;
+        out.push(row(col[1], opts[1], ctl[1]));
+        opts[4] = 5;
+        out.push(row(opts[3], opts[4], Object.keys(opts).join('|')));
+        // The named properties and their flags are inherited. The controls replace the getter.
+        out.push(row(desc(col, 'n'), '|', desc(opts, 'n'), '|', desc(ctl, 'n')));
+        out.push(row(col.n, opts.n, ctl.n));
+        out.push(row(Object.keys(col).join('|'), Object.keys(ctl).join('|'),
+                     Reflect.ownKeys(opts).join('|')));
+        out.join(';');
+        "#,
+        "2,false,true,true,|,2,true,true,true,|,2,false,true,true;2,9,2;0,5,0|1|2|3|4;3,false,false,true,|,3,false,false,true,|,4,false,false,true;3,3,4;0|1,0|1,0|1|2|3|4|n",
+    );
+}
+
+#[test]
+#[cfg(feature = "annex-b")]
+fn objects_with_is_html_dda_behave_like_document_all() {
+    check(
+        r#"
+        var all = makeBag('all', 7, 8);
+        __put(all, 'n', 1);
+        var plain = makeBag('collection', 7);
+        function test(x) {
+            return row(typeof x, !x, x == null, x == undefined, x === undefined, x == 0, x ? 'truthy' : 'falsy',
+                       x || 'fallback', (x ?? 'nullish') === x, x && 'and');
+        }
+        // Warm every site with ordinary objects first.
+        for (var i = 0; i < 300; i++) test(i % 2 ? plain : {});
+        var out = [test(all), test(plain), test(null)];
+        out.push(row(all[0], all.n, Array.isArray(all), Object.prototype.toString.call(all),
+                     typeof Object.getOwnPropertyDescriptor(all, 0)));
+        function branch(x) { if (x) return 'yes'; return 'no'; }
+        for (var i = 0; i < 300; i++) branch(plain);
+        out.push(row(branch(all), branch(plain), String(all == null), String(null == all)));
+        out.join(';');
+        "#,
+        "undefined,true,true,true,false,false,falsy,fallback,true,[object Object];object,false,false,false,false,false,truthy,[object Object],true,and;object,true,true,true,false,false,falsy,fallback,false,null;7,1,false,[object Object],object;no,yes,true,true",
+    );
 }

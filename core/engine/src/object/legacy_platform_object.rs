@@ -309,6 +309,19 @@ impl LegacyPlatformObjectType {
         }
     }
 
+    /// `[[IsHTMLDDA]]`: `typeof` gives `"undefined"`, the object is falsy, and `==` finds it equal
+    /// to `null` and `undefined`, like `document.all`. This has no effect in a build without the
+    /// `annex-b` feature. The objects are not callable.
+    #[must_use]
+    pub const fn html_dda(self) -> Self {
+        Self {
+            methods: InternalObjectMethods {
+                is_html_dda: true,
+                ..self.methods
+            },
+        }
+    }
+
     /// The names of the members that are `[LegacyUnforgeable]`. The embedder defines them as own
     /// properties, and a named property never answers for them.
     #[must_use]

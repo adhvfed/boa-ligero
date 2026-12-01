@@ -510,6 +510,13 @@ impl JsObject {
         self.vtable().property_reads & READS_NAMED != 0
     }
 
+    /// Whether this object has the `[[IsHTMLDDA]]` internal slot.
+    #[cfg(feature = "annex-b")]
+    #[inline]
+    pub(crate) fn is_html_dda(&self) -> bool {
+        self.vtable().is_html_dda
+    }
+
     /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.
     #[inline]
     pub(crate) fn uses_ordinary_set_lookup(&self) -> bool {

@@ -398,6 +398,7 @@ pub(crate) const ORDINARY_METHODS: InternalObjectMethods = InternalObjectMethods
     __construct__: non_existent_construct,
     property_reads: READS_ALL,
     legacy: LegacyHooks::NONE,
+    is_html_dda: false,
 };
 
 /// The internal representation of the internal methods of a `JsObject`.
@@ -466,6 +467,8 @@ pub struct InternalObjectMethods {
     pub(crate) property_reads: u8,
     /// The functions of a legacy platform object. Empty for every other vtable.
     pub(crate) legacy: LegacyHooks,
+    /// Whether the objects have the `[[IsHTMLDDA]]` internal slot.
+    pub(crate) is_html_dda: bool,
 }
 
 /// Reads of no key are known to be ordinary.
