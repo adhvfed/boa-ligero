@@ -1171,6 +1171,29 @@ String(hash) + ':' + out.length;
     assert!(stats.entries >= 500, "{stats:?}");
 }
 
+#[test]
+fn a_loop_that_constructs_objects_stays_in_baseline_code() {
+    const SOURCE: &str = r#"
+        function make() {
+            function P(x) { this.x = x; }
+            function run(n) {
+                let s = 0;
+                for (let i = 0; i < n; ++i) s += new P(i).x;
+                return s;
+            }
+            return run;
+        }
+        const run = make();
+        let total = 0;
+        for (let round = 0; round < 40; ++round) total += run(10);
+        String(total);
+    "#;
+    // Each `new` in optimized code rebuilds the caller's frame, which costs
+    // more than the baseline code does for the same construction.
+    let stats = differential(SOURCE, "1800");
+    assert_eq!(stats.compiled, 0, "{stats:?}");
+}
+
 mod eval_scopes {
     use super::{Context, JitThresholds, Tier};
     use crate::tests::eval_scopes::{cases, run};
