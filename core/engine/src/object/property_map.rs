@@ -401,7 +401,7 @@ impl IndexedProperties {
     }
 
     /// The number of elements in writable dense storage.
-    fn dense_len(&self) -> Option<usize> {
+    pub(crate) fn dense_len(&self) -> Option<usize> {
         match self {
             Self::DenseI32(vec) => Some(vec.len()),
             Self::DenseF64(vec) => Some(vec.len()),
@@ -661,6 +661,27 @@ impl IndexedProperties {
             | Self::HoleyElement(_)
             | Self::SparseElement(_)
             | Self::SparseProperty(_) => false,
+        }
+    }
+
+    /// Whether there are no elements. Storage that is not dense counts as not empty.
+    #[inline]
+    pub(crate) fn is_known_empty(&self) -> bool {
+        self.dense_len() == Some(0)
+    }
+
+    /// Removes the last element of dense storage and returns it. Returns `None` if the storage
+    /// is not dense, or has no elements. The storage keeps its kind.
+    #[inline]
+    pub(crate) fn pop_dense(&mut self) -> Option<JsValue> {
+        match self {
+            Self::DenseI32(vec) => vec.pop().map(JsValue::from),
+            Self::DenseF64(vec) => vec.pop().map(JsValue::from),
+            Self::DenseElement(vec) => vec.pop(),
+            Self::DenseReadOnlyElement(_)
+            | Self::HoleyElement(_)
+            | Self::SparseElement(_)
+            | Self::SparseProperty(_) => None,
         }
     }
 
