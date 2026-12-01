@@ -155,6 +155,90 @@ impl LegacyHooks {
 /// assert_eq!(sum.to_i32(context)?, 30);
 /// # Ok::<(), boa_engine::JsError>(())
 /// ```
+///
+/// # Example: named properties, like `element.dataset`
+///
+/// `DOMStringMap` has a named getter, setter and deleter, and `[LegacyOverrideBuiltIns]`.
+///
+/// ```
+/// use boa_engine::{
+///     Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Source, Trace,
+///     js_string, object::LegacyPlatformObjectType, property::Attribute,
+/// };
+///
+/// #[derive(Trace, Finalize)]
+/// struct Dataset(#[unsafe_ignore_trace] Vec<(String, String)>);
+///
+/// fn get(this: &JsObject, name: &JsString, _: &mut Context) -> JsResult<Option<JsValue>> {
+///     let name = name.to_std_string_escaped();
+///     let dataset = this.downcast_ref::<Dataset>().expect("a `Dataset` object");
+///     let value = dataset.0.iter().find(|(key, _)| *key == name);
+///     Ok(value.map(|(_, value)| JsString::from(value.as_str()).into()))
+/// }
+///
+/// fn names(this: &JsObject, _: &mut Context) -> JsResult<Vec<JsString>> {
+///     let dataset = this.downcast_ref::<Dataset>().expect("a `Dataset` object");
+///     Ok(dataset.0.iter().map(|(key, _)| JsString::from(key.as_str())).collect())
+/// }
+///
+/// fn set(
+///     this: &JsObject,
+///     name: &JsString,
+///     value: &JsValue,
+///     context: &mut Context,
+/// ) -> JsResult<()> {
+///     // The conversion to the IDL type comes first. It can run script, so no borrow is held.
+///     let value = value.to_string(context)?.to_std_string_escaped();
+///     let name = name.to_std_string_escaped();
+///     {
+///         let mut dataset = this.downcast_mut::<Dataset>().expect("a `Dataset` object");
+///         match dataset.0.iter_mut().find(|(key, _)| *key == name) {
+///             Some(entry) => entry.1 = value,
+///             None => dataset.0.push((name, value)),
+///         }
+///     }
+///     // The object has a name now, so the claim of "no names" ends before script runs again.
+///     this.set_may_have_named_properties(true);
+///     Ok(())
+/// }
+///
+/// fn delete(this: &JsObject, name: &JsString, _: &mut Context) -> JsResult<bool> {
+///     let name = name.to_std_string_escaped();
+///     let empty = {
+///         let mut dataset = this.downcast_mut::<Dataset>().expect("a `Dataset` object");
+///         dataset.0.retain(|(key, _)| *key != name);
+///         dataset.0.is_empty()
+///     };
+///     this.set_may_have_named_properties(!empty);
+///     Ok(true)
+/// }
+///
+/// static DATASET: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+///     .named(get, names)
+///     .named_setter(set)
+///     .named_deleter(delete)
+///     .legacy_override_builtins();
+///
+/// impl JsData for Dataset {
+///     fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType> {
+///         Some(&DATASET)
+///     }
+/// }
+///
+/// let context = &mut Context::default();
+/// let dataset = JsObject::from_proto_and_data(None, Dataset(Vec::new()));
+/// // It has no names yet, so reads of `dataset.toString` and the like can use the caches.
+/// dataset.set_may_have_named_properties(false);
+/// context.register_global_property(js_string!("dataset"), dataset, Attribute::all())?;
+/// let result = context.eval(Source::from_bytes(
+///     "dataset.fooBar = 12; dataset.fooBar + '|' + Object.keys(dataset) + '|' + delete dataset.fooBar + '|' + dataset.fooBar",
+/// ))?;
+/// assert_eq!(
+///     result.to_string(context)?.to_std_string_escaped(),
+///     "12|fooBar|true|undefined"
+/// );
+/// # Ok::<(), boa_engine::JsError>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 // SAFETY: `JsObject::set_may_have_named_properties` finds the second vtable right after the first
 // one, so the order and the layout of the two fields must not change.

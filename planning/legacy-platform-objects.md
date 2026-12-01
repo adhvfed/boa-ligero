@@ -48,11 +48,12 @@ embedder borrows the data inside the hook and can drop the borrow before it runs
 
 ## State of an object that has a type
 
-- The vtable has `ordinary_property_reads: false`: reads of any key are not ordinary.
-- The vtable has `ordinary_named_reads: true` for a type with only indexed properties. Reads of a
-  string or symbol key that is not an index behave as on an ordinary object. This is what
-  keeps inline caches of methods and accessors on the prototype working. A type with named
-  properties has it `false` until step 5.
+- The vtable has `property_reads` "none", "named keys" or "all keys" (it replaces `ordinary_property_reads`).
+  A type has "named keys" when its reads of a string or symbol key that is not an index behave as on an
+  ordinary object. This is what keeps the inline caches of methods and accessors on the prototype working.
+  A type with only indexed properties has it, and so does a type with named properties but without
+  `LegacyOverrideBuiltIns`. With that flag a type has "none", until the embedder claims that it has no names.
+  The baseline JIT, the optimizing tier and every interpreter fast path read it from the vtable of the object.
 - An object that supports indexed properties never has own indexed data: [[DefineOwnProperty]]
   refuses every index. Fast paths that look at own indexed storage find nothing and leave
   for the generic path, which calls the hook.
