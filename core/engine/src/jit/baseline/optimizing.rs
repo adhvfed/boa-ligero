@@ -725,6 +725,7 @@ struct Profile {
     native_boundaries: Cell<u64>,
     polymorphic: Cell<u64>,
     inherited_loads: Cell<u64>,
+    own_layout_loads: Cell<u64>,
     shape_dispatches: Cell<u64>,
     global_loads: Cell<u64>,
     own_writes: Cell<u64>,
@@ -746,6 +747,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         7 => &profile.shape_dispatches,
         8 => &profile.global_loads,
         9 => &profile.own_writes,
+        10 => &profile.own_layout_loads,
         _ => unreachable!("optimizer profiling event"),
     };
     counter.set(counter.get().saturating_add(1));
@@ -872,6 +874,7 @@ impl Tier {
             stats.native_boundaries = profile.native_boundaries.get();
             stats.polymorphic = profile.polymorphic.get();
             stats.inherited_loads = profile.inherited_loads.get();
+            stats.own_layout_loads = profile.own_layout_loads.get();
             stats.shape_dispatches = profile.shape_dispatches.get();
             stats.global_loads = profile.global_loads.get();
             stats.own_writes = profile.own_writes.get();

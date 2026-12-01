@@ -203,6 +203,24 @@ impl ReadReceiver {
         }
     }
 
+    /// The slot at a fixed index. The receiver's layout, which the caller
+    /// compared, fixes the index. The storage can still be shorter.
+    pub(super) fn indexed_slot(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        index: u32,
+    ) -> Value {
+        let mut emitter = Emitter { builder, miss };
+        let index = emitter.builder.ins().iconst(types::I64, i64::from(index));
+        let initialized = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, self.length);
+        emitter.guard(initialized);
+        emitter.data_slot(self.data, index)
+    }
+
     pub(super) fn slot(
         self,
         builder: &mut FunctionBuilder<'_>,
