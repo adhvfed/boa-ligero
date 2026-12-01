@@ -25,6 +25,8 @@ impl JsValue {
 
             // String concat
             (JsVariant::String(x), JsVariant::String(y)) => Self::from(js_string!(&x, &y)),
+            (JsVariant::String(x), JsVariant::Integer32(y)) => Self::from(x.concat_number(y)),
+            (JsVariant::Integer32(x), JsVariant::String(y)) => Self::from(y.concat_after_number(x)),
 
             // Slow path:
             (_, _) => {

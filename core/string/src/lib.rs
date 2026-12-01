@@ -639,6 +639,30 @@ impl JsString {
         Self::concat_array(&[x, y])
     }
 
+    /// Creates a new [`JsString`] from this string followed by the decimal digits of `number`.
+    ///
+    /// It makes the same string as `concat` of this string and `JsString::from(number)`, with
+    /// one allocation instead of two.
+    #[inline]
+    #[must_use]
+    pub fn concat_number(&self, number: i32) -> Self {
+        let mut buffer = itoa::Buffer::new();
+        let digits = JsStr::latin1(buffer.format(number).as_bytes());
+        Self::concat_array(&[self.as_str(), digits])
+    }
+
+    /// Creates a new [`JsString`] from the decimal digits of `number` followed by this string.
+    ///
+    /// It makes the same string as `concat` of `JsString::from(number)` and this string, with
+    /// one allocation instead of two.
+    #[inline]
+    #[must_use]
+    pub fn concat_after_number(&self, number: i32) -> Self {
+        let mut buffer = itoa::Buffer::new();
+        let digits = JsStr::latin1(buffer.format(number).as_bytes());
+        Self::concat_array(&[digits, self.as_str()])
+    }
+
     /// Creates a new [`JsString`] from the concatenation of every element of
     /// `strings`.
     #[inline]
