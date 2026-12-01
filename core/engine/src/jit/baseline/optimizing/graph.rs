@@ -370,9 +370,31 @@ impl Plan {
         {
             return None;
         }
+        if plan.constructs_in_a_loop() {
+            return None;
+        }
         plan.compute_liveness();
         plan.find_method_loads();
         Some(plan)
+    }
+
+    /// Whether a loop of the function runs `new`. A construction leaves
+    /// optimized code through a boundary that rebuilds the caller's frame,
+    /// which costs more than the same `new` in baseline code. The cost repeats
+    /// for every iteration.
+    fn constructs_in_a_loop(&self) -> bool {
+        self.operations
+            .iter()
+            .filter_map(|op| {
+                op.target
+                    .filter(|target| *target <= op.pc)
+                    .map(|t| (t, op.pc))
+            })
+            .any(|(header, latch)| {
+                self.operations.iter().any(|op| {
+                    matches!(op.step, Step::Construct(_)) && (header..=latch).contains(&op.pc)
+                })
+            })
     }
 
     /// The constant pool entries that the plan loads as literals.
