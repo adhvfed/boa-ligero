@@ -632,6 +632,27 @@ impl Emitter<'_, '_> {
                 let value = self.root_value(owner);
                 reg(dst).set(self.builder, value);
             }
+            S::Remainder(dst, left, right) => {
+                let left = reg(left).get(self.builder);
+                let right = reg(right).get(self.builder);
+                let left = self.integer(left, miss);
+                let right = self.integer(right, miss);
+                // A divisor of zero or below gives `NaN`, or can overflow the
+                // hardware division. A negative dividend with a zero
+                // remainder gives `-0`. Both leave for the interpreter.
+                let divisor = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, right, 0);
+                self.check(divisor, miss);
+                let result = self.builder.ins().srem(left, right);
+                let zero = self.builder.ins().icmp_imm(IntCC::Equal, result, 0);
+                let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, left, 0);
+                let negative_zero = self.builder.ins().band(zero, negative);
+                self.check(negative_zero, miss);
+                let value = self.integer_value(result);
+                reg(dst).set(self.builder, value);
+            }
             S::Equal(dst, left, right, mode, invert) => {
                 let left = reg(left).get(self.builder);
                 let right = reg(right).get(self.builder);

@@ -58,6 +58,7 @@ enum Step {
     /// A string of the constant pool.
     Literal(RegisterOperand, usize),
     TypeOf(RegisterOperand),
+    Remainder(RegisterOperand, RegisterOperand, RegisterOperand),
     Equal(
         RegisterOperand,
         RegisterOperand,
@@ -170,6 +171,7 @@ impl Step {
                 Self::Literal(dst, index.into())
             }
             I::TypeOf { value } => Self::TypeOf(value),
+            I::Mod { dst, lhs, rhs } => Self::Remainder(dst, lhs, rhs),
             I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
             I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
             I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
@@ -230,6 +232,7 @@ impl Step {
             }
             Self::LoadIndexed(dst, lhs, rhs)
             | Self::Equal(dst, lhs, rhs, ..)
+            | Self::Remainder(dst, lhs, rhs)
             | Self::Primitive(Primitive::Binary(dst, lhs, rhs, _)) => {
                 (bit(lhs) | bit(rhs), bit(dst))
             }
