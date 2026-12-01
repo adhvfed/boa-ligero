@@ -379,8 +379,18 @@ impl JsObject {
     where
         K: Into<PropertyKey>,
     {
+        let key = key.into();
+        // An own element of ordinary storage is what the lookup finds first, so no descriptor
+        // and no receiver are needed.
+        if let PropertyKey::Index(index) = &key
+            && self.uses_ordinary_property_reads()
+            && let Ok(object) = self.try_borrow()
+            && let Some(value) = object.properties().get_indexed_data_property(index.get())
+        {
+            return Ok(Some(value));
+        }
         self.__try_get__(
-            &key.into(),
+            &key,
             self.clone().into(),
             &mut InternalMethodPropertyContext::new(context),
         )
