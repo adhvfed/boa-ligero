@@ -1054,6 +1054,39 @@ fn a_loop_longer_than_the_root_areas_stays_in_optimized_code() {
     assert_eq!(stats.exits, 0, "{stats:?}");
 }
 
+#[test]
+fn optimized_code_computes_typeof_and_loads_string_literals() {
+    const SOURCE: &str = r#"
+        function make() {
+            const values = [1, 'a', null, {}, undefined, true, function () {}, 1n, Symbol('s'), -0, NaN, 'str', new Proxy(function () {}, {}), [], 2.5, 0n];
+            function classify(i) {
+                const v = values[i & 15];
+                if (typeof v === 'object') return 1;
+                if (typeof v === 'function') return 2;
+                if (typeof v === 'string') return 3;
+                if (typeof v === 'number') return 4;
+                if (typeof v === 'bigint') return 5;
+                if (typeof v === 'symbol') return 6;
+                if (typeof v === 'boolean') return 7;
+                return 8;
+            }
+            return classify;
+        }
+        const classify = make();
+        let sum = 0;
+        for (let i = 0; i < 3000; ++i) sum += classify(i) * (i % 7 + 1);
+        function words(v) { return typeof v + '/' + typeof typeof v; }
+        String(sum) + ';' + words(1) + ',' + words(null) + ',' + words(() => 1) + ',' + words(undefined);
+    "#;
+    // `typeof` and the string literals that it is compared with used to end
+    // the optimized version at the first call.
+    let stats = differential(
+        SOURCE,
+        "44952;number/string,object/string,function/string,undefined/string",
+    );
+    assert!(stats.entries >= 2_000, "{stats:?}");
+}
+
 mod eval_scopes {
     use super::{Context, JitThresholds, Tier};
     use crate::tests::eval_scopes::{cases, run};

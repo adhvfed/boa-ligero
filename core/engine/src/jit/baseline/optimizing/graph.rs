@@ -12,7 +12,7 @@ use crate::{
     object::{IndexedProperties, shape::Shape},
     property::PropertyKey,
     string::StaticJsStrings,
-    vm::{CodeBlock, Instruction, opcode::RegisterOperand},
+    vm::{CodeBlock, Constant, Instruction, opcode::RegisterOperand},
 };
 
 use super::super::primitive::Primitive;
@@ -21,6 +21,17 @@ use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES,
 mod emit;
 pub(super) use emit::{Dependencies, compile};
 
+/// The results of `typeof`, in the order of the tier's table of names.
+pub(super) const TYPE_NAMES: [&str; 8] = [
+    "undefined",
+    "object",
+    "boolean",
+    "number",
+    "string",
+    "symbol",
+    "function",
+    "bigint",
+];
 const MAX_BYTECODES: usize = 512;
 const MAX_REGISTERS: usize = 32;
 const MAX_OPERANDS: usize = 24;
@@ -44,6 +55,9 @@ enum Step {
     Global(RegisterOperand, usize, Option<usize>),
     /// A binding of an environment that the closure captured.
     Captured(RegisterOperand, usize),
+    /// A string of the constant pool.
+    Literal(RegisterOperand, usize),
+    TypeOf(RegisterOperand),
     Equal(
         RegisterOperand,
         RegisterOperand,
@@ -150,6 +164,12 @@ impl Step {
             {
                 Self::Captured(dst, binding_index.into())
             }
+            I::StoreLiteral { dst, index }
+                if matches!(code.constants[usize::from(index)], Constant::String(_)) =>
+            {
+                Self::Literal(dst, index.into())
+            }
+            I::TypeOf { value } => Self::TypeOf(value),
             I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
             I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
             I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
@@ -191,13 +211,16 @@ impl Step {
             | Self::Pop(Some(dst))
             | Self::Global(dst, ..)
             | Self::Captured(dst, _)
+            | Self::Literal(dst, _)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::Accumulator(src)
             | Self::Push(src)
             | Self::Primitive(
                 Primitive::BooleanBranch(src, _) | Primitive::NullishBranch(src, _),
             ) => (bit(src), 0),
-            Self::Not(value) | Self::Negate(value) => (bit(value), bit(value)),
+            Self::Not(value) | Self::Negate(value) | Self::TypeOf(value) => {
+                (bit(value), bit(value))
+            }
             Self::Interpret => (u32::MAX, 0),
             Self::Load(dst, src, _)
             | Self::Length(dst, src, _)
@@ -346,6 +369,14 @@ impl Plan {
         plan.compute_liveness();
         plan.find_method_loads();
         Some(plan)
+    }
+
+    /// The constant pool entries that the plan loads as literals.
+    pub(super) fn literal_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.operations.iter().filter_map(|op| match op.step {
+            Step::Literal(_, index) => Some(index),
+            _ => None,
+        })
     }
 
     pub(super) fn call_argument_count(&self, pc: u32) -> Option<usize> {
@@ -759,6 +790,28 @@ extern "C" fn captured_slot(function: *const Function, binding: usize) -> *const
     environment
         .jit_slot(locator.binding_index())
         .unwrap_or(ptr::null())
+}
+
+/// The `typeof` string of a value, as an entry of the tier's table of names.
+extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -> *const JsValue {
+    // SAFETY: a null owner denotes a valid non-owning primitive. Otherwise the
+    // owner is a live value of the activation. The table has `TYPE_NAMES`
+    // entries.
+    unsafe {
+        let primitive;
+        let value = if let Some(value) = owner.as_ref() {
+            value
+        } else {
+            primitive = JsValue::from_jit_primitive(bits);
+            &primitive
+        };
+        names.add(
+            TYPE_NAMES
+                .iter()
+                .position(|name| *name == value.type_of())
+                .expect("typeof gives one of the known names"),
+        )
+    }
 }
 
 extern "C" fn read_indexed(
