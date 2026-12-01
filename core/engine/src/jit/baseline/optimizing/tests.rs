@@ -1123,6 +1123,54 @@ plainTotal + '#' + seen.join(',').length + ':' + seen.slice(0, 40).join(',') + '
     assert!(stats.entries >= 1_000, "{stats:?}");
 }
 
+#[test]
+fn optimized_code_replaces_calls_of_small_math_functions() {
+    const SOURCE: &str = r#"
+const inputs = [0, -0, 1, -1, 0.5, -0.5, 2.5, -2.5, 1e10, -1e10, 2147483647, -2147483648, NaN, Infinity, -Infinity, 16];
+let valueOfCalls = 0;
+const odd = { valueOf() { ++valueOfCalls; return 9; } };
+function show(value) { return Object.is(value, -0) ? '-0' : String(value); }
+function compute(i, y) {
+    const x = inputs[i & 15];
+    return Math.sqrt(x) + '|' + Math.floor(x) + '|' + Math.ceil(x) + '|' + Math.trunc(x) + '|' + Math.abs(x)
+        + '|' + Math.min(x, y) + '|' + Math.max(x, y);
+}
+function signs(i) {
+    const x = inputs[i & 15];
+    return show(Math.floor(x)) + show(Math.ceil(x)) + show(Math.trunc(x)) + show(Math.abs(x)) + show(Math.min(x, -0)) + show(Math.max(x, 0));
+}
+function index(i, table) { return table[Math.floor(i / 4) & 7]; }
+const table = [10, 20, 30, 40, 50, 60, 70, 80];
+const out = [];
+let total = 0;
+for (let i = 0; i < 600; ++i) {
+    const y = inputs[(i >> 4) & 15];
+    const text = compute(i, y);
+    if (i < 64) out.push(text);
+    out.push(signs(i).length);
+    total += index(i, table);
+}
+out.push(compute(0, odd), valueOfCalls);
+const saved = Math.sqrt;
+Math.sqrt = Math.abs;
+out.push(compute(3, 4));
+Math.sqrt = function (x) { return 'mine' + x; };
+out.push(compute(3, 4));
+Math.sqrt = saved;
+out.push(compute(2, 4), compute(3, '7'), compute(4, undefined), compute(5, null), total);
+const text = out.join('\n');
+let hash = 0;
+for (let i = 0; i < text.length; ++i) hash = (Math.imul(hash, 31) + text.charCodeAt(i)) | 0;
+String(hash) + ':' + out.length;
+    "#;
+    // Every input kind that the built-ins treat specially: `-0`, `NaN`, the
+    // infinities, the edges of int32, strings, objects whose `valueOf` runs
+    // once, and a replaced `Math.sqrt`. The guard on the function word sends
+    // each of them to the interpreter before the call has an effect.
+    let stats = differential(SOURCE, "1321590256:673");
+    assert!(stats.entries >= 500, "{stats:?}");
+}
+
 mod eval_scopes {
     use super::{Context, JitThresholds, Tier};
     use crate::tests::eval_scopes::{cases, run};
