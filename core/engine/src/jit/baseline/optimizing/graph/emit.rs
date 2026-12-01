@@ -27,7 +27,7 @@ use super::{
         Tier, Value as NativeValue,
     },
     Call, Equality, Operation, Selected, Step, captured_slot, equal, global, length, read,
-    read_indexed, truthy, write, write_indexed, write_slot,
+    read_indexed, truthy, type_of, write, write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -63,6 +63,7 @@ pub(in super::super) fn compile(
     serial: usize,
     reclaims_roots: bool,
 ) -> Option<Rc<Artifact>> {
+    let type_names = tier.type_names.as_ptr() as usize;
     let module = &mut *tier.module;
     let mut context = module.make_context();
     context.func.signature = module.make_signature();
@@ -105,6 +106,7 @@ pub(in super::super) fn compile(
         // A loop that runs longer than the root areas have room for would
         // otherwise leave optimized code in its first call.
         reclaims_roots: true,
+        type_names,
     };
     let inputs = emitter.inputs(
         input_ptr,
@@ -189,6 +191,7 @@ struct Signatures {
     write_slot: SigRef,
     global: SigRef,
     captured: SigRef,
+    type_of: SigRef,
     read_indexed: SigRef,
     write_indexed: SigRef,
     truth: SigRef,
@@ -216,6 +219,7 @@ impl Signatures {
             write_slot: signature(&[WORD; 3], None),
             global: signature(&[WORD; 4], Some(WORD)),
             captured: signature(&[WORD; 2], Some(WORD)),
+            type_of: signature(&[WORD; 3], Some(WORD)),
             read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
@@ -394,6 +398,7 @@ struct Emitter<'a, 'b> {
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
+    type_names: usize,
 }
 
 impl Emitter<'_, '_> {
@@ -608,6 +613,23 @@ impl Emitter<'_, '_> {
             }
             S::Captured(dst, binding) => {
                 let value = self.load_captured(frame.function, binding, miss);
+                reg(dst).set(self.builder, value);
+            }
+            S::Literal(dst, index) => {
+                let literal = &frame.function.literals[&index];
+                let bits = self.word(literal.jit_bits() as usize);
+                let owner = self.word(std::ptr::from_ref(&**literal) as usize);
+                reg(dst).set(self.builder, Pair { bits, owner });
+            }
+            S::TypeOf(dst) => {
+                let value = reg(dst).get(self.builder);
+                let names = self.word(self.type_names);
+                let owner = self.helper(
+                    self.signatures.type_of,
+                    type_of as *const () as usize,
+                    &[value.bits, value.owner, names],
+                );
+                let value = self.root_value(owner);
                 reg(dst).set(self.builder, value);
             }
             S::Equal(dst, left, right, mode, invert) => {

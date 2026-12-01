@@ -14,7 +14,7 @@ use cranelift_jit::JITModule;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    Context, JsObject, JsValue,
+    Context, JsObject, JsString, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
     environments::{DeclarativeEnvironment, EnvironmentStack},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
@@ -23,7 +23,7 @@ use crate::{
     realm::Realm,
     vm::{
         ActiveRunnable, CodeBlock, NativeNamedSlot,
-        opcode::{OPCODE_HANDLERS, Opcode},
+        opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
     },
 };
 
@@ -218,6 +218,9 @@ struct Function {
     environments: EnvironmentStack,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
+    /// The string constants that the plan loads. Optimized code names them
+    /// as owners, so their addresses stay fixed.
+    literals: FxHashMap<usize, Box<JsValue>>,
 }
 
 impl Function {
@@ -231,11 +234,21 @@ impl Function {
             .current_declarative_ref(ordinary.realm().environment())
             .filter(|environment| !environment.with())
             .cloned();
+        let literals = plan
+            .literal_indices()
+            .map(|index| {
+                (
+                    index,
+                    Box::new(code.literal(IndexOperand::new(index as u32))),
+                )
+            })
+            .collect();
         Some(Self {
             key,
             object: value.clone(),
             code: ordinary.code.clone(),
             plan,
+            literals,
             realm: ordinary.realm().clone(),
             binding_environment,
             environments: ordinary.environments.clone(),
@@ -777,6 +790,8 @@ pub(in crate::jit) struct Tier {
     serial: usize,
     threshold: u32,
     profile: Option<Box<Profile>>,
+    /// The strings that `typeof` gives, in the order of `graph::TYPE_NAMES`.
+    type_names: Box<[JsValue; graph::TYPE_NAMES.len()]>,
     stats: OptimizingStats,
     pub(super) loops: loops::Loops,
     #[cfg(test)]
@@ -816,6 +831,7 @@ impl Tier {
             serial: 0,
             threshold,
             profile: profile.then(Box::default),
+            type_names: Box::new(graph::TYPE_NAMES.map(|name| JsValue::from(JsString::from(name)))),
             stats: OptimizingStats::default(),
             loops: loops::Loops::new(threshold),
             #[cfg(test)]
