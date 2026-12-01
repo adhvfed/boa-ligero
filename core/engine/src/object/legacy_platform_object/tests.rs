@@ -137,8 +137,7 @@ fn install(context: &mut Context) {
     context
         .register_global_callable(js_string!("__sets"), 0, sets)
         .unwrap();
-    let calls =
-        NativeFunction::from_fn_ptr(|_, _, _| Ok(ITEM_CALLS.with(|calls| calls.get()).into()));
+    let calls = NativeFunction::from_fn_ptr(|_, _, _| Ok(ITEM_CALLS.with(Cell::get).into()));
     let len = NativeFunction::from_fn_ptr(|_, args, context| {
         let Some(list) = args[0].as_object().filter(|list| list.is::<Items>()) else {
             return Err(crate::JsNativeError::typ()
