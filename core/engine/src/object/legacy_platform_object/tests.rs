@@ -1310,10 +1310,10 @@ fn a_claim_of_no_names_lets_reads_use_the_caches_until_a_name_appears() {
             __drop(ds, 'action');
             __claim(ds, false);
             out.push(readAction(ds));
-            // The claim was not withdrawn: only the reads that use the caches miss the name.
+            // The claim was not withdrawn: no read sees the name.
             __put(ds, 'action', 9);
             out.push(readAction(ds), Reflect.get(ds, 'action'), 'action' in ds,
-                     Object.getOwnPropertyDescriptor(ds, 'action').value);
+                     Object.getOwnPropertyDescriptor(ds, 'action') === undefined);
             __claim(ds, true);
             out.push(readAction(ds));
             out.map(String).join();
@@ -1323,7 +1323,7 @@ fn a_claim_of_no_names_lets_reads_use_the_caches_until_a_name_appears() {
                 .to_string(&mut context)
                 .unwrap()
                 .to_std_string_escaped(),
-            "proto action,proto method,9,proto action,proto action,9,true,9,9",
+            "proto action,proto method,9,proto action,proto action,proto action,true,true,9",
             "{mode}"
         );
     }

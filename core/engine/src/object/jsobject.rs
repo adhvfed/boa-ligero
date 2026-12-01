@@ -521,22 +521,26 @@ impl JsObject {
 
     /// Tells Boa whether this legacy platform object may have named properties right now.
     ///
-    /// The default is `true`: every read of a property that is not an index asks the embedder
-    /// whether a name hides it, if the type has `legacy_override_builtins`. That is correct, and it
-    /// keeps `form.action` and `document.body` out of the inline caches and the compiled code.
-    /// Calling this with `false` is a claim that the object has no supported property names at
-    /// all. Boa then serves reads of other keys as for an ordinary object, which is much faster.
+    /// The default is `true`. Then every read of a property that is not an index asks the
+    /// embedder whether a name hides it, if the type has `legacy_override_builtins`. That is
+    /// correct, and it keeps `form.action` and `document.body` out of the inline caches and the
+    /// compiled code.
+    ///
+    /// Calling this with `false` claims that the object has no supported property names at all.
+    /// While the claim stands, Boa treats the object as an ordinary one for every read of a key
+    /// that is not an index: it serves them from the caches and the compiled code, and it never
+    /// calls the named getter. `[[GetOwnProperty]]`, `[[Get]]` and `[[HasProperty]]` do not see
+    /// names. Writes, definitions, deletions and the list of keys do not change, so a named setter
+    /// still receives `obj.name = value`.
     ///
     /// The embedder must call it with `true` before the first name can be observed: when a name is
-    /// added, before any script can run, and before the embedder returns to script. While the claim
-    /// is `false` and a name exists, `obj.name`, `obj.method()` and the other reads of a string
-    /// key can return a property of the prototype chain instead of the named property. Calls that
-    /// do not use the caches, like `Reflect.get`, `in` and `Object.getOwnPropertyDescriptor`,
-    /// still ask and return the named property. The claim can only make reads of keys that are
-    /// not indices wrong, and only in that way. It never makes the engine unsound.
+    /// added, before any script can run, and before the embedder returns to script. If a name
+    /// exists while the claim stands, reads of that name return a property of the prototype chain,
+    /// or `undefined`, instead of the named property. This is the only effect, and it never makes
+    /// the engine unsound.
     ///
-    /// This has no effect on an object that is not a legacy platform object with named
-    /// properties, or whose type does not have `legacy_override_builtins`.
+    /// This has no effect on an object that is not a legacy platform object, or whose type does
+    /// not have `legacy_override_builtins` (Boa then serves the reads from the caches anyway).
     pub fn set_may_have_named_properties(&self, may_have: bool) {
         use super::legacy_platform_object::Pair;
 

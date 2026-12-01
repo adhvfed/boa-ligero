@@ -136,8 +136,11 @@ for a name that could be there.
   - Fused plans (`forward_calls`, `short_methods`, `register_blocks`, `pure_reader`, the call
     operands) read all their operands before they call anything, and they run no embedder code
     between two reads, so the claim cannot change inside one.
-  - If the embedder forgets to withdraw the claim, only reads that use the caches miss the
-    name. Boa stays memory safe.
+  - While the claim stands, `[[GetOwnProperty]]` skips the named lookup, so no read calls the
+    named getter, with or without a cache. Writes, definitions, deletions and the key list
+    do not change. If the embedder forgets to withdraw the claim, reads of the name return the
+    prototype's property or `undefined`. Boa stays memory safe.
+  - A type without `LegacyOverrideBuiltIns` has no claim. Its reads are already served by the caches.
 
 ## Step plan
 

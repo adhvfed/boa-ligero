@@ -189,9 +189,15 @@ impl LegacyPlatformObjectType {
     /// reads the keys that are not indices as an ordinary object does, even with
     /// `[LegacyOverrideBuiltIns]`.
     const fn pair(methods: InternalObjectMethods) -> Self {
+        // The claim only matters to a type whose names can hide inherited properties.
+        let (first, second) = if methods.legacy.override_builtins {
+            (Pair::MayHaveNames, Pair::NoNames)
+        } else {
+            (Pair::Alone, Pair::Alone)
+        };
         let methods = InternalObjectMethods {
             legacy: LegacyHooks {
-                pair: Pair::MayHaveNames,
+                pair: first,
                 ..methods.legacy
             },
             ..methods
@@ -201,7 +207,7 @@ impl LegacyPlatformObjectType {
             without_names: InternalObjectMethods {
                 property_reads: READS_NAMED,
                 legacy: LegacyHooks {
-                    pair: Pair::NoNames,
+                    pair: second,
                     ..methods.legacy
                 },
                 ..methods
@@ -514,7 +520,11 @@ fn legacy_platform_object_get_own_property(
         )));
     }
     // An index that is not supported is no named property either, when there are indexed ones.
-    if !ignore_named && let Some(value) = visible_named_value(obj, key, &hooks, context)? {
+    // With the claim that there are no named properties, nothing asks for one.
+    if !ignore_named
+        && hooks.pair != Pair::NoNames
+        && let Some(value) = visible_named_value(obj, key, &hooks, context)?
+    {
         return Ok(Some(
             PropertyDescriptor::builder()
                 .value(value)
