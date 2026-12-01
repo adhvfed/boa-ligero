@@ -9,6 +9,7 @@ use crate::{
     JsValue,
     builtins::function::ThisMode,
     environments::Environment,
+    native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{IndexedProperties, shape::Shape},
     property::PropertyKey,
     string::StaticJsStrings,
@@ -487,8 +488,52 @@ struct CallSite {
     method: Option<MethodLoad>,
 }
 
+/// A built-in function that optimized code computes without a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intrinsic {
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Abs,
+    Min,
+    Max,
+}
+
+impl Intrinsic {
+    /// The built-in that a callee is, when it takes `arguments` arguments.
+    pub(super) fn of(callee: &JsValue, arguments: usize) -> Option<Self> {
+        use crate::builtins::math::Math;
+        let object = callee.as_object_borrowed()?;
+        let native = object.downcast_ref::<NativeFunctionObject>()?;
+        let candidates: [(NativeFunctionPointer, Self); 7] = [
+            (Math::sqrt, Self::Sqrt),
+            (Math::floor, Self::Floor),
+            (Math::ceil, Self::Ceil),
+            (Math::trunc, Self::Trunc),
+            (Math::abs, Self::Abs),
+            (Math::min, Self::Min),
+            (Math::max, Self::Max),
+        ];
+        let (_, kind) = candidates
+            .into_iter()
+            .find(|(function, _)| native.f.is_pointer(*function))?;
+        (arguments == kind.arguments()).then_some(kind)
+    }
+
+    const fn arguments(self) -> usize {
+        match self {
+            Self::Min | Self::Max => 2,
+            _ => 1,
+        }
+    }
+}
+
 pub(super) struct Selected {
     calls: FxHashMap<u32, CallSite>,
+    /// Calls that optimized code replaces by the built-in function that the
+    /// site called, with the word of that function for the identity guard.
+    intrinsics: FxHashMap<u32, (u64, Intrinsic)>,
     depth: usize,
     stack: usize,
 }
@@ -559,11 +604,20 @@ fn choose(
     let registers = function.code().register_count as usize;
     let mut selected = Selected {
         calls: FxHashMap::default(),
+        intrinsics: FxHashMap::default(),
         depth: 1,
         stack: registers + function.plan.stack,
     };
     for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
+        if let Some((callee, kind)) = tier.intrinsics.get(&(function.code().debug_id, op.pc))
+            && kind.arguments() == argc
+        {
+            selected
+                .intrinsics
+                .insert(op.pc, (callee.jit_bits(), *kind));
+            continue;
+        }
         let Some(Feedback::Targets(targets)) = tier.sites.get(&(function.code().debug_id, op.pc))
         else {
             continue;

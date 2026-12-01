@@ -26,8 +26,8 @@ use super::{
         self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
         Tier, Value as NativeValue,
     },
-    Call, Equality, Operation, Selected, Step, captured_slot, equal, global, length, read,
-    read_indexed, truthy, type_of, write, write_indexed, write_slot,
+    Call, Equality, Intrinsic, Operation, Selected, Step, captured_slot, equal, global, length,
+    read, read_indexed, truthy, type_of, write, write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -913,6 +913,10 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         miss: Block,
     ) -> bool {
+        if let Some(&(callee, kind)) = frame.selected.intrinsics.get(&op.pc) {
+            self.intrinsic_call(frame, op, argc, callee, kind, miss);
+            return true;
+        }
         let Some(site) = frame.selected.calls.get(&op.pc) else {
             return false;
         };
@@ -972,6 +976,61 @@ impl Emitter<'_, '_> {
         let result = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, result);
         true
+    }
+
+    /// Compute a call of a built-in function. The guard on the function word
+    /// comes first, so any other callee leaves with the call still pending.
+    fn intrinsic_call(
+        &mut self,
+        frame: &Frame<'_>,
+        op: &Operation,
+        argc: usize,
+        callee: u64,
+        kind: Intrinsic,
+        miss: Block,
+    ) {
+        let first = op.depth - argc - 2;
+        let function = frame.operands[first + 1].get(self.builder);
+        let other = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, function.bits, callee as i64);
+        self.check(other, miss);
+        let mut numbers = Vec::with_capacity(argc);
+        for index in 0..argc {
+            let argument = frame.operands[first + 2 + index].get(self.builder);
+            numbers.push(self.number(argument, miss));
+        }
+        let result = match kind {
+            Intrinsic::Sqrt => self.builder.ins().sqrt(numbers[0]),
+            Intrinsic::Floor => self.builder.ins().floor(numbers[0]),
+            Intrinsic::Ceil => self.builder.ins().ceil(numbers[0]),
+            Intrinsic::Trunc => self.builder.ins().trunc(numbers[0]),
+            Intrinsic::Abs => self.builder.ins().fabs(numbers[0]),
+            Intrinsic::Min => self.builder.ins().fmin(numbers[0], numbers[1]),
+            Intrinsic::Max => self.builder.ins().fmax(numbers[0], numbers[1]),
+        };
+        let result = self.number_value(result);
+        frame.operands[first].set(self.builder, result);
+    }
+
+    /// Box a double. A value that is an int32 and not `-0` becomes an int32,
+    /// so that an array index or a bitwise operation does not leave.
+    fn number_value(&mut self, value: Value) -> Pair {
+        let integer = self.builder.ins().fcvt_to_sint_sat(types::I32, value);
+        let back = self.builder.ins().fcvt_from_sint(types::F64, integer);
+        let exact = self.builder.ins().fcmp(FloatCC::Equal, back, value);
+        let raw = self.builder.ins().bitcast(WORD, MemFlags::new(), value);
+        let negative_zero = self.builder.ins().icmp_imm(IntCC::Equal, raw, i64::MIN);
+        let not_negative_zero = self.builder.ins().bxor_imm(negative_zero, 1);
+        let as_integer = self.builder.ins().band(exact, not_negative_zero);
+        let integer = self.integer_value(integer).bits;
+        let double = self.float_bits(value);
+        let bits = self.builder.ins().select(as_integer, integer, double);
+        Pair {
+            bits,
+            owner: self.word(0),
+        }
     }
 
     fn one_call(&mut self, target: &Call, entry: FrameEntry<'_>, saved: &Snapshot, miss: Block) {
