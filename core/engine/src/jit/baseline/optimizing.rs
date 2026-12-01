@@ -641,7 +641,7 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         let value = ctx.vm.stack.pop();
         if boundary.retain_frame {
             let frame = ctx.vm.frames.last().expect("materialized caller");
-            ctx.vm.stack.truncate_to_registers(frame);
+            ctx.vm.stack.truncate_to_operands(frame);
         } else {
             boundary.remove_frame(ctx);
         }

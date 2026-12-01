@@ -205,7 +205,6 @@ fn deep_yield_star_and_eval_work_below_the_limit() {
 }
 
 #[test]
-#[ignore = "known: an error that unwinds many frames leaves their values on the stack"]
 fn an_error_from_a_proxy_that_calls_itself_is_caught_at_the_top_level() {
     let script = "
         var q = new Proxy(function () {}, { apply() { return q(); } });

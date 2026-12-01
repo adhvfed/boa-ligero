@@ -744,6 +744,19 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.interner
     }
 
+    /// Returns the [register](Self::pending_return_slot) that holds the value
+    /// of a `return` here, if the `return` passes through a `finally` block.
+    ///
+    /// The value cannot stay on the stack then. An abrupt completion inside of
+    /// `finally` (e.g. `break`) would leave it behind for an outer pending
+    /// `return` to read, and a `catch` inside of `finally` would remove it.
+    pub(crate) fn finally_return_slot(&mut self) -> Option<u32> {
+        self.jump_info
+            .iter()
+            .any(JumpControlInfo::is_try_with_finally_block)
+            .then(|| self.pending_return_slot())
+    }
+
     /// Returns the register used to hold an explicit `return` value while
     /// `finally` blocks execute, allocating it on first use.
     pub(crate) fn pending_return_slot(&mut self) -> u32 {

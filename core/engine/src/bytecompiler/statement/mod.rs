@@ -76,19 +76,7 @@ impl ByteCompiler<'_> {
                 self.compile_switch(switch, use_expr);
             }
             Statement::Return(ret) => {
-                // If the `return` passes through a `finally` block, keep the value in
-                // a dedicated register instead of the value stack, so that abrupt
-                // completions inside `finally` (e.g. `break`) cannot leave a stale
-                // value behind for an outer pending `return` to read.
-                let slot = if self
-                    .jump_info
-                    .iter()
-                    .any(JumpControlInfo::is_try_with_finally_block)
-                {
-                    Some(self.pending_return_slot())
-                } else {
-                    None
-                };
+                let slot = self.finally_return_slot();
                 let target = ret.target().map(Expression::flatten);
                 // Iterator closing can run JavaScript before the return. Calls and
                 // constructions already produce their result on the operand stack.

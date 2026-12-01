@@ -208,6 +208,11 @@ pub(crate) struct Handler {
     pub(crate) start: Address,
     pub(crate) end: Address,
     pub(crate) environment_count: u32,
+
+    /// Whether the handler belongs to a statement. No expression of the same
+    /// frame is being evaluated around a statement, so the frame has no
+    /// operands on the stack that the handler can still use.
+    pub(crate) statement: bool,
 }
 
 impl Handler {

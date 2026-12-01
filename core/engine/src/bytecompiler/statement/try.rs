@@ -59,7 +59,7 @@ impl ByteCompiler<'_> {
             (None, None) => unreachable!("try statement must have either catch or finally"),
         };
 
-        let try_handler = self.push_handler();
+        let try_handler = self.push_statement_handler();
 
         // Compile try block
         self.compile_block(t.block(), use_expr);
@@ -81,7 +81,7 @@ impl ByteCompiler<'_> {
                 self.patch_jump(finally);
             }
             TryVariant::CatchFinally((c, f, finally_re_throw, finally_jump_index)) => {
-                let catch_handler = self.push_handler();
+                let catch_handler = self.push_statement_handler();
                 let error = self.register_allocator.alloc();
                 self.bytecode.emit_exception(error.variable());
                 self.compile_catch_stmt(c, &error, use_expr);
@@ -111,7 +111,7 @@ impl ByteCompiler<'_> {
             TryVariant::Finally((f, finally_re_throw, finally_jump_index))
                 if self.is_generator() =>
             {
-                let catch_handler = self.push_handler();
+                let catch_handler = self.push_statement_handler();
                 let error = self.register_allocator.alloc();
                 self.bytecode.emit_exception(error.variable());
                 // Is this a generator `return()` empty exception?
@@ -152,7 +152,7 @@ impl ByteCompiler<'_> {
                 self.register_allocator.dealloc(finally_jump_index);
             }
             TryVariant::Finally((f, finally_re_throw, finally_jump_index)) => {
-                let catch_handler = self.push_handler();
+                let catch_handler = self.push_statement_handler();
                 let error = self.register_allocator.alloc();
                 self.bytecode.emit_exception(error.variable());
                 self.bytecode.emit_store_true(finally_re_throw.variable());

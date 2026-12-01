@@ -408,14 +408,12 @@ impl Stack {
         self.stack.truncate(frame.frame_pointer());
     }
 
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    pub(crate) fn truncate_to_registers(&mut self, frame: &CallFrame) {
-        self.stack
-            .truncate(frame.rp as usize + frame.code_block().register_count as usize);
+    /// Remove the operands of the given frame, and everything above them.
+    pub(crate) fn truncate_to_operands(&mut self, frame: &CallFrame) {
+        // `this` and the function come before the registers, or after them if
+        // the frame reuses its arguments.
+        let registers_end = frame.rp as usize + frame.code_block().register_count as usize;
+        self.truncate(registers_end.max(frame.function_index() + 1));
     }
 
     /// Split the stack at the given frame.
@@ -1273,6 +1271,7 @@ impl Vm {
 
         let catch_address = handler.handler();
         let environment_sp = frame.env_fp + handler.environment_count;
+        let statement = handler.statement;
 
         // Go to handler location.
         frame.pc = u32::from(catch_address);
@@ -1280,6 +1279,13 @@ impl Vm {
         self.frame_mut()
             .environments
             .truncate(environment_sp as usize);
+
+        // The calls that the error left have not removed their values, and
+        // neither have the expressions of this frame that it interrupted.
+        if statement {
+            let frame = self.frames.last().expect("frame must exist");
+            self.stack.truncate_to_operands(frame);
+        }
 
         true
     }

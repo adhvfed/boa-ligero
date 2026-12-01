@@ -434,8 +434,20 @@ impl ByteCompiler<'_> {
             start: start_address,
             end: Self::DUMMY_ADDRESS,
             environment_count,
+            statement: false,
         });
 
+        handler_index
+    }
+
+    /// Push the handler of a statement, which clears the operands of the frame,
+    /// see [`Handler::statement`].
+    ///
+    /// Must be patched with [`Self::patch_handler()`].
+    #[must_use]
+    pub(crate) fn push_statement_handler(&mut self) -> u32 {
+        let handler_index = self.push_handler();
+        self.handlers[handler_index as usize].statement = true;
         handler_index
     }
 

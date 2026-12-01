@@ -232,9 +232,18 @@ impl ByteCompiler<'_> {
                 } else {
                     self.push_from_register(dst);
                 }
+                let value_location = if let Some(slot) = self.finally_return_slot() {
+                    let value = self.register_allocator.alloc();
+                    self.pop_into_register(&value);
+                    self.bytecode.emit_move(slot.into(), value.variable());
+                    self.register_allocator.dealloc(value);
+                    ReturnValueLocation::InSlot(slot)
+                } else {
+                    ReturnValueLocation::OnStack
+                };
                 self.close_active_iterators();
 
-                self.r#return(ReturnValueLocation::OnStack);
+                self.r#return(value_location);
 
                 self.patch_jump(throw_method_undefined);
 

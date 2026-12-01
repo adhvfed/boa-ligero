@@ -1,0 +1,33 @@
+call: 11,2,3
+argument: 11,2,3
+same frame: 11,2,3
+nested calls: 11,2,3
+new: 11,2,3
+method and spread: 11,2,3
+native callback: 11,2,3
+getter: 11,2,3
+finally: 11,2,3
+catch and finally: 11,2,320000
+rethrow: 11,2,3
+generator: 0,5000,10000,15000,11,2,3
+yield as an argument: 11,2,3,true,19999
+destructuring: 11,2,35000
+for of: 11,2,35000
+overflow: RangeError,11,2,3,RangeError,11,2,3,RangeError,11,2,3
+receiver and arguments: x,3001,2,,2,function;y12g;z1undefinedg;71failed;undefinedundefinedfailed
+constructor: 1999failedB
+outer operands: 1,failed,3,4
+pattern in an argument: 1,5,21
+return through finally: 1,kept,2kept
+return in a loop through finally: 1,kept,1,2
+return and a throwing return method: caught failed11,2,3
+yield star and return: kepttrue
+yield star, return and a loop: kepttrue
+yield star, return and break: aftertrue
+yield and return: kepttrue
+yield in finally: failed,kept
+switch, with and labels: 0,w,failed,2
+async: 11,2,3
+async return through finally: 1,kept,2
+async generator and return: kepttrue
+async return in a generator: kepttrue

@@ -4,6 +4,7 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 mod async_generator;
+mod caught_errors;
 mod class;
 mod control_flow;
 mod env;
