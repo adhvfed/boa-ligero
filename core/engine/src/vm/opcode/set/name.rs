@@ -282,7 +282,7 @@ impl SetNameByLocator {
                 let strict = context.vm.frame().code_block.strict();
                 let value = context.vm.get_register(value.into()).clone();
 
-                if context.is_deleted_binding(&binding_locator) {
+                if context.is_absent_binding(&binding_locator) {
                     context.find_runtime_binding(&mut binding_locator)?;
                 }
 

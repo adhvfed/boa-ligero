@@ -501,85 +501,96 @@ impl Context {
     /// are completely removed of runtime checks because the specification guarantees that runtime
     /// semantics cannot add or remove lexical bindings.
     pub(crate) fn find_runtime_binding(&mut self, locator: &mut BindingLocator) -> JsResult<()> {
-        let deleted_binding = self.is_deleted_binding(locator);
-
         let global = self.vm.frame().realm.environment();
         if let Some(env) = self.vm.frame().environments.current_declarative_ref(global)
             && !env.with()
             && !env.poisoned()
-            && !deleted_binding
         {
+            // A variable can only be absent from the environment of a function
+            // whose `eval` can declare variables. That environment and all
+            // environments above it are poisoned from the start.
+            debug_assert!(!self.is_absent_binding(locator));
             return Ok(());
         }
 
-        let (global, min_index) = match locator.scope() {
-            BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => (true, 0),
-            BindingLocatorScope::Stack(_) if deleted_binding => (false, 0),
-            BindingLocatorScope::Stack(index) => (false, index),
-        };
-        let max_index = self.vm.frame().environments.len() as u32;
+        let mut max_index = self.vm.frame().environments.len() as u32;
+        loop {
+            let min_index = match locator.scope() {
+                BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => 0,
+                BindingLocatorScope::Stack(index) => index,
+            };
 
-        for index in (min_index..max_index).rev() {
-            match self.environment_expect(index) {
-                Environment::Declarative(env) => {
-                    if env.poisoned() || deleted_binding {
-                        // The compile time scope is shared by every call of the
-                        // function, and the `eval` of another call can add to it.
-                        // This call has the variable only if its environment
-                        // holds a slot for it.
-                        if let Some(env) = env.kind().as_function()
-                            && let Some(b) = env.compile().get_binding(locator.name())
-                            && env.has_slot(b.binding_index())
-                        {
-                            if env.is_deleted_binding(b.binding_index()) {
-                                continue;
+            for index in (min_index..max_index).rev() {
+                match self.environment_expect(index) {
+                    Environment::Declarative(env) => {
+                        if env.poisoned() {
+                            if let Some(env) = env.kind().as_function()
+                                && let Some(b) = env.compile().get_binding(locator.name())
+                                && !env.is_absent_binding(b.binding_index())
+                            {
+                                locator.set_scope(b.scope());
+                                locator.set_binding_index(b.binding_index());
+                                return Ok(());
                             }
-                            locator.set_scope(b.scope());
-                            locator.set_binding_index(b.binding_index());
+                        } else if !env.with() {
                             return Ok(());
                         }
-                    } else if !env.with() {
-                        return Ok(());
                     }
-                }
-                Environment::Object(o) => {
-                    let o = o.clone();
-                    let key = locator.name().clone();
-                    if o.has_property(key.clone(), self)? {
-                        if let Some(unscopables) = o.get(JsSymbol::unscopables(), self)?.as_object()
-                            && unscopables.get(key.clone(), self)?.to_boolean()
-                        {
-                            continue;
+                    Environment::Object(o) => {
+                        let o = o.clone();
+                        let key = locator.name().clone();
+                        if o.has_property(key.clone(), self)? {
+                            if let Some(unscopables) =
+                                o.get(JsSymbol::unscopables(), self)?.as_object()
+                                && unscopables.get(key.clone(), self)?.to_boolean()
+                            {
+                                continue;
+                            }
+                            locator.set_scope(BindingLocatorScope::Stack(index));
+                            return Ok(());
                         }
-                        locator.set_scope(BindingLocatorScope::Stack(index));
-                        return Ok(());
                     }
                 }
             }
-        }
 
-        if deleted_binding
-            && let BindingLocatorScope::Stack(index) = locator.scope()
-            && let Environment::Declarative(env) = self.environment_expect(index)
-            && let Some(function_env) = env.kind().as_function()
-        {
-            let mut scope = function_env.compile().outer();
-            while let Some(current_scope) = scope {
-                if let Some(binding) = current_scope.get_binding(locator.name()) {
-                    locator.set_scope(binding.scope());
-                    locator.set_binding_index(binding.binding_index());
-                    return Ok(());
-                }
-                scope = current_scope.outer();
+            // The compiler resolved the name to a variable of a function, but
+            // this call of the function may not have that variable. The name
+            // then means the next variable outside of the function, and the
+            // environments between the two can also have gained one.
+            let BindingLocatorScope::Stack(index) = locator.scope() else {
+                break;
+            };
+            let Environment::Declarative(env) = self.environment_expect(index) else {
+                return Ok(());
+            };
+            let Some(function) = env.kind().as_function() else {
+                return Ok(());
+            };
+            if !function.is_absent_binding(locator.binding_index()) {
+                return Ok(());
             }
 
-            locator.set_scope(BindingLocatorScope::GlobalObject);
-            locator.set_binding_index(0);
-            return Ok(());
+            let mut outer = function.compile().outer();
+            let next = loop {
+                let Some(scope) = outer else {
+                    break None;
+                };
+                if let Some(binding) = scope.get_binding(locator.name()) {
+                    break Some(binding);
+                }
+                outer = scope.outer();
+            };
+            if let Some(next) = next {
+                locator.set_scope(next.scope());
+                locator.set_binding_index(next.binding_index());
+            } else {
+                locator.set_scope(BindingLocatorScope::GlobalObject);
+                locator.set_binding_index(0);
+            }
+            max_index = index;
         }
 
-        if global
-            && self.realm().environment().poisoned()
+        if self.realm().environment().poisoned()
             && let Some(b) = self.realm().scope().get_binding(locator.name())
         {
             locator.set_scope(b.scope());
@@ -616,21 +627,21 @@ impl Context {
         }
     }
 
-    pub(crate) fn is_deleted_binding(&self, locator: &BindingLocator) -> bool {
+    pub(crate) fn is_absent_binding(&self, locator: &BindingLocator) -> bool {
         match locator.scope() {
             BindingLocatorScope::Stack(index) => matches!(
                 self.environment_expect(index),
-                Environment::Declarative(env) if env.is_deleted_binding(locator.binding_index())
+                Environment::Declarative(env) if env.is_absent_binding(locator.binding_index())
             ),
             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => false,
         }
     }
 
-    pub(crate) fn restore_deleted_binding(&self, locator: &BindingLocator) {
+    pub(crate) fn declare_absent_binding(&self, locator: &BindingLocator) {
         if let BindingLocatorScope::Stack(index) = locator.scope()
             && let Environment::Declarative(env) = self.environment_expect(index)
         {
-            env.restore_deleted_binding(locator.binding_index());
+            env.declare_absent_binding(locator.binding_index());
         }
     }
 

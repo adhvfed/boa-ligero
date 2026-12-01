@@ -4,6 +4,12 @@
 //! runs its closures many times before and after the `eval`, so that every
 //! tier and every cache has seen them. `eval_scopes/expected.txt` holds the
 //! results that Node gives for each case alone.
+//!
+//! `eval_scopes/calls.js` calls the same functions with different `eval`s. A
+//! call must not see the variables that another call declared.
+//! `eval_scopes/calls_expected.txt` holds the results that Node gives. The
+//! `calls_annex_b` files do the same for function declarations in blocks, which
+//! need the `annex-b` feature.
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +17,14 @@ use crate::{Context, Source, js_string};
 
 const CASES: &str = include_str!("eval_scopes/cases.js");
 const EXPECTED: &str = include_str!("eval_scopes/expected.txt");
+
+const CALLS: &str = include_str!("eval_scopes/calls.js");
+const CALLS_EXPECTED: &str = include_str!("eval_scopes/calls_expected.txt");
+
+#[cfg(feature = "annex-b")]
+const CALLS_ANNEX_B: &str = include_str!("eval_scopes/calls_annex_b.js");
+#[cfg(feature = "annex-b")]
+const CALLS_ANNEX_B_EXPECTED: &str = include_str!("eval_scopes/calls_annex_b_expected.txt");
 
 /// Scripts that run an `eval` at the top level, where the variable goes to the
 /// global object. Node runs them with `vm.runInThisContext`.
@@ -82,6 +96,20 @@ pub(crate) fn cases() -> Vec<(String, String, String)> {
             (name.to_owned(), program, expected.to_owned())
         })
         .chain(top_level)
+        .chain(
+            [
+                ("calls", CALLS, CALLS_EXPECTED),
+                #[cfg(feature = "annex-b")]
+                ("calls_annex_b", CALLS_ANNEX_B, CALLS_ANNEX_B_EXPECTED),
+            ]
+            .map(|(name, program, expected)| {
+                (
+                    name.to_owned(),
+                    program.to_owned(),
+                    expected.trim_end().to_owned(),
+                )
+            }),
+        )
         .collect()
 }
 

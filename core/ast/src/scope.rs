@@ -21,6 +21,9 @@ bitflags! {
         const STRICT   = 1 << 2;
         const ESCAPES  = 1 << 3;
         const ACCESSED = 1 << 4;
+        /// A sloppy direct `eval` added the binding to the scope of a function.
+        /// Only calls in which an `eval` declares it have this variable.
+        const EVAL     = 1 << 5;
     }
 }
 
@@ -39,6 +42,9 @@ impl BindingFlags {
     }
     fn is_accessed(self) -> bool {
         self.contains(BindingFlags::ACCESSED)
+    }
+    fn is_eval(self) -> bool {
+        self.contains(BindingFlags::EVAL)
     }
 }
 
@@ -151,6 +157,9 @@ impl Binding {
     }
     fn is_accessed(&self) -> bool {
         self.flags.is_accessed()
+    }
+    fn is_eval(&self) -> bool {
+        self.flags.is_eval()
     }
 }
 
@@ -359,7 +368,13 @@ impl Scope {
         self.inner.bindings.borrow().list.len() as u32
     }
 
-    /// Returns the number of bindings in this scope that are not local.
+    /// Returns the number of bindings in this scope that are not local, which
+    /// is the number of slots in a new environment for the scope.
+    ///
+    /// A binding that a sloppy direct `eval` added does not count. All calls
+    /// of a function share its scope, and a new call does not have the
+    /// variables that an `eval` in another call declared. Their indices come
+    /// after those of the other bindings.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn num_bindings_non_local(&self) -> u32 {
@@ -368,7 +383,7 @@ impl Scope {
             .borrow()
             .list
             .iter()
-            .filter(|binding| binding.escapes())
+            .filter(|binding| binding.escapes() && !binding.is_eval())
             .count() as u32
     }
 
@@ -538,6 +553,16 @@ impl Scope {
             binding_index,
             self.inner.unique_id,
         )
+    }
+
+    /// Marks a binding that a sloppy direct `eval` added to the scope of a
+    /// function, see [`Self::num_bindings_non_local`].
+    pub(crate) fn mark_eval_binding(&self, name: &JsString) {
+        let hash = name_hash(name);
+        let mut bindings = self.inner.bindings.borrow_mut();
+        if let Some(position) = bindings.position(name, hash) {
+            bindings.list[position].flags.insert(BindingFlags::EVAL);
+        }
     }
 
     /// Crate an immutable binding.

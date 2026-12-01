@@ -18,9 +18,14 @@ pub(crate) struct FunctionEnvironment {
 
 #[derive(Clone, Copy, Debug)]
 enum BindingStatus {
+    /// The function itself declares the variable.
     Fixed,
+    /// An `eval` in this call declared the variable, so `delete` can remove it.
     Deletable,
-    Deleted,
+    /// This call does not have the variable. It was deleted, or only the
+    /// `eval` of another call declared it. All calls of a function share one
+    /// compile time scope, which keeps the variables of all of them.
+    Absent,
 }
 
 impl FunctionEnvironment {
@@ -66,11 +71,9 @@ impl FunctionEnvironment {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
-    /// Whether the environment has a slot for the binding at `index`.
-    pub(crate) fn has_slot(&self, index: u32) -> bool {
-        (index as usize) < self.bindings.borrow().len()
-    }
-
+    /// Adds slots for the variables that the compile time scope has gained.
+    /// They stay absent until the code of an `eval` in this call declares them
+    /// with [`Self::declare_absent_binding`].
     pub(crate) fn extend_from_compile(&self) {
         let compile_bindings_len = self.scope.num_bindings() as usize;
         let mut bindings = self.bindings.borrow_mut();
@@ -84,20 +87,24 @@ impl FunctionEnvironment {
 
         let mut statuses = self.binding_statuses.borrow_mut();
         statuses.resize(bindings_len, BindingStatus::Fixed);
-        statuses.resize(compile_bindings_len, BindingStatus::Deletable);
+        statuses.resize(compile_bindings_len, BindingStatus::Absent);
     }
 
-    pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
-        matches!(
-            self.binding_statuses.borrow().get(index as usize),
-            Some(BindingStatus::Deleted)
-        )
-    }
-
-    #[track_caller]
-    pub(crate) fn restore_deleted_binding(&self, index: u32) {
+    /// Whether this call does not have the variable at `index` of the compile
+    /// time scope.
+    pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
         let index = index as usize;
-        if let Some(status @ BindingStatus::Deleted) =
+        match self.binding_statuses.borrow().get(index) {
+            Some(status) => matches!(status, BindingStatus::Absent),
+            None => index >= self.bindings.borrow().len(),
+        }
+    }
+
+    /// Makes the variable at `index` one that this call has, if it is absent.
+    #[track_caller]
+    pub(crate) fn declare_absent_binding(&self, index: u32) {
+        let index = index as usize;
+        if let Some(status @ BindingStatus::Absent) =
             self.binding_statuses.borrow_mut().get_mut(index)
         {
             *status = BindingStatus::Deletable;
@@ -111,10 +118,10 @@ impl FunctionEnvironment {
         match self.binding_statuses.borrow_mut().get_mut(index) {
             Some(status @ BindingStatus::Deletable) => {
                 self.bindings.borrow_mut()[index] = None;
-                *status = BindingStatus::Deleted;
+                *status = BindingStatus::Absent;
                 true
             }
-            Some(BindingStatus::Deleted) => true,
+            Some(BindingStatus::Absent) => true,
             Some(BindingStatus::Fixed) | None => false,
         }
     }

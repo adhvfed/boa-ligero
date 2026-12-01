@@ -1,0 +1,7 @@
+BB1: 1
+BB2: 2undefined
+BB3: undefined
+BB4: undefined
+BB5: undefinedundefined
+BB6: 5
+BB7: function
