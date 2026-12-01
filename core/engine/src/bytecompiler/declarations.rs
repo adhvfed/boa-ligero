@@ -686,7 +686,7 @@ impl ByteCompiler<'_> {
             // NOTE: This diviates from the specification, we split the first part of defining the annex-b names
             //       in `eval_declaration_instantiation_context`, because it depends on the context.
             if !var_env.is_global() {
-                for binding in bindings.new_annex_b_function_names {
+                for binding in bindings.annex_b_function_names {
                     // i. Let bindingExists be ! varEnv.HasBinding(F).
                     // ii. If bindingExists is false, then
                     // i. Perform ! varEnv.CreateMutableBinding(F, true).
@@ -695,7 +695,7 @@ impl ByteCompiler<'_> {
                     use crate::vm::CallFrame;
                     let index = self.insert_binding(binding);
                     self.emit_binding_access(
-                        BindingAccessOpcode::DefInitVar,
+                        BindingAccessOpcode::DefEvalVar,
                         &index,
                         &CallFrame::undefined_register(),
                     );

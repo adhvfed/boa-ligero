@@ -2885,8 +2885,8 @@ impl PureClosureAffineLoopPlan {
             || state_environment.poisoned()
             || base_environment.with()
             || base_environment.poisoned()
-            || state_environment.is_deleted_binding(state_binding.binding_index())
-            || base_environment.is_deleted_binding(base_binding.binding_index())
+            || state_environment.is_absent_binding(state_binding.binding_index())
+            || base_environment.is_absent_binding(base_binding.binding_index())
             || (state_environment_index == base_environment_index
                 && state_binding.binding_index() == base_binding.binding_index())
         {

@@ -1693,8 +1693,8 @@ fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
 /// This struct isused to store bindings created during the declaration of an eval ast node.
 #[derive(Debug, Default)]
 pub struct EvalDeclarationBindings {
-    /// New annexb function names created during the declaration of an eval ast node.
-    pub new_annex_b_function_names: Vec<IdentifierReference>,
+    /// The Annex B function names that an eval ast node declares as variables.
+    pub annex_b_function_names: Vec<IdentifierReference>,
 
     /// New function names created during the declaration of an eval ast node.
     pub new_function_names: FxHashMap<Identifier, IdentifierReference>,
@@ -1842,15 +1842,21 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 if !var_env.has_binding(&f) {
                     // i. Perform ! varEnv.CreateMutableBinding(F, true).
                     // ii. Perform ! varEnv.InitializeBinding(F, undefined).
-                    let binding = var_env.create_mutable_binding(f, true);
-                    result
-                        .new_annex_b_function_names
-                        .push(IdentifierReference::new(
-                            binding,
-                            !var_env.is_function(),
-                            true,
-                        ));
+                    drop(var_env.create_mutable_binding(f.clone(), true));
+                    var_env.mark_eval_binding(&f);
                 }
+
+                // NOTE: The scope is shared by all calls of the function, so a
+                //       binding can exist here that the current call does not
+                //       have. The bytecode initializes it if it has to.
+                let binding = var_env
+                    .get_binding_reference(&f)
+                    .expect("binding must exist");
+                result.annex_b_function_names.push(IdentifierReference::new(
+                    binding.locator(),
+                    !var_env.is_function(),
+                    true,
+                ));
             }
         }
     }
@@ -1955,7 +1961,10 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 // 1. NOTE: The following invocation cannot return an abrupt completion because of the validation preceding step 14.
                 // 2. Perform ! varEnv.CreateMutableBinding(fn, true).
                 // 3. Perform ! varEnv.InitializeBinding(fn, fo).
-                let binding = var_env.create_mutable_binding(n, !strict);
+                let binding = var_env.create_mutable_binding(n.clone(), !strict);
+                if !strict {
+                    var_env.mark_eval_binding(&n);
+                }
                 result.new_function_names.insert(
                     name,
                     IdentifierReference::new(binding, !var_env.is_function(), true),
@@ -1980,6 +1989,9 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 // 2. Perform ! varEnv.CreateMutableBinding(vn, true).
                 // 3. Perform ! varEnv.InitializeBinding(vn, undefined).
                 drop(var_env.create_mutable_binding(name.clone(), true));
+                if !strict {
+                    var_env.mark_eval_binding(&name);
+                }
             }
 
             let binding = var_env

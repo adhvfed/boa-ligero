@@ -96,13 +96,13 @@ impl DeclarativeEnvironment {
     }
 
     #[track_caller]
-    pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
-        self.kind.is_deleted_binding(index)
+    pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
+        self.kind.is_absent_binding(index)
     }
 
     #[track_caller]
-    pub(crate) fn restore_deleted_binding(&self, index: u32) {
-        self.kind.restore_deleted_binding(index);
+    pub(crate) fn declare_absent_binding(&self, index: u32) {
+        self.kind.declare_absent_binding(index);
     }
 
     /// `GetThisBinding`
@@ -266,17 +266,17 @@ impl DeclarativeEnvironmentKind {
     }
 
     #[track_caller]
-    pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
+    pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
         match self {
-            Self::Function(inner) => inner.is_deleted_binding(index),
+            Self::Function(inner) => inner.is_absent_binding(index),
             Self::Lexical(_) | Self::Global(_) | Self::Module(_) => false,
         }
     }
 
     #[track_caller]
-    pub(crate) fn restore_deleted_binding(&self, index: u32) {
+    pub(crate) fn declare_absent_binding(&self, index: u32) {
         if let Self::Function(inner) = self {
-            inner.restore_deleted_binding(index);
+            inner.declare_absent_binding(index);
         }
     }
 
