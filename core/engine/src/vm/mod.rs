@@ -2017,11 +2017,17 @@ impl Context {
     }
 
     fn handle_return(&mut self) -> ControlFlow<CompletionRecord> {
+        let result = self.vm.take_return_value();
+        self.handle_return_value(result)
+    }
+
+    /// Return `result` from the current frame. The accumulator holds no value afterwards.
+    #[inline]
+    pub(crate) fn handle_return_value(&mut self, result: JsValue) -> ControlFlow<CompletionRecord> {
         let frame = self.vm.frame();
         let exit_early = frame.exit_early();
         let frame_pointer = frame.frame_pointer();
         let result_place = frame.result_place;
-        let result = self.vm.take_return_value();
         if exit_early {
             self.vm.stack.stack.truncate(frame_pointer);
             return ControlFlow::Break(CompletionRecord::Return(result));

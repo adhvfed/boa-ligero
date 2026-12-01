@@ -420,8 +420,24 @@ impl BytecodeEmitter {
     /// Check constructor completion and return at a single interpreter entry.
     pub(crate) fn emit_checked_return(&mut self) {
         #[cfg(not(feature = "trace"))]
-        self.transfers
-            .push((self.bytes.len(), transfers::CHECKED_RETURN));
+        {
+            // A return of a register starts at the instruction that copies it.
+            let start = self.latest_instruction;
+            if start + REGISTER_INSTRUCTION_WIDTH as usize == self.bytes.len()
+                && Opcode::decode(self.bytes[start]) == Opcode::SetAccumulator
+            {
+                match self.transfers.last_mut() {
+                    Some((pc, marker)) if *pc == start => {
+                        if *marker == transfers::TAKE_TO_ACCUMULATOR {
+                            *marker = transfers::RETURN_TAKE;
+                        }
+                    }
+                    _ => self.transfers.push((start, transfers::RETURN_COPY)),
+                }
+            }
+            self.transfers
+                .push((self.bytes.len(), transfers::CHECKED_RETURN));
+        }
         self.emit_check_return();
         self.emit_return();
     }
@@ -512,7 +528,9 @@ impl Bytecode {
                 transfers::TAKE_TO_STACK | call_operands::START_WITH_TRANSFER => {
                     Some(RegisterTransfer::Stack)
                 }
-                transfers::TAKE_TO_ACCUMULATOR => Some(RegisterTransfer::Accumulator),
+                transfers::TAKE_TO_ACCUMULATOR | transfers::RETURN_TAKE => {
+                    Some(RegisterTransfer::Accumulator)
+                }
                 transfers::POP_TO_ACCUMULATOR => Some(RegisterTransfer::PopAccumulator),
                 _ => None,
             }
@@ -918,6 +936,8 @@ macro_rules! generate_opcodes {
             }
             handlers[apply_forward::ENTRY as usize] = apply_forward::enter;
             handlers[transfers::CHECKED_RETURN as usize] = transfers::checked_return;
+            handlers[transfers::RETURN_COPY as usize] = transfers::return_register::<false>;
+            handlers[transfers::RETURN_TAKE as usize] = transfers::return_register::<true>;
             handlers
         };
 

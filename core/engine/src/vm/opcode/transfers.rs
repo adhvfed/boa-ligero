@@ -3,12 +3,16 @@
 use std::{ops::ControlFlow, ptr::NonNull};
 
 use super::{Argument, Opcode, REGISTER_INSTRUCTION_WIDTH, RegisterOperand};
-use crate::{Context, vm::CompletionRecord};
+use crate::{Context, JsValue, vm::CompletionRecord};
 
 pub(super) const TAKE_TO_STACK: Opcode = Opcode::Reserved15;
 pub(super) const TAKE_TO_ACCUMULATOR: Opcode = Opcode::Reserved16;
 pub(super) const POP_TO_ACCUMULATOR: Opcode = Opcode::Reserved17;
 pub(super) const CHECKED_RETURN: Opcode = Opcode::Reserved19;
+/// `SetAccumulator` that `CheckReturn` and `Return` follow.
+pub(super) const RETURN_COPY: Opcode = Opcode::Reserved37;
+/// A transfer to the accumulator that `CheckReturn` and `Return` follow.
+pub(super) const RETURN_TAKE: Opcode = Opcode::Reserved38;
 
 #[inline]
 fn use_canonical(context: &Context) -> bool {
@@ -59,6 +63,36 @@ pub(super) unsafe fn pop_to_accumulator(
     let value = context.vm.stack.pop();
     context.vm.set_return_value(value);
     false
+}
+
+/// Return the value of a register from a function that is not a constructor.
+/// The instructions that follow it are `CheckReturn` and `Return`, which have
+/// no operands, so the handler runs all three. With `TAKE`, the register's value
+/// moves out instead of being copied.
+pub(super) unsafe fn return_register<const TAKE: bool>(
+    context: &mut Context,
+    pc: u32,
+    operands: NonNull<[u8]>,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if use_canonical(context) || context.vm.frame().construct() || !charge_extra(context, 2) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
+    // SAFETY: The interpreter owns the operand stream through decoding.
+    let (src, width) = RegisterOperand::decode(unsafe { operands.as_ref() }, 0);
+    context.vm.frame_mut().pc = pc + 1 + width as u32 + 2;
+    let value = if TAKE {
+        context.vm.take_register(src.into())
+    } else {
+        context.vm.get_register(src.into()).clone()
+    };
+    context.vm.return_value.overwrite(JsValue::undefined());
+    if let ControlFlow::Break(record) = context.handle_return_value(value) {
+        *completion = Some(record);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) unsafe fn checked_return(
@@ -238,6 +272,47 @@ mod tests {
         drop(base);
         context.set_instruction_budget(10_000);
         assert_eq!(eval(&mut context, "inspect()"), expected);
+    }
+
+    const RETURNS: &str = indoc! {r#"
+        function copy(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return a; }
+        function take(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return a + t; }
+        function Built(a) { this.a = a; return a; }
+        function BuiltObject(a) { this.a = a; return { b: a }; }
+        function drive(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                s += copy(i) + take(i) + new Built(i).a + new BuiltObject(i).b;
+            }
+            return s;
+        }
+    "#};
+
+    #[test]
+    fn returning_a_register_runs_as_one_instruction() {
+        let mut context = interpreter();
+        eval(&mut context, RETURNS);
+        let marker_count = |context: &mut Context, name: &str, marker: Opcode| {
+            let function = eval(context, name).as_object().expect("function");
+            let function = function
+                .downcast_ref::<OrdinaryFunction>()
+                .expect("ordinary");
+            let bytes = &function.codeblock().bytecode;
+            InstructionIterator::new(bytes)
+                .filter(|(pc, ..)| Opcode::decode(bytes.interpreter_bytes()[*pc]) == marker)
+                .count()
+        };
+        assert_eq!(marker_count(&mut context, "copy", RETURN_COPY), 1);
+        assert_eq!(marker_count(&mut context, "take", RETURN_TAKE), 1);
+        let expected = JsValue::new(eval(&mut context, "drive(5)").as_i32().unwrap());
+        assert_eq!(expected, JsValue::new(60));
+        context.set_instruction_budget(1_000_000);
+        assert_eq!(eval(&mut context, "drive(5)"), expected);
+    }
+
+    #[test]
+    fn returning_a_register_stops_at_the_canonical_instruction_under_metering() {
+        super::super::metering_tests::assert_fused_matches_canonical(RETURNS, "drive(3)");
     }
 
     #[test]
