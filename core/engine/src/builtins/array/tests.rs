@@ -1344,3 +1344,149 @@ fn number_keys_match_their_string_keys() {
         TestAction::assert("[7, 8][0.5] === undefined && 'ab'[0.5 + 0.5] === 'b'"),
     ]);
 }
+
+/// The `map` and `filter` methods build their result in one step when nothing can observe
+/// it. Every case
+/// reports what it saw. The expected text is what other engines print for the same script.
+#[test]
+fn callback_methods_keep_the_observable_steps_of_the_specification() {
+    const SCRIPT: &str = r#"(function () {
+  var out = [];
+  function t(name, f) {
+    try { out.push(name + ":" + JSON.stringify(f())); }
+    catch (e) { out.push(name + ":throws " + e.name); }
+  }
+  t("map-basic", function () { return [1, 2, 3].map(function (x, i, a) { return x * 2 + i + a.length; }); });
+  t("map-thisArg", function () { return [1, 2].map(function () { return this.k; }, { k: "t" }); });
+  t("map-types", function () { return [1, 2.5, "s", null, undefined, -0, NaN, {}, [1]].map(function (x) { return x; }); });
+  t("map-minus-zero", function () { return Object.is([0].map(function () { return -0; })[0], -0); });
+  t("map-holes", function () { var r = [1, , 3].map(function (x) { return x + 1; }); return [r, r.length, 1 in r]; });
+  t("map-trailing-holes", function () { var a = [1, 2]; a.length = 4; var r = a.map(function (x) { return x; }); return [r.length, 2 in r]; });
+  t("map-hole-first", function () { var r = [, 2, 3].map(function (x) { return x; }); return [r.length, 0 in r, r[1], r[2]]; });
+  t("map-empty", function () { var r = [].map(function () { return 1; }); return [r, r.length]; });
+  t("map-shrinks", function () { var a = [1, 2, 3, 4]; var seen = []; var r = a.map(function (x, i) { if (i === 0) a.length = 2; seen.push(x); return x; }); return [seen, r.length, r]; });
+  t("map-grows", function () { var a = [1, 2]; var r = a.map(function (x, i) { if (i === 0) a.push(9); return x; }); return [r, a.length]; });
+  t("map-deletes", function () { var a = [1, 2, 3]; var r = a.map(function (x, i) { delete a[2]; return x; }); return [r.length, 2 in r]; });
+  t("map-proto-element", function () { Array.prototype[1] = "p"; try { var a = [1, , 3]; return a.map(function (x) { return x; }); } finally { delete Array.prototype[1]; } });
+  t("map-throws", function () { [1, 2].map(function (x) { if (x === 2) throw new RangeError("x"); return x; }); });
+  t("map-not-callable", function () { [1].map(1); });
+  t("map-subclass", function () { class A extends Array {} var a = new A(); a.push(1, 2); var r = a.map(function (x) { return x; }); return [r instanceof A, r.length]; });
+  t("map-species-undefined", function () {
+    class A extends Array { static get [Symbol.species]() { return undefined; } }
+    var a = new A(); a.push(1); var r = a.map(function (x) { return x; }); return [r instanceof A, Array.isArray(r)];
+  });
+  t("map-constructor-replaced", function () {
+    var a = [1, 2]; var calls = 0;
+    a.constructor = function (n) { calls++; return { length: 0, tag: "custom" + n }; };
+    a.constructor[Symbol.species] = a.constructor;
+    var r = a.map(function (x) { return x; }); return [calls, r.tag, r[0], r[1]];
+  });
+  t("map-proto-constructor-replaced", function () {
+    var saved = Array.prototype.constructor; var calls = 0;
+    Array.prototype.constructor = { [Symbol.species]: function (n) { calls++; return ["species", n]; } };
+    try { var r = [1, 2].map(function (x) { return x; }); return [calls, r]; } finally { Array.prototype.constructor = saved; }
+  });
+  t("map-species-getter-replaced", function () {
+    var d = Object.getOwnPropertyDescriptor(Array, Symbol.species); var calls = 0;
+    Object.defineProperty(Array, Symbol.species, { configurable: true, get: function () { calls++; return Array; } });
+    try { var r = [1, 2].map(function (x) { return x; }); return [calls, r]; } finally { Object.defineProperty(Array, Symbol.species, d); }
+  });
+  t("map-species-deleted", function () {
+    var d = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+    delete Array[Symbol.species];
+    try { return [1, 2].map(function (x) { return x; }); } finally { Object.defineProperty(Array, Symbol.species, d); }
+  });
+  t("map-species-changed-by-callback", function () {
+    var d = Object.getOwnPropertyDescriptor(Array, Symbol.species); var calls = 0;
+    try { var r = [1, 2, 3].map(function (x) { Object.defineProperty(Array, Symbol.species, { configurable: true, get: function () { calls++; return Array; } }); return x; }); return [calls, r]; } finally { Object.defineProperty(Array, Symbol.species, d); }
+  });
+  t("map-array-like", function () { return Array.prototype.map.call({ length: 2, 0: "a", 1: "b" }, function (x) { return x + x; }); });
+  t("map-string", function () { return Array.prototype.map.call("ab", function (x) { return x + x; }); });
+  t("map-result-extensible", function () { var r = [1].map(function (x) { return x; }); r.push(2); r[5] = 1; return [r.length, Object.isExtensible(r), Object.getOwnPropertyDescriptor(r, "length").writable]; });
+  t("map-nested", function () { return [[1, 2], [3]].map(function (r) { return r.map(function (x) { return x + 1; }); }); });
+  t("map-reentrant-species", function () {
+    var seen = [];
+    var a = [1, 2];
+    a.map(function (x, i) { seen.push([1, 2].map(function (y) { return y * x; })); return x; });
+    return seen;
+  });
+  t("filter-basic", function () { return [1, 2, 3, 4].filter(function (x, i) { return x % 2 === 0 || i === 0; }); });
+  t("filter-holes", function () { var r = [1, , 3, , 5].filter(function () { return true; }); return [r, r.length]; });
+  t("filter-none", function () { var r = [1, 2].filter(function () { return false; }); return [r, r.length]; });
+  t("filter-thisArg", function () { return [1, 2].filter(function () { return this.k; }, { k: true }); });
+  t("filter-shrinks", function () { var a = [1, 2, 3, 4]; return a.filter(function (x, i) { if (i === 0) a.length = 2; return true; }); });
+  t("filter-subclass", function () { class A extends Array {} var a = new A(); a.push(1, 2, 3); var r = a.filter(function (x) { return x > 1; }); return [r instanceof A, r.length]; });
+  t("filter-species-calls", function () {
+    var a = [1, 2]; var seen = []; a.constructor = function (n) { seen.push(n); return []; }; a.constructor[Symbol.species] = a.constructor;
+    a.filter(function () { return true; }); return seen;
+  });
+  t("filter-throws", function () { [1].filter(function () { throw new TypeError("x"); }); });
+  t("filter-values-identity", function () { var o = {}; var r = [o, 1].filter(function () { return true; }); return r[0] === o; });
+  t("forEach-sum", function () { var s = 0; [1, 2, 3].forEach(function (x) { s += x; }); return s; });
+  t("forEach-holes", function () { var n = 0; [1, , 3].forEach(function () { n++; }); return n; });
+  t("forEach-mutating", function () { var a = [1, 2, 3]; var seen = []; a.forEach(function (x, i) { seen.push(x); if (i === 0) { a[1] = "m"; a.push(4); } }); return seen; });
+  t("forEach-getter-element", function () { var a = [1, 2]; var c = 0; Object.defineProperty(a, 1, { get: function () { c++; return "g"; } }); var seen = []; a.forEach(function (x) { seen.push(x); }); return [seen, c]; });
+  t("forEach-proxy", function () { var seen = []; var p = new Proxy([1, 2], { get: function (t, k, r) { seen.push(String(k)); return Reflect.get(t, k, r); } }); Array.prototype.forEach.call(p, function () {}); return seen; });
+  t("reduce-basic", function () { return [1, 2, 3].reduce(function (a, b) { return a + b; }); });
+  t("reduce-init-holes", function () { return [, 1, , 2].reduce(function (a, b) { return a + b; }, 10); });
+  t("some-every-find", function () { var a = [1, 2, 3]; return [a.some(function (x) { return x > 2; }), a.every(function (x) { return x > 1; }), a.find(function (x) { return x > 1; }), a.findIndex(function (x) { return x > 5; })]; });
+  return out.join("\n");
+})()"#;
+    const EXPECTED: &str = r#"map-basic:[5,8,11]
+map-thisArg:["t","t"]
+map-types:[1,2.5,"s",null,null,0,null,{},[1]]
+map-minus-zero:true
+map-holes:[[2,null,4],3,false]
+map-trailing-holes:[4,false]
+map-hole-first:[3,false,2,3]
+map-empty:[[],0]
+map-shrinks:[[1,2],4,[1,2,null,null]]
+map-grows:[[1,2],3]
+map-deletes:[3,false]
+map-proto-element:[1,"p",3]
+map-throws:throws RangeError
+map-not-callable:throws TypeError
+map-subclass:[true,2]
+map-species-undefined:[false,true]
+map-constructor-replaced:[1,"custom2",1,2]
+map-proto-constructor-replaced:[1,[1,2]]
+map-species-getter-replaced:[1,[1,2]]
+map-species-deleted:[1,2]
+map-species-changed-by-callback:[0,[1,2,3]]
+map-array-like:["aa","bb"]
+map-string:["aa","bb"]
+map-result-extensible:[6,true,true]
+map-nested:[[2,3],[4]]
+map-reentrant-species:[[1,2],[2,4]]
+filter-basic:[1,2,4]
+filter-holes:[[1,3,5],3]
+filter-none:[[],0]
+filter-thisArg:[1,2]
+filter-shrinks:[1,2]
+filter-subclass:[true,2]
+filter-species-calls:[0]
+filter-throws:throws TypeError
+filter-values-identity:true
+forEach-sum:6
+forEach-holes:2
+forEach-mutating:[1,"m",3]
+forEach-getter-element:[[1,"g"],1]
+forEach-proxy:["length","0","1"]
+reduce-basic:6
+reduce-init-holes:13
+some-every-find:[true,false,2,-1]"#;
+    run_test_actions([TestAction::assert_eq(SCRIPT, js_string!(EXPECTED))]);
+}
+
+#[test]
+fn a_plain_array_builds_the_result_of_map_and_filter_without_species_lookups() {
+    run_test_actions([
+        TestAction::run("var m = [1, 2, 3].map(x => x * 2); var f = [1, 2, 3].filter(x => x > 1);"),
+        TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 2),
+        TestAction::run(
+            "Object.defineProperty(Array, Symbol.species, { configurable: true, get() { return Array; } });
+             [1].map(x => x); [1].filter(x => x);",
+        ),
+        TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 2),
+    ]);
+}

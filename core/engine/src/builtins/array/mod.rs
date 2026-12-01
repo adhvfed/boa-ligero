@@ -36,8 +36,8 @@ use std::cmp::{Ordering, min};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
-mod leaves;
 mod array_iterator;
+mod leaves;
 use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
@@ -460,6 +460,61 @@ impl Array {
     fn get_species(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Return the this value.
         Ok(this.clone())
+    }
+
+    /// Whether `ArraySpeciesCreate` on `original_array` is the same as `ArrayCreate`, with no way
+    /// to run user code first. That is so for an array with the shape of a new array in this
+    /// realm, when `Array.prototype.constructor` still is `Array`, and `Array[@@species]` still is
+    /// the getter that returns `this`.
+    fn has_pristine_species(original_array: &JsObject, context: &Context) -> bool {
+        let template_shape = context
+            .intrinsics()
+            .templates()
+            .array()
+            .shape()
+            .to_addr_usize();
+        if !original_array.is_array()
+            || original_array.try_borrow().map_or(true, |array| {
+                array.properties().shape.to_addr_usize() != template_shape
+            })
+        {
+            return false;
+        }
+        let constructors = context.intrinsics().constructors();
+        let array = constructors.array();
+        let array_constructor = array.constructor();
+        let Ok(prototype) = array.prototype_ref().try_borrow() else {
+            return false;
+        };
+        let constructor_is_array = prototype
+            .properties()
+            .get(&PropertyKey::from(CONSTRUCTOR))
+            .and_then(|descriptor| descriptor.value().and_then(JsValue::as_object))
+            .is_some_and(|value| JsObject::equals(&value, &array_constructor));
+        drop(prototype);
+        if !constructor_is_array {
+            return false;
+        }
+        let Ok(constructor) = array_constructor.try_borrow() else {
+            return false;
+        };
+        let pristine = constructor
+            .properties()
+            .get(&PropertyKey::from(JsSymbol::species()))
+            .and_then(|descriptor| descriptor.get().and_then(JsValue::as_object))
+            .is_some_and(|getter| {
+                getter
+                    .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                    .is_some_and(|native| native.f.is_pointer(Self::get_species))
+            });
+        #[cfg(test)]
+        if pristine {
+            context
+                .vm
+                .pristine_species_results
+                .set(context.vm.pristine_species_results.get() + 1);
+        }
+        pristine
     }
 
     /// Utility function used to specify the creation of a new Array object using a constructor
@@ -1431,10 +1486,20 @@ impl Array {
             JsNativeError::typ().with_message("Array.prototype.map: Callbackfn is not callable")
         })?;
 
-        // 4. Let A be ? ArraySpeciesCreate(O, len).
-        let a = Self::array_species_create(&o, len, context)?;
-
         let this_arg = args.get_or_undefined(1);
+
+        // 4. Let A be ? ArraySpeciesCreate(O, len).
+        //
+        // When `A` is a plain array that no one else can reach, the mapped values are collected
+        // and become its elements at the end, so that the array never has holes to fill in. The
+        // first missing element of `O` ends that, and the values collected so far move to `A`.
+        let pristine = u32::try_from(len).is_ok() && Self::has_pristine_species(&o, context);
+        let mut collected = ThinVec::new();
+        let mut a = if pristine {
+            None
+        } else {
+            Some(Self::array_species_create(&o, len, context)?)
+        };
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -1449,12 +1514,26 @@ impl Array {
                 let mapped_value =
                     callback.call(this_arg, &[k_value, k.into(), o.clone().into()], context)?;
                 // iii. Perform ? CreateDataPropertyOrThrow(A, Pk, mappedValue).
-                a.create_data_property_or_throw(k, mapped_value, context)?;
+                match &a {
+                    None => collected.push(mapped_value),
+                    Some(a) => {
+                        a.create_data_property_or_throw(k, mapped_value, context)?;
+                    }
+                }
+            } else if a.is_none() {
+                let array = Self::array_create(len, None, context)?;
+                for (index, value) in std::mem::take(&mut collected).into_iter().enumerate() {
+                    array.create_data_property_or_throw(index, value, context)?;
+                }
+                a = Some(array);
             }
             // d. Set k to k + 1.
         }
         // 7. Return A.
-        Ok(a.into())
+        Ok(match a {
+            Some(a) => a.into(),
+            None => Self::create_array_from_dense_elements(collected, context).into(),
+        })
     }
 
     /// `Array.prototype.indexOf( searchElement[, fromIndex ] )`
@@ -2658,7 +2737,15 @@ impl Array {
         let this_arg = args.get_or_undefined(1);
 
         // 4. Let A be ? ArraySpeciesCreate(O, 0).
-        let a = Self::array_species_create(&o, 0, context)?;
+        //
+        // When `A` is a plain array that no one else can reach, the selected elements are
+        // collected and become its elements at the end.
+        let a = if Self::has_pristine_species(&o, context) {
+            None
+        } else {
+            Some(Self::array_species_create(&o, 0, context)?)
+        };
+        let mut collected = ThinVec::new();
 
         // 5. Let k be 0.
         // 6. Let to be 0.
@@ -2679,7 +2766,12 @@ impl Array {
                 // iii. If selected is true, then
                 if selected {
                     // 1. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(to)), kValue).
-                    a.create_data_property_or_throw(to, element, context)?;
+                    match &a {
+                        None => collected.push(element),
+                        Some(a) => {
+                            a.create_data_property_or_throw(to, element, context)?;
+                        }
+                    }
                     // 2. Set to to to + 1.
                     to += 1;
                 }
@@ -2687,7 +2779,10 @@ impl Array {
         }
 
         // 8. Return A.
-        Ok(a.into())
+        Ok(match a {
+            Some(a) => a.into(),
+            None => Self::create_array_from_dense_elements(collected, context).into(),
+        })
     }
 
     /// Array.prototype.some ( callbackfn [ , thisArg ] )
