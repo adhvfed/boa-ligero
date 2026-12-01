@@ -756,15 +756,19 @@ fn bag_set(
 ) -> JsResult<()> {
     let number = value.to_i32(context)?;
     let name = name.to_std_string_escaped();
-    let mut bag = this.downcast_mut::<Bag>().expect("a `Bag` object");
-    match bag
-        .named
-        .iter_mut()
-        .find(|(candidate, _)| *candidate == name)
     {
-        Some(entry) => entry.1 = number,
-        None => bag.named.push((name, number)),
+        let mut bag = this.downcast_mut::<Bag>().expect("a `Bag` object");
+        match bag
+            .named
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == name)
+        {
+            Some(entry) => entry.1 = number,
+            None => bag.named.push((name, number)),
+        }
     }
+    // The embedder says that the object may have names, before any script can see it.
+    this.set_may_have_named_properties(true);
     Ok(())
 }
 
@@ -773,10 +777,12 @@ fn bag_delete(this: &JsObject, name: &crate::JsString, _: &mut Context) -> JsRes
     if name.starts_with("locked") {
         return Ok(false);
     }
-    this.downcast_mut::<Bag>()
-        .expect("a `Bag` object")
-        .named
-        .retain(|(candidate, _)| *candidate != name);
+    let empty = {
+        let mut bag = this.downcast_mut::<Bag>().expect("a `Bag` object");
+        bag.named.retain(|(candidate, _)| *candidate != name);
+        bag.named.is_empty()
+    };
+    this.set_may_have_named_properties(!empty);
     Ok(true)
 }
 
@@ -858,6 +864,46 @@ fn install_bags(context: &mut Context) {
         Ok(JsValue::undefined())
     });
     let named_calls = NativeFunction::from_fn_ptr(|_, _, _| Ok(NAMED_CALLS.with(Cell::get).into()));
+    // Like `__put` and `__drop`, and the embedder's duty about the claim is done.
+    let model_put = NativeFunction::from_fn_ptr(|_, args, context| {
+        let object = args[0].as_object().expect("a bag");
+        let name = args[1].to_string(context)?.to_std_string_escaped();
+        let value = args[2].to_i32(context)?;
+        {
+            let mut bag = object.downcast_mut::<Bag>().expect("a `Bag`");
+            match bag
+                .named
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == name)
+            {
+                Some(entry) => entry.1 = value,
+                None => bag.named.push((name, value)),
+            }
+        }
+        object.set_may_have_named_properties(true);
+        Ok(JsValue::undefined())
+    });
+    let model_drop = NativeFunction::from_fn_ptr(|_, args, context| {
+        let object = args[0].as_object().expect("a bag");
+        let name = args[1].to_string(context)?.to_std_string_escaped();
+        let empty = {
+            let mut bag = object.downcast_mut::<Bag>().expect("a `Bag`");
+            bag.named.retain(|(candidate, _)| *candidate != name);
+            bag.named.is_empty()
+        };
+        object.set_may_have_named_properties(!empty);
+        Ok(JsValue::undefined())
+    });
+    let set_items = NativeFunction::from_fn_ptr(|_, args, context| {
+        let object = args[0].as_object().expect("a bag");
+        let items = numbers(&args[1], context)?;
+        object.downcast_mut::<Bag>().expect("a `Bag`").indexed = items;
+        Ok(JsValue::undefined())
+    });
+    let collect = NativeFunction::from_fn_ptr(|_, _, _| {
+        boa_gc::force_collect();
+        Ok(JsValue::undefined())
+    });
     let claim = NativeFunction::from_fn_ptr(|_, args, _| {
         args[0]
             .as_object()
@@ -866,7 +912,11 @@ fn install_bags(context: &mut Context) {
         Ok(JsValue::undefined())
     });
     for (name, length, function) in [
+        ("__collect", 0, collect),
         ("__claim", 2, claim),
+        ("__mput", 3, model_put),
+        ("__mdrop", 2, model_drop),
+        ("__bagItems", 2, set_items),
         ("__bag", 3, make),
         ("__put", 3, put),
         ("__drop", 2, drop_name),
@@ -1315,5 +1365,271 @@ fn a_claim_changes_nothing_for_a_type_without_override_builtins() {
         out.join();
         "#,
         "3,3",
+    );
+}
+
+/// A model of the Web IDL steps, written as the traps of a `Proxy`, and the random operations
+/// that run on it and on a legacy platform object.
+const MODEL: &str = r#"
+var KINDS = {
+    dataset:    { named: 'rwd', override: true },
+    storage:    { named: 'rwd' },
+    form:       { indexed: 'ro', named: 'ro', override: true, unen: true, unforgeable: ['location'] },
+    collection: { indexed: 'ro', named: 'ro', unen: true },
+    options:    { indexed: 'rw', named: 'ro', unen: true },
+    document:   { named: 'ro', override: true, unforgeable: ['location'] },
+};
+var hasOwn = Object.prototype.hasOwnProperty;
+function isIndex(k) { return typeof k === 'string' && /^(0|[1-9][0-9]*)$/.test(k) && Number(k) < 4294967295; }
+
+function makeModel(kind, items) {
+    var cfg = KINDS[kind];
+    var host = { items: items.slice(), names: new Map() };
+    var target = Object.create(bproto);
+    var proxy;
+    function indexedKey(k) { return cfg.indexed && isIndex(k); }
+    function namedKey(k) { return cfg.named && typeof k === 'string' && !indexedKey(k); }
+    function visibleNamed(k) {
+        if (!host.names.has(k) || hasOwn.call(target, k)) return null;
+        if (!cfg.override) {
+            for (var p = Object.getPrototypeOf(target); p !== null; p = Object.getPrototypeOf(p)) {
+                if (hasOwn.call(p, k)) return null;
+            }
+        }
+        return [host.names.get(k)];
+    }
+    function setIndexed(i, v) {
+        v = v | 0;
+        while (host.items.length <= i) host.items.push(0);
+        host.items[i] = v;
+    }
+    function gopd(k, ignoreNamed) {
+        if (indexedKey(k)) {
+            if (Number(k) < host.items.length) {
+                return { value: host.items[k], writable: cfg.indexed === 'rw', enumerable: true, configurable: true };
+            }
+            ignoreNamed = true;
+        }
+        if (!ignoreNamed && namedKey(k)) {
+            var v = visibleNamed(k);
+            if (v) return { value: v[0], writable: cfg.named !== 'ro', enumerable: !cfg.unen, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, k);
+    }
+    function isData(d) { return 'value' in d || 'writable' in d; }
+    function setWith(k, v, r, own) {
+        if (!own) {
+            var parent = Object.getPrototypeOf(target);
+            if (parent !== null) return Reflect.set(parent, k, v, r);
+            own = { value: undefined, writable: true, enumerable: true, configurable: true };
+        }
+        if ('value' in own) {
+            if (!own.writable) return false;
+            if (r === null || (typeof r !== 'object' && typeof r !== 'function')) return false;
+            var existing = Reflect.getOwnPropertyDescriptor(r, k);
+            if (existing) {
+                if ('get' in existing || 'set' in existing) return false;
+                if (!existing.writable) return false;
+                return Reflect.defineProperty(r, k, { value: v });
+            }
+            return Reflect.defineProperty(r, k, { value: v, writable: true, enumerable: true, configurable: true });
+        }
+        if (own.set === undefined) return false;
+        own.set.call(r, v);
+        return true;
+    }
+    var handler = {
+        getOwnPropertyDescriptor(t, k) { return gopd(k, false); },
+        defineProperty(t, k, desc) {
+            if (indexedKey(k)) {
+                if (!isData(desc) || cfg.indexed !== 'rw') return false;
+                setIndexed(Number(k), desc.value);
+                return true;
+            }
+            if (namedKey(k) && !(cfg.unforgeable || []).includes(k)) {
+                var creating = !host.names.has(k);
+                if (cfg.override || !hasOwn.call(target, k)) {
+                    if (!creating && cfg.named === 'ro') return false;
+                    if (cfg.named !== 'ro') {
+                        if (!isData(desc)) return false;
+                        host.names.set(k, desc.value | 0);
+                        return true;
+                    }
+                }
+            }
+            return Reflect.defineProperty(target, k, desc);
+        },
+        has(t, k) {
+            if (gopd(k, false)) return true;
+            var parent = Object.getPrototypeOf(target);
+            return parent === null ? false : Reflect.has(parent, k);
+        },
+        get(t, k, r) {
+            var own = gopd(k, false);
+            if (own) return 'value' in own ? own.value : (own.get === undefined ? undefined : own.get.call(r));
+            var parent = Object.getPrototypeOf(target);
+            return parent === null ? undefined : Reflect.get(parent, k, r);
+        },
+        set(t, k, v, r) {
+            if (r === proxy) {
+                if (indexedKey(k) && cfg.indexed === 'rw') { setIndexed(Number(k), v); return true; }
+                if (namedKey(k) && cfg.named !== undefined && cfg.named !== 'ro') { host.names.set(k, v | 0); return true; }
+            }
+            return setWith(k, v, r, gopd(k, true));
+        },
+        deleteProperty(t, k) {
+            if (indexedKey(k)) return !(Number(k) < host.items.length);
+            if (namedKey(k) && visibleNamed(k)) {
+                if (cfg.named !== 'rwd' || k.startsWith('locked')) return false;
+                host.names.delete(k);
+                return true;
+            }
+            return Reflect.deleteProperty(target, k);
+        },
+        ownKeys(t) {
+            var keys = [];
+            if (cfg.indexed) for (var i = 0; i < host.items.length; i++) keys.push(String(i));
+            if (cfg.named) {
+                for (var k of host.names.keys()) {
+                    if (cfg.indexed && isIndex(k)) continue;
+                    if (visibleNamed(k)) keys.push(k);
+                }
+            }
+            return keys.concat(Reflect.ownKeys(target));
+        },
+        preventExtensions(t) { return false; },
+    };
+    proxy = new Proxy(target, handler);
+    // Like a real object, one that has unforgeable members has them as own properties from the start.
+    for (var name of cfg.unforgeable || []) Reflect.defineProperty(proxy, name, { value: 'own ' + name });
+    return {
+        object: proxy,
+        put(k, v) { host.names.set(k, v | 0); },
+        drop(k) { host.names.delete(k); },
+        items(a) { host.items = a.slice(); },
+    };
+}
+
+function makeLegacy(kind, items) {
+    var o = __bag(kind, bproto, items);
+    var cfg = KINDS[kind];
+    for (var name of cfg.unforgeable || []) Reflect.defineProperty(o, name, { value: 'own ' + name });
+    if (cfg.override) __claim(o, false);
+    return {
+        object: o,
+        put(k, v) { __mput(o, k, v); },
+        drop(k) { __mdrop(o, k); },
+        items(a) { if (cfg.indexed) __bagItems(o, a); },
+    };
+}
+
+function show(d) {
+    if (!d) return 'none';
+    return ['value' in d ? d.value : 'accessor', d.writable, d.enumerable, d.configurable].map(String).join(',');
+}
+
+function step(h, op, k, v) {
+    'use strict';
+    var o = h.object;
+    try {
+        switch (op) {
+            case 0: return String(o[k]);
+            case 1: return String(o.a);
+            case 2: return String(o.action);
+            case 3: return String(o.title);
+            case 4: o[k] = v; return 'set';
+            case 5: o.a = v; return 'set';
+            case 6: return String(Reflect.set(o, k, v));
+            case 7: return String(Reflect.defineProperty(o, k, { value: v }));
+            case 8: return String(Reflect.defineProperty(o, k, { get() { return 1; } }));
+            case 9: return String(delete o[k]);
+            case 10: return String(delete o.a);
+            case 11: return String(k in o);
+            case 12: return show(Object.getOwnPropertyDescriptor(o, k));
+            case 13: return Reflect.ownKeys(o).map(String).join('|');
+            case 14: return Object.keys(o).join('|');
+            case 15: return String(o.method());
+            case 16: h.put(k, v); return 'put';
+            case 17: h.drop(k); return 'drop';
+            case 18: h.items([v, v + 1, v + 2].slice(0, v % 4)); return 'items';
+            case 19: bproto[k] = 'P'; return 'proto';
+            case 20: delete bproto[k]; return 'unproto';
+            case 21: return String(Reflect.get(o, k));
+            case 22: return String(hasOwn.call(o, k));
+            case 23: return String(Reflect.preventExtensions(o));
+            case 24: return JSON.stringify(o);
+            case 25: return String(o.action) + String(o.a) + String(o[k]);
+        }
+    } catch (e) {
+        return 'E:' + e.constructor.name;
+    }
+}
+
+var KEYS = ['0', '1', '2', '5', 'a', 'b', 'action', 'method', 'own', 'locked1', 'location', '7'];
+
+function sequence(kind, seed, steps) {
+    var state = seed;
+    function random(n) { state = (state * 1103515245 + 12345) & 0x7fffffff; return (state >> 8) % n; }
+    var legacy = makeLegacy(kind, [10, 20, 30]);
+    var model = makeModel(kind, [10, 20, 30]);
+    for (var i = 0; i < steps; i++) {
+        var op = random(26), k = KEYS[random(KEYS.length)], v = random(50);
+        var a = step(legacy, op, k, v);
+        var b = step(model, op, k, v);
+        if (a !== b) return kind + ' seed ' + seed + ' step ' + i + ' op ' + op + ' key ' + k + ' value ' + v + ': legacy ' + a + ' model ' + b;
+    }
+    var finalA = step(legacy, 13, 0, 0) + '/' + step(legacy, 24, 0, 0);
+    var finalB = step(model, 13, 0, 0) + '/' + step(model, 24, 0, 0);
+    return finalA === finalB ? '' : kind + ' seed ' + seed + ' final: legacy ' + finalA + ' model ' + finalB;
+}
+"#;
+
+#[test]
+fn random_operations_agree_with_a_model_of_the_web_idl_steps() {
+    for (mode, mut context) in contexts() {
+        context
+            .eval(Source::from_bytes(MODEL))
+            .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+                var failures = [];
+                for (var kind of Object.keys(KINDS)) {
+                    for (var seed = 1; seed <= 40 && failures.length < 3; seed++) {
+                        var failure = sequence(kind, seed * 7919, 80);
+                        if (failure) failures.push(failure);
+                    }
+                }
+                failures.join('\n');
+                "#,
+            ))
+            .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        let result = result
+            .to_string(&mut context)
+            .unwrap()
+            .to_std_string_escaped();
+        assert_eq!(result, "", "{mode}");
+    }
+}
+
+#[test]
+fn a_collection_during_a_hook_keeps_everything_alive() {
+    check(
+        r#"
+        var out = [];
+        var cells = makeCells(1, 2, 3);
+        var made = [];
+        onset = function (i, v) { __collect(); made.push({ i: i }); };
+        cells[1] = { valueOf() { __collect(); return 5; } };
+        Reflect.defineProperty(cells, 2, { value: { valueOf() { __collect(); return 6; } } });
+        var ds = makeBag('dataset');
+        ds.name = { valueOf() { __collect(); return 7; } };
+        var list = makeList(4, 5, 6);
+        for (var i = 0; i < 20; i++) { __collect(); list[i % 3]; Reflect.ownKeys(ds); Reflect.ownKeys(cells); }
+        out.push(row(cells[1], cells[2], ds.name, made.length, list[2]));
+        out.push(Reflect.ownKeys(ds).join('|'));
+        out.join(';');
+        "#,
+        "5,6,7,2,6;name",
     );
 }
