@@ -156,6 +156,18 @@ where
     );
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        // A static block can hold another class, and so can the `extends` clause.
+        cursor.nested(move |cursor| self.parse_nested(cursor, interner))
+    }
+}
+
+impl ClassTail {
+    /// Parses the rest of the class, one nesting level deeper than the code around it.
+    fn parse_nested<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<<Self as TokenParser<R>>::Output> {
         let token = cursor.peek(0, interner).or_abrupt()?;
         let super_ref = match token.kind() {
             TokenKind::Keyword((Keyword::Extends, true)) => {

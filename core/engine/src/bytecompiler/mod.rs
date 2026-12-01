@@ -2084,7 +2084,9 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.register_allocator.dealloc(tmp);
             }
             Expression::Parenthesized(parenthesized) => {
-                self.compile_expr_for_side_effects(parenthesized.expression());
+                boa_ast::stack::maybe_grow(|| {
+                    self.compile_expr_for_side_effects(parenthesized.expression());
+                });
             }
             _ => {
                 let tmp = self.register_allocator.alloc();
@@ -2122,7 +2124,9 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.call(Callable::New(new), CallResultDest::Stack);
             }
             Expression::Parenthesized(parenthesized) => {
-                self.compile_expr_to_stack(parenthesized.expression());
+                boa_ast::stack::maybe_grow(|| {
+                    self.compile_expr_to_stack(parenthesized.expression());
+                });
             }
             _ => {
                 self.compile_expr_operand(expr, |this, op| {
@@ -2326,7 +2330,9 @@ impl<'ctx> ByteCompiler<'ctx> {
             Expression::PropertyAccess(access) => {
                 self.compile_access_preserve_this(access, this, value);
             }
-            Expression::Optional(opt) => self.compile_optional_preserve_this(opt, this, value),
+            Expression::Optional(opt) => boa_ast::stack::maybe_grow(|| {
+                self.compile_optional_preserve_this(opt, this, value);
+            }),
             expr => {
                 self.bytecode.emit_store_undefined(this.variable());
                 self.compile_expr(expr, value);
@@ -3078,6 +3084,11 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     fn call(&mut self, callable: Callable<'_>, dst: CallResultDest<'_>) {
+        // The callee can be a call itself, as in `f()()`, and so can each argument.
+        boa_ast::stack::maybe_grow(|| self.call_impl(callable, dst));
+    }
+
+    fn call_impl(&mut self, callable: Callable<'_>, dst: CallResultDest<'_>) {
         #[derive(PartialEq)]
         enum CallKind {
             CallEval,
@@ -3284,6 +3295,9 @@ impl<'ctx> ByteCompiler<'ctx> {
         def: BindingOpcode,
         object: &Register,
     ) {
-        self.compile_declaration_pattern_impl(pattern, def, object);
+        // Patterns nest, as in `[[[x]]]`.
+        boa_ast::stack::maybe_grow(|| {
+            self.compile_declaration_pattern_impl(pattern, def, object);
+        });
     }
 }

@@ -140,6 +140,50 @@ fn chains_just_under_and_over_the_limit() {
     );
 }
 
+/// The bytecode compiler has functions that call themselves for these forms. How much native
+/// stack a level uses depends on how the build inlines them, so each form runs at many depths.
+#[test]
+fn forms_that_the_bytecode_compiler_recurses_over_do_not_overflow() {
+    let script = r"
+        var forms = {
+            'class in a static block': n => 'class A{static{'.repeat(n) + '}}'.repeat(n),
+            'class expression in a static block': n => '(class{static{'.repeat(n) + '}})'.repeat(n),
+            'class in an extends clause': n => '(' + 'class extends '.repeat(n) + 'Object' + '{}'.repeat(n) + ')',
+            'class in a field': n => '(class{static x='.repeat(n) + '1' + '})'.repeat(n),
+            'class in a method key': n => '(class{['.repeat(n) + '1' + '](){}})'.repeat(n),
+            'call chain': n => 'var f=function(){return f};f' + '()'.repeat(n),
+            'discarded call chain': n => '(function(){var f=function(){return f};f' + '()'.repeat(n) + ';})()',
+            'call argument': n => 'var g=function(x){return x};' + 'g('.repeat(n) + '1' + ')'.repeat(n),
+            'new with arguments': n => 'new Object('.repeat(n) + ')'.repeat(n),
+            'discarded parentheses': n => '(function(){' + '('.repeat(n) + 'Object()' + ')'.repeat(n) + ';})()',
+            'parenthesized argument': n => 'Object(' + '('.repeat(n) + '1' + ')'.repeat(n) + ')',
+            'optional chain': n => 'var a;' + '('.repeat(n) + 'a' + '?.b)'.repeat(n),
+            'optional call': n => 'var a;' + '('.repeat(n) + 'a' + '?.b)'.repeat(n) + '()',
+            'object pattern': n => 'var ' + '{a:'.repeat(n) + 'x' + '}'.repeat(n) + '={}',
+            'assignment pattern': n => 'var x;' + '['.repeat(n) + 'x' + ']'.repeat(n) + '=[]',
+            'parameter pattern': n => '(function(' + '['.repeat(n) + 'x' + ']'.repeat(n) + '){})([])',
+            'catch pattern': n => 'try{throw []}catch(' + '['.repeat(n) + 'x' + ']'.repeat(n) + '){}',
+        };
+        // Each attempt has its own function, because the values of an error that passes through
+        // many frames stay on the stack until the function that catches it returns.
+        function attempt(build, n) {
+            try { (0, eval)(build(n)); return 'ok'; } catch (e) { return e.name; }
+        }
+        var failures = [];
+        for (var name in forms) {
+            for (var n of [100, 1000, 2000, 3000, 4000, 4900, 7000, 9900, 20000]) {
+                var result = attempt(forms[name], n);
+                // Reading from a value that a form leaves undefined fails when it runs.
+                var expected = n === 100 ? ['ok', 'TypeError'] : ['ok', 'TypeError', 'RangeError'];
+                if (n === 20000) expected = ['RangeError'];
+                if (!expected.includes(result)) failures.push(name + ' ' + n + ': ' + result);
+            }
+        }
+        failures.join('; ')
+    ";
+    assert_eq!(run_on(STACKS[0], script.to_owned()), "");
+}
+
 #[test]
 fn mixed_kinds_of_nesting_do_not_get_past_the_limit() {
     let mixed = [

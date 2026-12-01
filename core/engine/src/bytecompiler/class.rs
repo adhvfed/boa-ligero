@@ -83,6 +83,11 @@ impl ByteCompiler<'_> {
     /// A class declaration binds the resulting class object to it's identifier.
     /// A class expression leaves the resulting class object on the stack for following operations.
     pub(crate) fn compile_class(&mut self, class: ClassSpec<'_>, dst: Option<&Register>) {
+        // A static block can hold another class.
+        boa_ast::stack::maybe_grow(|| self.compile_class_impl(class, dst));
+    }
+
+    fn compile_class_impl(&mut self, class: ClassSpec<'_>, dst: Option<&Register>) {
         // 11.2.2 Strict Mode Code - <https://tc39.es/ecma262/#sec-strict-mode-code>
         //  - All parts of a ClassDeclaration or a ClassExpression are strict mode code.
         let strict = self.strict();
