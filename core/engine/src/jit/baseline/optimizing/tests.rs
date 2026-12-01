@@ -963,6 +963,72 @@ fn int32_arithmetic_keeps_negative_zero_and_overflow() {
     assert!(stats.entries > 60 && stats.compiled >= 3, "{stats:?}");
 }
 
+mod captured_bindings {
+    use super::differential;
+
+    #[test]
+    fn optimized_code_reads_bindings_of_captured_scopes() {
+        const SOURCE: &str = r#"
+            const make = (seed) => {
+                let state = { value: seed };
+                let bias = 3;
+                const label = 'ab';
+                function read(step) { return state.value + bias + step + label.length; }
+                function setBias(next) { bias = next; }
+                function swap(next) { state = next; }
+                return [read, setBias, swap];
+            };
+            const [read, setBias, swap] = make(10);
+            let total = 0;
+            for (let i = 0; i < 400; ++i) total += read(i);
+            const first = total;
+            setBias(100);
+            for (let i = 0; i < 4; ++i) total += read(i);
+            swap({ value: 1000 });
+            total += read(0);
+            swap({ get value() { return 7; } });
+            total += read(0);
+            const [other] = make(20);
+            for (let i = 0; i < 400; ++i) total += other(i) - read(i);
+            [first, total].join(';');
+        "#;
+        // The closure `read` reaches `state`, `bias` and `label` through the
+        // environment that `make` created. Every call must see the current
+        // value, including a getter that a later object brings in.
+        let stats = differential(SOURCE, "85800;53865");
+        // A version that left at the first captured read would retire after
+        // eight exits, so the entries show that the reads stayed in the tier.
+        assert!(stats.entries >= 800, "{stats:?}");
+    }
+
+    #[test]
+    fn optimized_code_leaves_for_uninitialized_and_poisoned_captured_bindings() {
+        const SOURCE: &str = r#"
+            function early() {
+                function peek() { return later; }
+                const seen = [];
+                for (let i = 0; i < 300; ++i) {
+                    try { seen.push(peek()); } catch (error) { seen.push(error.name); }
+                }
+                let later = 7;
+                for (let i = 0; i < 300; ++i) seen.push(peek());
+                return seen.filter((value, index) => index === 0 || value !== seen[index - 1]).join(',');
+            }
+            function poisoned() {
+                let x = 1;
+                function read() { return x; }
+                let sum = 0;
+                for (let i = 0; i < 300; ++i) sum += read();
+                eval('var extra = 1');
+                for (let i = 0; i < 300; ++i) sum += read();
+                return sum;
+            }
+            [early(), poisoned()].join(';');
+        "#;
+        differential(SOURCE, "ReferenceError,7;600");
+    }
+}
+
 mod eval_scopes {
     use super::{Context, JitThresholds, Tier};
     use crate::tests::eval_scopes::{cases, run};

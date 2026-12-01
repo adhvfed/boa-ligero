@@ -143,6 +143,15 @@ impl DeclarativeEnvironment {
         self.poisoned.as_ptr()
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
+        self.kind.jit_slot(index)
+    }
+
     /// Returns `true` if this environment is inside a `with` environment.
     pub(crate) fn with(&self) -> bool {
         self.with
@@ -199,6 +208,22 @@ impl DeclarativeEnvironmentKind {
             Some(module)
         } else {
             None
+        }
+    }
+
+    /// The address of an initialized binding. Module environments hold
+    /// references to other environments, so they have no address here.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
+        match self {
+            Self::Lexical(inner) => inner.jit_slot(index),
+            Self::Global(inner) => inner.jit_slot(index),
+            Self::Function(inner) => inner.jit_slot(index),
+            Self::Module(_) => None,
         }
     }
 

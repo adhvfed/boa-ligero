@@ -8,6 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     JsValue,
     builtins::function::ThisMode,
+    environments::Environment,
     object::{IndexedProperties, shape::Shape},
     property::PropertyKey,
     string::StaticJsStrings,
@@ -41,6 +42,8 @@ enum Step {
     LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     Global(RegisterOperand, usize, Option<usize>),
+    /// A binding of an environment that the closure captured.
+    Captured(RegisterOperand, usize),
     Equal(
         RegisterOperand,
         RegisterOperand,
@@ -139,6 +142,14 @@ impl Step {
             {
                 Self::Global(dst, binding_index.into(), None)
             }
+            I::GetName { dst, binding_index }
+                if matches!(
+                    code.bindings[usize::from(binding_index)].scope(),
+                    BindingLocatorScope::Stack(_)
+                ) =>
+            {
+                Self::Captured(dst, binding_index.into())
+            }
             I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
             I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
             I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
@@ -179,6 +190,7 @@ impl Step {
             | Self::FromAccumulator(dst)
             | Self::Pop(Some(dst))
             | Self::Global(dst, ..)
+            | Self::Captured(dst, _)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::Accumulator(src)
             | Self::Push(src)
@@ -718,6 +730,33 @@ extern "C" fn global(
     value.map_or(ptr::null(), |value| unsafe {
         (&*activation).roots.push(value)
     })
+}
+
+/// The address of an initialized binding in an environment that the closure
+/// captured, or null when generated code has to leave for the interpreter.
+/// An index beyond the captured environments names a scope that the function
+/// itself pushes. The captured stack has no such environment.
+extern "C" fn captured_slot(function: *const Function, binding: usize) -> *const JsValue {
+    // SAFETY: metadata contains the actual strongly rooted ordinary callee.
+    let function = unsafe { &*function };
+    if function
+        .binding_environment
+        .as_ref()
+        .is_none_or(|environment| environment.poisoned())
+    {
+        return ptr::null();
+    }
+    let locator = &function.code().bindings[binding];
+    let BindingLocatorScope::Stack(index) = locator.scope() else {
+        return ptr::null();
+    };
+    let Some(Environment::Declarative(environment)) = function.environments.get(index as usize)
+    else {
+        return ptr::null();
+    };
+    environment
+        .jit_slot(locator.binding_index())
+        .unwrap_or(ptr::null())
 }
 
 extern "C" fn read_indexed(

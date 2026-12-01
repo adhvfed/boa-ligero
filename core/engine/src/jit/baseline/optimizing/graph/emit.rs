@@ -26,8 +26,8 @@ use super::{
         self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
         Tier, Value as NativeValue,
     },
-    Call, Equality, Operation, Selected, Step, equal, global, length, read, read_indexed, truthy,
-    write, write_indexed, write_slot,
+    Call, Equality, Operation, Selected, Step, captured_slot, equal, global, length, read,
+    read_indexed, truthy, write, write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -186,6 +186,7 @@ struct Signatures {
     write: SigRef,
     write_slot: SigRef,
     global: SigRef,
+    captured: SigRef,
     read_indexed: SigRef,
     write_indexed: SigRef,
     truth: SigRef,
@@ -212,6 +213,7 @@ impl Signatures {
             write: signature(&[WORD; 5], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
             global: signature(&[WORD; 4], Some(WORD)),
+            captured: signature(&[WORD; 2], Some(WORD)),
             read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
@@ -600,6 +602,10 @@ impl Emitter<'_, '_> {
             }
             S::Global(dst, binding, cache) => {
                 let value = self.load_global(frame.function, binding, cache, miss);
+                reg(dst).set(self.builder, value);
+            }
+            S::Captured(dst, binding) => {
+                let value = self.load_captured(frame.function, binding, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Equal(dst, left, right, mode, invert) => {
@@ -1268,6 +1274,23 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    fn load_captured(&mut self, function: &Rc<Function>, binding: usize, miss: Block) -> Pair {
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+        let function = self.word(Rc::as_ptr(function) as usize);
+        let binding = self.word(binding);
+        let slot = self.helper(
+            self.signatures.captured,
+            captured_slot as *const () as usize,
+            &[function, binding],
+        );
+        self.require_nonzero(slot, miss);
+        self.retain_slot(slot, joined, miss);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
     }
