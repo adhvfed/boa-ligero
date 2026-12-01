@@ -31,7 +31,9 @@ mod native;
     target_pointer_width = "64",
     not(feature = "jsvalue-enum")
 ))]
-pub(crate) use native::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot};
+pub(crate) use native::{
+    NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
+};
 
 #[cfg(test)]
 mod tests;

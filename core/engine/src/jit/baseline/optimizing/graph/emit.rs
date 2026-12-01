@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     JsValue,
-    vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache},
+    vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot},
 };
 
 use super::super::super::{
@@ -38,6 +38,7 @@ pub(in super::super) struct Dependencies {
     functions: Vec<Rc<Function>>,
     caches: Vec<Rc<NativeOwnCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
+    own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
     callees: Vec<Rc<Artifact>>,
 }
@@ -1238,9 +1239,26 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
+        // A site that read from several layouts keeps one slot guard for each.
+        let own = ic.native_own_snapshots();
+        for entry in &own {
+            let hit = self.builder.create_block();
+            let other = self.builder.create_block();
+            let matches =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, prepared.shape, entry.shape() as i64);
+            self.builder.ins().brif(matches, hit, &[], other, &[]);
+            self.builder.switch_to_block(hit);
+            let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
+            self.event(10);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.switch_to_block(other);
+        }
         let slot = prepared.slot(self.builder, fallback, &cache);
         self.builder.ins().jump(slots, &[slot.into()]);
         self.dependencies.caches.push(cache);
+        self.dependencies.own_snapshots.extend(own);
         self.dependencies.inherited_slots.extend(inherited);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
