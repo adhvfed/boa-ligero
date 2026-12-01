@@ -190,6 +190,11 @@ Every other benchmark stays within 0.4% of its old count in all three modes.
 `12-optimizing-tier.md` lists the profile of the four object-heavy programs
 and the causes that remain.
 
+The first round of `13-closing-the-gap.md` ends at `ce2f4fea8`. Against
+`204b95238`, the interpreter drops 3.2%, metered mode 2.9% and the JIT 15.2%.
+With the same V8 counts for both builds, `boa-jit / v8` goes from 13.6 to 11.5
+and `boa / v8-jitless` from 2.49 to 2.41. That document has the full table.
+
 V8's own counts move between runs by up to a factor of two on the small
 benchmarks (richards, splay), so the `boa-jit / v8` ratio is the least
 precise line. Compare Boa builds with each other by their raw counts.
