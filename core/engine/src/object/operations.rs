@@ -12,7 +12,7 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    native_function::NativeFunctionObject,
+    native_function::{NativeFunctionObject, leaf_of, run_leaf},
     object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateElement, PrivateName},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -489,7 +489,19 @@ impl JsObject {
         let native =
             context.vm.native_active_function.is_some() && self.is::<NativeFunctionObject>();
         context.vm.host_call_depth += usize::from(native);
-        let completed = self.__call__(argument_count).resolve(context);
+        let leaf = if native {
+            self.downcast_ref::<NativeFunctionObject>()
+                .and_then(|function| leaf_of(&function))
+        } else {
+            None
+        };
+        let completed = if let Some(leaf) = leaf
+            && run_leaf(leaf, argument_count, context)
+        {
+            Ok(true)
+        } else {
+            self.__call__(argument_count).resolve(context)
+        };
         context.vm.host_call_depth = context
             .vm
             .host_call_depth

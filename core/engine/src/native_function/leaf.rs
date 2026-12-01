@@ -1,0 +1,65 @@
+//! Leaf functions: shortcuts for built-ins that need no engine state.
+//!
+//! A leaf takes the same `this` and arguments as its built-in. It handles only the inputs for
+//! which the built-in cannot run user code, throw, or change the realm, such as numbers for
+//! `Math.floor`. For any other input it returns `None` before it changes anything, and the call
+//! runs the built-in as usual.
+//!
+//! The call checks the leaf before it saves the realm, the active function and the native
+//! backtrace entry. None of the three can be observed from a leaf.
+
+use std::sync::OnceLock;
+
+use super::NativeFunctionPointer;
+use crate::{
+    Context, JsValue,
+    builtins::{math::Math, string::String as JsStringBuiltin},
+};
+
+/// The shortcut of a built-in. It receives the `this` value and the arguments of the call.
+pub(crate) type LeafFunction = fn(&JsValue, &[JsValue], &Context) -> Option<JsValue>;
+
+/// Find the leaf of a built-in, by the address of its function.
+pub(super) fn leaf_for(function: NativeFunctionPointer) -> Option<LeafFunction> {
+    static TABLE: OnceLock<Box<[(usize, LeafFunction)]>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table: Vec<(usize, LeafFunction)> = Vec::new();
+        let mut register = |function: NativeFunctionPointer, leaf: LeafFunction| {
+            table.push((function as usize, leaf));
+        };
+        Math::register_leaves(&mut register);
+        JsStringBuiltin::register_leaves(&mut register);
+        table.sort_by_key(|(address, _)| *address);
+        table.dedup_by_key(|(address, _)| *address);
+        table.into_boxed_slice()
+    });
+    let address = function as usize;
+    table
+        .binary_search_by_key(&address, |(address, _)| *address)
+        .ok()
+        .map(|index| table[index].1)
+}
+
+/// Run `script` in two contexts, one that uses leaves and one that does not. The script must
+/// return a string that describes what it saw. Returns the number of calls that a leaf completed
+/// in the first one.
+#[cfg(test)]
+pub(crate) fn run_with_and_without_leaves(script: &str) -> u64 {
+    use crate::Source;
+
+    let mut with = Context::default();
+    let expected = with
+        .eval(Source::from_bytes(script))
+        .expect("the script must not throw");
+    let mut without = Context::default();
+    without.vm.leaves_disabled = true;
+    let actual = without
+        .eval(Source::from_bytes(script))
+        .expect("the script must not throw");
+    assert!(
+        JsValue::strict_equals(&expected, &actual),
+        "with leaves: {expected:?}\nwithout leaves: {actual:?}"
+    );
+    assert_eq!(without.vm.native_builtin_fast_calls, 0);
+    with.vm.native_builtin_fast_calls
+}
