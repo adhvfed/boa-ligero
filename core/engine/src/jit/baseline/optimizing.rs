@@ -284,10 +284,17 @@ impl Function {
         })
     }
 
-    /// The address of a captured binding that is initialized now. The address
-    /// stays valid while the environment is not poisoned, because only an
-    /// `eval` can resize its bindings. The closure keeps the environment alive.
-    fn captured_address(&self, binding: usize) -> Option<usize> {
+    /// The address of a captured binding that is initialized now.
+    ///
+    /// The binding lives in an environment that the closure captured, which
+    /// is not always the closure's innermost one. The address stays valid
+    /// until an `eval` resizes the bindings of a function environment. That
+    /// `eval` poisons the environment first, so generated code checks the flag
+    /// of the environment that owns the binding. The flag of the closure's
+    /// innermost environment decides whether the compiler's choice of
+    /// binding still holds, and generated code checks it too. The closure
+    /// keeps all of the environments alive.
+    fn captured_address(&self, binding: usize) -> Option<CapturedAddress> {
         let locator = &self.code().bindings[binding];
         let BindingLocatorScope::Stack(index) = locator.scope() else {
             return None;
@@ -296,9 +303,19 @@ impl Function {
         else {
             return None;
         };
-        environment
-            .jit_slot(locator.binding_index())
-            .map(|slot| slot as usize)
+        let owner_poisoned = if environment.is_function() {
+            if environment.poisoned() {
+                return None;
+            }
+            Some(environment.jit_poison_flag() as usize)
+        } else {
+            // The bindings of any other environment have a fixed size.
+            None
+        };
+        Some(CapturedAddress {
+            slot: environment.jit_slot(locator.binding_index())? as usize,
+            owner_poisoned,
+        })
     }
 
     fn same_origin(&self, realm: &Realm, runnable: Option<&ActiveRunnable>) -> bool {
@@ -314,6 +331,14 @@ impl Function {
                 _ => false,
             }
     }
+}
+
+/// A binding of a captured environment, see [`Function::captured_address`].
+struct CapturedAddress {
+    slot: usize,
+    /// The poison flag of the environment that owns the binding, when it can
+    /// resize its bindings.
+    owner_poisoned: Option<usize>,
 }
 
 struct GlobalSlot {
