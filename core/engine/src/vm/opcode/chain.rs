@@ -26,7 +26,7 @@ use crate::{
 pub(crate) const CHAIN_LIMIT: u32 = 16;
 
 /// 0: off. 1: lean handlers with the old signature. 2: chained handlers.
-pub(crate) const MODE: u8 = 2;
+pub(crate) const MODE: u8 = 1;
 
 /// Whether the general handler runs inside the chain and the chain goes on after it.
 pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
@@ -35,7 +35,7 @@ pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
 pub(crate) const B_UNGUARDED: bool = false;
 
 /// Counts how often each chained handler ran its fast body and how often it gave up.
-pub(crate) const STATS: bool = true;
+pub(crate) const STATS: bool = false;
 
 pub(crate) static mut HITS: [u64; 256] = [0; 256];
 pub(crate) static mut MISSES: [u64; 256] = [0; 256];
