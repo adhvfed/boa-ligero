@@ -334,7 +334,7 @@ impl InlineCache {
         }
         let Some((prototype_shape, holder_shape, index)) = shape.with_prototype(|prototype| {
             let prototype = prototype?;
-            if !prototype.uses_ordinary_named_reads() {
+            if !prototype.uses_permanently_ordinary_named_reads() {
                 return None;
             }
             let prototype = prototype.try_borrow().ok()?;
@@ -344,7 +344,7 @@ impl InlineCache {
             }
             prototype_shape.with_prototype(|holder| {
                 let holder = holder?;
-                if !holder.uses_ordinary_named_reads() {
+                if !holder.uses_permanently_ordinary_named_reads() {
                     return None;
                 }
                 let holder = holder.try_borrow().ok()?;

@@ -78,6 +78,19 @@ pub(crate) struct LegacyHooks {
     pub(crate) unenumerable_names: bool,
     /// The names of `[LegacyUnforgeable]` members.
     pub(crate) unforgeable: &'static [&'static str],
+    /// Where this vtable sits in the pair of its [`LegacyPlatformObjectType`].
+    pub(crate) pair: Pair,
+}
+
+/// The place of a vtable in the pair of vtables of a [`LegacyPlatformObjectType`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pair {
+    /// The vtable is not part of a pair.
+    Alone,
+    /// The vtable of an object that may have named properties.
+    MayHaveNames,
+    /// The vtable of an object that has no named properties, right after the other one.
+    NoNames,
 }
 
 impl LegacyHooks {
@@ -92,6 +105,7 @@ impl LegacyHooks {
         override_builtins: false,
         unenumerable_names: false,
         unforgeable: &[],
+        pair: Pair::Alone,
     };
 }
 
@@ -143,27 +157,58 @@ impl LegacyHooks {
 /// # Ok::<(), boa_engine::JsError>(())
 /// ```
 #[derive(Clone, Copy, Debug)]
+// SAFETY: `JsObject::set_may_have_named_properties` finds the second vtable right after the first
+// one, so the order and the layout of the two fields must not change.
+#[repr(C)]
 pub struct LegacyPlatformObjectType {
+    /// The vtable of an object that may have named properties.
     pub(crate) methods: InternalObjectMethods,
+    /// The same, for an object that has none (see `JsObject::set_may_have_named_properties`).
+    /// Only the cached reads differ.
+    without_names: InternalObjectMethods,
 }
 
 impl LegacyPlatformObjectType {
     /// A type without items. Add them with the other methods.
     #[must_use]
     pub const fn new() -> Self {
+        Self::pair(InternalObjectMethods {
+            __get_own_property__: legacy_get_own_property,
+            __define_own_property__: legacy_define_own_property,
+            __has_property__: legacy_has_property,
+            __get__: legacy_get,
+            __try_get__: legacy_try_get,
+            __set__: legacy_set,
+            __delete__: legacy_delete,
+            __own_property_keys__: legacy_own_property_keys,
+            __prevent_extensions__: legacy_prevent_extensions,
+            property_reads: READS_NAMED,
+            ..ORDINARY_METHODS
+        })
+    }
+
+    /// Makes the pair of vtables of a type from the one of an object that may have names.
+    ///
+    /// The second one is the same with one change: an object that has no named properties
+    /// reads the keys that are not indices as an ordinary object does, even with
+    /// `[LegacyOverrideBuiltIns]`.
+    const fn pair(methods: InternalObjectMethods) -> Self {
+        let methods = InternalObjectMethods {
+            legacy: LegacyHooks {
+                pair: Pair::MayHaveNames,
+                ..methods.legacy
+            },
+            ..methods
+        };
         Self {
-            methods: InternalObjectMethods {
-                __get_own_property__: legacy_get_own_property,
-                __define_own_property__: legacy_define_own_property,
-                __has_property__: legacy_has_property,
-                __get__: legacy_get,
-                __try_get__: legacy_try_get,
-                __set__: legacy_set,
-                __delete__: legacy_delete,
-                __own_property_keys__: legacy_own_property_keys,
-                __prevent_extensions__: legacy_prevent_extensions,
+            methods,
+            without_names: InternalObjectMethods {
                 property_reads: READS_NAMED,
-                ..ORDINARY_METHODS
+                legacy: LegacyHooks {
+                    pair: Pair::NoNames,
+                    ..methods.legacy
+                },
+                ..methods
             },
         }
     }
@@ -174,16 +219,14 @@ impl LegacyPlatformObjectType {
     /// index can be defined, as Web IDL says.
     #[must_use]
     pub const fn indexed(self, getter: IndexedGetter, length: IndexedLength) -> Self {
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    indexed_getter: Some(getter),
-                    indexed_length: Some(length),
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                indexed_getter: Some(getter),
+                indexed_length: Some(length),
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 
     /// Lets scripts write the indexed properties, with `setter`.
@@ -196,15 +239,13 @@ impl LegacyPlatformObjectType {
             self.methods.legacy.indexed_getter.is_some(),
             "an indexed setter needs an indexed getter: call `indexed` first"
         );
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    indexed_setter: Some(setter),
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                indexed_setter: Some(setter),
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 }
 
@@ -221,13 +262,11 @@ impl LegacyPlatformObjectType {
             named_names: Some(names),
             ..self.methods.legacy
         };
-        Self {
-            methods: InternalObjectMethods {
-                property_reads: reads_of(&legacy),
-                legacy,
-                ..self.methods
-            },
-        }
+        Self::pair(InternalObjectMethods {
+            property_reads: reads_of(&legacy),
+            legacy,
+            ..self.methods
+        })
     }
 
     /// Lets scripts write the named properties, with `setter`. It needs [`named`](Self::named) first.
@@ -237,15 +276,13 @@ impl LegacyPlatformObjectType {
             self.methods.legacy.named_getter.is_some(),
             "a named setter needs a named getter: call `named` first"
         );
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    named_setter: Some(setter),
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                named_setter: Some(setter),
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 
     /// Lets scripts delete the named properties, with `deleter`. It needs [`named`](Self::named) first.
@@ -255,15 +292,13 @@ impl LegacyPlatformObjectType {
             self.methods.legacy.named_getter.is_some(),
             "a named deleter needs a named getter: call `named` first"
         );
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    named_deleter: Some(deleter),
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                named_deleter: Some(deleter),
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 
     /// `[LegacyOverrideBuiltIns]`: a visible name hides the properties of the prototype chain.
@@ -281,13 +316,11 @@ impl LegacyPlatformObjectType {
             override_builtins: true,
             ..self.methods.legacy
         };
-        Self {
-            methods: InternalObjectMethods {
-                property_reads: reads_of(&legacy),
-                legacy,
-                ..self.methods
-            },
-        }
+        Self::pair(InternalObjectMethods {
+            property_reads: reads_of(&legacy),
+            legacy,
+            ..self.methods
+        })
     }
 
     /// `[LegacyUnenumerableNamedProperties]`: the named properties are not enumerable.
@@ -298,15 +331,13 @@ impl LegacyPlatformObjectType {
             self.methods.legacy.named_getter.is_some(),
             "LegacyUnenumerableNamedProperties needs a named getter: call `named` first"
         );
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    unenumerable_names: true,
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                unenumerable_names: true,
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 
     /// `[[IsHTMLDDA]]`: `typeof` gives `"undefined"`, the object is falsy, and `==` finds it equal
@@ -314,27 +345,23 @@ impl LegacyPlatformObjectType {
     /// `annex-b` feature. The objects are not callable.
     #[must_use]
     pub const fn html_dda(self) -> Self {
-        Self {
-            methods: InternalObjectMethods {
-                is_html_dda: true,
-                ..self.methods
-            },
-        }
+        Self::pair(InternalObjectMethods {
+            is_html_dda: true,
+            ..self.methods
+        })
     }
 
     /// The names of the members that are `[LegacyUnforgeable]`. The embedder defines them as own
     /// properties, and a named property never answers for them.
     #[must_use]
     pub const fn unforgeable_names(self, names: &'static [&'static str]) -> Self {
-        Self {
-            methods: InternalObjectMethods {
-                legacy: LegacyHooks {
-                    unforgeable: names,
-                    ..self.methods.legacy
-                },
-                ..self.methods
+        Self::pair(InternalObjectMethods {
+            legacy: LegacyHooks {
+                unforgeable: names,
+                ..self.methods.legacy
             },
-        }
+            ..self.methods
+        })
     }
 }
 

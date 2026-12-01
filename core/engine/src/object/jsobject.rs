@@ -25,7 +25,7 @@ use boa_gc::{self, Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
 use core::ptr::fn_addr_eq;
 use std::collections::HashSet;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     error::Error,
     fmt::{self, Debug, Display},
@@ -81,7 +81,8 @@ impl<T: NativeObject> Clone for JsObject<T> {
 #[repr(C)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
     #[unsafe_ignore_trace]
-    vtable: &'static InternalObjectMethods,
+    /// The internal methods. An object whose type has a twin vtable can change between the two.
+    vtable: Cell<&'static InternalObjectMethods>,
     object: GcRefCell<Object<T>>,
 }
 
@@ -148,7 +149,7 @@ impl JsObject {
     ) -> Self {
         let inner = Gc::new(VTableObject {
             object: GcRefCell::new(object),
-            vtable,
+            vtable: Cell::new(vtable),
         });
 
         JsObject { inner }.upcast()
@@ -239,7 +240,7 @@ impl JsObject {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
+            vtable: Cell::new(internal_methods),
         });
 
         JsObject { inner }.upcast()
@@ -268,7 +269,7 @@ impl JsObject {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
+            vtable: Cell::new(internal_methods),
         });
 
         JsObject { inner }
@@ -284,7 +285,7 @@ impl JsObject {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
+            vtable: Cell::new(internal_methods),
         });
 
         JsObject { inner }
@@ -508,6 +509,54 @@ impl JsObject {
     #[inline]
     pub(crate) fn uses_ordinary_named_reads(&self) -> bool {
         self.vtable().property_reads & READS_NAMED != 0
+    }
+
+    /// Like [`Self::uses_ordinary_named_reads`], and the answer cannot change later. A cache that
+    /// looks at the object only when it fills must use this one.
+    #[inline]
+    pub(crate) fn uses_permanently_ordinary_named_reads(&self) -> bool {
+        let methods = self.vtable();
+        methods.property_reads & READS_NAMED != 0 && !methods.legacy.override_builtins
+    }
+
+    /// Tells Boa whether this legacy platform object may have named properties right now.
+    ///
+    /// The default is `true`: every read of a property that is not an index asks the embedder
+    /// whether a name hides it, if the type has `legacy_override_builtins`. That is correct, and it
+    /// keeps `form.action` and `document.body` out of the inline caches and the compiled code.
+    /// Calling this with `false` is a claim that the object has no supported property names at
+    /// all. Boa then serves reads of other keys as for an ordinary object, which is much faster.
+    ///
+    /// The embedder must call it with `true` before the first name can be observed: when a name is
+    /// added, before any script can run, and before the embedder returns to script. While the claim
+    /// is `false` and a name exists, `obj.name`, `obj.method()` and the other reads of a string
+    /// key can return a property of the prototype chain instead of the named property. Calls that
+    /// do not use the caches, like `Reflect.get`, `in` and `Object.getOwnPropertyDescriptor`,
+    /// still ask and return the named property. The claim can only make reads of keys that are
+    /// not indices wrong, and only in that way. It never makes the engine unsound.
+    ///
+    /// This has no effect on an object that is not a legacy platform object with named
+    /// properties, or whose type does not have `legacy_override_builtins`.
+    pub fn set_may_have_named_properties(&self, may_have: bool) {
+        use super::legacy_platform_object::Pair;
+
+        let current = self.vtable();
+        let target = match (current.legacy.pair, may_have) {
+            (Pair::MayHaveNames, false) => {
+                // SAFETY: `Pair::MayHaveNames` marks the first field of a `LegacyPlatformObjectType`,
+                // a `repr(C)` struct of two vtables, and only `LegacyPlatformObjectType::pair`
+                // makes that mark. The pointer comes from a `&'static` type, so the second vtable
+                // is right after it and lives as long as the program.
+                unsafe { &*std::ptr::from_ref(current).add(1) }
+            }
+            (Pair::NoNames, true) => {
+                // SAFETY: `Pair::NoNames` marks the second field of the same struct, so the first
+                // one is right before it.
+                unsafe { &*std::ptr::from_ref(current).sub(1) }
+            }
+            _ => return,
+        };
+        self.inner.vtable.set(target);
     }
 
     /// Whether this object has the `[[IsHTMLDDA]]` internal slot.
@@ -1142,7 +1191,7 @@ impl<T: NativeObject> JsObject<T> {
     #[must_use]
     pub fn is_callable(&self) -> bool {
         !fn_addr_eq(
-            self.inner.vtable.__call__,
+            self.inner.vtable.get().__call__,
             ORDINARY_INTERNAL_METHODS.__call__,
         )
     }
@@ -1157,13 +1206,13 @@ impl<T: NativeObject> JsObject<T> {
     #[must_use]
     pub fn is_constructor(&self) -> bool {
         !fn_addr_eq(
-            self.inner.vtable.__construct__,
+            self.inner.vtable.get().__construct__,
             ORDINARY_INTERNAL_METHODS.__construct__,
         )
     }
 
     pub(crate) fn vtable(&self) -> &'static InternalObjectMethods {
-        self.inner.vtable
+        self.inner.vtable.get()
     }
 
     pub(crate) fn inner(&self) -> &Gc<VTableObject<T>> {
@@ -1216,7 +1265,7 @@ impl<T: NativeObject> JsObject<T> {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
+            vtable: Cell::new(internal_methods),
         });
 
         Self { inner }
@@ -1248,7 +1297,7 @@ impl<T: NativeObject> JsObject<T> {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
+            vtable: Cell::new(internal_methods),
         });
 
         Self { inner }

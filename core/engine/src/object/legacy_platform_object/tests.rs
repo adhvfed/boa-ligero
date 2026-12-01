@@ -858,7 +858,15 @@ fn install_bags(context: &mut Context) {
         Ok(JsValue::undefined())
     });
     let named_calls = NativeFunction::from_fn_ptr(|_, _, _| Ok(NAMED_CALLS.with(Cell::get).into()));
+    let claim = NativeFunction::from_fn_ptr(|_, args, _| {
+        args[0]
+            .as_object()
+            .expect("a bag")
+            .set_may_have_named_properties(args[1].to_boolean());
+        Ok(JsValue::undefined())
+    });
     for (name, length, function) in [
+        ("__claim", 2, claim),
         ("__bag", 3, make),
         ("__put", 3, put),
         ("__drop", 2, drop_name),
@@ -1207,5 +1215,105 @@ fn objects_with_is_html_dda_behave_like_document_all() {
         out.join(';');
         "#,
         "undefined,true,true,true,false,false,falsy,fallback,true,[object Object];object,false,false,false,false,false,truthy,[object Object],true,and;object,true,true,true,false,false,falsy,fallback,false,null;7,1,false,[object Object],object;no,yes,true,true",
+    );
+}
+
+#[test]
+fn a_claim_of_no_names_lets_reads_use_the_caches_until_a_name_appears() {
+    for (mode, mut context) in contexts() {
+        let mut run = |source: &str| {
+            context
+                .eval(Source::from_bytes(source))
+                .unwrap_or_else(|error| panic!("{mode}: {error}"))
+        };
+        run(r#"
+            var ds = makeBag('dataset');
+            function readAction(d) { return d.action; }
+            function callMethod(d) { return d.method(); }
+            for (var i = 0; i < 50; i++) { readAction(ds); callMethod(ds); }
+            "#);
+        // Without the claim, each read asks the embedder whether a name hides the property.
+        let before = NAMED_CALLS.with(Cell::get);
+        run("for (var i = 0; i < 100; i++) { readAction(ds); callMethod(ds); }");
+        assert_eq!(
+            NAMED_CALLS.with(Cell::get) - before,
+            200,
+            "{mode}: no claim"
+        );
+
+        // With it, the caches answer.
+        run("__claim(ds, false); for (var i = 0; i < 50; i++) { readAction(ds); callMethod(ds); }");
+        let before = NAMED_CALLS.with(Cell::get);
+        run("for (var i = 0; i < 100; i++) { readAction(ds); callMethod(ds); }");
+        assert_eq!(
+            NAMED_CALLS.with(Cell::get),
+            before,
+            "{mode}: claim of no names"
+        );
+
+        // A name that appears, with the claim withdrawn first, is seen at once, by the warm sites.
+        let result = run(r#"
+            var out = [readAction(ds), callMethod(ds)];
+            __put(ds, 'action', 9);
+            __claim(ds, true);
+            out.push(readAction(ds));
+            __drop(ds, 'action');
+            __claim(ds, false);
+            out.push(readAction(ds));
+            // The claim was not withdrawn: only the reads that use the caches miss the name.
+            __put(ds, 'action', 9);
+            out.push(readAction(ds), Reflect.get(ds, 'action'), 'action' in ds,
+                     Object.getOwnPropertyDescriptor(ds, 'action').value);
+            __claim(ds, true);
+            out.push(readAction(ds));
+            out.map(String).join();
+            "#);
+        assert_eq!(
+            result
+                .to_string(&mut context)
+                .unwrap()
+                .to_std_string_escaped(),
+            "proto action,proto method,9,proto action,proto action,9,true,9,9",
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_claim_of_no_names_does_not_serve_a_second_prototype_after_a_name_appears() {
+    check(
+        r#"
+        var ds = makeBag('dataset');
+        __claim(ds, false);
+        var child = Object.create(ds);
+        function read(c) { return c.action; }
+        for (var i = 0; i < 300; i++) read(child);
+        var out = [read(child)];
+        __put(ds, 'action', 9);
+        __claim(ds, true);
+        out.push(read(child));
+        __drop(ds, 'action');
+        out.push(read(child));
+        out.join();
+        "#,
+        "proto action,9,proto action",
+    );
+}
+
+#[test]
+fn a_claim_changes_nothing_for_a_type_without_override_builtins() {
+    check(
+        r#"
+        var st = makeBag('storage');
+        __claim(st, false);
+        function readZ(s) { return s.zzz; }
+        for (var i = 0; i < 100; i++) readZ(st);
+        __put(st, 'zzz', 3);
+        var out = [readZ(st)];
+        __claim(st, true);
+        out.push(readZ(st));
+        out.join();
+        "#,
+        "3,3",
     );
 }

@@ -110,23 +110,40 @@ Legend: **full** means `uses_ordinary_property_reads()` (every key). **named** m
   [[DefineOwnProperty]] read the prototype and the descriptors again after a hook ran.
 - Values handed to a hook stay in locals of the caller, so they stay alive through a collection.
 
-## Named properties (step 3)
+## Named properties (steps 3 and 5)
 
-`LegacyOverrideBuiltIns`: a visible name hides prototype properties, so a cached read of an
-inherited property or a miss can be wrong when a name appears with no write and no shape
-change. Own hits stay right (the visibility rule lets own properties win). A type with named
-properties therefore has `ordinary_named_reads: false`. Step 5 adds a per-object "no names"
-claim for speed.
+A name can appear with no JavaScript write and no shape change, so a cache must never answer
+for a name that could be there.
 
-Without `LegacyOverrideBuiltIns`: hits (own and inherited) are right, misses are not. The
-engine never caches a miss (entries exist only for found slots), but to keep the rule simple the
-type is still `ordinary_named_reads: false` until step 5.
+- **Without `LegacyOverrideBuiltIns`** (Storage, HTMLCollection): a property of the object or of its
+  prototype chain wins over a name. A read that finds one is the ordinary read, and no cache
+  stores a miss, because entries exist only for found slots. The type has `property_reads` "named
+  keys", so the caches serve it. Index keys still go to the hook. Checked sites: every cache
+  fills from a found slot and reads from a shape, and a hit at any depth hides the name.
+- **With `LegacyOverrideBuiltIns`** (dataset, form, document): a name hides prototype properties.
+  Own properties still win. The vtable of the type has `property_reads` "none", so no cache
+  serves a read of the object. This is correct and slow.
+- **The claim (step 5).** Each type of this kind has a second vtable, right after the first one, that
+  differs only in `property_reads` ("named keys"). `JsObject::set_may_have_named_properties(false)`
+  switches the object to it with one store, and `(true)` switches back. The guard in every
+  cache, the interpreter and both JIT tiers reads `property_reads` from the vtable that the object
+  points to, so it sees the switch at once and needs no new code. The default is the first vtable.
+  - The claim is per object, and it costs no memory in other objects: the vtable pointer is a `Cell`.
+  - A cache that checks an object only when it fills (the second-prototype entries, which
+    read through an intermediate prototype) must not accept an object that has a claim. They use
+    `uses_permanently_ordinary_named_reads`, which is false for every type with `LegacyOverrideBuiltIns`.
+    A depth-1 entry is valid for the claim too: the first prototype's own property wins over its names.
+  - Fused plans (`forward_calls`, `short_methods`, `register_blocks`, `pure_reader`, the call
+    operands) read all their operands before they call anything, and they run no embedder code
+    between two reads, so the claim cannot change inside one.
+  - If the embedder forgets to withdraw the claim, only reads that use the caches miss the
+    name. Boa stays memory safe.
 
 ## Step plan
 
-1. Indexed getter and length, read-only. Direct element read in `get_by_value`, `__get__`,
-   `__try_get__`, `__has_property__`. `ordinary_named_reads`.
+1. Indexed getter and length, read-only. `get_by_value` reaches the getter through `[[Get]]`.
+   `property_reads`.
 2. Indexed setter.
 3. Named getter, setter, deleter, names, the two flags, unforgeable names.
-4. Inheritance of types (already by `Copy`), `html_dda`.
-5. A per-object "no named properties now" claim for types with names.
+4. Inheritance of types (`Copy`), `html_dda`.
+5. The claim "no named properties now".
