@@ -26,13 +26,13 @@ use crate::{
 pub(crate) const CHAIN_LIMIT: u32 = 16;
 
 /// 0: off. 1: lean handlers with the old signature. 2: chained handlers.
-pub(crate) const MODE: u8 = 1;
+pub(crate) const MODE: u8 = 2;
 
 /// Whether the general handler runs inside the chain and the chain goes on after it.
 pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
 
 /// Whether the cached read skips the borrow flags and the bounds checks.
-pub(crate) const B_UNGUARDED: bool = false;
+pub(crate) const B_UNGUARDED: bool = true;
 
 /// Counts how often each chained handler ran its fast body and how often it gave up.
 pub(crate) const STATS: bool = false;
