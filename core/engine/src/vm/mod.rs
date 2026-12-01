@@ -278,6 +278,10 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) primitive_reads: std::cell::Cell<u64>,
 
+    /// The calls of `map` and `filter` that built their result without `ArraySpeciesCreate`.
+    #[cfg(test)]
+    pub(crate) pristine_species_results: std::cell::Cell<u64>,
+
     /// Makes calls skip the leaf functions of built-ins, so that a test can compare them.
     #[cfg(test)]
     pub(crate) leaves_disabled: bool,
@@ -880,6 +884,8 @@ impl Vm {
             native_builtin_fast_calls: 0,
             #[cfg(test)]
             primitive_reads: std::cell::Cell::new(0),
+            #[cfg(test)]
+            pristine_species_results: std::cell::Cell::new(0),
             #[cfg(test)]
             leaves_disabled: false,
             #[cfg(test)]
