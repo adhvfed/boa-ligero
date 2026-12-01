@@ -253,6 +253,11 @@ impl JsValue {
     }
 
     #[inline(always)]
+    pub(crate) fn chain_bits(&self) -> u64 {
+        self.0.chain_bits()
+    }
+
+    #[inline(always)]
     pub(crate) fn chain_class(&self) -> u8 {
         self.0.chain_class()
     }

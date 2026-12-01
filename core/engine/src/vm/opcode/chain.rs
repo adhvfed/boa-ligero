@@ -28,11 +28,14 @@ pub(crate) const CHAIN_LIMIT: u32 = 16;
 /// 0: off. 1: lean handlers with the old signature. 2: chained handlers.
 pub(crate) const MODE: u8 = 2;
 
+/// Whether the general handler runs inside the chain and the chain goes on after it.
+pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
+
 /// Whether the cached read skips the borrow flags and the bounds checks.
 pub(crate) const B_UNGUARDED: bool = false;
 
 /// Counts how often each chained handler ran its fast body and how often it gave up.
-pub(crate) const STATS: bool = true;
+pub(crate) const STATS: bool = false;
 
 pub(crate) static mut HITS: [u64; 256] = [0; 256];
 pub(crate) static mut MISSES: [u64; 256] = [0; 256];
@@ -346,6 +349,189 @@ unsafe fn fast_get_property_by_name(
     }
 }
 
+
+#[inline(always)]
+unsafe fn store_const(regs: *mut JsValue, ip: *const u8, value: JsValue) -> *const u8 {
+    // SAFETY: as above. A constant has no heap reference.
+    unsafe {
+        let dst = regs.add(rd(ip, 0));
+        let dst_class = (*dst).chain_class();
+        if dst_class == 2 {
+            return ptr::null();
+        }
+        put(dst, dst_class, value);
+        ip.add(4)
+    }
+}
+
+macro_rules! fast_store {
+    ($name:ident, $value:expr) => {
+        #[inline(always)]
+        unsafe fn $name(
+            _ctx: &mut Context,
+            _frame: *mut CallFrame,
+            regs: *mut JsValue,
+            _base: *const u8,
+            ip: *const u8,
+        ) -> *const u8 {
+            // SAFETY: see `store_const`.
+            unsafe { store_const(regs, ip, $value) }
+        }
+    };
+}
+
+fast_store!(fast_store_null, JsValue::null());
+fast_store!(fast_store_true, JsValue::from(true));
+fast_store!(fast_store_false, JsValue::from(false));
+fast_store!(fast_store_zero, JsValue::from(0));
+fast_store!(fast_store_one, JsValue::from(1));
+fast_store!(fast_store_undefined, JsValue::undefined());
+
+macro_rules! fast_binary {
+    ($name:ident, $method:ident) => {
+        #[inline(always)]
+        unsafe fn $name(
+            _ctx: &mut Context,
+            _frame: *mut CallFrame,
+            regs: *mut JsValue,
+            _base: *const u8,
+            ip: *const u8,
+        ) -> *const u8 {
+            // SAFETY: as above.
+            unsafe {
+                let dst = regs.add(rd(ip, 0));
+                let dst_class = (*dst).chain_class();
+                if dst_class == 2 {
+                    return ptr::null();
+                }
+                let lhs = &*regs.add(rd(ip, 4));
+                let rhs = &*regs.add(rd(ip, 8));
+                let Some(value) = lhs.$method(rhs) else {
+                    return ptr::null();
+                };
+                put(dst, dst_class, value);
+                ip.add(12)
+            }
+        }
+    };
+}
+
+fast_binary!(fast_sub, sub_fast);
+fast_binary!(fast_mul, mul_fast);
+fast_binary!(fast_bit_and, bitand_fast);
+
+macro_rules! fast_compare_jump {
+    ($name:ident, $method:ident) => {
+        #[inline(always)]
+        unsafe fn $name(
+            _ctx: &mut Context,
+            _frame: *mut CallFrame,
+            regs: *mut JsValue,
+            base: *const u8,
+            ip: *const u8,
+        ) -> *const u8 {
+            // SAFETY: as above.
+            unsafe {
+                let lhs = &*regs.add(rd(ip, 4));
+                let rhs = &*regs.add(rd(ip, 8));
+                let Some(result) = lhs.$method(rhs) else {
+                    return ptr::null();
+                };
+                if result {
+                    ip.add(12)
+                } else {
+                    base.add(rd(ip, 0))
+                }
+            }
+        }
+    };
+}
+
+fast_compare_jump!(fast_jump_if_not_less_than, lt_fast);
+fast_compare_jump!(fast_jump_if_not_less_than_or_equal, le_fast);
+fast_compare_jump!(fast_jump_if_not_greater_than, gt_fast);
+fast_compare_jump!(fast_jump_if_not_greater_than_or_equal, ge_fast);
+
+#[inline(always)]
+unsafe fn fast_jump_if_true(
+    _ctx: &mut Context,
+    _frame: *mut CallFrame,
+    regs: *mut JsValue,
+    base: *const u8,
+    ip: *const u8,
+) -> *const u8 {
+    // SAFETY: as above.
+    unsafe {
+        let value = &*regs.add(rd(ip, 4));
+        let truthy = if let Some(boolean) = value.as_boolean() {
+            boolean
+        } else if let Some(number) = value.as_integer32() {
+            number != 0
+        } else if value.is_null_or_undefined() {
+            false
+        } else if value.is_object() {
+            true
+        } else {
+            return ptr::null();
+        };
+        if truthy {
+            base.add(rd(ip, 0))
+        } else {
+            ip.add(8)
+        }
+    }
+}
+
+/// `===` and `!==` on two integers, two booleans, two null-or-undefined values or two objects.
+#[inline(always)]
+unsafe fn strict_equal_fast(lhs: &JsValue, rhs: &JsValue) -> Option<bool> {
+    if let (Some(a), Some(b)) = (lhs.as_integer32(), rhs.as_integer32()) {
+        return Some(a == b);
+    }
+    if let (Some(a), Some(b)) = (lhs.as_boolean(), rhs.as_boolean()) {
+        return Some(a == b);
+    }
+    if lhs.is_null_or_undefined() && rhs.is_null_or_undefined() {
+        return Some(lhs.is_null() == rhs.is_null());
+    }
+    if lhs.is_object() && rhs.is_object() {
+        return Some(lhs.chain_bits() == rhs.chain_bits());
+    }
+    None
+}
+
+macro_rules! fast_equal {
+    ($name:ident, $negate:expr) => {
+        #[inline(always)]
+        unsafe fn $name(
+            _ctx: &mut Context,
+            _frame: *mut CallFrame,
+            regs: *mut JsValue,
+            _base: *const u8,
+            ip: *const u8,
+        ) -> *const u8 {
+            // SAFETY: as above.
+            unsafe {
+                let dst = regs.add(rd(ip, 0));
+                let dst_class = (*dst).chain_class();
+                if dst_class == 2 {
+                    return ptr::null();
+                }
+                let lhs = &*regs.add(rd(ip, 4));
+                let rhs = &*regs.add(rd(ip, 8));
+                let Some(equal) = strict_equal_fast(lhs, rhs) else {
+                    return ptr::null();
+                };
+                put(dst, dst_class, JsValue::from(equal != $negate));
+                ip.add(12)
+            }
+        }
+    };
+}
+
+fast_equal!(fast_strict_eq, false);
+fast_equal!(fast_strict_not_eq, true);
+
 // ---- the old signature ----
 
 macro_rules! lean {
@@ -380,11 +566,23 @@ lean!(lean_add, fast_add, interpret_add);
 lean!(lean_inc, fast_inc, interpret_inc);
 lean!(lean_jump, fast_jump, interpret_jump);
 lean!(lean_jump_if_false, fast_jump_if_false, interpret_jump_if_false);
-lean!(
-    lean_get_property_by_name,
-    fast_get_property_by_name,
-    interpret_get_property_by_name
-);
+lean!(lean_get_property_by_name, fast_get_property_by_name, interpret_get_property_by_name);
+lean!(lean_store_null, fast_store_null, interpret_store_null);
+lean!(lean_store_true, fast_store_true, interpret_store_true);
+lean!(lean_store_false, fast_store_false, interpret_store_false);
+lean!(lean_store_zero, fast_store_zero, interpret_store_zero);
+lean!(lean_store_one, fast_store_one, interpret_store_one);
+lean!(lean_store_undefined, fast_store_undefined, interpret_store_undefined);
+lean!(lean_sub, fast_sub, interpret_sub);
+lean!(lean_mul, fast_mul, interpret_mul);
+lean!(lean_bit_and, fast_bit_and, interpret_bit_and);
+lean!(lean_jump_if_not_less_than, fast_jump_if_not_less_than, interpret_jump_if_not_less_than);
+lean!(lean_jump_if_not_less_than_or_equal, fast_jump_if_not_less_than_or_equal, interpret_jump_if_not_less_than_or_equal);
+lean!(lean_jump_if_not_greater_than, fast_jump_if_not_greater_than, interpret_jump_if_not_greater_than);
+lean!(lean_jump_if_not_greater_than_or_equal, fast_jump_if_not_greater_than_or_equal, interpret_jump_if_not_greater_than_or_equal);
+lean!(lean_jump_if_true, fast_jump_if_true, interpret_jump_if_true);
+lean!(lean_strict_eq, fast_strict_eq, interpret_strict_eq);
+lean!(lean_strict_not_eq, fast_strict_not_eq, interpret_strict_not_eq);
 
 /// Replaces the table entries of the lean handlers.
 pub(super) const fn install_lean(handlers: &mut [super::InterpreterHandler; 256]) {
@@ -396,6 +594,22 @@ pub(super) const fn install_lean(handlers: &mut [super::InterpreterHandler; 256]
     handlers[Opcode::Jump as usize] = lean_jump;
     handlers[Opcode::JumpIfFalse as usize] = lean_jump_if_false;
     handlers[Opcode::GetPropertyByName as usize] = lean_get_property_by_name;
+    handlers[Opcode::StoreNull as usize] = lean_store_null;
+    handlers[Opcode::StoreTrue as usize] = lean_store_true;
+    handlers[Opcode::StoreFalse as usize] = lean_store_false;
+    handlers[Opcode::StoreZero as usize] = lean_store_zero;
+    handlers[Opcode::StoreOne as usize] = lean_store_one;
+    handlers[Opcode::StoreUndefined as usize] = lean_store_undefined;
+    handlers[Opcode::Sub as usize] = lean_sub;
+    handlers[Opcode::Mul as usize] = lean_mul;
+    handlers[Opcode::BitAnd as usize] = lean_bit_and;
+    handlers[Opcode::JumpIfNotLessThan as usize] = lean_jump_if_not_less_than;
+    handlers[Opcode::JumpIfNotLessThanOrEqual as usize] = lean_jump_if_not_less_than_or_equal;
+    handlers[Opcode::JumpIfNotGreaterThan as usize] = lean_jump_if_not_greater_than;
+    handlers[Opcode::JumpIfNotGreaterThanOrEqual as usize] = lean_jump_if_not_greater_than_or_equal;
+    handlers[Opcode::JumpIfTrue as usize] = lean_jump_if_true;
+    handlers[Opcode::StrictEq as usize] = lean_strict_eq;
+    handlers[Opcode::StrictNotEq as usize] = lean_strict_not_eq;
 }
 
 // ---- chained handlers ----
@@ -420,7 +634,8 @@ unsafe fn leave(
     std::hint::black_box(false)
 }
 
-/// Runs the opcode with the general handler and leaves the chain.
+/// Runs the opcode with the general handler and goes on with the chain, unless the handler
+/// changed the frame or finished.
 #[inline(never)]
 unsafe fn fallback(
     ctx: &mut Context,
@@ -433,9 +648,6 @@ unsafe fn fallback(
 ) -> bool {
     // SAFETY: `ip` is just after an opcode of the current image.
     unsafe {
-        if steps != 0 && ctx.requires_execution_checkpoints() {
-            ctx.refund_fused_instructions(steps);
-        }
         let opcode = *ip.sub(1) as usize;
         let pc = ip.sub(1).offset_from(base) as usize;
         let length = (*frame).code_block.bytecode.interpreter_bytes().len();
@@ -443,7 +655,19 @@ unsafe fn fallback(
             NonNull::new_unchecked(ip.cast_mut()),
             length - pc - 1,
         );
-        INTERPRETER_HANDLERS[opcode](ctx, pc as u32, operands, completion)
+        if INTERPRETER_HANDLERS[opcode](ctx, pc as u32, operands, completion) {
+            return true;
+        }
+        if CONTINUE_AFTER_FALLBACK && steps != 0 && ctx.vm.current_frame_ptr.as_ptr() == frame {
+            let next = base.add((*frame).pc as usize);
+            let regs = ctx.vm.stack.stack.as_mut_ptr().add((*frame).rp as usize);
+            let opcode = *next as usize;
+            return CHAIN_NEXT[opcode](ctx, frame, next.add(1), regs, base, steps - 1, completion);
+        }
+        if steps != 0 && ctx.requires_execution_checkpoints() {
+            ctx.refund_fused_instructions(steps);
+        }
+        std::hint::black_box(false)
     }
 }
 
@@ -496,6 +720,22 @@ chained!(chain_inc, fast_inc);
 chained!(chain_jump, fast_jump);
 chained!(chain_jump_if_false, fast_jump_if_false);
 chained!(chain_get_property_by_name, fast_get_property_by_name);
+chained!(chain_store_null, fast_store_null);
+chained!(chain_store_true, fast_store_true);
+chained!(chain_store_false, fast_store_false);
+chained!(chain_store_zero, fast_store_zero);
+chained!(chain_store_one, fast_store_one);
+chained!(chain_store_undefined, fast_store_undefined);
+chained!(chain_sub, fast_sub);
+chained!(chain_mul, fast_mul);
+chained!(chain_bit_and, fast_bit_and);
+chained!(chain_jump_if_not_less_than, fast_jump_if_not_less_than);
+chained!(chain_jump_if_not_less_than_or_equal, fast_jump_if_not_less_than_or_equal);
+chained!(chain_jump_if_not_greater_than, fast_jump_if_not_greater_than);
+chained!(chain_jump_if_not_greater_than_or_equal, fast_jump_if_not_greater_than_or_equal);
+chained!(chain_jump_if_true, fast_jump_if_true);
+chained!(chain_strict_eq, fast_strict_eq);
+chained!(chain_strict_not_eq, fast_strict_not_eq);
 
 const fn build_next() -> [ChainFn; 256] {
     let mut table = [fallback as ChainFn; 256];
@@ -507,6 +747,22 @@ const fn build_next() -> [ChainFn; 256] {
     table[Opcode::Jump as usize] = chain_jump;
     table[Opcode::JumpIfFalse as usize] = chain_jump_if_false;
     table[Opcode::GetPropertyByName as usize] = chain_get_property_by_name;
+    table[Opcode::StoreNull as usize] = chain_store_null;
+    table[Opcode::StoreTrue as usize] = chain_store_true;
+    table[Opcode::StoreFalse as usize] = chain_store_false;
+    table[Opcode::StoreZero as usize] = chain_store_zero;
+    table[Opcode::StoreOne as usize] = chain_store_one;
+    table[Opcode::StoreUndefined as usize] = chain_store_undefined;
+    table[Opcode::Sub as usize] = chain_sub;
+    table[Opcode::Mul as usize] = chain_mul;
+    table[Opcode::BitAnd as usize] = chain_bit_and;
+    table[Opcode::JumpIfNotLessThan as usize] = chain_jump_if_not_less_than;
+    table[Opcode::JumpIfNotLessThanOrEqual as usize] = chain_jump_if_not_less_than_or_equal;
+    table[Opcode::JumpIfNotGreaterThan as usize] = chain_jump_if_not_greater_than;
+    table[Opcode::JumpIfNotGreaterThanOrEqual as usize] = chain_jump_if_not_greater_than_or_equal;
+    table[Opcode::JumpIfTrue as usize] = chain_jump_if_true;
+    table[Opcode::StrictEq as usize] = chain_strict_eq;
+    table[Opcode::StrictNotEq as usize] = chain_strict_not_eq;
     table
 }
 
@@ -522,6 +778,22 @@ const fn build_entry() -> [Option<ChainFn>; 256] {
     table[Opcode::Jump as usize] = Some(chain_jump);
     table[Opcode::JumpIfFalse as usize] = Some(chain_jump_if_false);
     table[Opcode::GetPropertyByName as usize] = Some(chain_get_property_by_name);
+    table[Opcode::StoreNull as usize] = Some(chain_store_null);
+    table[Opcode::StoreTrue as usize] = Some(chain_store_true);
+    table[Opcode::StoreFalse as usize] = Some(chain_store_false);
+    table[Opcode::StoreZero as usize] = Some(chain_store_zero);
+    table[Opcode::StoreOne as usize] = Some(chain_store_one);
+    table[Opcode::StoreUndefined as usize] = Some(chain_store_undefined);
+    table[Opcode::Sub as usize] = Some(chain_sub);
+    table[Opcode::Mul as usize] = Some(chain_mul);
+    table[Opcode::BitAnd as usize] = Some(chain_bit_and);
+    table[Opcode::JumpIfNotLessThan as usize] = Some(chain_jump_if_not_less_than);
+    table[Opcode::JumpIfNotLessThanOrEqual as usize] = Some(chain_jump_if_not_less_than_or_equal);
+    table[Opcode::JumpIfNotGreaterThan as usize] = Some(chain_jump_if_not_greater_than);
+    table[Opcode::JumpIfNotGreaterThanOrEqual as usize] = Some(chain_jump_if_not_greater_than_or_equal);
+    table[Opcode::JumpIfTrue as usize] = Some(chain_jump_if_true);
+    table[Opcode::StrictEq as usize] = Some(chain_strict_eq);
+    table[Opcode::StrictNotEq as usize] = Some(chain_strict_not_eq);
     table
 }
 

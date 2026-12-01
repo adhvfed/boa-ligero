@@ -868,6 +868,11 @@ impl NanBoxedValue {
 /// THROWAWAY helpers for the chained handlers. They never run a destructor and they do not
 /// call any function that is not inlined.
 impl NanBoxedValue {
+    #[inline(always)]
+    pub(crate) fn chain_bits(&self) -> u64 {
+        self.value()
+    }
+
     /// 0: no heap reference. 1: an object. 2: another heap reference.
     #[inline(always)]
     pub(crate) fn chain_class(&self) -> u8 {
