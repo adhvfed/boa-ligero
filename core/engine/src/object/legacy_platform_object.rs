@@ -8,14 +8,17 @@
 //!
 //! [spec]: https://webidl.spec.whatwg.org/#js-legacy-platform-objects
 
+use std::collections::HashSet;
+
 use crate::{
-    Context, JsResult, JsValue,
+    Context, JsResult, JsString, JsValue,
     object::{
         JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_METHODS, READS_NAMED,
-            ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
-            ordinary_has_property, ordinary_own_property_keys, ordinary_set, ordinary_try_get,
+            READS_NONE, ordinary_define_own_property, ordinary_delete, ordinary_get,
+            ordinary_get_own_property, ordinary_has_property, ordinary_own_property_keys,
+            ordinary_set, ordinary_try_get,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
@@ -40,12 +43,41 @@ pub type IndexedLength = fn(this: &JsObject, context: &mut Context) -> JsResult<
 pub type IndexedSetter =
     fn(this: &JsObject, index: u32, value: &JsValue, context: &mut Context) -> JsResult<()>;
 
+/// Returns the value of the named property `name`, or `None` when the name is not supported.
+///
+/// An index like `5` is passed as the string `"5"` when the type has no indexed properties.
+pub type NamedGetter =
+    fn(this: &JsObject, name: &JsString, context: &mut Context) -> JsResult<Option<JsValue>>;
+
+/// Returns the supported property names, each once. Boa shows the ones that are visible, in this
+/// order, after the indices.
+pub type NamedNames = fn(this: &JsObject, context: &mut Context) -> JsResult<Vec<JsString>>;
+
+/// Stores `value` as the named property `name`, which can be a new one. Like an
+/// [`IndexedSetter`], the function converts the value and can run script.
+pub type NamedSetter =
+    fn(this: &JsObject, name: &JsString, value: &JsValue, context: &mut Context) -> JsResult<()>;
+
+/// Removes the named property `name`. Returns `false` when the property cannot be removed.
+pub type NamedDeleter =
+    fn(this: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool>;
+
 /// The functions of a legacy platform object. Empty for every other object.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LegacyHooks {
     pub(crate) indexed_getter: Option<IndexedGetter>,
     pub(crate) indexed_length: Option<IndexedLength>,
     pub(crate) indexed_setter: Option<IndexedSetter>,
+    pub(crate) named_getter: Option<NamedGetter>,
+    pub(crate) named_names: Option<NamedNames>,
+    pub(crate) named_setter: Option<NamedSetter>,
+    pub(crate) named_deleter: Option<NamedDeleter>,
+    /// `[LegacyOverrideBuiltIns]`.
+    pub(crate) override_builtins: bool,
+    /// `[LegacyUnenumerableNamedProperties]`.
+    pub(crate) unenumerable_names: bool,
+    /// The names of `[LegacyUnforgeable]` members.
+    pub(crate) unforgeable: &'static [&'static str],
 }
 
 impl LegacyHooks {
@@ -53,6 +85,13 @@ impl LegacyHooks {
         indexed_getter: None,
         indexed_length: None,
         indexed_setter: None,
+        named_getter: None,
+        named_names: None,
+        named_setter: None,
+        named_deleter: None,
+        override_builtins: false,
+        unenumerable_names: false,
+        unforgeable: &[],
     };
 }
 
@@ -169,6 +208,137 @@ impl LegacyPlatformObjectType {
     }
 }
 
+impl LegacyPlatformObjectType {
+    /// Gives the objects named properties. `getter` reads one, and `names` lists the supported names.
+    ///
+    /// Without [`legacy_override_builtins`](Self::legacy_override_builtins), a name is visible only
+    /// when the object and its prototype chain have no property of that name.
+    /// A type that inherits from another one can call this again to replace the functions.
+    #[must_use]
+    pub const fn named(self, getter: NamedGetter, names: NamedNames) -> Self {
+        let legacy = LegacyHooks {
+            named_getter: Some(getter),
+            named_names: Some(names),
+            ..self.methods.legacy
+        };
+        Self {
+            methods: InternalObjectMethods {
+                property_reads: reads_of(&legacy),
+                legacy,
+                ..self.methods
+            },
+        }
+    }
+
+    /// Lets scripts write the named properties, with `setter`. It needs [`named`](Self::named) first.
+    #[must_use]
+    pub const fn named_setter(self, setter: NamedSetter) -> Self {
+        assert!(
+            self.methods.legacy.named_getter.is_some(),
+            "a named setter needs a named getter: call `named` first"
+        );
+        Self {
+            methods: InternalObjectMethods {
+                legacy: LegacyHooks {
+                    named_setter: Some(setter),
+                    ..self.methods.legacy
+                },
+                ..self.methods
+            },
+        }
+    }
+
+    /// Lets scripts delete the named properties, with `deleter`. It needs [`named`](Self::named) first.
+    #[must_use]
+    pub const fn named_deleter(self, deleter: NamedDeleter) -> Self {
+        assert!(
+            self.methods.legacy.named_getter.is_some(),
+            "a named deleter needs a named getter: call `named` first"
+        );
+        Self {
+            methods: InternalObjectMethods {
+                legacy: LegacyHooks {
+                    named_deleter: Some(deleter),
+                    ..self.methods.legacy
+                },
+                ..self.methods
+            },
+        }
+    }
+
+    /// `[LegacyOverrideBuiltIns]`: a visible name hides the properties of the prototype chain.
+    /// It needs [`named`](Self::named) first.
+    ///
+    /// Reads of other properties of the object, like `form.action`, then have to check the names,
+    /// so Boa does not serve them from its inline caches.
+    #[must_use]
+    pub const fn legacy_override_builtins(self) -> Self {
+        assert!(
+            self.methods.legacy.named_getter.is_some(),
+            "LegacyOverrideBuiltIns needs a named getter: call `named` first"
+        );
+        let legacy = LegacyHooks {
+            override_builtins: true,
+            ..self.methods.legacy
+        };
+        Self {
+            methods: InternalObjectMethods {
+                property_reads: reads_of(&legacy),
+                legacy,
+                ..self.methods
+            },
+        }
+    }
+
+    /// `[LegacyUnenumerableNamedProperties]`: the named properties are not enumerable.
+    /// It needs [`named`](Self::named) first.
+    #[must_use]
+    pub const fn legacy_unenumerable_named_properties(self) -> Self {
+        assert!(
+            self.methods.legacy.named_getter.is_some(),
+            "LegacyUnenumerableNamedProperties needs a named getter: call `named` first"
+        );
+        Self {
+            methods: InternalObjectMethods {
+                legacy: LegacyHooks {
+                    unenumerable_names: true,
+                    ..self.methods.legacy
+                },
+                ..self.methods
+            },
+        }
+    }
+
+    /// The names of the members that are `[LegacyUnforgeable]`. The embedder defines them as own
+    /// properties, and a named property never answers for them.
+    #[must_use]
+    pub const fn unforgeable_names(self, names: &'static [&'static str]) -> Self {
+        Self {
+            methods: InternalObjectMethods {
+                legacy: LegacyHooks {
+                    unforgeable: names,
+                    ..self.methods.legacy
+                },
+                ..self.methods
+            },
+        }
+    }
+}
+
+/// How an object that has these functions reads a string or symbol key that is not an index.
+///
+/// Without `[LegacyOverrideBuiltIns]`, a property of the prototype chain wins over a named
+/// property, and an own property always does. So a read that finds a property on the object or its
+/// chain is the same as the ordinary read, and a read that finds none is not cached anywhere. With
+/// it, a named property can hide an inherited property at any time.
+const fn reads_of(legacy: &LegacyHooks) -> u8 {
+    if legacy.override_builtins {
+        READS_NONE
+    } else {
+        READS_NAMED
+    }
+}
+
 impl Default for LegacyPlatformObjectType {
     fn default() -> Self {
         Self::new()
@@ -206,12 +376,66 @@ fn indexed_descriptor(value: JsValue, writable: bool) -> PropertyDescriptor {
         .build()
 }
 
-/// [`[[GetOwnProperty]]`][spec] of a legacy platform object.
+/// The text that a property key has when it is a name: a string, or an index on an object that
+/// has no indexed properties. Symbols are no names.
+fn name_of(key: &PropertyKey, hooks: &LegacyHooks) -> Option<JsString> {
+    match key {
+        PropertyKey::String(name) => Some(name.clone()),
+        PropertyKey::Index(index) if hooks.indexed_getter.is_none() => {
+            Some(JsString::from(index.get().to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the object or its prototype chain has a property that hides the named property `key`.
 ///
-/// [spec]: https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty
-fn legacy_get_own_property(
+/// This is the second half of the spec's named property visibility algorithm. The lookups start
+/// with a context of their own, because they must not leave a cache slot behind.
+fn hidden_by_properties(
     obj: &JsObject,
     key: &PropertyKey,
+    hooks: &LegacyHooks,
+    context: &mut Context,
+) -> JsResult<bool> {
+    let context = &mut InternalMethodPropertyContext::new(context);
+    if obj.borrow().properties().contains_key(key) {
+        return Ok(true);
+    }
+    if hooks.override_builtins {
+        return Ok(false);
+    }
+    let mut prototype = obj.__get_prototype_of__(context)?;
+    while let Some(current) = prototype {
+        if current.__get_own_property__(key, context)?.is_some() {
+            return Ok(true);
+        }
+        prototype = current.__get_prototype_of__(context)?;
+    }
+    Ok(false)
+}
+
+/// The value of the named property `key` if it is visible on the object.
+fn visible_named_value(
+    obj: &JsObject,
+    key: &PropertyKey,
+    hooks: &LegacyHooks,
+    context: &mut Context,
+) -> JsResult<Option<JsValue>> {
+    let (Some(getter), Some(name)) = (hooks.named_getter, name_of(key, hooks)) else {
+        return Ok(None);
+    };
+    let Some(value) = call_hook(context, |context| getter(obj, &name, context))? else {
+        return Ok(None);
+    };
+    Ok((!hidden_by_properties(obj, key, hooks, context)?).then_some(value))
+}
+
+/// `LegacyPlatformObjectGetOwnProperty(O, P, ignoreNamedProps)`.
+fn legacy_platform_object_get_own_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    ignore_named: bool,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<Option<PropertyDescriptor>> {
     let hooks = obj.vtable().legacy;
@@ -224,9 +448,38 @@ fn legacy_get_own_property(
             hooks.indexed_setter.is_some(),
         )));
     }
+    // An index that is not supported is no named property either, when there are indexed ones.
+    if !ignore_named && let Some(value) = visible_named_value(obj, key, &hooks, context)? {
+        return Ok(Some(
+            PropertyDescriptor::builder()
+                .value(value)
+                .writable(hooks.named_setter.is_some())
+                .enumerable(!hooks.unenumerable_names)
+                .configurable(true)
+                .build(),
+        ));
+    }
     #[cfg(test)]
     tests::ORDINARY_LOOKUPS.with(|count| count.set(count.get() + 1));
     ordinary_get_own_property(obj, key, context)
+}
+
+/// [`[[GetOwnProperty]]`][spec] of a legacy platform object.
+///
+/// [spec]: https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty
+fn legacy_get_own_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<Option<PropertyDescriptor>> {
+    legacy_platform_object_get_own_property(obj, key, false, context)
+}
+
+fn is_unforgeable(hooks: &LegacyHooks, name: &JsString) -> bool {
+    hooks
+        .unforgeable
+        .iter()
+        .any(|unforgeable| *name == *unforgeable)
 }
 
 /// [`[[DefineOwnProperty]]`][spec] of a legacy platform object.
@@ -249,6 +502,29 @@ fn legacy_define_own_property(
         let value = desc.value().cloned().unwrap_or_default();
         call_hook(context, |context| setter(obj, index.get(), &value, context))?;
         return Ok(true);
+    }
+    if let Some(getter) = hooks.named_getter
+        && let Some(name) = name_of(key, &hooks)
+        && !is_unforgeable(&hooks, &name)
+    {
+        let creating = if hooks.named_setter.is_none() {
+            call_hook(context, |context| getter(obj, &name, context))?.is_none()
+        } else {
+            false
+        };
+        if hooks.override_builtins || !obj.borrow().properties().contains_key(key) {
+            if !creating && hooks.named_setter.is_none() {
+                return Ok(false);
+            }
+            if let Some(setter) = hooks.named_setter {
+                if !desc.is_data_descriptor() {
+                    return Ok(false);
+                }
+                let value = desc.value().cloned().unwrap_or_default();
+                call_hook(context, |context| setter(obj, &name, &value, context))?;
+                return Ok(true);
+            }
+        }
     }
     ordinary_define_own_property(obj, key, desc, context)
 }
@@ -328,27 +604,31 @@ fn legacy_set(
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
     let hooks = obj.vtable().legacy;
-    let PropertyKey::Index(index) = &key else {
+    let indexed = matches!(key, PropertyKey::Index(_)) && hooks.indexed_getter.is_some();
+    if !indexed && (hooks.named_getter.is_none() || matches!(key, PropertyKey::Symbol(_))) {
         return ordinary_set(obj, key, value, receiver, context);
-    };
-    let Some(getter) = hooks.indexed_getter else {
-        return ordinary_set(obj, key, value, receiver, context);
-    };
-
-    if let Some(setter) = hooks.indexed_setter
-        && receiver
-            .as_object()
-            .is_some_and(|receiver| JsObject::equals(&receiver, obj))
-    {
-        call_hook(context, |context| setter(obj, index.get(), &value, context))?;
-        return Ok(true);
     }
 
-    // `LegacyPlatformObjectGetOwnProperty(O, P, true)`: an index that the object supports.
-    let own = match indexed_value(obj, getter, index.get(), context)? {
-        Some(value) => Some(indexed_descriptor(value, hooks.indexed_setter.is_some())),
-        None => ordinary_get_own_property(obj, &key, context)?,
-    };
+    let same_receiver = receiver
+        .as_object()
+        .is_some_and(|receiver| JsObject::equals(&receiver, obj));
+    if same_receiver {
+        if let PropertyKey::Index(index) = &key
+            && let Some(setter) = hooks.indexed_setter
+        {
+            call_hook(context, |context| setter(obj, index.get(), &value, context))?;
+            return Ok(true);
+        }
+        if let Some(setter) = hooks.named_setter
+            && let Some(name) = name_of(&key, &hooks)
+        {
+            call_hook(context, |context| setter(obj, &name, &value, context))?;
+            return Ok(true);
+        }
+    }
+
+    // `LegacyPlatformObjectGetOwnProperty(O, P, true)`: the named properties are not looked at.
+    let own = legacy_platform_object_get_own_property(obj, &key, true, context)?;
     set_with_own_descriptor(obj, key, value, receiver, own, context)
 }
 
@@ -423,6 +703,13 @@ fn legacy_delete(
         let supported = indexed_value(obj, getter, index.get(), context)?.is_some();
         return Ok(!supported);
     }
+    let hooks = obj.vtable().legacy;
+    if visible_named_value(obj, key, &hooks, context)?.is_some() {
+        let (Some(deleter), Some(name)) = (hooks.named_deleter, name_of(key, &hooks)) else {
+            return Ok(false);
+        };
+        return call_hook(context, |context| deleter(obj, &name, context));
+    }
     ordinary_delete(obj, key, context)
 }
 
@@ -447,6 +734,21 @@ fn legacy_own_property_keys(obj: &JsObject, context: &mut Context) -> JsResult<V
         let length = call_hook(context, |context| length(obj, context))?.min(u32::MAX - 1);
         context.check_loop_iterations(u64::from(length))?;
         keys.extend((0..length).map(PropertyKey::from));
+    }
+    if let Some(names) = hooks.named_names {
+        let names = call_hook(context, |context| names(obj, context))?;
+        context.check_loop_iterations(names.len() as u64)?;
+        let mut seen = HashSet::with_capacity(names.len());
+        for name in names {
+            let key = PropertyKey::from(name);
+            // An index is not a name of an object that has indexed properties.
+            if hooks.indexed_getter.is_some() && matches!(key, PropertyKey::Index(_)) {
+                continue;
+            }
+            if seen.insert(key.clone()) && !hidden_by_properties(obj, &key, &hooks, context)? {
+                keys.push(key);
+            }
+        }
     }
     keys.extend(ordinary_own_property_keys(obj, context)?);
     Ok(keys)

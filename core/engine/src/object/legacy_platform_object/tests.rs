@@ -10,6 +10,8 @@ use crate::{
 };
 
 thread_local! {
+    /// How often a named getter ran.
+    static NAMED_CALLS: Cell<usize> = const { Cell::new(0) };
     /// How often the indexed setter ran.
     static SET_CALLS: Cell<usize> = const { Cell::new(0) };
     /// How often a lookup of an own property fell back to the ordinary operation.
@@ -163,6 +165,7 @@ fn install(context: &mut Context) {
     context
         .register_global_callable(js_string!("__length"), 1, len)
         .unwrap();
+    install_bags(context);
     context
         .eval(Source::from_bytes(
             r#"
@@ -627,4 +630,520 @@ fn deep_recursion_through_the_setter_is_a_range_error() {
 #[should_panic(expected = "an indexed setter needs an indexed getter")]
 fn a_setter_without_a_getter_does_not_compile_in_a_static() {
     let _ = LegacyPlatformObjectType::new().indexed_setter(|_, _, _, _| Ok(()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Named properties
+// ---------------------------------------------------------------------------------------------
+
+/// Which interface a [`Bag`] stands for.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// `DOMStringMap`: named getter, setter and deleter, `[LegacyOverrideBuiltIns]`.
+    Dataset,
+    /// `Storage`: named getter, setter and deleter.
+    Storage,
+    /// `HTMLFormElement`: indexed and named getters, both flags, an unforgeable name.
+    Form,
+    /// `HTMLCollection`: indexed and named getters, unenumerable names.
+    Collection,
+    /// `HTMLOptionsCollection`: a collection with an indexed setter.
+    Options,
+    /// `HTMLFormControlsCollection`: a collection whose named getter is another one.
+    Controls,
+    /// `Document`: named getter, `[LegacyOverrideBuiltIns]`, an unforgeable name.
+    Document,
+}
+
+/// An object with named properties, and indexed ones for some kinds.
+#[derive(Trace, Finalize)]
+struct Bag {
+    #[unsafe_ignore_trace]
+    kind: Kind,
+    #[unsafe_ignore_trace]
+    indexed: Vec<i32>,
+    #[unsafe_ignore_trace]
+    named: Vec<(String, i32)>,
+}
+
+static DATASET: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .named(bag_get, bag_names)
+    .named_setter(bag_set)
+    .named_deleter(bag_delete)
+    .legacy_override_builtins();
+
+static STORAGE: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .named(bag_get, bag_names)
+    .named_setter(bag_set)
+    .named_deleter(bag_delete);
+
+static FORM: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .indexed(bag_item, bag_length)
+    .named(bag_get, bag_names)
+    .legacy_override_builtins()
+    .legacy_unenumerable_named_properties()
+    .unforgeable_names(&["location"]);
+
+static COLLECTION: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .indexed(bag_item, bag_length)
+    .named(bag_get, bag_names)
+    .legacy_unenumerable_named_properties();
+
+static OPTIONS: LegacyPlatformObjectType = COLLECTION.indexed_setter(bag_set_item);
+
+static CONTROLS: LegacyPlatformObjectType = COLLECTION.named(bag_get_prefixed, bag_names);
+
+static DOCUMENT: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .named(bag_get, bag_names)
+    .legacy_override_builtins()
+    .unforgeable_names(&["location"]);
+
+impl JsData for Bag {
+    fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType> {
+        Some(match self.kind {
+            Kind::Dataset => &DATASET,
+            Kind::Storage => &STORAGE,
+            Kind::Form => &FORM,
+            Kind::Collection => &COLLECTION,
+            Kind::Options => &OPTIONS,
+            Kind::Controls => &CONTROLS,
+            Kind::Document => &DOCUMENT,
+        })
+    }
+}
+
+fn bag(this: &JsObject) -> crate::object::Ref<'_, Bag> {
+    this.downcast_ref::<Bag>().expect("a `Bag` object")
+}
+
+fn bag_get(this: &JsObject, name: &crate::JsString, _: &mut Context) -> JsResult<Option<JsValue>> {
+    NAMED_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let name = name.to_std_string_escaped();
+    Ok(bag(this)
+        .named
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|&(_, value)| JsValue::from(value)))
+}
+
+/// The named getter of [`Kind::Controls`]: values are one more than the stored number.
+fn bag_get_prefixed(
+    this: &JsObject,
+    name: &crate::JsString,
+    context: &mut Context,
+) -> JsResult<Option<JsValue>> {
+    Ok(bag_get(this, name, context)?.map(|value| JsValue::from(value.as_i32().unwrap_or(0) + 1)))
+}
+
+fn bag_names(this: &JsObject, _: &mut Context) -> JsResult<Vec<crate::JsString>> {
+    Ok(bag(this)
+        .named
+        .iter()
+        .map(|(name, _)| crate::JsString::from(name.as_str()))
+        .collect())
+}
+
+fn bag_set(
+    this: &JsObject,
+    name: &crate::JsString,
+    value: &JsValue,
+    context: &mut Context,
+) -> JsResult<()> {
+    let number = value.to_i32(context)?;
+    let name = name.to_std_string_escaped();
+    let mut bag = this.downcast_mut::<Bag>().expect("a `Bag` object");
+    match bag
+        .named
+        .iter_mut()
+        .find(|(candidate, _)| *candidate == name)
+    {
+        Some(entry) => entry.1 = number,
+        None => bag.named.push((name, number)),
+    }
+    Ok(())
+}
+
+fn bag_delete(this: &JsObject, name: &crate::JsString, _: &mut Context) -> JsResult<bool> {
+    let name = name.to_std_string_escaped();
+    if name.starts_with("locked") {
+        return Ok(false);
+    }
+    this.downcast_mut::<Bag>()
+        .expect("a `Bag` object")
+        .named
+        .retain(|(candidate, _)| *candidate != name);
+    Ok(true)
+}
+
+fn bag_item(this: &JsObject, index: u32, _: &mut Context) -> JsResult<Option<JsValue>> {
+    Ok(bag(this)
+        .indexed
+        .get(index as usize)
+        .map(|&value| JsValue::from(value)))
+}
+
+fn bag_length(this: &JsObject, _: &mut Context) -> JsResult<u32> {
+    Ok(bag(this).indexed.len() as u32)
+}
+
+fn bag_set_item(
+    this: &JsObject,
+    index: u32,
+    value: &JsValue,
+    context: &mut Context,
+) -> JsResult<()> {
+    let number = value.to_i32(context)?;
+    let mut bag = this.downcast_mut::<Bag>().expect("a `Bag` object");
+    let index = index as usize;
+    if bag.indexed.len() <= index {
+        bag.indexed.resize(index + 1, 0);
+    }
+    bag.indexed[index] = number;
+    Ok(())
+}
+
+/// Natives that make bags and change them the way the embedder does, with no script write.
+fn install_bags(context: &mut Context) {
+    let make = NativeFunction::from_fn_ptr(|_, args, context| {
+        let kind = match args[0].to_string(context)?.to_std_string_escaped().as_str() {
+            "dataset" => Kind::Dataset,
+            "storage" => Kind::Storage,
+            "form" => Kind::Form,
+            "collection" => Kind::Collection,
+            "options" => Kind::Options,
+            "controls" => Kind::Controls,
+            "document" => Kind::Document,
+            other => panic!("unknown kind {other}"),
+        };
+        let prototype = args[1].as_object().expect("a prototype");
+        let indexed = numbers(&args[2], context)?;
+        let bag = Bag {
+            kind,
+            indexed,
+            named: Vec::new(),
+        };
+        Ok(JsObject::new(context.root_shape(), prototype, bag)
+            .upcast()
+            .into())
+    });
+    let put = NativeFunction::from_fn_ptr(|_, args, context| {
+        let object = args[0].as_object().expect("a bag");
+        let name = args[1].to_string(context)?.to_std_string_escaped();
+        let value = args[2].to_i32(context)?;
+        let mut bag = object.downcast_mut::<Bag>().expect("a `Bag`");
+        match bag
+            .named
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == name)
+        {
+            Some(entry) => entry.1 = value,
+            None => bag.named.push((name, value)),
+        }
+        Ok(JsValue::undefined())
+    });
+    let drop_name = NativeFunction::from_fn_ptr(|_, args, context| {
+        let object = args[0].as_object().expect("a bag");
+        let name = args[1].to_string(context)?.to_std_string_escaped();
+        object
+            .downcast_mut::<Bag>()
+            .expect("a `Bag`")
+            .named
+            .retain(|(candidate, _)| *candidate != name);
+        Ok(JsValue::undefined())
+    });
+    let named_calls = NativeFunction::from_fn_ptr(|_, _, _| Ok(NAMED_CALLS.with(Cell::get).into()));
+    for (name, length, function) in [
+        ("__bag", 3, make),
+        ("__put", 3, put),
+        ("__drop", 2, drop_name),
+        ("__namedCalls", 0, named_calls),
+    ] {
+        context
+            .register_global_callable(crate::JsString::from(name), length, function)
+            .unwrap();
+    }
+    context
+        .eval(Source::from_bytes(
+            r#"
+            var bproto = {};
+            Object.defineProperty(bproto, 'title', { get() { return 'proto title'; }, configurable: true });
+            bproto.action = 'proto action';
+            bproto.method = function () { return 'proto method'; };
+            function makeBag(kind) { return __bag(kind, bproto, Array.prototype.slice.call(arguments, 1)); }
+            "#,
+        ))
+        .unwrap();
+}
+
+#[test]
+fn names_that_appear_and_disappear_at_a_warm_site_with_override_builtins() {
+    check(
+        r#"
+        var out = [];
+        function threw(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+        var ds = makeBag('dataset');
+        function readFoo(d) { return d.foo; }
+        function readAction(d) { return d.action; }
+        function readTitle(d) { return d.title; }
+        function callMethod(d) { return d.method(); }
+        for (var i = 0; i < 300; i++) { readFoo(ds); readAction(ds); readTitle(ds); callMethod(ds); }
+        out.push(row(readFoo(ds), readAction(ds), readTitle(ds), callMethod(ds)));
+        __put(ds, 'foo', 1); __put(ds, 'action', 9); __put(ds, 'title', 7); __put(ds, 'method', 5);
+        out.push(row(readFoo(ds), readAction(ds), readTitle(ds), threw(() => callMethod(ds))));
+        for (var n of ['foo', 'action', 'title', 'method']) __drop(ds, n);
+        out.push(row(readFoo(ds), readAction(ds), readTitle(ds), callMethod(ds)));
+        // An own property is visible before a name of the same text, and the name shows after it goes.
+        // A type with a named setter cannot get such an own property, but a document can.
+        var doc = makeBag('document');
+        for (var i = 0; i < 300; i++) readAction(doc);
+        Object.defineProperty(doc, 'action', { value: 'own', configurable: true });
+        __put(doc, 'action', 9);
+        var before = readAction(doc);
+        out.push(row(before, delete doc.action, readAction(doc)));
+        out.join(';');
+        "#,
+        "undefined,proto action,proto title,proto method;1,9,7,TypeError;undefined,proto action,proto title,proto method;own,true,9",
+    );
+}
+
+#[test]
+fn names_that_appear_and_disappear_at_a_warm_site_without_override_builtins() {
+    check(
+        r#"
+        var out = [];
+        var st = makeBag('storage');
+        function readZ(s) { return s.zzz; }
+        function readAction(s) { return s.action; }
+        function callMethod(s) { return s.method(); }
+        for (var i = 0; i < 300; i++) { readZ(st); readAction(st); callMethod(st); }
+        out.push(row(readZ(st), readAction(st), callMethod(st)));
+        __put(st, 'zzz', 1); __put(st, 'action', 2); __put(st, 'method', 3);
+        // The prototype chain wins over a name, so `action` and `method` still come from it.
+        out.push(row(readZ(st), readAction(st), callMethod(st)));
+        bproto.zzz = 'P';
+        out.push(readZ(st));
+        delete bproto.zzz;
+        out.push(readZ(st));
+        __drop(st, 'zzz');
+        out.push($(readZ(st)));
+        // A child object has the same lookups through the prototype.
+        var child = Object.create(st);
+        __put(st, 'zzz', 4);
+        out.push(row(readZ(child), readAction(child)));
+        out.join(';');
+        "#,
+        "undefined,proto action,proto method;1,proto action,proto method;P;1;undefined;4,proto action",
+    );
+}
+
+#[test]
+fn descriptors_of_named_properties_follow_the_declaration() {
+    check(
+        r#"
+        var out = [];
+        function desc(o, k) {
+            var d = Object.getOwnPropertyDescriptor(o, k);
+            return d ? row(d.value, d.writable, d.enumerable, d.configurable) : 'none';
+        }
+        for (var kind of ['dataset', 'storage', 'form', 'collection', 'document']) {
+            var o = makeBag(kind);
+            __put(o, 'n', 2);
+            out.push(kind + ':' + desc(o, 'n') + '/' + desc(o, 'missing'));
+        }
+        out.join(';');
+        "#,
+        "dataset:2,true,true,true/none;storage:2,true,true,true/none;form:2,false,false,true/none;collection:2,false,false,true/none;document:2,false,true,true/none",
+    );
+}
+
+#[test]
+fn defining_and_setting_named_properties() {
+    check(
+        r#"
+        var out = [];
+        var ds = makeBag('dataset');
+        out.push(row(Reflect.defineProperty(ds, 'b', { value: 5 }),
+                     Reflect.defineProperty(ds, 'b', { get() {} }),
+                     Reflect.defineProperty(ds, 'c', {}),
+                     ds.b, ds.hasOwnProperty('b')));
+        ds.d = '12';
+        ds['e'] = 3.9;
+        out.push(row(ds.d, ds.e, Object.keys(ds).join('|')));
+        out.push(row(Reflect.set(ds, 'f', 1), Reflect.set(ds, 'f', 2, {}), ds.f));
+        // A document has a named getter only: a supported name cannot be defined, any other can.
+        var doc = makeBag('document');
+        __put(doc, 'n', 2);
+        out.push(row(Reflect.defineProperty(doc, 'n', { value: 5 }),
+                     Reflect.defineProperty(doc, 'fresh', { value: 1 }),
+                     doc.n, doc.fresh, Reflect.set(doc, 'n', 7), doc.n));
+        // The unforgeable name never answers for a named property.
+        __put(doc, 'location', 3);
+        var named = doc.location;
+        out.push(row(named, Reflect.defineProperty(doc, 'location', { value: 'L', configurable: true }), doc.location));
+        // A collection: no setter, so a supported name is read-only and other names are ordinary.
+        var col = makeBag('collection');
+        __put(col, 'n', 2);
+        out.push(row(Reflect.defineProperty(col, 'n', { value: 1 }), Reflect.set(col, 'n', 5), col.n,
+                     Reflect.set(col, 'fresh', 5), col.fresh));
+        out.join(';');
+        "#,
+        "true,false,false,5,true;12,3,b|d|e;true,true,1;false,true,2,1,false,2;3,true,L;false,false,2,true,5",
+    );
+}
+
+#[test]
+fn deleting_named_properties() {
+    check(
+        r#"
+        var out = [];
+        var ds = makeBag('dataset');
+        __put(ds, 'a', 1); __put(ds, 'locked1', 2);
+        out.push(row(delete ds.a, ds.a, Reflect.deleteProperty(ds, 'locked1'), ds.locked1, delete ds.nothing));
+        var col = makeBag('collection', 1);
+        __put(col, 'n', 2);
+        col.exp = 1;
+        out.push(row(Reflect.deleteProperty(col, 'n'), col.n, delete col.exp, col.exp, delete col[0], delete col[5]));
+        // An own property of the same name goes first.
+        var doc = makeBag('document');
+        doc.myown = 1;
+        __put(doc, 'myown', 5);
+        out.push(row(doc.myown, delete doc.myown, doc.myown));
+        var ds2 = makeBag('dataset');
+        __put(ds2, '7', 1);
+        out.push(row(ds2[7], ds2['7'], 7 in ds2, Object.keys(ds2).join('|'), delete ds2[7], ds2[7]));
+        ds2[3] = 4;
+        out.push(row(ds2[3], '3' in ds2));
+        out.join(';');
+        "#,
+        "true,undefined,false,2,true;false,2,true,undefined,false,true;1,true,5;1,1,true,7,true,undefined;4,true",
+    );
+}
+
+#[test]
+fn own_keys_list_indices_names_strings_and_symbols() {
+    check(
+        r#"
+        var out = [];
+        var sym = Symbol('s');
+        var col = makeBag('collection', 5, 6);
+        __put(col, 'n', 1); __put(col, 'action', 2); __put(col, 'm', 3); __put(col, '7', 4);
+        col.e = 1; col[sym] = 1;
+        out.push(Reflect.ownKeys(col).map($).join(','));
+        out.push(Object.keys(col).join(','));
+        out.push(Object.getOwnPropertyNames(col).join(','));
+        out.push(row(col[7], '7' in col, col.hasOwnProperty('7'), col.action, col.hasOwnProperty('action')));
+        out.push(JSON.stringify(col));
+        var seen = [];
+        for (var k in col) seen.push(k);
+        out.push(seen.join(','));
+        var ds = makeBag('dataset');
+        __put(ds, 'x', 1); __put(ds, 'action', 2);
+        ds.own = 1;
+        out.push(Reflect.ownKeys(ds).join(','));
+        out.join(';');
+        "#,
+        "0,1,n,m,e,Symbol(s);0,1,e;0,1,n,m,e;undefined,false,false,proto action,false;{\"0\":5,\"1\":6,\"e\":1};0,1,e,action,method;x,action,own",
+    );
+}
+
+#[test]
+fn a_prototype_that_is_a_proxy_sees_the_visibility_lookups() {
+    check(
+        r#"
+        var log = [];
+        var traced = new Proxy(bproto, {
+            getOwnPropertyDescriptor(t, k) { log.push('gopd ' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+            getPrototypeOf(t) { log.push('gpo'); return Reflect.getPrototypeOf(t); },
+        });
+        var st = makeBag('storage');
+        Object.setPrototypeOf(st, traced);
+        __put(st, 'q', 1);
+        log.length = 0;
+        var value = st.q;
+        row(value, log.join('/'));
+        "#,
+        "1,gopd q/gpo",
+    );
+}
+
+#[test]
+fn a_child_sets_and_reads_through_a_bag_prototype() {
+    check(
+        r#"
+        var ds = makeBag('dataset');
+        __put(ds, 'foo', 1);
+        var child = Object.create(ds);
+        var out = [row(child.foo, child.hasOwnProperty('foo'))];
+        child.foo = 5;
+        out.push(row(child.foo, child.hasOwnProperty('foo'), ds.foo));
+        out.join(';');
+        "#,
+        "1,false;5,true,1",
+    );
+}
+
+#[test]
+fn a_setter_that_converts_with_script_can_change_the_object() {
+    check(
+        r#"
+        var ds = makeBag('dataset');
+        ds.x = { valueOf() { __put(ds, 'y', 2); __drop(ds, 'x'); Object.setPrototypeOf(ds, null); return 9; } };
+        row(ds.x, ds.y, ds.title, ds.action);
+        "#,
+        "9,2,undefined,undefined",
+    );
+}
+
+#[test]
+fn symbols_and_string_keys_of_indexed_types_do_not_call_the_named_getter() {
+    check(
+        r#"
+        var ds = makeBag('dataset');
+        var list = makeList(1);
+        var before = __namedCalls();
+        var sym = Symbol('s');
+        ds[sym] = 1;
+        var read = ds[sym];
+        var has = sym in ds;
+        var del = delete ds[sym];
+        list.name = 1;
+        row(read, has, del, __namedCalls() - before);
+        "#,
+        "1,true,true,0",
+    );
+}
+
+#[test]
+fn the_declared_reads_decide_what_the_caches_may_serve() {
+    use std::cell::Cell;
+    for (mode, mut context) in contexts() {
+        let run = |context: &mut Context, source: &str| {
+            context
+                .eval(Source::from_bytes(source))
+                .unwrap_or_else(|error| panic!("{mode}: {error}"))
+        };
+        run(
+            &mut context,
+            r#"
+            var st = makeBag('storage');
+            var ds = makeBag('dataset');
+            function inheritedStorage(s) { return s.action; }
+            function inheritedDataset(d) { return d.action; }
+            for (var i = 0; i < 30; i++) { inheritedStorage(st); inheritedDataset(ds); }
+            "#,
+        );
+        // Without `[LegacyOverrideBuiltIns]` the prototype chain wins over names, so the cache may
+        // answer. With it, a name could hide the property, so every read asks the embedder.
+        let calls = NAMED_CALLS.with(Cell::get);
+        run(
+            &mut context,
+            "for (var i = 0; i < 100; i++) inheritedStorage(st);",
+        );
+        assert_eq!(NAMED_CALLS.with(Cell::get), calls, "{mode}: Storage");
+        run(
+            &mut context,
+            "for (var i = 0; i < 100; i++) inheritedDataset(ds);",
+        );
+        assert_eq!(NAMED_CALLS.with(Cell::get), calls + 100, "{mode}: dataset");
+    }
 }
