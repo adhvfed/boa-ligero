@@ -765,6 +765,19 @@ impl NanBoxedValue {
         }
     }
 
+    /// Returns the string of the value without taking a reference. The caller must not drop
+    /// the result, and it must not outlive the value.
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_string_borrowed(&self) -> Option<ManuallyDrop<JsString>> {
+        if self.is_string() {
+            // SAFETY: the tag says that the address holds a valid, non-null JsString.
+            Some(unsafe { self.as_string_unchecked() })
+        } else {
+            None
+        }
+    }
+
     /// Returns the value as a [`JsString`] without checking the inner tag.
     ///
     /// # Safety

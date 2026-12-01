@@ -178,6 +178,24 @@ impl std::ops::Deref for JsObjectBorrow<'_> {
     }
 }
 
+/// A string that a [`JsValue`] holds. It takes no reference of its own. Its lifetime is tied to
+/// the value, which keeps the string alive.
+#[derive(Debug)]
+pub(crate) struct JsStringBorrow<'a> {
+    inner: std::mem::ManuallyDrop<JsString>,
+    _phantom: std::marker::PhantomData<&'a JsValue>,
+}
+
+impl std::ops::Deref for JsStringBorrow<'_> {
+    type Target = JsString;
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn deref(&self) -> &JsString {
+        &self.inner
+    }
+}
+
 impl JsValue {
     /// Create a new [`JsValue`] from an inner value.
     #[inline]
@@ -432,6 +450,16 @@ impl JsValue {
         let inner = unsafe { self.0.as_object_unchecked() };
         Some(JsObjectBorrow {
             inner,
+            _phantom: std::marker::PhantomData,
+        })
+    }
+
+    /// Returns the string of the value, without taking a reference to it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_string_borrowed(&self) -> Option<JsStringBorrow<'_>> {
+        Some(JsStringBorrow {
+            inner: self.0.as_string_borrowed()?,
             _phantom: std::marker::PhantomData,
         })
     }
