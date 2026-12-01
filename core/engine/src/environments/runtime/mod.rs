@@ -242,15 +242,22 @@ impl EnvironmentStack {
     }
 
     /// Push a function environment on the environments stack.
+    ///
+    /// With `declares_variables`, the environment starts out poisoned, and so do
+    /// all environments pushed above it. A sloppy direct `eval` in the function
+    /// can add variables to this environment at any time, and a closure that is
+    /// created before the `eval` must still find them.
     pub(crate) fn push_function(
         &mut self,
         scope: Scope,
         function_slots: FunctionSlots,
+        declares_variables: bool,
         global: &Gc<DeclarativeEnvironment>,
     ) {
         let num_bindings = scope.num_bindings_non_local();
 
         let (poisoned, with) = self.compute_poisoned_with(global);
+        let poisoned = poisoned || declares_variables;
 
         self.push_env(Environment::Declarative(Gc::new(
             DeclarativeEnvironment::new(
@@ -516,8 +523,13 @@ impl Context {
             match self.environment_expect(index) {
                 Environment::Declarative(env) => {
                     if env.poisoned() || deleted_binding {
+                        // The compile time scope is shared by every call of the
+                        // function, and the `eval` of another call can add to it.
+                        // This call has the variable only if its environment
+                        // holds a slot for it.
                         if let Some(env) = env.kind().as_function()
                             && let Some(b) = env.compile().get_binding(locator.name())
+                            && env.has_slot(b.binding_index())
                         {
                             if env.is_deleted_binding(b.binding_index()) {
                                 continue;

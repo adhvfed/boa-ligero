@@ -1186,12 +1186,15 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
             ThisBindingStatus::Initialized(this)
         };
 
-        let scope = context.vm.frame().code_block().constant_scope(last_env);
+        let code_block = context.vm.frame().code_block();
+        let scope = code_block.constant_scope(last_env);
+        let declares_variables = code_block.has_sloppy_direct_eval();
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
         frame.environments.push_function(
             scope,
             FunctionSlots::new(this, function_object.clone(), None),
+            declares_variables,
             global,
         );
     }
@@ -1383,7 +1386,9 @@ fn function_construct(
     }
 
     if has_function_scope {
-        let scope = context.vm.frame().code_block().constant_scope(last_env);
+        let code_block = context.vm.frame().code_block();
+        let scope = code_block.constant_scope(last_env);
+        let declares_variables = code_block.has_sloppy_direct_eval();
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
         frame.environments.push_function(
@@ -1400,6 +1405,7 @@ fn function_construct(
                         .clone(),
                 ),
             ),
+            declares_variables,
             global,
         );
     }

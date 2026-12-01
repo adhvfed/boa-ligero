@@ -81,6 +81,11 @@ impl FunctionEnvironment {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
+    /// Whether the environment has a slot for the binding at `index`.
+    pub(crate) fn has_slot(&self, index: u32) -> bool {
+        (index as usize) < self.bindings.borrow().len()
+    }
+
     pub(crate) fn extend_from_compile(&self) {
         let compile_bindings_len = self.scope.num_bindings() as usize;
         let mut bindings = self.bindings.borrow_mut();

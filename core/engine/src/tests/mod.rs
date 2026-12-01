@@ -7,6 +7,7 @@ mod async_generator;
 mod class;
 mod control_flow;
 mod env;
+pub(crate) mod eval_scopes;
 mod function;
 mod generators;
 mod iterators;
