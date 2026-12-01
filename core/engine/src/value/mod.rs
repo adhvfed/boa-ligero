@@ -252,6 +252,32 @@ impl JsValue {
         self.0.as_variant()
     }
 
+    #[inline(always)]
+    pub(crate) fn chain_class(&self) -> u8 {
+        self.0.chain_class()
+    }
+
+    /// # Safety
+    /// The value must hold an object.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_clone_object(&self) -> Self {
+        // SAFETY: the caller checked the class.
+        Self(unsafe { self.0.chain_clone_object() })
+    }
+
+    #[inline(always)]
+    pub(crate) fn chain_copy_plain(&self) -> Self {
+        Self(self.0.chain_copy_plain())
+    }
+
+    /// # Safety
+    /// The value must hold an object and must be overwritten right after.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_release_object(&self) {
+        // SAFETY: the caller checked the class.
+        unsafe { self.0.chain_release_object() }
+    }
+
     /// Replaces a value, releasing any heap reference held by the old value.
     #[inline]
     pub(crate) fn overwrite(&mut self, value: Self) {

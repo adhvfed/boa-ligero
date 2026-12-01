@@ -1655,6 +1655,20 @@ impl Context {
         Ok(())
     }
 
+    /// THROWAWAY: gives back instructions that were charged and did not run.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn refund_fused_instructions(&mut self, count: u32) {
+        if let Some(remaining) = &mut self.instruction_budget_remaining {
+            *remaining += count as usize;
+        }
+        if self.execution_deadline.is_some() {
+            self.execution_deadline_check_countdown = self
+                .execution_deadline_check_countdown
+                .saturating_add(count.min(255) as u8);
+        }
+    }
+
     /// Charge a statically proven bytecode range in one operation.
     #[inline]
     pub(crate) fn consume_instruction_budget_batch(
@@ -2098,7 +2112,28 @@ impl Context {
                 // SAFETY: The current frame owns the bytecode. A successful budget
                 // check leaves that frame in place, and handlers decode before running
                 // any operation that can change frames.
-                if unsafe { opcode.dispatch_interpreter(self, pc, operands, &mut completion) } {
+                let done = unsafe {
+                    if opcode::chain::MODE == 2
+                        && let Some(chain) = opcode::chain::CHAIN_ENTRY[byte as usize]
+                    {
+                        let steps = if self.requires_execution_checkpoints() {
+                            let allowed = u32::from(self.fused_instruction_allowance())
+                                .min(opcode::chain::CHAIN_LIMIT);
+                            self.charge_fused_instructions(allowed as u8);
+                            allowed
+                        } else {
+                            opcode::chain::CHAIN_LIMIT
+                        };
+                        let frame = self.vm.current_frame_ptr.as_ptr();
+                        let regs = self.vm.stack.stack.as_mut_ptr().add((*frame).rp as usize);
+                        let ip = operands.as_ptr().cast::<u8>().cast_const();
+                        let base = ip.sub(pc as usize + 1);
+                        chain(self, frame, ip, regs, base, steps, &mut completion)
+                    } else {
+                        opcode.dispatch_interpreter(self, pc, operands, &mut completion)
+                    }
+                };
+                if done {
                     return ControlFlow::Break(
                         completion.expect("a completed opcode must provide its record"),
                     );

@@ -865,6 +865,54 @@ impl NanBoxedValue {
     }
 }
 
+/// THROWAWAY helpers for the chained handlers. They never run a destructor and they do not
+/// call any function that is not inlined.
+impl NanBoxedValue {
+    /// 0: no heap reference. 1: an object. 2: another heap reference.
+    #[inline(always)]
+    pub(crate) fn chain_class(&self) -> u8 {
+        let value = self.value();
+        if value & bits::MASK_OBJECT != bits::MASK_OBJECT {
+            0
+        } else if value & bits::POINTER_SUBTYPE == bits::OBJECT_SUBTYPE {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// # Safety
+    /// The value must hold an object.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_clone_object(&self) -> Self {
+        // SAFETY: the caller checked the class.
+        unsafe {
+            mem::forget((*self.as_object_unchecked()).clone());
+        }
+        Self { ptr: self.ptr }
+    }
+
+    /// Copies a value that has no heap reference.
+    #[inline(always)]
+    pub(crate) fn chain_copy_plain(&self) -> Self {
+        Self { ptr: self.ptr }
+    }
+
+    /// Gives up the reference of an object. Nothing is freed here: only the collector frees.
+    /// Skips the check that tells a sweep apart, which is sound because no sweep runs while a
+    /// handler overwrites a register.
+    ///
+    /// # Safety
+    /// The value must hold an object and must be overwritten right after.
+    #[inline(always)]
+    pub(crate) unsafe fn chain_release_object(&self) {
+        // SAFETY: the caller checked the class.
+        unsafe {
+            Finalize::finalize(&*self.as_object_unchecked());
+        }
+    }
+}
+
 impl Drop for NanBoxedValue {
     #[inline(always)]
     fn drop(&mut self) {

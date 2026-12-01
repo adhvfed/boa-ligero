@@ -478,6 +478,18 @@ impl InlineCache {
         })
     }
 
+    /// THROWAWAY: the storage index of an own property cached for this shape.
+    #[inline(always)]
+    pub(crate) fn chain_own_index(&self, shape: &Shape) -> Option<usize> {
+        self.with_entry(shape, |entry| {
+            if entry.prototype_shape.is_none() {
+                Some(entry.slot.index as usize)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Like [`Self::read_data`], and it also serves a property that the
     /// second prototype owns. Opcode handlers with an own-slot fast path
     /// call `read_data`, which stays small.
