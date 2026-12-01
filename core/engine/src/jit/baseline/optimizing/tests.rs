@@ -1028,3 +1028,28 @@ mod captured_bindings {
         differential(SOURCE, "ReferenceError,7;600");
     }
 }
+
+#[test]
+fn a_loop_longer_than_the_root_areas_stays_in_optimized_code() {
+    const SOURCE: &str = r#"
+        function build() {
+            const box = { n: 1 };
+            const other = { m: 2 };
+            function spin(count) {
+                let sum = 0;
+                for (let i = 0; i < count; ++i) { sum += box.n + other.m; box.n = i & 7; }
+                return sum;
+            }
+            return spin;
+        }
+        const spin = build();
+        let total = 0;
+        for (let round = 0; round < 40; ++round) total += spin(600);
+        String(total);
+    "#;
+    // Each iteration borrows two objects. Without reclaiming at the loop
+    // latch, the first call would fill the area and leave.
+    let stats = differential(SOURCE, "131994");
+    assert!(stats.entries >= 30, "{stats:?}");
+    assert_eq!(stats.exits, 0, "{stats:?}");
+}
