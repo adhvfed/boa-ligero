@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use super::NativeFunctionPointer;
 use crate::{
     Context, JsValue,
-    builtins::{math::Math, string::String as JsStringBuiltin},
+    builtins::{Array, Map, OrdinaryObject, Set, math::Math, string::String as JsStringBuiltin},
 };
 
 /// The shortcut of a built-in. It receives the `this` value and the arguments of the call.
@@ -29,6 +29,10 @@ pub(super) fn leaf_for(function: NativeFunctionPointer) -> Option<LeafFunction> 
         };
         Math::register_leaves(&mut register);
         JsStringBuiltin::register_leaves(&mut register);
+        Array::register_leaves(&mut register);
+        Map::register_leaves(&mut register);
+        Set::register_leaves(&mut register);
+        OrdinaryObject::register_leaves(&mut register);
         table.sort_by_key(|(address, _)| *address);
         table.dedup_by_key(|(address, _)| *address);
         table.into_boxed_slice()
