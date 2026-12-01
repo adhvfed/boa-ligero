@@ -119,6 +119,32 @@ impl Loops {
         sites.into_boxed_slice()
     }
 
+    /// Whether a kernel can run every loop of a function. A kernel keeps
+    /// numbers unboxed across a whole loop. The call-based optimizing tier
+    /// reads each array element through a helper, so it runs such a loop
+    /// ten times slower.
+    pub(in crate::jit::baseline) fn covers_every_loop(
+        code: &CodeBlock,
+        operations: &[Operation],
+    ) -> bool {
+        if code.register_count as usize > MAX_REGISTERS {
+            return false;
+        }
+        let mut ranges = FxHashMap::<u32, usize>::default();
+        for (index, operation) in operations.iter().enumerate() {
+            for &target in operation.targets.iter().filter(|pc| **pc <= operation.pc) {
+                ranges.insert(target, index);
+            }
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+        let live = Liveness::new(code, operations);
+        ranges
+            .into_iter()
+            .all(|(header, last)| Site::new(operations, &live, header, last, 0).is_some())
+    }
+
     /// Keep sites at the addresses embedded in their function's code.
     pub(in crate::jit::baseline) fn retain(&mut self, sites: Box<[Site]>) {
         self.sites.push(sites);

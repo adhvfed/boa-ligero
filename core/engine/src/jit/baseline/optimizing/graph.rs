@@ -273,7 +273,9 @@ impl Plan {
         }
 
         let baseline = super::super::Plan::new(code).ok()?;
-        if baseline.operations.len() > MAX_BYTECODES {
+        if baseline.operations.len() > MAX_BYTECODES
+            || super::loops::Loops::covers_every_loop(code, &baseline.operations)
+        {
             return None;
         }
         let mut pending = vec![(0, 0)];
