@@ -406,6 +406,26 @@ impl JsObject {
         Ref::map(obj, |r| r.data())
     }
 
+    /// Reads the object's inner data as `T` without recording a borrow and without
+    /// checking the runtime type tag. Returns `None` if the object is mutably borrowed.
+    ///
+    /// # Safety
+    ///
+    /// The object's inner data must be an instance of `T`. Nothing may borrow the
+    /// object mutably while the reference is in use, so the code that uses it must not run
+    /// JavaScript or any other code that can reach the object.
+    #[must_use]
+    #[inline]
+    pub(crate) unsafe fn downcast_ref_unguarded<T: NativeObject>(&self) -> Option<&T> {
+        debug_assert!(self.is::<T>());
+        // SAFETY: The caller keeps the object from being borrowed mutably.
+        let object = unsafe { self.inner.object.try_borrow_unguarded() }.ok()?;
+        // SAFETY: The caller asserts that the inner data is of type `T`, so the object has
+        // the layout of `Object<T>`.
+        let object = unsafe { &*std::ptr::from_ref(object).cast::<Object<T>>() };
+        Some(object.data())
+    }
+
     /// Downcasts a mutable reference to the object,
     /// if the object is type native object type `T`.
     ///

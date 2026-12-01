@@ -181,6 +181,27 @@ impl<T: ?Sized> GcRefCell<T> {
         }
     }
 
+    /// Reads the wrapped value without recording a borrow, returning an error if the value is
+    /// currently mutably borrowed.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may borrow the value mutably while the returned reference is in use. That
+    /// holds if the code that uses the reference runs no code that can reach the value
+    /// mutably.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `Err` if the value is currently mutably borrowed.
+    #[inline]
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&T, BorrowError> {
+        if self.borrow.get().borrowed() == BorrowState::Writing {
+            return Err(BorrowError);
+        }
+        // SAFETY: No mutable borrow exists now, and the caller keeps it that way.
+        Ok(unsafe { &*self.cell.get() })
+    }
+
     /// Mutably borrows the wrapped value, returning an error if the value is currently borrowed.
     ///
     /// The borrow lasts until the returned `GcCellRefMut` exits scope.
