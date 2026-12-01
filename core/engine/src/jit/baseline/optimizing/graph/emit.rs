@@ -102,7 +102,9 @@ pub(in super::super) fn compile(
         activation,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
-        reclaims_roots,
+        // A loop that runs longer than the root areas have room for would
+        // otherwise leave optimized code in its first call.
+        reclaims_roots: true,
     };
     let inputs = emitter.inputs(
         input_ptr,
