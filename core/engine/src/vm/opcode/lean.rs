@@ -34,8 +34,6 @@ use super::{
     interpret_this, interpret_to_int32, interpret_unsigned_shift_right,
     register_blocks::WARMUP_ITERATIONS,
 };
-#[cfg(feature = "annex-b")]
-use crate::builtins::is_html_dda::IsHTMLDDA;
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::ThisMode,
@@ -353,7 +351,7 @@ fn is_html_dda(object: &JsValue) -> bool {
     {
         object
             .as_object_borrowed()
-            .is_some_and(|object| JsObject::is::<IsHTMLDDA>(&object))
+            .is_some_and(|object| object.is_html_dda())
     }
     #[cfg(not(feature = "annex-b"))]
     {
