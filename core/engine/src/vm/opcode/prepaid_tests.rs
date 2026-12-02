@@ -144,3 +144,24 @@ fn an_error_thrown_in_nested_code_leaves_the_budget_as_single_dispatch_does() {
     "#;
     assert_matches_and_pays_in_advance(setup, "fails(3)");
 }
+
+#[test]
+fn a_batch_charge_with_prepaid_instructions_pending_stops_at_every_budget() {
+    // `JSON.parse` charges the values that it has read in batches of 128
+    // (`consume_instruction_budget_batch`), with instructions of the loop
+    // prepaid at the call. The sweep covers every budget around the points
+    // where a batch no longer fits.
+    let setup = r#"
+        globalThis.text = JSON.stringify(Array.from({ length: 300 }, (_, i) => i * 3));
+        globalThis.parseAll = function (n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                total += i * 2;
+                total += JSON.parse(text).length;
+                total += remaining() * 0;
+            }
+            return total;
+        };
+    "#;
+    assert_matches_and_pays_in_advance(setup, "parseAll(2)");
+}

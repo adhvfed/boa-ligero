@@ -362,7 +362,7 @@ unsafe fn evaluate_inner<const METERED: bool>(
     }
 }
 
-#[cfg(all(test, feature = "jit"))]
+#[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
@@ -400,6 +400,7 @@ mod tests {
 
         let eval_with = |budget: usize, canonical: bool, deadline_countdown: Option<u8>| {
             let mut context = Context::default();
+            #[cfg(feature = "jit")]
             context.disable_jit();
             crate::vm::clock_probe::set_canonical_dispatch(canonical);
             context.set_instruction_budget(budget);

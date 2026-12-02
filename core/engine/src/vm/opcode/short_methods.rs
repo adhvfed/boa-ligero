@@ -737,13 +737,11 @@ mod tests {
         assert!(context.vm.prepared_forward_calls > 5);
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn short_methods_stop_at_the_canonical_instruction_under_metering() {
         super::super::metering_tests::assert_fused_matches_canonical(METHODS, "drive(4)");
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn short_methods_that_miss_their_guards_keep_canonical_accounting() {
         super::super::metering_tests::assert_fused_matches_canonical(

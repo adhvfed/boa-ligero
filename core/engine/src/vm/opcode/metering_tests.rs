@@ -72,7 +72,11 @@ struct Limits {
 pub(super) fn register_deadline_hooks(context: &mut Context) {
     let hooks: [(_, fn(&mut Context)); 3] = [
         (js_string!("expireDeadline"), |context| {
-            context.replace_execution_deadline(Some(Instant::now() - Duration::from_secs(1)));
+            context.replace_execution_deadline(Some(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("the clock is a second old"),
+            ));
         }),
         (js_string!("extendDeadline"), |context| {
             context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
@@ -168,7 +172,9 @@ pub(super) fn eval_and_run_jobs(context: &mut Context, call: &str) -> JsResult<J
 /// first without limits so that every cached plan is installed.
 fn run(setup: &str, call: &str, limits: Limits, canonical: bool, warm: bool) -> Run {
     clock_probe::set_canonical_dispatch(false);
+    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
     let mut context = Context::default();
+    #[cfg(feature = "jit")]
     context.disable_jit();
     register_deadline_hooks(&mut context);
     context
@@ -177,7 +183,7 @@ fn run(setup: &str, call: &str, limits: Limits, canonical: bool, warm: bool) -> 
     if warm {
         for _ in 0..3 {
             // A hook in the script can end the warm-up call early.
-            let _ = eval_and_run_jobs(&mut context, call);
+            drop(eval_and_run_jobs(&mut context, call));
             context.replace_execution_deadline(None);
         }
     }
@@ -456,7 +462,9 @@ pub(super) fn run_until_the_deadline_passes(
 ) -> (usize, bool, usize) {
     const LARGE: usize = 10_000_000;
     clock_probe::set_canonical_dispatch(false);
+    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
     let mut context = Context::default();
+    #[cfg(feature = "jit")]
     context.disable_jit();
     register_deadline_hooks(&mut context);
     context
@@ -465,7 +473,7 @@ pub(super) fn run_until_the_deadline_passes(
     if warm {
         for _ in 0..3 {
             // A hook in the script can end the warm-up call early.
-            let _ = eval_and_run_jobs(&mut context, call);
+            drop(eval_and_run_jobs(&mut context, call));
             context.replace_execution_deadline(None);
         }
     }
@@ -484,4 +492,50 @@ pub(super) fn run_until_the_deadline_passes(
         stopped,
         reads.len(),
     )
+}
+
+/// What the interpreter did on a metered call.
+#[derive(Debug, Default)]
+pub(super) struct Activity {
+    /// The times the interpreter loop paid for dispatches in advance.
+    pub(super) refills: usize,
+    /// The calls that fused paths replaced: short methods, forwarded calls,
+    /// forwarded initializers and forwarded `apply` wrappers.
+    pub(super) fused_calls: u64,
+}
+
+/// Runs `call` three times, then once more with an instruction budget and a
+/// deadline, with or without single dispatch, and reports how many fused
+/// calls and payments in advance the last run made.
+pub(super) fn activity_of(setup: &str, call: &str, canonical: bool) -> Activity {
+    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+    let mut context = Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    clock_probe::set_canonical_dispatch(false);
+    context
+        .eval(Source::from_bytes(setup))
+        .expect("the setup script evaluates");
+    for _ in 0..3 {
+        eval_and_run_jobs(&mut context, call).expect("the warm-up call evaluates");
+    }
+    let counts = |context: &Context| {
+        let vm = &context.vm;
+        vm.short_method_calls
+            + vm.prepared_forward_calls
+            + vm.forwarded_initializer_calls
+            + vm.forwarded_apply_calls
+    };
+    let before = counts(&context);
+    clock_probe::set_canonical_dispatch(canonical);
+    context.set_instruction_budget(10_000_000);
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
+    clock_probe::start(None);
+    eval_and_run_jobs(&mut context, call).expect("the metered call evaluates");
+    let finished = clock_probe::finish();
+    clock_probe::set_canonical_dispatch(false);
+    Activity {
+        refills: finished.refills,
+        fused_calls: counts(&context) - before,
+    }
 }

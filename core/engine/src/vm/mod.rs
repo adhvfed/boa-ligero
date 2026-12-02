@@ -115,10 +115,10 @@ const _: () = assert!(MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS == 191);
 
 #[cfg(test)]
 #[cfg_attr(
-    any(not(feature = "jit"), feature = "trace"),
+    feature = "trace",
     allow(
         dead_code,
-        reason = "the tests of fused runs under metering need the jit feature and no trace feature"
+        reason = "the tests of fused runs under metering need a build without the trace feature"
     )
 )]
 pub(crate) mod clock_probe;

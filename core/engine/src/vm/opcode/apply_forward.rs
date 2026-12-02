@@ -588,7 +588,6 @@ mod tests {
         assert!(context.vm.forwarded_initializer_calls > 5);
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn apply_wrappers_stop_at_the_canonical_instruction_under_metering() {
         super::super::metering_tests::assert_fused_matches_canonical(WRAPPERS, "build(4)");

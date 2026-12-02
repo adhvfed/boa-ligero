@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use super::metering_tests::{
-    assert_every_budget_matches, assert_fused_matches_canonical, clock_reads_of, eval_and_run_jobs,
-    run_until_the_deadline_passes,
+    activity_of, assert_every_budget_matches, assert_fused_matches_canonical, clock_reads_of,
+    eval_and_run_jobs, run_until_the_deadline_passes,
 };
 use crate::{Context, Source, vm::MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS};
 
@@ -137,7 +137,9 @@ fn a_deadline_that_has_passed_stops_at_the_first_instruction() {
         let mut outcomes = Vec::new();
         for canonical in [true, false] {
             crate::vm::clock_probe::set_canonical_dispatch(false);
+            #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
             let mut context = Context::default();
+            #[cfg(feature = "jit")]
             context.disable_jit();
             context
                 .eval(Source::from_bytes(setup))
@@ -147,7 +149,11 @@ fn a_deadline_that_has_passed_stops_at_the_first_instruction() {
             }
             crate::vm::clock_probe::set_canonical_dispatch(canonical);
             context.set_instruction_budget(1_000_000);
-            context.replace_execution_deadline(Some(Instant::now() - Duration::from_secs(1)));
+            context.replace_execution_deadline(Some(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("the clock is a second old"),
+            ));
             let result = eval_and_run_jobs(&mut context, call);
             outcomes.push((
                 result.is_ok(),
@@ -225,6 +231,10 @@ impl Random {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test builds its programs with `str::replace`"
+)]
 fn random_program(seed: u64) -> (String, String) {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     for _ in 0..4 {
@@ -341,4 +351,17 @@ fn no_slow_step_runs_between_a_late_fused_run_and_the_next_clock_read() {
         }
     }
     assert!(late_runs > 0, "some fused run ends after a due read");
+}
+
+#[test]
+fn the_switch_for_single_dispatch_turns_fused_paths_and_payments_off() {
+    // A comparison with single dispatch means nothing when the switch has no
+    // effect, so this fails in that case, in builds with and without the jit
+    // feature.
+    let fused = activity_of(CALLS, "drive(12)", false);
+    assert!(fused.fused_calls > 0, "fused calls run: {fused:?}");
+    assert!(fused.refills > 0, "the loop pays in advance: {fused:?}");
+    let single = activity_of(CALLS, "drive(12)", true);
+    assert_eq!(single.fused_calls, 0, "no fused call runs: {single:?}");
+    assert_eq!(single.refills, 0, "no payment in advance: {single:?}");
 }

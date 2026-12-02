@@ -288,7 +288,7 @@ impl Context {
     }
 
     /// Whether diagnostic observers need individual canonical instructions.
-    #[cfg(not(feature = "trace"))]
+    #[cfg(all(not(feature = "trace"), any(feature = "jit", not(test))))]
     #[inline]
     #[cfg_attr(not(feature = "jit"), expect(clippy::unused_self))]
     pub(crate) const fn observes_interpreter_instructions(&self) -> bool {
@@ -300,6 +300,16 @@ impl Context {
         {
             false
         }
+    }
+
+    /// Whether diagnostic observers need individual canonical instructions.
+    /// The tests of metering without the jit feature switch it on to compare
+    /// fused runs with single dispatch.
+    #[cfg(all(not(feature = "trace"), not(feature = "jit"), test))]
+    #[inline]
+    #[expect(clippy::unused_self)]
+    pub(crate) fn observes_interpreter_instructions(&self) -> bool {
+        crate::vm::clock_probe::canonical_dispatch()
     }
 
     /// Return a snapshot of the optional context-owned JIT counters.

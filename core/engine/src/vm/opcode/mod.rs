@@ -63,13 +63,13 @@ mod forward_calls;
 #[cfg(not(feature = "trace"))]
 mod transfers;
 
-#[cfg(all(test, feature = "jit", not(feature = "trace")))]
+#[cfg(all(test, not(feature = "trace")))]
 mod metering_tests;
 
-#[cfg(all(test, feature = "jit", not(feature = "trace")))]
+#[cfg(all(test, not(feature = "trace")))]
 mod clock_read_tests;
 
-#[cfg(all(test, feature = "jit", not(feature = "trace")))]
+#[cfg(all(test, not(feature = "trace")))]
 mod prepaid_tests;
 
 // Operation modules

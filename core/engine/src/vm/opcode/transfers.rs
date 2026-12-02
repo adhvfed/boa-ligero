@@ -240,7 +240,6 @@ mod tests {
         assert_eq!(eval(&mut context, "inspect()"), expected);
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn transfers_stop_at_the_canonical_instruction_under_metering() {
         super::super::metering_tests::assert_fused_matches_canonical(

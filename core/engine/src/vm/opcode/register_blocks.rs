@@ -565,7 +565,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn blocks_stop_at_the_canonical_instruction_under_metering() {
         super::super::metering_tests::assert_fused_matches_canonical(
@@ -574,7 +573,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "jit")]
     #[test]
     fn blocks_with_failing_guards_keep_canonical_accounting() {
         super::super::metering_tests::assert_fused_matches_canonical(
