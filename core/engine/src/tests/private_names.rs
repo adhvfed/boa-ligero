@@ -155,9 +155,11 @@ fn nested_classes_and_computed_keys() {
             }
             static computed(o) {
                 var r = [];
-                class K { [o.#x] = 1; }
-                r.push(Object.keys(new K()));
-                try { class L { #x = 2; [o.#x] = 1; } r.push("no"); } catch (e) { r.push(e.constructor.name); }
+                for (var i = 0; i < 3; i++) {
+                    class K { [o.#x] = 1; }
+                    r.push(Object.keys(new K()));
+                    try { class L { #x = 2; [o.#x] = 1; } r.push("no"); } catch (e) { r.push(e.constructor.name); }
+                }
                 return r;
             }
         }
@@ -166,7 +168,7 @@ fn nested_classes_and_computed_keys() {
         "#,
         r#"
 nested: ["inner","outer","TypeError"]
-computed: [["outer"],"TypeError"]
+computed: [["outer"],"TypeError",["outer"],"TypeError",["outer"],"TypeError"]
 "#,
     );
 }
@@ -254,3 +256,28 @@ proxy: ["TypeError"]
     );
 }
 
+/// A class whose definition throws leaves its private environment. Later classes in the same
+/// function then resolve names past it, as in Node.
+#[test]
+fn a_class_that_throws_leaves_its_private_environment() {
+    check(
+        r#"
+        class Outer {
+            #x = "outer";
+            static run(o) {
+                var r = [];
+                try { class L { #x = 1; static { throw new RangeError("block"); } } } catch (e) { r.push(e.constructor.name); }
+                try { class L { #x = 1; static f = (() => { throw new SyntaxError("field"); })(); } } catch (e) { r.push(e.constructor.name); }
+                try { class L { #x = 1; [(() => { throw new EvalError("key"); })()] = 1; } } catch (e) { r.push(e.constructor.name); }
+                class K { [o.#x] = 1; static read(p) { return p.#x; } }
+                r.push(Object.keys(new K()), K.read(o), #x in o);
+                return r;
+            }
+        }
+        t("run", () => Outer.run(new Outer()));
+        "#,
+        r#"
+run: ["RangeError","SyntaxError","EvalError",["outer"],"outer",true]
+"#,
+    );
+}

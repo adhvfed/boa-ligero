@@ -221,8 +221,13 @@ impl ByteCompiler<'_> {
                 _ => {}
             }
         }
+        // An exception in the class body leaves the class's private environment, so that the
+        // names of later code in this frame do not resolve in it. An environment without names
+        // cannot change a resolution, so a class without private names needs no handler.
+        let has_private_names = !name_indices.is_empty();
         self.bytecode
             .emit_push_private_environment(class_register.variable(), name_indices);
+        let private_environment_handler = has_private_names.then(|| self.push_handler());
 
         let mut static_elements = Vec::new();
 
@@ -738,6 +743,16 @@ impl ByteCompiler<'_> {
 
         self.pop_declarative_scope(outer_scope);
         self.bytecode.emit_pop_private_environment();
+        if let Some(handler) = private_environment_handler {
+            let class_defined = self.jump();
+            self.patch_handler(handler);
+            let error = self.register_allocator.alloc();
+            self.bytecode.emit_exception(error.variable());
+            self.bytecode.emit_pop_private_environment();
+            self.bytecode.emit_throw(error.variable());
+            self.register_allocator.dealloc(error);
+            self.patch_jump(class_defined);
+        }
 
         if let Some(dst) = dst {
             self.bytecode
