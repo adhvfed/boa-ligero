@@ -236,6 +236,8 @@ pub struct Vm {
     pub(crate) direct_calls_reusing_arguments: u64,
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) direct_constructs: u64,
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) fused_register_returns: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
     pub(crate) boxed_register_hits: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -899,6 +901,8 @@ impl Vm {
             direct_calls_reusing_arguments: 0,
             #[cfg(all(test, not(feature = "trace")))]
             direct_constructs: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            fused_register_returns: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
             boxed_register_hits: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]

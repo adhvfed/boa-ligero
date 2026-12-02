@@ -80,6 +80,10 @@ pub(super) unsafe fn return_register<const TAKE: bool>(
     }
     // SAFETY: The interpreter owns the operand stream through decoding.
     let (src, width) = RegisterOperand::decode(unsafe { operands.as_ref() }, 0);
+    #[cfg(test)]
+    {
+        context.vm.fused_register_returns += 1;
+    }
     context.vm.frame_mut().pc = pc + 1 + width as u32 + 2;
     let value = if TAKE {
         context.vm.take_register(src.into())
@@ -275,8 +279,8 @@ mod tests {
     }
 
     const RETURNS: &str = indoc! {r#"
-        function copy(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return a; }
-        function take(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return a + t; }
+        function copy(a) { var t = [a]; return a; }
+        function take(a) { var t = [a, a]; return a + t.length; }
         function Built(a) { this.a = a; return a; }
         function BuiltObject(a) { this.a = a; return { b: a }; }
         function drive(n) {
@@ -305,9 +309,11 @@ mod tests {
         assert_eq!(marker_count(&mut context, "copy", RETURN_COPY), 1);
         assert_eq!(marker_count(&mut context, "take", RETURN_TAKE), 1);
         let expected = JsValue::new(eval(&mut context, "drive(5)").as_i32().unwrap());
-        assert_eq!(expected, JsValue::new(60));
+        assert_eq!(expected, JsValue::new(50));
         context.set_instruction_budget(1_000_000);
+        let before = context.vm.fused_register_returns;
         assert_eq!(eval(&mut context, "drive(5)"), expected);
+        assert!(context.vm.fused_register_returns - before >= 10);
     }
 
     #[test]
