@@ -463,15 +463,17 @@ impl Call {
 
         if object.is::<OrdinaryFunction>() {
             // Tiering counts entries and can start native code from a frame with
-            // separate argument slots.
+            // separate argument slots. The code's own flag comes first, because most
+            // callees that cannot enter directly are short methods, which are common.
             #[cfg(not(feature = "trace"))]
-            if SHORT_METHODS && !context.collects_jit_feedback() && context.allows_direct_entry() {
+            if SHORT_METHODS && !context.collects_jit_feedback() {
                 // SAFETY: The type was checked above. Entering the frame only moves
                 // values and changes reference counts. It runs no JavaScript, so nothing
                 // borrows the function mutably while `function` is in use.
                 if let Some(function) =
                     unsafe { object.downcast_ref_unguarded::<OrdinaryFunction>() }
                     && function.code.enters_directly()
+                    && context.allows_direct_entry()
                 {
                     // The callee stays in the header of the new frame.
                     let reuse_arguments = context.try_charge_argument_prologue(&function.code);
