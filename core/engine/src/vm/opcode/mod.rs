@@ -66,6 +66,9 @@ mod transfers;
 #[cfg(all(test, feature = "jit", not(feature = "trace")))]
 mod metering_tests;
 
+#[cfg(all(test, feature = "jit", not(feature = "trace")))]
+mod clock_read_tests;
+
 // Operation modules
 mod arguments;
 mod r#await;

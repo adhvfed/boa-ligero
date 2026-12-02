@@ -1,6 +1,6 @@
 //! Compile a guarded interpreter entry for wrappers that forward `arguments`.
 
-use std::ptr::NonNull;
+use std::{ops::ControlFlow, ptr::NonNull};
 
 use arrayvec::ArrayVec;
 
@@ -8,6 +8,7 @@ use super::{Instruction, InstructionIterator, Opcode, short_methods::Local};
 use crate::{
     Context, JsValue,
     builtins::function::{BuiltInFunctionObject, ThisMode},
+    error::EngineError,
     js_string,
     vm::{CodeBlock, CompletionRecord, Constant, inline_cache::read_data_through_chain},
 };
@@ -271,29 +272,38 @@ impl CodeBlock {
     }
 }
 
-fn stage_arguments(context: &mut Context) -> Option<u32> {
+/// Stages the operands of the forwarded call. Returns the offset of the call
+/// to run next, `None` when the canonical instructions must run instead, or the
+/// error of an execution deadline that has passed.
+fn stage_arguments(context: &mut Context) -> Result<Option<u32>, EngineError> {
     if context.observes_interpreter_instructions() || context.check_runtime_limits().is_err() {
-        return None;
+        return Ok(None);
     }
 
-    let plan = context
-        .vm
-        .frame()
-        .code_block()
-        .bytecode
-        .apply_forwarding()?;
-    let operands = plan.operands(context)?;
+    let Some(plan) = context.vm.frame().code_block().bytecode.apply_forwarding() else {
+        return Ok(None);
+    };
+    let Some(operands) = plan.operands(context) else {
+        return Ok(None);
+    };
     let call_pc = plan.call_pc;
     let entry_instructions = plan.entry_instructions;
     // The operands are computed without side effects, so a miss here leaves the
     // canonical instructions to run one at a time.
     if !context.try_charge_callee_instructions(entry_instructions) {
-        return None;
+        return Ok(None);
+    }
+    // The call that follows can take long, so the clock is read before it.
+    if context.requires_execution_checkpoints()
+        && let Err(error) = context.read_clock_if_due()
+    {
+        context.vm.frame_mut().pc = call_pc;
+        return Err(error);
     }
     context.vm.stack.stack.extend(operands);
     context.vm.stack.push(JsValue::undefined());
     context.vm.forward_apply_arguments = true;
-    Some(call_pc)
+    Ok(Some(call_pc))
 }
 
 pub(super) unsafe fn enter(
@@ -302,12 +312,21 @@ pub(super) unsafe fn enter(
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    if let Some(call_pc) = stage_arguments(context) {
-        let completed = Opcode::dispatch_canonical(context, call_pc, completion);
-        context.vm.forward_apply_arguments = false;
-        return completed;
+    match stage_arguments(context) {
+        Ok(Some(call_pc)) => {
+            let completed = Opcode::dispatch_canonical(context, call_pc, completion);
+            context.vm.forward_apply_arguments = false;
+            completed
+        }
+        Ok(None) => Opcode::dispatch_canonical(context, pc, completion),
+        Err(error) => {
+            if let ControlFlow::Break(record) = context.handle_error(error.into()) {
+                *completion = Some(record);
+                return true;
+            }
+            false
+        }
     }
-    Opcode::dispatch_canonical(context, pc, completion)
 }
 
 #[cfg(feature = "jit")]
@@ -323,7 +342,7 @@ pub(crate) extern "C" fn enter_native(
         if (*context).requires_execution_checkpoints() {
             return 0;
         }
-        let Some(call_pc) = stage_arguments(&mut *context) else {
+        let Ok(Some(call_pc)) = stage_arguments(&mut *context) else {
             return 0;
         };
         #[cfg(test)]
