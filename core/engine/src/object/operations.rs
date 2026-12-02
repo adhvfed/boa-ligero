@@ -2,7 +2,7 @@ use super::internal_methods::InternalMethodPropertyContext;
 use crate::js_error;
 use crate::value::JsVariant;
 use crate::{
-    Context, JsExpect, JsResult, JsSymbol, JsValue,
+    Context, JsError, JsExpect, JsResult, JsSymbol, JsValue,
     builtins::{
         Array, Proxy,
         function::{
@@ -11,9 +11,10 @@ use crate::{
         },
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
+    environments::{PrivateNameKind, ResolvedPrivateName},
     error::JsNativeError,
     native_function::{NativeFunctionObject, leaf_of, run_leaf, run_native_function},
-    object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateElement, PrivateName},
+    object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateSlot},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
@@ -1117,38 +1118,51 @@ impl JsObject {
         Ok(())
     }
 
-    /// Abstract operation `PrivateElementFind ( O, P )`
-    ///
-    /// Get the private element from an object.
+    /// Whether the object has the private field or the brand with this key, as
+    /// `PrivateElementFind ( O, P )` finds an element.
     ///
     /// More information:
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-privateelementfind
-    #[allow(clippy::similar_names)]
-    pub(crate) fn private_element_find(
-        &self,
-        name: &PrivateName,
-        is_getter: bool,
-        is_setter: bool,
-    ) -> Option<PrivateElement> {
-        // 1. If O.[[PrivateElements]] contains a PrivateElement whose [[Key]] is P, then
-        for (key, value) in &self.borrow().private_elements {
-            if key == name {
-                // a. Let entry be that PrivateElement.
-                // b. Return entry.
-                if let PrivateElement::Accessor { getter, setter } = value {
-                    if getter.is_some() && is_getter || setter.is_some() && is_setter {
-                        return Some(value.clone());
-                    }
-                } else {
-                    return Some(value.clone());
-                }
+    pub(crate) fn has_private_key(&self, key: usize) -> bool {
+        self.borrow()
+            .private_elements
+            .iter()
+            .any(|slot| slot.key == key)
+    }
+
+    /// `PrivateElementFind ( O, P )` for a private name.
+    ///
+    /// A method or an accessor is found when the object has the brand of the class.
+    pub(crate) fn has_private_name(&self, name: &ResolvedPrivateName) -> bool {
+        match name.kind {
+            PrivateNameKind::Field => self.has_private_key(name.key),
+            PrivateNameKind::Method(_) | PrivateNameKind::Accessor { .. } => {
+                self.has_private_key(name.brand)
             }
         }
+    }
 
-        // 2. Return empty.
-        None
+    /// Add a private element to the object, after the checks of `PrivateFieldAdd` and
+    /// `PrivateMethodOrAccessorAdd` that come before the search for the element.
+    fn check_can_add_private_element(
+        &self,
+        error: &'static str,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        // 1. If the host is a web browser, then
+        //    a. Perform ? HostEnsureCanAddPrivateElement(O).
+        context
+            .host_hooks()
+            .ensure_can_add_private_element(self, context)?;
+
+        // 2. If ? IsExtensible(O) is false, throw a TypeError exception.
+        // NOTE: From <https://tc39.es/proposal-nonextensible-applies-to-private/#sec-privatefieldadd>
+        if !self.is_extensible(context)? {
+            return Err(JsNativeError::typ().with_message(error).into());
+        }
+        Ok(())
     }
 
     /// Abstract operation `PrivateFieldAdd ( O, P, value )`
@@ -1161,109 +1175,91 @@ impl JsObject {
     /// [spec]: https://tc39.es/ecma262/#sec-privatefieldadd
     pub(crate) fn private_field_add(
         &self,
-        name: &PrivateName,
+        key: usize,
         value: JsValue,
         context: &mut Context,
     ) -> JsResult<()> {
         // 1. If the host is a web browser, then
         //    a. Perform ? HostEnsureCanAddPrivateElement(O).
-        context
-            .host_hooks()
-            .ensure_can_add_private_element(self, context)?;
-
         // 2. If ? IsExtensible(O) is false, throw a TypeError exception.
-        // NOTE: From <https://tc39.es/proposal-nonextensible-applies-to-private/#sec-privatefieldadd>
-        if !self.is_extensible(context)? {
-            return Err(js_error!(
-                TypeError: "cannot add private field to non-extensible class instance"
-            ));
-        }
+        self.check_can_add_private_element(
+            "cannot add private field to non-extensible class instance",
+            context,
+        )?;
 
         // 3. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, false, false);
-
         // 4. If entry is not empty, throw a TypeError exception.
-        if entry.is_some() {
+        let mut object = self.borrow_mut();
+        if object.private_elements.iter().any(|slot| slot.key == key) {
             return Err(js_error!(TypeError: "private field already exists on prototype"));
         }
 
         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        self.borrow_mut()
-            .private_elements
-            .push((name.clone(), PrivateElement::Field(value)));
+        object.private_elements.push(PrivateSlot { key, value });
 
-        // 5. Return unused.
+        // 6. Return unused.
         Ok(())
     }
 
-    /// Abstract operation `PrivateMethodOrAccessorAdd ( O, method )`
+    /// `PrivateMethodOrAccessorAdd ( O, method )` for every element of a class's
+    /// `[[PrivateMethods]]`.
     ///
-    /// Add private method or accessor to an object.
+    /// The object gets one brand instead of the methods, and has all of them or none. If a
+    /// check throws after the first element, the specification has added the elements before
+    /// it. Only a proxy's `isExtensible` trap can make a later check fail, and it sees the brand
+    /// already there. The checks run once for each element, so the host hook and the trap are
+    /// called as often as the specification calls them.
     ///
     /// More information:
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-privatemethodoraccessoradd
-    pub(crate) fn private_method_or_accessor_add(
+    pub(crate) fn private_brand_add(
         &self,
-        name: &PrivateName,
-        method: &PrivateElement,
+        brand: usize,
+        count: u32,
         context: &mut Context,
     ) -> JsResult<()> {
-        // 1. Assert: method.[[Kind]] is either method or accessor.
-        assert!(matches!(
-            method,
-            PrivateElement::Method(_) | PrivateElement::Accessor { .. }
-        ));
+        for index in 0..count {
+            // 2. If the host is a web browser, then
+            //    a. Perform ? HostEnsureCanAddPrivateElement(O).
+            // 3. If ? IsExtensible(O) is false, throw a TypeError exception.
+            self.check_can_add_private_element(
+                "cannot add private method to non-extensible class instance",
+                context,
+            )?;
+            if index == 0 {
+                // 4. Let entry be PrivateElementFind(O, method.[[Key]]).
+                // 5. If entry is not empty, throw a TypeError exception.
+                let mut object = self.borrow_mut();
+                if object.private_elements.iter().any(|slot| slot.key == brand) {
+                    return Err(
+                        js_error!(TypeError: "private method already exists on class instance"),
+                    );
+                }
 
-        let (getter, setter) = if let PrivateElement::Accessor { getter, setter } = method {
-            (getter.is_some(), setter.is_some())
-        } else {
-            (false, false)
-        };
-
-        // 2. If the host is a web browser, then
-        // a. Perform ? HostEnsureCanAddPrivateElement(O).
-        context
-            .host_hooks()
-            .ensure_can_add_private_element(self, context)?;
-
-        // 3. If ? IsExtensible(O) is false, throw a TypeError exception.
-        // NOTE: From <https://tc39.es/proposal-nonextensible-applies-to-private/#sec-privatemethodoraccessoradd>
-        if !self.is_extensible(context)? {
-            return if getter || setter {
-                Err(js_error!(
-                    TypeError: "cannot add private accessor to non-extensible class instance"
-                ))
-            } else {
-                Err(js_error!(
-                    TypeError: "cannot add private method to non-extensible class instance"
-                ))
-            };
+                // 6. Append method to O.[[PrivateElements]].
+                object.private_elements.push(PrivateSlot {
+                    key: brand,
+                    value: JsValue::undefined(),
+                });
+            }
         }
 
-        // 3. Let entry be PrivateElementFind(O, method.[[Key]]).
-        let entry = self.private_element_find(name, getter, setter);
-
-        // 4. If entry is not empty, throw a TypeError exception.
-        if entry.is_some() {
-            return if getter || setter {
-                Err(js_error!(
-                    TypeError: "private accessor already exists on class instance"
-                ))
-            } else {
-                Err(js_error!(
-                    TypeError: "private method already exists on class instance"
-                ))
-            };
-        }
-
-        // 5. Append method to O.[[PrivateElements]].
-        self.borrow_mut()
-            .append_private_element(name.clone(), method.clone());
-
-        // 6. Return unused.
+        // 7. Return unused.
         Ok(())
+    }
+
+    /// Give the object a brand, unless it has it. Used for the static methods and accessors of a
+    /// class, which the class gets while it is being defined.
+    pub(crate) fn add_private_brand_once(&self, brand: usize) {
+        let mut object = self.borrow_mut();
+        if !object.private_elements.iter().any(|slot| slot.key == brand) {
+            object.private_elements.push(PrivateSlot {
+                key: brand,
+                value: JsValue::undefined(),
+            });
+        }
     }
 
     /// Abstract operation `PrivateGet ( O, P )`
@@ -1276,36 +1272,44 @@ impl JsObject {
     /// [spec]: https://tc39.es/ecma262/#sec-privateget
     pub(crate) fn private_get(
         &self,
-        name: &PrivateName,
+        name: &ResolvedPrivateName,
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, true, true);
-
-        match &entry {
-            // 2. If entry is empty, throw a TypeError exception.
-            None => Err(JsNativeError::typ()
-                .with_message("Private element does not exist on object")
-                .into()),
-
-            // 3. If entry.[[Kind]] is field or method, then
-            // a. Return entry.[[Value]].
-            Some(PrivateElement::Field(value)) => Ok(value.clone()),
-            Some(PrivateElement::Method(value)) => Ok(value.clone().into()),
+        // 2. If entry is empty, throw a TypeError exception.
+        // 3. If entry.[[Kind]] is field or method, then
+        //    a. Return entry.[[Value]].
+        let getter = match &name.kind {
+            PrivateNameKind::Field => {
+                let object = self.borrow();
+                return object
+                    .private_elements
+                    .iter()
+                    .find(|slot| slot.key == name.key)
+                    .map(|slot| slot.value.clone())
+                    .ok_or_else(Self::missing_private_element);
+            }
+            _ if !self.has_private_key(name.brand) => {
+                return Err(Self::missing_private_element());
+            }
+            PrivateNameKind::Method(method) => return Ok(method.clone().into()),
 
             // 4. Assert: entry.[[Kind]] is accessor.
-            Some(PrivateElement::Accessor { getter, .. }) => {
-                // 5. If entry.[[Get]] is undefined, throw a TypeError exception.
-                // 6. Let getter be entry.[[Get]].
-                let getter = getter.as_ref().ok_or_else(|| {
-                    JsNativeError::typ()
-                        .with_message("private property was defined without a getter")
-                })?;
+            // 5. If entry.[[Get]] is undefined, throw a TypeError exception.
+            // 6. Let getter be entry.[[Get]].
+            PrivateNameKind::Accessor { getter, .. } => getter.as_ref().ok_or_else(|| {
+                JsNativeError::typ().with_message("private property was defined without a getter")
+            })?,
+        };
 
-                // 7. Return ? Call(getter, O).
-                getter.call(&self.clone().into(), &[], context)
-            }
-        }
+        // 7. Return ? Call(getter, O).
+        getter.call(&self.clone().into(), &[], context)
+    }
+
+    fn missing_private_element() -> JsError {
+        JsNativeError::typ()
+            .with_message("Private element does not exist on object")
+            .into()
     }
 
     /// Abstract operation `PrivateSet ( O, P, value )`
@@ -1318,55 +1322,48 @@ impl JsObject {
     /// [spec]: https://tc39.es/ecma262/#sec-privateset
     pub(crate) fn private_set(
         &self,
-        name: &PrivateName,
+        name: &ResolvedPrivateName,
         value: JsValue,
         context: &mut Context,
     ) -> JsResult<()> {
         // 1. Let entry be PrivateElementFind(O, P).
-        // Note: This function is inlined here for mutable access.
-        let mut object_mut = self.borrow_mut();
-        let entry = object_mut
-            .private_elements
-            .iter_mut()
-            .find_map(|(key, value)| if key == name { Some(value) } else { None });
-
-        match entry {
-            // 2. If entry is empty, throw a TypeError exception.
-            None => {
-                return Err(JsNativeError::typ()
-                    .with_message("Private element does not exist on object")
-                    .into());
-            }
-
+        // 2. If entry is empty, throw a TypeError exception.
+        let setter = match &name.kind {
             // 3. If entry.[[Kind]] is field, then
-            // a. Set entry.[[Value]] to value.
-            Some(PrivateElement::Field(field)) => {
-                *field = value;
+            //    a. Set entry.[[Value]] to value.
+            PrivateNameKind::Field => {
+                let mut object = self.borrow_mut();
+                let slot = object
+                    .private_elements
+                    .iter_mut()
+                    .find(|slot| slot.key == name.key)
+                    .ok_or_else(Self::missing_private_element)?;
+                slot.value = value;
+                return Ok(());
+            }
+            _ if !self.has_private_key(name.brand) => {
+                return Err(Self::missing_private_element());
             }
 
             // 4. Else if entry.[[Kind]] is method, then
-            // a. Throw a TypeError exception.
-            Some(PrivateElement::Method(_)) => {
+            //    a. Throw a TypeError exception.
+            PrivateNameKind::Method(_) => {
                 return Err(JsNativeError::typ()
                     .with_message("private method is not writable")
                     .into());
             }
 
             // 5. Else,
-            Some(PrivateElement::Accessor { setter, .. }) => {
-                // a. Assert: entry.[[Kind]] is accessor.
-                // b. If entry.[[Set]] is undefined, throw a TypeError exception.
-                // c. Let setter be entry.[[Set]].
-                let setter = setter.clone().ok_or_else(|| {
-                    JsNativeError::typ()
-                        .with_message("private property was defined without a setter")
-                })?;
+            //    a. Assert: entry.[[Kind]] is accessor.
+            //    b. If entry.[[Set]] is undefined, throw a TypeError exception.
+            //    c. Let setter be entry.[[Set]].
+            PrivateNameKind::Accessor { setter, .. } => setter.as_ref().ok_or_else(|| {
+                JsNativeError::typ().with_message("private property was defined without a setter")
+            })?,
+        };
 
-                // d. Perform ? Call(setter, O, « value »).
-                drop(object_mut);
-                setter.call(&self.clone().into(), &[value], context)?;
-            }
-        }
+        //    d. Perform ? Call(setter, O, « value »).
+        setter.call(&self.clone().into(), &[value], context)?;
 
         // 6. Return unused.
         Ok(())
@@ -1401,7 +1398,7 @@ impl JsObject {
             // 5. If fieldName is a Private Name, then
             ClassFieldDefinition::Private(field_name, _) => {
                 // a. Perform ? PrivateFieldAdd(receiver, fieldName, initValue).
-                self.private_field_add(field_name, init_value, context)?;
+                self.private_field_add(*field_name, init_value, context)?;
             }
             // 1. Let fieldName be fieldRecord.[[Name]].
             // 6. Else,
@@ -1442,22 +1439,21 @@ impl JsObject {
     ) -> JsResult<()> {
         // The class stays unborrowed while elements are added and initializers run, because
         // both can change the class: an initializer can write its properties, and the object
-        // can be the class itself. Each step reads one element.
+        // can be the class itself.
+        let brand = {
+            let function = constructor
+                .downcast_ref::<OrdinaryFunction>()
+                .js_expect("class constructor must be function object")?;
+            function
+                .private_brand()
+                .map(|brand| (brand, function.private_method_count()))
+        };
 
         // 1. Let methods be the value of constructor.[[PrivateMethods]].
         // 2. For each PrivateElement method of methods, do
-        for index in 0.. {
-            let method = constructor
-                .downcast_ref::<OrdinaryFunction>()
-                .js_expect("class constructor must be function object")?
-                .get_private_methods()
-                .get(index)
-                .cloned();
-            let Some((name, method)) = method else {
-                break;
-            };
-            // a. Perform ? PrivateMethodOrAccessorAdd(O, method).
-            self.private_method_or_accessor_add(&name, &method, context)?;
+        //    a. Perform ? PrivateMethodOrAccessorAdd(O, method).
+        if let Some((brand, count)) = brand {
+            self.private_brand_add(brand, count, context)?;
         }
 
         // 3. Let fields be the value of constructor.[[Fields]].

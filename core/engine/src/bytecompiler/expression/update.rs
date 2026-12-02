@@ -236,7 +236,7 @@ impl ByteCompiler<'_> {
                     }
                 }
                 PropertyAccess::Private(access) => {
-                    let index = compiler.get_or_insert_private_name(access.field());
+                    let index = compiler.get_or_insert_private_name_cache(access.field());
 
                     let object = compiler.register_allocator.alloc();
                     compiler.compile_expr(access.target(), &object);

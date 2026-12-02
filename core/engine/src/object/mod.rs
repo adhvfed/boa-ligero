@@ -179,8 +179,9 @@ pub struct Object<T: ?Sized> {
     pub(crate) properties: PropertyMap,
     /// Whether it can have new properties added to it.
     pub(crate) extensible: bool,
-    /// The `[[PrivateElements]]` internal slot.
-    private_elements: ThinVec<(PrivateName, PrivateElement)>,
+    /// The `[[PrivateElements]]` internal slot: the object's private fields, and the brands of
+    /// the classes whose private methods and accessors it has.
+    private_elements: ThinVec<PrivateSlot>,
     /// The inner object data
     data: ObjectData<T>,
 }
@@ -196,40 +197,19 @@ impl<T: Default> Default for Object<T> {
     }
 }
 
-/// A Private Name.
-#[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize)]
-pub struct PrivateName {
-    /// The `[[Description]]` internal slot of the private name.
-    description: JsString,
+/// A private field of an object, or a brand.
+///
+/// A class with private methods or accessors gives each object that its constructor initialises
+/// one brand, as the specification's `[[PrivateMethods]]` implies, instead of copies of the
+/// methods. A brand has an undefined value.
+#[derive(Debug, Trace, Finalize)]
+pub(crate) struct PrivateSlot {
+    /// The key of the field, or the brand.
+    #[unsafe_ignore_trace]
+    pub(crate) key: usize,
 
-    /// The unique identifier of the private name.
-    id: usize,
-}
-
-impl PrivateName {
-    /// Create a new private name.
-    pub(crate) const fn new(description: JsString, id: usize) -> Self {
-        Self { description, id }
-    }
-}
-
-/// The representation of private object elements.
-#[derive(Clone, Debug, Trace, Finalize)]
-pub enum PrivateElement {
-    /// A private field.
-    Field(JsValue),
-
-    /// A private method.
-    Method(JsObject),
-
-    /// A private element accessor.
-    Accessor {
-        /// A getter function.
-        getter: Option<JsObject>,
-
-        /// A setter function.
-        setter: Option<JsObject>,
-    },
+    /// The value of the field.
+    pub(crate) value: JsValue,
 }
 
 impl<T: ?Sized> Object<T> {
@@ -308,30 +288,6 @@ impl<T: ?Sized> Object<T> {
     #[inline]
     pub(crate) fn remove(&mut self, key: &PropertyKey) -> bool {
         self.properties.remove(key)
-    }
-
-    /// Append a private element to an object.
-    pub(crate) fn append_private_element(&mut self, name: PrivateName, element: PrivateElement) {
-        if let PrivateElement::Accessor { getter, setter } = &element {
-            for (key, value) in &mut self.private_elements {
-                if name == *key
-                    && let PrivateElement::Accessor {
-                        getter: existing_getter,
-                        setter: existing_setter,
-                    } = value
-                {
-                    if existing_getter.is_none() {
-                        existing_getter.clone_from(getter);
-                    }
-                    if existing_setter.is_none() {
-                        existing_setter.clone_from(setter);
-                    }
-                    return;
-                }
-            }
-        }
-
-        self.private_elements.push((name, element));
     }
 }
 

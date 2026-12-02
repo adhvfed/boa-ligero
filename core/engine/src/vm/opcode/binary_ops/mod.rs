@@ -1,5 +1,9 @@
 use super::{IndexOperand, RegisterOperand};
-use crate::{Context, JsExpect, JsResult, error::JsNativeError, vm::opcode::Operation};
+use crate::{
+    Context, JsResult,
+    error::JsNativeError,
+    vm::opcode::{Operation, get::resolve_private_name_reference},
+};
 
 pub(crate) mod logical;
 pub(crate) mod macro_defined;
@@ -108,11 +112,6 @@ impl InPrivate {
         (dst, index, rhs): (RegisterOperand, IndexOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
         let rhs = context.vm.get_register(rhs.into());
 
         let Some(rhs) = rhs.as_object() else {
@@ -124,14 +123,8 @@ impl InPrivate {
                 .into());
         };
 
-        let name = context
-            .vm
-            .frame()
-            .environments
-            .resolve_private_identifier(name)
-            .js_expect("private name must be in environment")?;
-
-        let value = rhs.private_element_find(&name, true, true).is_some();
+        let name = resolve_private_name_reference(index, context)?;
+        let value = rhs.has_private_name(&name);
 
         context.vm.set_register(dst.into(), value.into());
         Ok(())

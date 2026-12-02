@@ -3,8 +3,7 @@
 //! The `JsObject` is a garbage collected Object.
 
 use super::{
-    IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
-    WeakJsObject,
+    IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PropertyMap, WeakJsObject,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
     shape::{RootShape, Shape},
 };
@@ -1273,12 +1272,6 @@ impl<T: NativeObject> JsObject<T> {
 
     pub(crate) fn from_inner(inner: Gc<VTableObject<T>>) -> Self {
         Self { inner }
-    }
-
-    /// Create a new private name with this object as the unique identifier.
-    pub(crate) fn private_name(&self, description: JsString) -> PrivateName {
-        let ptr: *const _ = self.as_ref();
-        PrivateName::new(description, ptr.cast::<()>() as usize)
     }
 }
 

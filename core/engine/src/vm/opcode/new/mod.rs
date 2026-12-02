@@ -72,7 +72,7 @@ impl New {
             .is_some_and(|function| {
                 function.code.enters_directly_after_short_method()
                     && function.get_fields().is_empty()
-                    && function.get_private_methods().is_empty()
+                    && function.private_method_count() == 0
             });
         if !eligible {
             return Ok(false);

@@ -43,6 +43,7 @@ use std::{
 use crate::{
     JsBigInt, JsString, SourceText, SpannedSourceText,
     builtins::function::{ThisMode, arguments::MappedArguments},
+    environments::PrivateNameCache,
     js_string,
     optimizer::OptimizerOptions,
     vm::{
@@ -537,6 +538,10 @@ pub struct ByteCompiler<'ctx> {
     handlers: ThinVec<Handler>,
     pub(crate) ic: Vec<InlineCache>,
     pub(crate) element_ic: Vec<ElementIC>,
+
+    /// The caches of the private names that the code reads, writes or checks with `in`.
+    private_name_caches: Vec<PrivateNameCache>,
+    private_name_caches_map: FxHashMap<Sym, u32>,
     literals_map: FxHashMap<Literal, u32>,
     names_map: FxHashMap<Sym, u32>,
     bindings_map: FxHashMap<BindingLocator, u32>,
@@ -691,6 +696,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             handlers: ThinVec::default(),
             ic: Vec::default(),
             element_ic: Vec::default(),
+            private_name_caches: Vec::default(),
+            private_name_caches_map: FxHashMap::default(),
 
             literals_map: FxHashMap::default(),
             names_map: FxHashMap::default(),
@@ -804,6 +811,21 @@ impl<'ctx> ByteCompiler<'ctx> {
     #[inline]
     fn get_or_insert_private_name(&mut self, name: PrivateName) -> u32 {
         self.get_or_insert_name(name.description())
+    }
+
+    /// The index of the cache of a private name that the code reads, writes or checks with
+    /// `in`. All uses of a name in the code block share it.
+    fn get_or_insert_private_name_cache(&mut self, name: PrivateName) -> u32 {
+        if let Some(index) = self.private_name_caches_map.get(&name.description()) {
+            return *index;
+        }
+        let constant = self.get_or_insert_private_name(name);
+        let index = self.private_name_caches.len() as u32;
+        self.private_name_caches
+            .push(PrivateNameCache::new(constant));
+        self.private_name_caches_map
+            .insert(name.description(), index);
+        index
     }
 
     // TODO: Make this return `Option<BindingKind>` instead of making BindingKind::Local
@@ -1718,7 +1740,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 PropertyAccess::Private(access) => {
                     let mut compiler = self.position_guard(access.field());
 
-                    let index = compiler.get_or_insert_private_name(access.field());
+                    let index = compiler.get_or_insert_private_name_cache(access.field());
                     let dst_op = dst.variable();
                     let idx_op = index.into();
                     compiler.compile_expr_operand(access.target(), |c, obj_op| {
@@ -1837,7 +1859,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     }
                 },
                 PropertyAccess::Private(access) => {
-                    let index = self.get_or_insert_private_name(access.field());
+                    let index = self.get_or_insert_private_name_cache(access.field());
 
                     let object = self.register_allocator.alloc();
                     self.compile_expr(access.target(), &object);
@@ -2308,7 +2330,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             PropertyAccess::Private(access) => {
                 self.compile_expr(access.target(), this);
 
-                let index = self.get_or_insert_private_name(access.field());
+                let index = self.get_or_insert_private_name_cache(access.field());
                 self.bytecode
                     .emit_get_private_field(dst.variable(), this.variable(), index.into());
             }
@@ -2548,7 +2570,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             }
             OptionalOperationKind::PrivatePropertyAccess { field } => {
                 self.bytecode.emit_move(this.variable(), value.variable());
-                let index = self.get_or_insert_private_name(*field);
+                let index = self.get_or_insert_private_name_cache(*field);
                 self.bytecode.emit_get_private_field(
                     value.variable(),
                     value.variable(),
@@ -3301,6 +3323,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             pure_range_loop_observed: Cell::new(false),
             pure_numeric_loop_cache: Cell::new(crate::vm::PureNumericLoopCache::default()),
             element_ic: self.element_ic.into_boxed_slice(),
+            private_name_caches: self.private_name_caches.into_boxed_slice(),
             source_info: SourceInfo::new(
                 SourceMap::new(source_map_entries, self.source_path),
                 self.function_name,

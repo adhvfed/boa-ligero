@@ -1,9 +1,30 @@
 use crate::{
-    Context, JsExpect, JsResult, js_str, js_string,
-    object::PrivateElement,
+    Context, JsExpect, JsResult,
+    environments::PrivateEnvironment,
+    js_str, js_string,
+    object::JsObject,
     property::PropertyDescriptor,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    vm::opcode::{IndexOperand, Operation, RegisterOperand, get::resolve_private_name_reference},
 };
+
+/// Run `f` with the private environment of the class being defined, and the position of a name
+/// in it. `index` is the constant with the name's description.
+pub(crate) fn with_class_private_name<R>(
+    index: IndexOperand,
+    context: &Context,
+    f: impl FnOnce(&PrivateEnvironment, usize) -> R,
+) -> JsResult<R> {
+    let frame = context.vm.frame();
+    let name = frame.code_block().constant_string_ref(index.into());
+    let environment = frame
+        .environments
+        .innermost_private_environment()
+        .js_expect("a class with private names must have a private environment")?;
+    let slot = environment
+        .slot_of(name)
+        .js_expect("private name must be in the class's private environment")?;
+    Ok(f(environment, slot))
+}
 
 /// `SetPrivateField` implements the Opcode Operation for `Opcode::SetPrivateField`
 ///
@@ -18,22 +39,12 @@ impl SetPrivateField {
         (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
         let value = context.vm.get_register(value.into()).clone();
         let object = context.vm.get_register(object.into()).clone();
         let base_obj = object.to_object(context)?;
-        let name = context
-            .vm
-            .frame()
-            .environments
-            .resolve_private_identifier(name)
-            .js_expect("private name must be in environment")?;
+        let name = resolve_private_name_reference(index, context)?;
 
-        base_obj.private_set(&name, value.clone(), context)?;
+        base_obj.private_set(&name, value, context)?;
         Ok(())
     }
 }
@@ -59,18 +70,15 @@ impl DefinePrivateField {
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into()).clone();
         let value = context.vm.get_register(value.into()).clone();
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
 
         let object = object
             .as_object()
             .js_expect("class prototype must be an object")?;
 
-        let name = object.private_name(name);
-        object.private_field_add(&name, value, context)?;
+        let key = with_class_private_name(index, context, |environment, slot| {
+            environment.resolve(slot).key
+        })?;
+        object.private_field_add(key, value, context)?;
         Ok(())
     }
 }
@@ -79,6 +87,25 @@ impl Operation for DefinePrivateField {
     const NAME: &'static str = "DefinePrivateField";
     const INSTRUCTION: &'static str = "INST - DefinePrivateField";
     const COST: u8 = 4;
+}
+
+/// Read the class and the function of a static private method or accessor.
+fn class_and_function(
+    object: RegisterOperand,
+    value: RegisterOperand,
+    context: &Context,
+) -> JsResult<(JsObject, JsObject)> {
+    let object = context.vm.get_register(object.into());
+    let value = context.vm.get_register(value.into());
+    let value = value
+        .as_callable()
+        .js_expect("method must be callable")?
+        .clone();
+    let object = object
+        .as_object()
+        .js_expect("class prototype must be an object")?
+        .clone();
+    Ok((object, value))
 }
 
 /// `SetPrivateMethod` implements the Opcode Operation for `Opcode::SetPrivateMethod`
@@ -93,19 +120,13 @@ impl SetPrivateMethod {
     pub(crate) fn operation(
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
-    ) {
-        let object = context.vm.get_register(object.into()).clone();
-        let value = context.vm.get_register(value.into()).clone();
+    ) -> JsResult<()> {
+        let (object, value) = class_and_function(object, value, context)?;
         let name = context
             .vm
             .frame()
             .code_block()
             .constant_string(index.into());
-
-        let value = value.as_callable().expect("method must be callable");
-        let object = object
-            .as_object()
-            .expect("class prototype must be an object");
 
         let name_string = js_string!(js_str!("#"), &name);
         let desc = PropertyDescriptor::builder()
@@ -116,12 +137,13 @@ impl SetPrivateMethod {
             .build();
         value
             .__define_own_property__(&js_string!("name").into(), desc, &mut context.into())
-            .expect("failed to set name property on private method");
+            .js_expect("failed to set name property on private method")?;
 
-        object.borrow_mut().append_private_element(
-            object.private_name(name),
-            PrivateElement::Method(value.clone()),
-        );
+        let brand = with_class_private_name(index, context, |environment, slot| {
+            environment.define_method(slot, value, true)
+        })?;
+        object.add_private_brand_once(brand);
+        Ok(())
     }
 }
 
@@ -143,27 +165,13 @@ impl SetPrivateSetter {
     pub(crate) fn operation(
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
-    ) {
-        let object = context.vm.get_register(object.into());
-        let value = context.vm.get_register(value.into());
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
-
-        let value = value.as_callable().expect("setter must be callable");
-        let object = object
-            .as_object()
-            .expect("class prototype must be an object");
-
-        object.borrow_mut().append_private_element(
-            object.private_name(name),
-            PrivateElement::Accessor {
-                getter: None,
-                setter: Some(value.clone()),
-            },
-        );
+    ) -> JsResult<()> {
+        let (object, value) = class_and_function(object, value, context)?;
+        let (_, brand) = with_class_private_name(index, context, |environment, slot| {
+            environment.define_accessor(slot, None, Some(value), true)
+        })?;
+        object.add_private_brand_once(brand);
+        Ok(())
     }
 }
 
@@ -185,27 +193,13 @@ impl SetPrivateGetter {
     pub(crate) fn operation(
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
-    ) {
-        let object = context.vm.get_register(object.into());
-        let value = context.vm.get_register(value.into());
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
-
-        let value = value.as_callable().expect("getter must be callable");
-        let object = object
-            .as_object()
-            .expect("class prototype must be an object");
-
-        object.borrow_mut().append_private_element(
-            object.private_name(name),
-            PrivateElement::Accessor {
-                getter: Some(value.clone()),
-                setter: None,
-            },
-        );
+    ) -> JsResult<()> {
+        let (object, value) = class_and_function(object, value, context)?;
+        let (_, brand) = with_class_private_name(index, context, |environment, slot| {
+            environment.define_accessor(slot, Some(value), None, true)
+        })?;
+        object.add_private_brand_once(brand);
+        Ok(())
     }
 }
 

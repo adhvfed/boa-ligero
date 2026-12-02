@@ -23,7 +23,7 @@ use crate::{
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
-        JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
+        JsData, JsFunction, JsObject, Ref,
         internal_methods::{
             CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor,
@@ -140,8 +140,8 @@ pub enum ClassFieldDefinition {
     /// A class field definition with a `string` or `symbol` as a name.
     Public(PropertyKey, JsFunction, Option<PropertyKey>),
 
-    /// A class field definition with a private name.
-    Private(PrivateName, JsFunction),
+    /// A class field definition with a private name, by the key of the name.
+    Private(usize, JsFunction),
 }
 
 unsafe impl Trace for ClassFieldDefinition {
@@ -183,8 +183,10 @@ pub struct OrdinaryFunction {
     /// The `[[Fields]]` internal slot.
     fields: ThinVec<ClassFieldDefinition>,
 
-    /// The `[[PrivateMethods]]` internal slot.
-    private_methods: ThinVec<(PrivateName, PrivateElement)>,
+    /// The number of elements in the `[[PrivateMethods]]` internal slot. A getter and a
+    /// setter with the same name are one element. The methods themselves are in the class's
+    /// private environment, the innermost one in [`Self::environments`].
+    private_method_count: u32,
 }
 
 impl JsData for OrdinaryFunction {
@@ -230,7 +232,7 @@ impl OrdinaryFunction {
             script_or_module,
             realm,
             fields: ThinVec::default(),
-            private_methods: ThinVec::default(),
+            private_method_count: 0,
         }
     }
 
@@ -326,18 +328,29 @@ impl OrdinaryFunction {
     }
 
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
-    pub(crate) fn push_field_private(&mut self, name: PrivateName, value: JsFunction) {
-        self.fields.push(ClassFieldDefinition::Private(name, value));
+    pub(crate) fn push_field_private(&mut self, key: usize, value: JsFunction) {
+        self.fields.push(ClassFieldDefinition::Private(key, value));
     }
 
-    /// Returns the values of the `[[PrivateMethods]]` internal slot.
-    pub(crate) fn get_private_methods(&self) -> &[(PrivateName, PrivateElement)] {
-        &self.private_methods
+    /// The number of elements in the `[[PrivateMethods]]` internal slot.
+    pub(crate) const fn private_method_count(&self) -> u32 {
+        self.private_method_count
     }
 
-    /// Pushes a private method to the `[[PrivateMethods]]` internal slot if present.
-    pub(crate) fn push_private_method(&mut self, name: PrivateName, method: PrivateElement) {
-        self.private_methods.push((name, method));
+    /// Count one more element in the `[[PrivateMethods]]` internal slot.
+    pub(crate) fn count_private_method(&mut self) {
+        self.private_method_count += 1;
+    }
+
+    /// The brand of the objects that this class's constructor initialised, if the class has
+    /// private methods or accessors.
+    pub(crate) fn private_brand(&self) -> Option<usize> {
+        if self.private_method_count == 0 {
+            return None;
+        }
+        self.environments
+            .innermost_private_environment()
+            .map(PrivateEnvironment::instance_brand)
     }
 
     /// Gets the `Realm` from where this function originates.

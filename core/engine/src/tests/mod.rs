@@ -15,6 +15,7 @@ mod iterators;
 mod job;
 mod lazy_functions;
 mod operators;
+mod private_names;
 mod promise;
 mod property_flags;
 pub(crate) mod realm_free;

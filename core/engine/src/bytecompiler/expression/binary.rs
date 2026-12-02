@@ -163,7 +163,7 @@ impl ByteCompiler<'_> {
     }
 
     pub(crate) fn compile_binary_in_private(&mut self, binary: &BinaryInPrivate, dst: &Register) {
-        let index = self.get_or_insert_private_name(*binary.lhs());
+        let index = self.get_or_insert_private_name_cache(*binary.lhs());
         self.compile_expr(binary.rhs(), dst);
         self.bytecode
             .emit_in_private(dst.variable(), index.into(), dst.variable());

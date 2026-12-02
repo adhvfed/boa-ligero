@@ -277,7 +277,7 @@ impl ByteCompiler<'_> {
                         }
                     }
                     Expression::PropertyAccess(PropertyAccess::Private(access)) => {
-                        let index = self.get_or_insert_private_name(access.field());
+                        let index = self.get_or_insert_private_name_cache(access.field());
                         self.compile_expr(access.target(), &this);
                         self.bytecode.emit_get_private_field(
                             function.variable(),

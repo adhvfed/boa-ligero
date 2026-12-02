@@ -1,7 +1,4 @@
-use crate::{
-    Context, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
-    object::{JsObject, PrivateName},
-};
+use crate::{Context, JsNativeError, JsResult, JsString, JsSymbol, JsValue, object::JsObject};
 use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
 use boa_gc::{Finalize, Gc, Trace};
 
@@ -14,7 +11,7 @@ pub(crate) use self::{
         DeclarativeEnvironment, DeclarativeEnvironmentKind, FunctionEnvironment, FunctionSlots,
         LexicalEnvironment, ThisBindingStatus,
     },
-    private::PrivateEnvironment,
+    private::{PrivateEnvironment, PrivateNameCache, PrivateNameKind, ResolvedPrivateName},
 };
 
 /// A single node in the environment chain.
@@ -31,7 +28,7 @@ pub(crate) struct EnvironmentNode {
 
 /// A node in the private environment chain.
 ///
-/// Private environments are immutable after they are pushed. Keeping them in
+/// A private environment always has the same outer environments. Keeping them in
 /// the same persistent shape as the ordinary environment chain makes cloning
 /// an [`EnvironmentStack`] independent of the number of private environments
 /// it contains.
@@ -384,21 +381,44 @@ impl EnvironmentStack {
         }
     }
 
-    /// `ResolvePrivateIdentifier ( privEnv, identifier )`
+    /// `ResolvePrivateIdentifier ( privEnv, identifier )`, with the cache of the identifier in
+    /// the running code block.
     ///
     /// More information:
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-resolve-private-identifier
-    pub(crate) fn resolve_private_identifier(&self, identifier: JsString) -> Option<PrivateName> {
-        let mut current = self.private_tip.as_deref();
+    pub(crate) fn resolve_private_identifier_cached(
+        &self,
+        identifier: &JsString,
+        cache: &PrivateNameCache,
+    ) -> Option<ResolvedPrivateName> {
+        let tip = self.private_tip.as_deref()?;
+        let tip_id = tip.environment.id();
+        if let Some((depth, slot)) = cache.get(tip_id) {
+            let mut node = tip;
+            for _ in 0..depth {
+                node = node.parent.as_deref()?;
+            }
+            return Some(node.environment.resolve(slot as usize));
+        }
+
+        let mut current = Some(tip);
+        let mut depth = 0;
         while let Some(node) = current {
-            if node.environment.descriptions().contains(&identifier) {
-                return Some(PrivateName::new(identifier, node.environment.id()));
+            if let Some(slot) = node.environment.slot_of(identifier) {
+                cache.set(tip_id, depth, slot as u32);
+                return Some(node.environment.resolve(slot));
             }
             current = node.parent.as_deref();
+            depth += 1;
         }
         None
+    }
+
+    /// The innermost private environment, which belongs to the class being defined.
+    pub(crate) fn innermost_private_environment(&self) -> Option<&PrivateEnvironment> {
+        self.private_tip.as_deref().map(|node| &*node.environment)
     }
 
     /// Return all private name descriptions in all private environments.

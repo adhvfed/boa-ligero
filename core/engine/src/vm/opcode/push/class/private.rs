@@ -2,9 +2,9 @@ use crate::{
     Context, JsExpect, JsResult,
     builtins::function::OrdinaryFunction,
     js_str, js_string,
-    object::{PrivateElement, internal_methods::InternalMethodPropertyContext},
+    object::internal_methods::InternalMethodPropertyContext,
     property::PropertyDescriptor,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    vm::opcode::{IndexOperand, Operation, RegisterOperand, set::with_class_private_name},
 };
 
 /// `PushClassPrivateMethod` implements the Opcode Operation for `Opcode::PushClassPrivateMethod`
@@ -61,13 +61,13 @@ impl PushClassPrivateMethod {
             .js_expect("method must be function object")?
             .set_home_object(prototype.clone());
 
+        with_class_private_name(index, context, |environment, slot| {
+            environment.define_method(slot, value.clone(), false)
+        })?;
         object
             .downcast_mut::<OrdinaryFunction>()
             .js_expect("class must be function object")?
-            .push_private_method(
-                object.private_name(name),
-                PrivateElement::Method(value.clone()),
-            );
+            .count_private_method();
         Ok(())
     }
 }
@@ -93,27 +93,21 @@ impl PushClassPrivateGetter {
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into());
         let value = context.vm.get_register(value.into());
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
 
         let value = value.as_callable().js_expect("getter must be callable")?;
         let object = object
             .as_object()
             .js_expect("class must be function object")?;
 
-        object
-            .downcast_mut::<OrdinaryFunction>()
-            .js_expect("class must be function object")?
-            .push_private_method(
-                object.private_name(name),
-                PrivateElement::Accessor {
-                    getter: Some(value.clone()),
-                    setter: None,
-                },
-            );
+        let (is_new, _) = with_class_private_name(index, context, |environment, slot| {
+            environment.define_accessor(slot, Some(value.clone()), None, false)
+        })?;
+        if is_new {
+            object
+                .downcast_mut::<OrdinaryFunction>()
+                .js_expect("class must be function object")?
+                .count_private_method();
+        }
         Ok(())
     }
 }
@@ -139,27 +133,21 @@ impl PushClassPrivateSetter {
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into());
         let value = context.vm.get_register(value.into());
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
 
         let value = value.as_callable().js_expect("getter must be callable")?;
         let object = object
             .as_object()
             .js_expect("class must be function object")?;
 
-        object
-            .downcast_mut::<OrdinaryFunction>()
-            .js_expect("class must be function object")?
-            .push_private_method(
-                object.private_name(name),
-                PrivateElement::Accessor {
-                    getter: None,
-                    setter: Some(value.clone()),
-                },
-            );
+        let (is_new, _) = with_class_private_name(index, context, |environment, slot| {
+            environment.define_accessor(slot, None, Some(value.clone()), false)
+        })?;
+        if is_new {
+            object
+                .downcast_mut::<OrdinaryFunction>()
+                .js_expect("class must be function object")?
+                .count_private_method();
+        }
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ use crate::{
         function::{OrdinaryFunction, ThisMode},
     },
     bytecompiler::LazyFunction,
+    environments::PrivateNameCache,
     object::JsObject,
 };
 use bitflags::bitflags;
@@ -356,6 +357,11 @@ pub struct CodeBlock {
     /// `base_class` clone on the hot path.
     pub(crate) element_ic: Box<[ElementIC]>,
 
+    /// The caches of the private names that this code reads, writes or checks with `in`, by the
+    /// index operand of those instructions.
+    #[unsafe_ignore_trace]
+    pub(crate) private_name_caches: Box<[PrivateNameCache]>,
+
     /// Bytecode to source code mapping.
     pub(crate) source_info: SourceInfo,
 
@@ -429,6 +435,7 @@ impl CodeBlock {
             pure_range_loop_observed: Cell::new(false),
             pure_numeric_loop_cache: Cell::new(PureNumericLoopCache::default()),
             element_ic: Box::default(),
+            private_name_caches: Box::default(),
             source_info: SourceInfo::new(
                 SourceMap::new(Box::default(), SourcePath::None),
                 name,
@@ -1026,6 +1033,20 @@ impl CodeBlock {
     }
 
     /// Get the [`JsString`] constant from the [`CodeBlock`].
+    ///
+    /// # Panics
+    ///
+    /// If the type of the [`Constant`] is not [`Constant::String`].
+    /// Or `index` is greater or equal to length of `constants`.
+    pub(crate) fn constant_string_ref(&self, index: usize) -> &JsString {
+        if let Some(Constant::String(value)) = self.constants.get(index) {
+            return value;
+        }
+
+        panic!("expected string constant at index {index}")
+    }
+
+    /// Get the string constant from the [`CodeBlock`].
     ///
     /// # Panics
     ///

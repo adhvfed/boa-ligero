@@ -2,7 +2,7 @@ use crate::{
     Context, JsExpect, JsResult,
     builtins::function::OrdinaryFunction,
     object::JsFunction,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    vm::opcode::{IndexOperand, Operation, RegisterOperand, set::with_class_private_name},
 };
 
 /// `PushClassField` implements the Opcode Operation for `Opcode::PushClassField`
@@ -76,13 +76,11 @@ impl PushClassFieldPrivate {
         (class, function, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let key = with_class_private_name(index, context, |environment, slot| {
+            environment.resolve(slot).key
+        })?;
         let class = context.vm.get_register(class.into());
         let function = context.vm.get_register(function.into());
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
 
         let function = function
             .as_object()
@@ -99,10 +97,7 @@ impl PushClassFieldPrivate {
         class
             .downcast_mut::<OrdinaryFunction>()
             .js_expect("class must be function object")?
-            .push_field_private(
-                class.private_name(name),
-                JsFunction::from_object_unchecked(function.clone()),
-            );
+            .push_field_private(key, JsFunction::from_object_unchecked(function.clone()));
         Ok(())
     }
 }

@@ -1,7 +1,25 @@
 use crate::{
     Context, JsExpect, JsResult,
+    environments::ResolvedPrivateName,
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
+
+/// Resolve a private name that the running code block uses, with its cache.
+///
+/// `index` is the position of the name's cache in the code block.
+#[inline(always)]
+pub(crate) fn resolve_private_name_reference(
+    index: IndexOperand,
+    context: &Context,
+) -> JsResult<ResolvedPrivateName> {
+    let frame = context.vm.frame();
+    let code = frame.code_block();
+    let cache = &code.private_name_caches[usize::from(index)];
+    Ok(frame
+        .environments
+        .resolve_private_identifier_cached(code.constant_string_ref(cache.name as usize), cache)
+        .js_expect("private name must be in environment")?)
+}
 
 /// `GetPrivateField` implements the Opcode Operation for `Opcode::GetPrivateField`
 ///
@@ -16,19 +34,9 @@ impl GetPrivateField {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
         let object = context.vm.get_register(object.into()).clone();
         let object = object.to_object(context)?;
-        let name = context
-            .vm
-            .frame()
-            .environments
-            .resolve_private_identifier(name)
-            .js_expect("private name must be in environment")?;
+        let name = resolve_private_name_reference(index, context)?;
 
         let result = object.private_get(&name, context)?;
         context.vm.set_register(dst.into(), result);
