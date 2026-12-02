@@ -13,6 +13,9 @@ struct Probe {
     reads: Vec<Option<usize>>,
     /// The fused runs that ended after the point where a read was due.
     late_runs: usize,
+    /// The payments in advance, and the instructions that went back unspent.
+    refills: usize,
+    given_back: usize,
     /// Whether a fused run ended after the point where a read was due, and no
     /// read has come since.
     late_run_pending: bool,
@@ -43,6 +46,10 @@ pub(crate) struct Finished {
     pub(crate) reads: Vec<Option<usize>>,
     /// The fused runs that ended after the point where a read was due.
     pub(crate) late_runs: usize,
+    /// The times the interpreter loop paid for dispatches in advance.
+    pub(crate) refills: usize,
+    /// The instructions that the loop had paid for and gave back unspent.
+    pub(crate) given_back: usize,
 }
 
 /// Starts counting reads on this thread. The deadline passes at the read with
@@ -65,6 +72,8 @@ pub(crate) fn finish() -> Finished {
             .map(|probe| Finished {
                 reads: probe.reads,
                 late_runs: probe.late_runs,
+                refills: probe.refills,
+                given_back: probe.given_back,
             })
             .unwrap_or_default()
     })
@@ -106,6 +115,24 @@ pub(crate) fn assert_clock_read_since_late_run() {
                 !probe.late_run_pending,
                 "a slow step ran between a late fused run and the next clock read"
             );
+        }
+    });
+}
+
+/// Records a payment in advance.
+pub(crate) fn refill() {
+    PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe.refills += 1;
+        }
+    });
+}
+
+/// Records instructions that went back unspent.
+pub(crate) fn give_back(unspent: u32) {
+    PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe.given_back += unspent as usize;
         }
     });
 }

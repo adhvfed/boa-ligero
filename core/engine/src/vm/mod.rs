@@ -67,6 +67,7 @@ mod inline_cache;
 pub(crate) use inline_cache::{
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
 };
+mod prepaid;
 mod pure_reader;
 mod runtime_limits;
 
@@ -1680,6 +1681,10 @@ impl Context {
         if !self.requires_execution_checkpoints() {
             return Ok(());
         }
+        if self.prepaid_instructions != 0 {
+            self.prepaid_instructions -= 1;
+            return Ok(());
+        }
         self.check_execution_deadline()?;
         if let Some(remaining) = &mut self.instruction_budget_remaining {
             if *remaining == 0 {
@@ -1696,6 +1701,7 @@ impl Context {
         &mut self,
         count: usize,
     ) -> Result<(), crate::error::EngineError> {
+        self.give_back_prepaid_instructions();
         self.check_execution_deadline()?;
         if let Some(remaining) = &mut self.instruction_budget_remaining {
             if *remaining < count {
@@ -1718,25 +1724,33 @@ impl Context {
     #[inline]
     pub(crate) fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
         debug_assert!(usize::from(count) <= LARGEST_SOFT_RUN);
+        // Prepaid instructions come first, because they are the next ones.
+        // They end before the next clock read.
+        let prepaid = self.prepaid_instructions;
+        if prepaid >= u32::from(count) {
+            self.prepaid_instructions = prepaid - u32::from(count);
+            return true;
+        }
+        let rest = count - prepaid as u8;
         let has_deadline = self.execution_deadline.is_some();
-        if has_deadline && self.execution_deadline_check_countdown == 0 {
+        if has_deadline && prepaid == 0 && self.execution_deadline_check_countdown == 0 {
             return false;
         }
         if let Some(remaining) = &mut self.instruction_budget_remaining {
-            let Some(left) = remaining.checked_sub(usize::from(count)) else {
+            let Some(left) = remaining.checked_sub(usize::from(rest)) else {
                 return false;
             };
             *remaining = left;
         }
         #[cfg(test)]
-        if has_deadline && self.execution_deadline_check_countdown < count {
+        if has_deadline && self.execution_deadline_check_countdown < rest {
             clock_probe::late_run();
         }
         if has_deadline {
-            self.execution_deadline_check_countdown = self
-                .execution_deadline_check_countdown
-                .saturating_sub(count);
+            self.execution_deadline_check_countdown =
+                self.execution_deadline_check_countdown.saturating_sub(rest);
         }
+        self.prepaid_instructions = 0;
         true
     }
 
@@ -1755,17 +1769,14 @@ impl Context {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn fused_instruction_allowance(&self) -> u8 {
-        if self.execution_deadline.is_some() && self.execution_deadline_check_countdown == 0 {
+        if self.clock_read_is_due() {
             return 0;
         }
-        self.instruction_budget_allowance()
-    }
-
-    #[cfg(not(feature = "trace"))]
-    #[inline]
-    fn instruction_budget_allowance(&self) -> u8 {
         match self.instruction_budget_remaining {
-            Some(remaining) => u8::try_from(remaining).unwrap_or(u8::MAX),
+            Some(remaining) => {
+                u8::try_from(remaining.saturating_add(self.prepaid_instructions as usize))
+                    .unwrap_or(u8::MAX)
+            }
             None => u8::MAX,
         }
     }
@@ -1777,19 +1788,30 @@ impl Context {
     #[inline]
     pub(crate) fn charge_fused_instructions(&mut self, count: u8) {
         debug_assert!(usize::from(count) <= LARGEST_SOFT_RUN);
+        let prepaid = self.prepaid_instructions.min(u32::from(count));
+        self.prepaid_instructions -= prepaid;
+        let rest = count - prepaid as u8;
         #[cfg(test)]
-        if self.execution_deadline.is_some() && self.execution_deadline_check_countdown < count {
+        if self.execution_deadline.is_some() && self.execution_deadline_check_countdown < rest {
             clock_probe::late_run();
         }
         if let Some(remaining) = &mut self.instruction_budget_remaining {
-            debug_assert!(*remaining >= usize::from(count));
-            *remaining -= usize::from(count);
+            debug_assert!(*remaining >= usize::from(rest));
+            *remaining -= usize::from(rest);
         }
         if self.execution_deadline.is_some() {
-            self.execution_deadline_check_countdown = self
-                .execution_deadline_check_countdown
-                .saturating_sub(count);
+            self.execution_deadline_check_countdown =
+                self.execution_deadline_check_countdown.saturating_sub(rest);
         }
+    }
+
+    /// Whether the next dispatch reads the clock.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    fn clock_read_is_due(&self) -> bool {
+        self.execution_deadline_check_countdown == 0
+            && self.prepaid_instructions == 0
+            && self.execution_deadline.is_some()
     }
 
     /// Reads the clock now when the next dispatch would. A handler that goes
@@ -1798,7 +1820,7 @@ impl Context {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn read_clock_if_due(&mut self) -> Result<(), crate::error::EngineError> {
-        if self.execution_deadline_check_countdown == 0 && self.execution_deadline.is_some() {
+        if self.clock_read_is_due() {
             return self.check_execution_deadline();
         }
         Ok(())
@@ -2126,8 +2148,42 @@ impl Context {
         }
     }
 
+    /// Runs the interpreter loop while `should_continue` holds. With an
+    /// instruction budget or a deadline, and when no native code can run
+    /// inside the loop, it pays for dispatches in batches.
     #[inline]
     fn run_interpreter_while(
+        &mut self,
+        should_continue: impl Fn(&Vm) -> bool,
+    ) -> ControlFlow<CompletionRecord> {
+        #[cfg(not(feature = "trace"))]
+        if self.uses_prepaid_instructions() {
+            let result = self.run_interpreter_loop::<true>(should_continue);
+            self.give_back_prepaid_instructions();
+            return result;
+        }
+        self.run_interpreter_loop::<false>(should_continue)
+    }
+
+    /// Whether the interpreter loop pays for dispatches in advance. The
+    /// tests of metering with dispatch of one canonical instruction at a time
+    /// charge each dispatch.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    fn uses_prepaid_instructions(&self) -> bool {
+        #[cfg(test)]
+        if clock_probe::canonical_dispatch() {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        if self.active_jit_backend_id != 0 {
+            return false;
+        }
+        self.requires_execution_checkpoints()
+    }
+
+    #[inline]
+    fn run_interpreter_loop<const PREPAID: bool>(
         &mut self,
         should_continue: impl Fn(&Vm) -> bool,
     ) -> ControlFlow<CompletionRecord> {
@@ -2168,7 +2224,13 @@ impl Context {
             #[cfg(not(feature = "trace"))]
             {
                 let operands = std::ptr::NonNull::from(operands);
-                if let Err(error) = self.consume_instruction_budget() {
+                if PREPAID && self.prepaid_instructions != 0 {
+                    self.prepaid_instructions -= 1;
+                } else if let Err(error) = if PREPAID {
+                    self.refill_prepaid_instructions()
+                } else {
+                    self.consume_instruction_budget()
+                } {
                     // Route limit errors through ordinary frame unwinding.
                     if let ControlFlow::Break(record) = self.handle_error(error.into()) {
                         return ControlFlow::Break(record);
@@ -2531,6 +2593,8 @@ impl Context {
 
     #[cfg(feature = "jit")]
     pub(crate) fn run(&mut self) -> CompletionRecord {
+        // Native code reads and changes the budget directly.
+        self.give_back_prepaid_instructions();
         let Some(mut backend) = self.jit_backend.take() else {
             if let Some(record) = crate::jit::with_native_backend(self, |context, backend| {
                 if !backend.enter_native_call() {

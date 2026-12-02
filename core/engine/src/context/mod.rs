@@ -123,6 +123,11 @@ pub struct Context {
     /// for every bytecode.
     pub(crate) execution_deadline: Option<Instant>,
     pub(crate) execution_deadline_check_countdown: u8,
+    /// Instructions that the metered interpreter loop has charged to the
+    /// budget and the deadline countdown before it runs them. Zero outside
+    /// that loop. The budget that remains is this plus
+    /// `instruction_budget_remaining`.
+    pub(crate) prepaid_instructions: u32,
     /// Whether an instruction budget or execution deadline is active.
     execution_checkpoints_required: bool,
 
@@ -669,7 +674,10 @@ impl Context {
     #[inline]
     #[must_use]
     pub const fn instruction_budget_remaining(&self) -> Option<usize> {
-        self.instruction_budget_remaining
+        match self.instruction_budget_remaining {
+            Some(remaining) => Some(remaining + self.prepaid_instructions as usize),
+            None => None,
+        }
     }
 
     /// Replaces the remaining instruction budget.
@@ -680,6 +688,7 @@ impl Context {
     #[inline]
     pub const fn set_instruction_budget(&mut self, instruction_budget: usize) {
         self.instruction_budget_remaining = Some(instruction_budget);
+        self.prepaid_instructions = 0;
         self.execution_checkpoints_required = true;
     }
 
@@ -687,6 +696,7 @@ impl Context {
     #[inline]
     pub const fn clear_instruction_budget(&mut self) {
         self.instruction_budget_remaining = None;
+        self.prepaid_instructions = 0;
         self.execution_checkpoints_required = self.execution_deadline.is_some();
     }
 
@@ -705,6 +715,7 @@ impl Context {
     /// as instruction-budget accounting.
     #[inline]
     pub fn replace_execution_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.give_back_prepaid_instructions();
         let previous = std::mem::replace(&mut self.execution_deadline, deadline);
         self.execution_deadline_check_countdown = 0;
         self.execution_checkpoints_required =
@@ -734,7 +745,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn instructions_remaining(&self) -> usize {
-        self.instruction_budget_remaining.unwrap_or(usize::MAX)
+        self.instruction_budget_remaining().unwrap_or(usize::MAX)
     }
 
     /// Returns the currently active realm.
@@ -1630,6 +1641,7 @@ impl ContextBuilder {
             instruction_budget_remaining: self.instruction_budget,
             execution_deadline: None,
             execution_deadline_check_countdown: 0,
+            prepaid_instructions: 0,
             execution_checkpoints_required: self.instruction_budget.is_some(),
             kept_alive: Vec::new(),
             host_hooks,
