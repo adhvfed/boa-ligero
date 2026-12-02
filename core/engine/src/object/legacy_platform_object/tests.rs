@@ -1645,22 +1645,29 @@ function sequence(kind, seed, steps) {
 
 #[test]
 fn random_operations_agree_with_a_model_of_the_web_idl_steps() {
+    // A collection at every allocation makes each sequence slow, so there are fewer of them.
+    let seeds = if cfg!(feature = "gc-stress") {
+        "4"
+    } else {
+        "40"
+    };
     for (mode, mut context) in contexts() {
         context
             .eval(Source::from_bytes(MODEL))
             .unwrap_or_else(|error| panic!("{mode}: {error}"));
         let result = context
             .eval(Source::from_bytes(
-                r#"
+                &(format!("var SEEDS = {seeds};")
+                    + r#"
                 var failures = [];
                 for (var kind of Object.keys(KINDS)) {
-                    for (var seed = 1; seed <= 40 && failures.length < 3; seed++) {
+                    for (var seed = 1; seed <= SEEDS && failures.length < 3; seed++) {
                         var failure = sequence(kind, seed * 7919, 80);
                         if (failure) failures.push(failure);
                     }
                 }
                 failures.join('\n');
-                "#,
+                "#),
             ))
             .unwrap_or_else(|error| panic!("{mode}: {error}"));
         let result = result
@@ -1695,8 +1702,16 @@ fn a_collection_during_a_hook_keeps_everything_alive() {
 
 #[test]
 fn a_long_prototype_chain_of_legacy_platform_objects_does_not_overflow_the_stack() {
+    // With a collection at every allocation, a long chain takes very long. A chain that is a few
+    // times longer than the call depth limit still shows that the nesting is counted.
+    let (lists, stores) = if cfg!(feature = "gc-stress") {
+        ("3000", "1000")
+    } else {
+        ("100000", "20000")
+    };
     check(
-        r#"
+        &(format!("var LISTS = {lists}, STORES = {stores};")
+            + r#"
         function outcome(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
         function longChain(make, length) {
             var current = bproto;
@@ -1705,7 +1720,7 @@ fn a_long_prototype_chain_of_legacy_platform_objects_does_not_overflow_the_stack
         }
         var out = [];
         // Lists whose indices are not supported: every level asks the getter.
-        var lists = longChain((p) => __make(p, [], true), 100000);
+        var lists = longChain((p) => __make(p, [], true), LISTS);
         out.push(outcome(() => lists[5]));
         out.push(outcome(() => 5 in lists));
         out.push(outcome(() => lists.nothing));
@@ -1713,13 +1728,13 @@ fn a_long_prototype_chain_of_legacy_platform_objects_does_not_overflow_the_stack
         out.push(outcome(() => { lists[5] = 1; return 'set'; }));
         out.push(outcome(() => Reflect.get(lists, 7)));
         // Storage-like objects that all have the same name: every level looks at the next one.
-        var stores = longChain((p) => { var o = __bag('storage', p, []); __put(o, 'q', 1); return o; }, 20000);
+        var stores = longChain((p) => { var o = __bag('storage', p, []); __put(o, 'q', 1); return o; }, STORES);
         out.push(outcome(() => stores.q));
         out.push(outcome(() => Reflect.ownKeys(stores).length));
         out.push(outcome(() => delete stores.q));
         out.push(outcome(() => { stores.z = 1; return 'set'; }));
         out.join(';');
-        "#,
+        "#),
         // The reads and `in` loop over the chain. The writes and the lookups of names nest, and reach
         // the call depth limit, which is a `RangeError` and not a crash. A write to the first object
         // of the chain is the object's own setter.
