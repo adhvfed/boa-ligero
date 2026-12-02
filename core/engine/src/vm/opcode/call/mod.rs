@@ -1244,6 +1244,35 @@ mod tests {
     #[cfg(feature = "jit")]
     #[test]
     fn calls_that_skip_their_parameter_setup_stop_at_the_canonical_instruction() {
+        // With a collection on every allocation, a context costs about a tenth of a second,
+        // and the full sweep needs about a thousand of them. It compares a cold start with a
+        // warm one, which only differ in whether calls skip their parameter setup.
+        if cfg!(feature = "gc-stress") {
+            const CALL: &str = "one(1) + two(2, 1) + new Loop(1, 2).a + [1].map(function (x) { var t = 0; for (var j = 0; j < 2; j++) { t += x; } return t; })[0]";
+            let run = |budget: usize, warm: bool| {
+                let mut context = interpreter();
+                context.eval(Source::from_bytes(FUNCTIONS)).unwrap();
+                if warm {
+                    for _ in 0..6 {
+                        context.eval(Source::from_bytes(CALL)).unwrap();
+                    }
+                }
+                context.set_instruction_budget(budget);
+                let result = context.eval(Source::from_bytes(CALL));
+                (
+                    result.is_ok(),
+                    result.ok(),
+                    context.instruction_budget_remaining(),
+                )
+            };
+            let (done, _, left) = run(1_000_000, true);
+            assert!(done);
+            let needed = 1_000_000 - left.expect("a budget is set");
+            for budget in (1..=needed + 2).step_by(needed / 30 + 1) {
+                assert_eq!(run(budget, false), run(budget, true), "budget {budget}");
+            }
+            return;
+        }
         super::super::metering_tests::assert_fused_matches_canonical(FUNCTIONS, "drive(4)");
     }
 }
