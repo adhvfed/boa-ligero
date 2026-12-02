@@ -45,6 +45,9 @@ mod planned_calls;
 pub(crate) use planned_calls::ResultCollector;
 
 #[cfg(not(feature = "trace"))]
+mod lean;
+
+#[cfg(not(feature = "trace"))]
 mod register_blocks;
 #[cfg(all(feature = "jit", not(feature = "trace")))]
 pub(crate) use register_blocks::RegisterRun;
@@ -893,6 +896,10 @@ macro_rules! generate_opcodes {
             let mut handlers: [InterpreterHandler; 256] = [
                 $(pastey::paste! { [<interpret_ $Variant:snake>] },)*
             ];
+            // The arithmetic opportunity counters live in the ordinary handlers.
+            if !cfg!(feature = "arith-instrument") {
+                lean::install(&mut handlers);
+            }
             handlers[register_blocks::MARKER as usize] = register_blocks::enter;
             handlers[Opcode::Call as usize] = call::interpret_method_call;
             handlers[transfers::TAKE_TO_STACK as usize] = transfers::take_register::<true>;

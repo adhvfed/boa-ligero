@@ -252,6 +252,69 @@ impl JsValue {
         self.0.as_variant()
     }
 
+    /// Whether this value owns a reference to heap storage. A value that does not can be
+    /// overwritten or forgotten without a drop.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn has_pointer(&self) -> bool {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.has_pointer()
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            self.is_object() || self.is_string() || self.is_symbol() || self.is_bigint()
+        }
+    }
+
+    /// What `==` and `===` look at to tell the types of two values apart.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn equality_kind(&self) -> EqualityKind {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.equality_kind()
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            if self.is_null() {
+                EqualityKind::Null
+            } else if self.is_undefined() {
+                EqualityKind::Undefined
+            } else if self.is_boolean() {
+                EqualityKind::Boolean
+            } else if self.is_object() {
+                EqualityKind::Object
+            } else if self.is_string() || self.is_symbol() || self.is_bigint() {
+                EqualityKind::Other
+            } else {
+                EqualityKind::Number
+            }
+        }
+    }
+
+    /// Clones a value when the copy needs no function call: a value without a heap reference,
+    /// or an object. `None` for a string, a symbol and a bigint.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn clone_without_call(&self) -> Option<Self> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.clone_without_call().map(Self)
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            if self.is_string() || self.is_symbol() || self.is_bigint() {
+                None
+            } else {
+                Some(self.clone())
+            }
+        }
+    }
+
     /// Replaces a value, releasing any heap reference held by the old value.
     #[inline]
     pub(crate) fn overwrite(&mut self, value: Self) {
@@ -1797,6 +1860,19 @@ impl Default for JsValue {
     fn default() -> Self {
         Self::undefined()
     }
+}
+
+/// The type of a value, as far as `==` and `===` tell types apart. A number has two forms.
+#[cfg(not(feature = "trace"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EqualityKind {
+    Number,
+    Boolean,
+    Null,
+    Undefined,
+    Object,
+    /// A string, a symbol or a bigint. Comparing two of them needs a call.
+    Other,
 }
 
 /// The preferred type to convert an object to a primitive `Value`.

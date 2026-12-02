@@ -396,6 +396,46 @@ impl Clone for NanBoxedValue {
 }
 
 impl NanBoxedValue {
+    /// What `==` and `===` look at to tell the types of two values apart.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    pub(crate) fn equality_kind(&self) -> crate::value::EqualityKind {
+        use crate::value::EqualityKind;
+        let value = self.value();
+        match value & bits::MASK_KIND {
+            bits::MASK_BOOLEAN => EqualityKind::Boolean,
+            bits::MASK_OTHER if value == bits::VALUE_NULL => EqualityKind::Null,
+            bits::MASK_OTHER => EqualityKind::Undefined,
+            bits::MASK_OBJECT => EqualityKind::Object,
+            bits::MASK_STRING | bits::MASK_SYMBOL | bits::MASK_BIGINT => EqualityKind::Other,
+            // Integers and every float.
+            _ => EqualityKind::Number,
+        }
+    }
+
+    /// Clones a value when the copy needs no function call: a value without a heap reference,
+    /// or an object, whose copy only counts one more reference. `None` for a string, a symbol
+    /// and a bigint.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    pub(crate) fn clone_without_call(&self) -> Option<Self> {
+        if self.has_pointer() {
+            if self.value() & bits::POINTER_SUBTYPE != bits::OBJECT_SUBTYPE {
+                return None;
+            }
+            // SAFETY: the tag says that this is an object. The handle is forgotten, so the
+            // count that it added stays with the copy.
+            unsafe {
+                mem::forget((*self.as_object_unchecked()).clone());
+            }
+        }
+        Some(Self {
+            #[cfg(target_pointer_width = "32")]
+            half: self.half,
+            ptr: self.ptr,
+        })
+    }
+
     /// Returns whether this value owns a reference to heap storage.
     #[inline(always)]
     pub(crate) fn has_pointer(&self) -> bool {

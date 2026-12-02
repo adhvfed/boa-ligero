@@ -14,7 +14,7 @@ use crate::{
 
 pub(super) const MARKER: Opcode = Opcode::Reserved14;
 
-const WARMUP_ITERATIONS: u64 = 8;
+pub(super) const WARMUP_ITERATIONS: u64 = 8;
 const MIN_RUN_LENGTH: usize = 4;
 const MAX_RUN_LENGTH: usize = 32;
 const ENTRY_MISS_LIMIT: u8 = 8;
