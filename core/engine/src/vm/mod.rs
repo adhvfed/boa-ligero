@@ -1360,7 +1360,18 @@ impl Vm {
             }
             self.frames.set_len(depth - 1);
             self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot.sub(1));
-            std::ptr::drop_in_place(slot);
+            // Most frames own only references. Dropping them one by one avoids the
+            // calls that the generic drop makes for fields that hold nothing.
+            if frame.iterators.capacity() != 0 {
+                std::ptr::drop_in_place(&raw mut frame.iterators);
+            }
+            if frame.disposable_resources.is_some() {
+                std::ptr::drop_in_place(&raw mut frame.disposable_resources);
+            }
+            std::ptr::drop_in_place(&raw mut frame.active_runnable);
+            std::ptr::drop_in_place(&raw mut frame.environments);
+            std::ptr::drop_in_place(&raw mut frame.realm);
+            std::ptr::drop_in_place(&raw mut frame.code_block);
         }
     }
 
@@ -2054,7 +2065,8 @@ impl Context {
 
     /// Store a planned result when its collecting instructions can be skipped.
     /// Otherwise the interpreter picks it up at the original continuation.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn deliver_call_result(&mut self, place: ResultPlace, value: JsValue) {
         let count = if place == ResultPlace::ACCUMULATOR {
             2
@@ -3116,11 +3128,17 @@ impl Context {
     #[inline]
     fn exceeds_runtime_limits(&self) -> bool {
         // Subtract 1 to exclude the dummy frame at index 0.
-        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(
-            self.vm
-                .host_call_depth
-                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
-        );
+        let frames = self.vm.frames.len() - 1;
+        // Most calls run no host call, which charges nothing.
+        let recursion_depth = if self.vm.host_call_depth == 0 {
+            frames
+        } else {
+            frames.saturating_add(
+                self.vm
+                    .host_call_depth
+                    .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
+            )
+        };
         self.vm.runtime_limits.recursion_limit() <= recursion_depth
             || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
     }
