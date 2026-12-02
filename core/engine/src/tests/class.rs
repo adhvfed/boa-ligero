@@ -228,3 +228,27 @@ fn class_boolean_literal_getter_setter_names() {
         TestAction::assert_eq("c.false", 84),
     ]);
 }
+
+/// A field initializer can write a property of its own class, and a base class constructor can
+/// return the class itself, so that the class gets its own fields and methods. Neither may find
+/// the class borrowed while its elements are added.
+#[test]
+fn initializing_an_instance_does_not_borrow_the_class() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class C { x = (C.y = 1); #z = (C.w = 2); static z(o) { return o.#z; } }
+            var c = new C();
+
+            class Base { constructor(o) { return o; } }
+            class S extends Base {
+                #f = 1;
+                q = 2;
+                #m() { return 3; }
+                static read(o) { return [o.#f, o.q, o.#m()].join(); }
+            }
+            new S(S);
+        "#}),
+        TestAction::assert_eq("[C.y, C.w, C.z(c), c.x].join()", js_str!("1,2,2,1")),
+        TestAction::assert_eq("S.read(S)", js_str!("1,2,3")),
+    ]);
+}
