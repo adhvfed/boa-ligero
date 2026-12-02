@@ -542,25 +542,10 @@ impl JsObject {
     /// This has no effect on an object that is not a legacy platform object, or whose type does
     /// not have `legacy_override_builtins` (Boa then serves the reads from the caches anyway).
     pub fn set_may_have_named_properties(&self, may_have: bool) {
-        use super::legacy_platform_object::Pair;
-
-        let current = self.vtable();
-        let target = match (current.legacy.pair, may_have) {
-            (Pair::MayHaveNames, false) => {
-                // SAFETY: `Pair::MayHaveNames` marks the first field of a `LegacyPlatformObjectType`,
-                // a `repr(C)` struct of two vtables, and only `LegacyPlatformObjectType::pair`
-                // makes that mark. The pointer comes from a `&'static` type, so the second vtable
-                // is right after it and lives as long as the program.
-                unsafe { &*std::ptr::from_ref(current).add(1) }
-            }
-            (Pair::NoNames, true) => {
-                // SAFETY: `Pair::NoNames` marks the second field of the same struct, so the first
-                // one is right before it.
-                unsafe { &*std::ptr::from_ref(current).sub(1) }
-            }
-            _ => return,
-        };
-        self.inner.vtable.set(target);
+        if let Some(target) = super::legacy_platform_object::switch_vtable(self.vtable(), may_have)
+        {
+            self.inner.vtable.set(target);
+        }
     }
 
     /// Whether this object has the `[[IsHTMLDDA]]` internal slot.

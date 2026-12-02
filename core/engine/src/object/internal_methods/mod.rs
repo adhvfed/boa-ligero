@@ -474,8 +474,11 @@ pub struct InternalObjectMethods {
 /// Reads of no key are known to be ordinary.
 pub(crate) const READS_NONE: u8 = 0;
 
-/// Reads of a string or symbol key that is not an index are ordinary: the object has no
-/// own or inherited surprise for them, including a miss.
+/// A property of a string or symbol key that is not an index, and that a lookup **found** on the
+/// object or on its prototype chain, is the one that an ordinary lookup finds. A cache or a fast
+/// path may use this for a hit only. It must never use it for a miss: the key can still be a
+/// named property of a legacy platform object (`Storage` has names, and no override), and only the
+/// generic lookup asks the embedder. So a miss goes to the generic lookup.
 pub(crate) const READS_NAMED: u8 = 1;
 
 /// Reads of every key are ordinary.

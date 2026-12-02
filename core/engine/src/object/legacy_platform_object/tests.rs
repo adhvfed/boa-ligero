@@ -59,6 +59,27 @@ impl JsData for Reentrant {
     }
 }
 
+/// A list with no items, whose getter first runs the script function `onget(index)` on the list.
+#[derive(Trace, Finalize)]
+struct Mutating;
+
+impl JsData for Mutating {
+    fn legacy_platform_object_type(&self) -> Option<&'static LegacyPlatformObjectType> {
+        static MUTATING: LegacyPlatformObjectType = LegacyPlatformObjectType::new().indexed(
+            |this, index, context| {
+                ITEM_CALLS.with(|calls| calls.set(calls.get() + 1));
+                let onget = context.global_object().get(js_string!("onget"), context)?;
+                if let Some(onget) = onget.as_callable() {
+                    onget.call(&this.clone().into(), &[index.into()], context)?;
+                }
+                Ok(None)
+            },
+            |_, _| Ok(0),
+        );
+        Some(&MUTATING)
+    }
+}
+
 fn reentrant_item(this: &JsObject, _: u32, context: &mut Context) -> JsResult<Option<JsValue>> {
     let function = context
         .global_object()
@@ -146,6 +167,15 @@ fn install(context: &mut Context) {
         };
         Ok(length(&list, context)?.into())
     });
+    let mutating = NativeFunction::from_fn_ptr(|_, args, context| {
+        let prototype = args[0].as_object().expect("a prototype");
+        Ok(JsObject::new(context.root_shape(), prototype, Mutating)
+            .upcast()
+            .into())
+    });
+    context
+        .register_global_callable(js_string!("__mutating"), 1, mutating)
+        .unwrap();
     let reentrant = NativeFunction::from_fn_ptr(|_, args, context| {
         let prototype = args[0].as_object().expect("a prototype");
         let list = JsObject::new(context.root_shape(), prototype, Reentrant);
@@ -662,6 +692,10 @@ enum Kind {
     Controls,
     /// `HTMLAllCollection`: a collection with `[[IsHTMLDDA]]`.
     All,
+    /// A `Dataset` whose type was made at run time and leaked, not a `static`.
+    Leaked,
+    /// An indexed getter, a named setter, and no indexed setter.
+    IndexedReadNamedWrite,
     /// `Document`: named getter, `[LegacyOverrideBuiltIns]`, an unforgeable name.
     Document,
 }
@@ -706,6 +740,18 @@ static CONTROLS: LegacyPlatformObjectType = COLLECTION.named(bag_get_prefixed, b
 
 static ALL: LegacyPlatformObjectType = COLLECTION.html_dda();
 
+static INDEXED_READ_NAMED_WRITE: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
+    .indexed(bag_item, bag_length)
+    .named(bag_get, bag_names)
+    .named_setter(bag_set);
+
+/// A copy of [`DATASET`] in memory from `Box::leak`.
+fn leaked_dataset() -> &'static LegacyPlatformObjectType {
+    static LEAKED: std::sync::OnceLock<&'static LegacyPlatformObjectType> =
+        std::sync::OnceLock::new();
+    LEAKED.get_or_init(|| Box::leak(Box::new(DATASET)))
+}
+
 static DOCUMENT: LegacyPlatformObjectType = LegacyPlatformObjectType::new()
     .named(bag_get, bag_names)
     .legacy_override_builtins()
@@ -721,6 +767,8 @@ impl JsData for Bag {
             Kind::Options => &OPTIONS,
             Kind::Controls => &CONTROLS,
             Kind::All => &ALL,
+            Kind::Leaked => leaked_dataset(),
+            Kind::IndexedReadNamedWrite => &INDEXED_READ_NAMED_WRITE,
             Kind::Document => &DOCUMENT,
         })
     }
@@ -833,6 +881,8 @@ fn install_bags(context: &mut Context) {
             "options" => Kind::Options,
             "controls" => Kind::Controls,
             "all" => Kind::All,
+            "leaked" => Kind::Leaked,
+            "weird" => Kind::IndexedReadNamedWrite,
             "document" => Kind::Document,
             other => panic!("unknown kind {other}"),
         };
@@ -1674,5 +1724,125 @@ fn a_long_prototype_chain_of_legacy_platform_objects_does_not_overflow_the_stack
         // the call depth limit, which is a `RangeError` and not a crash. A write to the first object
         // of the chain is the object's own setter.
         "undefined;false;undefined;RangeError;set;undefined;RangeError;RangeError;RangeError;set",
+    );
+}
+
+#[test]
+fn the_claim_switches_back_and_forth_for_a_static_type_and_a_leaked_one() {
+    for kind in ["dataset", "leaked"] {
+        check(
+            &format!(
+                r#"
+                var ds = makeBag('{kind}');
+                var seen = [];
+                function readAction(d) {{ return d.action; }}
+                __put(ds, 'action', 9);
+                for (var i = 0; i < 100; i++) {{
+                    // With the claim of no names, the property of the prototype answers.
+                    __claim(ds, false);
+                    var without = readAction(ds);
+                    __claim(ds, true);
+                    var withNames = readAction(ds);
+                    if (without !== 'proto action' || withNames !== 9) seen.push(i + ':' + without + ',' + withNames);
+                }}
+                __claim(ds, true);
+                __claim(ds, true);
+                seen.push(readAction(ds));
+                seen.join(';');
+                "#
+            ),
+            "9",
+        );
+    }
+}
+
+#[test]
+fn a_miss_is_never_served_for_a_type_that_has_names() {
+    // Each function reads a property that does not exist at first. Its caches warm up with the
+    // miss. Then the name appears, and every kind of fast path must ask the embedder again.
+    check(
+        r#"
+        var out = [];
+        var storage = makeBag('storage');
+        var child = Object.create(storage);
+        var collection = makeBag('collection', 1);
+        bproto.readZ = function () { return this.zzz; };
+        bproto.addZ = function (n) { return this.zzz + n; };
+        function plain(o) { return o.zzz; }
+        function viaLocal(o) { var a = o.zzz; return a; }
+        function sum(o) { return o.zzz + 1; }
+        function asInt(o) { return o.zzz | 0; }
+        function method(o) { return o.readZ(); }
+        function methodWithArgument(o) { return o.addZ(1); }
+        function forwarded(o) { return Math.abs(o.zzz); }
+        function loop(o) { var s = 0; for (var i = 0; i < 4; i++) s += o.zzz | 0; return s; }
+        var shapes = [plain, viaLocal, sum, asInt, method, methodWithArgument, forwarded, loop];
+        for (var o of [storage, child, collection]) {
+            for (var f of shapes) for (var i = 0; i < 300; i++) f(o);
+        }
+        var before = [];
+        for (var o of [storage, child, collection]) before.push(shapes.map(f => String(f(o))).join('/'));
+        __put(storage, 'zzz', 3);
+        __put(collection, 'zzz', 3);
+        var after = [];
+        for (var o of [storage, child, collection]) after.push(shapes.map(f => String(f(o))).join('/'));
+        __drop(storage, 'zzz');
+        __drop(collection, 'zzz');
+        var gone = [];
+        for (var o of [storage, child, collection]) gone.push(shapes.map(f => String(f(o))).join('/'));
+        out.push(before.join(';'), after.join(';'), gone.join(';'));
+        out.join('|');
+        "#,
+        &{
+            let missing = "undefined/undefined/NaN/0/undefined/NaN/NaN/0";
+            let present = "3/3/4/3/3/4/3/12";
+            format!(
+                "{missing};{missing};{missing}|{present};{present};{present}|{missing};{missing};{missing}"
+            )
+        },
+    );
+}
+
+#[test]
+fn a_named_setter_takes_an_index_when_there_is_no_indexed_setter() {
+    // Web IDL asks for the named setter when the key is a String, and an index is one.
+    check(
+        r#"
+        var o = makeBag('weird', 10, 20);
+        var out = [];
+        o[1] = 7;
+        o.a = 8;
+        out.push(row(o[1], o['1'], Reflect.set(o, 0, 5), o[0]));
+        out.push(Reflect.ownKeys(o).join('|'));
+        out.push(row(Reflect.defineProperty(o, 1, { value: 1 }), Reflect.defineProperty(o, 'a', { value: 2 })));
+        out.join(';');
+        "#,
+        // The indexed items are not changed, the names "1", "0" and "a" are. A name that is an index
+        // is not visible on an object that has indexed properties. The indexed definition fails.
+        "20,20,true,10;0|1|a;false,true",
+    );
+}
+
+#[test]
+fn an_unsupported_index_calls_the_getter_once_and_goes_on_with_the_prototype() {
+    check(
+        r#"
+        var list = makeList(1, 2);
+        var out = [];
+        proto[99] = 'from proto';
+        var before = __calls();
+        out.push(list[99]);
+        out.push(__calls() - before);
+        before = __calls();
+        out.push(Object.create(list)[98], __calls() - before);
+        // The getter runs script, and the lookup uses the prototype that the object has afterwards.
+        var m = __mutating({});
+        onget = function (i) { Object.setPrototypeOf(this, { [i]: 'new prototype ' + i }); };
+        before = __calls();
+        out.push(m[5], __calls() - before, m[5]);
+        out.push(Reflect.get(m, 6, { receiver: 1 }));
+        out.map(String).join(';');
+        "#,
+        "from proto;1;undefined;1;new prototype 5;1;new prototype 5;new prototype 6",
     );
 }

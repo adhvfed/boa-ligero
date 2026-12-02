@@ -2,7 +2,10 @@ use boa_string::StaticJsStrings;
 
 use crate::{
     Context, JsResult, JsValue, js_string,
-    object::{IndexedProperties, internal_methods::InternalMethodPropertyContext},
+    object::{
+        IndexedProperties, internal_methods::InternalMethodPropertyContext,
+        legacy_platform_object::IndexRead,
+    },
     property::PropertyKey,
     vm::{
         IndexedKind,
@@ -217,14 +220,36 @@ fn get_by_value<const PUSH_KEY: bool>(
                 }
                 context.vm.set_register(dst.into(), value);
                 return Ok(());
-            } else if let Some(value) =
-                crate::object::legacy_platform_object::read_index(&object, index.get(), context)?
-            {
-                if PUSH_KEY {
-                    context.vm.set_register(key.into(), key_value.into());
+            } else {
+                match crate::object::legacy_platform_object::read_index(
+                    &object,
+                    index.get(),
+                    context,
+                )? {
+                    IndexRead::Value(value) => {
+                        if PUSH_KEY {
+                            context.vm.set_register(key.into(), key_value.into());
+                        }
+                        context.vm.set_register(dst.into(), value);
+                        return Ok(());
+                    }
+                    // The getter did not support the index, so the lookup goes on with the
+                    // prototype, like the ordinary `[[Get]]` does after its own lookup.
+                    IndexRead::Unsupported => {
+                        let receiver = context.vm.get_register(receiver.into()).clone();
+                        let context = &mut InternalMethodPropertyContext::new(context);
+                        let value = match object.__get_prototype_of__(context)? {
+                            Some(parent) => parent.__get__(&key_value, receiver, context)?,
+                            None => JsValue::undefined(),
+                        };
+                        if PUSH_KEY {
+                            context.vm.set_register(key.into(), key_value.into());
+                        }
+                        context.vm.set_register(dst.into(), value);
+                        return Ok(());
+                    }
+                    IndexRead::Ordinary => {}
                 }
-                context.vm.set_register(dst.into(), value);
-                return Ok(());
             }
         }
         PropertyKey::String(string) if *string == StaticJsStrings::LENGTH => {

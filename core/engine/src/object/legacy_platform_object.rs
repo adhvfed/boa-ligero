@@ -465,6 +465,61 @@ const fn reads_of(legacy: &LegacyHooks) -> u8 {
     }
 }
 
+impl LegacyPlatformObjectType {
+    /// The vtable that a new object of this type starts with. It is the only way to get a vtable
+    /// from a type, and it makes the address of the whole type known to
+    /// [`switch_vtable`](switch_vtable).
+    pub(crate) fn vtable(&'static self) -> &'static InternalObjectMethods {
+        // The provenance of this pointer covers the whole type, and not only the field that
+        // the object will point to. `switch_vtable` needs the other field later.
+        let _ = std::ptr::from_ref(self).expose_provenance();
+        &self.methods
+    }
+}
+
+/// Returns the other vtable of the type that `current` is a field of, if the claim of an object
+/// that has `current` must change to `may_have_names`. Returns `None` when there is nothing to
+/// change.
+///
+/// This cannot fail, which an embedder relies on when it switches back to "may have names".
+pub(crate) fn switch_vtable(
+    current: &'static InternalObjectMethods,
+    may_have_names: bool,
+) -> Option<&'static InternalObjectMethods> {
+    let first = match (current.legacy.pair, may_have_names) {
+        (Pair::MayHaveNames, true) | (Pair::NoNames, false) | (Pair::Alone, _) => return None,
+        (Pair::MayHaveNames, false) => true,
+        (Pair::NoNames, true) => false,
+    };
+    let offset = if first {
+        std::mem::offset_of!(LegacyPlatformObjectType, methods)
+    } else {
+        std::mem::offset_of!(LegacyPlatformObjectType, without_names)
+    };
+    let address = std::ptr::from_ref(current).addr() - offset;
+    let whole = std::ptr::with_exposed_provenance::<LegacyPlatformObjectType>(address);
+    // SAFETY: A vtable that has the mark `MayHaveNames` or `NoNames` is the field `methods` or
+    // `without_names` of a `LegacyPlatformObjectType`, because
+    //  - only `LegacyPlatformObjectType::pair` sets the mark, and it stores both tables in the two
+    //    fields of the one value that it returns, `methods` with `MayHaveNames` and `without_names`
+    //    with `NoNames`;
+    //  - an object gets such a table only from `LegacyPlatformObjectType::vtable`, which returns
+    //    `&self.methods` and nothing else. Its only caller is `JsData::internal_methods`. The type
+    //    `InternalObjectMethods` has no name outside of this crate, so code of an embedder cannot
+    //    write an `internal_methods` of its own that returns a copy of a marked table, and
+    //    no function of the public API returns a table or a field of the type.
+    // So `address` is the address of a `LegacyPlatformObjectType` that `vtable` was called on. That
+    // call needed a `&'static` reference, so the value is alive for the rest of the program and is
+    // never moved or modified. The call also exposed the provenance of a pointer to the whole value,
+    // which `with_exposed_provenance` picks up, so a reference to the other field is allowed.
+    let whole = unsafe { &*whole };
+    Some(if first {
+        &whole.without_names
+    } else {
+        &whole.methods
+    })
+}
+
 impl Default for LegacyPlatformObjectType {
     fn default() -> Self {
         Self::new()
@@ -492,19 +547,38 @@ fn indexed_value(
     call_hook(context, |context| getter(obj, index, context))
 }
 
+/// The result of [`read_index`].
+pub(crate) enum IndexRead {
+    /// The object has no indexed properties, or it may have an own property with the index. The
+    /// ordinary `[[Get]]` has to run.
+    Ordinary,
+    /// The value of the indexed property.
+    Value(JsValue),
+    /// The getter did not support the index, and the object has no own property with it. The
+    /// lookup goes on with the prototype, with no second call of the getter.
+    Unsupported,
+}
+
 /// Reads the indexed property `index` of a legacy platform object for `object[index]`, without a
-/// property descriptor. Returns `None` when the object has no indexed properties, or does not
-/// support `index`. Then the ordinary lookup goes on.
+/// property descriptor.
 #[inline(never)]
-pub(crate) fn read_index(
-    obj: &JsObject,
-    index: u32,
-    context: &mut Context,
-) -> JsResult<Option<JsValue>> {
-    match obj.vtable().legacy.indexed_getter {
-        Some(getter) => indexed_value(obj, getter, index, context),
-        None => Ok(None),
+pub(crate) fn read_index(obj: &JsObject, index: u32, context: &mut Context) -> JsResult<IndexRead> {
+    let Some(getter) = obj.vtable().legacy.indexed_getter else {
+        return Ok(IndexRead::Ordinary);
+    };
+    if let Some(value) = indexed_value(obj, getter, index, context)? {
+        return Ok(IndexRead::Value(value));
     }
+    // An object that supports indexed properties refuses to define one, so it has no own
+    // property with an index. Check it, because this is the spec's `OrdinaryGetOwnProperty`.
+    let no_own_elements = obj
+        .try_borrow()
+        .is_ok_and(|object| object.properties().indexed_properties.is_known_empty());
+    Ok(if no_own_elements {
+        IndexRead::Unsupported
+    } else {
+        IndexRead::Ordinary
+    })
 }
 
 /// `LegacyPlatformObjectGetOwnProperty` for an index that the object supports.
@@ -730,8 +804,14 @@ fn legacy_set_unguarded(
             call_hook(context, |context| setter(obj, index.get(), &value, context))?;
             return Ok(true);
         }
+        // Web IDL asks for a named setter when "P is a String", and an index is a String too.
+        // An indexed setter, if there is one, has already taken the index.
         if let Some(setter) = hooks.named_setter
-            && let Some(name) = name_of(&key, &hooks)
+            && let Some(name) = match &key {
+                PropertyKey::String(name) => Some(name.clone()),
+                PropertyKey::Index(index) => Some(JsString::from(index.get().to_string())),
+                PropertyKey::Symbol(_) => None,
+            }
         {
             call_hook(context, |context| setter(obj, &name, &value, context))?;
             return Ok(true);

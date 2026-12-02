@@ -60,7 +60,7 @@ pub trait JsData {
         Self: Sized, // Avoids adding this method to `NativeObject`'s vtable.
     {
         match self.legacy_platform_object_type() {
-            Some(legacy) => &legacy.methods,
+            Some(legacy) => legacy.vtable(),
             None => &ORDINARY_INTERNAL_METHODS,
         }
     }
