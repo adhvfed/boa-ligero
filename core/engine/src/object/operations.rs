@@ -12,12 +12,13 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    native_function::{NativeFunctionObject, leaf_of, run_leaf},
+    native_function::{NativeFunctionObject, leaf_of, run_leaf, run_native_function},
     object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateElement, PrivateName},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
     value::Type,
+    vm::source_info::NativeSourceInfo,
 };
 
 /// Object integrity level.
@@ -449,6 +450,21 @@ impl JsObject {
         // SKIP: 2. If IsCallable(F) is false, throw a TypeError exception.
         // NOTE(HalidOdat): For object's that are not callable we implement a special __call__ internal method
         //                  that throws on call.
+
+        // A native function without a leaf runs on the arguments in hand. The leaf of a native
+        // function needs them on the stack.
+        if self.is::<NativeFunctionObject>()
+            && self
+                .downcast_ref::<NativeFunctionObject>()
+                .is_some_and(|function| leaf_of(&function).is_none())
+        {
+            // The nested call counts like a host call, as it does when the arguments are staged.
+            let nested = usize::from(context.vm.native_active_function.is_some());
+            context.vm.host_call_depth += nested;
+            let result = run_native_function(self, this, args, NativeSourceInfo::caller(), context);
+            context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(nested);
+            return result;
+        }
 
         context.vm.stack.push(this.clone()); // this
         context.vm.stack.push(self.clone()); // func

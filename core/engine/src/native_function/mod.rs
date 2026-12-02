@@ -24,6 +24,7 @@ use crate::{
         },
     },
     realm::Realm,
+    vm::source_info::NativeSourceInfo,
 };
 
 mod continuation;
@@ -416,6 +417,22 @@ pub(crate) fn native_function_call(
     let _func = context.vm.stack.pop();
     let this = context.vm.stack.pop();
 
+    let native_source_info = context.native_source_info();
+    let result = run_native_function(obj, &this, args, native_source_info, context)?;
+    context.vm.stack.push(result);
+
+    Ok(CallValue::Complete)
+}
+
+/// Run a native function with its receiver and arguments in hand, so that a call from native
+/// code does not stage them on the stack and take them off again.
+pub(crate) fn run_native_function(
+    obj: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    native_source_info: NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     // We technically don't need this since native functions don't push any new frames to the
     // vm, but we'll eventually have to combine the native stack with the vm stack.
     if let Err(mut error) = context.check_runtime_limits() {
@@ -435,7 +452,6 @@ pub(crate) fn native_function_call(
         .clone();
 
     let depth = context.vm.frames.len();
-    let native_source_info = context.native_source_info();
     context
         .vm
         .shadow_stack
@@ -453,7 +469,7 @@ pub(crate) fn native_function_call(
     let result = if constructor.is_some() {
         function.call(&JsValue::undefined(), args, context)
     } else {
-        function.call(&this, args, context)
+        function.call(this, args, context)
     }
     .map_err(|err| err.inject_realm(context.realm().clone()));
 
@@ -463,9 +479,7 @@ pub(crate) fn native_function_call(
 
     context.vm.shadow_stack.pop();
 
-    context.vm.stack.push(result?);
-
-    Ok(CallValue::Complete)
+    result
 }
 
 /// Construct an instance of this object with the specified arguments.
