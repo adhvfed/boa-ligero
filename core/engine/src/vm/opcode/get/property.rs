@@ -6,7 +6,9 @@ use crate::{
     property::PropertyKey,
     vm::{
         IndexedKind,
-        inline_cache::{CachedRead, read_cached_through_chain, read_data_of_primitive},
+        inline_cache::{
+            CachedRead, InlineCache, read_cached_through_chain, read_data_of_primitive,
+        },
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -118,7 +120,7 @@ fn get_by_name<const LENGTH: bool>(
     // A getter can change the layouts that the cache entry depends on.
     let snapshot = object
         .uses_ordinary_property_reads()
-        .then(|| ic.getter_snapshot(&object.borrow()));
+        .then(|| InlineCache::getter_snapshot(&object.borrow()));
 
     let context = &mut InternalMethodPropertyContext::new(context);
     let result = object.__get__(&key, receiver.clone(), context)?;

@@ -577,6 +577,7 @@ impl JsObject {
 
     #[cfg(feature = "trace")]
     #[inline]
+    #[allow(clippy::unused_self)]
     fn enter_directly(&self, _argument_count: usize, _context: &mut Context) -> bool {
         false
     }

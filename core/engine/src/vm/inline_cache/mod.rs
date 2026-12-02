@@ -394,7 +394,7 @@ impl InlineCache {
 
     /// Note the layouts of a receiver and of its first prototype before a read that may run a
     /// getter, for [`Self::set_getter`]. A getter can change both objects.
-    pub(crate) fn getter_snapshot(&self, receiver: &ErasedObject) -> GetterSnapshot {
+    pub(crate) fn getter_snapshot(receiver: &ErasedObject) -> GetterSnapshot {
         let shape = receiver.shape().clone();
         let prototype_shape = shape.with_prototype(|prototype| {
             let prototype = prototype.as_ref()?;
@@ -689,6 +689,7 @@ impl InlineCache {
 /// Read a named data property from an ordinary object or its ordinary
 /// prototype chain. Returns `None` for accessors, exotic objects and missing
 /// properties, which need the generic lookup.
+#[cfg(not(feature = "trace"))]
 pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
     if !object.uses_ordinary_named_reads() {
         return None;
