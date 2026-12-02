@@ -547,40 +547,6 @@ fn indexed_value(
     call_hook(context, |context| getter(obj, index, context))
 }
 
-/// The result of [`read_index`].
-pub(crate) enum IndexRead {
-    /// The object has no indexed properties, or it may have an own property with the index. The
-    /// ordinary `[[Get]]` has to run.
-    Ordinary,
-    /// The value of the indexed property.
-    Value(JsValue),
-    /// The getter did not support the index, and the object has no own property with it. The
-    /// lookup goes on with the prototype, with no second call of the getter.
-    Unsupported,
-}
-
-/// Reads the indexed property `index` of a legacy platform object for `object[index]`, without a
-/// property descriptor.
-#[inline(never)]
-pub(crate) fn read_index(obj: &JsObject, index: u32, context: &mut Context) -> JsResult<IndexRead> {
-    let Some(getter) = obj.vtable().legacy.indexed_getter else {
-        return Ok(IndexRead::Ordinary);
-    };
-    if let Some(value) = indexed_value(obj, getter, index, context)? {
-        return Ok(IndexRead::Value(value));
-    }
-    // An object that supports indexed properties refuses to define one, so it has no own
-    // property with an index. Check it, because this is the spec's `OrdinaryGetOwnProperty`.
-    let no_own_elements = obj
-        .try_borrow()
-        .is_ok_and(|object| object.properties().indexed_properties.is_known_empty());
-    Ok(if no_own_elements {
-        IndexRead::Unsupported
-    } else {
-        IndexRead::Ordinary
-    })
-}
-
 /// `LegacyPlatformObjectGetOwnProperty` for an index that the object supports.
 fn indexed_descriptor(value: JsValue, writable: bool) -> PropertyDescriptor {
     PropertyDescriptor::builder()
