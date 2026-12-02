@@ -75,6 +75,10 @@ pub(super) unsafe fn return_register<const TAKE: bool>(
     operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
+    #[cfg(test)]
+    if context.vm.fused_register_returns_disabled {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
     if use_canonical(context) || context.vm.frame().construct() || !charge_extra(context, 2) {
         return Opcode::dispatch_canonical(context, pc, completion);
     }
@@ -316,9 +320,35 @@ mod tests {
         assert!(context.vm.fused_register_returns - before >= 10);
     }
 
+    /// Runs `drive(3)` with an instruction budget, with or without the fused return.
+    fn drive_with_budget(budget: usize, fused: bool) -> (bool, Option<JsValue>, Option<usize>) {
+        let mut context = interpreter();
+        eval(&mut context, RETURNS);
+        context.vm.fused_register_returns_disabled = !fused;
+        context.set_instruction_budget(budget);
+        let result = context.eval(Source::from_bytes("drive(3)"));
+        let used = context.vm.fused_register_returns;
+        assert!(!fused || !result.is_ok() || budget < 1_000 || used >= 6);
+        (
+            result.is_ok(),
+            result.ok(),
+            context.instruction_budget_remaining(),
+        )
+    }
+
     #[test]
-    fn returning_a_register_stops_at_the_canonical_instruction_under_metering() {
-        super::super::metering_tests::assert_fused_matches_canonical(RETURNS, "drive(3)");
+    fn returning_a_register_stops_at_the_instruction_that_three_dispatches_stop_at() {
+        let (done, _, left) = drive_with_budget(1_000_000, false);
+        assert!(done);
+        let needed = 1_000_000 - left.expect("a budget is set");
+        assert_eq!(drive_with_budget(1_000_000, true).2, left);
+        for budget in 1..=needed + 2 {
+            assert_eq!(
+                drive_with_budget(budget, true),
+                drive_with_budget(budget, false),
+                "budget {budget}"
+            );
+        }
     }
 
     #[test]
