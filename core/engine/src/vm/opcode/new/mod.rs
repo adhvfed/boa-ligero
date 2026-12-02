@@ -52,7 +52,7 @@ impl New {
     /// Enter a frame for a constructor that needs only a frame, with a new `this` object.
     /// Returns `false`, having changed nothing, if the constructor needs more.
     #[cfg(not(feature = "trace"))]
-    #[inline(always)]
+    #[inline(never)]
     fn enter_directly(argument_count: usize, context: &mut Context) -> JsResult<bool> {
         if context.collects_jit_feedback() || !context.allows_direct_entry() {
             return Ok(false);

@@ -4,6 +4,8 @@ use boa_string::JsString;
 use dynify::Dynify;
 
 use super::{IndexOperand, Opcode, RegisterOperand};
+#[cfg(not(feature = "trace"))]
+use crate::vm::call_frame::CallFrameFlags;
 use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
     builtins::{
@@ -17,7 +19,7 @@ use crate::{
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
     native_function::{NativeFunctionObject, NativeFunctionPointer, leaf_of, run_leaf},
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::{ResultPlace, call_frame::CallFrameFlags, opcode::Operation},
+    vm::{ResultPlace, opcode::Operation},
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
