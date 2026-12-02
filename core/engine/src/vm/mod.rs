@@ -234,6 +234,8 @@ pub struct Vm {
     pub(crate) short_method_calls: u64,
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) direct_calls_reusing_arguments: u64,
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) direct_constructs: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
     pub(crate) boxed_register_hits: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -895,6 +897,8 @@ impl Vm {
             short_method_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             direct_calls_reusing_arguments: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            direct_constructs: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
             boxed_register_hits: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -1205,6 +1209,7 @@ impl Vm {
         function: &OrdinaryFunction,
         argument_count: usize,
         reuse_arguments: bool,
+        flags: CallFrameFlags,
     ) {
         let code = &function.code;
         let argument_count = argument_count as u32;
@@ -1242,6 +1247,7 @@ impl Vm {
                 argument_count: slots.argument_count,
                 this_offset: slots.this_offset,
                 env_fp,
+                flags,
                 ..CallFrame::new(
                     code.clone(),
                     active_runnable,

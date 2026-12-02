@@ -257,6 +257,8 @@ pub(crate) enum CallEntry {
     Cold(u8),
     /// A call only needs a frame and the runtime limit checks.
     Direct,
+    /// Like [`Self::Direct`], but a call first tries to run the code without a frame.
+    ShortMethod,
     /// A call can need a scope, an error, or a call plan.
     General,
 }
@@ -564,6 +566,21 @@ impl CodeBlock {
     pub(crate) fn enters_directly(&self) -> bool {
         match self.call_entry.get() {
             CallEntry::Direct => true,
+            CallEntry::General | CallEntry::ShortMethod => false,
+            CallEntry::Cold(calls) => {
+                self.classify_call_entry(calls);
+                false
+            }
+        }
+    }
+
+    /// Whether an interpreted call needs only a frame once the attempt to run the code
+    /// without one has failed.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn enters_directly_after_short_method(&self) -> bool {
+        match self.call_entry.get() {
+            CallEntry::Direct | CallEntry::ShortMethod => true,
             CallEntry::General => false,
             CallEntry::Cold(calls) => {
                 self.classify_call_entry(calls);
@@ -583,9 +600,10 @@ impl CodeBlock {
             || self.has_binding_identifier()
             || self.has_function_scope()
             || self.emotion_hash_instruction_base().is_some()
-            || self.bytecode.has_short_method(self)
         {
             CallEntry::General
+        } else if self.bytecode.has_short_method(self) {
+            CallEntry::ShortMethod
         } else {
             CallEntry::Direct
         });

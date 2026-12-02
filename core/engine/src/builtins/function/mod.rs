@@ -1249,7 +1249,10 @@ fn template_function_prototype(constructor: &JsObject, context: &Context) -> Opt
 /// that has this prototype. The cache reads the live `prototype` on each call.
 ///
 /// <https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor>
-fn construct_receiver(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn construct_receiver(
+    new_target: &JsValue,
+    context: &mut Context,
+) -> JsResult<JsObject> {
     let own_prototype = new_target.as_object_borrowed().and_then(|target| {
         template_function_prototype(&target, context)
             .or_else(|| context.constructor_prototypes().own_prototype(&target))

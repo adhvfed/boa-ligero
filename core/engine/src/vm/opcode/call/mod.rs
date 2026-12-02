@@ -17,7 +17,7 @@ use crate::{
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
     native_function::{NativeFunctionObject, NativeFunctionPointer, leaf_of, run_leaf},
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::{ResultPlace, opcode::Operation},
+    vm::{ResultPlace, call_frame::CallFrameFlags, opcode::Operation},
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
@@ -473,9 +473,12 @@ impl Call {
                 {
                     // The callee stays in the header of the new frame.
                     let reuse_arguments = context.try_charge_argument_prologue(&function.code);
-                    context
-                        .vm
-                        .push_direct_frame(function, argument_count, reuse_arguments);
+                    context.vm.push_direct_frame(
+                        function,
+                        argument_count,
+                        reuse_arguments,
+                        CallFrameFlags::empty(),
+                    );
                     return Ok(false);
                 }
             }
@@ -560,6 +563,24 @@ impl Call {
                         | super::short_methods::Plan::Initializer(_) => {}
                     }
                 }
+            }
+
+            // Code that has a plan to run without a frame can still enter a frame
+            // directly when the plan does not apply.
+            #[cfg(not(feature = "trace"))]
+            if SHORT_METHODS
+                && !context.collects_jit_feedback()
+                && context.allows_direct_entry()
+                && function.code.enters_directly_after_short_method()
+            {
+                let reuse_arguments = context.try_charge_argument_prologue(&function.code);
+                context.vm.push_direct_frame(
+                    &function,
+                    argument_count,
+                    reuse_arguments,
+                    CallFrameFlags::empty(),
+                );
+                return Ok(false);
             }
 
             // The general path can complete the call and release the stack's
@@ -1173,10 +1194,16 @@ mod tests {
         function one(a) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } return t; }
         function two(a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a - (b | 0); } return t; }
         function three(a, b, c) { var t = 0; for (var i = 0; i < 2; i++) { t += a + b + c; } return t; }
+        function Pair(a, b) { this.a = a; this.b = b; }
+        function Loop(a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } this.a = t; this.b = b; }
+        function Early(a) { if (a > 2) { return { early: a }; } this.a = a; return 5; }
+        var methods = { twice: function (a) { return a + a; }, total: function (a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a + b; } return t; } };
         function drive(n) {
             var s = 0;
             for (var i = 0; i < n; i++) {
                 s += one(i) + two(i, 1) + three(i, 2, 3) + two(i) + one(i, 2, 3);
+                s += new Pair(i, 1).a + new Loop(i, 2).a + (new Pair(i).b | 0) + (new Early(i).early | 0) + (new Early(i).a | 0);
+                s += methods.twice(i) + methods.total(i, 1);
             }
             return s;
         }
@@ -1198,8 +1225,9 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ));
         let result = context.eval(Source::from_bytes("drive(10)")).unwrap();
-        assert_eq!(result, JsValue::new(530));
+        assert_eq!(result, JsValue::new(910));
         assert!(context.vm.direct_calls_reusing_arguments > 30);
+        assert!(context.vm.direct_constructs > 20);
     }
 
     #[cfg(feature = "jit")]

@@ -1,5 +1,11 @@
 use super::IndexOperand;
 use crate::{Context, JsExpect, JsResult, error::JsNativeError, vm::opcode::Operation};
+#[cfg(not(feature = "trace"))]
+use crate::{
+    JsObject,
+    builtins::function::{OrdinaryFunction, construct_receiver},
+    vm::call_frame::CallFrameFlags,
+};
 
 /// `New` implements the Opcode Operation for `Opcode::New`
 ///
@@ -21,6 +27,10 @@ impl New {
         argument_count: IndexOperand,
         context: &mut Context,
     ) -> JsResult<bool> {
+        #[cfg(not(feature = "trace"))]
+        if Self::enter_directly(argument_count.into(), context)? {
+            return Ok(false);
+        }
         let func = context
             .vm
             .stack
@@ -37,6 +47,65 @@ impl New {
         context.vm.stack.push(cons.clone()); // Push new.target
 
         cons.__construct__(argument_count.into()).resolve(context)
+    }
+
+    /// Enter a frame for a constructor that needs only a frame, with a new `this` object.
+    /// Returns `false`, having changed nothing, if the constructor needs more.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    fn enter_directly(argument_count: usize, context: &mut Context) -> JsResult<bool> {
+        if context.collects_jit_feedback() || !context.allows_direct_entry() {
+            return Ok(false);
+        }
+        let func = context
+            .vm
+            .stack
+            .calling_convention_get_function(argument_count);
+        let Some(constructor) = func.as_object_borrowed() else {
+            return Ok(false);
+        };
+        if !constructor.is::<OrdinaryFunction>() || !constructor.is_constructor() {
+            return Ok(false);
+        }
+        // SAFETY: The type was checked above. Nothing in this block runs JavaScript.
+        let eligible = unsafe { constructor.downcast_ref_unguarded::<OrdinaryFunction>() }
+            .is_some_and(|function| {
+                function.code.enters_directly_after_short_method()
+                    && function.get_fields().is_empty()
+                    && function.get_private_methods().is_empty()
+            });
+        if !eligible {
+            return Ok(false);
+        }
+
+        // Creating the receiver can run JavaScript (a getter of `prototype`), so the
+        // function is read again afterwards.
+        let constructor: JsObject = JsObject::clone(&constructor);
+        let receiver = construct_receiver(&constructor.clone().into(), context)?;
+        let reuse_arguments = {
+            // SAFETY: The type was checked above, and the constructor is still alive.
+            let function = unsafe { constructor.downcast_ref_unguarded::<OrdinaryFunction>() }
+                .js_expect("the constructor is an ordinary function")?;
+            context.try_charge_argument_prologue(&function.code)
+        };
+        context
+            .vm
+            .stack
+            .calling_convention_set_this(argument_count, receiver.into());
+        // SAFETY: Entering the frame runs no JavaScript, so nothing borrows the function mutably.
+        let function = unsafe { constructor.downcast_ref_unguarded::<OrdinaryFunction>() }
+            .js_expect("the constructor is an ordinary function")?;
+        #[cfg(test)]
+        {
+            context.vm.direct_constructs += 1;
+        }
+        context.vm.push_direct_frame(
+            function,
+            argument_count,
+            reuse_arguments,
+            CallFrameFlags::CONSTRUCT | CallFrameFlags::THIS_VALUE_CACHED,
+        );
+        Ok(true)
     }
 
     #[cfg(feature = "jit")]
