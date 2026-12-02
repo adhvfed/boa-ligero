@@ -409,11 +409,20 @@ impl JsObject {
     /// Reads the object's inner data as `T` without recording a borrow and without
     /// checking the runtime type tag. Returns `None` if the object is mutably borrowed.
     ///
+    /// This is [`Self::downcast_ref_unchecked`] without the `Ref` that counts the borrow, which costs
+    /// about 30 machine instructions in a hot path. It is for code that reads a few fields
+    /// and then moves on.
+    ///
     /// # Safety
     ///
-    /// The object's inner data must be an instance of `T`. Nothing may borrow the
-    /// object mutably while the reference is in use, so the code that uses it must not run
-    /// JavaScript or any other code that can reach the object.
+    /// - The object's inner data must be an instance of `T`.
+    /// - While the reference is in use, nothing may borrow the object mutably (see
+    ///   `GcRefCell::try_borrow_unguarded`), and the object must stay alive. So the code that
+    ///   uses the reference must not run JavaScript, a native function, a getter, a proxy trap
+    ///   or anything else that can reach the object. It may clone `Gc` pointers and
+    ///   `JsValue`s, move values on the stack, and allocate memory that is not garbage
+    ///   collected. Give up the reference before anything else runs.
+    /// - The caller must hold a strong reference to the object, for example in a stack slot.
     #[must_use]
     #[inline]
     #[cfg(not(feature = "trace"))]

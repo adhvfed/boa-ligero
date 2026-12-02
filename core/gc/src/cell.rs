@@ -184,11 +184,23 @@ impl<T: ?Sized> GcRefCell<T> {
     /// Reads the wrapped value without recording a borrow, returning an error if the value is
     /// currently mutably borrowed.
     ///
+    /// A normal [`try_borrow`](Self::try_borrow) adds one to the borrow count and subtracts it
+    /// again on drop, which is two writes and a call. This method only reads the borrow flag.
+    /// It does not stop a mutable borrow from starting later, so the caller must.
+    ///
     /// # Safety
     ///
-    /// Nothing may borrow the value mutably while the returned reference is in use. That
-    /// holds if the code that uses the reference runs no code that can reach the value
-    /// mutably.
+    /// While the returned reference is in use, all of these must stay true:
+    /// - No mutable borrow of this cell starts: no [`borrow_mut`](Self::borrow_mut) or
+    ///   [`try_borrow_mut`](Self::try_borrow_mut), also not through a wrapper such as
+    ///   `JsObject::borrow_mut`. This means that no code runs that could do it. JavaScript, a
+    ///   native function, a getter, a proxy trap and a finalizer can all do it. A function that
+    ///   only moves values and changes reference counts cannot.
+    /// - The cell is not freed. The caller must hold a strong reference to the `Gc` that
+    ///   owns the cell, and no code may run that could drop it.
+    ///
+    /// A collection does not break these rules by itself. It reads the borrow flag, as
+    /// `Trace` does for every cell, and it does not move or write the value.
     ///
     /// # Errors
     ///
