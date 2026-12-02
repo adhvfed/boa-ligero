@@ -1621,3 +1621,167 @@ fn static_fields_of_a_class_that_is_not_extensible_throw() -> JsResult<()> {
     );
     Ok(())
 }
+
+/// A context for each way of running code: the interpreter, the metered interpreter, and the
+/// two tiers of the JIT, when it is built in.
+fn chain_contexts() -> Vec<(&'static str, Context)> {
+    let interpreter = || {
+        #[allow(unused_mut)]
+        let mut context = Context::default();
+        #[cfg(feature = "jit")]
+        context.disable_jit();
+        context
+    };
+    let mut all = vec![("interpreter", interpreter())];
+    let mut metered = interpreter();
+    metered.set_instruction_budget(usize::MAX / 2);
+    all.push(("metered", metered));
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    for (name, optimizing) in [("baseline", false), ("optimizing", true)] {
+        let mut context = Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut context, optimizing);
+        all.push((name, context));
+    }
+    all
+}
+
+fn chain_reads() -> [usize; 3] {
+    super::CHAIN_READS.with(std::cell::Cell::get)
+}
+
+/// Reads through chains of two to six prototypes, while each object on the chain gains and
+/// loses the property, changes its attributes or its prototype, and gets a proxy or an exotic
+/// object above it. `chain_reads.expected` is what Node prints for `chain_reads.js`.
+#[test]
+fn chain_reads_match_node() {
+    let source = include_str!("chain_reads.js");
+    let expected = include_str!("chain_reads.expected").trim_end();
+    for (mode, mut context) in chain_contexts() {
+        let before = chain_reads();
+        let result = context
+            .eval(Source::from_bytes(source))
+            .unwrap_or_else(|error| panic!("{mode}: {error}"))
+            .to_string(&mut context)
+            .unwrap()
+            .to_std_string_escaped();
+        for (line, (actual, expected)) in result.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(actual, expected, "{mode}, line {}", line + 1);
+        }
+        assert_eq!(result.lines().count(), expected.lines().count(), "{mode}");
+
+        // Each kind of chain entry answered reads. The JIT reads data through the same entries.
+        let after = chain_reads();
+        let used = [0, 1, 2].map(|kind| after[kind] - before[kind]);
+        if matches!(mode, "interpreter" | "metered") {
+            assert!(used.iter().all(|&count| count > 0), "{mode}: {used:?}");
+        }
+    }
+}
+
+#[test]
+fn a_chain_entry_answers_at_every_depth_and_makes_each_prototype_unique() -> JsResult<()> {
+    let context = &mut Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    let receiver = context.eval(Source::from_bytes(
+        r#"
+        class C6 { a() {} } C6.prototype.v = 6;
+        class C5 extends C6 { b() {} }
+        class C4 extends C5 { c() {} }
+        class C3 extends C4 { d() {} }
+        class C2 extends C3 { e() {} }
+        class C1 extends C2 { f() {} }
+        new C1()
+        "#,
+    ))?;
+    let function = context.eval(Source::from_bytes(
+        "(function (o) { return [o.v, o.missing, o.f === C1.prototype.f]; })",
+    ))?;
+    let (function, code) = get_codeblock(&function, context).unwrap();
+    let read = |context: &mut Context| {
+        function
+            .call(
+                &JsValue::undefined(),
+                std::slice::from_ref(&receiver),
+                context,
+            )
+            .unwrap()
+            .to_string(context)
+            .unwrap()
+            .to_std_string_escaped()
+    };
+    assert_eq!(read(context), "6,,true");
+
+    // `v` is on the sixth prototype, and `missing` is nowhere. The seventh object on the chain is
+    // `Object.prototype`.
+    let reads: Vec<_> = code
+        .ic
+        .iter()
+        .filter_map(|ic| {
+            let chain = ic.chain.borrow();
+            let entry = chain.as_ref()?.first()?;
+            Some((
+                ic.name.to_std_string_escaped(),
+                entry.read,
+                entry.cell.len(),
+            ))
+        })
+        .collect();
+    assert!(matches!(
+        reads.as_slice(),
+        [
+            (v, super::ChainRead::Data { depth: 6, .. }, 7),
+            (missing, super::ChainRead::Missing, 7),
+        ] if v == "v" && missing == "missing"
+    ));
+    let mut prototype = receiver.as_object().unwrap().prototype();
+    while let Some(object) = prototype {
+        assert!(object.borrow().shape().is_unique());
+        prototype = object.prototype();
+    }
+
+    let before = chain_reads();
+    for _ in 0..10 {
+        assert_eq!(read(context), "6,,true");
+    }
+    let after = chain_reads();
+    assert_eq!(after[0] - before[0], 10);
+    assert_eq!(after[2] - before[2], 10);
+    Ok(())
+}
+
+#[test]
+fn a_chain_entry_keeps_no_object_alive() -> JsResult<()> {
+    let context = &mut Context::default();
+    #[cfg(feature = "jit")]
+    context.disable_jit();
+    let function = context.eval(Source::from_bytes("(function (o) { return o.v; })"))?;
+    let (function, code) = get_codeblock(&function, context).unwrap();
+    context.eval(Source::from_bytes(
+        "var o = Object.create(Object.create(Object.create({ v: 1 })));",
+    ))?;
+    for _ in 0..2 {
+        let receiver = context.eval(Source::from_bytes("o"))?;
+        assert_eq!(
+            function.call(&JsValue::undefined(), &[receiver], context)?,
+            JsValue::from(1)
+        );
+    }
+    let (cell, holder) = {
+        let chain = code.ic[0].chain.borrow();
+        let entry = &chain.as_ref().unwrap()[0];
+        (entry.cell.clone(), entry.holder.clone().unwrap())
+    };
+    assert!(cell.is_valid());
+    assert!(holder.upgrade().is_some());
+
+    context.eval(Source::from_bytes("o = null;"))?;
+    boa_gc::force_collect();
+    assert!(holder.upgrade().is_none());
+    assert!(!cell.is_valid());
+    Ok(())
+}

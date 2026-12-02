@@ -1410,6 +1410,72 @@ fn a_claim_of_no_names_does_not_serve_a_second_prototype_after_a_name_appears() 
 }
 
 #[test]
+fn a_missing_name_is_never_cached_for_a_chain_with_names() {
+    // A name can appear on a legacy platform object with no change of its layout. A cache that
+    // answered "no such property" for a chain that holds one would hide the name.
+    check(
+        r#"
+        var st = makeBag('storage');
+        var ds = makeBag('dataset');
+        __claim(ds, false);
+        var viaStorage = Object.create(Object.create(st));
+        var viaDataset = Object.create(Object.create(ds));
+        var below = Object.create(viaStorage);
+        function miss(o) { return o.zzz; }
+        for (var i = 0; i < 300; i++) { miss(viaStorage); miss(viaDataset); miss(st); miss(below); }
+        var out = [miss(viaStorage), miss(viaDataset), miss(st), miss(below)];
+        __put(st, 'zzz', 3);
+        out.push(miss(viaStorage), miss(st), miss(below));
+        __put(ds, 'zzz', 4);
+        __claim(ds, true);
+        out.push(miss(viaDataset));
+        __drop(st, 'zzz');
+        __drop(ds, 'zzz');
+        out.push(miss(viaStorage), miss(viaDataset), miss(st), miss(below));
+        __put(st, 'zzz', 5);
+        out.push(miss(below), miss(viaStorage));
+        out.join();
+        "#,
+        ",,,,3,3,3,4,,,,,5,5",
+    );
+}
+
+#[test]
+fn prototype_properties_above_a_legacy_object_follow_its_names() {
+    // A Storage-like object does not hide the properties of its prototypes, so a read through it
+    // can be cached. A claim of no names can be withdrawn at any time, so a read through a
+    // dataset-like object is not cached past it.
+    check(
+        r#"
+        var st = makeBag('storage');
+        var ds = makeBag('dataset');
+        __claim(ds, false);
+        var viaStorage = Object.create(Object.create(st));
+        var viaDataset = Object.create(Object.create(ds));
+        function read(o) { return o.action; }
+        function title(o) { return o.title; }
+        for (var i = 0; i < 300; i++) { read(viaStorage); read(viaDataset); title(viaStorage); title(viaDataset); }
+        var out = [read(viaStorage), read(viaDataset), title(viaStorage), title(viaDataset)];
+        __put(st, 'action', 1);
+        __put(st, 'title', 2);
+        out.push(read(viaStorage), title(viaStorage));
+        __put(ds, 'action', 3);
+        __put(ds, 'title', 4);
+        __claim(ds, true);
+        out.push(read(viaDataset), title(viaDataset));
+        __drop(ds, 'action');
+        out.push(read(viaDataset), title(viaDataset));
+        bproto.action = 'changed';
+        out.push(read(viaStorage), read(viaDataset));
+        delete bproto.action;
+        out.push(read(viaStorage), read(viaDataset));
+        out.join();
+        "#,
+        "proto action,proto action,proto title,proto title,proto action,proto title,3,4,proto action,4,changed,changed,1,",
+    );
+}
+
+#[test]
 fn a_claim_changes_nothing_for_a_type_without_override_builtins() {
     check(
         r#"

@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
+    rc::Rc,
 };
 
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
@@ -9,7 +10,9 @@ use crate::property::PropertyKey;
 
 use super::{
     ChangeTransition, ChangeTransitionAction, JsPrototype, Shape, Slot,
-    property_table::PropertyTableInner, shared_shape::TransitionKey,
+    chain::{ChainCell, Watchers},
+    property_table::PropertyTableInner,
+    shared_shape::TransitionKey,
 };
 
 /// The internal representation of [`UniqueShape`].
@@ -27,6 +30,12 @@ struct Inner {
     /// Revision for guards that depend on the absence of a named property.
     #[unsafe_ignore_trace]
     layout_version: Cell<u64>,
+
+    /// The cells of the prototype chains that this layout is part of.
+    //
+    // SAFETY: `Watchers` holds no garbage collected values.
+    #[unsafe_ignore_trace]
+    watchers: RefCell<Option<Box<Watchers>>>,
 }
 
 /// Represents a [`Shape`] that is not shared with any other object.
@@ -62,6 +71,7 @@ impl UniqueShape {
                 property_table: RefCell::new(property_table),
                 prototype: GcRefCell::new(prototype),
                 layout_version: Cell::new(0),
+                watchers: RefCell::default(),
             }),
         }
     }
@@ -74,6 +84,38 @@ impl UniqueShape {
         *self.inner.property_table.borrow_mut() = property_table;
         *self.inner.prototype.borrow_mut() = prototype;
         self.bump_layout_version();
+        self.changed();
+    }
+
+    /// Clear the cells of every prototype chain that this layout is part of. Each method that
+    /// changes the layout, or replaces it with a new one, calls this.
+    #[inline]
+    fn changed(&self) {
+        // The cells are cleared when the watchers are dropped, after the borrow ends.
+        let watchers = self.inner.watchers.borrow_mut().take();
+        drop(watchers);
+    }
+
+    /// Clear the cells of a chain that this layout is part of, when it changes.
+    pub(super) fn watch(&self, cell: &Rc<ChainCell>) {
+        self.inner
+            .watchers
+            .borrow_mut()
+            .get_or_insert_with(Box::default)
+            .watch(cell);
+    }
+
+    /// The valid cell of the chain that starts at the object with this layout.
+    pub(super) fn chain_cell(&self) -> Option<Rc<ChainCell>> {
+        self.inner.watchers.borrow().as_ref()?.own()
+    }
+
+    pub(super) fn set_chain_cell(&self, cell: Rc<ChainCell>) {
+        self.inner
+            .watchers
+            .borrow_mut()
+            .get_or_insert_with(Box::default)
+            .set_own(cell);
     }
 
     fn bump_layout_version(&self) {
@@ -109,6 +151,8 @@ impl UniqueShape {
         let mut property_table = self.property_table().borrow_mut();
         property_table.insert(key.property_key, key.attributes);
         self.bump_layout_version();
+        drop(property_table);
+        self.changed();
     }
 
     /// Remove a property from the [`UniqueShape`].
@@ -119,6 +163,7 @@ impl UniqueShape {
         let Some((index, _attributes)) = property_table.map.remove(key) else {
             return self.clone();
         };
+        self.changed();
 
         let index = index as usize;
 
@@ -177,6 +222,7 @@ impl UniqueShape {
         &self,
         key: &TransitionKey,
     ) -> ChangeTransition<Shape> {
+        self.changed();
         let mut property_table = self.property_table().borrow_mut();
         let Some((index, slot)) = property_table.map.get_mut(&key.property_key) else {
             unreachable!("Attribute change can only happen on existing property")
@@ -271,6 +317,7 @@ impl UniqueShape {
     ///
     /// This will cause the current shape to be invalidated, and a new [`UniqueShape`] will be returned.
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+        self.changed();
         let mut property_table = self.inner.property_table.borrow_mut();
 
         // We need to create a new unique shape,

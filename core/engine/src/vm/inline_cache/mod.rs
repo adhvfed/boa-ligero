@@ -1,6 +1,6 @@
 use arrayvec::ArrayVec;
 use itertools::Itertools;
-use std::{cell::Cell, fmt};
+use std::{cell::Cell, fmt, rc::Rc};
 
 use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
@@ -8,9 +8,10 @@ use boa_macros::{Finalize, Trace};
 use crate::{
     JsObject, JsString, JsValue,
     object::{
-        ErasedObject,
+        ErasedObject, WeakJsObject,
         shape::{
             Shape, WeakShape,
+            chain::ChainCell,
             slot::{Slot, SlotAttributes},
         },
     },
@@ -40,6 +41,22 @@ pub(crate) use native::{
 mod tests;
 
 pub(crate) const PIC_CAPACITY: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How many reads a chain entry answered on this thread: data properties, getters and
+    /// missing properties.
+    pub(crate) static CHAIN_READS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn count_chain_read(kind: usize) {
+    CHAIN_READS.with(|reads| {
+        let mut counts = reads.get();
+        counts[kind] += 1;
+        reads.set(counts);
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Element-access inline cache
@@ -196,17 +213,39 @@ pub(crate) struct GetterSnapshot {
     prototype_shape: Option<Shape>,
 }
 
-/// A data property that the receiver's second prototype owns, as in `instance`
-/// -> `Derived.prototype` -> `Base.prototype`. All three layouts are shared.
-/// The receiver's layout fixes the first prototype, and the first prototype's
-/// layout fixes the owner, so together the shapes fix where the value lives.
-#[derive(Clone, Debug, Trace, Finalize)]
-struct SecondPrototypeEntry {
-    shape: WeakShape,
-    prototype_shape: WeakShape,
-    holder_shape: WeakShape,
-    index: u32,
+/// What a chain entry found for the receiver's layout.
+#[derive(Clone, Copy, Debug)]
+enum ChainRead {
+    /// A data property of the prototype at `depth`, where the first prototype has depth 1.
+    Data { depth: u32, index: u32 },
+    /// An accessor property with a getter of the prototype at `depth`.
+    Getter { depth: u32, index: u32 },
+    /// No object on the chain has the property.
+    Missing,
 }
+
+/// A read that the prototype chain answers beyond the first prototype, or a property that the
+/// chain does not have. The receiver's layout fixes its own properties and its first prototype.
+/// The cell says whether any object on the chain changed since the entry was made.
+#[derive(Clone, Debug, Trace, Finalize)]
+struct ChainEntry {
+    shape: WeakShape,
+    /// The layout version of a unique receiver layout, which can gain a property in place.
+    #[unsafe_ignore_trace]
+    version: u64,
+    // SAFETY: A cell holds no garbage collected values.
+    #[unsafe_ignore_trace]
+    cell: Rc<ChainCell>,
+    /// The prototype that owns the property, while the cell is valid. `None` for a missing
+    /// property.
+    holder: Option<WeakJsObject>,
+    #[unsafe_ignore_trace]
+    read: ChainRead,
+}
+
+/// How many chain entries a site keeps. A site that sees more receiver layouts walks the chain for
+/// the others, because each new entry can convert prototypes to unique layouts.
+const CHAIN_CAPACITY: usize = 8;
 
 /// An inline cache entry for a property access.
 #[derive(Clone, Debug, Trace, Finalize)]
@@ -220,9 +259,10 @@ pub(crate) struct InlineCache {
     /// The last observed named-property addition at this site.
     transition: GcRefCell<Option<Box<WriteTransition>>>,
 
-    /// Reads that the second prototype serves. They are rare, so they stay
-    /// out of `entries` to keep that hot path and its entries small.
-    second_prototype: GcRefCell<Option<Box<ArrayVec<SecondPrototypeEntry, PIC_CAPACITY>>>>,
+    /// Reads that the prototype chain serves beyond the first prototype, and properties that the
+    /// chain does not have. They stay out of `entries`, whose readers, the compiled code among
+    /// them, do not check the chain.
+    chain: GcRefCell<Option<Box<ArrayVec<ChainEntry, CHAIN_CAPACITY>>>>,
 
     /// Accessor properties that the receiver or its first prototype owns. Each entry holds the
     /// slot of the getter, and the shapes that fix where it is. The getter itself is read from the
@@ -241,6 +281,10 @@ pub(crate) struct InlineCache {
     /// Whether this access site has seen too many shapes and should no longer be cached.
     #[unsafe_ignore_trace]
     pub(crate) megamorphic: Cell<bool>,
+
+    /// Whether `chain` has ever held an entry. Reads check it before they look at `chain`.
+    #[unsafe_ignore_trace]
+    has_chain: Cell<bool>,
 }
 
 impl fmt::Display for InlineCache {
@@ -264,7 +308,7 @@ impl InlineCache {
             name,
             entries: GcRefCell::new(ArrayVec::new()),
             transition: GcRefCell::new(None),
-            second_prototype: GcRefCell::new(None),
+            chain: GcRefCell::new(None),
             getters: GcRefCell::new(None),
             #[cfg(all(
                 feature = "jit",
@@ -273,6 +317,7 @@ impl InlineCache {
             ))]
             native_own: std::cell::RefCell::default(),
             megamorphic: Cell::new(false),
+            has_chain: Cell::new(false),
         }
     }
 
@@ -333,63 +378,59 @@ impl InlineCache {
         }
     }
 
-    /// Cache a data property that the second prototype of the receiver owns.
-    /// The receiver and the first prototype must be shared layouts without
-    /// the property, and both prototypes must use ordinary property reads.
-    pub(crate) fn set_second_prototype(&self, receiver: &ErasedObject) {
+    /// Cache what a walk of the prototype chain of `receiver` found: a property of `holder`, or no
+    /// property when `holder` is `None`. The objects on the chain must use
+    /// ordinary named reads for good, as far as the read went, and for a missing property every
+    /// object must use ordinary reads for every key.
+    fn set_chain(&self, receiver: &ErasedObject, holder: Option<&JsObject>, read: ChainRead) {
+        if self.megamorphic.get() {
+            return;
+        }
         let shape = receiver.shape();
-        if self.megamorphic.get() || !shape.is_shared() {
-            return;
-        }
-        let key = PropertyKey::from(self.name.clone());
-        if shape.lookup(&key).is_some() {
-            return;
-        }
-        let Some((prototype_shape, holder_shape, index)) = shape.with_prototype(|prototype| {
-            let prototype = prototype?;
-            if !prototype.uses_permanently_ordinary_named_reads() {
-                return None;
+        {
+            let mut entries = self.chain.borrow_mut();
+            let entries = entries.get_or_insert_with(Box::default);
+            entries.retain(|entry| {
+                entry.cell.is_valid()
+                    && entry.shape.is_upgradable()
+                    && !entry.shape.points_to(shape)
+            });
+            if entries.is_full() {
+                return;
             }
-            let prototype = prototype.try_borrow().ok()?;
-            let prototype_shape = prototype.shape();
-            if !prototype_shape.is_shared() || prototype_shape.lookup(&key).is_some() {
-                return None;
+        }
+        let cell = match shape.prototype() {
+            Some(first) => {
+                let Some(cell) = ChainCell::of_chain(&first) else {
+                    return;
+                };
+                cell
             }
-            prototype_shape.with_prototype(|holder| {
-                let holder = holder?;
-                if !holder.uses_permanently_ordinary_named_reads() {
-                    return None;
-                }
-                let holder = holder.try_borrow().ok()?;
-                let holder_shape = holder.shape();
-                let slot = holder_shape.lookup(&key)?;
-                (holder_shape.is_shared() && !slot.attributes.is_accessor_descriptor()).then(|| {
-                    (
-                        WeakShape::from(prototype_shape),
-                        WeakShape::from(holder_shape),
-                        slot.index,
-                    )
-                })
-            })
-        }) else {
-            return;
+            None => ChainCell::empty(),
         };
-
-        let mut entries = self.second_prototype.borrow_mut();
-        let entries = entries.get_or_insert_with(Box::default);
-        entries.retain(|entry| entry.shape.is_upgradable() && !entry.shape.points_to(shape));
-        let new_entry = SecondPrototypeEntry {
+        let covered = match read {
+            ChainRead::Data { depth, .. } | ChainRead::Getter { depth, .. } => {
+                depth as usize <= cell.len()
+            }
+            ChainRead::Missing => cell.is_complete(),
+        };
+        if !covered {
+            return;
+        }
+        // Creating weak references can collect, so prepare them outside the cache borrow.
+        let entry = ChainEntry {
             shape: shape.into(),
-            prototype_shape,
-            holder_shape,
-            index,
+            version: shape.layout_version(),
+            cell,
+            holder: holder.map(WeakJsObject::new),
+            read,
         };
-        if entries.is_full() {
-            // This list only speeds up reads from the second prototype. A full
-            // list must not stop the first-level entries of the site.
-            entries.clear();
+        let mut entries = self.chain.borrow_mut();
+        let entries = entries.get_or_insert_with(Box::default);
+        if !entries.is_full() {
+            entries.push(entry);
+            self.has_chain.set(true);
         }
-        entries.push(new_entry);
     }
 
     /// Note the layouts of a receiver and of its first prototype before a read that may run a
@@ -596,9 +637,19 @@ impl InlineCache {
     /// second prototype owns. Opcode handlers with an own-slot fast path
     /// call `read_data`, which stays small.
     #[inline]
+    #[cfg_attr(
+        feature = "trace",
+        allow(
+            dead_code,
+            reason = "the fused paths that call it are not built with tracing"
+        )
+    )]
     pub(crate) fn read_data_deep(&self, object: &ErasedObject) -> Option<JsValue> {
         self.read_data(object)
-            .or_else(|| self.read_second_prototype(object.shape()))
+            .or_else(|| match self.read_chain(object, false)? {
+                CachedRead::Value(value) => Some(value),
+                CachedRead::Getter(_) => None,
+            })
     }
 
     #[inline(never)]
@@ -615,33 +666,43 @@ impl InlineCache {
         })
     }
 
-    #[cold]
-    #[inline(never)]
-    fn read_second_prototype(&self, shape: &Shape) -> Option<JsValue> {
-        let entries = self.second_prototype.borrow();
+    /// Read through a chain entry for the receiver's layout. A getter is returned only when
+    /// `all_reads` is true, and so is a missing property, which reads as `undefined`. The caller
+    /// sets it when the receiver uses ordinary reads for every key.
+    #[inline]
+    fn read_chain(&self, object: &ErasedObject, all_reads: bool) -> Option<CachedRead> {
+        if !self.has_chain.get() {
+            return None;
+        }
+        let entries = self.chain.borrow();
+        let shape = object.shape();
+        let version = shape.layout_version();
         let entry = entries
             .as_ref()?
             .iter()
-            .find(|entry| entry.shape.points_to(shape))?;
-        shape.with_prototype(|prototype| {
-            let prototype = prototype?.try_borrow().ok()?;
-            if !entry.prototype_shape.points_to(prototype.shape()) {
-                return None;
+            .find(|entry| entry.shape.points_to(shape) && entry.version == version)?;
+        if !entry.cell.is_valid() {
+            return None;
+        }
+        let (index, getter) = match entry.read {
+            ChainRead::Data { index, .. } => (index, false),
+            ChainRead::Getter { index, .. } if all_reads => (index, true),
+            ChainRead::Missing if all_reads => {
+                #[cfg(test)]
+                count_chain_read(2);
+                return Some(CachedRead::Value(JsValue::undefined()));
             }
-            prototype.shape().with_prototype(|holder| {
-                let holder = holder?.try_borrow().ok()?;
-                entry
-                    .holder_shape
-                    .points_to(holder.shape())
-                    .then(|| {
-                        holder
-                            .properties()
-                            .storage
-                            .get(entry.index as usize)
-                            .cloned()
-                    })
-                    .flatten()
-            })
+            ChainRead::Getter { .. } | ChainRead::Missing => return None,
+        };
+        let holder = entry.holder.as_ref()?.upgrade()?;
+        let holder = holder.try_borrow().ok()?;
+        let value = holder.properties().storage.get(index as usize)?.clone();
+        #[cfg(test)]
+        count_chain_read(usize::from(getter));
+        Some(if getter {
+            CachedRead::Getter(value)
+        } else {
+            CachedRead::Value(value)
         })
     }
 
@@ -697,19 +758,23 @@ pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) ->
     let object = object.try_borrow().ok()?;
     cache
         .read_data_deep(&object)
-        .or_else(|| read_uncached_data(&object, cache))
+        .or_else(|| match read_uncached(&object, cache, false)? {
+            CachedRead::Value(value) => Some(value),
+            CachedRead::Getter(_) => None,
+        })
 }
 
 /// What a read through the cache of a named property found.
 pub(crate) enum CachedRead {
-    /// The value of a data property.
+    /// The value of a data property, or `undefined` for a property that the chain does not have.
     Value(JsValue),
     /// The getter of an accessor property: a function, or `undefined`.
     Getter(JsValue),
 }
 
-/// Like [`read_data_through_chain`], and it also finds the getter of an accessor that the cache
-/// has seen. The getter is not called here, because the call can run JavaScript.
+/// Like [`read_data_through_chain`], and it also finds the getter of an accessor, and answers for
+/// a property that no object on the chain has. The getter is not called here, because the call
+/// can run JavaScript.
 pub(crate) fn read_cached_through_chain(
     object: &JsObject,
     cache: &InlineCache,
@@ -718,13 +783,17 @@ pub(crate) fn read_cached_through_chain(
         return None;
     }
     let object = object.try_borrow().ok()?;
-    if let Some(value) = cache.read_data_deep(&object) {
+    // The fast path of the caller has already tried the first-level entries.
+    if let Some(read) = cache.read_chain(&object, true) {
+        return Some(read);
+    }
+    if let Some(value) = cache.read_data(&object) {
         return Some(CachedRead::Value(value));
     }
     if let Some(getter) = cache.read_getter(&object) {
         return Some(CachedRead::Getter(getter));
     }
-    read_uncached_data(&object, cache).map(CachedRead::Value)
+    read_uncached(&object, cache, true)
 }
 
 /// Read a named data property for a primitive receiver, from the prototype that its type has
@@ -742,49 +811,88 @@ pub(crate) fn read_data_of_primitive(prototype: &JsObject, cache: &InlineCache) 
     if !prototype.uses_ordinary_property_reads() && cache.name == StaticJsStrings::LENGTH {
         return None;
     }
-    read_uncached_data(&object, cache)
+    if let Some(CachedRead::Value(value)) = cache.read_chain(&object, false) {
+        return Some(value);
+    }
+    match read_uncached(&object, cache, false)? {
+        CachedRead::Value(value) => Some(value),
+        CachedRead::Getter(_) => None,
+    }
 }
 
-/// Resolve ordinary data properties even when many receivers share the site.
+/// Look the name of `cache` up on `object` and its prototype chain, and cache what the lookup
+/// found. Returns `None` when the generic lookup must answer: for an exotic object on the way, and
+/// for an accessor of the receiver or of its first prototype, which the generic path caches.
+///
+/// With `all_reads`, which the caller sets when the receiver uses ordinary reads for every key,
+/// it also returns the getter of an accessor further up, and `undefined` when no object on the
+/// chain has the property and every one of them uses ordinary reads for every key.
 #[cold]
-fn read_uncached_data(object: &ErasedObject, cache: &InlineCache) -> Option<JsValue> {
+fn read_uncached(
+    object: &ErasedObject,
+    cache: &InlineCache,
+    all_reads: bool,
+) -> Option<CachedRead> {
     let key = PropertyKey::from(cache.name.clone());
     if matches!(key, PropertyKey::Index(_)) {
         return None;
     }
 
-    let mut current: Option<JsObject> = None;
-    let mut depth = 0;
-    loop {
-        let borrowed = match &current {
-            Some(holder) => {
-                if !holder.uses_ordinary_named_reads() {
+    let shape = object.shape();
+    if let Some(mut slot) = shape.lookup(&key) {
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        let value = object.properties().storage[slot.index as usize].clone();
+        slot.attributes |= SlotAttributes::FOUND;
+        cache.set(shape, slot);
+        return Some(CachedRead::Value(value));
+    }
+
+    let mut all_reads = all_reads;
+    let mut next = shape.prototype();
+    let mut depth = 1;
+    while let Some(holder) = next {
+        if !holder.uses_ordinary_named_reads() {
+            return None;
+        }
+        all_reads = all_reads && holder.uses_ordinary_property_reads();
+        let borrowed = holder.try_borrow().ok()?;
+        if let Some(mut slot) = borrowed.shape().lookup(&key) {
+            let value = borrowed.properties().storage[slot.index as usize].clone();
+            drop(borrowed);
+            // The entries of the first level serve a first prototype under a shared receiver
+            // layout, and the generic path caches an accessor there.
+            let first_level = depth == 1 && shape.is_shared();
+            if slot.attributes.is_accessor_descriptor() {
+                if first_level || !all_reads || !slot.attributes.has_get() {
                     return None;
                 }
-                Some(holder.try_borrow().ok()?)
+                let read = ChainRead::Getter {
+                    depth,
+                    index: slot.index,
+                };
+                cache.set_chain(object, Some(&holder), read);
+                return Some(CachedRead::Getter(value));
             }
-            None => None,
-        };
-        let holder = borrowed.as_deref().unwrap_or(object);
-        if let Some(mut slot) = holder.shape().lookup(&key) {
-            if slot.attributes.is_accessor_descriptor() {
-                return None;
+            if first_level {
+                slot.attributes |= SlotAttributes::FOUND | SlotAttributes::PROTOTYPE;
+                cache.set(shape, slot);
+            } else {
+                let read = ChainRead::Data {
+                    depth,
+                    index: slot.index,
+                };
+                cache.set_chain(object, Some(&holder), read);
             }
-            let value = holder.properties().storage[slot.index as usize].clone();
-            if depth <= 1 {
-                slot.attributes |= SlotAttributes::FOUND;
-                if depth == 1 {
-                    slot.attributes |= SlotAttributes::PROTOTYPE;
-                }
-                cache.set(object.shape(), slot);
-            } else if depth == 2 {
-                cache.set_second_prototype(object);
-            }
-            return Some(value);
+            return Some(CachedRead::Value(value));
         }
-        let parent = holder.shape().prototype()?;
-        drop(borrowed);
-        current = Some(parent);
+        next = borrowed.shape().prototype();
         depth += 1;
     }
+    if !all_reads {
+        return None;
+    }
+    cache.set_chain(object, None, ChainRead::Missing);
+    Some(CachedRead::Value(JsValue::undefined()))
 }

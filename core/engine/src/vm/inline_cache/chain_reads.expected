@@ -1,0 +1,165 @@
+s2 shadow 0 20,20,20,20,shadow0,shadow0,shadow0,20,20,20
+s2 shadow 1 20,20,20,20,shadow1,shadow1,shadow1,20,20,20
+s2 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+s2 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+s2 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+s2 holder 20,20,20,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+s2 proto 0 20,,20,,20,,other,other miss,other,other miss,other,other miss,20,,20,,20,,,,,
+s2 proto 1 20,,20,,20,,other,other miss,other,other miss,other,other miss,20,,20,,20,,,,,
+s2 exotic 20,,20,,20,,20,proxy:nothing,20,proxy:nothing,20,proxy:nothing,20,,3,20,,3,20,,3,20,,20,,20,
+s2 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+s3 shadow 0 30,30,30,30,shadow0,shadow0,shadow0,30,30,30
+s3 shadow 1 30,30,30,30,shadow1,shadow1,shadow1,30,30,30
+s3 shadow 2 30,30,30,30,shadow2,shadow2,shadow2,30,30,30
+s3 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+s3 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+s3 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+s3 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+s3 holder 30,30,30,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+s3 proto 0 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+s3 proto 1 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+s3 proto 2 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+s3 exotic 30,,30,,30,,30,proxy:nothing,30,proxy:nothing,30,proxy:nothing,30,,3,30,,3,30,,3,30,,30,,30,
+s3 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+s4 shadow 0 40,40,40,40,shadow0,shadow0,shadow0,40,40,40
+s4 shadow 1 40,40,40,40,shadow1,shadow1,shadow1,40,40,40
+s4 shadow 2 40,40,40,40,shadow2,shadow2,shadow2,40,40,40
+s4 shadow 3 40,40,40,40,shadow3,shadow3,shadow3,40,40,40
+s4 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+s4 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+s4 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+s4 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+s4 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+s4 holder 40,40,40,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+s4 proto 0 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+s4 proto 1 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+s4 proto 2 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+s4 proto 3 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+s4 exotic 40,,40,,40,,40,proxy:nothing,40,proxy:nothing,40,proxy:nothing,40,,3,40,,3,40,,3,40,,40,,40,
+s4 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+s5 shadow 0 50,50,50,50,shadow0,shadow0,shadow0,50,50,50
+s5 shadow 1 50,50,50,50,shadow1,shadow1,shadow1,50,50,50
+s5 shadow 2 50,50,50,50,shadow2,shadow2,shadow2,50,50,50
+s5 shadow 3 50,50,50,50,shadow3,shadow3,shadow3,50,50,50
+s5 shadow 4 50,50,50,50,shadow4,shadow4,shadow4,50,50,50
+s5 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+s5 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+s5 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+s5 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+s5 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+s5 miss 5 ,,,,found5,found5,found5,,,,getter5,getter5,getter5,
+s5 holder 50,50,50,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+s5 proto 0 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+s5 proto 1 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+s5 proto 2 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+s5 proto 3 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+s5 proto 4 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+s5 exotic 50,,50,,50,,50,proxy:nothing,50,proxy:nothing,50,proxy:nothing,50,,3,50,,3,50,,3,50,,50,,50,
+s5 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+s6 shadow 0 60,60,60,60,shadow0,shadow0,shadow0,60,60,60
+s6 shadow 1 60,60,60,60,shadow1,shadow1,shadow1,60,60,60
+s6 shadow 2 60,60,60,60,shadow2,shadow2,shadow2,60,60,60
+s6 shadow 3 60,60,60,60,shadow3,shadow3,shadow3,60,60,60
+s6 shadow 4 60,60,60,60,shadow4,shadow4,shadow4,60,60,60
+s6 shadow 5 60,60,60,60,shadow5,shadow5,shadow5,60,60,60
+s6 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+s6 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+s6 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+s6 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+s6 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+s6 miss 5 ,,,,found5,found5,found5,,,,getter5,getter5,getter5,
+s6 miss 6 ,,,,found6,found6,found6,,,,getter6,getter6,getter6,
+s6 holder 60,60,60,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+s6 proto 0 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 proto 1 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 proto 2 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 proto 3 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 proto 4 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 proto 5 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+s6 exotic 60,,60,,60,,60,proxy:nothing,60,proxy:nothing,60,proxy:nothing,60,,3,60,,3,60,,3,60,,60,,60,
+s6 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+u2 shadow 0 20,20,20,20,shadow0,shadow0,shadow0,20,20,20
+u2 shadow 1 20,20,20,20,shadow1,shadow1,shadow1,20,20,20
+u2 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+u2 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+u2 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+u2 holder 20,20,20,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+u2 proto 0 20,,20,,20,,other,other miss,other,other miss,other,other miss,20,,20,,20,,,,,
+u2 proto 1 20,,20,,20,,other,other miss,other,other miss,other,other miss,20,,20,,20,,,,,
+u2 exotic 20,,20,,20,,20,proxy:nothing,20,proxy:nothing,20,proxy:nothing,20,,3,20,,3,20,,3,20,,20,,20,
+u2 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+u3 shadow 0 30,30,30,30,shadow0,shadow0,shadow0,30,30,30
+u3 shadow 1 30,30,30,30,shadow1,shadow1,shadow1,30,30,30
+u3 shadow 2 30,30,30,30,shadow2,shadow2,shadow2,30,30,30
+u3 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+u3 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+u3 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+u3 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+u3 holder 30,30,30,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+u3 proto 0 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+u3 proto 1 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+u3 proto 2 30,,30,,30,,other,other miss,other,other miss,other,other miss,30,,30,,30,,,,,
+u3 exotic 30,,30,,30,,30,proxy:nothing,30,proxy:nothing,30,proxy:nothing,30,,3,30,,3,30,,3,30,,30,,30,
+u3 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+u4 shadow 0 40,40,40,40,shadow0,shadow0,shadow0,40,40,40
+u4 shadow 1 40,40,40,40,shadow1,shadow1,shadow1,40,40,40
+u4 shadow 2 40,40,40,40,shadow2,shadow2,shadow2,40,40,40
+u4 shadow 3 40,40,40,40,shadow3,shadow3,shadow3,40,40,40
+u4 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+u4 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+u4 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+u4 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+u4 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+u4 holder 40,40,40,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+u4 proto 0 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+u4 proto 1 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+u4 proto 2 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+u4 proto 3 40,,40,,40,,other,other miss,other,other miss,other,other miss,40,,40,,40,,,,,
+u4 exotic 40,,40,,40,,40,proxy:nothing,40,proxy:nothing,40,proxy:nothing,40,,3,40,,3,40,,3,40,,40,,40,
+u4 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+u5 shadow 0 50,50,50,50,shadow0,shadow0,shadow0,50,50,50
+u5 shadow 1 50,50,50,50,shadow1,shadow1,shadow1,50,50,50
+u5 shadow 2 50,50,50,50,shadow2,shadow2,shadow2,50,50,50
+u5 shadow 3 50,50,50,50,shadow3,shadow3,shadow3,50,50,50
+u5 shadow 4 50,50,50,50,shadow4,shadow4,shadow4,50,50,50
+u5 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+u5 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+u5 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+u5 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+u5 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+u5 miss 5 ,,,,found5,found5,found5,,,,getter5,getter5,getter5,
+u5 holder 50,50,50,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+u5 proto 0 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+u5 proto 1 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+u5 proto 2 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+u5 proto 3 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+u5 proto 4 50,,50,,50,,other,other miss,other,other miss,other,other miss,50,,50,,50,,,,,
+u5 exotic 50,,50,,50,,50,proxy:nothing,50,proxy:nothing,50,proxy:nothing,50,,3,50,,3,50,,3,50,,50,,50,
+u5 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+u6 shadow 0 60,60,60,60,shadow0,shadow0,shadow0,60,60,60
+u6 shadow 1 60,60,60,60,shadow1,shadow1,shadow1,60,60,60
+u6 shadow 2 60,60,60,60,shadow2,shadow2,shadow2,60,60,60
+u6 shadow 3 60,60,60,60,shadow3,shadow3,shadow3,60,60,60
+u6 shadow 4 60,60,60,60,shadow4,shadow4,shadow4,60,60,60
+u6 shadow 5 60,60,60,60,shadow5,shadow5,shadow5,60,60,60
+u6 miss 0 ,,,,found0,found0,found0,,,,getter0,getter0,getter0,
+u6 miss 1 ,,,,found1,found1,found1,,,,getter1,getter1,getter1,
+u6 miss 2 ,,,,found2,found2,found2,,,,getter2,getter2,getter2,
+u6 miss 3 ,,,,found3,found3,found3,,,,getter3,getter3,getter3,
+u6 miss 4 ,,,,found4,found4,found4,,,,getter4,getter4,getter4,
+u6 miss 5 ,,,,found5,found5,found5,,,,getter5,getter5,getter5,
+u6 miss 6 ,,,,found6,found6,found6,,,,getter6,getter6,getter6,
+u6 holder 60,60,60,changed,changed,changed,changed,acc,acc,acc2,acc2,data again,data again,data again,data again
+u6 proto 0 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 proto 1 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 proto 2 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 proto 3 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 proto 4 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 proto 5 60,,60,,60,,other,other miss,other,other miss,other,other miss,60,,60,,60,,,,,
+u6 exotic 60,,60,,60,,60,proxy:nothing,60,proxy:nothing,60,proxy:nothing,60,,3,60,,3,60,,3,60,,60,,60,
+u6 getter 8 this ok,this ok,this ok,second,second,second,second,once,self removed,self removed,shadow,shadow
+poly 30,,,30,,,30,,,,,,,,,,,,,,0,30,,,30,,,30,,,,,,,,,,,,,,0,30,,,b changed,,,c shadow,,,,,,,,,,,,,,0
+nested 40,40,,,40,40,,,40,40,,,o own,40,p2 miss,p2 miss,o own,40,p2 miss,p2 miss,o own,40,p2 miss,p2 miss
+builtin function,function,function,function,undefined,function,,,,,,,ga1,,,,,ga1,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,,,,,,,ga1,,,,,ga1,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,,,,,,,ga1,,,,,ga1,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,now A,now Object,now Object,now Object,,now A,ga1,,,,,ga1,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,now A,now Object,now Object,now Object,,now A,ga1,,,,,ga1,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,,,,,,,ga2,,,,,ga2,function,undefined,undefined,undefined,undefined,function,function,function,function,function,undefined,function,,,,,,,ga2,,,,,ga2,function,undefined,undefined,undefined,undefined,function,function,,function,function,,function,function,,function,function,,function,function,,function,function,,function,function,,function,function,,function,function,,function,prim,prim,prim,prim,prim,prim,,,,,,
+loops 89700 300
+throw boom true,boom true,boom true,,true,,true,,true

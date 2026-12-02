@@ -1,5 +1,6 @@
 //! Implements object shapes.
 
+pub(crate) mod chain;
 pub(crate) mod property_table;
 mod root_shape;
 pub(crate) mod shared_shape;
