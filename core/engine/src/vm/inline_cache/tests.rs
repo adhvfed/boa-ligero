@@ -1512,6 +1512,85 @@ fn a_read_from_a_primitive_hits_its_cache() {
 }
 
 #[test]
+fn a_read_of_an_accessor_hits_its_cache() {
+    const SCRIPT: &str = r#"var out = [];
+function rec(name, f) { var r = []; try { r = f(); } catch (e) { r = ["threw " + e.constructor.name + ":" + e.message]; } out.push(name + ":" + JSON.stringify(r)); }
+function rd(o) { return o.x; }
+function reads(o, n) { var r = []; for (var i = 0; i < n; i++) r.push(rd(o)); return r; }
+rec("own", function () { var o = { get x() { return 1; } }; var r = reads(o, 4); Object.defineProperty(o, "x", { get: function () { return 2; }, configurable: true }); return r.concat(reads(o, 3)); });
+rec("proto", function () {
+  var p = { get x() { return this.v; } }; var a = Object.create(p), b = Object.create(p); a.v = 1; b.v = 2;
+  var r = [rd(a), rd(b), rd(a), rd(b), rd(a)];
+  Object.defineProperty(p, "x", { get: function () { return this.v * 10; }, configurable: true });
+  return r.concat([rd(a), rd(b), rd(a)]);
+});
+rec("shadow", function () { var p = { get x() { return "g"; } }; var a = Object.create(p); var r = reads(a, 4); a.x = 5; /* setter missing: ignored */ r = r.concat(reads(a, 2)); Object.defineProperty(a, "x", { value: "own", configurable: true }); return r.concat(reads(a, 3)); });
+rec("shadow-setter", function () { var p = { get x() { return "g"; }, set x(v) { this._x = v; } }; var a = Object.create(p); var r = reads(a, 4); a.x = 5; r = r.concat(reads(a, 2)); Object.defineProperty(a, "x", { value: "own", configurable: true }); return r.concat(reads(a, 3), [a._x]); });
+rec("delete", function () { var p = { get x() { return 1; }, y: 2 }; var a = Object.create(p); var r = reads(a, 4); delete p.x; r = r.concat(reads(a, 3)); Object.defineProperty(p, "x", { value: 9, configurable: true }); return r.concat(reads(a, 3)); });
+rec("throws", function () { var p = { get x() { if (this.t) throw new RangeError("t"); return 1; } }; var a = Object.create(p); var r = reads(a, 4); a.t = true; try { rd(a); r.push("no throw"); } catch (e) { r.push(e.name); } a.t = false; return r.concat(reads(a, 2)); });
+rec("setter-only", function () { var p = { set x(v) {} }; var a = Object.create(p); return reads(a, 5); });
+rec("getter-removed", function () { var p = {}; Object.defineProperty(p, "x", { get: function () { return 1; }, set: function (v) {}, configurable: true }); var a = Object.create(p); var r = reads(a, 4); Object.defineProperty(p, "x", { get: undefined, configurable: true }); return r.concat(reads(a, 3)); });
+rec("getter-to-undefined", function () { var o = { get x() { return 1; } }; var r = reads(o, 4); Object.defineProperty(o, "x", { get: undefined, configurable: true }); return r.concat(reads(o, 2)); });
+rec("shapes", function () { var p = { get x() { return this.k; } }; var r = []; for (var i = 0; i < 40; i++) { var a = Object.create(p); a.k = i; if (i % 5 == 1) a["p" + i] = 1; if (i % 7 == 2) a["q" + i] = 1; if (i % 3 == 0) a.z = 1; r.push(rd(a)); } return r.reduce(function (s, x) { return s + x; }, 0); });
+rec("proxy-proto", function () { var calls = []; var p = new Proxy({ get x() { return "t"; } }, { get: function (t, k, rcv) { calls.push(k); return "proxied"; } }); var a = Object.create(p); var r = reads(a, 4); return r.concat(calls.length); });
+rec("proxy-receiver", function () { var p = new Proxy({}, { get: function (t, k) { return "px"; } }); return reads(p, 4); });
+rec("unique-proto", function () { var p = { get x() { return "g1"; } }; for (var i = 0; i < 40; i++) p["k" + i] = i; for (var i = 0; i < 30; i += 2) delete p["k" + i]; var a = Object.create(p); var r = reads(a, 4); delete p.k1; p.after = 1; r = r.concat(reads(a, 2)); delete p.x; r = r.concat(reads(a, 2)); p.x = "data"; return r.concat(reads(a, 2)); });
+rec("setPrototypeOf", function () { var p1 = { get x() { return 1; } }, p2 = { get x() { return 2; } }, p3 = { x: 3 }; var a = Object.create(p1); var r = reads(a, 4); Object.setPrototypeOf(a, p2); r = r.concat(reads(a, 3)); Object.setPrototypeOf(a, p3); r = r.concat(reads(a, 3)); Object.setPrototypeOf(a, null); return r.concat(reads(a, 2)); });
+rec("class", function () {
+  class A { get x() { return "A" + this.n; } } class B extends A { get x() { return "B" + super.x; } } class C extends A { }
+  var a = new A(), b = new B(), c = new C(); a.n = 1; b.n = 2; c.n = 3;
+  var r = []; for (var i = 0; i < 4; i++) r.push(rd(a), rd(b), rd(c));
+  Object.defineProperty(A.prototype, "x", { get: function () { return "A2"; }, configurable: true });
+  r.push(rd(a), rd(b), rd(c));
+  return r;
+});
+rec("self-delete", function () { var o = { get x() { delete this.x; return "first"; } }; return [rd(o), rd(o), rd(o)]; });
+rec("self-define", function () { var p = { get x() { Object.defineProperty(this, "x", { value: "mine", configurable: true }); return "g"; } }; var r = []; for (var i = 0; i < 3; i++) { var a = Object.create(p); r.push(rd(a), rd(a), rd(a)); } return r; });
+rec("grandparent", function () { var g = { get x() { return "gg"; } }; var p = Object.create(g); var a = Object.create(p); var r = reads(a, 4); Object.defineProperty(p, "x", { get: function () { return "pp"; }, configurable: true }); return r.concat(reads(a, 3)); });
+rec("native-getter", function () { var m = new Map([[1, 2], [3, 4]]); var r = reads2(m, 4); var d = Object.getOwnPropertyDescriptor(Map.prototype, "size"); Object.defineProperty(Map.prototype, "size", { get: function () { return "patched"; }, configurable: true }); r = r.concat(reads2(m, 2)); Object.defineProperty(Map.prototype, "size", d); return r.concat(reads2(m, 2)); });
+function reads2(o, n) { var r = []; for (var i = 0; i < n; i++) r.push(o.size); return r; }
+rec("native-getter-wrong-this", function () { var d = Object.getOwnPropertyDescriptor(Map.prototype, "size"); var o = Object.create(Map.prototype); var r = []; for (var i = 0; i < 3; i++) { try { r.push(o.size); } catch (e) { r.push(e.constructor.name); } } return r; });
+rec("receiver-this-primitive-strict", function () { var p = { get x() { "use strict"; return typeof this; } }; var a = Object.create(p); return reads(a, 4); });
+rec("array-length-like", function () { var arr = [1, 2, 3]; var r = []; for (var i = 0; i < 4; i++) r.push(arr.length); Object.defineProperty(arr, "x", { get: function () { return "ax"; } }); return r.concat(reads(arr, 4)); });
+rec("global-getter", function () { Object.defineProperty(globalThis, "gx", { get: function () { return "gv"; }, configurable: true }); var r = []; for (var i = 0; i < 4; i++) r.push(globalThis.gx); return r; });
+rec("getter-changes-proto", function () { var p = { a: 1, get x() { delete p.a; return "g"; }, b: 2 }; var r = []; for (var i = 0; i < 3; i++) { var q = Object.create(p); r.push(rd(q), rd(q), rd(q)); if (i == 0) { Object.defineProperty(p, "a", { value: 1, configurable: true, writable: true }); } } return r; });
+rec("getter-redefines-proto", function () { var p = { get x() { Object.defineProperty(p, "x", { value: "data", configurable: true }); return "g"; } }; var r = []; for (var i = 0; i < 2; i++) { var q = Object.create(p); r.push(rd(q), rd(q)); } return r; });
+rec("getter-adds-to-proto", function () { var n = 0; var p = { get x() { p["n" + (n++)] = 1; return n; } }; var q = Object.create(p); var r = []; for (var i = 0; i < 6; i++) r.push(rd(q)); return r; });
+out.join("\n")
+"#;
+    const EXPECTED: &str = r#"own:[1,1,1,1,2,2,2]
+proto:[1,2,1,2,1,10,20,10]
+shadow:["g","g","g","g","g","g","own","own","own"]
+shadow-setter:["g","g","g","g","g","g","own","own","own",5]
+delete:[1,1,1,1,null,null,null,9,9,9]
+throws:[1,1,1,1,"RangeError",1,1]
+setter-only:[null,null,null,null,null]
+getter-removed:[1,1,1,1,null,null,null]
+getter-to-undefined:[1,1,1,1,null,null]
+shapes:780
+proxy-proto:["proxied","proxied","proxied","proxied",4]
+proxy-receiver:["px","px","px","px"]
+unique-proto:["g1","g1","g1","g1","g1","g1",null,null,"data","data"]
+setPrototypeOf:[1,1,1,1,2,2,2,3,3,3,null,null]
+class:["A1","BA2","A3","A1","BA2","A3","A1","BA2","A3","A1","BA2","A3","A2","BA2","A2"]
+self-delete:["first",null,null]
+self-define:["g","mine","mine","g","mine","mine","g","mine","mine"]
+grandparent:["gg","gg","gg","gg","pp","pp","pp"]
+native-getter:[2,2,2,2,"patched","patched",2,2]
+native-getter-wrong-this:["TypeError","TypeError","TypeError"]
+receiver-this-primitive-strict:["object","object","object","object"]
+array-length-like:[3,3,3,3,"ax","ax","ax","ax"]
+global-getter:["gv","gv","gv","gv"]
+getter-changes-proto:["g","g","g","g","g","g","g","g","g"]
+getter-redefines-proto:["g","data","data","data"]
+getter-adds-to-proto:[1,2,3,4,5,6]"#;
+    crate::run_test_actions([
+        crate::TestAction::assert_eq(SCRIPT, js_string!(EXPECTED)),
+        crate::TestAction::assert_context(|context| context.vm.getter_reads.get() >= 40),
+    ]);
+}
+
+#[test]
 fn static_fields_of_a_class_that_is_not_extensible_throw() -> JsResult<()> {
     let context = &mut Context::default();
     let result = context.eval(Source::from_bytes(

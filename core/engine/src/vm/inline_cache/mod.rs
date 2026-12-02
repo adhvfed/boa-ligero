@@ -190,6 +190,12 @@ pub(crate) struct CacheEntry {
     pub(crate) slot: Slot,
 }
 
+/// The layouts of a receiver and of its first prototype before a read.
+pub(crate) struct GetterSnapshot {
+    shape: Shape,
+    prototype_shape: Option<Shape>,
+}
+
 /// A data property that the receiver's second prototype owns, as in `instance`
 /// -> `Derived.prototype` -> `Base.prototype`. All three layouts are shared.
 /// The receiver's layout fixes the first prototype, and the first prototype's
@@ -217,6 +223,12 @@ pub(crate) struct InlineCache {
     /// Reads that the second prototype serves. They are rare, so they stay
     /// out of `entries` to keep that hot path and its entries small.
     second_prototype: GcRefCell<Option<Box<ArrayVec<SecondPrototypeEntry, PIC_CAPACITY>>>>,
+
+    /// Accessor properties that the receiver or its first prototype owns. Each entry holds the
+    /// slot of the getter, and the shapes that fix where it is. The getter itself is read from the
+    /// slot on each use, so replacing it needs no new entry. They stay out of `entries`,
+    /// whose readers load a slot as the value of the property.
+    getters: GcRefCell<Option<Box<ArrayVec<CacheEntry, PIC_CAPACITY>>>>,
 
     #[cfg(all(
         feature = "jit",
@@ -253,6 +265,7 @@ impl InlineCache {
             entries: GcRefCell::new(ArrayVec::new()),
             transition: GcRefCell::new(None),
             second_prototype: GcRefCell::new(None),
+            getters: GcRefCell::new(None),
             #[cfg(all(
                 feature = "jit",
                 target_pointer_width = "64",
@@ -377,6 +390,107 @@ impl InlineCache {
             entries.clear();
         }
         entries.push(new_entry);
+    }
+
+    /// Note the layouts of a receiver and of its first prototype before a read that may run a
+    /// getter, for [`Self::set_getter`]. A getter can change both objects.
+    pub(crate) fn getter_snapshot(&self, receiver: &ErasedObject) -> GetterSnapshot {
+        let shape = receiver.shape().clone();
+        let prototype_shape = shape.with_prototype(|prototype| {
+            let prototype = prototype.as_ref()?;
+            if !prototype.uses_ordinary_property_reads() {
+                return None;
+            }
+            let prototype = prototype.try_borrow().ok()?;
+            Some(prototype.shape().clone())
+        });
+        GetterSnapshot {
+            shape,
+            prototype_shape,
+        }
+    }
+
+    /// Cache an accessor property with a getter that the receiver or its first prototype owns.
+    /// `snapshot` is from before the read, and `slot` is what the read found.
+    ///
+    /// The shapes fix where the accessor lives. An inherited accessor needs a receiver layout that
+    /// is shared, because a shared layout cannot gain an own property of the same name without
+    /// a new layout. Both objects must use ordinary property reads. If the getter changed the layout
+    /// of the receiver or the prototype, `slot` does not describe the layouts anymore, and
+    /// nothing is cached.
+    pub(crate) fn set_getter(
+        &self,
+        snapshot: &GetterSnapshot,
+        receiver: &ErasedObject,
+        slot: Slot,
+    ) {
+        let shape = &snapshot.shape;
+        let inherited = slot.attributes.contains(SlotAttributes::PROTOTYPE);
+        if self.megamorphic.get()
+            || !slot.attributes.is_accessor_descriptor()
+            || !slot.attributes.has_get()
+            || (inherited && !shape.is_shared())
+            || receiver.shape().to_addr_usize() != shape.to_addr_usize()
+        {
+            return;
+        }
+        let prototype_shape = if inherited {
+            let Some(before) = &snapshot.prototype_shape else {
+                return;
+            };
+            let unchanged = receiver.shape().with_prototype(|prototype| {
+                let prototype = prototype.as_ref()?;
+                let prototype = prototype.try_borrow().ok()?;
+                Some(prototype.shape().to_addr_usize() == before.to_addr_usize())
+            });
+            if unchanged != Some(true) {
+                return;
+            }
+            Some(WeakShape::from(before))
+        } else {
+            None
+        };
+
+        let mut entries = self.getters.borrow_mut();
+        let entries = entries.get_or_insert_with(Box::default);
+        entries.retain(|entry| entry.shape.is_upgradable() && !entry.shape.points_to(shape));
+        if entries.is_full() {
+            // These entries only speed up getters. A full list must not stop the other
+            // entries of the site.
+            entries.clear();
+        }
+        entries.push(CacheEntry {
+            shape: shape.into(),
+            prototype_shape,
+            slot,
+        });
+    }
+
+    /// Read the getter of a cached accessor: a function, or `undefined` when the accessor has
+    /// no getter. Returns `None` if the receiver's layout has no entry, or the prototype
+    /// that owns the accessor has another layout than the entry has, or an object is
+    /// borrowed mutably. The caller checks that the receiver uses ordinary property reads.
+    ///
+    /// The caller calls the getter with the receiver of the read as `this`.
+    #[inline(never)]
+    pub(crate) fn read_getter(&self, object: &ErasedObject) -> Option<JsValue> {
+        let entries = self.getters.borrow();
+        let shape = object.shape();
+        let entry = entries
+            .as_ref()?
+            .iter()
+            .find(|entry| entry.shape.points_to(shape))?;
+        let index = entry.slot.index as usize;
+        let Some(prototype_shape) = &entry.prototype_shape else {
+            return object.properties().storage.get(index).cloned();
+        };
+        shape.with_prototype(|prototype| {
+            let prototype = prototype?.try_borrow().ok()?;
+            prototype_shape
+                .points_to(prototype.shape())
+                .then(|| prototype.properties().storage.get(index).cloned())
+                .flatten()
+        })
     }
 
     /// Store into an own writable data slot or apply a guarded addition.
@@ -583,6 +697,33 @@ pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) ->
     cache
         .read_data_deep(&object)
         .or_else(|| read_uncached_data(&object, cache))
+}
+
+/// What a read through the cache of a named property found.
+pub(crate) enum CachedRead {
+    /// The value of a data property.
+    Value(JsValue),
+    /// The getter of an accessor property: a function, or `undefined`.
+    Getter(JsValue),
+}
+
+/// Like [`read_data_through_chain`], and it also finds the getter of an accessor that the cache
+/// has seen. The getter is not called here, because the call can run JavaScript.
+pub(crate) fn read_cached_through_chain(
+    object: &JsObject,
+    cache: &InlineCache,
+) -> Option<CachedRead> {
+    if !object.uses_ordinary_property_reads() {
+        return None;
+    }
+    let object = object.try_borrow().ok()?;
+    if let Some(value) = cache.read_data_deep(&object) {
+        return Some(CachedRead::Value(value));
+    }
+    if let Some(getter) = cache.read_getter(&object) {
+        return Some(CachedRead::Getter(getter));
+    }
+    read_uncached_data(&object, cache).map(CachedRead::Value)
 }
 
 /// Read a named data property for a primitive receiver, from the prototype that its type has

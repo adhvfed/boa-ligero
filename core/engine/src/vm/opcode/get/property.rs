@@ -6,7 +6,7 @@ use crate::{
     property::PropertyKey,
     vm::{
         IndexedKind,
-        inline_cache::{read_data_of_primitive, read_data_through_chain},
+        inline_cache::{CachedRead, read_cached_through_chain, read_data_of_primitive},
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
@@ -84,11 +84,25 @@ fn get_by_name<const LENGTH: bool>(
     // Methods on a shared prototype, read through many receiver shapes, miss
     // the cache every time. Ordinary data properties need no descriptor.
     if let Some(object) = source.as_object_borrowed()
-        && let Some(value) = read_data_through_chain(
+        && let Some(read) = read_cached_through_chain(
             &object,
             &context.vm.frame().code_block().ic[usize::from(index)],
         )
     {
+        let value = match read {
+            CachedRead::Value(value) => value,
+            // An accessor without a getter reads as `undefined`. Otherwise the getter runs
+            // as `ordinary_get` runs it, and it can run any JavaScript.
+            CachedRead::Getter(getter) if getter.is_undefined() => getter,
+            CachedRead::Getter(getter) => {
+                #[cfg(test)]
+                context
+                    .vm
+                    .getter_reads
+                    .set(context.vm.getter_reads.get() + 1);
+                getter.call(receiver, &[], context)?
+            }
+        };
         context.vm.set_register(dst.into(), value);
         return Ok(());
     }
@@ -101,14 +115,24 @@ fn get_by_name<const LENGTH: bool>(
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
 
     let key: PropertyKey = ic.name.clone().into();
+    // A getter can change the layouts that the cache entry depends on.
+    let snapshot = object
+        .uses_ordinary_property_reads()
+        .then(|| ic.getter_snapshot(&object.borrow()));
 
     let context = &mut InternalMethodPropertyContext::new(context);
     let result = object.__get__(&key, receiver.clone(), context)?;
 
     let slot = *context.slot();
-    if slot.is_cacheable() && !slot.attributes.is_accessor_descriptor() {
+    if slot.is_cacheable() {
         let ic = &context.vm.frame().code_block.ic[usize::from(index)];
-        ic.set(object.borrow().shape(), slot);
+        if slot.attributes.is_accessor_descriptor() {
+            if let Some(snapshot) = &snapshot {
+                ic.set_getter(snapshot, &object.borrow(), slot);
+            }
+        } else {
+            ic.set(object.borrow().shape(), slot);
+        }
     }
 
     context.vm.set_register(dst.into(), result);

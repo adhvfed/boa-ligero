@@ -321,6 +321,8 @@ pub struct Vm {
     /// served.
     #[cfg(test)]
     pub(crate) primitive_reads: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub(crate) getter_reads: std::cell::Cell<u64>,
 
     /// The calls of `map` and `filter` that built their result without `ArraySpeciesCreate`.
     #[cfg(test)]
@@ -963,6 +965,8 @@ impl Vm {
             native_builtin_fast_calls: 0,
             #[cfg(test)]
             primitive_reads: std::cell::Cell::new(0),
+            #[cfg(test)]
+            getter_reads: std::cell::Cell::new(0),
             #[cfg(test)]
             pristine_species_results: std::cell::Cell::new(0),
             #[cfg(test)]
