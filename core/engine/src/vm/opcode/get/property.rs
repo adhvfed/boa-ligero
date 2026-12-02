@@ -32,6 +32,33 @@ pub(crate) fn try_read_by_name<const LENGTH: bool>(
     ic.read_data(&object.borrow())
 }
 
+/// Like [`try_read_by_name`], and it also reads a data property, or a property that the chain does
+/// not have, through a chain entry. For callers outside the interpreter's opcode handlers, which
+/// reach the chain entries through the slow path.
+#[inline]
+#[cfg_attr(
+    not(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    )),
+    allow(dead_code, reason = "only the native JIT calls it")
+)]
+pub(crate) fn try_read_by_name_or_chain<const LENGTH: bool>(
+    source: &JsValue,
+    context: &Context,
+    index: IndexOperand,
+) -> Option<JsValue> {
+    if let Some(value) = try_read_by_name::<LENGTH>(source, context, index) {
+        return Some(value);
+    }
+    let object = source.as_object_borrowed()?;
+    if !object.uses_ordinary_named_reads() {
+        return None;
+    }
+    context.vm.frame().code_block().ic[usize::from(index)].read_chain_value(&object)
+}
+
 /// Load a named data property of a primitive receiver, such as a method of `String.prototype`
 /// read from a string.
 #[inline(never)]

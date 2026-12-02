@@ -29,7 +29,9 @@ use crate::{
     object::IndexedProperties,
     vm::{
         CodeBlock,
-        opcode::{GetName, GetNameGlobal, Instruction, RegisterOperand, This, try_read_by_name},
+        opcode::{
+            GetName, GetNameGlobal, Instruction, RegisterOperand, This, try_read_by_name_or_chain,
+        },
     },
 };
 
@@ -415,9 +417,9 @@ impl Source {
             Self::Named(object, ic, length) => {
                 let object = &inputs[usize::from(object)];
                 if length {
-                    try_read_by_name::<true>(object, context, ic.into())
+                    try_read_by_name_or_chain::<true>(object, context, ic.into())
                 } else {
-                    try_read_by_name::<false>(object, context, ic.into())
+                    try_read_by_name_or_chain::<false>(object, context, ic.into())
                 }
             }
         }

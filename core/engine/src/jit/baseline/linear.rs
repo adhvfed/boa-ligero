@@ -12,7 +12,7 @@ use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direc
 use crate::vm::opcode::{
     Call, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
     LogicalNot, Move, New, Opcode, Pop, PopIntoRegister, PushFromRegister, RegisterTransfer,
-    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name, try_write_by_name,
+    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name_or_chain, try_write_by_name,
 };
 use crate::{Context, JsValue};
 
@@ -641,7 +641,7 @@ extern "C" fn read_named_data<const LENGTH: bool>(
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
     let object = context.vm.get_register(object as usize);
-    let Some(value) = try_read_by_name::<LENGTH>(object, context, index.into()) else {
+    let Some(value) = try_read_by_name_or_chain::<LENGTH>(object, context, index.into()) else {
         return 0;
     };
     context.vm.set_register(dst as usize, value);

@@ -666,6 +666,47 @@ impl InlineCache {
         })
     }
 
+    /// Like [`Self::read_chain`], for a caller that cannot call a getter. It answers for a data
+    /// property, and for a missing property when `object` uses ordinary reads for every key.
+    /// The caller checks that `object` uses ordinary named reads.
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the check for a site without chain entries in the caller"
+    )]
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code, reason = "only the native JIT calls it")
+    )]
+    pub(crate) fn read_chain_value(&self, object: &JsObject) -> Option<JsValue> {
+        if !self.has_chain.get() {
+            return None;
+        }
+        self.read_chain_value_slow(object)
+    }
+
+    #[inline(never)]
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code, reason = "only the native JIT calls it")
+    )]
+    fn read_chain_value_slow(&self, object: &JsObject) -> Option<JsValue> {
+        let all_reads = object.uses_ordinary_property_reads();
+        let borrowed = object.try_borrow().ok()?;
+        match self.read_chain(&borrowed, all_reads)? {
+            CachedRead::Value(value) => Some(value),
+            CachedRead::Getter(_) => None,
+        }
+    }
+
     /// Read through a chain entry for the receiver's layout. A getter is returned only when
     /// `all_reads` is true, and so is a missing property, which reads as `undefined`. The caller
     /// sets it when the receiver uses ordinary reads for every key.
