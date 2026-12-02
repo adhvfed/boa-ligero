@@ -6,7 +6,7 @@
 //! passes through a temporary to the stack, and the loop then appends that
 //! result directly.
 
-use std::ptr::NonNull;
+use std::{ops::ControlFlow, ptr::NonNull};
 
 use super::{GetNameGlobal, Opcode, REGISTER_INSTRUCTION_WIDTH, This, transfers::TAKE_TO_STACK};
 use crate::{
@@ -120,6 +120,24 @@ fn dispatch_canonical(
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     Opcode::dispatch_canonical(context, pc, completion)
+}
+
+/// Reads the clock when it is due after a fused run of operands, before the
+/// instruction at `pc`, which can take long. Returns the result of the handler
+/// when the deadline has passed.
+#[inline]
+fn read_clock_before_slow_step(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> Option<bool> {
+    let error = context.read_clock_if_due().err()?;
+    context.vm.frame_mut().pc = pc;
+    if let ControlFlow::Break(record) = context.handle_error(error.into()) {
+        *completion = Some(record);
+        return Some(true);
+    }
+    Some(false)
 }
 
 enum LoopExit {
@@ -305,6 +323,9 @@ unsafe fn evaluate_inner<const METERED: bool>(
             LoopExit::Canonical => {
                 if METERED && executed > 0 {
                     context.charge_fused_instructions(executed);
+                    if let Some(stopped) = read_clock_before_slow_step(context, pc, completion) {
+                        return stopped;
+                    }
                 }
                 dispatch_canonical(context, pc, completion)
             }
@@ -320,6 +341,10 @@ unsafe fn evaluate_inner<const METERED: bool>(
                 {
                     if METERED {
                         context.charge_fused_instructions(executed);
+                        if let Some(stopped) = read_clock_before_slow_step(context, pc, completion)
+                        {
+                            return stopped;
+                        }
                     }
                     let length = bytes.len() - pc as usize - 1;
                     let operands =
@@ -376,9 +401,7 @@ mod tests {
         let eval_with = |budget: usize, canonical: bool, deadline_countdown: Option<u8>| {
             let mut context = Context::default();
             context.disable_jit();
-            if canonical {
-                context.active_jit_observes_interpreted_sites = true;
-            }
+            crate::vm::clock_probe::set_canonical_dispatch(canonical);
             context.set_instruction_budget(budget);
             if let Some(countdown) = deadline_countdown {
                 context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
@@ -389,12 +412,11 @@ mod tests {
                 outcome.is_ok(),
                 outcome.ok(),
                 context.instruction_budget_remaining(),
-                context.execution_deadline_check_countdown,
             )
         };
 
-        let (ok, full_value, rem_fast, _) = eval_with(20_000, false, None);
-        let (ok_obs, obs_value, rem_obs, _) = eval_with(20_000, true, None);
+        let (ok, full_value, rem_fast) = eval_with(20_000, false, None);
+        let (ok_obs, obs_value, rem_obs) = eval_with(20_000, true, None);
         assert!(ok && ok_obs);
         assert_eq!(full_value, obs_value);
         assert_eq!(rem_fast, rem_obs);

@@ -87,6 +87,41 @@ mod tests;
 /// levels of arrays in an array that `JSON.stringify` writes.
 pub(crate) const MAX_NESTED_DATA_DEPTH: usize = 10_000;
 
+/// The interpreter reads the clock for the execution deadline at one dispatch
+/// out of this many.
+const CLOCK_READ_INTERVAL: u8 = 128;
+
+/// The most instructions that one fused run charges with
+/// [`Context::try_charge_fused_instructions`] or
+/// [`Context::charge_fused_instructions`] after the dispatch that started it.
+/// The longest is a run of call operands: 16 operands of up to 4 instructions.
+const LARGEST_SOFT_RUN: usize = 64;
+
+/// The most bytecode instructions that run between two reads of the clock.
+///
+/// A read is due after [`CLOCK_READ_INTERVAL`] instructions, and every
+/// dispatch reads the clock once it is due. A fused run may end after the
+/// point where the read is due, but only when it starts before that point.
+/// After such a run the countdown is zero, so no other fused run starts and
+/// the next dispatch reads. At worst the read dispatch and 126 instructions
+/// use the countdown down to 1, and then a run of [`LARGEST_SOFT_RUN`]
+/// instructions follows the next dispatch.
+pub(crate) const MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS: usize =
+    CLOCK_READ_INTERVAL as usize - 1 + LARGEST_SOFT_RUN;
+
+// The documentation of `Context::replace_execution_deadline` states this limit.
+const _: () = assert!(MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS == 191);
+
+#[cfg(test)]
+#[cfg_attr(
+    any(not(feature = "jit"), feature = "trace"),
+    allow(
+        dead_code,
+        reason = "the tests of fused runs under metering need the jit feature and no trace feature"
+    )
+)]
+pub(crate) mod clock_probe;
+
 /// Virtual Machine.
 #[derive(Debug)]
 pub struct Vm {
@@ -1672,12 +1707,19 @@ impl Context {
         Ok(())
     }
 
-    /// Charge an instruction run if it ends before the next deadline check and
-    /// fits the remaining allowance. A miss leaves both counters untouched.
+    /// Charge an instruction run that fits the remaining allowance. A run may
+    /// pass the point where the next clock read is due, as long as the clock
+    /// has not been due since the dispatch that started it. The next dispatch
+    /// then reads the clock, or the handler does with [`Self::read_clock_if_due`]
+    /// before a step that can take long. A miss leaves both counters untouched.
+    ///
+    /// Between two clock reads the interpreter runs at most
+    /// [`MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS`] instructions.
     #[inline]
     pub(crate) fn try_charge_fused_instructions(&mut self, count: u8) -> bool {
+        debug_assert!(usize::from(count) <= LARGEST_SOFT_RUN);
         let has_deadline = self.execution_deadline.is_some();
-        if has_deadline && self.execution_deadline_check_countdown < count {
+        if has_deadline && self.execution_deadline_check_countdown == 0 {
             return false;
         }
         if let Some(remaining) = &mut self.instruction_budget_remaining {
@@ -1686,55 +1728,85 @@ impl Context {
             };
             *remaining = left;
         }
+        #[cfg(test)]
+        if has_deadline && self.execution_deadline_check_countdown < count {
+            clock_probe::late_run();
+        }
         if has_deadline {
-            self.execution_deadline_check_countdown -= count;
+            self.execution_deadline_check_countdown = self
+                .execution_deadline_check_countdown
+                .saturating_sub(count);
         }
         true
     }
 
     /// Charge the canonical instructions of a callee that ran without a frame.
     /// Returns `false`, and charges nothing, when they do not fit before the
-    /// instruction limit and the next deadline check.
+    /// instruction limit, or when the clock read is already due.
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn try_charge_callee_instructions(&mut self, count: u8) -> bool {
         !self.requires_execution_checkpoints() || self.try_charge_fused_instructions(count)
     }
 
-    /// Maximum additional canonical instructions that can run without crossing
-    /// the instruction budget or the next execution deadline check.
+    /// Maximum additional canonical instructions that a run may charge with
+    /// [`Self::charge_fused_instructions`]: the remaining instruction budget,
+    /// capped at 255, or none when the clock read is already due.
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn fused_instruction_allowance(&self) -> u8 {
-        let mut limit = u8::MAX;
-        if self.execution_deadline.is_some() {
-            limit = limit.min(self.execution_deadline_check_countdown);
+        if self.execution_deadline.is_some() && self.execution_deadline_check_countdown == 0 {
+            return 0;
         }
-        if let Some(remaining) = self.instruction_budget_remaining {
-            limit = limit.min(u8::try_from(remaining).unwrap_or(u8::MAX));
+        self.instruction_budget_allowance()
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    fn instruction_budget_allowance(&self) -> u8 {
+        match self.instruction_budget_remaining {
+            Some(remaining) => u8::try_from(remaining).unwrap_or(u8::MAX),
+            None => u8::MAX,
         }
-        limit
     }
 
     /// Charge `count` additional canonical instructions proven to fit within
-    /// [`Self::fused_instruction_allowance`].
+    /// [`Self::fused_instruction_allowance`]. When the run passes the point
+    /// where the next clock read is due, the next dispatch reads it.
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn charge_fused_instructions(&mut self, count: u8) {
+        debug_assert!(usize::from(count) <= LARGEST_SOFT_RUN);
+        #[cfg(test)]
+        if self.execution_deadline.is_some() && self.execution_deadline_check_countdown < count {
+            clock_probe::late_run();
+        }
         if let Some(remaining) = &mut self.instruction_budget_remaining {
             debug_assert!(*remaining >= usize::from(count));
             *remaining -= usize::from(count);
         }
         if self.execution_deadline.is_some() {
-            debug_assert!(self.execution_deadline_check_countdown >= count);
-            self.execution_deadline_check_countdown -= count;
+            self.execution_deadline_check_countdown = self
+                .execution_deadline_check_countdown
+                .saturating_sub(count);
         }
     }
 
-    #[inline(always)]
-    fn check_execution_deadline(&mut self) -> Result<(), crate::error::EngineError> {
-        const CHECK_INTERVAL: u8 = 128;
+    /// Reads the clock now when the next dispatch would. A handler that goes
+    /// on to a step that can take long, such as a call into a built-in, calls
+    /// this after a fused run, so that the clock is read before that step.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn read_clock_if_due(&mut self) -> Result<(), crate::error::EngineError> {
+        if self.execution_deadline_check_countdown == 0 && self.execution_deadline.is_some() {
+            return self.check_execution_deadline();
+        }
+        Ok(())
+    }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn check_execution_deadline(&mut self) -> Result<(), crate::error::EngineError> {
         let Some(deadline) = self.execution_deadline else {
             return Ok(());
         };
@@ -1743,7 +1815,15 @@ impl Context {
             return Ok(());
         }
 
-        self.execution_deadline_check_countdown = CHECK_INTERVAL - 1;
+        self.execution_deadline_check_countdown = CLOCK_READ_INTERVAL - 1;
+        #[cfg(test)]
+        if let Some(expired) = clock_probe::read(self.instruction_budget_remaining) {
+            return if expired {
+                Err(crate::error::EngineError::ExecutionDeadlineExceeded)
+            } else {
+                Ok(())
+            };
+        }
         if std::time::Instant::now() >= deadline {
             return Err(crate::error::EngineError::ExecutionDeadlineExceeded);
         }
@@ -2471,8 +2551,12 @@ impl Context {
                 return record;
             }
             let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, 0);
+            #[cfg(test)]
+            let observes = clock_probe::canonical_dispatch();
+            #[cfg(not(test))]
+            let observes = false;
             let outer_observation =
-                std::mem::replace(&mut self.active_jit_observes_interpreted_sites, false);
+                std::mem::replace(&mut self.active_jit_observes_interpreted_sites, observes);
             let record = self.run_interpreter();
             self.active_jit_backend_id = outer_backend_id;
             self.active_jit_observes_interpreted_sites = outer_observation;

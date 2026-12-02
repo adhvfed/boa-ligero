@@ -691,8 +691,11 @@ impl Context {
     }
 
     /// Replaces the deadline checked during ECMAScript bytecode execution and
-    /// returns the previous deadline. The next instruction checks immediately;
-    /// subsequent checks occur at most every 128 instructions. Callers can
+    /// returns the previous deadline. The next instruction checks immediately.
+    /// Later checks occur every 128 instructions. A run of instructions that
+    /// the interpreter fuses can end up to 63 instructions after the point
+    /// where a check is due, and the check then follows it, so two checks are
+    /// at most 191 instructions apart. Callers can
     /// restore a previous deadline after a bounded callback with the returned
     /// value.
     ///

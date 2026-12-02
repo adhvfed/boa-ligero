@@ -134,7 +134,7 @@ mod tests {
     use crate::{Context, JsValue, Source, js_string, vm::ResultPlace};
 
     #[test]
-    fn fused_result_stops_at_the_original_budget_or_deadline_boundary() {
+    fn fused_result_stops_at_the_original_budget_and_defers_to_the_clock_read() {
         let mut context = Context::default();
         let pc = context.vm.frame().pc;
         let value = JsValue::new(25);
@@ -145,16 +145,20 @@ mod tests {
         assert_eq!(context.instruction_budget_remaining(), Some(1));
         assert_eq!(context.vm.stack.pop(), value);
 
+        // The clock read is due: the next dispatch reads it before the
+        // collecting instructions run.
         context.set_instruction_budget(2);
         context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(1)));
-        context.execution_deadline_check_countdown = 1;
+        context.execution_deadline_check_countdown = 0;
         context.deliver_call_result(ResultPlace::ACCUMULATOR, value.clone());
         assert_eq!(context.vm.frame().pc, pc);
         assert_eq!(context.instruction_budget_remaining(), Some(2));
-        assert_eq!(context.execution_deadline_check_countdown, 1);
+        assert_eq!(context.execution_deadline_check_countdown, 0);
         assert_eq!(context.vm.stack.pop(), value);
 
-        context.execution_deadline_check_countdown = 2;
+        // The collecting instructions end after the point where the read is
+        // due, so that the next dispatch reads the clock.
+        context.execution_deadline_check_countdown = 1;
         context.deliver_call_result(ResultPlace::ACCUMULATOR, value.clone());
         assert_eq!(
             context.vm.frame().pc,
