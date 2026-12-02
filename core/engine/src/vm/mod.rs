@@ -446,7 +446,9 @@ impl Stack {
 
         // These calls have no arguments object or rest parameter. The compiler
         // places the parameter registers immediately after the two header slots.
-        debug_assert!(register_count >= header_size + parameter_length);
+        // The compiler guarantees this. The unsafe code below depends on it, so the check
+        // stays in release builds. It costs two instructions.
+        assert!(register_count >= header_size + parameter_length);
         if argument_count > parameter_length {
             self.truncate(start + header_size + parameter_length);
         }
