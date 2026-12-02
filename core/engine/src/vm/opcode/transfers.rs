@@ -328,7 +328,7 @@ mod tests {
         context.set_instruction_budget(budget);
         let result = context.eval(Source::from_bytes("drive(3)"));
         let used = context.vm.fused_register_returns;
-        assert!(!fused || !result.is_ok() || budget < 1_000 || used >= 6);
+        assert!(!fused || result.is_err() || budget < 1_000 || used >= 6);
         (
             result.is_ok(),
             result.ok(),
