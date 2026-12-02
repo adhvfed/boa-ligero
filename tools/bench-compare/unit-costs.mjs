@@ -46,7 +46,9 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 const dir = mkdtempSync(join(tmpdir(), "boa-units-"));
 
-// Each operation is [setup, body]. The setup runs once. The body runs in each iteration, and must use `i` and `s`.
+// Each operation is [setup, body, tail]. The setup runs once. The body runs in each iteration, and must use `i` and `s`.
+// The tail is optional. It follows the function with the loop, so that the setup can open a class whose static method
+// returns that function, and the loop can use the class's private names.
 const ops = {
   "property read": ["var o = {w: 1, x: 2, y: 3};", "s = (s + o.x + i) | 0;"],
   "property read, 4 shapes": ["var os = [{x: 1}, {a: 1, x: 2}, {b: 1, c: 1, x: 3}, {d: 1, e: 1, f: 1, x: 4}];", "s = (s + os[i & 3].x + i) | 0;"],
@@ -74,6 +76,17 @@ const ops = {
   "apply with arguments": ["function f(a, b) { return (a + b) | 0; } function w() { return f.apply(this, arguments); }", "s = w(s, i);"],
   "Map get and set": ["var m = new Map(); for (var k = 0; k < 16; k++) m.set(k, k);", "m.set(i & 15, s); s = (s + m.get((i + 1) & 15) + i) | 0;"],
   "try and catch, no throw": ["", "try { s = (s + i) | 0; } catch (e) { s = 0; }"],
+  "private read": ["class K { #w = 1; #x = 2; #y = 3; static loop() { var o = new K();", "s = (s + o.#x + i) | 0;", "} } return K.loop();"],
+  "private read, 8 methods": ["class K { #w = 1; #x = 2; #y = 3; #m1() {} #m2() {} #m3() {} #m4() {} #m5() {} #m6() {} #m7() {} #m8() {} static loop() { var o = new K();", "s = (s + o.#x + i) | 0;", "} } return K.loop();"],
+  "private write": ["class K { #w = 1; #x = 2; #y = 3; static loop() { var o = new K();", "o.#x = i; s = (s + i) | 0;", "} } return K.loop();"],
+  "private method call": ["class K { #k = 3; #m(a) { var t = this.#k + a; if (t < 0) this.#k = 1; return t | 0; } static loop() { var o = new K();", "s = o.#m(s ^ i);", "} } return K.loop();"],
+  "private in": ["class K { #x = 2; static loop() { var os = [new K(), {}];", "if (#x in os[i & 1]) s = (s + 1) | 0; s = (s + i) | 0;", "} } return K.loop();"],
+  "new, 10 private fields": ["class K { #a = 1; #b = 2; #c = 3; #d = 4; #e = 5; #f = 6; #g = 7; #h = 8; #i = 9; #j = 10; static loop() {", "var p = new K(); s = (s + p.#a + i) | 0;", "} } return K.loop();"],
+  "new, 10 public fields": ["class K { a = 1; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8; i = 9; j = 10; }", "var p = new K(); s = (s + p.a + i) | 0;"],
+  "new, 10 properties": ["function P() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5; this.f = 6; this.g = 7; this.h = 8; this.i = 9; this.j = 10; }", "var p = new P(); s = (s + p.a + i) | 0;"],
+  "WeakMap get": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "s = (s + m.get(k) + i) | 0;"],
+  "WeakMap has": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "if (m.has(k)) s = (s + 1) | 0; s = (s + i) | 0;"],
+  "WeakMap set": ["var m = new WeakMap(); var k = {}; m.set(k, 3);", "m.set(k, i); s = (s + i) | 0;"],
 };
 // Each run of main() does 1,000 iterations. Two run counts cancel out startup and compiling.
 // In the default layout `main` calls the function with the loop four times, so the function
@@ -90,11 +103,11 @@ function count(args) {
   return Number(m[1]);
 }
 function program(name) {
-  const [setup, body] = name === BASELINE ? ["", baselineBody] : ops[name];
+  const [setup, body, tail = ""] = name === BASELINE ? ["", baselineBody] : ops[name];
   if (hostLoop) {
-    return `var main = (function () {\n${setup}\nreturn function () { var s = 1; for (var i = 0; i < ${LOOP}; i++) { ${body} } return s; };\n})();\n`;
+    return `var main = (function () {\n${setup}\nreturn function () { var s = 1; for (var i = 0; i < ${LOOP}; i++) { ${body} } return s; };\n${tail}})();\n`;
   }
-  return `var run = (function () {\n${setup}\nreturn function () { var s = 1, mix_ = 1; for (var i = 0; i < ${LOOP / CALLS}; i++) { ${MIX} ${body} } return s ^ mix_; };\n})();\n` +
+  return `var run = (function () {\n${setup}\nreturn function () { var s = 1, mix_ = 1; for (var i = 0; i < ${LOOP / CALLS}; i++) { ${MIX} ${body} } return s ^ mix_; };\n${tail}})();\n` +
     `var main = function () { var t = 0; for (var k = 0; k < ${CALLS}; k++) t = (t + run()) | 0; return t; };\n`;
 }
 function cost(name, [label, mode, runs]) {
