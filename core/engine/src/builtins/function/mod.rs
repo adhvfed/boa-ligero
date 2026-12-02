@@ -138,23 +138,31 @@ impl ConstructorKind {
 #[derive(Clone, Debug, Finalize)]
 pub enum ClassFieldDefinition {
     /// A class field definition with a `string` or `symbol` as a name.
-    Public(PropertyKey, JsFunction, Option<PropertyKey>),
+    Public(PropertyKey, FieldInitializer, Option<PropertyKey>),
 
     /// A class field definition with a private name, by the key of the name.
-    Private(usize, JsFunction),
+    Private(usize, FieldInitializer),
 }
 
 unsafe impl Trace for ClassFieldDefinition {
     custom_trace! {this, mark, {
         match this {
-            Self::Public(_key, func, _) => {
-                mark(func);
-            }
-            Self::Private(_, func) => {
-                mark(func);
+            Self::Public(_, initializer, _) | Self::Private(_, initializer) => {
+                mark(initializer);
             }
         }
     }}
+}
+
+/// The `[[Initializer]]` of a class field.
+#[derive(Clone, Debug, Trace, Finalize)]
+pub enum FieldInitializer {
+    /// A function that computes the value of the field for each object.
+    Function(JsFunction),
+
+    /// The value of a field whose initializer is a literal or missing. Evaluating it cannot be
+    /// observed, so no function runs.
+    Value(JsValue),
 }
 
 /// Boa representation of a JavaScript Function Object.
@@ -320,7 +328,7 @@ impl OrdinaryFunction {
     pub(crate) fn push_field(
         &mut self,
         key: PropertyKey,
-        value: JsFunction,
+        value: FieldInitializer,
         function_name: Option<PropertyKey>,
     ) {
         self.fields
@@ -328,7 +336,7 @@ impl OrdinaryFunction {
     }
 
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
-    pub(crate) fn push_field_private(&mut self, key: usize, value: JsFunction) {
+    pub(crate) fn push_field_private(&mut self, key: usize, value: FieldInitializer) {
         self.fields.push(ClassFieldDefinition::Private(key, value));
     }
 

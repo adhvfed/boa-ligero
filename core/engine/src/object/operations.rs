@@ -6,8 +6,8 @@ use crate::{
     builtins::{
         Array, Proxy,
         function::{
-            BoundFunction, ClassFieldDefinition, OrdinaryFunction, arguments::MappedArguments,
-            set_function_name,
+            BoundFunction, ClassFieldDefinition, FieldInitializer, OrdinaryFunction,
+            arguments::MappedArguments, set_function_name,
         },
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
@@ -1384,14 +1384,19 @@ impl JsObject {
     ) -> JsResult<()> {
         // 2. Let initializer be fieldRecord.[[Initializer]].
         let initializer = match field_record {
-            ClassFieldDefinition::Public(_, function, _)
-            | ClassFieldDefinition::Private(_, function) => function,
+            ClassFieldDefinition::Public(_, initializer, _)
+            | ClassFieldDefinition::Private(_, initializer) => initializer,
         };
 
         // 3. If initializer is not empty, then
         // a. Let initValue be ? Call(initializer, receiver).
         // 4. Else, let initValue be undefined.
-        let init_value = initializer.call(&self.clone().into(), &[], context)?;
+        let init_value = match initializer {
+            FieldInitializer::Function(function) => {
+                function.call(&self.clone().into(), &[], context)?
+            }
+            FieldInitializer::Value(value) => value.clone(),
+        };
 
         match field_record {
             // 1. Let fieldName be fieldRecord.[[Name]].

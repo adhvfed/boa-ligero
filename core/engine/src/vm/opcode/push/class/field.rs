@@ -1,9 +1,24 @@
 use crate::{
-    Context, JsExpect, JsResult,
-    builtins::function::OrdinaryFunction,
-    object::JsFunction,
+    Context, JsExpect, JsResult, JsValue,
+    builtins::function::{FieldInitializer, OrdinaryFunction},
+    object::{JsFunction, JsObject},
     vm::opcode::{IndexOperand, Operation, RegisterOperand, set::with_class_private_name},
 };
+
+/// The initializer of a field: its function, or the value of a literal, which is never an
+/// object.
+fn field_initializer(value: JsValue, class: &JsObject) -> JsResult<FieldInitializer> {
+    let Some(function) = value.as_object() else {
+        return Ok(FieldInitializer::Value(value));
+    };
+    function
+        .downcast_mut::<OrdinaryFunction>()
+        .js_expect("field value must be function object")?
+        .set_home_object(class.clone());
+    Ok(FieldInitializer::Function(
+        JsFunction::from_object_unchecked(function.clone()),
+    ))
+}
 
 /// `PushClassField` implements the Opcode Operation for `Opcode::PushClassField`
 ///
@@ -29,24 +44,17 @@ impl PushClassField {
         let is_anonymous_function = u32::from(is_anonymous_function) != 0;
 
         let name = name.to_property_key(context)?;
-        let function = function
-            .as_object()
-            .js_expect("field value must be function object")?;
         let class = class
             .as_object()
             .js_expect("class must be function object")?;
-
-        function
-            .downcast_mut::<OrdinaryFunction>()
-            .js_expect("field value must be function object")?
-            .set_home_object(class.clone());
+        let initializer = field_initializer(function, &class)?;
 
         class
             .downcast_mut::<OrdinaryFunction>()
             .js_expect("class must be function object")?
             .push_field(
                 name.clone(),
-                JsFunction::from_object_unchecked(function.clone()),
+                initializer,
                 if is_anonymous_function {
                     Some(name)
                 } else {
@@ -79,25 +87,18 @@ impl PushClassFieldPrivate {
         let key = with_class_private_name(index, context, |environment, slot| {
             environment.resolve(slot).key
         })?;
-        let class = context.vm.get_register(class.into());
-        let function = context.vm.get_register(function.into());
+        let class = context.vm.get_register(class.into()).clone();
+        let function = context.vm.get_register(function.into()).clone();
 
-        let function = function
-            .as_object()
-            .js_expect("field value must be function object")?;
         let class = class
             .as_object()
             .js_expect("class must be function object")?;
-
-        function
-            .downcast_mut::<OrdinaryFunction>()
-            .js_expect("field value must be function object")?
-            .set_home_object(class.clone());
+        let initializer = field_initializer(function, &class)?;
 
         class
             .downcast_mut::<OrdinaryFunction>()
             .js_expect("class must be function object")?
-            .push_field_private(key, JsFunction::from_object_unchecked(function.clone()));
+            .push_field_private(key, initializer);
         Ok(())
     }
 }

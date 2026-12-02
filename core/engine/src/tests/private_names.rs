@@ -281,3 +281,72 @@ run: ["RangeError","SyntaxError","EvalError",["outer"],"outer",true]
 "#,
     );
 }
+
+/// Fields with a literal or no initializer keep their value in the class, and run in order with
+/// the fields that have an initializer function.
+#[test]
+fn literal_initializers_need_no_function() {
+    check(
+        r#"
+        var log = [];
+        class L {
+            a = 1; #b = "two"; c; #d; e = null; #f = 10n; g = true; #h = -0; i = 1.5;
+            j = (log.push("j"), this.#b + "!");
+            ["k" + "ey"] = 3;
+            #l = (log.push("l"), this.a + 1);
+            static read(o) { return [o.#b, o.#d, typeof o.#f, String(o.#f), Object.is(o.#h, -0), o.#l]; }
+        }
+        t("values", () => { var o = new L(); return [Object.entries(o), L.read(o), log]; });
+        t("own-values", () => { var x = new L(), y = new L(); x.a = 5; return [x.a, y.a, L.read(y)]; });
+        class Base { constructor(o) { return o; } }
+        class S extends Base { #p = 1; q = 2; static read(o) { return [o.#p, o.q]; } }
+        t("override", () => { var o = {}; new S(o); return [S.read(o), Object.keys(o)]; });
+        t("override-frozen", () => { new S(Object.freeze({})); });
+        t("override-twice", () => { var o = {}; new S(o); new S(o); });
+        t("non-writable-on-prototype", () => {
+            class P { constructor() { return Object.defineProperty({}, "q", { value: 0, writable: false, configurable: false }); } }
+            class Q extends P { q = 1; }
+            new Q();
+        });
+        "#,
+        r#"
+values: [[["a",1],["c",null],["e",null],["g",true],["i",1.5],["j","two!"],["key",3]],["two",null,"bigint","10",true,2],["j","l"]]
+own-values: [5,1,["two",null,"bigint","10",true,2]]
+override: [[1,2],["q"]]
+override-frozen: throws TypeError
+override-twice: throws TypeError
+non-writable-on-prototype: throws TypeError
+"#,
+    );
+}
+
+/// The class keeps the values of literal initializers, and functions only for the others.
+#[test]
+fn a_class_keeps_literal_values() {
+    use crate::{
+        Context, Source,
+        builtins::function::{ClassFieldDefinition, FieldInitializer, OrdinaryFunction},
+    };
+
+    let mut context = Context::default();
+    let class = context
+        .eval(Source::from_bytes(
+            "(class { a = 1; #b = 'b'; c; #d = this.a; e = () => 1; })",
+        ))
+        .expect("the class is defined");
+    let class = class.as_object().expect("a class is an object");
+    let function = class
+        .downcast_ref::<OrdinaryFunction>()
+        .expect("a class is an ordinary function");
+    let kinds: Vec<_> = function
+        .get_fields()
+        .iter()
+        .map(|field| match field {
+            ClassFieldDefinition::Public(_, initializer, _)
+            | ClassFieldDefinition::Private(_, initializer) => {
+                matches!(initializer, FieldInitializer::Value(_))
+            }
+        })
+        .collect();
+    assert_eq!(kinds, [true, true, true, false, false]);
+}

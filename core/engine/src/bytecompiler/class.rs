@@ -82,6 +82,26 @@ impl ByteCompiler<'_> {
     /// The compilation of a class declaration and expression is mostly equal.
     /// A class declaration binds the resulting class object to it's identifier.
     /// A class expression leaves the resulting class object on the stack for following operations.
+    /// Store the initial value of an instance field in a new register, if its initializer is
+    /// missing or a literal. Evaluating such an initializer cannot be observed, so the field
+    /// needs no initializer function, and creating an object calls none.
+    fn compile_literal_field_initializer(
+        &mut self,
+        initializer: Option<&Expression>,
+    ) -> Option<Register> {
+        let literal = match initializer {
+            None => None,
+            Some(node @ Expression::Literal(_)) => Some(node),
+            Some(_) => return None,
+        };
+        let value = self.register_allocator.alloc();
+        match literal {
+            Some(node) => self.compile_expr(node, &value),
+            None => self.bytecode.emit_store_undefined(value.variable()),
+        }
+        Some(value)
+    }
+
     pub(crate) fn compile_class(&mut self, class: ClassSpec<'_>, dst: Option<&Register>) {
         // A static block can hold another class.
         boa_ast::stack::maybe_grow(|| self.compile_class_impl(class, dst));
@@ -422,6 +442,18 @@ impl ByteCompiler<'_> {
                             self.compile_expr(expr, &name);
                         }
                     }
+                    if let Some(value) = self.compile_literal_field_initializer(field.initializer())
+                    {
+                        self.bytecode.emit_push_class_field(
+                            class_register.variable(),
+                            name.variable(),
+                            value.variable(),
+                            0u32.into(),
+                        );
+                        self.register_allocator.dealloc(name);
+                        self.register_allocator.dealloc(value);
+                        continue;
+                    }
                     let mut field_compiler = ByteCompiler::new(
                         js_string!(),
                         true,
@@ -477,6 +509,16 @@ impl ByteCompiler<'_> {
                 }
                 ClassElement::PrivateFieldDefinition(field) => {
                     let name_index = self.get_or_insert_private_name(*field.name());
+                    if let Some(value) = self.compile_literal_field_initializer(field.initializer())
+                    {
+                        self.bytecode.emit_push_class_field_private(
+                            class_register.variable(),
+                            value.variable(),
+                            name_index.into(),
+                        );
+                        self.register_allocator.dealloc(value);
+                        continue;
+                    }
                     let mut field_compiler = ByteCompiler::new(
                         class_name.clone(),
                         true,
