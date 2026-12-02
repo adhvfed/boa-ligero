@@ -3270,6 +3270,13 @@ impl<'ctx> ByteCompiler<'ctx> {
         };
 
         let register_count = self.register_allocator.finish();
+        let bytecode = self.bytecode.into_bytecode();
+        // The interpreter reads registers without a bounds check, relying on this.
+        assert!(
+            bytecode.register_bound() <= register_count,
+            "an instruction names register {} but the code block has {register_count} registers",
+            bytecode.register_bound().saturating_sub(1),
+        );
 
         let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
 
@@ -3282,7 +3289,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(not(feature = "trace"))]
             call_entry: Cell::new(crate::vm::CallEntry::default()),
             mapped_arguments_binding_indices,
-            bytecode: self.bytecode.into_bytecode(),
+            bytecode,
             constants: self.constants,
             bindings: self.bindings.into_boxed_slice(),
             handlers: self.handlers,

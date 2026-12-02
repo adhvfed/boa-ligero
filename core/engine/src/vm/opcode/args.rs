@@ -75,6 +75,11 @@ pub(crate) trait Argument: Sized + std::fmt::Debug {
     /// Decode the argument from a byte slice
     /// Returns the decoded argument and the new position after reading
     fn decode(bytes: &[u8], pos: usize) -> (Self, usize);
+
+    /// One more than the highest register that the argument names, or zero if it names none.
+    fn register_bound(&self) -> u32 {
+        0
+    }
 }
 
 #[inline(always)]
@@ -121,6 +126,10 @@ fn write_f64(bytes: &mut Vec<u8>, value: f64) {
 }
 
 impl<T: Argument> Argument for ThinVec<T> {
+    fn register_bound(&self) -> u32 {
+        self.iter().map(T::register_bound).max().unwrap_or(0)
+    }
+
     fn encode(self, bytes: &mut Vec<u8>) {
         write_u32(bytes, self.len() as u32);
         for arg in self {
@@ -167,6 +176,10 @@ impl Argument for IndexOperand {
 impl Argument for RegisterOperand {
     const FIXED_SIZE: Option<usize> = Some(size_of::<u32>());
 
+    fn register_bound(&self) -> u32 {
+        self.0.saturating_add(1)
+    }
+
     fn encode(self, bytes: &mut Vec<u8>) {
         write_u32(bytes, self.0);
     }
@@ -206,6 +219,12 @@ macro_rules! impl_argument_for_tuple {
                 )*
                 Some(size)
             };
+
+            #[inline(always)]
+            fn register_bound(&self) -> u32 {
+                let ($($i, )*) = self;
+                0 $( .max($i.register_bound()) )*
+            }
 
             #[inline(always)]
             fn encode(self, bytes: &mut Vec<u8>) {

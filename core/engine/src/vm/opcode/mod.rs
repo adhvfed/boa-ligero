@@ -187,6 +187,8 @@ pub(crate) trait Operation {
 #[derive(Debug)]
 pub(crate) struct BytecodeEmitter {
     bytes: Vec<u8>,
+    /// One more than the highest register that any emitted instruction names.
+    register_bound: u32,
     #[cfg(not(feature = "trace"))]
     transfers: ThinVec<(usize, Opcode)>,
     /// The offset of the latest instruction.
@@ -208,6 +210,7 @@ impl BytecodeEmitter {
     pub(crate) fn new() -> Self {
         Self {
             bytes: Vec::new(),
+            register_bound: 0,
             #[cfg(not(feature = "trace"))]
             transfers: ThinVec::new(),
             #[cfg(not(feature = "trace"))]
@@ -237,6 +240,7 @@ impl BytecodeEmitter {
             Rc::<[u8]>::from(bytes)
         });
         Bytecode {
+            register_bound: self.register_bound,
             #[cfg(not(feature = "trace"))]
             interpreter_bytes: Cell::new(NonNull::from(
                 transfer_image.as_deref().unwrap_or(&canonical),
@@ -453,6 +457,8 @@ impl BytecodeEmitter {
 #[derive(Clone, Debug)]
 /// The bytecode representation of a codeblock.
 pub(crate) struct Bytecode {
+    /// One more than the highest register that any instruction names.
+    register_bound: u32,
     #[cfg(not(feature = "trace"))]
     canonical: Rc<[u8]>,
     #[cfg(feature = "trace")]
@@ -482,6 +488,12 @@ pub(crate) enum RegisterTransfer {
 }
 
 impl Bytecode {
+    /// One more than the highest register that any instruction names. The code block that owns
+    /// this bytecode has at least that many registers.
+    pub(crate) const fn register_bound(&self) -> u32 {
+        self.register_bound
+    }
+
     /// Read the instruction stream used by decoding, tracing, and native lowering.
     pub(crate) fn canonical_bytes(&self) -> &[u8] {
         &self.canonical
@@ -852,11 +864,9 @@ macro_rules! generate_opcodes {
                             self.previous_instruction = self.latest_instruction;
                             self.latest_instruction = self.bytes.len();
                         }
-                        encode_instruction(
-                            Opcode::$Variant,
-                            ($($($FieldName),*)?),
-                            &mut self.bytes,
-                        );
+                        let args = ($($($FieldName),*)?);
+                        self.register_bound = self.register_bound.max(args.register_bound());
+                        encode_instruction(Opcode::$Variant, args, &mut self.bytes);
                     }
                 }
             )*
