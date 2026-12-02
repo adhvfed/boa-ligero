@@ -35,7 +35,30 @@ pub(crate) const CONTINUE_AFTER_FALLBACK: bool = true;
 pub(crate) const B_UNGUARDED: bool = true;
 
 /// Counts how often each chained handler ran its fast body and how often it gave up.
-pub(crate) const STATS: bool = false;
+pub(crate) const STATS: bool = true;
+
+/// Records the deepest native stack use of a chain.
+pub(crate) const STACK_STATS: bool = true;
+pub(crate) static mut ENTRY_SP: usize = 0;
+pub(crate) static mut MAX_DEPTH: usize = 0;
+
+#[inline(always)]
+pub(crate) fn sp_now() -> usize {
+    let sp: usize;
+    // SAFETY: reads the stack pointer.
+    unsafe { std::arch::asm!("mov {}, sp", out(reg) sp) };
+    sp
+}
+
+#[inline(always)]
+unsafe fn note_depth() {
+    if STACK_STATS {
+        let depth = ENTRY_SP.wrapping_sub(sp_now());
+        if depth > MAX_DEPTH {
+            MAX_DEPTH = depth;
+        }
+    }
+}
 
 pub(crate) static mut HITS: [u64; 256] = [0; 256];
 pub(crate) static mut MISSES: [u64; 256] = [0; 256];
@@ -51,7 +74,7 @@ extern "C" fn print_stats() {
     unsafe {
         let hits: u64 = HITS.iter().sum();
         let misses: u64 = MISSES.iter().sum();
-        eprintln!("chain_entries={ENTRIES} chain_hits={hits} chain_misses={misses}");
+        eprintln!("chain_entries={ENTRIES} chain_hits={hits} chain_misses={misses} max_stack_bytes={MAX_DEPTH}");
         let falls: u64 = FALLBACKS.iter().sum();
         eprintln!("chain_fallbacks={falls}");
         for op in 0..256usize {
@@ -655,6 +678,7 @@ unsafe fn fallback(
 ) -> bool {
     // SAFETY: `ip` is just after an opcode of the current image.
     unsafe {
+        note_depth();
         let opcode = *ip.sub(1) as usize;
         if STATS {
             MISSES[opcode] += 0;
@@ -695,6 +719,7 @@ macro_rules! chained {
         ) -> bool {
             // SAFETY: see the fast bodies.
             unsafe {
+                note_depth();
                 let next = $fast(ctx, frame, regs, base, ip);
                 if next.is_null() {
                     if STATS {

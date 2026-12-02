@@ -2126,6 +2126,7 @@ impl Context {
                         };
                         if opcode::chain::STATS {
                             opcode::chain::ENTRIES += 1;
+                            opcode::chain::ENTRY_SP = opcode::chain::sp_now();
                             if opcode::chain::ENTRIES == 1 {
                                 opcode::chain::register_stats();
                             }
