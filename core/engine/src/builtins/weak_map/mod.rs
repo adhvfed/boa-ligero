@@ -28,6 +28,8 @@ pub(crate) type NativeWeakMap = boa_gc::WeakMap<ErasedVTableObject, JsValue>;
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct WeakMap;
 
+mod leaves;
+
 #[cfg(test)]
 mod tests;
 
