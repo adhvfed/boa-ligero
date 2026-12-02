@@ -15,6 +15,9 @@
 //! one, with the results that Node gives in `eval_scopes/positions_expected.txt`.
 //! The compiler has to find each of them, because it keeps variables in
 //! registers when no `eval` can use them.
+//!
+//! `eval_scopes/this.js` reads `this` in the code of direct and indirect `eval`s,
+//! with the results that Node gives in `eval_scopes/this_expected.txt`.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,8 @@ const EXPECTED: &str = include_str!("eval_scopes/expected.txt");
 const CALLS: &str = include_str!("eval_scopes/calls.js");
 const CALLS_EXPECTED: &str = include_str!("eval_scopes/calls_expected.txt");
 
+const THIS: &str = include_str!("eval_scopes/this.js");
+const THIS_EXPECTED: &str = include_str!("eval_scopes/this_expected.txt");
 const POSITIONS: &str = include_str!("eval_scopes/positions.js");
 const POSITIONS_EXPECTED: &str = include_str!("eval_scopes/positions_expected.txt");
 
@@ -36,7 +41,7 @@ const CALLS_ANNEX_B_EXPECTED: &str = include_str!("eval_scopes/calls_annex_b_exp
 
 /// Scripts that run an `eval` at the top level, where the variable goes to the
 /// global object. Node runs them with `vm.runInThisContext`.
-const TOP_LEVEL: [(&str, &str); 4] = [
+const TOP_LEVEL: [(&str, &str); 6] = [
     (
         r#"function run(f) { var r; for (var i = 0; i < 400; i++) r = f(); return r; }
 var inner; { let b = 1; inner = () => typeof topA + b; }
@@ -60,6 +65,14 @@ var pre = run(inner); (0, eval)("var topC = 1"); var mid = run(inner); eval("del
 var outerLet = 'g'; var inner; { let outerLet2 = 1; inner = () => outerLet + outerLet2; }
 var pre = run(inner); eval("var outerLet = 'e'"); globalThis.RESULT = pre + '|' + run(inner) + '|' + outerLet;"#,
         "g1|e1|e",
+    ),
+    (
+        r#""use strict"; globalThis.RESULT = [this === globalThis, eval('this') === globalThis, (() => this)() === globalThis].join();"#,
+        "true,true,true",
+    ),
+    (
+        r#"var self = this; globalThis.RESULT = [self === globalThis, eval('this') === globalThis, (0, eval)('"use strict"; this') === globalThis].join();"#,
+        "true,true,true",
     ),
 ];
 
@@ -108,6 +121,7 @@ pub(crate) fn cases() -> Vec<(String, String, String)> {
             [
                 ("calls", CALLS, CALLS_EXPECTED),
                 ("positions", POSITIONS, POSITIONS_EXPECTED),
+                ("this", THIS, THIS_EXPECTED),
                 #[cfg(feature = "annex-b")]
                 ("calls_annex_b", CALLS_ANNEX_B, CALLS_ANNEX_B_EXPECTED),
             ]

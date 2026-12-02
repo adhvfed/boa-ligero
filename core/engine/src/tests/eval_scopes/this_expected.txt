@@ -1,0 +1,31 @@
+sloppy: o
+strict: o
+strict eval code: o
+primitive sloppy: object
+primitive strict: number:5
+undefined strict: undefined
+plain call: global
+arrow: o
+arrow in eval: o
+function in eval: global
+nested eval: o
+method: m
+getter: g
+class method: c
+static block: true
+field initializer: true
+derived before super: ReferenceError
+derived after super: true
+derived arrow before super: true
+generator: o
+constructor: true
+with: o
+indirect sloppy: global
+indirect strict code: global
+indirect in strict function: global
+global eval: global
+global strict eval code: global
+new.target: true
+bound: o
+call twice: o,p,global
+async: o

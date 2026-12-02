@@ -317,6 +317,8 @@ impl Script {
         let codeblock = self.codeblock(context)?;
 
         let global_env = EnvironmentStack::new();
+        // The `this` of global code is the global `this` of the realm, also in strict code.
+        let this = self.inner.realm.global_this().clone().into();
         context.vm.push_frame_with_stack(
             CallFrame::new(
                 codeblock.clone(),
@@ -326,7 +328,7 @@ impl Script {
             )
             .with_env_fp(0)
             .with_flags(CallFrameFlags::EXIT_EARLY),
-            JsValue::undefined(),
+            this,
             JsValue::null(),
         );
 

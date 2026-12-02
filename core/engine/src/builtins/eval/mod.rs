@@ -11,7 +11,10 @@
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString, JsValue, SpannedSourceText,
-    builtins::{BuiltInObject, function::OrdinaryFunction},
+    builtins::{
+        BuiltInObject,
+        function::{OrdinaryFunction, ThisMode},
+    },
     bytecompiler::{ByteCompiler, prepare_eval_declaration_instantiation},
     context::intrinsics::Intrinsics,
     environments::SavedEnvironments,
@@ -297,6 +300,12 @@ impl Eval {
             SourcePath::Eval,
         );
 
+        // The code of a direct `eval` has the `this` of the code that calls it, which the
+        // environments hold. An indirect `eval` runs in the global environment.
+        if direct {
+            compiler.this_mode = ThisMode::Lexical;
+        }
+
         // Increments the number of open environments to
         // account for the environment scope pushed to
         // the context at the end of `perform_eval`.
@@ -341,11 +350,14 @@ impl Eval {
         let env_fp = context.vm.frame().environments.len() as u32;
         let environments = context.vm.frame().environments.clone();
         let realm = context.realm().clone();
+        // A direct `eval` finds `this` in the environments. This is the `this` of an
+        // indirect one, which is the global object even in strict code.
+        let this = realm.global_this().clone().into();
         context.vm.push_frame_with_stack(
             CallFrame::new(code_block.clone(), None, environments, realm)
                 .with_env_fp(env_fp)
                 .with_flags(CallFrameFlags::EXIT_EARLY),
-            JsValue::undefined(),
+            this,
             JsValue::null(),
         );
 
