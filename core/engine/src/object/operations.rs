@@ -509,6 +509,8 @@ impl JsObject {
             && run_leaf(leaf, argument_count, context)
         {
             Ok(true)
+        } else if self.enter_directly(argument_count, context) {
+            Ok(false)
         } else {
             self.__call__(argument_count).resolve(context)
         };
@@ -530,9 +532,53 @@ impl JsObject {
         let result = context.run().consume();
         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
 
-        context.vm.pop_frame().js_expect("frame must exist")?;
+        context
+            .vm
+            .pop_finished_frame()
+            .js_expect("frame must exist")?;
 
         result
+    }
+
+    /// Enter a frame for a function that needs only a frame, when it is called with the
+    /// arguments that are staged on the stack. Returns `false`, having changed nothing, if the
+    /// function needs more. This does what a call from bytecode does.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    fn enter_directly(&self, argument_count: usize, context: &mut Context) -> bool {
+        if !self.is::<OrdinaryFunction>()
+            || context.collects_jit_feedback()
+            || !context.allows_direct_entry()
+        {
+            return false;
+        }
+        // SAFETY: The type was checked above. Entering the frame runs no JavaScript, so
+        // nothing borrows the function mutably while `function` is in use, and the
+        // staged function slot on the stack keeps the object alive.
+        let Some(function) = (unsafe { self.downcast_ref_unguarded::<OrdinaryFunction>() }) else {
+            return false;
+        };
+        if !function.code.enters_directly_after_short_method() {
+            return false;
+        }
+        let reuse_arguments = context.try_charge_argument_prologue(&function.code);
+        #[cfg(test)]
+        {
+            context.vm.direct_host_calls += 1;
+        }
+        context.vm.push_direct_frame(
+            function,
+            argument_count,
+            reuse_arguments,
+            crate::vm::CallFrameFlags::empty(),
+        );
+        true
+    }
+
+    #[cfg(feature = "trace")]
+    #[inline]
+    fn enter_directly(&self, _argument_count: usize, _context: &mut Context) -> bool {
+        false
     }
 
     /// `Construct ( F [ , argumentsList [ , newTarget ] ] )`
@@ -594,7 +640,10 @@ impl JsObject {
         let result = context.run().consume();
         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
 
-        context.vm.pop_frame().js_expect("frame must exist")?;
+        context
+            .vm
+            .pop_finished_frame()
+            .js_expect("frame must exist")?;
 
         Ok(result?
             .as_object()

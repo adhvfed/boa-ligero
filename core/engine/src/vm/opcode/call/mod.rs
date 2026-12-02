@@ -1200,12 +1200,18 @@ mod tests {
         function Loop(a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a; } this.a = t; this.b = b; }
         function Early(a) { if (a > 2) { return { early: a }; } this.a = a; return 5; }
         var methods = { twice: function (a) { return a + a; }, total: function (a, b) { var t = 0; for (var i = 0; i < 2; i++) { t += a + b; } return t; } };
+        var lazy = { get value() { var t = 0; for (var j = 0; j < 2; j++) { t++; } return t; } };
         function drive(n) {
             var s = 0;
             for (var i = 0; i < n; i++) {
                 s += one(i) + two(i, 1) + three(i, 2, 3) + two(i) + one(i, 2, 3);
                 s += new Pair(i, 1).a + new Loop(i, 2).a + (new Pair(i).b | 0) + (new Early(i).early | 0) + (new Early(i).a | 0);
                 s += methods.twice(i) + methods.total(i, 1);
+                s += [i, 1, 2].map(function (x, k, all) { var t = 0; for (var j = 0; j < 2; j++) { t += x + k; } return t + all.length; }).join("").length;
+                s += [3, 1, 2].sort(function (a, b) { var t = 0; for (var j = 0; j < 2; j++) { t += a; } return a - b + t * 0; })[0];
+                s += lazy.value + lazy.value;
+                [1].forEach(function () { s += typeof this === "object" ? 1 : 0; }, 5);
+                [1].forEach(function () { "use strict"; s += typeof this === "number" ? 1 : 0; }, 5);
             }
             return s;
         }
@@ -1227,9 +1233,10 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ));
         let result = context.eval(Source::from_bytes("drive(10)")).unwrap();
-        assert_eq!(result, JsValue::new(910));
+        assert_eq!(result, JsValue::new(1026));
         assert!(context.vm.direct_calls_reusing_arguments > 30);
         assert!(context.vm.direct_constructs > 20);
+        assert!(context.vm.direct_host_calls > 20);
     }
 
     #[cfg(feature = "jit")]

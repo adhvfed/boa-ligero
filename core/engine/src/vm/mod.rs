@@ -237,6 +237,8 @@ pub struct Vm {
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) direct_constructs: u64,
     #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) direct_host_calls: u64,
+    #[cfg(all(test, not(feature = "trace")))]
     pub(crate) fused_register_returns: u64,
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) fused_register_returns_disabled: bool,
@@ -906,6 +908,8 @@ impl Vm {
             #[cfg(all(test, not(feature = "trace")))]
             direct_constructs: 0,
             #[cfg(all(test, not(feature = "trace")))]
+            direct_host_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
             fused_register_returns: 0,
             #[cfg(all(test, not(feature = "trace")))]
             fused_register_returns_disabled: false,
@@ -1339,6 +1343,18 @@ impl Vm {
         self.current_frame_ptr =
             std::ptr::NonNull::from(unsafe { self.frames.last_mut().unwrap_unchecked() });
         popped
+    }
+
+    /// Pop a frame that has run to its end, or was left by an error. The next frame that
+    /// assigns a binding by reference can use the allocation of its binding stack.
+    pub(crate) fn pop_finished_frame(&mut self) -> Option<()> {
+        let mut frame = self.pop_frame()?;
+        if frame.binding_stack.capacity() != 0 {
+            let mut bindings = std::mem::take(&mut frame.binding_stack);
+            bindings.clear();
+            self.spare_binding_stack = bindings;
+        }
+        Some(())
     }
 
     /// Save the reference of a binding that the current frame assigns later.
