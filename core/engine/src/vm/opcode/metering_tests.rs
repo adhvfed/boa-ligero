@@ -34,6 +34,10 @@ pub(super) struct Run {
     reads: Vec<Option<usize>>,
     /// The fused runs that ended after the point where a read was due.
     late_runs: usize,
+    /// The payments in advance of the interpreter loop.
+    refills: usize,
+    /// The instructions that the loop had paid for and gave back unspent.
+    given_back: usize,
 }
 
 /// What a sweep of limits saw.
@@ -45,6 +49,10 @@ pub(super) struct Sweep {
     pub(super) late_runs: usize,
     /// The reads of the clock.
     pub(super) reads: usize,
+    /// The payments in advance of the interpreter loop.
+    pub(super) refills: usize,
+    /// The instructions that the loop had paid for and gave back unspent.
+    pub(super) given_back: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -55,8 +63,10 @@ struct Limits {
     deadline: Option<(u8, bool)>,
 }
 
-/// Registers `slowStep()`, which stands for a call that can take long, and three
-/// functions that change the deadline while the script runs.
+/// Registers `slowStep()`, which stands for a call that can take long, and
+/// functions that read the budget (`remaining()`), change it (`setBudget(n)`,
+/// `clearBudget()`), run nested code (`nestedEval(source)`) and change the
+/// deadline while the script runs.
 /// `expireDeadline()` makes it pass, `extendDeadline()` sets a far one and
 /// `clearDeadline()` removes it. Each makes the next instruction read the clock.
 pub(super) fn register_deadline_hooks(context: &mut Context) {
@@ -81,6 +91,57 @@ pub(super) fn register_deadline_hooks(context: &mut Context) {
             }),
         )
         .expect("the slow step registers");
+    context
+        .register_global_callable(
+            js_string!("remaining"),
+            0,
+            NativeFunction::from_copy_closure(|_, _, context| {
+                Ok(JsValue::new(
+                    context
+                        .instruction_budget_remaining()
+                        .map_or(-1.0, |remaining| remaining as f64),
+                ))
+            }),
+        )
+        .expect("the budget reader registers");
+    context
+        .register_global_callable(
+            js_string!("setBudget"),
+            1,
+            NativeFunction::from_copy_closure(|_, arguments, context| {
+                let budget = arguments
+                    .first()
+                    .and_then(JsValue::as_number)
+                    .unwrap_or(0.0);
+                context.set_instruction_budget(budget as usize);
+                Ok(JsValue::undefined())
+            }),
+        )
+        .expect("the budget setter registers");
+    context
+        .register_global_callable(
+            js_string!("clearBudget"),
+            0,
+            NativeFunction::from_copy_closure(|_, _, context| {
+                context.clear_instruction_budget();
+                Ok(JsValue::undefined())
+            }),
+        )
+        .expect("the budget clearer registers");
+    context
+        .register_global_callable(
+            js_string!("nestedEval"),
+            1,
+            NativeFunction::from_copy_closure(|_, arguments, context| {
+                let source = arguments
+                    .first()
+                    .and_then(JsValue::as_string)
+                    .map(|source| source.to_std_string_escaped())
+                    .unwrap_or_default();
+                context.eval(Source::from_bytes(&source))
+            }),
+        )
+        .expect("the nested evaluator registers");
     for (name, hook) in hooks {
         context
             .register_global_callable(
@@ -128,7 +189,16 @@ fn run(setup: &str, call: &str, limits: Limits, canonical: bool, warm: bool) -> 
         clock_probe::start(expired.then_some(1));
     }
     let result = eval_and_run_jobs(&mut context, call);
-    let clock_probe::Finished { reads, late_runs } = clock_probe::finish();
+    assert_eq!(
+        context.prepaid_instructions, 0,
+        "no instruction is left prepaid after the call"
+    );
+    let clock_probe::Finished {
+        reads,
+        late_runs,
+        refills,
+        given_back,
+    } = clock_probe::finish();
     let stopped_by = result
         .as_ref()
         .err()
@@ -142,6 +212,8 @@ fn run(setup: &str, call: &str, limits: Limits, canonical: bool, warm: bool) -> 
         },
         reads,
         late_runs,
+        refills,
+        given_back,
     }
 }
 
@@ -296,9 +368,8 @@ pub(super) fn assert_fused_matches_canonical(setup: &str, call: &str) -> Sweep {
 /// Asserts that the call stops at the same instruction for every budget from
 /// zero to the cost of the whole call, and one more, with fused paths on and
 /// off, from a cold start and after warm-up. A deadline that does not pass
-/// is set as well, so that fused runs and clock reads meet the limit. Returns
-/// the number of fused runs that ended after the point where a read was due.
-pub(super) fn assert_every_budget_matches(setup: &str, call: &str) -> usize {
+/// is set as well, so that fused runs and clock reads meet the limit.
+pub(super) fn assert_every_budget_matches(setup: &str, call: &str) -> Sweep {
     const LARGE: usize = 10_000_000;
     let unlimited = Limits {
         budget: LARGE,
@@ -306,8 +377,18 @@ pub(super) fn assert_every_budget_matches(setup: &str, call: &str) -> usize {
     };
     let reference = run(setup, call, unlimited, true, true).outcome;
     let needed = LARGE - reference.remaining.expect("a budget is set");
-    let mut late_runs = 0;
-    for budget in 0..=needed + 1 {
+    assert_budgets_match(setup, call, 0..=needed + 1)
+}
+
+/// Like [`assert_every_budget_matches`] for the given budgets. Use it when the
+/// call changes the budget, so that its cost cannot be measured.
+pub(super) fn assert_budgets_match(
+    setup: &str,
+    call: &str,
+    budgets: impl Iterator<Item = usize>,
+) -> Sweep {
+    let mut sweep = Sweep::default();
+    for budget in budgets {
         let countdown = u8::try_from(budget * 7 % 130).expect("below 130");
         for deadline in [None, Some((countdown, false))] {
             let limits = Limits { budget, deadline };
@@ -319,7 +400,9 @@ pub(super) fn assert_every_budget_matches(setup: &str, call: &str) -> usize {
             };
             for &warm in warm_states {
                 let fast = run(setup, call, limits, false, warm);
-                late_runs += fast.late_runs;
+                sweep.late_runs += fast.late_runs;
+                sweep.refills += fast.refills;
+                sweep.given_back += fast.given_back;
                 assert_eq!(
                     fast.outcome,
                     canonical,
@@ -329,7 +412,7 @@ pub(super) fn assert_every_budget_matches(setup: &str, call: &str) -> usize {
             }
         }
     }
-    late_runs
+    sweep
 }
 
 /// Runs `call` with a deadline that does not pass, counts the clock reads and
@@ -357,6 +440,8 @@ pub(super) fn clock_reads_of(setup: &str, call: &str, warm: bool, countdown: u8)
         ),
         late_runs: fast.late_runs,
         reads: fast.reads.len(),
+        refills: fast.refills,
+        given_back: fast.given_back,
     }
 }
 

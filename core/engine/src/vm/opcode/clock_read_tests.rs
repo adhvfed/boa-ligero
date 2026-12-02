@@ -194,8 +194,8 @@ const HOOKED: &str = r#"
 #[test]
 fn a_deadline_changed_during_execution_keeps_the_budget_exact() {
     for hook in ["extendDeadline", "clearDeadline", "expireDeadline"] {
-        let late_runs = assert_every_budget_matches(HOOKED, &format!("hooked({hook})"));
-        eprintln!("{hook}: {late_runs} late runs");
+        let sweep = assert_every_budget_matches(HOOKED, &format!("hooked({hook})"));
+        eprintln!("{hook}: {} late runs", sweep.late_runs);
     }
 }
 
@@ -287,11 +287,18 @@ fn random_program(seed: u64) -> (String, String) {
 #[test]
 fn random_programs_stop_at_the_same_instruction_for_every_limit() {
     let mut late_runs = 0;
+    let mut refills = 0;
     for seed in 1..=8 {
         let (setup, call) = random_program(seed);
-        late_runs += assert_every_budget_matches(&setup, &call);
+        let sweep = assert_every_budget_matches(&setup, &call);
+        late_runs += sweep.late_runs;
+        refills += sweep.refills;
     }
     assert!(late_runs > 0, "some fused run ends after a due read");
+    assert!(
+        refills > 0,
+        "the interpreter loop pays for dispatches in advance"
+    );
 }
 
 /// Calls of `slowStep()` that follow runs of fused instructions in each way: after
