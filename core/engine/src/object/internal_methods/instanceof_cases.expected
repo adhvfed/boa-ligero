@@ -1,0 +1,90 @@
+start c/A true,true,true
+start c/B true,true,true
+start c/C true,true,true
+start a/C false,false,false
+start plain/A false,false,false
+start number/A false,false,false
+start null/A false,false,false
+B.prototype replaced c/A true,true,true
+B.prototype replaced c/B false,false,false
+B.prototype replaced c/C true,true,true
+B.prototype replaced a/C false,false,false
+B.prototype replaced plain/A false,false,false
+B.prototype replaced number/A false,false,false
+B.prototype replaced null/A false,false,false
+B.prototype primitive c/A true,true,true
+B.prototype primitive c/B TypeError,TypeError,TypeError
+B.prototype primitive c/C true,true,true
+B.prototype primitive a/C false,false,false
+B.prototype primitive plain/A false,false,false
+B.prototype primitive number/A false,false,false
+B.prototype primitive null/A false,false,false
+B.prototype restored c/A true,true,true
+B.prototype restored c/B true,true,true
+B.prototype restored c/C true,true,true
+B.prototype restored a/C false,false,false
+B.prototype restored plain/A false,false,false
+B.prototype restored number/A false,false,false
+B.prototype restored null/A false,false,false
+c detached c/A false,false,false
+c detached c/B false,false,false
+c detached c/C false,false,false
+c detached a/C false,false,false
+c detached plain/A false,false,false
+c detached number/A false,false,false
+c detached null/A false,false,false
+own hasInstance on A c/A false,false,false
+own hasInstance on A c/B true,true,true
+own hasInstance on A c/C true,true,true
+own hasInstance on A a/C false,false,false
+own hasInstance on A plain/A true,true,true
+own hasInstance on A number/A false,false,false
+own hasInstance on A null/A false,false,false
+own hasInstance removed c/A true,true,true
+own hasInstance removed c/B true,true,true
+own hasInstance removed c/C true,true,true
+own hasInstance removed a/C false,false,false
+own hasInstance removed plain/A false,false,false
+own hasInstance removed number/A false,false,false
+own hasInstance removed null/A false,false,false
+C with another prototype c/A true,true,true
+C with another prototype c/B true,true,true
+C with another prototype c/C true,true,true
+C with another prototype a/C true,true,true
+C with another prototype plain/A false,false,false
+C with another prototype number/A false,false,false
+C with another prototype null/A false,false,false
+C prototype restored c/A true,true,true
+C prototype restored c/B true,true,true
+C prototype restored c/C true,true,true
+C prototype restored a/C false,false,false
+C prototype restored plain/A false,false,false
+C prototype restored number/A false,false,false
+C prototype restored null/A false,false,false
+redefine built-in TypeError
+after writing the built-in c/A true,true,true
+after writing the built-in c/B true,true,true
+after writing the built-in c/C true,true,true
+after writing the built-in a/C false,false,false
+after writing the built-in plain/A false,false,false
+after writing the built-in number/A false,false,false
+after writing the built-in null/A false,false,false
+class true,true,true
+subclass true,true,true
+subclass, static hasInstance on base false,false,false
+class, static hasInstance false,false,false
+bound true,true,true
+bound of bound true,true,true
+proxy constructor true,true,true
+proxy with prototype trap true,true,true
+proxy instance true,true,true
+proxy instance with getPrototypeOf true,true,true
+arrow TypeError,TypeError,TypeError
+plain object TypeError,TypeError,TypeError
+number TypeError,TypeError,TypeError
+Math.max TypeError,TypeError,TypeError
+Object true,true,true
+Function true,true,true
+string false,false,false
+String object true,true,true
+many constructors 12,12,12

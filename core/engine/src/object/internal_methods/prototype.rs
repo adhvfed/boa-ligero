@@ -10,11 +10,17 @@ use crate::{
     builtins::function::{BuiltInFunctionObject, OrdinaryFunction},
     object::{
         ErasedObject, JsPrototype, PROTOTYPE,
-        shape::{Shape, WeakShape},
+        shape::{Shape, WeakShape, slot::SlotAttributes},
     },
     property::PropertyKey,
     value::JsObjectBorrow,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// How many `instanceof` checks passed the cached checks of the constructor on this thread.
+    static FAST_INSTANCE_OF: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug)]
 struct ShapeEntry<T> {
@@ -28,7 +34,10 @@ type ShapeCache<T> = RefCell<ArrayVec<ShapeEntry<T>, 2>>;
 #[derive(Clone, Copy, Debug)]
 struct ConstructorSlots {
     prototype: u32,
-    inherits_has_instance: bool,
+    /// The constructor has no own `Symbol.hasInstance`, and its prototype has the built-in
+    /// one in a property that can never change. The prototype of a layout never changes, so
+    /// this holds for as long as the layout does.
+    ordinary_has_instance: bool,
 }
 
 /// The layout that `new` gives to an object whose prototype is `prototype`.
@@ -55,7 +64,6 @@ const PROTOTYPE_SLOTS: usize = 16;
 #[derive(Debug, Default)]
 pub(crate) struct ConstructorPrototypeCache {
     constructor: ShapeCache<ConstructorSlots>,
-    has_instance: ShapeCache<u32>,
     instances: RefCell<[Option<InstanceShape>; INSTANCE_SHAPES]>,
     prototype_slots: RefCell<[Option<PrototypeSlot>; PROTOTYPE_SLOTS]>,
 }
@@ -159,14 +167,13 @@ impl ConstructorPrototypeCache {
             return None;
         }
         let constructor = constructor.try_borrow().ok()?;
-        let shape = constructor.shape();
         let slots = self.constructor_slots(&constructor)?;
-        if !slots.inherits_has_instance
-            || !shape.with_prototype(|holder| holder.is_some_and(|holder| self.has_builtin(holder)))
-        {
+        if !slots.ordinary_has_instance {
             return None;
         }
 
+        #[cfg(test)]
+        FAST_INSTANCE_OF.with(|count| count.set(count.get() + 1));
         let Some(object) = value.as_object_borrowed() else {
             return Some(false);
         };
@@ -182,31 +189,41 @@ impl ConstructorPrototypeCache {
                 prototype: constructor
                     .properties()
                     .get_own_named_data_property_index(&PropertyKey::String(PROTOTYPE))?,
-                inherits_has_instance: shape
+                ordinary_has_instance: shape
                     .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
-                    .is_none(),
+                    .is_none()
+                    && shape.with_prototype(|holder| holder.is_some_and(has_fixed_builtin)),
             })
         })
     }
+}
 
-    #[inline]
-    fn has_builtin(&self, holder: &JsObject) -> bool {
-        if !holder.uses_ordinary_property_reads() {
-            return false;
-        }
-        let Ok(holder) = holder.try_borrow() else {
-            return false;
-        };
-        let index = cached_slots(&self.has_instance, holder.shape(), || {
-            holder
-                .properties()
-                .get_own_named_data_property_index(&PropertyKey::Symbol(JsSymbol::has_instance()))
-        });
-        index
-            .and_then(|index| holder.properties().storage.get(index as usize))
-            .and_then(JsValue::as_object_borrowed)
-            .is_some_and(|method| BuiltInFunctionObject::is_has_instance(&method))
+/// Whether `holder` has the built-in `Symbol.hasInstance` of `Function.prototype` in an own data
+/// property that is neither writable nor configurable, so that the property never changes.
+fn has_fixed_builtin(holder: &JsObject) -> bool {
+    if !holder.uses_ordinary_property_reads() {
+        return false;
     }
+    let Ok(holder) = holder.try_borrow() else {
+        return false;
+    };
+    let key = PropertyKey::Symbol(JsSymbol::has_instance());
+    let Some(slot) = holder.shape().lookup(&key) else {
+        return false;
+    };
+    if slot.attributes.is_accessor_descriptor()
+        || slot
+            .attributes
+            .intersects(SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE)
+    {
+        return false;
+    }
+    holder
+        .properties()
+        .storage
+        .get(slot.index as usize)
+        .and_then(JsValue::as_object_borrowed)
+        .is_some_and(|method| BuiltInFunctionObject::is_has_instance(&method))
 }
 
 #[inline]
@@ -374,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inherited_has_instance_slot_is_reloaded_between_checks() {
+    fn a_writable_inherited_has_instance_is_left_to_the_general_path() {
         let mut context = Context::default();
         eval(
             &mut context,
@@ -388,7 +405,9 @@ mod tests {
             Object.setPrototypeOf(C, parent);
         "#},
         );
-        check(&mut context, "first", "C", Some(true));
+        // The property can change, so the cached checks do not answer for it.
+        check(&mut context, "first", "C", None);
+        assert_eq!(eval(&mut context, "first instanceof C"), true.into());
         assert_eq!(
             eval(
                 &mut context,
@@ -770,5 +789,50 @@ mod tests {
         assert!(cache.prototype_slots.borrow().iter().flatten().count() > 0);
         assert_eq!(cache.own_prototype(&class), prototype.as_object());
         assert_ne!(prototype, expected);
+    }
+
+    /// `instanceof` while constructors change their `prototype`, their own `Symbol.hasInstance`
+    /// and their own prototype, with bound functions, proxies and primitives as operands.
+    /// `instanceof_cases.expected` is what Node prints for `instanceof_cases.js`.
+    #[test]
+    fn instanceof_matches_node() {
+        let source = include_str!("instanceof_cases.js");
+        let expected = include_str!("instanceof_cases.expected").trim_end();
+        let interpreter = || {
+            #[allow(unused_mut)]
+            let mut context = Context::default();
+            #[cfg(feature = "jit")]
+            context.disable_jit();
+            context
+        };
+        let mut contexts = vec![("interpreter", interpreter())];
+        let mut metered = interpreter();
+        metered.set_instruction_budget(usize::MAX / 2);
+        contexts.push(("metered", metered));
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        for (name, optimizing) in [("baseline", false), ("optimizing", true)] {
+            let mut context = Context::builder().jit(true).build().unwrap();
+            crate::jit::configure_for_tests(&mut context, optimizing);
+            contexts.push((name, context));
+        }
+        for (mode, mut context) in contexts {
+            let before = super::FAST_INSTANCE_OF.with(std::cell::Cell::get);
+            let result = eval(&mut context, source)
+                .to_string(&mut context)
+                .unwrap()
+                .to_std_string_escaped();
+            for (line, (actual, expected)) in result.lines().zip(expected.lines()).enumerate() {
+                assert_eq!(actual, expected, "{mode}, line {}", line + 1);
+            }
+            assert_eq!(result.lines().count(), expected.lines().count(), "{mode}");
+            let fast = super::FAST_INSTANCE_OF.with(std::cell::Cell::get) - before;
+            if matches!(mode, "interpreter" | "metered") {
+                assert!(fast > 300, "{mode}: {fast}");
+            }
+        }
     }
 }
