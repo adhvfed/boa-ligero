@@ -885,15 +885,19 @@ pub struct ReleasedMemory {
     /// Free pages of the collector's small boxes. They stay mapped and are reused for the next
     /// boxes.
     pub arena_bytes: usize,
+    /// Memory that the system allocator reported as given back. Only macOS reports a number.
+    /// glibc on Linux trims its heap but does not say how much, and other systems do nothing.
+    pub malloc_bytes: usize,
 }
 
 /// Gives the memory that this thread's heap does not use back to the system, for example when a
 /// page goes idle or into the background.
 ///
-/// This runs a full collection and releases the memory of all free pages of the collector's
-/// small boxes without unmapping them. Later allocations take the released pages again, so this
-/// costs page faults when the heap grows again. It does nothing on platforms where the collector
-/// does not map its own memory (Windows, wasm and Miri), except for the collection.
+/// This runs a full collection, releases the memory of all free pages of the collector's small
+/// boxes without unmapping them, and asks the system allocator to give back the free memory
+/// that it can. Later allocations take the released pages again, so this costs page faults when
+/// the heap grows again. The collector releases nothing on platforms where it does not map its
+/// own memory (Windows, wasm and Miri).
 #[allow(clippy::must_use_candidate)]
 pub fn release_free_memory() -> ReleasedMemory {
     let arena_bytes = BOA_GC.with(|current| {
@@ -903,7 +907,35 @@ pub fn release_free_memory() -> ReleasedMemory {
         }
         gc.arena.release_free_pages()
     });
-    ReleasedMemory { arena_bytes }
+    ReleasedMemory {
+        arena_bytes,
+        malloc_bytes: release_malloc_memory(),
+    }
+}
+
+/// Asks the system allocator to give back its free memory. Returns the bytes it reports.
+fn release_malloc_memory() -> usize {
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: A null zone means all zones, and a goal of zero asks for as much as possible.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        // SAFETY: `malloc_trim` only returns free memory of the allocator to the system.
+        unsafe { libc::malloc_trim(0) };
+        0
+    }
+    #[cfg(not(any(
+        all(target_vendor = "apple", not(miri)),
+        all(target_os = "linux", target_env = "gnu", not(miri))
+    )))]
+    {
+        0
+    }
 }
 
 /// Runs a collection of the young generation: the allocations made since the last collection.
