@@ -1,8 +1,10 @@
 //! Lets the caller of a match stop it when it runs too long.
 //!
-//! The backtracking engine counts its steps. A step is one backtrack, or one
-//! character that a single-character loop, an end-anchored loop or a
-//! backreference scans. Every backtrack checks the count. When
+//! The backtracking engine counts its steps. A character that a
+//! single-character loop, an end-anchored loop or a backreference scans is
+//! one step. A backtrack is [`BACKTRACK_STEPS`] steps, because restoring the
+//! state of the match costs about as much as scanning that many characters.
+//! Every backtrack checks the count. When
 //! [`STEP_CHECK_INTERVAL`] steps have run since the last report, it passes
 //! them to the check that the caller passed to the match. When the check
 //! returns `false`, the match stops and reports no match, and so does every
@@ -14,6 +16,9 @@
 
 /// The steps after which the next backtrack reports them to the step check.
 pub const STEP_CHECK_INTERVAL: u32 = 4096;
+
+/// The steps that one backtrack counts as.
+pub const BACKTRACK_STEPS: isize = 16;
 
 /// The step check of a match.
 ///
@@ -114,7 +119,7 @@ impl StepCounter for Counter<'_> {
 
     #[inline(always)]
     fn backtrack(&mut self) -> bool {
-        *self.step_check.steps_left -= 1;
+        *self.step_check.steps_left -= BACKTRACK_STEPS;
         *self.step_check.steps_left >= 0 || self.report()
     }
 

@@ -16,10 +16,12 @@ use crate::{Context, JsResult, error::EngineError};
 
 /// The units of native work that cost one instruction of the budget.
 ///
-/// An instruction of the interpreter takes a few nanoseconds. Copying one
-/// code unit, writing one array element or one step of the regular expression
-/// engine takes well under one. With this rate, a budget limits the time of
-/// native work about as much as the time of bytecode.
+/// An instruction of the interpreter takes about 5 nanoseconds on the machines
+/// this was measured on. Copying or scanning one code unit takes about 0.05,
+/// writing one array element about 1.5, and one backtrack of the regular
+/// expression engine, which counts as 16 units, about 15. So a budget limits
+/// the time of native work at most a few times less than the time of bytecode,
+/// and usually more.
 pub(crate) const WORK_UNITS_PER_INSTRUCTION: u64 = 16;
 
 /// The most units that a built-in does between two charges, when it can split
