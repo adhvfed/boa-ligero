@@ -252,3 +252,86 @@ fn initializing_an_instance_does_not_borrow_the_class() {
         TestAction::assert_eq("S.read(S)", js_str!("1,2,3")),
     ]);
 }
+
+/// Public fields with a literal value take the cached layout change of their last definition,
+/// and define the property as `CreateDataPropertyOrThrow` does on every kind of receiver.
+#[test]
+fn public_literal_fields_define_through_the_cached_layout_change() {
+    use crate::{Context, JsValue, Source, vm::CACHED_FIELD_DEFINITIONS};
+
+    let mut context = Context::default();
+    let before = CACHED_FIELD_DEFINITIONS.with(std::cell::Cell::get);
+    let result = context
+        .eval(Source::from_bytes(indoc! {r#"
+            const out = [];
+            const run = (name, f) => {
+                for (let k = 0; k < 3; k++) {
+                    try { const r = f(); if (k === 2) out.push(name + " " + JSON.stringify(r)); }
+                    catch (e) { if (k === 2) out.push(name + " threw " + e.constructor.name); }
+                }
+            };
+            class Plain { a = 1; b = "s"; c; #d = 4; e = null; get d() { return this.#d; } }
+            let total = 0;
+            for (let i = 0; i < 20; i++) { const o = new Plain(); total += o.a + o.d; }
+            out.push("plain " + total + " " + Object.keys(new Plain()).join());
+            run("setter on prototype", () => {
+                let called = 0;
+                class S { set x(v) { called++; } x = 1; y = 2; }
+                const o = new S();
+                return [called, Object.getOwnPropertyDescriptor(o, "x").value];
+            });
+            run("read-only on prototype", () => {
+                class R { x = 1; }
+                Object.defineProperty(R.prototype, "x", { value: 0, writable: false });
+                return new R().x;
+            });
+            class Frozen extends class { constructor() { return Object.freeze({}); } } { a = 1; }
+            run("frozen", () => new Frozen());
+            class NonExtensible extends class { constructor() { return Object.preventExtensions({ q: 1 }); } } { a = 1; }
+            run("non-extensible", () => new NonExtensible());
+            class Fixed extends class {
+                constructor() { const o = {}; Object.defineProperty(o, "a", { value: 0, writable: true }); return o; }
+            } { a = 1; }
+            run("non-configurable", () => new Fixed());
+            class Accessor extends class {
+                constructor() { const o = {}; Object.defineProperty(o, "a", { get() { return 5; }, configurable: true }); return o; }
+            } { a = 1; b = 2; }
+            run("configurable accessor", () => { const o = new Accessor(); return [o.a, o.b]; });
+            const traps = [];
+            class OnProxy extends class {
+                constructor() { return new Proxy({}, { defineProperty(t, k, d) { traps.push(k); return Reflect.defineProperty(t, k, d); } }); }
+            } { a = 1; b = 2; }
+            run("proxy", () => { traps.length = 0; const o = new OnProxy(); return [traps, o.a, o.b]; });
+            class Refused extends class { constructor() { return new Proxy({}, { defineProperty() { return false; } }); } } { a = 1; }
+            run("refusing proxy", () => new Refused());
+            class Itself extends class { constructor() { return Itself; } } { a = 1; }
+            run("the class itself", () => { const o = new Itself(); return [o === Itself, Itself.a]; });
+            run("changed prototype", () => {
+                class C { a = 1; b = 2; }
+                const first = new C();
+                Object.defineProperty(C.prototype, "b", { set(v) { throw 1; }, configurable: true });
+                const second = new C();
+                return [first.b, second.b, Object.keys(second)];
+            });
+            out.join("\n");
+        "#}))
+        .unwrap();
+    let cached = CACHED_FIELD_DEFINITIONS.with(std::cell::Cell::get) - before;
+    assert_eq!(
+        result,
+        JsValue::from(crate::js_string!(indoc! {r#"
+            plain 100 a,b,c,e
+            setter on prototype [0,1]
+            read-only on prototype 1
+            frozen threw TypeError
+            non-extensible threw TypeError
+            non-configurable threw TypeError
+            configurable accessor [1,2]
+            proxy [["a","b"],1,2]
+            refusing proxy threw TypeError
+            the class itself [true,1]
+            changed prototype [2,2,["a","b"]]"#}))
+    );
+    // Plain has four public fields, and 21 objects. All but the first object take the cache.
+    assert!(cached >= 80, "{cached} cached definitions");
+}

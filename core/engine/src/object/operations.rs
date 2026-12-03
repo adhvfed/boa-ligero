@@ -1464,17 +1464,54 @@ impl JsObject {
         // 3. Let fields be the value of constructor.[[Fields]].
         // 4. For each element fieldRecord of fields, do
         for index in 0.. {
-            let field_record = constructor
-                .downcast_ref::<OrdinaryFunction>()
-                .js_expect("class constructor must be function object")?
-                .get_fields()
-                .get(index)
-                .cloned();
-            let Some(field_record) = field_record else {
-                break;
+            let field_record = {
+                let function = constructor
+                    .downcast_ref::<OrdinaryFunction>()
+                    .js_expect("class constructor must be function object")?;
+                let Some(field_record) = function.get_fields().get(index) else {
+                    break;
+                };
+                // A public field with a value, on an object with the layout that the last
+                // definition of the field started from, takes the same layout change. That
+                // defines the property as `CreateDataPropertyOrThrow` would: the layout
+                // lacks the property, and the object is extensible and uses ordinary
+                // definitions.
+                if let ClassFieldDefinition::Public(_, FieldInitializer::Value(value), None) =
+                    field_record
+                    && self.uses_ordinary_named_writes()
+                    && let Some(cache) = function.field_definition(index)
+                    && let Ok(mut object) = self.try_borrow_mut()
+                    && cache.define_data(&mut object, value)
+                {
+                    continue;
+                }
+                field_record.clone()
             };
+
+            // The layout before a definition that the cache can repeat.
+            let before = match &field_record {
+                ClassFieldDefinition::Public(_, FieldInitializer::Value(_), None)
+                    if self.uses_ordinary_named_writes() =>
+                {
+                    self.try_borrow().ok().and_then(|object| {
+                        let shape = object.shape();
+                        shape.is_shared().then(|| shape.clone())
+                    })
+                }
+                _ => None,
+            };
+
             // a. Perform ? DefineField(O, fieldRecord).
             self.define_field(&field_record, context)?;
+
+            if let Some(before) = before
+                && let ClassFieldDefinition::Public(key, ..) = &field_record
+                && let Some(function) = constructor.downcast_ref::<OrdinaryFunction>()
+                && let Some(cache) = function.field_definition(index)
+                && let Ok(object) = self.try_borrow()
+            {
+                cache.remember(key, &before, &object);
+            }
         }
 
         // 5. Return unused.

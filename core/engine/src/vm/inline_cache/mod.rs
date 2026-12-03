@@ -40,6 +40,48 @@ pub(crate) use native::{
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    /// How many class fields a [`DefinitionCache`] defined on this thread.
+    pub(crate) static CACHED_FIELD_DEFINITIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The layout change of the last definition of one class field. The next object with the
+/// layout that the definition started from gets the field by appending its value.
+#[derive(Debug, Default, Trace, Finalize)]
+pub(crate) struct DefinitionCache(GcRefCell<Option<Box<WriteTransition>>>);
+
+impl DefinitionCache {
+    /// Append a data property with the default attributes when `object` has the layout
+    /// that the last definition started from. The caller must have checked that `object`
+    /// uses ordinary definitions.
+    #[inline]
+    pub(crate) fn define_data(&self, object: &mut ErasedObject, value: &JsValue) -> bool {
+        let Some(shape) = self
+            .0
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.destination(object))
+        else {
+            return false;
+        };
+        let properties = object.properties_mut();
+        properties.storage.push(value.clone());
+        properties.shape = shape;
+        #[cfg(test)]
+        CACHED_FIELD_DEFINITIONS.with(|count| count.set(count.get() + 1));
+        true
+    }
+
+    /// Remember the layout change of a definition of `key`. `before` is the layout of
+    /// `object` before the definition.
+    pub(crate) fn remember(&self, key: &PropertyKey, before: &Shape, object: &ErasedObject) {
+        if let Some(transition) = WriteTransition::new_definition(key, before, object) {
+            *self.0.borrow_mut() = Some(Box::new(transition));
+        }
+    }
+}
+
 pub(crate) const PIC_CAPACITY: usize = 4;
 
 /// How many layouts a site that has seen more than [`PIC_CAPACITY`] of them keeps. The table has

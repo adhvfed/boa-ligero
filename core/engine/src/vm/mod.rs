@@ -37,7 +37,7 @@ pub(crate) use {
         create_function_object_fast,
     },
     completion_record::CompletionRecord,
-    inline_cache::{ElementIC, IndexedKind, InlineCache},
+    inline_cache::{DefinitionCache, ElementIC, IndexedKind, InlineCache},
 };
 
 pub use runtime_limits::RuntimeLimits;
@@ -59,6 +59,8 @@ mod call_frame;
 mod code_block;
 mod completion_record;
 mod inline_cache;
+#[cfg(test)]
+pub(crate) use inline_cache::CACHED_FIELD_DEFINITIONS;
 #[cfg(all(
     feature = "jit",
     target_pointer_width = "64",

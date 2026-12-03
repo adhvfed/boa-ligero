@@ -34,7 +34,9 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::IntegerOrInfinity,
-    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, compiled_function},
+    vm::{
+        ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, DefinitionCache, compiled_function,
+    },
 };
 use boa_ast::{
     Position, Span, Spanned, StatementList,
@@ -191,6 +193,9 @@ pub struct OrdinaryFunction {
     /// The `[[Fields]]` internal slot.
     fields: ThinVec<ClassFieldDefinition>,
 
+    /// The layout change of the last definition of each field in [`Self::fields`].
+    field_definitions: ThinVec<DefinitionCache>,
+
     /// The number of elements in the `[[PrivateMethods]]` internal slot. A getter and a
     /// setter with the same name are one element. The methods themselves are in the class's
     /// private environment, the innermost one in [`Self::environments`].
@@ -240,6 +245,7 @@ impl OrdinaryFunction {
             script_or_module,
             realm,
             fields: ThinVec::default(),
+            field_definitions: ThinVec::default(),
             private_method_count: 0,
         }
     }
@@ -333,11 +339,18 @@ impl OrdinaryFunction {
     ) {
         self.fields
             .push(ClassFieldDefinition::Public(key, value, function_name));
+        self.field_definitions.push(DefinitionCache::default());
     }
 
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
     pub(crate) fn push_field_private(&mut self, key: usize, value: FieldInitializer) {
         self.fields.push(ClassFieldDefinition::Private(key, value));
+        self.field_definitions.push(DefinitionCache::default());
+    }
+
+    /// The layout change of the last definition of the field at `index` in `[[Fields]]`.
+    pub(crate) fn field_definition(&self, index: usize) -> Option<&DefinitionCache> {
+        self.field_definitions.get(index)
     }
 
     /// The number of elements in the `[[PrivateMethods]]` internal slot.
