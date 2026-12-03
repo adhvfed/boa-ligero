@@ -291,3 +291,85 @@ fn fill_of_a_range_keeps_the_other_elements() {
         JsValue::new(js_string!("1,0,0,4 7,2.5,3.5 a,1,c 1,0.5,3 1,1,,"))
     );
 }
+
+/// Runs `call` after `setup` and interrupts it from another thread after a
+/// few milliseconds.
+fn assert_interrupted(setup: &str, call: &str) {
+    let mut context = Context::default();
+    eval(&mut context, setup);
+    let handle = context.interrupt_handle();
+    let interrupter = std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(20));
+            handle.interrupt();
+        }
+    });
+    let start = Instant::now();
+    let error = context
+        .eval(Source::from_bytes(&format!(
+            "try {{ try {{ {call}; }} finally {{ globalThis.finished = true; }} }} \
+             catch {{ globalThis.caught = true; }}"
+        )))
+        .expect_err("the call must stop");
+    assert!(start.elapsed() < STOPPED_WITHIN, "{call}");
+    assert_eq!(error.as_engine(), Some(&EngineError::Interrupted), "{call}");
+    interrupter.join().unwrap();
+    assert!(handle.is_interrupted());
+    handle.clear();
+    assert_eq!(
+        eval(&mut context, "typeof caught + typeof finished"),
+        JsValue::new(js_string!("undefinedundefined")),
+        "{call}: the page must not catch the interrupt"
+    );
+}
+
+#[test]
+fn an_interrupt_stops_bytecode_and_built_ins() {
+    assert_interrupted("", "for (;;) {}");
+    assert_interrupted(
+        "var re = /(a+)+$/; var s = 'a'.repeat(40) + 'b';",
+        "re.test(s)",
+    );
+    assert_interrupted("var t = new Uint8Array(2 ** 26);", "for (;;) t.fill(1)");
+}
+
+#[test]
+fn an_interrupt_stays_until_it_is_cleared() {
+    let mut context = Context::default();
+    let handle = context.interrupt_handle();
+    assert!(!handle.is_interrupted());
+    handle.interrupt();
+    let error = context
+        .eval(Source::from_bytes("try { 1 } catch { 2 }"))
+        .expect_err("the interrupt must stop the next run");
+    assert_eq!(error.as_engine(), Some(&EngineError::Interrupted));
+    assert!(context.eval(Source::from_bytes("1")).is_err());
+    handle.clear();
+    assert_eq!(eval(&mut context, "40 + 2"), JsValue::new(42));
+    // All handles share one flag.
+    context.interrupt_handle().interrupt();
+    assert!(handle.is_interrupted());
+}
+
+#[test]
+fn an_interrupt_handle_keeps_the_requested_deadline() {
+    let mut context = Context::default();
+    let _handle = context.interrupt_handle();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    assert_eq!(context.replace_execution_deadline(Some(deadline)), None);
+    assert_eq!(context.replace_execution_deadline(None), Some(deadline));
+    assert_eq!(context.replace_execution_deadline(None), None);
+    // A deadline in the past still stops the run with the handle.
+    context.replace_execution_deadline(Some(Instant::now()));
+    let error = context.eval(Source::from_bytes("1")).unwrap_err();
+    assert_eq!(
+        error.as_engine(),
+        Some(&EngineError::ExecutionDeadlineExceeded)
+    );
+}
+
+const _: () = {
+    const fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<crate::context::InterruptHandle>();
+};

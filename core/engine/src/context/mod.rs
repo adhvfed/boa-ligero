@@ -5,7 +5,7 @@ use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     path::Path,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use boa_ast::StatementList;
@@ -48,7 +48,9 @@ pub use time::Clock;
 mod hooks;
 #[cfg(feature = "intl")]
 pub(crate) mod icu;
+mod interrupt;
 pub mod intrinsics;
+pub use interrupt::InterruptHandle;
 
 thread_local! {
     static CANNOT_BLOCK_COUNTER: Cell<u64> = const { Cell::new(0) };
@@ -122,6 +124,12 @@ pub struct Context {
     /// Checked at bounded instruction intervals so clock reads do not happen
     /// for every bytecode.
     pub(crate) execution_deadline: Option<Instant>,
+    /// The deadline that the embedder set. `execution_deadline` is this, or
+    /// a time far ahead when there is an interrupt handle, so that the
+    /// interrupt flag is checked where the clock is read.
+    requested_deadline: Option<Instant>,
+    /// The flag of [`Context::interrupt_handle`], once there is one.
+    pub(crate) interrupt: Option<InterruptHandle>,
     pub(crate) execution_deadline_check_countdown: u8,
     /// Instructions that the metered interpreter loop has charged to the
     /// budget and the deadline countdown before it runs them. Zero outside
@@ -733,12 +741,44 @@ impl Context {
     /// as instruction-budget accounting.
     #[inline]
     pub fn replace_execution_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        let previous = std::mem::replace(&mut self.requested_deadline, deadline);
+        self.set_effective_deadline();
+        previous
+    }
+
+    /// Returns a handle that stops the script that this context runs, from
+    /// any thread. See [`InterruptHandle`]. All calls return handles to the
+    /// same flag.
+    ///
+    /// The flag is checked where the execution deadline is checked. Without a
+    /// deadline or an instruction budget, the first call turns these checks
+    /// on, which makes bytecode run about as fast as with a deadline.
+    pub fn interrupt_handle(&mut self) -> InterruptHandle {
+        if let Some(interrupt) = &self.interrupt {
+            return interrupt.clone();
+        }
+        let interrupt = InterruptHandle::default();
+        self.interrupt = Some(interrupt.clone());
+        self.set_effective_deadline();
+        interrupt
+    }
+
+    /// Sets the deadline that the interpreter checks: the requested one, or,
+    /// with an interrupt handle, one so far ahead that only the interrupt flag
+    /// stops the run.
+    fn set_effective_deadline(&mut self) {
         self.give_back_prepaid_instructions();
-        let previous = std::mem::replace(&mut self.execution_deadline, deadline);
+        self.execution_deadline = self.requested_deadline.or_else(|| {
+            self.interrupt.as_ref().map(|_| {
+                let now = Instant::now();
+                now.checked_add(Duration::from_hours(100 * 365 * 24))
+                    .or_else(|| now.checked_add(Duration::from_hours(24)))
+                    .unwrap_or(now)
+            })
+        });
         self.execution_deadline_check_countdown = 0;
         self.execution_checkpoints_required =
-            deadline.is_some() || self.instruction_budget_remaining.is_some();
-        previous
+            self.execution_deadline.is_some() || self.instruction_budget_remaining.is_some();
     }
 
     /// Returns whether bytecode execution has an active deadline.
@@ -1658,6 +1698,8 @@ impl ContextBuilder {
             },
             instruction_budget_remaining: self.instruction_budget,
             execution_deadline: None,
+            requested_deadline: None,
+            interrupt: None,
             execution_deadline_check_countdown: 0,
             prepaid_instructions: 0,
             native_work_carry: 0,

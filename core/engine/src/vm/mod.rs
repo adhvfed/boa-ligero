@@ -1969,7 +1969,27 @@ impl Context {
             return Ok(());
         }
 
+        self.read_clock(deadline)
+    }
+
+    /// Reads the clock for the deadline, and the flag of the interrupt handle.
+    /// Out of line, so that the dispatch keeps only the countdown.
+    #[inline(never)]
+    fn read_clock(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), crate::error::EngineError> {
         self.execution_deadline_check_countdown = CLOCK_READ_INTERVAL - 1;
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(crate::context::InterruptHandle::is_interrupted)
+        {
+            // The next dispatch checks again, so every run stops until the
+            // flag is cleared.
+            self.execution_deadline_check_countdown = 0;
+            return Err(crate::error::EngineError::Interrupted);
+        }
         #[cfg(test)]
         if let Some(expired) = clock_probe::read(self.instruction_budget_remaining) {
             return if expired {

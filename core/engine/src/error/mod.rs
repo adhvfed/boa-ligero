@@ -369,6 +369,11 @@ pub enum EngineError {
     #[error("ExecutionDeadlineExceededError: execution deadline was reached")]
     ExecutionDeadlineExceeded,
 
+    /// Error thrown when another thread interrupts the run through an
+    /// [`InterruptHandle`](crate::context::InterruptHandle).
+    #[error("InterruptedError: execution was interrupted")]
+    Interrupted,
+
     /// Error thrown when a runtime limit is exceeded.
     #[error("RuntimeLimitError: {0}")]
     RuntimeLimit(#[from] RuntimeLimitError),
@@ -388,6 +393,7 @@ impl EngineError {
         match self {
             EngineError::NoInstructionsRemain => ErasedEngineError::NoInstructionsRemain,
             EngineError::ExecutionDeadlineExceeded => ErasedEngineError::ExecutionDeadlineExceeded,
+            EngineError::Interrupted => ErasedEngineError::Interrupted,
             EngineError::RuntimeLimit(err) => ErasedEngineError::RuntimeLimit(err),
             EngineError::Panic(err) => ErasedEngineError::Panic(ErasedPanicError {
                 message: err.message,
@@ -1618,6 +1624,11 @@ pub enum ErasedEngineError {
     /// Error thrown when an execution deadline is reached.
     #[error("ExecutionDeadlineExceededError: execution deadline was reached")]
     ExecutionDeadlineExceeded,
+
+    /// Error thrown when another thread interrupts the run through an
+    /// [`InterruptHandle`](crate::context::InterruptHandle).
+    #[error("InterruptedError: execution was interrupted")]
+    Interrupted,
 
     /// Error thrown when a runtime limit is exceeded.
     #[error("RuntimeLimitError: {0}")]
