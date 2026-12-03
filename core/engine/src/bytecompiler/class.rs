@@ -1,6 +1,7 @@
 use super::{BindingAccessOpcode, ByteCompiler, Register, ToJsString};
 use crate::{
-    js_string,
+    JsString, js_string,
+    optimizer::OptimizerOptions,
     vm::{CodeBlock, CodeBlockFlags, opcode::BindingOpcode},
 };
 use boa_ast::{
@@ -34,6 +35,73 @@ enum StaticFieldName {
     PrivateName(u32),
     Index(u32),
     Register(Register),
+}
+
+/// How an instance field of a class is initialized.
+#[derive(Debug, Clone, PartialEq)]
+enum FieldPlan {
+    /// The field has its own record: a value, or a function for this field alone.
+    Own,
+    /// The field is the first of a run of fields that one function initializes. The run
+    /// holds the indices of their elements, in the order of the source.
+    FirstOfRun(Vec<usize>),
+    /// The function of an earlier field initializes this field.
+    InRun,
+}
+
+/// Whether a field initializer is missing or a literal. Evaluating it cannot be observed,
+/// so the class keeps its value.
+fn is_literal_initializer(initializer: Option<&Expression>) -> bool {
+    matches!(initializer, None | Some(Expression::Literal(_)))
+}
+
+/// Plans how the instance fields of a class are initialized, one entry for each element.
+///
+/// Calling a function for every field of every object costs a frame each time, so the
+/// fields between the first and the last that need a function share one, which defines
+/// them in the order of the source. A field can be in such a run when its name is known at
+/// compile time and its initializer needs no environment of its own. Fields with a literal
+/// at either end of a run keep their value in the class, which needs no call.
+fn plan_fields(elements: &[ClassElement]) -> Vec<FieldPlan> {
+    fn close(run: &mut Vec<(usize, bool)>, plan: &mut [FieldPlan]) {
+        let first = run.iter().position(|&(_, literal)| !literal);
+        let last = run.iter().rposition(|&(_, literal)| !literal);
+        if let (Some(first), Some(last)) = (first, last) {
+            let members: Vec<usize> = run[first..=last].iter().map(|&(index, _)| index).collect();
+            for &index in &members[1..] {
+                plan[index] = FieldPlan::InRun;
+            }
+            let first = members[0];
+            plan[first] = FieldPlan::FirstOfRun(members);
+        }
+        run.clear();
+    }
+
+    let mut plan = vec![FieldPlan::Own; elements.len()];
+    // The fields of the current run: their element index, and whether their initializer
+    // is a literal.
+    let mut run = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let (initializer, scope, name_is_known) = match element {
+            ClassElement::FieldDefinition(field) => (
+                field.initializer(),
+                field.scope(),
+                matches!(field.name(), PropertyName::Literal(_)),
+            ),
+            ClassElement::PrivateFieldDefinition(field) => {
+                (field.initializer(), field.scope(), true)
+            }
+            // Methods and static elements are not in `[[Fields]]`, so they do not end a run.
+            _ => continue,
+        };
+        if name_is_known && !scope.exists_at_runtime() {
+            run.push((index, is_literal_initializer(initializer)));
+        } else {
+            close(&mut run, &mut plan);
+        }
+    }
+    close(&mut run, &mut plan);
+    plan
 }
 
 /// Describes the complete specification of a class.
@@ -89,17 +157,116 @@ impl ByteCompiler<'_> {
         &mut self,
         initializer: Option<&Expression>,
     ) -> Option<Register> {
-        let literal = match initializer {
-            None => None,
-            Some(node @ Expression::Literal(_)) => Some(node),
-            Some(_) => return None,
-        };
+        if !is_literal_initializer(initializer) {
+            return None;
+        }
         let value = self.register_allocator.alloc();
-        match literal {
+        match initializer {
             Some(node) => self.compile_expr(node, &value),
             None => self.bytecode.emit_store_undefined(value.variable()),
         }
         Some(value)
+    }
+
+    /// Compile the function that initializes a run of fields of a class, and push it to the
+    /// class. `run` holds the indices of the fields in `elements`.
+    ///
+    /// Each field runs in its own scope, which needs no environment. A public field has a
+    /// name known at compile time.
+    fn compile_field_run(
+        &mut self,
+        elements: &[ClassElement],
+        run: &[usize],
+        class_name: &JsString,
+        class: &Register,
+        lazy_optimizations: OptimizerOptions,
+    ) {
+        let mut compiler = ByteCompiler::new(
+            class_name.clone(),
+            true,
+            self.json_parse,
+            self.variable_scope.clone(),
+            self.lexical_scope.clone(),
+            false,
+            false,
+            self.interner,
+            self.in_with,
+            self.spanned_source_text.clone_only_source(),
+            self.source_path.clone(),
+        );
+        compiler.lazy_functions.clone_from(&self.lazy_functions);
+        compiler.lazy_optimizations = lazy_optimizations;
+        compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
+
+        let this = compiler.register_allocator.alloc();
+        compiler.bytecode.emit_this(this.variable());
+        for &index in run {
+            let (initializer, scope) = match &elements[index] {
+                ClassElement::FieldDefinition(field) => (field.initializer(), field.scope()),
+                ClassElement::PrivateFieldDefinition(field) => (field.initializer(), field.scope()),
+                _ => continue,
+            };
+            compiler.variable_scope = scope.clone();
+            compiler.lexical_scope = scope.clone();
+            let value = compiler.register_allocator.alloc();
+            match initializer {
+                Some(node) => compiler.compile_expr(node, &value),
+                None => compiler.bytecode.emit_store_undefined(value.variable()),
+            }
+            match &elements[index] {
+                ClassElement::FieldDefinition(field) => {
+                    if let PropertyName::Literal(name) = field.name() {
+                        if initializer.is_some_and(Expression::is_anonymous_function_definition) {
+                            let key = compiler.register_allocator.alloc();
+                            compiler.emit_store_interned_string(name.sym(), &key);
+                            compiler.bytecode.emit_set_function_name(
+                                value.variable(),
+                                key.variable(),
+                                0u32.into(),
+                            );
+                            compiler.register_allocator.dealloc(key);
+                        }
+                        let name_index = compiler.get_or_insert_name(name.sym());
+                        compiler.emit_define_own_property_by_name_ic(
+                            this.variable(),
+                            value.variable(),
+                            name_index,
+                        );
+                    }
+                }
+                ClassElement::PrivateFieldDefinition(field) => {
+                    let name_index = compiler.get_or_insert_private_name(*field.name());
+                    compiler.bytecode.emit_define_private_field(
+                        this.variable(),
+                        value.variable(),
+                        name_index.into(),
+                    );
+                }
+                _ => {}
+            }
+            compiler.register_allocator.dealloc(value);
+        }
+        compiler.register_allocator.dealloc(this);
+
+        let code = Gc::new(compiler.finish());
+        let index = self.push_function_to_constants(code);
+        let function = self.register_allocator.alloc();
+        self.emit_get_function(&function, index);
+        self.bytecode
+            .emit_push_class_field_initializer(class.variable(), function.variable());
+        self.register_allocator.dealloc(function);
+    }
+
+    /// Enter the scope of a field initializer that has a function of its own. The function
+    /// gets an environment if the scope exists at runtime.
+    fn enter_field_scope(&mut self, scope: &Scope) {
+        if scope.exists_at_runtime() {
+            self.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+            let _ = self.push_scope(scope);
+        } else {
+            self.variable_scope = scope.clone();
+            self.lexical_scope = scope.clone();
+        }
     }
 
     pub(crate) fn compile_class(&mut self, class: ClassSpec<'_>, dst: Option<&Register>) {
@@ -262,7 +429,22 @@ impl ByteCompiler<'_> {
             );
         }
 
-        for element in class.elements {
+        let field_plan = plan_fields(class.elements);
+        for (element_index, element) in class.elements.iter().enumerate() {
+            match &field_plan[element_index] {
+                FieldPlan::Own => {}
+                FieldPlan::InRun => continue,
+                FieldPlan::FirstOfRun(run) => {
+                    self.compile_field_run(
+                        class.elements,
+                        run,
+                        &class_name,
+                        &class_register,
+                        lazy_optimizations,
+                    );
+                    continue;
+                }
+            }
             match element {
                 ClassElement::MethodDefinition(m) => match m.name() {
                     ClassElementName::PropertyName(PropertyName::Literal(name)) => {
@@ -473,9 +655,7 @@ impl ByteCompiler<'_> {
                         .clone_from(&self.lazy_functions);
                     field_compiler.lazy_optimizations = lazy_optimizations;
 
-                    // Function environment
-                    field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
-                    let _ = field_compiler.push_scope(field.scope());
+                    field_compiler.enter_field_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     let is_anonymous_function = if let Some(node) = &field.initializer() {
                         field_compiler.compile_expr(node, &value);
@@ -537,8 +717,7 @@ impl ByteCompiler<'_> {
                         .lazy_functions
                         .clone_from(&self.lazy_functions);
                     field_compiler.lazy_optimizations = lazy_optimizations;
-                    field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
-                    let _ = field_compiler.push_scope(field.scope());
+                    field_compiler.enter_field_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     if let Some(node) = field.initializer() {
                         field_compiler.compile_expr(node, &value);

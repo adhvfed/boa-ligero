@@ -1557,6 +1557,9 @@ impl CodeBlock {
             Instruction::SetHomeObject { function, home } => {
                 format!("function:{function}, home:{home}")
             }
+            Instruction::PushClassFieldInitializer { object, value } => {
+                format!("object:{object}, value:{value}")
+            }
             Instruction::GetHomeObject { function } => {
                 format!("function:{function}")
             }
@@ -1759,8 +1762,7 @@ impl CodeBlock {
             | Instruction::Reserved51
             | Instruction::Reserved52
             | Instruction::Reserved53
-            | Instruction::Reserved54
-            | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

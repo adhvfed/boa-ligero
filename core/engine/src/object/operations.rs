@@ -1386,6 +1386,11 @@ impl JsObject {
         let initializer = match field_record {
             ClassFieldDefinition::Public(_, initializer, _)
             | ClassFieldDefinition::Private(_, initializer) => initializer,
+            // The function runs the steps below for each field of its run.
+            ClassFieldDefinition::Initializer(function) => {
+                function.call(&self.clone().into(), &[], context)?;
+                return Ok(());
+            }
         };
 
         // 3. If initializer is not empty, then
@@ -1407,6 +1412,7 @@ impl JsObject {
             }
             // 1. Let fieldName be fieldRecord.[[Name]].
             // 6. Else,
+            ClassFieldDefinition::Initializer(_) => {}
             ClassFieldDefinition::Public(field_name, _, function_name) => {
                 if let Some(function_name) = function_name {
                     set_function_name(

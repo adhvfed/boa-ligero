@@ -47,21 +47,7 @@ impl DefineOwnPropertyByName {
         let object = object.clone();
         let value = value.clone();
         let object = object.to_object(context)?;
-        let success = object.__define_own_property__(
-            &name,
-            PropertyDescriptor::builder()
-                .value(value.clone())
-                .writable(true)
-                .enumerable(true)
-                .configurable(true)
-                .build(),
-            &mut InternalMethodPropertyContext::new(context),
-        )?;
-        if !success {
-            return Err(JsNativeError::typ()
-                .with_message("failed to define own property")
-                .into());
-        }
+        object.create_data_property_or_throw(name, value, context)?;
         Ok(())
     }
 }

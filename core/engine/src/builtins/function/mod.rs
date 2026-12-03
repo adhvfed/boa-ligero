@@ -144,6 +144,10 @@ pub enum ClassFieldDefinition {
 
     /// A class field definition with a private name, by the key of the name.
     Private(usize, FieldInitializer),
+
+    /// A function that defines a run of fields of the class on its `this`, in the order of
+    /// the source. It stands for their records, whose initializers need no environment.
+    Initializer(JsFunction),
 }
 
 unsafe impl Trace for ClassFieldDefinition {
@@ -152,6 +156,7 @@ unsafe impl Trace for ClassFieldDefinition {
             Self::Public(_, initializer, _) | Self::Private(_, initializer) => {
                 mark(initializer);
             }
+            Self::Initializer(function) => mark(function),
         }
     }}
 }
@@ -345,6 +350,13 @@ impl OrdinaryFunction {
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
     pub(crate) fn push_field_private(&mut self, key: usize, value: FieldInitializer) {
         self.fields.push(ClassFieldDefinition::Private(key, value));
+        self.field_definitions.push(DefinitionCache::default());
+    }
+
+    /// Pushes to the `[[Fields]]` internal slot a function that defines a run of fields.
+    pub(crate) fn push_field_initializer(&mut self, function: JsFunction) {
+        self.fields
+            .push(ClassFieldDefinition::Initializer(function));
         self.field_definitions.push(DefinitionCache::default());
     }
 

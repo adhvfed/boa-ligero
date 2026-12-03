@@ -9,7 +9,7 @@
 #[cfg(feature = "annex-b")]
 use crate::operations::annex_b_function_declarations_names;
 use crate::{
-    Declaration, Module, Script, StatementListItem, ToJsString,
+    Declaration, Expression, Module, Script, StatementListItem, ToJsString,
     declaration::{Binding, ExportDeclaration, LexicalDeclaration, VariableList},
     expression::{
         Identifier, NewTarget, SuperCall, access::SuperPropertyAccess,
@@ -463,34 +463,38 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                     node.contains_direct_eval,
                 )
             }
-            ClassElement::FieldDefinition(field) | ClassElement::StaticFieldDefinition(field) => {
+            ClassElement::FieldDefinition(field) => {
                 self.visit_property_name_mut(&mut field.name)?;
-                let mut scope = self.new_scope(true, IndexRule::Always);
-                let old_this_scope = std::mem::replace(&mut self.this_scope, scope.clone());
-                let old_in_arrow = std::mem::replace(&mut self.in_arrow, false);
-                std::mem::swap(&mut self.scope, &mut scope);
-                if let Some(e) = &mut field.initializer {
-                    self.visit_expression_mut(e)?;
-                }
-                std::mem::swap(&mut self.scope, &mut scope);
-                self.this_scope = old_this_scope;
-                self.in_arrow = old_in_arrow;
-                field.scope = scope;
+                field.scope = self.visit_field_initializer(
+                    field.initializer.as_mut(),
+                    field.contains_direct_eval,
+                    false,
+                )?;
                 ControlFlow::Continue(())
             }
-            ClassElement::PrivateFieldDefinition(field)
-            | ClassElement::PrivateStaticFieldDefinition(field) => {
-                let mut scope = self.new_scope(true, IndexRule::Always);
-                let old_this_scope = std::mem::replace(&mut self.this_scope, scope.clone());
-                let old_in_arrow = std::mem::replace(&mut self.in_arrow, false);
-                std::mem::swap(&mut self.scope, &mut scope);
-                if let Some(e) = &mut field.initializer {
-                    self.visit_expression_mut(e)?;
-                }
-                std::mem::swap(&mut self.scope, &mut scope);
-                self.this_scope = old_this_scope;
-                self.in_arrow = old_in_arrow;
-                field.scope = scope;
+            ClassElement::StaticFieldDefinition(field) => {
+                self.visit_property_name_mut(&mut field.name)?;
+                field.scope = self.visit_field_initializer(
+                    field.initializer.as_mut(),
+                    field.contains_direct_eval,
+                    true,
+                )?;
+                ControlFlow::Continue(())
+            }
+            ClassElement::PrivateFieldDefinition(field) => {
+                field.scope = self.visit_field_initializer(
+                    field.initializer.as_mut(),
+                    field.contains_direct_eval,
+                    false,
+                )?;
+                ControlFlow::Continue(())
+            }
+            ClassElement::PrivateStaticFieldDefinition(field) => {
+                field.scope = self.visit_field_initializer(
+                    field.initializer.as_mut(),
+                    field.contains_direct_eval,
+                    true,
+                )?;
                 ControlFlow::Continue(())
             }
             ClassElement::StaticBlock(node) => {
@@ -920,6 +924,43 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
 
 impl BindingCollectorVisitor<'_> {
     /// Creates a scope inside the current one and records it for [`optimize_scope_indices`].
+    /// Collects the bindings of the initializer of a class field, and returns its scope.
+    ///
+    /// The initializer of a static field runs once, in an environment of its own. The
+    /// initializer of an instance field runs for every object, so its scope exists at
+    /// runtime only for what a function needs its environment for: a direct `eval`, a
+    /// captured binding, `this` captured by an arrow, `super` or `new.target`.
+    fn visit_field_initializer(
+        &mut self,
+        initializer: Option<&mut Expression>,
+        contains_direct_eval: bool,
+        is_static: bool,
+    ) -> ControlFlow<&'static str, Scope> {
+        let mut scope = Scope::new(self.scope.clone(), true);
+        let entry = self.created_scopes.push(&scope, IndexRule::Always);
+        let old_this_scope = std::mem::replace(&mut self.this_scope, scope.clone());
+        let old_in_arrow = std::mem::replace(&mut self.in_arrow, false);
+        std::mem::swap(&mut self.scope, &mut scope);
+        let visited = match initializer {
+            Some(initializer) => self.visit_expression_mut(initializer),
+            None => ControlFlow::Continue(()),
+        };
+        std::mem::swap(&mut self.scope, &mut scope);
+        self.this_scope = old_this_scope;
+        self.in_arrow = old_in_arrow;
+        if let ControlFlow::Break(error) = visited {
+            return ControlFlow::Break(error);
+        }
+        if !is_static {
+            let exists = contains_direct_eval
+                || !scope.all_bindings_local()
+                || scope.escaped_this()
+                || scope.super_or_new_target_used();
+            self.created_scopes.0[entry].1 = IndexRule::Fixed(exists);
+        }
+        ControlFlow::Continue(scope)
+    }
+
     fn new_scope(&mut self, function: bool, rule: IndexRule) -> Scope {
         let scope = Scope::new(self.scope.clone(), function);
         self.created_scopes.push(&scope, rule);

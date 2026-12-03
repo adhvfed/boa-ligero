@@ -320,7 +320,8 @@ non-writable-on-prototype: throws TypeError
     );
 }
 
-/// The class keeps the values of literal initializers, and functions only for the others.
+/// The class keeps the values of literal initializers, and one function for the run of
+/// fields from the first that needs a function to the last.
 #[test]
 fn a_class_keeps_literal_values() {
     use crate::{
@@ -342,11 +343,12 @@ fn a_class_keeps_literal_values() {
         .get_fields()
         .iter()
         .map(|field| match field {
-            ClassFieldDefinition::Public(_, initializer, _)
-            | ClassFieldDefinition::Private(_, initializer) => {
-                matches!(initializer, FieldInitializer::Value(_))
-            }
+            ClassFieldDefinition::Public(_, FieldInitializer::Value(_), _)
+            | ClassFieldDefinition::Private(_, FieldInitializer::Value(_)) => "value",
+            ClassFieldDefinition::Public(_, FieldInitializer::Function(_), _)
+            | ClassFieldDefinition::Private(_, FieldInitializer::Function(_)) => "function",
+            ClassFieldDefinition::Initializer(_) => "run",
         })
         .collect();
-    assert_eq!(kinds, [true, true, true, false, false]);
+    assert_eq!(kinds, ["value", "value", "value", "run"]);
 }

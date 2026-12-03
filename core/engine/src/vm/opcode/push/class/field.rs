@@ -122,3 +122,40 @@ impl Operation for PushClassFieldPrivate {
     const INSTRUCTION: &'static str = "INST - PushClassFieldPrivate";
     const COST: u8 = 3;
 }
+
+/// `PushClassFieldInitializer` implements the Opcode Operation for
+/// `Opcode::PushClassFieldInitializer`
+///
+/// Operation:
+///  - Push to a class the function that initializes a run of its fields.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PushClassFieldInitializer;
+
+impl PushClassFieldInitializer {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (class, function): (RegisterOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let class = context.vm.get_register(class.into()).clone();
+        let function = context.vm.get_register(function.into()).clone();
+        let class = class
+            .as_object()
+            .js_expect("class must be function object")?;
+        let function = function
+            .as_object()
+            .js_expect("field initializer must be function object")?
+            .clone();
+        class
+            .downcast_mut::<OrdinaryFunction>()
+            .js_expect("class must be function object")?
+            .push_field_initializer(JsFunction::from_object_unchecked(function));
+        Ok(())
+    }
+}
+
+impl Operation for PushClassFieldInitializer {
+    const NAME: &'static str = "PushClassFieldInitializer";
+    const INSTRUCTION: &'static str = "INST - PushClassFieldInitializer";
+    const COST: u8 = 3;
+}

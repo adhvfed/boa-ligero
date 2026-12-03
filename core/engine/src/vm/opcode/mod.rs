@@ -2978,8 +2978,11 @@ generate_opcodes! {
     Reserved53 => Reserved,
     /// Reserved [`Opcode`].
     Reserved54 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved55 => Reserved,
+    /// Push to a class the function that initializes a run of its fields.
+    ///
+    /// - Registers:
+    ///   - Input: object, value
+    PushClassFieldInitializer { object: RegisterOperand, value: RegisterOperand },
     /// Coerce a number or numeric value to a signed 32-bit integer.
     ///
     /// - Registers:

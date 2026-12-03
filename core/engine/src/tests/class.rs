@@ -336,6 +336,93 @@ fn public_literal_fields_define_through_the_cached_layout_change() {
     assert!(cached >= 80, "{cached} cached definitions");
 }
 
+/// Fields whose initializers need no environment share one function, which defines them in
+/// the order of the source. Fields with a computed name or an initializer that needs an
+/// environment (an arrow that captures `this`, `super`, `new.target`) keep their own.
+#[test]
+fn fields_without_an_environment_share_one_initializer() {
+    use crate::{
+        Context, JsValue, Source,
+        builtins::function::{ClassFieldDefinition, FieldInitializer, OrdinaryFunction},
+    };
+
+    let mut context = Context::default();
+    let result = context
+        .eval(Source::from_bytes(indoc! {r##"
+            const out = [];
+            const order = [];
+            const t = (s) => (order.push(s), s);
+            class Base { m() { return "base m"; } }
+            class Mixed extends Base {
+                a = t("a");
+                #b = t("#b");
+                c = 3;
+                [t("key") + "d"] = t("d");
+                e = this.#b + this.c;
+                f = () => this.a;
+                g = super.m();
+                h = function () {};
+                #i = class {};
+                j = new.target;
+                k = Mixed.s;
+                static s = t("static");
+                get b() { return this.#b; }
+                get i() { return this.#i; }
+            }
+            order.push("defined");
+            const o = new Mixed();
+            out.push(order.join(","));
+            out.push(Object.keys(o).join(","));
+            out.push([o.a, o.b, o.c, o.keyd, o.e, o.f(), o.g, o.h.name, o.i.name, o.j, o.k].join(","));
+            let seen;
+            class Throws {
+                a = 1;
+                #b = 2;
+                c = (seen = this, null).x;
+                d = 4;
+                #e = 5;
+                static has(x) { return [#b in x, #e in x].join(","); }
+            }
+            try { new Throws(); } catch (e) { out.push(e.constructor.name + " " + Object.keys(seen).join(",") + " " + Throws.has(seen)); }
+            let n = 0;
+            for (let i = 0; i < 30; i++) { const x = new Mixed(); n += x.e === "#b3" ? 1 : 0; }
+            out.push(n);
+            out.join("\n");
+        "##}))
+        .unwrap();
+    assert_eq!(
+        result,
+        JsValue::from(crate::js_string!(indoc! {r#"
+            key,static,defined,a,#b,d
+            a,c,keyd,e,f,g,h,j,k
+            a,#b,3,d,#b3,a,base m,h,#i,,static
+            TypeError a true,false
+            30"#}))
+    );
+
+    let class = context.eval(Source::from_bytes("Mixed")).unwrap();
+    let class = class.as_object().unwrap();
+    let function = class.downcast_ref::<OrdinaryFunction>().unwrap();
+    let kinds: Vec<_> = function
+        .get_fields()
+        .iter()
+        .map(|field| match field {
+            ClassFieldDefinition::Public(_, FieldInitializer::Value(_), _)
+            | ClassFieldDefinition::Private(_, FieldInitializer::Value(_)) => "value",
+            ClassFieldDefinition::Public(_, FieldInitializer::Function(_), _)
+            | ClassFieldDefinition::Private(_, FieldInitializer::Function(_)) => "function",
+            ClassFieldDefinition::Initializer(_) => "run",
+        })
+        .collect();
+    // a and #b; c; [key]d; e; f; g; h and #i; j; k.
+    assert_eq!(
+        kinds,
+        [
+            "run", "value", "function", "run", "function", "function", "run", "function", "run"
+        ]
+    );
+}
+
 /// `super` in the initializer of an instance field reads the prototype of the class's
 /// prototype, as in its methods.
 #[test]

@@ -407,6 +407,16 @@ impl Scope {
         self.inner.index.get()
     }
 
+    /// Whether this scope has an environment at runtime. A scope whose index was not
+    /// optimized has one.
+    #[must_use]
+    pub fn exists_at_runtime(&self) -> bool {
+        self.inner
+            .outer
+            .as_ref()
+            .is_none_or(|outer| self.scope_index() > outer.scope_index())
+    }
+
     /// Set the index of this scope.
     pub(crate) fn set_index(&self, index: u32) {
         self.inner.index.set(index);
