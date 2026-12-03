@@ -1813,3 +1813,30 @@ fn megamorphic_sites_match_node() {
         }
     }
 }
+
+/// Additions through the cached layout change of a write site, while setters and read-only
+/// properties appear and disappear at each depth of the prototype chain, and proxies join it.
+/// `additions.expected` is what Node prints for `additions.js`.
+#[test]
+fn cached_additions_match_node() {
+    let source = include_str!("additions.js");
+    let expected = include_str!("additions.expected").trim_end();
+    for (mode, mut context) in chain_contexts() {
+        let before = super::write::CHAIN_ADDITIONS.with(std::cell::Cell::get);
+        let result = context
+            .eval(Source::from_bytes(source))
+            .unwrap_or_else(|error| panic!("{mode}: {error}"))
+            .to_string(&mut context)
+            .unwrap()
+            .to_std_string_escaped();
+        for (line, (actual, expected)) in result.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(actual, expected, "{mode}, line {}", line + 1);
+        }
+        assert_eq!(result.lines().count(), expected.lines().count(), "{mode}");
+
+        let additions = super::write::CHAIN_ADDITIONS.with(std::cell::Cell::get) - before;
+        if matches!(mode, "interpreter" | "metered") {
+            assert!(additions > 50, "{mode}: {additions}");
+        }
+    }
+}

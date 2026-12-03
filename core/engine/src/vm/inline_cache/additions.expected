@@ -1,0 +1,17 @@
+plain {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+setter on the third prototype {b=b0} {b=1} {b=1} | {b=b1} {b=2} {b=2} | {b=b2} {b=3} {b=3}
+setter saw base setter 0,base setter 0,base setter 0,base setter 1,base setter 1,base setter 1,base setter 2,base setter 2,base setter 2
+setter removed {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+read-only on Object.prototype {a=0} TypeError {a=0} | {a=1} TypeError {a=1} | {a=2} TypeError {a=2}
+read-only removed {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+getter without setter on the second prototype {b=b0} TypeError {b=1} | {b=b1} TypeError {b=2} | {b=b2} TypeError {b=3}
+writable data on the first prototype {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+then read-only {a=0} TypeError {a=0} | {a=1} TypeError {a=1} | {a=2} TypeError {a=2}
+proxy above the chain {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+traps true
+setter above the chain {a=0} {a=0} {a=0} | {a=1} {a=1} {a=1} | {a=2} {a=2} {a=2}
+chain restored {a=0;b=b0} {a=0;b=1} {a=0;b=1} | {a=1;b=b1} {a=1;b=2} {a=1;b=2} | {a=2;b=b2} {a=2;b=3} {a=2;b=3}
+receivers false:1,true:undefined,false:undefined,false:undefined,false:1,false:1
+strict receivers 1,TypeError,TypeError,TypeError,1,1
+arrays 2:3,2:3,2:3,2:3
+global undefined number number 2

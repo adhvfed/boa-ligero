@@ -1,21 +1,20 @@
-use arrayvec::ArrayVec;
+use std::rc::Rc;
+
 use boa_gc::{Finalize, Trace};
 
 use crate::{
+    JsObject,
     object::{
         ErasedObject,
-        shape::{Shape, WeakShape, slot::SlotAttributes},
+        shape::{Shape, WeakShape, chain::ChainCell, slot::SlotAttributes},
     },
     property::PropertyKey,
 };
 
-const MAX_PROTOTYPES: usize = 4;
-
-#[derive(Debug, Clone, Trace, Finalize)]
-struct PrototypeGuard {
-    shape: WeakShape,
-    #[unsafe_ignore_trace]
-    layout_version: u64,
+#[cfg(test)]
+thread_local! {
+    /// How many additions a transition that depends on the prototype chain served on this thread.
+    pub(crate) static CHAIN_ADDITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A shared layout transition for an ordinary own property addition.
@@ -23,7 +22,13 @@ struct PrototypeGuard {
 pub(super) struct WriteTransition {
     before: WeakShape,
     after: WeakShape,
-    prototypes: ArrayVec<PrototypeGuard, MAX_PROTOTYPES>,
+    /// Whether the prototype chain of `before` still has the layouts that it had when the
+    /// transition was made. Then no object on it has gained a setter or a read-only property
+    /// of the name. `None` when the addition does not depend on the chain: for a definition,
+    /// and for a layout without a prototype.
+    // SAFETY: A cell holds no garbage collected values.
+    #[unsafe_ignore_trace]
+    chain: Option<Rc<ChainCell>>,
 }
 
 impl WriteTransition {
@@ -32,7 +37,7 @@ impl WriteTransition {
     }
 
     /// A transition for a definition of an own property, which never reads
-    /// the prototypes, so it has no prototype guards.
+    /// the prototypes, so it does not depend on them.
     pub(super) fn new_definition(
         key: &PropertyKey,
         before: &Shape,
@@ -61,65 +66,44 @@ impl WriteTransition {
             return None;
         }
 
-        let mut prototypes = ArrayVec::new();
-        if check_prototypes {
-            Self::capture_prototypes(before, key, &mut prototypes)?;
-        }
+        let chain = if check_prototypes {
+            match before.prototype() {
+                Some(first) => Some(Self::chain_without_setter(&first, key)?),
+                None => None,
+            }
+        } else {
+            None
+        };
         Some(Self {
             before: before.into(),
             after: after.into(),
-            prototypes,
+            chain,
         })
     }
 
-    fn capture_prototypes(
-        shape: &Shape,
-        key: &PropertyKey,
-        guards: &mut ArrayVec<PrototypeGuard, MAX_PROTOTYPES>,
-    ) -> Option<()> {
-        shape.with_prototype(|prototype| {
-            let Some(prototype) = prototype else {
-                return Some(());
-            };
-            if !prototype.uses_ordinary_set_lookup() || guards.is_full() {
+    /// The cell of the prototype chain that starts at `first`, if it covers the whole chain,
+    /// every object on it uses the ordinary `[[Set]]`, and none of them has an accessor or a
+    /// read-only property called `key`. An ordinary `[[Set]]` then adds an own data property
+    /// to the receiver, until the cell is cleared.
+    fn chain_without_setter(first: &JsObject, key: &PropertyKey) -> Option<Rc<ChainCell>> {
+        let cell = ChainCell::of_chain(first)?;
+        let mut covered = 0;
+        let mut next = Some(first.clone());
+        while let Some(object) = next {
+            if covered == cell.len() || !object.uses_ordinary_set_lookup() {
                 return None;
             }
-
-            let object = prototype.borrow();
-            let shape = object.shape();
-            let own = shape.lookup(key);
-            if own.is_some_and(|slot| {
+            let object = object.try_borrow().ok()?;
+            if object.shape().lookup(key).is_some_and(|slot| {
                 slot.attributes.is_accessor_descriptor()
                     || !slot.attributes.contains(SlotAttributes::WRITABLE)
             }) {
                 return None;
             }
-
-            guards.push(PrototypeGuard {
-                shape: shape.into(),
-                layout_version: shape.layout_version(),
-            });
-            if own.is_some() {
-                return Some(());
-            }
-            Self::capture_prototypes(shape, key, guards)
-        })
-    }
-
-    fn prototypes_match(shape: &Shape, guards: &[PrototypeGuard]) -> bool {
-        let Some((guard, rest)) = guards.split_first() else {
-            return true;
-        };
-        shape.with_prototype(|prototype| {
-            let Some(prototype) = prototype else {
-                return false;
-            };
-            let object = prototype.borrow();
-            let shape = object.shape();
-            guard.shape.points_to(shape)
-                && guard.layout_version == shape.layout_version()
-                && Self::prototypes_match(shape, rest)
-        })
+            covered += 1;
+            next = object.shape().prototype();
+        }
+        (covered == cell.len() && cell.is_valid()).then_some(cell)
     }
 
     pub(super) fn destination(&self, object: &ErasedObject) -> Option<Shape> {
@@ -129,9 +113,16 @@ impl WriteTransition {
         self.destination_for_shape(object.shape())
     }
 
+    #[inline]
     pub(super) fn destination_for_shape(&self, shape: &Shape) -> Option<Shape> {
-        if !self.before.points_to(shape) || !Self::prototypes_match(shape, &self.prototypes) {
+        if !self.before.points_to(shape)
+            || self.chain.as_ref().is_some_and(|chain| !chain.is_valid())
+        {
             return None;
+        }
+        #[cfg(test)]
+        if self.chain.is_some() {
+            CHAIN_ADDITIONS.with(|count| count.set(count.get() + 1));
         }
         self.after.upgrade()
     }
