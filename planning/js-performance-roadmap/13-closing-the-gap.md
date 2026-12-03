@@ -196,6 +196,54 @@ What is left, in the order to try it:
    must not cost more than in the interpreter.
 3. **`forEach` and `apply`:** find the cause first.
 
+### Stage 1: second round
+
+`--release` builds of `ce2f4fea8` (the end of the first round) and `8f8e821bb`,
+one run each. The V8 columns are the ones above. Millions of instructions per
+iteration:
+
+| program | boa before | after | metered before | after | JIT before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| crypto | 1,748.3 | 1,654.8 | 2,309.3 | 1,850.3 | 489.1 | 488.8 |
+| deltablue | 173.3 | 164.8 | 202.7 | 185.9 | 89.1 | 85.3 |
+| earley-boyer | 2,699.5 | 2,509.2 | 3,236.5 | 2,786.9 | 2,721.1 | 2,689.0 |
+| navier-stokes | 1,512.0 | 1,452.1 | 1,782.6 | 1,603.4 | 54.4 | 54.5 |
+| raytrace | 649.2 | 614.0 | 794.2 | 679.7 | 598.1 | 595.1 |
+| regexp | 445.4 | 443.0 | 479.6 | 475.4 | 426.7 | 429.3 |
+| richards | 111.3 | 98.4 | 131.1 | 111.0 | 23.3 | 23.2 |
+| splay | 55.7 | 55.2 | 60.7 | 58.0 | 57.0 | 56.1 |
+| geomean change | | −5.0% | | −11.1% | | −0.9% |
+
+| ratio | before | after | target |
+|---|---:|---:|---:|
+| interpreter / V8 without its JIT | 2.41 | 2.29 | 2.0 |
+| metered / V8 without its JIT | 2.84 | 2.52 | 2.4 |
+| JIT / full V8 | 11.5 | 11.4 | 10 |
+
+The round had six parts. Each has its own measurements in its commits.
+
+- **Metering:** the clock is read at most every 191 instructions, and
+  instructions are charged in advance. Most of the metered gain is here.
+  Metered mode is now 1.10 times the plain interpreter, against 1.18 before.
+- **Lean handlers:** the 50 most common instructions run in handlers without
+  a frame of their own.
+- **Cheaper calls:** frames are built in place, arguments move in one pass,
+  `return` of a register is one instruction, `new` and calls from native code
+  enter a frame directly, and native code calls native functions without
+  staging the arguments. `f()` went from 889 to 775 instructions.
+- **Getters through the inline cache:** a native getter costs about 40% less,
+  and a JavaScript getter on the prototype about 40% less.
+- **Cached reads at any depth:** one check per read, against a flag that any
+  change to the prototype chain clears (as V8's validity cells). A read five
+  prototypes up went from 1,779 to 834 instructions, and a missing property
+  from 2,293 to 1,054.
+- **Legacy platform objects and `this` in `eval`:** a new API for embedders
+  and a correctness fix, with no measurable cost.
+
+The interpreter is still 2.29 times V8 without its JIT, against a target of
+2.0. Most of the gap is in calls (about 775 instructions per call and
+return, V8 about 370) and in the cost of each instruction.
+
 Ligero uses the metered interpreter, so stages 1 and 2 are the ones that
 help it. Using the JIT in Ligero would also require the same instruction
 and deadline checks in all native code, unused Realms to be freed with the
