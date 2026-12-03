@@ -210,6 +210,12 @@ impl JsObject {
     ///
     /// [`OrdinaryObjectCreate`]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
     ///
+    /// The object gets a shape of its own, which takes about 200 bytes. Use it for an object that
+    /// exists once, such as a prototype or a global object, or that gets many properties of its own.
+    /// For objects that scripts create many of, use
+    /// [`from_proto_and_data_with_shared_shape`](Self::from_proto_and_data_with_shared_shape):
+    /// objects with the same prototype then share one shape.
+    ///
     /// # Examples
     ///
     /// ```
@@ -253,7 +259,34 @@ impl JsObject {
     /// the provided `data`.
     ///
     /// [`OrdinaryObjectCreate`]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
-    pub(crate) fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
+    ///
+    /// Objects with the same prototype share one shape, which `root_shape` starts. This is the
+    /// constructor for objects that scripts create many of, such as the items of a collection.
+    /// Pass [`Context::root_shape`](crate::Context::root_shape).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use boa_engine::{Context, JsObject};
+    /// # use boa_engine::builtins::object::OrdinaryObject;
+    /// let context = &mut Context::default();
+    /// let prototype = context.intrinsics().constructors().object().prototype();
+    /// let a = JsObject::from_proto_and_data_with_shared_shape(
+    ///     context.root_shape(),
+    ///     prototype.clone(),
+    ///     OrdinaryObject,
+    /// )
+    /// .upcast();
+    /// let b = JsObject::from_proto_and_data_with_shared_shape(
+    ///     context.root_shape(),
+    ///     prototype,
+    ///     OrdinaryObject,
+    /// )
+    /// .upcast();
+    /// assert!(a.prototype().is_some());
+    /// assert!(b.is_ordinary());
+    /// ```
+    pub fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
         root_shape: &RootShape,
         prototype: O,
         data: T,
