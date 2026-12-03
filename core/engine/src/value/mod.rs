@@ -544,7 +544,14 @@ impl JsValue {
     #[inline]
     #[must_use]
     pub fn into_object(self) -> Option<JsObject> {
-        self.0.as_object()
+        if !self.0.is_object() {
+            return None;
+        }
+        // SAFETY: The value holds an object. The copy takes over the value's reference to
+        // it, and the value is forgotten, so that it does not give that reference up.
+        let object = unsafe { self.0.as_object_unchecked() };
+        std::mem::forget(self);
+        Some(std::mem::ManuallyDrop::into_inner(object))
     }
 
     /// It determines if the value is a callable function with a `[[Call]]` internal method.
