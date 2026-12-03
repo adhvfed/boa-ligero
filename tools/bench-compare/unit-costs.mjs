@@ -99,6 +99,18 @@ const ops = {
   "new, class with 2 public fields": ["class P { x = 0; y = 0; constructor(x, y) { this.x = x; this.y = y; } }", "var p = new P(i, s); s = (s + p.x + p.y) | 0;"],
   "WeakMap get": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "s = (s + m.get(k) + i) | 0;"],
   "WeakMap has": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "if (m.has(k)) s = (s + 1) | 0; s = (s + i) | 0;"],
+  "JavaScript call, 1 arg": ["function jsNoop(a) {}", "s = (s + i) | 0; jsNoop(s);"],
+  "native call, read only": ["", "s = (s + i) | 0; nativeNoop;"],
+  "native method, read only": ["var o = nativeObject;", "s = (s + i) | 0; o.m;"],
+  "native call, 0 args": ["", "s = (s + i) | 0; nativeNoop();"],
+  "native call, 1 arg": ["", "s = (s + i) | 0; nativeNoop(s);"],
+  "native call, 2 args": ["", "s = (s + i) | 0; nativeNoop(s, i);"],
+  "native call, 4 args": ["", "s = (s + i) | 0; nativeNoop(s, i, s, i);"],
+  "native call, copy closure": ["", "s = (s + i) | 0; copyClosureNoop(s);"],
+  "native call, captures": ["", "s = (s + i) | 0; capturesNoop(s);"],
+  "native call, closure": ["", "s = (s + i) | 0; closureNoop(s);"],
+  "native method o.m(x)": ["var o = nativeObject;", "s = (s + i) | 0; o.m(s);"],
+  "native getter o.g": ["var o = nativeObject;", "s = (s + o.g + i) | 0;"],
   "WeakMap set": ["var m = new WeakMap(); var k = {}; m.set(k, 3);", "m.set(k, i); s = (s + i) | 0;"],
 };
 // Each run of main() does 1,000 iterations. Two run counts cancel out startup and compiling.
@@ -110,7 +122,9 @@ const baselineBody = hostLoop ? "s = (s + i) | 0;" : "";
 const MIX = "mix_ = ((mix_ << 1) ^ i) | 0;";
 const engines = [["boa", "interp", 400], ["metered", "interp-metered", 400], ["jit", "jit", 1000], ["v8-jitless", "node", 400], ["v8", "node", 20000]].filter(e => !boaOnly || e[1] !== "node");
 function count(args) {
-  const r = spawnSync("/usr/bin/time", ["-l", ...args], { encoding: "utf8", timeout: 300000 });
+  // The runner registers the native functions that the `native` rows call.
+  const env = { ...process.env, BOA_BENCH_NATIVES: "1" };
+  const r = spawnSync("/usr/bin/time", ["-l", ...args], { encoding: "utf8", timeout: 300000, env });
   const m = r.stderr.match(/(\d+)\s+instructions retired/);
   if (!m || r.status !== 0) throw new Error(`${args.join(" ")} failed: ${r.error ?? r.stderr.slice(0, 400)}`);
   return Number(m[1]);
@@ -128,7 +142,10 @@ function cost(name, [label, mode, runs]) {
   const main = program(name);
   const totals = [runs, 3 * runs].map(n => {
     if (mode !== "node") { writeFileSync(file, main); return Math.min(...[0, 1].map(() => count([boa, file, String(n), String(WARM), mode]))); }
-    writeFileSync(nodeFile, `${main}var r; for (var k = 0; k < ${n + WARM}; k++) r = main(); if (r === 0.5) console.log(r);\n`);
+    // Node has no native test functions, so its `native` rows call JavaScript functions.
+    const shims = "var nativeNoop = function () {}, copyClosureNoop = nativeNoop, capturesNoop = nativeNoop, closureNoop = nativeNoop;\n" +
+      "var nativeObject = { m: nativeNoop, get g() { return 1; } };\n";
+    writeFileSync(nodeFile, `${shims}${main}var r; for (var k = 0; k < ${n + WARM}; k++) r = main(); if (r === 0.5) console.log(r);\n`);
     return Math.min(...[0, 1].map(() => count(["node", ...(label === "v8-jitless" ? ["--jitless"] : []), nodeFile])));
   });
   return (totals[1] - totals[0]) / (2 * runs * LOOP);

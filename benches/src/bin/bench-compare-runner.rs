@@ -26,7 +26,8 @@ use std::{
 #[cfg(feature = "jit")]
 use boa_engine::jit::JIT_DIAGNOSTIC_SCHEMA_VERSION;
 use boa_engine::{
-    Context, JsValue, Source, js_string, optimizer::OptimizerOptions, script::Script,
+    Context, JsObject, JsResult, JsValue, NativeFunction, Source, js_string,
+    object::ObjectInitializer, optimizer::OptimizerOptions, property::Attribute, script::Script,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +253,66 @@ fn register_runtime(context: &mut Context) {
         context,
     )
     .expect("register runtime");
+    if env::var_os("BOA_BENCH_NATIVES").is_some() {
+        register_native_test_functions(context);
+    }
+}
+
+/// Native functions that do nothing, made in each way an embedder makes them, so that
+/// `unit-costs.mjs` can measure a call to native code. Only that script sets
+/// `BOA_BENCH_NATIVES`, so the globals do not change the programs of the V8 suite.
+fn register_native_test_functions(context: &mut Context) {
+    fn noop(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+        Ok(JsValue::undefined())
+    }
+    fn one(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+        Ok(JsValue::new(1))
+    }
+
+    let counter = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let captured = JsObject::with_null_proto();
+    let functions = [
+        (js_string!("nativeNoop"), NativeFunction::from_fn_ptr(noop)),
+        (
+            js_string!("copyClosureNoop"),
+            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined())),
+        ),
+        (
+            js_string!("capturesNoop"),
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, captured: &JsObject, _| {
+                    let _ = captured;
+                    Ok(JsValue::undefined())
+                },
+                captured,
+            ),
+        ),
+        (
+            js_string!("closureNoop"),
+            // SAFETY: The closure captures only an `Rc` of a `Cell`, which holds no
+            // garbage-collected values.
+            unsafe {
+                NativeFunction::from_closure(move |_, _, _| {
+                    counter.set(counter.get().wrapping_add(1));
+                    Ok(JsValue::undefined())
+                })
+            },
+        ),
+    ];
+    for (name, function) in functions {
+        context
+            .register_global_builtin_callable(name, 0, function)
+            .expect("register a native test function");
+    }
+
+    let getter = NativeFunction::from_fn_ptr(one).to_js_function(context.realm());
+    let object = ObjectInitializer::new(context)
+        .function(NativeFunction::from_fn_ptr(noop), js_string!("m"), 1)
+        .accessor(js_string!("g"), Some(getter), None, Attribute::CONFIGURABLE)
+        .build();
+    context
+        .register_global_property(js_string!("nativeObject"), object, Attribute::all())
+        .expect("register the native test object");
 }
 
 fn parse_script(code: &str, context: &mut Context) -> Script {
