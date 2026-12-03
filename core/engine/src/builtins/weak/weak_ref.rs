@@ -168,6 +168,35 @@ mod tests {
     }
 
     #[test]
+    fn weak_ref_target_survives_young_collections_until_the_job_ends() {
+        run_test_actions([
+            TestAction::assert_eq(
+                "var ptr; { let obj = {a: 5}; ptr = new WeakRef(obj); } ptr.deref().a",
+                5,
+            ),
+            TestAction::inspect_context(|_| boa_gc::force_collect_young()),
+            TestAction::assert_eq("ptr.deref().a", 5),
+            TestAction::inspect_context(|context| {
+                context.clear_kept_objects();
+                boa_gc::force_collect_young();
+                boa_gc::force_collect();
+            }),
+            TestAction::assert_eq("ptr.deref()", JsValue::undefined()),
+            TestAction::run("var young = new WeakRef({b: 1});"),
+            TestAction::inspect_context(|context| {
+                context.clear_kept_objects();
+                boa_gc::force_collect_young();
+                // With `gc-stress`, a collection during the script can make the target old,
+                // and only a full collection frees an old object.
+                if cfg!(feature = "gc-stress") {
+                    boa_gc::force_collect();
+                }
+            }),
+            TestAction::assert_eq("young.deref()", JsValue::undefined()),
+        ]);
+    }
+
+    #[test]
     fn weak_ref_no_new() {
         run_test_actions([TestAction::assert_native_error(
             "WeakRef({})",

@@ -856,10 +856,18 @@ pub fn force_collect() {
 #[cfg(test)]
 mod test;
 
-/// Runs a collection of the young generation.
-#[cfg(test)]
-pub(crate) fn force_collect_young() {
-    BOA_GC.with(|current| Collector::collect(&mut current.borrow_mut(), true));
+/// Runs a collection of the young generation: the allocations made since the last collection.
+///
+/// Tests use it to check what such a collection keeps. Programs have no reason to call it.
+#[doc(hidden)]
+pub fn force_collect_young() {
+    BOA_GC.with(|current| {
+        let mut gc = current.borrow_mut();
+
+        if gc.runtime.bytes_allocated > 0 {
+            Collector::collect(&mut gc, true);
+        }
+    });
 }
 
 /// Returns `true` is any weak maps are currently allocated.

@@ -2,7 +2,7 @@ mod miri {
 
     use indoc::indoc;
 
-    use crate::{TestAction, run_test_actions};
+    use crate::{TestAction, js_string, run_test_actions};
 
     #[test]
     fn finalization_registry_simple() {
@@ -20,6 +20,38 @@ mod miri {
             TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
             // Callback should run at least once
             TestAction::assert_eq("counter", 1),
+        ]);
+    }
+
+    #[test]
+    fn finalization_registry_young_collection() {
+        run_test_actions([
+            TestAction::run(indoc! {r#"
+            let counter = 0;
+            const registry = new FinalizationRegistry(() => {
+                counter++;
+            });
+            const kept = ["kept"];
+            registry.register(kept);
+            registry.register(["foo"]);
+        "#}),
+            TestAction::inspect_context(|ctx| {
+                boa_gc::force_collect_young();
+                // With `gc-stress`, a collection during the script can make the target old,
+                // and only a full collection frees an old object.
+                if cfg!(feature = "gc-stress") {
+                    boa_gc::force_collect();
+                }
+                ctx.run_jobs().unwrap();
+            }),
+            TestAction::assert_eq("counter", 1),
+            TestAction::inspect_context(|ctx| {
+                boa_gc::force_collect_young();
+                boa_gc::force_collect();
+                ctx.run_jobs().unwrap();
+            }),
+            TestAction::assert_eq("counter", 1),
+            TestAction::assert_eq("kept[0]", js_string!("kept")),
         ]);
     }
 

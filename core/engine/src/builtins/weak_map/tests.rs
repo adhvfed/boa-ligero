@@ -299,3 +299,27 @@ fn weakmap_set_rejects_symbol() {
         ),
     ]);
 }
+
+#[test]
+fn young_collections_keep_the_entries_of_live_keys() {
+    run_test_actions([
+        TestAction::run("var wm = new WeakMap(); var old = {}; wm.set(old, {n: 1});"),
+        TestAction::inspect_context(|_| boa_gc::force_collect()),
+        // A young value for an old key, and a chain where a young value is the key of another entry.
+        TestAction::run(
+            "wm.set(old, {n: 2}); var young = {}; var next = {}; wm.set(young, next); \
+             wm.set(next, {n: 3}); next = null;",
+        ),
+        TestAction::inspect_context(|_| boa_gc::force_collect_young()),
+        TestAction::assert_eq("wm.get(old).n", 2),
+        TestAction::assert_eq("wm.get(wm.get(young)).n", 3),
+        TestAction::inspect_context(|_| boa_gc::force_collect_young()),
+        TestAction::inspect_context(|_| boa_gc::force_collect()),
+        TestAction::assert_eq("wm.get(old).n", 2),
+        TestAction::assert_eq("wm.get(wm.get(young)).n", 3),
+        TestAction::run("wm.delete(old); wm.set(young, 4);"),
+        TestAction::inspect_context(|_| boa_gc::force_collect_young()),
+        TestAction::assert_eq("wm.has(old)", false),
+        TestAction::assert_eq("wm.get(young)", 4),
+    ]);
+}
