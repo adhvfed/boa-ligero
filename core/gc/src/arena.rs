@@ -9,14 +9,14 @@
 //! Where each page and each slot is, between allocations:
 //!
 //! - A1. A page is in exactly one place: the current page of its class, the list of its class's
-//!   pages with free slots (`SizeClass::partial`), the pool of empty pages, or nowhere, because
-//!   none of its slots is free (a full page). An empty page in the pool belongs to no class.
-//! - A2. A slot of a page that is not in the pool is in exactly one place: a live box, the free
+//!   pages with free slots (`SizeClass::partial`), the free pages of its chunk, or nowhere,
+//!   because none of its slots is free (a full page). A free page belongs to no class.
+//! - A2. A slot of a page that is not free is in exactly one place: a live box, the free
 //!   list of its class (`SizeClass::free`, only for slots of the current page), or the free list
 //!   of its page (`Page::free`). `Page::released` is the length of the page's free list.
 //! - A3. So a page that is not current holds `capacity - released` live boxes, and it holds none
-//!   when `released == capacity`. Only then does it go to the pool or back to the allocator. The
-//!   current page is never emptied that way: its class may still hold some of its slots.
+//!   when `released == capacity`. Only then does it go back to its chunk. The current page is
+//!   never emptied that way: its class may still hold some of its slots.
 //! - A4. A slot goes back on a free list only in the sweep, after the collector dropped the value
 //!   of the unmarked box in it and removed the box from the heap vectors. An unmarked box has no
 //!   handle outside dead boxes, and a `Gc` in a dead box does not touch its target during the
@@ -24,13 +24,17 @@
 //! - A5. The collector allocates nothing while it collects. A released slot is therefore reused
 //!   only after the collection ends, and the addresses that a collection records (I5 in
 //!   `lib.rs`) belong to no new box until then.
+//!
+//! Pages come from chunks, so that memory goes back to the system in large pieces:
+//!
+//! - A6. A chunk is aligned to `CHUNK_SIZE`. Its first page holds the `Chunk` header, and the
+//!   other pages serve the classes. `Chunk::free_count` counts its pages that are free: those in
+//!   its free page list and those never used (from `Chunk::unused` on). A chunk is in the
+//!   arena's list of chunks with free pages if and only if `free_count > 0`.
+//! - A7. A chunk goes back to the allocator only when all its pages are free. Then no class and
+//!   no box refers to any of them (A1, A3), and it leaves the list first.
 
-use std::{
-    alloc::{Layout, alloc, dealloc, handle_alloc_error},
-    cell::Cell,
-    num::NonZeroUsize,
-    ptr::NonNull,
-};
+use std::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
 use crate::{GcBox, GcErasedPointer, NURSERY_CAPACITY, Trace, pointers::NonTraceable};
 
@@ -41,14 +45,94 @@ const MAX_BOX_SIZE: usize = PAGE_SIZE / 4;
 /// divided by `BOX_ALIGNMENT`. The smallest indices stay unused, because every box has a header
 /// and a vtable.
 const CLASSES: usize = MAX_BOX_SIZE / BOX_ALIGNMENT + 1;
-/// Empty pages kept for reuse. One nursery fits in them, so a program that frees what it
-/// allocates between two collections takes no page from the allocator. The pages beyond this
-/// go back to the allocator, so a heap that shrinks gives its memory back.
+const CHUNK_SIZE: usize = 256 * 1024;
+const CHUNK_PAGES: usize = CHUNK_SIZE / PAGE_SIZE;
+/// Free pages kept for reuse. One nursery fits in them, so a program that frees what it
+/// allocates between two collections takes no memory from the allocator. A chunk whose pages
+/// are all free goes back to the allocator when the other chunks keep this many free pages, so
+/// a heap that shrinks gives its memory back.
 const POOL_PAGES: usize = NURSERY_CAPACITY / PAGE_SIZE;
-const PAGE_LAYOUT: Layout = match Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
+const CHUNK_LAYOUT: Layout = match Layout::from_size_align(CHUNK_SIZE, CHUNK_SIZE) {
     Ok(layout) => layout,
-    Err(_) => panic!("invalid GC page layout"),
+    Err(_) => panic!("invalid GC chunk layout"),
 };
+
+/// Memory for chunks. On Unix, chunks are mapped from the system and unmapped when freed, so a
+/// heap that shrinks gives the memory back at once. `malloc` on macOS keeps freed blocks of this
+/// size, and the memory of a page never went back.
+#[cfg(all(unix, not(miri)))]
+mod system {
+    use super::{CHUNK_LAYOUT, CHUNK_SIZE};
+    use std::{alloc::handle_alloc_error, ptr::NonNull};
+
+    /// Maps a chunk aligned to `CHUNK_SIZE`.
+    pub(super) fn map() -> NonNull<u8> {
+        let length = 2 * CHUNK_SIZE;
+        // SAFETY: An anonymous private mapping at an address the system chooses affects no
+        // other memory.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            handle_alloc_error(CHUNK_LAYOUT);
+        }
+        let base = base.cast::<u8>();
+        // The mapping is twice the chunk size, so an aligned chunk lies within it. The parts
+        // before and after it go back to the system.
+        let head = base.align_offset(CHUNK_SIZE);
+        // SAFETY: Both parts lie within the mapping, and nothing uses them.
+        unsafe {
+            if head > 0 {
+                libc::munmap(base.cast(), head);
+            }
+            let tail = length - head - CHUNK_SIZE;
+            if tail > 0 {
+                libc::munmap(base.add(head + CHUNK_SIZE).cast(), tail);
+            }
+            NonNull::new_unchecked(base.add(head))
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The chunk must come from `map`, and nothing may use it afterwards.
+    pub(super) unsafe fn unmap(chunk: NonNull<u8>) {
+        // SAFETY: The caller ensures the chunk is a mapping of `CHUNK_SIZE` bytes that is no
+        // longer used.
+        unsafe { libc::munmap(chunk.as_ptr().cast(), CHUNK_SIZE) };
+    }
+}
+
+/// Memory for chunks, from the global allocator.
+#[cfg(not(all(unix, not(miri))))]
+mod system {
+    use super::CHUNK_LAYOUT;
+    use std::{
+        alloc::{alloc, dealloc, handle_alloc_error},
+        ptr::NonNull,
+    };
+
+    pub(super) fn map() -> NonNull<u8> {
+        // SAFETY: CHUNK_LAYOUT has nonzero size.
+        let bytes = unsafe { alloc(CHUNK_LAYOUT) };
+        NonNull::new(bytes).unwrap_or_else(|| handle_alloc_error(CHUNK_LAYOUT))
+    }
+
+    /// # Safety
+    ///
+    /// The chunk must come from `map`, and nothing may use it afterwards.
+    pub(super) unsafe fn unmap(chunk: NonNull<u8>) {
+        // SAFETY: `map` allocated the chunk with this layout.
+        unsafe { dealloc(chunk.as_ptr(), CHUNK_LAYOUT) };
+    }
+}
 
 /// A free slot holds the address of the next free slot in the place of the box's vtable. The
 /// header stays out of it, so that a stray write to the reference count of a dead box cannot
@@ -102,7 +186,8 @@ struct Page {
     /// The size class of the page, unless it is empty.
     class: Cell<u8>,
     state: Cell<PageState>,
-    /// The neighbours in the list of the class's pages with free slots.
+    /// The neighbours in the list of the class's pages with free slots. A free page uses `next`
+    /// for the free pages of its chunk.
     prev: Cell<Option<NonNull<Page>>>,
     next: Cell<Option<NonNull<Page>>>,
 }
@@ -110,13 +195,13 @@ struct Page {
 impl Page {
     const FIRST_SLOT: usize = size_of::<Self>().next_multiple_of(BOX_ALIGNMENT);
 
-    fn new() -> NonNull<Self> {
-        // SAFETY: PAGE_LAYOUT has nonzero size and aligns the header and slots.
-        let bytes = unsafe { alloc(PAGE_LAYOUT) };
-        let page = NonNull::new(bytes)
-            .unwrap_or_else(|| handle_alloc_error(PAGE_LAYOUT))
-            .cast::<Self>();
-        // SAFETY: The fresh allocation is large and aligned enough for Page.
+    /// Writes the header of a page that was never used.
+    ///
+    /// # Safety
+    ///
+    /// The page must be a page of a chunk that the arena owns, and must not be in use.
+    unsafe fn init(page: NonNull<Self>) {
+        // SAFETY: The page is within its chunk, aligned, and unused.
         unsafe {
             page.write(Self {
                 free: Cell::new(None),
@@ -128,15 +213,6 @@ impl Page {
                 next: Cell::new(None),
             });
         };
-        page
-    }
-
-    /// # Safety
-    ///
-    /// The arena must own the page, and no box can be alive in it.
-    unsafe fn free(page: NonNull<Self>) {
-        // SAFETY: Page::new used this layout and the header needs no drop.
-        unsafe { dealloc(page.cast().as_ptr(), PAGE_LAYOUT) };
     }
 
     /// The page that holds a slot.
@@ -145,6 +221,57 @@ impl Page {
             // SAFETY: A page is aligned to PAGE_SIZE and its base is non-null. Rounding the
             // address of one of its slots down gives that base.
             unsafe { NonZeroUsize::new_unchecked(address.get() & !(PAGE_SIZE - 1)) }
+        })
+        .cast()
+    }
+}
+
+#[derive(Debug)]
+struct Chunk {
+    /// Free pages that were used before, linked through `Page::next`.
+    free: Cell<Option<NonNull<Page>>>,
+    /// The number of free pages: those in `free`, and those from `unused` on.
+    free_count: Cell<usize>,
+    /// The index of the first page that was never used.
+    unused: Cell<usize>,
+    /// The neighbours in the arena's list of chunks with free pages.
+    prev: Cell<Option<NonNull<Chunk>>>,
+    next: Cell<Option<NonNull<Chunk>>>,
+}
+
+impl Chunk {
+    /// The pages of a chunk that serve classes. The first page holds the header.
+    const PAGES: usize = CHUNK_PAGES - 1;
+
+    fn new() -> NonNull<Self> {
+        let chunk = system::map().cast::<Self>();
+        // SAFETY: The fresh allocation is large and aligned enough for Chunk.
+        unsafe {
+            chunk.write(Self {
+                free: Cell::new(None),
+                free_count: Cell::new(Self::PAGES),
+                unused: Cell::new(1),
+                prev: Cell::new(None),
+                next: Cell::new(None),
+            });
+        };
+        chunk
+    }
+
+    /// # Safety
+    ///
+    /// The arena must own the chunk, all its pages must be free, and it must be in no list.
+    unsafe fn free(chunk: NonNull<Self>) {
+        // SAFETY: Chunk::new mapped the chunk, and the header needs no drop.
+        unsafe { system::unmap(chunk.cast()) };
+    }
+
+    /// The chunk that holds a page.
+    fn of(page: NonNull<Page>) -> NonNull<Self> {
+        page.map_addr(|address| {
+            // SAFETY: A chunk is aligned to CHUNK_SIZE and its base is non-null. Rounding the
+            // address of one of its pages down gives that base.
+            unsafe { NonZeroUsize::new_unchecked(address.get() & !(CHUNK_SIZE - 1)) }
         })
         .cast()
     }
@@ -162,18 +289,24 @@ struct SizeClass {
 #[derive(Debug)]
 pub(crate) struct Arena {
     classes: [SizeClass; CLASSES],
-    /// Empty pages, at most `POOL_PAGES`.
-    pool: Vec<NonNull<Page>>,
-    /// Pages taken from the allocator and not given back.
-    pages: usize,
+    /// The first of the chunks with free pages.
+    chunks_with_free: Option<NonNull<Chunk>>,
+    /// The free pages of all chunks.
+    free_pages: usize,
+    /// Chunks taken from the allocator and not given back.
+    chunks: usize,
+    /// Pages of those chunks that were ever used.
+    used_pages: usize,
 }
 
 impl Default for Arena {
     fn default() -> Self {
         Self {
             classes: [SizeClass::default(); CLASSES],
-            pool: Vec::new(),
-            pages: 0,
+            chunks_with_free: None,
+            free_pages: 0,
+            chunks: 0,
+            used_pages: 0,
         }
     }
 }
@@ -243,10 +376,7 @@ impl Arena {
     /// Takes an empty page for a class and links all its slots. Returns the page and its first
     /// slot.
     fn fresh_page(&mut self, class: usize) -> (NonNull<Page>, Slot) {
-        let page = self.pool.pop().unwrap_or_else(|| {
-            self.pages += 1;
-            Page::new()
-        });
+        let page = self.take_page();
         let slot_size = class * BOX_ALIGNMENT;
         let capacity = (PAGE_SIZE - Page::FIRST_SLOT) / slot_size;
         // SAFETY: The arena owns the page, and an empty page holds no box.
@@ -310,20 +440,94 @@ impl Arena {
                     self.retire(page);
                 }
             }
-            PageState::Empty => unreachable!("a box was released into an empty page"),
+            PageState::Empty => unreachable!("a box was released into a free page"),
         }
     }
 
-    /// Puts a page that holds no box in the pool, or gives it back to the allocator.
-    fn retire(&mut self, page: NonNull<Page>) {
-        if self.pool.len() < POOL_PAGES {
-            // SAFETY: The arena owns the page.
-            unsafe { page.as_ref() }.state.set(PageState::Empty);
-            self.pool.push(page);
+    /// Takes a free page from a chunk.
+    fn take_page(&mut self) -> NonNull<Page> {
+        let chunk = self.chunks_with_free.unwrap_or_else(|| {
+            let chunk = Chunk::new();
+            self.chunks += 1;
+            self.free_pages += Chunk::PAGES;
+            self.link_chunk(chunk);
+            chunk
+        });
+        // SAFETY: The arena owns the chunks in its list.
+        let chunk_ref = unsafe { chunk.as_ref() };
+        let page = if let Some(page) = chunk_ref.free.get() {
+            // SAFETY: The arena owns the free pages of its chunks.
+            chunk_ref.free.set(unsafe { page.as_ref() }.next.take());
+            page
         } else {
-            self.pages -= 1;
-            // SAFETY: The page holds no box (A3), and it is in no list.
-            unsafe { Page::free(page) };
+            // A6: a chunk with free pages and an empty free list has unused pages.
+            let index = chunk_ref.unused.get();
+            debug_assert!(index < CHUNK_PAGES);
+            chunk_ref.unused.set(index + 1);
+            self.used_pages += 1;
+            // SAFETY: The index is within the chunk.
+            let page = unsafe { chunk.cast::<u8>().add(index * PAGE_SIZE) }.cast::<Page>();
+            // SAFETY: The page was never used.
+            unsafe { Page::init(page) };
+            page
+        };
+        chunk_ref.free_count.set(chunk_ref.free_count.get() - 1);
+        self.free_pages -= 1;
+        if chunk_ref.free_count.get() == 0 {
+            self.unlink_chunk(chunk);
+        }
+        page
+    }
+
+    /// Gives a page that holds no box back to its chunk, and the chunk back to the allocator
+    /// when all its pages are free and other chunks keep enough free pages.
+    fn retire(&mut self, page: NonNull<Page>) {
+        let chunk = Chunk::of(page);
+        // SAFETY: The arena owns the page and its chunk.
+        let (page_ref, chunk_ref) = unsafe { (page.as_ref(), chunk.as_ref()) };
+        page_ref.state.set(PageState::Empty);
+        page_ref.next.set(chunk_ref.free.get());
+        chunk_ref.free.set(Some(page));
+        let free_count = chunk_ref.free_count.get() + 1;
+        chunk_ref.free_count.set(free_count);
+        self.free_pages += 1;
+        if free_count == 1 {
+            self.link_chunk(chunk);
+        }
+        if free_count == Chunk::PAGES && self.free_pages - Chunk::PAGES >= POOL_PAGES {
+            self.unlink_chunk(chunk);
+            self.free_pages -= Chunk::PAGES;
+            self.used_pages -= chunk_ref.unused.get() - 1;
+            self.chunks -= 1;
+            // SAFETY: All pages of the chunk are free (A7), and it left the list.
+            unsafe { Chunk::free(chunk) };
+        }
+    }
+
+    fn link_chunk(&mut self, chunk: NonNull<Chunk>) {
+        // SAFETY: The arena owns the chunk and the chunks in its list.
+        let chunk_ref = unsafe { chunk.as_ref() };
+        chunk_ref.prev.set(None);
+        chunk_ref.next.set(self.chunks_with_free);
+        if let Some(next) = self.chunks_with_free {
+            // SAFETY: See above.
+            unsafe { next.as_ref() }.prev.set(Some(chunk));
+        }
+        self.chunks_with_free = Some(chunk);
+    }
+
+    fn unlink_chunk(&mut self, chunk: NonNull<Chunk>) {
+        // SAFETY: The arena owns the chunk and the chunks in its list.
+        let chunk_ref = unsafe { chunk.as_ref() };
+        let (prev, next) = (chunk_ref.prev.take(), chunk_ref.next.take());
+        if let Some(next) = next {
+            // SAFETY: See above.
+            unsafe { next.as_ref() }.prev.set(prev);
+        }
+        match prev {
+            // SAFETY: See above.
+            Some(prev) => unsafe { prev.as_ref() }.next.set(next),
+            None => self.chunks_with_free = next,
         }
     }
 
@@ -359,46 +563,57 @@ impl Arena {
         }
     }
 
-    /// The number of pages that the arena holds, empty ones included.
+    /// The pages of the arena's chunks that were ever used, and the free pages among them.
     #[cfg(test)]
-    pub(crate) const fn page_count(&self) -> usize {
-        self.pages
+    pub(crate) const fn page_counts(&self) -> (usize, usize) {
+        (
+            self.used_pages,
+            self.free_pages - (self.chunks * Chunk::PAGES - self.used_pages),
+        )
     }
 
-    /// The number of empty pages kept for reuse.
+    /// The number of chunks that the arena holds.
     #[cfg(test)]
-    pub(crate) fn pooled_pages(&self) -> usize {
-        self.pool.len()
+    pub(crate) const fn chunk_count(&self) -> usize {
+        self.chunks
     }
 }
 
 impl Drop for Arena {
     fn drop(&mut self) {
         // The collector drops and releases every box before it drops the arena. So every page
-        // that is not current became empty and went to the pool or back to the allocator.
-        for page in self.pool.drain(..).chain(
-            self.classes
-                .iter_mut()
-                .filter_map(|class| class.current.take()),
-        ) {
-            self.pages -= 1;
-            // SAFETY: The arena owns the page, and the collector has emptied it.
-            unsafe { Page::free(page) };
+        // that is not current went back to its chunk (A3).
+        for class in 0..CLASSES {
+            self.classes[class].free = None;
+            if let Some(page) = self.classes[class].current.take() {
+                self.retire(page);
+            }
         }
-        debug_assert_eq!(self.pages, 0, "a page still held a box");
+        while let Some(chunk) = self.chunks_with_free {
+            self.unlink_chunk(chunk);
+            // SAFETY: The arena owns the chunk.
+            let free_count = unsafe { chunk.as_ref() }.free_count.get();
+            debug_assert_eq!(free_count, Chunk::PAGES, "a page still held a box");
+            self.chunks -= 1;
+            // SAFETY: The chunk is in no list, and no box is left in it.
+            unsafe { Chunk::free(chunk) };
+        }
+        debug_assert_eq!(self.chunks, 0, "a chunk still held a box");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BOX_ALIGNMENT, PAGE_SIZE, POOL_PAGES, Page};
+    use super::{BOX_ALIGNMENT, CHUNK_PAGES, PAGE_SIZE, POOL_PAGES, Page};
     use crate::{BOA_GC, Gc, force_collect, force_collect_young, test::run_test};
 
+    /// The pages that were ever used, and the free pages among them.
     fn pages() -> (usize, usize) {
-        BOA_GC.with(|gc| {
-            let gc = gc.borrow();
-            (gc.arena.page_count(), gc.arena.pooled_pages())
-        })
+        BOA_GC.with(|gc| gc.borrow().arena.page_counts())
+    }
+
+    fn chunks() -> usize {
+        BOA_GC.with(|gc| gc.borrow().arena.chunk_count())
     }
 
     /// The number of boxes of one type that fit in a page.
@@ -450,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_pages_go_back_beyond_the_pool() {
+    fn chunks_go_back_beyond_one_nursery_of_free_pages() {
         run_test(|| {
             crate::test::without_stress();
             let per_page = boxes_per_page::<u64>();
@@ -459,22 +674,27 @@ mod tests {
                 .collect();
             force_collect_young();
             assert!(pages().0 >= 3 * POOL_PAGES);
+            let nursery_chunks = POOL_PAGES.div_ceil(CHUNK_PAGES - 1);
+            assert!(chunks() > 2 * nursery_chunks);
 
             drop(boxes);
             force_collect();
-            let (after, pooled) = pages();
-            assert_eq!(pooled, POOL_PAGES);
-            // The pool, and at most the current page of the class.
+            // One nursery of free pages stays, in whole chunks, with the current page's chunk.
+            let after = chunks();
             assert!(
-                after <= POOL_PAGES + 1,
-                "{after} pages after freeing all boxes"
+                after <= nursery_chunks + 2,
+                "{after} chunks after freeing all boxes"
+            );
+            assert!(
+                (after - 1) * (CHUNK_PAGES - 1) >= POOL_PAGES,
+                "{after} chunks"
             );
 
-            // The pooled pages serve the next boxes.
+            // The free pages serve the next boxes.
             let again: Vec<_> = (0..POOL_PAGES * per_page)
                 .map(|i| Gc::new(i as u64))
                 .collect();
-            assert!(pages().0 <= POOL_PAGES + 1);
+            assert!(chunks() <= nursery_chunks + 2);
             assert!(again.iter().enumerate().all(|(i, gc)| **gc == i as u64));
         });
     }
@@ -489,8 +709,8 @@ mod tests {
             // Full pages that become partial and then empty in one sweep.
             drop(small);
             force_collect();
-            let (before, pooled) = pages();
-            assert!(pooled >= 3);
+            let (before, free) = pages();
+            assert!(free >= 3);
 
             let large: Vec<_> = (0..3 * boxes_per_page::<[u64; 9]>())
                 .map(|i| Gc::new([i as u64; 9]))

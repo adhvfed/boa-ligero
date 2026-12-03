@@ -540,6 +540,7 @@ dependencies = [
  "either",
  "hashbrown 0.17.1",
  "icu_locale_core",
+ "libc",
  "thin-vec",
 ]
 
