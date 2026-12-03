@@ -30,6 +30,16 @@ impl SlotAttributes {
         self.contains(Self::SET)
     }
 
+    /// The attributes after `Object.seal` or `Object.freeze`: not configurable, and for a frozen
+    /// data property also not writable.
+    pub(crate) fn with_integrity(self, level: crate::object::IntegrityLevel) -> Self {
+        let mut attributes = self.difference(Self::CONFIGURABLE);
+        if level.is_frozen() && !attributes.is_accessor_descriptor() {
+            attributes.remove(Self::WRITABLE);
+        }
+        attributes
+    }
+
     /// Check if slot type width matches, this can only happens,
     /// if they are both accessors, or both data properties.
     pub(crate) const fn width_match(self, other: Self) -> bool {

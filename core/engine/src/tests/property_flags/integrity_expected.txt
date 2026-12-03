@@ -1,0 +1,1276 @@
+plain freeze: true 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain freeze keys: a,b,c,Symbol(s) | a,b,c | ["a","b","c"]
+plain freeze sloppy write: 1 undefined undefined 3
+plain freeze strict write a: threw TypeError
+plain freeze strict write g: threw TypeError
+plain freeze strict write onlyGet: threw TypeError
+plain freeze strict write 0: threw TypeError
+plain freeze strict write sym: threw TypeError
+plain freeze sloppy add: undefined false
+plain freeze strict add: threw TypeError
+plain freeze strict add index: undefined
+plain freeze sloppy delete: false true false 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain freeze strict delete: threw TypeError
+plain freeze define: false false true false 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain freeze define accessor: false false 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain freeze twice: 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};b={"value":"x","writable":false,"enumerable":true,"configurable":false};c={"value":{"d":1},"writable":false,"enumerable":true,"configurable":false};Symbol(s)={"value":3,"writable":false,"enumerable":true,"configurable":false}
+plain freeze setPrototypeOf: false true
+plain seal: true 010 a:1:we- b:"x":we- c:{"d":1}:we- Symbol(s):3:we-
+plain seal keys: a,b,c,Symbol(s) | a,b,c | ["a","b","c"]
+plain seal sloppy write: 42 undefined undefined 8
+plain seal strict write a: 42
+plain seal strict write g: threw TypeError
+plain seal strict write onlyGet: threw TypeError
+plain seal strict write 0: threw TypeError
+plain seal strict write sym: 8
+plain seal sloppy add: undefined false
+plain seal strict add: threw TypeError
+plain seal strict add index: undefined
+plain seal sloppy delete: false true false 010 a:1:we- b:"x":we- c:{"d":1}:we- Symbol(s):3:we-
+plain seal strict delete: threw TypeError
+plain seal define: true false true false 010 a:5:-e- b:"x":we- c:{"d":1}:we- Symbol(s):3:we-
+plain seal define accessor: false false 010 a:1:we- b:"x":we- c:{"d":1}:we- Symbol(s):3:we-
+plain seal twice: 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};b={"value":"x","writable":true,"enumerable":true,"configurable":false};c={"value":{"d":1},"writable":true,"enumerable":true,"configurable":false};Symbol(s)={"value":3,"writable":true,"enumerable":true,"configurable":false}
+plain seal setPrototypeOf: false true
+plain preventExtensions: true 000 a:1:wec b:"x":wec c:{"d":1}:wec Symbol(s):3:wec
+plain preventExtensions keys: a,b,c,Symbol(s) | a,b,c | ["a","b","c"]
+plain preventExtensions sloppy write: 42 undefined undefined 8
+plain preventExtensions strict write a: 42
+plain preventExtensions strict write g: threw TypeError
+plain preventExtensions strict write onlyGet: threw TypeError
+plain preventExtensions strict write 0: threw TypeError
+plain preventExtensions strict write sym: 8
+plain preventExtensions sloppy add: undefined false
+plain preventExtensions strict add: threw TypeError
+plain preventExtensions strict add index: undefined
+plain preventExtensions sloppy delete: true true true 000 b:"x":wec c:{"d":1}:wec
+plain preventExtensions strict delete: true
+plain preventExtensions define: true true true false 000 a:5:--c b:"x":wec c:{"d":1}:wec Symbol(s):3:wec
+plain preventExtensions define accessor: true false 000 a:accessor:.ec b:"x":wec c:{"d":1}:wec Symbol(s):3:wec
+plain preventExtensions twice: 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};b={"value":"x","writable":true,"enumerable":true,"configurable":true};c={"value":{"d":1},"writable":true,"enumerable":true,"configurable":true};Symbol(s)={"value":3,"writable":true,"enumerable":true,"configurable":true}
+plain preventExtensions setPrototypeOf: false true
+accessor freeze: true 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor freeze keys: a,g,onlyGet,b | a,g,onlyGet,b | ["a","g","onlyGet","b"]
+accessor freeze sloppy write: 1 7 undefined undefined
+accessor freeze strict write a: threw TypeError
+accessor freeze strict write g: 7 7
+accessor freeze strict write onlyGet: threw TypeError
+accessor freeze strict write 0: threw TypeError
+accessor freeze strict write sym: threw TypeError
+accessor freeze sloppy add: undefined false
+accessor freeze strict add: threw TypeError
+accessor freeze strict add index: undefined
+accessor freeze sloppy delete: false true true 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor freeze strict delete: threw TypeError
+accessor freeze define: false false true false 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor freeze define accessor: false false 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor freeze twice: 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};g={"enumerable":true,"configurable":false};onlyGet={"enumerable":true,"configurable":false};b={"value":2,"writable":false,"enumerable":true,"configurable":false}
+accessor freeze setPrototypeOf: false true
+accessor seal: true 010 a:1:we- g:accessor:.e- onlyGet:accessor:.e- b:2:we-
+accessor seal keys: a,g,onlyGet,b | a,g,onlyGet,b | ["a","g","onlyGet","b"]
+accessor seal sloppy write: 42 7 undefined undefined
+accessor seal strict write a: 42
+accessor seal strict write g: 7 7
+accessor seal strict write onlyGet: threw TypeError
+accessor seal strict write 0: threw TypeError
+accessor seal strict write sym: threw TypeError
+accessor seal sloppy add: undefined false
+accessor seal strict add: threw TypeError
+accessor seal strict add index: undefined
+accessor seal sloppy delete: false true true 010 a:1:we- g:accessor:.e- onlyGet:accessor:.e- b:2:we-
+accessor seal strict delete: threw TypeError
+accessor seal define: true false true false 010 a:5:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:we-
+accessor seal define accessor: false false 010 a:1:we- g:accessor:.e- onlyGet:accessor:.e- b:2:we-
+accessor seal twice: 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};g={"enumerable":true,"configurable":false};onlyGet={"enumerable":true,"configurable":false};b={"value":2,"writable":true,"enumerable":true,"configurable":false}
+accessor seal setPrototypeOf: false true
+accessor preventExtensions: true 000 a:1:wec g:accessor:.ec onlyGet:accessor:.ec b:2:wec
+accessor preventExtensions keys: a,g,onlyGet,b | a,g,onlyGet,b | ["a","g","onlyGet","b"]
+accessor preventExtensions sloppy write: 42 7 undefined undefined
+accessor preventExtensions strict write a: 42
+accessor preventExtensions strict write g: 7 7
+accessor preventExtensions strict write onlyGet: threw TypeError
+accessor preventExtensions strict write 0: threw TypeError
+accessor preventExtensions strict write sym: threw TypeError
+accessor preventExtensions sloppy add: undefined false
+accessor preventExtensions strict add: threw TypeError
+accessor preventExtensions strict add index: undefined
+accessor preventExtensions sloppy delete: true true true 000 g:accessor:.ec onlyGet:accessor:.ec b:2:wec
+accessor preventExtensions strict delete: true
+accessor preventExtensions define: true true true false 000 a:5:--c g:accessor:.ec onlyGet:accessor:.ec b:2:wec
+accessor preventExtensions define accessor: true true 000 a:accessor:.ec g:1:-ec onlyGet:accessor:.ec b:2:wec
+accessor preventExtensions twice: 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};g={"enumerable":true,"configurable":true};onlyGet={"enumerable":true,"configurable":true};b={"value":2,"writable":true,"enumerable":true,"configurable":true}
+accessor preventExtensions setPrototypeOf: false true
+indexed freeze: true 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed freeze keys: 0,1,10,a | 0,1,10,a | ["0","1","10","a"]
+indexed freeze sloppy write: 1 undefined zero undefined
+indexed freeze strict write a: threw TypeError
+indexed freeze strict write g: threw TypeError
+indexed freeze strict write onlyGet: threw TypeError
+indexed freeze strict write 0: threw TypeError
+indexed freeze strict write sym: threw TypeError
+indexed freeze sloppy add: undefined false
+indexed freeze strict add: threw TypeError
+indexed freeze strict add index: undefined
+indexed freeze sloppy delete: false false true 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed freeze strict delete: threw TypeError
+indexed freeze define: false false true false 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed freeze define accessor: false false 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed freeze twice: 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed freeze descriptors: 0={"value":"zero","writable":false,"enumerable":true,"configurable":false};1={"value":"one","writable":false,"enumerable":true,"configurable":false};10={"value":"ten","writable":false,"enumerable":true,"configurable":false};a={"value":1,"writable":false,"enumerable":true,"configurable":false}
+indexed freeze setPrototypeOf: false true
+indexed seal: true 010 0:"zero":we- 1:"one":we- 10:"ten":we- a:1:we-
+indexed seal keys: 0,1,10,a | 0,1,10,a | ["0","1","10","a"]
+indexed seal sloppy write: 42 undefined w undefined
+indexed seal strict write a: 42
+indexed seal strict write g: threw TypeError
+indexed seal strict write onlyGet: threw TypeError
+indexed seal strict write 0: w
+indexed seal strict write sym: threw TypeError
+indexed seal sloppy add: undefined false
+indexed seal strict add: threw TypeError
+indexed seal strict add index: undefined
+indexed seal sloppy delete: false false true 010 0:"zero":we- 1:"one":we- 10:"ten":we- a:1:we-
+indexed seal strict delete: threw TypeError
+indexed seal define: true false true false 010 0:"zero":we- 1:"one":we- 10:"ten":we- a:5:-e-
+indexed seal define accessor: false false 010 0:"zero":we- 1:"one":we- 10:"ten":we- a:1:we-
+indexed seal twice: 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed seal descriptors: 0={"value":"zero","writable":true,"enumerable":true,"configurable":false};1={"value":"one","writable":true,"enumerable":true,"configurable":false};10={"value":"ten","writable":true,"enumerable":true,"configurable":false};a={"value":1,"writable":true,"enumerable":true,"configurable":false}
+indexed seal setPrototypeOf: false true
+indexed preventExtensions: true 000 0:"zero":wec 1:"one":wec 10:"ten":wec a:1:wec
+indexed preventExtensions keys: 0,1,10,a | 0,1,10,a | ["0","1","10","a"]
+indexed preventExtensions sloppy write: 42 undefined w undefined
+indexed preventExtensions strict write a: 42
+indexed preventExtensions strict write g: threw TypeError
+indexed preventExtensions strict write onlyGet: threw TypeError
+indexed preventExtensions strict write 0: w
+indexed preventExtensions strict write sym: threw TypeError
+indexed preventExtensions sloppy add: undefined false
+indexed preventExtensions strict add: threw TypeError
+indexed preventExtensions strict add index: undefined
+indexed preventExtensions sloppy delete: true true true 000 1:"one":wec 10:"ten":wec
+indexed preventExtensions strict delete: true
+indexed preventExtensions define: true true true false 000 0:"zero":wec 1:"one":wec 10:"ten":wec a:5:--c
+indexed preventExtensions define accessor: true false 000 0:"zero":wec 1:"one":wec 10:"ten":wec a:accessor:.ec
+indexed preventExtensions twice: 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed preventExtensions descriptors: 0={"value":"zero","writable":true,"enumerable":true,"configurable":true};1={"value":"one","writable":true,"enumerable":true,"configurable":true};10={"value":"ten","writable":true,"enumerable":true,"configurable":true};a={"value":1,"writable":true,"enumerable":true,"configurable":true}
+indexed preventExtensions setPrototypeOf: false true
+array freeze: true 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array freeze keys: 0,1,2,length | 0,1,2 | ["0","1","2","length"]
+array freeze sloppy write: undefined undefined 1 undefined
+array freeze strict write a: threw TypeError
+array freeze strict write g: threw TypeError
+array freeze strict write onlyGet: threw TypeError
+array freeze strict write 0: threw TypeError
+array freeze strict write sym: threw TypeError
+array freeze sloppy add: undefined false
+array freeze strict add: threw TypeError
+array freeze strict add index: undefined
+array freeze sloppy delete: true false true 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array freeze strict delete: true
+array freeze define: false false false false 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array freeze define accessor: false false 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array freeze twice: 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array freeze descriptors: 0={"value":1,"writable":false,"enumerable":true,"configurable":false};1={"value":2,"writable":false,"enumerable":true,"configurable":false};2={"value":3,"writable":false,"enumerable":true,"configurable":false};length={"value":3,"writable":false,"enumerable":false,"configurable":false}
+array freeze setPrototypeOf: false true
+array seal: true 010 0:1:we- 1:2:we- 2:3:we- length:3:w--
+array seal keys: 0,1,2,length | 0,1,2 | ["0","1","2","length"]
+array seal sloppy write: undefined undefined w undefined
+array seal strict write a: threw TypeError
+array seal strict write g: threw TypeError
+array seal strict write onlyGet: threw TypeError
+array seal strict write 0: w
+array seal strict write sym: threw TypeError
+array seal sloppy add: undefined false
+array seal strict add: threw TypeError
+array seal strict add index: undefined
+array seal sloppy delete: true false true 010 0:1:we- 1:2:we- 2:3:we- length:3:w--
+array seal strict delete: true
+array seal define: false false false false 010 0:1:we- 1:2:we- 2:3:we- length:3:w--
+array seal define accessor: false false 010 0:1:we- 1:2:we- 2:3:we- length:3:w--
+array seal twice: 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array seal descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":false};1={"value":2,"writable":true,"enumerable":true,"configurable":false};2={"value":3,"writable":true,"enumerable":true,"configurable":false};length={"value":3,"writable":true,"enumerable":false,"configurable":false}
+array seal setPrototypeOf: false true
+array preventExtensions: true 000 0:1:wec 1:2:wec 2:3:wec length:3:w--
+array preventExtensions keys: 0,1,2,length | 0,1,2 | ["0","1","2","length"]
+array preventExtensions sloppy write: undefined undefined w undefined
+array preventExtensions strict write a: threw TypeError
+array preventExtensions strict write g: threw TypeError
+array preventExtensions strict write onlyGet: threw TypeError
+array preventExtensions strict write 0: w
+array preventExtensions strict write sym: threw TypeError
+array preventExtensions sloppy add: undefined false
+array preventExtensions strict add: threw TypeError
+array preventExtensions strict add index: undefined
+array preventExtensions sloppy delete: true true true 000 1:2:wec 2:3:wec length:3:w--
+array preventExtensions strict delete: true
+array preventExtensions define: false false false false 000 0:1:wec 1:2:wec 2:3:wec length:3:w--
+array preventExtensions define accessor: false false 000 0:1:wec 1:2:wec 2:3:wec length:3:w--
+array preventExtensions twice: 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array preventExtensions descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":true};1={"value":2,"writable":true,"enumerable":true,"configurable":true};2={"value":3,"writable":true,"enumerable":true,"configurable":true};length={"value":3,"writable":true,"enumerable":false,"configurable":false}
+array preventExtensions setPrototypeOf: false true
+arrayExtra freeze: true 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra freeze keys: 0,2,length,extra | 0,2,extra | ["0","2","length","extra"]
+arrayExtra freeze sloppy write: undefined undefined 1 undefined
+arrayExtra freeze strict write a: threw TypeError
+arrayExtra freeze strict write g: threw TypeError
+arrayExtra freeze strict write onlyGet: threw TypeError
+arrayExtra freeze strict write 0: threw TypeError
+arrayExtra freeze strict write sym: threw TypeError
+arrayExtra freeze sloppy add: undefined false
+arrayExtra freeze strict add: threw TypeError
+arrayExtra freeze strict add index: undefined
+arrayExtra freeze sloppy delete: true false true 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra freeze strict delete: true
+arrayExtra freeze define: false false false false 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra freeze define accessor: false false 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra freeze twice: 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra freeze descriptors: 0={"value":1,"writable":false,"enumerable":true,"configurable":false};2={"value":3,"writable":false,"enumerable":true,"configurable":false};length={"value":3,"writable":false,"enumerable":false,"configurable":false};extra={"value":1,"writable":false,"enumerable":true,"configurable":false}
+arrayExtra freeze setPrototypeOf: false true
+arrayExtra seal: true 010 0:1:we- 2:3:we- length:3:w-- extra:1:we-
+arrayExtra seal keys: 0,2,length,extra | 0,2,extra | ["0","2","length","extra"]
+arrayExtra seal sloppy write: undefined undefined w undefined
+arrayExtra seal strict write a: threw TypeError
+arrayExtra seal strict write g: threw TypeError
+arrayExtra seal strict write onlyGet: threw TypeError
+arrayExtra seal strict write 0: w
+arrayExtra seal strict write sym: threw TypeError
+arrayExtra seal sloppy add: undefined false
+arrayExtra seal strict add: threw TypeError
+arrayExtra seal strict add index: undefined
+arrayExtra seal sloppy delete: true false true 010 0:1:we- 2:3:we- length:3:w-- extra:1:we-
+arrayExtra seal strict delete: true
+arrayExtra seal define: false false false false 010 0:1:we- 2:3:we- length:3:w-- extra:1:we-
+arrayExtra seal define accessor: false false 010 0:1:we- 2:3:we- length:3:w-- extra:1:we-
+arrayExtra seal twice: 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra seal descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":false};2={"value":3,"writable":true,"enumerable":true,"configurable":false};length={"value":3,"writable":true,"enumerable":false,"configurable":false};extra={"value":1,"writable":true,"enumerable":true,"configurable":false}
+arrayExtra seal setPrototypeOf: false true
+arrayExtra preventExtensions: true 000 0:1:wec 2:3:wec length:3:w-- extra:1:wec
+arrayExtra preventExtensions keys: 0,2,length,extra | 0,2,extra | ["0","2","length","extra"]
+arrayExtra preventExtensions sloppy write: undefined undefined w undefined
+arrayExtra preventExtensions strict write a: threw TypeError
+arrayExtra preventExtensions strict write g: threw TypeError
+arrayExtra preventExtensions strict write onlyGet: threw TypeError
+arrayExtra preventExtensions strict write 0: w
+arrayExtra preventExtensions strict write sym: threw TypeError
+arrayExtra preventExtensions sloppy add: undefined false
+arrayExtra preventExtensions strict add: threw TypeError
+arrayExtra preventExtensions strict add index: undefined
+arrayExtra preventExtensions sloppy delete: true true true 000 2:3:wec length:3:w-- extra:1:wec
+arrayExtra preventExtensions strict delete: true
+arrayExtra preventExtensions define: false false false false 000 0:1:wec 2:3:wec length:3:w-- extra:1:wec
+arrayExtra preventExtensions define accessor: false false 000 0:1:wec 2:3:wec length:3:w-- extra:1:wec
+arrayExtra preventExtensions twice: 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra preventExtensions descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":true};2={"value":3,"writable":true,"enumerable":true,"configurable":true};length={"value":3,"writable":true,"enumerable":false,"configurable":false};extra={"value":1,"writable":true,"enumerable":true,"configurable":true}
+arrayExtra preventExtensions setPrototypeOf: false true
+function freeze: true 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function freeze keys: length,name,prototype,extra | extra | ["length","name","prototype","extra"]
+function freeze sloppy write: undefined undefined undefined undefined
+function freeze strict write a: threw TypeError
+function freeze strict write g: threw TypeError
+function freeze strict write onlyGet: threw TypeError
+function freeze strict write 0: threw TypeError
+function freeze strict write sym: threw TypeError
+function freeze sloppy add: undefined false
+function freeze strict add: threw TypeError
+function freeze strict add index: undefined
+function freeze sloppy delete: true true true 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function freeze strict delete: true
+function freeze define: false false false false 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function freeze define accessor: false false 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function freeze twice: 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function freeze descriptors: length={"value":2,"writable":false,"enumerable":false,"configurable":false};name={"value":"named","writable":false,"enumerable":false,"configurable":false};prototype={"value":{},"writable":false,"enumerable":false,"configurable":false};extra={"value":1,"writable":false,"enumerable":true,"configurable":false}
+function freeze setPrototypeOf: false true
+function seal: true 010 length:2:--- name:"named":--- prototype:{}:w-- extra:1:we-
+function seal keys: length,name,prototype,extra | extra | ["length","name","prototype","extra"]
+function seal sloppy write: undefined undefined undefined undefined
+function seal strict write a: threw TypeError
+function seal strict write g: threw TypeError
+function seal strict write onlyGet: threw TypeError
+function seal strict write 0: threw TypeError
+function seal strict write sym: threw TypeError
+function seal sloppy add: undefined false
+function seal strict add: threw TypeError
+function seal strict add index: undefined
+function seal sloppy delete: true true true 010 length:2:--- name:"named":--- prototype:{}:w-- extra:1:we-
+function seal strict delete: true
+function seal define: false false false false 010 length:2:--- name:"named":--- prototype:{}:w-- extra:1:we-
+function seal define accessor: false false 010 length:2:--- name:"named":--- prototype:{}:w-- extra:1:we-
+function seal twice: 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function seal descriptors: length={"value":2,"writable":false,"enumerable":false,"configurable":false};name={"value":"named","writable":false,"enumerable":false,"configurable":false};prototype={"value":{},"writable":true,"enumerable":false,"configurable":false};extra={"value":1,"writable":true,"enumerable":true,"configurable":false}
+function seal setPrototypeOf: false true
+function preventExtensions: true 000 length:2:--c name:"named":--c prototype:{}:w-- extra:1:wec
+function preventExtensions keys: length,name,prototype,extra | extra | ["length","name","prototype","extra"]
+function preventExtensions sloppy write: undefined undefined undefined undefined
+function preventExtensions strict write a: threw TypeError
+function preventExtensions strict write g: threw TypeError
+function preventExtensions strict write onlyGet: threw TypeError
+function preventExtensions strict write 0: threw TypeError
+function preventExtensions strict write sym: threw TypeError
+function preventExtensions sloppy add: undefined false
+function preventExtensions strict add: threw TypeError
+function preventExtensions strict add index: undefined
+function preventExtensions sloppy delete: true true true 000 length:2:--c name:"named":--c prototype:{}:w-- extra:1:wec
+function preventExtensions strict delete: true
+function preventExtensions define: false false false false 000 length:2:--c name:"named":--c prototype:{}:w-- extra:1:wec
+function preventExtensions define accessor: false false 000 length:2:--c name:"named":--c prototype:{}:w-- extra:1:wec
+function preventExtensions twice: 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function preventExtensions descriptors: length={"value":2,"writable":false,"enumerable":false,"configurable":true};name={"value":"named","writable":false,"enumerable":false,"configurable":true};prototype={"value":{},"writable":true,"enumerable":false,"configurable":false};extra={"value":1,"writable":true,"enumerable":true,"configurable":true}
+function preventExtensions setPrototypeOf: false true
+arrow freeze: true 011 length:1:--- name:"f":--- p:2:-e-
+arrow freeze keys: length,name,p | p | ["length","name","p"]
+arrow freeze sloppy write: undefined undefined undefined undefined
+arrow freeze strict write a: threw TypeError
+arrow freeze strict write g: threw TypeError
+arrow freeze strict write onlyGet: threw TypeError
+arrow freeze strict write 0: threw TypeError
+arrow freeze strict write sym: threw TypeError
+arrow freeze sloppy add: undefined false
+arrow freeze strict add: threw TypeError
+arrow freeze strict add index: undefined
+arrow freeze sloppy delete: true true true 011 length:1:--- name:"f":--- p:2:-e-
+arrow freeze strict delete: true
+arrow freeze define: false false false false 011 length:1:--- name:"f":--- p:2:-e-
+arrow freeze define accessor: false false 011 length:1:--- name:"f":--- p:2:-e-
+arrow freeze twice: 011 length:1:--- name:"f":--- p:2:-e-
+arrow freeze descriptors: length={"value":1,"writable":false,"enumerable":false,"configurable":false};name={"value":"f","writable":false,"enumerable":false,"configurable":false};p={"value":2,"writable":false,"enumerable":true,"configurable":false}
+arrow freeze setPrototypeOf: false true
+arrow seal: true 010 length:1:--- name:"f":--- p:2:we-
+arrow seal keys: length,name,p | p | ["length","name","p"]
+arrow seal sloppy write: undefined undefined undefined undefined
+arrow seal strict write a: threw TypeError
+arrow seal strict write g: threw TypeError
+arrow seal strict write onlyGet: threw TypeError
+arrow seal strict write 0: threw TypeError
+arrow seal strict write sym: threw TypeError
+arrow seal sloppy add: undefined false
+arrow seal strict add: threw TypeError
+arrow seal strict add index: undefined
+arrow seal sloppy delete: true true true 010 length:1:--- name:"f":--- p:2:we-
+arrow seal strict delete: true
+arrow seal define: false false false false 010 length:1:--- name:"f":--- p:2:we-
+arrow seal define accessor: false false 010 length:1:--- name:"f":--- p:2:we-
+arrow seal twice: 011 length:1:--- name:"f":--- p:2:-e-
+arrow seal descriptors: length={"value":1,"writable":false,"enumerable":false,"configurable":false};name={"value":"f","writable":false,"enumerable":false,"configurable":false};p={"value":2,"writable":true,"enumerable":true,"configurable":false}
+arrow seal setPrototypeOf: false true
+arrow preventExtensions: true 000 length:1:--c name:"f":--c p:2:wec
+arrow preventExtensions keys: length,name,p | p | ["length","name","p"]
+arrow preventExtensions sloppy write: undefined undefined undefined undefined
+arrow preventExtensions strict write a: threw TypeError
+arrow preventExtensions strict write g: threw TypeError
+arrow preventExtensions strict write onlyGet: threw TypeError
+arrow preventExtensions strict write 0: threw TypeError
+arrow preventExtensions strict write sym: threw TypeError
+arrow preventExtensions sloppy add: undefined false
+arrow preventExtensions strict add: threw TypeError
+arrow preventExtensions strict add index: undefined
+arrow preventExtensions sloppy delete: true true true 000 length:1:--c name:"f":--c p:2:wec
+arrow preventExtensions strict delete: true
+arrow preventExtensions define: false false false false 000 length:1:--c name:"f":--c p:2:wec
+arrow preventExtensions define accessor: false false 000 length:1:--c name:"f":--c p:2:wec
+arrow preventExtensions twice: 011 length:1:--- name:"f":--- p:2:-e-
+arrow preventExtensions descriptors: length={"value":1,"writable":false,"enumerable":false,"configurable":true};name={"value":"f","writable":false,"enumerable":false,"configurable":true};p={"value":2,"writable":true,"enumerable":true,"configurable":true}
+arrow preventExtensions setPrototypeOf: false true
+class freeze: true 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class freeze keys: length,name,prototype,s |  | ["length","name","prototype","s"]
+class freeze sloppy write: undefined undefined undefined undefined
+class freeze strict write a: threw TypeError
+class freeze strict write g: threw TypeError
+class freeze strict write onlyGet: threw TypeError
+class freeze strict write 0: threw TypeError
+class freeze strict write sym: threw TypeError
+class freeze sloppy add: undefined false
+class freeze strict add: threw TypeError
+class freeze strict add index: undefined
+class freeze sloppy delete: true true true 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class freeze strict delete: true
+class freeze define: false false false false 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class freeze define accessor: false false 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class freeze twice: 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class freeze descriptors: length={"value":0,"writable":false,"enumerable":false,"configurable":false};name={"value":"C","writable":false,"enumerable":false,"configurable":false};prototype={"value":{},"writable":false,"enumerable":false,"configurable":false};s={"writable":false,"enumerable":false,"configurable":false}
+class freeze setPrototypeOf: false true
+class seal: true 010 length:0:--- name:"C":--- prototype:{}:--- s:function:w--
+class seal keys: length,name,prototype,s |  | ["length","name","prototype","s"]
+class seal sloppy write: undefined undefined undefined undefined
+class seal strict write a: threw TypeError
+class seal strict write g: threw TypeError
+class seal strict write onlyGet: threw TypeError
+class seal strict write 0: threw TypeError
+class seal strict write sym: threw TypeError
+class seal sloppy add: undefined false
+class seal strict add: threw TypeError
+class seal strict add index: undefined
+class seal sloppy delete: true true true 010 length:0:--- name:"C":--- prototype:{}:--- s:function:w--
+class seal strict delete: true
+class seal define: false false false false 010 length:0:--- name:"C":--- prototype:{}:--- s:function:w--
+class seal define accessor: false false 010 length:0:--- name:"C":--- prototype:{}:--- s:function:w--
+class seal twice: 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class seal descriptors: length={"value":0,"writable":false,"enumerable":false,"configurable":false};name={"value":"C","writable":false,"enumerable":false,"configurable":false};prototype={"value":{},"writable":false,"enumerable":false,"configurable":false};s={"writable":true,"enumerable":false,"configurable":false}
+class seal setPrototypeOf: false true
+class preventExtensions: true 000 length:0:--c name:"C":--c prototype:{}:--- s:function:w-c
+class preventExtensions keys: length,name,prototype,s |  | ["length","name","prototype","s"]
+class preventExtensions sloppy write: undefined undefined undefined undefined
+class preventExtensions strict write a: threw TypeError
+class preventExtensions strict write g: threw TypeError
+class preventExtensions strict write onlyGet: threw TypeError
+class preventExtensions strict write 0: threw TypeError
+class preventExtensions strict write sym: threw TypeError
+class preventExtensions sloppy add: undefined false
+class preventExtensions strict add: threw TypeError
+class preventExtensions strict add index: undefined
+class preventExtensions sloppy delete: true true true 000 length:0:--c name:"C":--c prototype:{}:--- s:function:w-c
+class preventExtensions strict delete: true
+class preventExtensions define: false false false false 000 length:0:--c name:"C":--c prototype:{}:--- s:function:w-c
+class preventExtensions define accessor: false false 000 length:0:--c name:"C":--c prototype:{}:--- s:function:w-c
+class preventExtensions twice: 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class preventExtensions descriptors: length={"value":0,"writable":false,"enumerable":false,"configurable":true};name={"value":"C","writable":false,"enumerable":false,"configurable":true};prototype={"value":{},"writable":false,"enumerable":false,"configurable":false};s={"writable":true,"enumerable":false,"configurable":true}
+class preventExtensions setPrototypeOf: false true
+instance freeze: true 011 q:2:-e-
+instance freeze keys: q | q | ["q"]
+instance freeze sloppy write: undefined undefined undefined undefined
+instance freeze strict write a: threw TypeError
+instance freeze strict write g: threw TypeError
+instance freeze strict write onlyGet: threw TypeError
+instance freeze strict write 0: threw TypeError
+instance freeze strict write sym: threw TypeError
+instance freeze sloppy add: undefined false
+instance freeze strict add: threw TypeError
+instance freeze strict add index: undefined
+instance freeze sloppy delete: true true true 011 q:2:-e-
+instance freeze strict delete: true
+instance freeze define: false false false false 011 q:2:-e-
+instance freeze define accessor: false false 011 q:2:-e-
+instance freeze twice: 011 q:2:-e-
+instance freeze descriptors: q={"value":2,"writable":false,"enumerable":true,"configurable":false}
+instance freeze setPrototypeOf: false true
+instance seal: true 010 q:2:we-
+instance seal keys: q | q | ["q"]
+instance seal sloppy write: undefined undefined undefined undefined
+instance seal strict write a: threw TypeError
+instance seal strict write g: threw TypeError
+instance seal strict write onlyGet: threw TypeError
+instance seal strict write 0: threw TypeError
+instance seal strict write sym: threw TypeError
+instance seal sloppy add: undefined false
+instance seal strict add: threw TypeError
+instance seal strict add index: undefined
+instance seal sloppy delete: true true true 010 q:2:we-
+instance seal strict delete: true
+instance seal define: false false false false 010 q:2:we-
+instance seal define accessor: false false 010 q:2:we-
+instance seal twice: 011 q:2:-e-
+instance seal descriptors: q={"value":2,"writable":true,"enumerable":true,"configurable":false}
+instance seal setPrototypeOf: false true
+instance preventExtensions: true 000 q:2:wec
+instance preventExtensions keys: q | q | ["q"]
+instance preventExtensions sloppy write: undefined undefined undefined undefined
+instance preventExtensions strict write a: threw TypeError
+instance preventExtensions strict write g: threw TypeError
+instance preventExtensions strict write onlyGet: threw TypeError
+instance preventExtensions strict write 0: threw TypeError
+instance preventExtensions strict write sym: threw TypeError
+instance preventExtensions sloppy add: undefined false
+instance preventExtensions strict add: threw TypeError
+instance preventExtensions strict add index: undefined
+instance preventExtensions sloppy delete: true true true 000 q:2:wec
+instance preventExtensions strict delete: true
+instance preventExtensions define: false false false false 000 q:2:wec
+instance preventExtensions define accessor: false false 000 q:2:wec
+instance preventExtensions twice: 011 q:2:-e-
+instance preventExtensions descriptors: q={"value":2,"writable":true,"enumerable":true,"configurable":true}
+instance preventExtensions setPrototypeOf: false true
+nullProto freeze: true 011 a:1:-e- b:2:-e-
+nullProto freeze keys: a,b | a,b | ["a","b"]
+nullProto freeze sloppy write: 1 undefined undefined undefined
+nullProto freeze strict write a: threw TypeError
+nullProto freeze strict write g: threw TypeError
+nullProto freeze strict write onlyGet: threw TypeError
+nullProto freeze strict write 0: threw TypeError
+nullProto freeze strict write sym: threw TypeError
+nullProto freeze sloppy add: undefined false
+nullProto freeze strict add: threw TypeError
+nullProto freeze strict add index: undefined
+nullProto freeze sloppy delete: false true true 011 a:1:-e- b:2:-e-
+nullProto freeze strict delete: threw TypeError
+nullProto freeze define: false false true false 011 a:1:-e- b:2:-e-
+nullProto freeze define accessor: false false 011 a:1:-e- b:2:-e-
+nullProto freeze twice: 011 a:1:-e- b:2:-e-
+nullProto freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};b={"value":2,"writable":false,"enumerable":true,"configurable":false}
+nullProto freeze setPrototypeOf: false true
+nullProto seal: true 010 a:1:we- b:2:we-
+nullProto seal keys: a,b | a,b | ["a","b"]
+nullProto seal sloppy write: 42 undefined undefined undefined
+nullProto seal strict write a: 42
+nullProto seal strict write g: threw TypeError
+nullProto seal strict write onlyGet: threw TypeError
+nullProto seal strict write 0: threw TypeError
+nullProto seal strict write sym: threw TypeError
+nullProto seal sloppy add: undefined false
+nullProto seal strict add: threw TypeError
+nullProto seal strict add index: undefined
+nullProto seal sloppy delete: false true true 010 a:1:we- b:2:we-
+nullProto seal strict delete: threw TypeError
+nullProto seal define: true false true false 010 a:5:-e- b:2:we-
+nullProto seal define accessor: false false 010 a:1:we- b:2:we-
+nullProto seal twice: 011 a:1:-e- b:2:-e-
+nullProto seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};b={"value":2,"writable":true,"enumerable":true,"configurable":false}
+nullProto seal setPrototypeOf: false true
+nullProto preventExtensions: true 000 a:1:wec b:2:wec
+nullProto preventExtensions keys: a,b | a,b | ["a","b"]
+nullProto preventExtensions sloppy write: 42 undefined undefined undefined
+nullProto preventExtensions strict write a: 42
+nullProto preventExtensions strict write g: threw TypeError
+nullProto preventExtensions strict write onlyGet: threw TypeError
+nullProto preventExtensions strict write 0: threw TypeError
+nullProto preventExtensions strict write sym: threw TypeError
+nullProto preventExtensions sloppy add: undefined false
+nullProto preventExtensions strict add: threw TypeError
+nullProto preventExtensions strict add index: undefined
+nullProto preventExtensions sloppy delete: true true true 000 b:2:wec
+nullProto preventExtensions strict delete: true
+nullProto preventExtensions define: true true true false 000 a:5:--c b:2:wec
+nullProto preventExtensions define accessor: true false 000 a:accessor:.ec b:2:wec
+nullProto preventExtensions twice: 011 a:1:-e- b:2:-e-
+nullProto preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};b={"value":2,"writable":true,"enumerable":true,"configurable":true}
+nullProto preventExtensions setPrototypeOf: false true
+empty freeze: true 011 
+empty freeze keys:  |  | []
+empty freeze sloppy write: undefined undefined undefined undefined
+empty freeze strict write a: threw TypeError
+empty freeze strict write g: threw TypeError
+empty freeze strict write onlyGet: threw TypeError
+empty freeze strict write 0: threw TypeError
+empty freeze strict write sym: threw TypeError
+empty freeze sloppy add: undefined false
+empty freeze strict add: threw TypeError
+empty freeze strict add index: undefined
+empty freeze sloppy delete: true true true 011 
+empty freeze strict delete: true
+empty freeze define: false false false false 011 
+empty freeze define accessor: false false 011 
+empty freeze twice: 011 
+empty freeze descriptors: 
+empty freeze setPrototypeOf: false true
+empty seal: true 011 
+empty seal keys:  |  | []
+empty seal sloppy write: undefined undefined undefined undefined
+empty seal strict write a: threw TypeError
+empty seal strict write g: threw TypeError
+empty seal strict write onlyGet: threw TypeError
+empty seal strict write 0: threw TypeError
+empty seal strict write sym: threw TypeError
+empty seal sloppy add: undefined false
+empty seal strict add: threw TypeError
+empty seal strict add index: undefined
+empty seal sloppy delete: true true true 011 
+empty seal strict delete: true
+empty seal define: false false false false 011 
+empty seal define accessor: false false 011 
+empty seal twice: 011 
+empty seal descriptors: 
+empty seal setPrototypeOf: false true
+empty preventExtensions: true 011 
+empty preventExtensions keys:  |  | []
+empty preventExtensions sloppy write: undefined undefined undefined undefined
+empty preventExtensions strict write a: threw TypeError
+empty preventExtensions strict write g: threw TypeError
+empty preventExtensions strict write onlyGet: threw TypeError
+empty preventExtensions strict write 0: threw TypeError
+empty preventExtensions strict write sym: threw TypeError
+empty preventExtensions sloppy add: undefined false
+empty preventExtensions strict add: threw TypeError
+empty preventExtensions strict add index: undefined
+empty preventExtensions sloppy delete: true true true 011 
+empty preventExtensions strict delete: true
+empty preventExtensions define: false false false false 011 
+empty preventExtensions define accessor: false false 011 
+empty preventExtensions twice: 011 
+empty preventExtensions descriptors: 
+empty preventExtensions setPrototypeOf: false true
+big freeze: true 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big freeze keys: p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | ["p0","p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11","p12","p13","p14","p15","p16","p17","p18","p19","p20","p21","p22","p23","p24","p25","p26","p27","p28","p29","p30","p31","p32","p33","p34","p35","p36","p37","p38","p39"]
+big freeze sloppy write: undefined undefined undefined undefined
+big freeze strict write a: threw TypeError
+big freeze strict write g: threw TypeError
+big freeze strict write onlyGet: threw TypeError
+big freeze strict write 0: threw TypeError
+big freeze strict write sym: threw TypeError
+big freeze sloppy add: undefined false
+big freeze strict add: threw TypeError
+big freeze strict add index: undefined
+big freeze sloppy delete: true true true 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big freeze strict delete: true
+big freeze define: false false false false 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big freeze define accessor: false false 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big freeze twice: 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big freeze descriptors: p0={"value":0,"writable":false,"enumerable":true,"configurable":false};p1={"value":1,"writable":false,"enumerable":true,"configurable":false};p2={"value":2,"writable":false,"enumerable":true,"configurable":false};p3={"value":3,"writable":false,"enumerable":true,"configurable":false};p4={"value":4,"writable":false,"enumerable":true,"configurable":false};p5={"value":5,"writable":false,"enumerable":true,"configurable":false};p6={"value":6,"writable":false,"enumerable":true,"configurable":false};p7={"value":7,"writable":false,"enumerable":true,"configurable":false};p8={"value":8,"writable":false,"enumerable":true,"configurable":false};p9={"value":9,"writable":false,"enumerable":true,"configurable":false};p10={"value":10,"writable":false,"enumerable":true,"configurable":false};p11={"value":11,"writable":false,"enumerable":true,"configurable":false};p12={"value":12,"writable":false,"enumerable":true,"configurable":false};p13={"value":13,"writable":false,"enumerable":true,"configurable":false};p14={"value":14,"writable":false,"enumerable":true,"configurable":false};p15={"value":15,"writable":false,"enumerable":true,"configurable":false};p16={"value":16,"writable":false,"enumerable":true,"configurable":false};p17={"value":17,"writable":false,"enumerable":true,"configurable":false};p18={"value":18,"writable":false,"enumerable":true,"configurable":false};p19={"value":19,"writable":false,"enumerable":true,"configurable":false};p20={"value":20,"writable":false,"enumerable":true,"configurable":false};p21={"value":21,"writable":false,"enumerable":true,"configurable":false};p22={"value":22,"writable":false,"enumerable":true,"configurable":false};p23={"value":23,"writable":false,"enumerable":true,"configurable":false};p24={"value":24,"writable":false,"enumerable":true,"configurable":false};p25={"value":25,"writable":false,"enumerable":true,"configurable":false};p26={"value":26,"writable":false,"enumerable":true,"configurable":false};p27={"value":27,"writable":false,"enumerable":true,"configurable":false};p28={"value":28,"writable":false,"enumerable":true,"configurable":false};p29={"value":29,"writable":false,"enumerable":true,"configurable":false};p30={"value":30,"writable":false,"enumerable":true,"configurable":false};p31={"value":31,"writable":false,"enumerable":true,"configurable":false};p32={"value":32,"writable":false,"enumerable":true,"configurable":false};p33={"value":33,"writable":false,"enumerable":true,"configurable":false};p34={"value":34,"writable":false,"enumerable":true,"configurable":false};p35={"value":35,"writable":false,"enumerable":true,"configurable":false};p36={"value":36,"writable":false,"enumerable":true,"configurable":false};p37={"value":37,"writable":false,"enumerable":true,"configurable":false};p38={"value":38,"writable":false,"enumerable":true,"configurable":false};p39={"value":39,"writable":false,"enumerable":true,"configurable":false}
+big freeze setPrototypeOf: false true
+big seal: true 010 p0:0:we- p1:1:we- p2:2:we- p3:3:we- p4:4:we- p5:5:we- p6:6:we- p7:7:we- p8:8:we- p9:9:we- p10:10:we- p11:11:we- p12:12:we- p13:13:we- p14:14:we- p15:15:we- p16:16:we- p17:17:we- p18:18:we- p19:19:we- p20:20:we- p21:21:we- p22:22:we- p23:23:we- p24:24:we- p25:25:we- p26:26:we- p27:27:we- p28:28:we- p29:29:we- p30:30:we- p31:31:we- p32:32:we- p33:33:we- p34:34:we- p35:35:we- p36:36:we- p37:37:we- p38:38:we- p39:39:we-
+big seal keys: p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | ["p0","p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11","p12","p13","p14","p15","p16","p17","p18","p19","p20","p21","p22","p23","p24","p25","p26","p27","p28","p29","p30","p31","p32","p33","p34","p35","p36","p37","p38","p39"]
+big seal sloppy write: undefined undefined undefined undefined
+big seal strict write a: threw TypeError
+big seal strict write g: threw TypeError
+big seal strict write onlyGet: threw TypeError
+big seal strict write 0: threw TypeError
+big seal strict write sym: threw TypeError
+big seal sloppy add: undefined false
+big seal strict add: threw TypeError
+big seal strict add index: undefined
+big seal sloppy delete: true true true 010 p0:0:we- p1:1:we- p2:2:we- p3:3:we- p4:4:we- p5:5:we- p6:6:we- p7:7:we- p8:8:we- p9:9:we- p10:10:we- p11:11:we- p12:12:we- p13:13:we- p14:14:we- p15:15:we- p16:16:we- p17:17:we- p18:18:we- p19:19:we- p20:20:we- p21:21:we- p22:22:we- p23:23:we- p24:24:we- p25:25:we- p26:26:we- p27:27:we- p28:28:we- p29:29:we- p30:30:we- p31:31:we- p32:32:we- p33:33:we- p34:34:we- p35:35:we- p36:36:we- p37:37:we- p38:38:we- p39:39:we-
+big seal strict delete: true
+big seal define: false false false false 010 p0:0:we- p1:1:we- p2:2:we- p3:3:we- p4:4:we- p5:5:we- p6:6:we- p7:7:we- p8:8:we- p9:9:we- p10:10:we- p11:11:we- p12:12:we- p13:13:we- p14:14:we- p15:15:we- p16:16:we- p17:17:we- p18:18:we- p19:19:we- p20:20:we- p21:21:we- p22:22:we- p23:23:we- p24:24:we- p25:25:we- p26:26:we- p27:27:we- p28:28:we- p29:29:we- p30:30:we- p31:31:we- p32:32:we- p33:33:we- p34:34:we- p35:35:we- p36:36:we- p37:37:we- p38:38:we- p39:39:we-
+big seal define accessor: false false 010 p0:0:we- p1:1:we- p2:2:we- p3:3:we- p4:4:we- p5:5:we- p6:6:we- p7:7:we- p8:8:we- p9:9:we- p10:10:we- p11:11:we- p12:12:we- p13:13:we- p14:14:we- p15:15:we- p16:16:we- p17:17:we- p18:18:we- p19:19:we- p20:20:we- p21:21:we- p22:22:we- p23:23:we- p24:24:we- p25:25:we- p26:26:we- p27:27:we- p28:28:we- p29:29:we- p30:30:we- p31:31:we- p32:32:we- p33:33:we- p34:34:we- p35:35:we- p36:36:we- p37:37:we- p38:38:we- p39:39:we-
+big seal twice: 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big seal descriptors: p0={"value":0,"writable":true,"enumerable":true,"configurable":false};p1={"value":1,"writable":true,"enumerable":true,"configurable":false};p2={"value":2,"writable":true,"enumerable":true,"configurable":false};p3={"value":3,"writable":true,"enumerable":true,"configurable":false};p4={"value":4,"writable":true,"enumerable":true,"configurable":false};p5={"value":5,"writable":true,"enumerable":true,"configurable":false};p6={"value":6,"writable":true,"enumerable":true,"configurable":false};p7={"value":7,"writable":true,"enumerable":true,"configurable":false};p8={"value":8,"writable":true,"enumerable":true,"configurable":false};p9={"value":9,"writable":true,"enumerable":true,"configurable":false};p10={"value":10,"writable":true,"enumerable":true,"configurable":false};p11={"value":11,"writable":true,"enumerable":true,"configurable":false};p12={"value":12,"writable":true,"enumerable":true,"configurable":false};p13={"value":13,"writable":true,"enumerable":true,"configurable":false};p14={"value":14,"writable":true,"enumerable":true,"configurable":false};p15={"value":15,"writable":true,"enumerable":true,"configurable":false};p16={"value":16,"writable":true,"enumerable":true,"configurable":false};p17={"value":17,"writable":true,"enumerable":true,"configurable":false};p18={"value":18,"writable":true,"enumerable":true,"configurable":false};p19={"value":19,"writable":true,"enumerable":true,"configurable":false};p20={"value":20,"writable":true,"enumerable":true,"configurable":false};p21={"value":21,"writable":true,"enumerable":true,"configurable":false};p22={"value":22,"writable":true,"enumerable":true,"configurable":false};p23={"value":23,"writable":true,"enumerable":true,"configurable":false};p24={"value":24,"writable":true,"enumerable":true,"configurable":false};p25={"value":25,"writable":true,"enumerable":true,"configurable":false};p26={"value":26,"writable":true,"enumerable":true,"configurable":false};p27={"value":27,"writable":true,"enumerable":true,"configurable":false};p28={"value":28,"writable":true,"enumerable":true,"configurable":false};p29={"value":29,"writable":true,"enumerable":true,"configurable":false};p30={"value":30,"writable":true,"enumerable":true,"configurable":false};p31={"value":31,"writable":true,"enumerable":true,"configurable":false};p32={"value":32,"writable":true,"enumerable":true,"configurable":false};p33={"value":33,"writable":true,"enumerable":true,"configurable":false};p34={"value":34,"writable":true,"enumerable":true,"configurable":false};p35={"value":35,"writable":true,"enumerable":true,"configurable":false};p36={"value":36,"writable":true,"enumerable":true,"configurable":false};p37={"value":37,"writable":true,"enumerable":true,"configurable":false};p38={"value":38,"writable":true,"enumerable":true,"configurable":false};p39={"value":39,"writable":true,"enumerable":true,"configurable":false}
+big seal setPrototypeOf: false true
+big preventExtensions: true 000 p0:0:wec p1:1:wec p2:2:wec p3:3:wec p4:4:wec p5:5:wec p6:6:wec p7:7:wec p8:8:wec p9:9:wec p10:10:wec p11:11:wec p12:12:wec p13:13:wec p14:14:wec p15:15:wec p16:16:wec p17:17:wec p18:18:wec p19:19:wec p20:20:wec p21:21:wec p22:22:wec p23:23:wec p24:24:wec p25:25:wec p26:26:wec p27:27:wec p28:28:wec p29:29:wec p30:30:wec p31:31:wec p32:32:wec p33:33:wec p34:34:wec p35:35:wec p36:36:wec p37:37:wec p38:38:wec p39:39:wec
+big preventExtensions keys: p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24,p25,p26,p27,p28,p29,p30,p31,p32,p33,p34,p35,p36,p37,p38,p39 | ["p0","p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11","p12","p13","p14","p15","p16","p17","p18","p19","p20","p21","p22","p23","p24","p25","p26","p27","p28","p29","p30","p31","p32","p33","p34","p35","p36","p37","p38","p39"]
+big preventExtensions sloppy write: undefined undefined undefined undefined
+big preventExtensions strict write a: threw TypeError
+big preventExtensions strict write g: threw TypeError
+big preventExtensions strict write onlyGet: threw TypeError
+big preventExtensions strict write 0: threw TypeError
+big preventExtensions strict write sym: threw TypeError
+big preventExtensions sloppy add: undefined false
+big preventExtensions strict add: threw TypeError
+big preventExtensions strict add index: undefined
+big preventExtensions sloppy delete: true true true 000 p0:0:wec p1:1:wec p2:2:wec p3:3:wec p4:4:wec p5:5:wec p6:6:wec p7:7:wec p8:8:wec p9:9:wec p10:10:wec p11:11:wec p12:12:wec p13:13:wec p14:14:wec p15:15:wec p16:16:wec p17:17:wec p18:18:wec p19:19:wec p20:20:wec p21:21:wec p22:22:wec p23:23:wec p24:24:wec p25:25:wec p26:26:wec p27:27:wec p28:28:wec p29:29:wec p30:30:wec p31:31:wec p32:32:wec p33:33:wec p34:34:wec p35:35:wec p36:36:wec p37:37:wec p38:38:wec p39:39:wec
+big preventExtensions strict delete: true
+big preventExtensions define: false false false false 000 p0:0:wec p1:1:wec p2:2:wec p3:3:wec p4:4:wec p5:5:wec p6:6:wec p7:7:wec p8:8:wec p9:9:wec p10:10:wec p11:11:wec p12:12:wec p13:13:wec p14:14:wec p15:15:wec p16:16:wec p17:17:wec p18:18:wec p19:19:wec p20:20:wec p21:21:wec p22:22:wec p23:23:wec p24:24:wec p25:25:wec p26:26:wec p27:27:wec p28:28:wec p29:29:wec p30:30:wec p31:31:wec p32:32:wec p33:33:wec p34:34:wec p35:35:wec p36:36:wec p37:37:wec p38:38:wec p39:39:wec
+big preventExtensions define accessor: false false 000 p0:0:wec p1:1:wec p2:2:wec p3:3:wec p4:4:wec p5:5:wec p6:6:wec p7:7:wec p8:8:wec p9:9:wec p10:10:wec p11:11:wec p12:12:wec p13:13:wec p14:14:wec p15:15:wec p16:16:wec p17:17:wec p18:18:wec p19:19:wec p20:20:wec p21:21:wec p22:22:wec p23:23:wec p24:24:wec p25:25:wec p26:26:wec p27:27:wec p28:28:wec p29:29:wec p30:30:wec p31:31:wec p32:32:wec p33:33:wec p34:34:wec p35:35:wec p36:36:wec p37:37:wec p38:38:wec p39:39:wec
+big preventExtensions twice: 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big preventExtensions descriptors: p0={"value":0,"writable":true,"enumerable":true,"configurable":true};p1={"value":1,"writable":true,"enumerable":true,"configurable":true};p2={"value":2,"writable":true,"enumerable":true,"configurable":true};p3={"value":3,"writable":true,"enumerable":true,"configurable":true};p4={"value":4,"writable":true,"enumerable":true,"configurable":true};p5={"value":5,"writable":true,"enumerable":true,"configurable":true};p6={"value":6,"writable":true,"enumerable":true,"configurable":true};p7={"value":7,"writable":true,"enumerable":true,"configurable":true};p8={"value":8,"writable":true,"enumerable":true,"configurable":true};p9={"value":9,"writable":true,"enumerable":true,"configurable":true};p10={"value":10,"writable":true,"enumerable":true,"configurable":true};p11={"value":11,"writable":true,"enumerable":true,"configurable":true};p12={"value":12,"writable":true,"enumerable":true,"configurable":true};p13={"value":13,"writable":true,"enumerable":true,"configurable":true};p14={"value":14,"writable":true,"enumerable":true,"configurable":true};p15={"value":15,"writable":true,"enumerable":true,"configurable":true};p16={"value":16,"writable":true,"enumerable":true,"configurable":true};p17={"value":17,"writable":true,"enumerable":true,"configurable":true};p18={"value":18,"writable":true,"enumerable":true,"configurable":true};p19={"value":19,"writable":true,"enumerable":true,"configurable":true};p20={"value":20,"writable":true,"enumerable":true,"configurable":true};p21={"value":21,"writable":true,"enumerable":true,"configurable":true};p22={"value":22,"writable":true,"enumerable":true,"configurable":true};p23={"value":23,"writable":true,"enumerable":true,"configurable":true};p24={"value":24,"writable":true,"enumerable":true,"configurable":true};p25={"value":25,"writable":true,"enumerable":true,"configurable":true};p26={"value":26,"writable":true,"enumerable":true,"configurable":true};p27={"value":27,"writable":true,"enumerable":true,"configurable":true};p28={"value":28,"writable":true,"enumerable":true,"configurable":true};p29={"value":29,"writable":true,"enumerable":true,"configurable":true};p30={"value":30,"writable":true,"enumerable":true,"configurable":true};p31={"value":31,"writable":true,"enumerable":true,"configurable":true};p32={"value":32,"writable":true,"enumerable":true,"configurable":true};p33={"value":33,"writable":true,"enumerable":true,"configurable":true};p34={"value":34,"writable":true,"enumerable":true,"configurable":true};p35={"value":35,"writable":true,"enumerable":true,"configurable":true};p36={"value":36,"writable":true,"enumerable":true,"configurable":true};p37={"value":37,"writable":true,"enumerable":true,"configurable":true};p38={"value":38,"writable":true,"enumerable":true,"configurable":true};p39={"value":39,"writable":true,"enumerable":true,"configurable":true}
+big preventExtensions setPrototypeOf: false true
+deleted freeze: true 011 a:1:-e- c:3:-e-
+deleted freeze keys: a,c | a,c | ["a","c"]
+deleted freeze sloppy write: 1 undefined undefined undefined
+deleted freeze strict write a: threw TypeError
+deleted freeze strict write g: threw TypeError
+deleted freeze strict write onlyGet: threw TypeError
+deleted freeze strict write 0: threw TypeError
+deleted freeze strict write sym: threw TypeError
+deleted freeze sloppy add: undefined false
+deleted freeze strict add: threw TypeError
+deleted freeze strict add index: undefined
+deleted freeze sloppy delete: false true true 011 a:1:-e- c:3:-e-
+deleted freeze strict delete: threw TypeError
+deleted freeze define: false false true false 011 a:1:-e- c:3:-e-
+deleted freeze define accessor: false false 011 a:1:-e- c:3:-e-
+deleted freeze twice: 011 a:1:-e- c:3:-e-
+deleted freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};c={"value":3,"writable":false,"enumerable":true,"configurable":false}
+deleted freeze setPrototypeOf: false true
+deleted seal: true 010 a:1:we- c:3:we-
+deleted seal keys: a,c | a,c | ["a","c"]
+deleted seal sloppy write: 42 undefined undefined undefined
+deleted seal strict write a: 42
+deleted seal strict write g: threw TypeError
+deleted seal strict write onlyGet: threw TypeError
+deleted seal strict write 0: threw TypeError
+deleted seal strict write sym: threw TypeError
+deleted seal sloppy add: undefined false
+deleted seal strict add: threw TypeError
+deleted seal strict add index: undefined
+deleted seal sloppy delete: false true true 010 a:1:we- c:3:we-
+deleted seal strict delete: threw TypeError
+deleted seal define: true false true false 010 a:5:-e- c:3:we-
+deleted seal define accessor: false false 010 a:1:we- c:3:we-
+deleted seal twice: 011 a:1:-e- c:3:-e-
+deleted seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};c={"value":3,"writable":true,"enumerable":true,"configurable":false}
+deleted seal setPrototypeOf: false true
+deleted preventExtensions: true 000 a:1:wec c:3:wec
+deleted preventExtensions keys: a,c | a,c | ["a","c"]
+deleted preventExtensions sloppy write: 42 undefined undefined undefined
+deleted preventExtensions strict write a: 42
+deleted preventExtensions strict write g: threw TypeError
+deleted preventExtensions strict write onlyGet: threw TypeError
+deleted preventExtensions strict write 0: threw TypeError
+deleted preventExtensions strict write sym: threw TypeError
+deleted preventExtensions sloppy add: undefined false
+deleted preventExtensions strict add: threw TypeError
+deleted preventExtensions strict add index: undefined
+deleted preventExtensions sloppy delete: true true true 000 c:3:wec
+deleted preventExtensions strict delete: true
+deleted preventExtensions define: true true true false 000 a:5:--c c:3:wec
+deleted preventExtensions define accessor: true false 000 a:accessor:.ec c:3:wec
+deleted preventExtensions twice: 011 a:1:-e- c:3:-e-
+deleted preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};c={"value":3,"writable":true,"enumerable":true,"configurable":true}
+deleted preventExtensions setPrototypeOf: false true
+defined freeze: true 011 a:1:-e- b:2:--- h:9:---
+defined freeze keys: a,b,h | a | ["a","b","h"]
+defined freeze sloppy write: 1 undefined undefined undefined
+defined freeze strict write a: threw TypeError
+defined freeze strict write g: threw TypeError
+defined freeze strict write onlyGet: threw TypeError
+defined freeze strict write 0: threw TypeError
+defined freeze strict write sym: threw TypeError
+defined freeze sloppy add: undefined false
+defined freeze strict add: threw TypeError
+defined freeze strict add index: undefined
+defined freeze sloppy delete: false true true 011 a:1:-e- b:2:--- h:9:---
+defined freeze strict delete: threw TypeError
+defined freeze define: false false true false 011 a:1:-e- b:2:--- h:9:---
+defined freeze define accessor: false false 011 a:1:-e- b:2:--- h:9:---
+defined freeze twice: 011 a:1:-e- b:2:--- h:9:---
+defined freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};b={"value":2,"writable":false,"enumerable":false,"configurable":false};h={"value":9,"writable":false,"enumerable":false,"configurable":false}
+defined freeze setPrototypeOf: false true
+defined seal: true 010 a:1:we- b:2:w-- h:9:w--
+defined seal keys: a,b,h | a | ["a","b","h"]
+defined seal sloppy write: 42 undefined undefined undefined
+defined seal strict write a: 42
+defined seal strict write g: threw TypeError
+defined seal strict write onlyGet: threw TypeError
+defined seal strict write 0: threw TypeError
+defined seal strict write sym: threw TypeError
+defined seal sloppy add: undefined false
+defined seal strict add: threw TypeError
+defined seal strict add index: undefined
+defined seal sloppy delete: false true true 010 a:1:we- b:2:w-- h:9:w--
+defined seal strict delete: threw TypeError
+defined seal define: true false true false 010 a:5:-e- b:2:w-- h:9:w--
+defined seal define accessor: false false 010 a:1:we- b:2:w-- h:9:w--
+defined seal twice: 011 a:1:-e- b:2:--- h:9:---
+defined seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};b={"value":2,"writable":true,"enumerable":false,"configurable":false};h={"value":9,"writable":true,"enumerable":false,"configurable":false}
+defined seal setPrototypeOf: false true
+defined preventExtensions: true 000 a:1:wec b:2:w-c h:9:w--
+defined preventExtensions keys: a,b,h | a | ["a","b","h"]
+defined preventExtensions sloppy write: 42 undefined undefined undefined
+defined preventExtensions strict write a: 42
+defined preventExtensions strict write g: threw TypeError
+defined preventExtensions strict write onlyGet: threw TypeError
+defined preventExtensions strict write 0: threw TypeError
+defined preventExtensions strict write sym: threw TypeError
+defined preventExtensions sloppy add: undefined false
+defined preventExtensions strict add: threw TypeError
+defined preventExtensions strict add index: undefined
+defined preventExtensions sloppy delete: true true true 000 b:2:w-c h:9:w--
+defined preventExtensions strict delete: true
+defined preventExtensions define: true true true false 000 a:5:--c b:2:w-c h:9:w--
+defined preventExtensions define accessor: true false 000 a:accessor:.ec b:2:w-c h:9:w--
+defined preventExtensions twice: 011 a:1:-e- b:2:--- h:9:---
+defined preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};b={"value":2,"writable":true,"enumerable":false,"configurable":true};h={"value":9,"writable":true,"enumerable":false,"configurable":false}
+defined preventExtensions setPrototypeOf: false true
+unique freeze: true 011 a:1:-e- b:2:-e-
+unique freeze keys: a,b | a,b | ["a","b"]
+unique freeze sloppy write: 1 undefined undefined undefined
+unique freeze strict write a: threw TypeError
+unique freeze strict write g: threw TypeError
+unique freeze strict write onlyGet: threw TypeError
+unique freeze strict write 0: threw TypeError
+unique freeze strict write sym: threw TypeError
+unique freeze sloppy add: undefined false
+unique freeze strict add: threw TypeError
+unique freeze strict add index: undefined
+unique freeze sloppy delete: false true true 011 a:1:-e- b:2:-e-
+unique freeze strict delete: threw TypeError
+unique freeze define: false false true false 011 a:1:-e- b:2:-e-
+unique freeze define accessor: false false 011 a:1:-e- b:2:-e-
+unique freeze twice: 011 a:1:-e- b:2:-e-
+unique freeze descriptors: a={"value":1,"writable":false,"enumerable":true,"configurable":false};b={"value":2,"writable":false,"enumerable":true,"configurable":false}
+unique freeze setPrototypeOf: false true
+unique seal: true 010 a:1:we- b:2:we-
+unique seal keys: a,b | a,b | ["a","b"]
+unique seal sloppy write: 42 undefined undefined undefined
+unique seal strict write a: 42
+unique seal strict write g: threw TypeError
+unique seal strict write onlyGet: threw TypeError
+unique seal strict write 0: threw TypeError
+unique seal strict write sym: threw TypeError
+unique seal sloppy add: undefined false
+unique seal strict add: threw TypeError
+unique seal strict add index: undefined
+unique seal sloppy delete: false true true 010 a:1:we- b:2:we-
+unique seal strict delete: threw TypeError
+unique seal define: true false true false 010 a:5:-e- b:2:we-
+unique seal define accessor: false false 010 a:1:we- b:2:we-
+unique seal twice: 011 a:1:-e- b:2:-e-
+unique seal descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":false};b={"value":2,"writable":true,"enumerable":true,"configurable":false}
+unique seal setPrototypeOf: false true
+unique preventExtensions: true 000 a:1:wec b:2:wec
+unique preventExtensions keys: a,b | a,b | ["a","b"]
+unique preventExtensions sloppy write: 42 undefined undefined undefined
+unique preventExtensions strict write a: 42
+unique preventExtensions strict write g: threw TypeError
+unique preventExtensions strict write onlyGet: threw TypeError
+unique preventExtensions strict write 0: threw TypeError
+unique preventExtensions strict write sym: threw TypeError
+unique preventExtensions sloppy add: undefined false
+unique preventExtensions strict add: threw TypeError
+unique preventExtensions strict add index: undefined
+unique preventExtensions sloppy delete: true true true 000 b:2:wec
+unique preventExtensions strict delete: true
+unique preventExtensions define: true true true false 000 a:5:--c b:2:wec
+unique preventExtensions define accessor: true false 000 a:accessor:.ec b:2:wec
+unique preventExtensions twice: 011 a:1:-e- b:2:-e-
+unique preventExtensions descriptors: a={"value":1,"writable":true,"enumerable":true,"configurable":true};b={"value":2,"writable":true,"enumerable":true,"configurable":true}
+unique preventExtensions setPrototypeOf: false true
+args freeze: true 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args freeze keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+args freeze sloppy write: undefined undefined 1 undefined
+args freeze strict write a: threw TypeError
+args freeze strict write g: threw TypeError
+args freeze strict write onlyGet: threw TypeError
+args freeze strict write 0: threw TypeError
+args freeze strict write sym: threw TypeError
+args freeze sloppy add: undefined false
+args freeze strict add: threw TypeError
+args freeze strict add index: undefined
+args freeze sloppy delete: true false true 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args freeze strict delete: true
+args freeze define: false false false false 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args freeze define accessor: false false 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args freeze twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args freeze descriptors: 0={"value":1,"writable":false,"enumerable":true,"configurable":false};1={"value":2,"writable":false,"enumerable":true,"configurable":false};length={"value":2,"writable":false,"enumerable":false,"configurable":false};callee={"writable":false,"enumerable":false,"configurable":false};Symbol(Symbol.iterator)={"writable":false,"enumerable":false,"configurable":false}
+args freeze setPrototypeOf: false true
+args seal: true 010 0:1:we- 1:2:we- length:2:w-- callee:function:w-- Symbol(Symbol.iterator):function:w--
+args seal keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+args seal sloppy write: undefined undefined w undefined
+args seal strict write a: threw TypeError
+args seal strict write g: threw TypeError
+args seal strict write onlyGet: threw TypeError
+args seal strict write 0: w
+args seal strict write sym: threw TypeError
+args seal sloppy add: undefined false
+args seal strict add: threw TypeError
+args seal strict add index: undefined
+args seal sloppy delete: true false true 010 0:1:we- 1:2:we- length:2:w-- callee:function:w-- Symbol(Symbol.iterator):function:w--
+args seal strict delete: true
+args seal define: false false false false 010 0:1:we- 1:2:we- length:2:w-- callee:function:w-- Symbol(Symbol.iterator):function:w--
+args seal define accessor: false false 010 0:1:we- 1:2:we- length:2:w-- callee:function:w-- Symbol(Symbol.iterator):function:w--
+args seal twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args seal descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":false};1={"value":2,"writable":true,"enumerable":true,"configurable":false};length={"value":2,"writable":true,"enumerable":false,"configurable":false};callee={"writable":true,"enumerable":false,"configurable":false};Symbol(Symbol.iterator)={"writable":true,"enumerable":false,"configurable":false}
+args seal setPrototypeOf: false true
+args preventExtensions: true 000 0:1:wec 1:2:wec length:2:w-c callee:function:w-c Symbol(Symbol.iterator):function:w-c
+args preventExtensions keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+args preventExtensions sloppy write: undefined undefined w undefined
+args preventExtensions strict write a: threw TypeError
+args preventExtensions strict write g: threw TypeError
+args preventExtensions strict write onlyGet: threw TypeError
+args preventExtensions strict write 0: w
+args preventExtensions strict write sym: threw TypeError
+args preventExtensions sloppy add: undefined false
+args preventExtensions strict add: threw TypeError
+args preventExtensions strict add index: undefined
+args preventExtensions sloppy delete: true true true 000 1:2:wec length:2:w-c callee:function:w-c Symbol(Symbol.iterator):function:w-c
+args preventExtensions strict delete: true
+args preventExtensions define: false false false false 000 0:1:wec 1:2:wec length:2:w-c callee:function:w-c Symbol(Symbol.iterator):function:w-c
+args preventExtensions define accessor: false false 000 0:1:wec 1:2:wec length:2:w-c callee:function:w-c Symbol(Symbol.iterator):function:w-c
+args preventExtensions twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args preventExtensions descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":true};1={"value":2,"writable":true,"enumerable":true,"configurable":true};length={"value":2,"writable":true,"enumerable":false,"configurable":true};callee={"writable":true,"enumerable":false,"configurable":true};Symbol(Symbol.iterator)={"writable":true,"enumerable":false,"configurable":true}
+args preventExtensions setPrototypeOf: false true
+strictArgs freeze: true 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs freeze keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+strictArgs freeze sloppy write: undefined undefined 1 undefined
+strictArgs freeze strict write a: threw TypeError
+strictArgs freeze strict write g: threw TypeError
+strictArgs freeze strict write onlyGet: threw TypeError
+strictArgs freeze strict write 0: threw TypeError
+strictArgs freeze strict write sym: threw TypeError
+strictArgs freeze sloppy add: undefined false
+strictArgs freeze strict add: threw TypeError
+strictArgs freeze strict add index: undefined
+strictArgs freeze sloppy delete: true false true 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs freeze strict delete: true
+strictArgs freeze define: false false false false 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs freeze define accessor: false false 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs freeze twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs freeze descriptors: 0={"value":1,"writable":false,"enumerable":true,"configurable":false};1={"value":2,"writable":false,"enumerable":true,"configurable":false};length={"value":2,"writable":false,"enumerable":false,"configurable":false};callee={"enumerable":false,"configurable":false};Symbol(Symbol.iterator)={"writable":false,"enumerable":false,"configurable":false}
+strictArgs freeze setPrototypeOf: false true
+strictArgs seal: true 010 0:1:we- 1:2:we- length:2:w-- callee:accessor:.-- Symbol(Symbol.iterator):function:w--
+strictArgs seal keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+strictArgs seal sloppy write: undefined undefined w undefined
+strictArgs seal strict write a: threw TypeError
+strictArgs seal strict write g: threw TypeError
+strictArgs seal strict write onlyGet: threw TypeError
+strictArgs seal strict write 0: w
+strictArgs seal strict write sym: threw TypeError
+strictArgs seal sloppy add: undefined false
+strictArgs seal strict add: threw TypeError
+strictArgs seal strict add index: undefined
+strictArgs seal sloppy delete: true false true 010 0:1:we- 1:2:we- length:2:w-- callee:accessor:.-- Symbol(Symbol.iterator):function:w--
+strictArgs seal strict delete: true
+strictArgs seal define: false false false false 010 0:1:we- 1:2:we- length:2:w-- callee:accessor:.-- Symbol(Symbol.iterator):function:w--
+strictArgs seal define accessor: false false 010 0:1:we- 1:2:we- length:2:w-- callee:accessor:.-- Symbol(Symbol.iterator):function:w--
+strictArgs seal twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs seal descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":false};1={"value":2,"writable":true,"enumerable":true,"configurable":false};length={"value":2,"writable":true,"enumerable":false,"configurable":false};callee={"enumerable":false,"configurable":false};Symbol(Symbol.iterator)={"writable":true,"enumerable":false,"configurable":false}
+strictArgs seal setPrototypeOf: false true
+strictArgs preventExtensions: true 000 0:1:wec 1:2:wec length:2:w-c callee:accessor:.-- Symbol(Symbol.iterator):function:w-c
+strictArgs preventExtensions keys: 0,1,length,callee,Symbol(Symbol.iterator) | 0,1 | ["0","1","length","callee"]
+strictArgs preventExtensions sloppy write: undefined undefined w undefined
+strictArgs preventExtensions strict write a: threw TypeError
+strictArgs preventExtensions strict write g: threw TypeError
+strictArgs preventExtensions strict write onlyGet: threw TypeError
+strictArgs preventExtensions strict write 0: w
+strictArgs preventExtensions strict write sym: threw TypeError
+strictArgs preventExtensions sloppy add: undefined false
+strictArgs preventExtensions strict add: threw TypeError
+strictArgs preventExtensions strict add index: undefined
+strictArgs preventExtensions sloppy delete: true true true 000 1:2:wec length:2:w-c callee:accessor:.-- Symbol(Symbol.iterator):function:w-c
+strictArgs preventExtensions strict delete: true
+strictArgs preventExtensions define: false false false false 000 0:1:wec 1:2:wec length:2:w-c callee:accessor:.-- Symbol(Symbol.iterator):function:w-c
+strictArgs preventExtensions define accessor: false false 000 0:1:wec 1:2:wec length:2:w-c callee:accessor:.-- Symbol(Symbol.iterator):function:w-c
+strictArgs preventExtensions twice: 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs preventExtensions descriptors: 0={"value":1,"writable":true,"enumerable":true,"configurable":true};1={"value":2,"writable":true,"enumerable":true,"configurable":true};length={"value":2,"writable":true,"enumerable":false,"configurable":true};callee={"enumerable":false,"configurable":false};Symbol(Symbol.iterator)={"writable":true,"enumerable":false,"configurable":true}
+strictArgs preventExtensions setPrototypeOf: false true
+string freeze: true 011 0:"a":-e- 1:"b":-e- length:2:---
+string freeze keys: 0,1,length | 0,1 | ["0","1","length"]
+string freeze sloppy write: undefined undefined a undefined
+string freeze strict write a: threw TypeError
+string freeze strict write g: threw TypeError
+string freeze strict write onlyGet: threw TypeError
+string freeze strict write 0: threw TypeError
+string freeze strict write sym: threw TypeError
+string freeze sloppy add: undefined false
+string freeze strict add: threw TypeError
+string freeze strict add index: undefined
+string freeze sloppy delete: true false true 011 0:"a":-e- 1:"b":-e- length:2:---
+string freeze strict delete: true
+string freeze define: false false false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string freeze define accessor: false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string freeze twice: 011 0:"a":-e- 1:"b":-e- length:2:---
+string freeze descriptors: 0={"value":"a","writable":false,"enumerable":true,"configurable":false};1={"value":"b","writable":false,"enumerable":true,"configurable":false};length={"value":2,"writable":false,"enumerable":false,"configurable":false}
+string freeze setPrototypeOf: false true
+string seal: true 011 0:"a":-e- 1:"b":-e- length:2:---
+string seal keys: 0,1,length | 0,1 | ["0","1","length"]
+string seal sloppy write: undefined undefined a undefined
+string seal strict write a: threw TypeError
+string seal strict write g: threw TypeError
+string seal strict write onlyGet: threw TypeError
+string seal strict write 0: threw TypeError
+string seal strict write sym: threw TypeError
+string seal sloppy add: undefined false
+string seal strict add: threw TypeError
+string seal strict add index: undefined
+string seal sloppy delete: true false true 011 0:"a":-e- 1:"b":-e- length:2:---
+string seal strict delete: true
+string seal define: false false false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string seal define accessor: false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string seal twice: 011 0:"a":-e- 1:"b":-e- length:2:---
+string seal descriptors: 0={"value":"a","writable":false,"enumerable":true,"configurable":false};1={"value":"b","writable":false,"enumerable":true,"configurable":false};length={"value":2,"writable":false,"enumerable":false,"configurable":false}
+string seal setPrototypeOf: false true
+string preventExtensions: true 011 0:"a":-e- 1:"b":-e- length:2:---
+string preventExtensions keys: 0,1,length | 0,1 | ["0","1","length"]
+string preventExtensions sloppy write: undefined undefined a undefined
+string preventExtensions strict write a: threw TypeError
+string preventExtensions strict write g: threw TypeError
+string preventExtensions strict write onlyGet: threw TypeError
+string preventExtensions strict write 0: threw TypeError
+string preventExtensions strict write sym: threw TypeError
+string preventExtensions sloppy add: undefined false
+string preventExtensions strict add: threw TypeError
+string preventExtensions strict add index: undefined
+string preventExtensions sloppy delete: true false true 011 0:"a":-e- 1:"b":-e- length:2:---
+string preventExtensions strict delete: true
+string preventExtensions define: false false false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string preventExtensions define accessor: false false 011 0:"a":-e- 1:"b":-e- length:2:---
+string preventExtensions twice: 011 0:"a":-e- 1:"b":-e- length:2:---
+string preventExtensions descriptors: 0={"value":"a","writable":false,"enumerable":true,"configurable":false};1={"value":"b","writable":false,"enumerable":true,"configurable":false};length={"value":2,"writable":false,"enumerable":false,"configurable":false}
+string preventExtensions setPrototypeOf: false true
+date freeze: true 011 x:1:-e-
+date freeze keys: x | x | ["x"]
+date freeze sloppy write: undefined undefined undefined undefined
+date freeze strict write a: threw TypeError
+date freeze strict write g: threw TypeError
+date freeze strict write onlyGet: threw TypeError
+date freeze strict write 0: threw TypeError
+date freeze strict write sym: threw TypeError
+date freeze sloppy add: undefined false
+date freeze strict add: threw TypeError
+date freeze strict add index: undefined
+date freeze sloppy delete: true true true 011 x:1:-e-
+date freeze strict delete: true
+date freeze define: false false false false 011 x:1:-e-
+date freeze define accessor: false false 011 x:1:-e-
+date freeze twice: 011 x:1:-e-
+date freeze descriptors: x={"value":1,"writable":false,"enumerable":true,"configurable":false}
+date freeze setPrototypeOf: false true
+date seal: true 010 x:1:we-
+date seal keys: x | x | ["x"]
+date seal sloppy write: undefined undefined undefined undefined
+date seal strict write a: threw TypeError
+date seal strict write g: threw TypeError
+date seal strict write onlyGet: threw TypeError
+date seal strict write 0: threw TypeError
+date seal strict write sym: threw TypeError
+date seal sloppy add: undefined false
+date seal strict add: threw TypeError
+date seal strict add index: undefined
+date seal sloppy delete: true true true 010 x:1:we-
+date seal strict delete: true
+date seal define: false false false false 010 x:1:we-
+date seal define accessor: false false 010 x:1:we-
+date seal twice: 011 x:1:-e-
+date seal descriptors: x={"value":1,"writable":true,"enumerable":true,"configurable":false}
+date seal setPrototypeOf: false true
+date preventExtensions: true 000 x:1:wec
+date preventExtensions keys: x | x | ["x"]
+date preventExtensions sloppy write: undefined undefined undefined undefined
+date preventExtensions strict write a: threw TypeError
+date preventExtensions strict write g: threw TypeError
+date preventExtensions strict write onlyGet: threw TypeError
+date preventExtensions strict write 0: threw TypeError
+date preventExtensions strict write sym: threw TypeError
+date preventExtensions sloppy add: undefined false
+date preventExtensions strict add: threw TypeError
+date preventExtensions strict add index: undefined
+date preventExtensions sloppy delete: true true true 000 x:1:wec
+date preventExtensions strict delete: true
+date preventExtensions define: false false false false 000 x:1:wec
+date preventExtensions define accessor: false false 000 x:1:wec
+date preventExtensions twice: 011 x:1:-e-
+date preventExtensions descriptors: x={"value":1,"writable":true,"enumerable":true,"configurable":true}
+date preventExtensions setPrototypeOf: false true
+map freeze: true 011 x:1:-e-
+map freeze keys: x | x | ["x"]
+map freeze sloppy write: undefined undefined undefined undefined
+map freeze strict write a: threw TypeError
+map freeze strict write g: threw TypeError
+map freeze strict write onlyGet: threw TypeError
+map freeze strict write 0: threw TypeError
+map freeze strict write sym: threw TypeError
+map freeze sloppy add: undefined false
+map freeze strict add: threw TypeError
+map freeze strict add index: undefined
+map freeze sloppy delete: true true true 011 x:1:-e-
+map freeze strict delete: true
+map freeze define: false false false false 011 x:1:-e-
+map freeze define accessor: false false 011 x:1:-e-
+map freeze twice: 011 x:1:-e-
+map freeze descriptors: x={"value":1,"writable":false,"enumerable":true,"configurable":false}
+map freeze setPrototypeOf: false true
+map seal: true 010 x:1:we-
+map seal keys: x | x | ["x"]
+map seal sloppy write: undefined undefined undefined undefined
+map seal strict write a: threw TypeError
+map seal strict write g: threw TypeError
+map seal strict write onlyGet: threw TypeError
+map seal strict write 0: threw TypeError
+map seal strict write sym: threw TypeError
+map seal sloppy add: undefined false
+map seal strict add: threw TypeError
+map seal strict add index: undefined
+map seal sloppy delete: true true true 010 x:1:we-
+map seal strict delete: true
+map seal define: false false false false 010 x:1:we-
+map seal define accessor: false false 010 x:1:we-
+map seal twice: 011 x:1:-e-
+map seal descriptors: x={"value":1,"writable":true,"enumerable":true,"configurable":false}
+map seal setPrototypeOf: false true
+map preventExtensions: true 000 x:1:wec
+map preventExtensions keys: x | x | ["x"]
+map preventExtensions sloppy write: undefined undefined undefined undefined
+map preventExtensions strict write a: threw TypeError
+map preventExtensions strict write g: threw TypeError
+map preventExtensions strict write onlyGet: threw TypeError
+map preventExtensions strict write 0: threw TypeError
+map preventExtensions strict write sym: threw TypeError
+map preventExtensions sloppy add: undefined false
+map preventExtensions strict add: threw TypeError
+map preventExtensions strict add index: undefined
+map preventExtensions sloppy delete: true true true 000 x:1:wec
+map preventExtensions strict delete: true
+map preventExtensions define: false false false false 000 x:1:wec
+map preventExtensions define accessor: false false 000 x:1:wec
+map preventExtensions twice: 011 x:1:-e-
+map preventExtensions descriptors: x={"value":1,"writable":true,"enumerable":true,"configurable":true}
+map preventExtensions setPrototypeOf: false true
+regexp freeze: true 011 lastIndex:0:--- x:1:-e-
+regexp freeze keys: lastIndex,x | x | ["lastIndex","x"]
+regexp freeze sloppy write: undefined undefined undefined undefined
+regexp freeze strict write a: threw TypeError
+regexp freeze strict write g: threw TypeError
+regexp freeze strict write onlyGet: threw TypeError
+regexp freeze strict write 0: threw TypeError
+regexp freeze strict write sym: threw TypeError
+regexp freeze sloppy add: undefined false
+regexp freeze strict add: threw TypeError
+regexp freeze strict add index: undefined
+regexp freeze sloppy delete: true true true 011 lastIndex:0:--- x:1:-e-
+regexp freeze strict delete: true
+regexp freeze define: false false false false 011 lastIndex:0:--- x:1:-e-
+regexp freeze define accessor: false false 011 lastIndex:0:--- x:1:-e-
+regexp freeze twice: 011 lastIndex:0:--- x:1:-e-
+regexp freeze descriptors: lastIndex={"value":0,"writable":false,"enumerable":false,"configurable":false};x={"value":1,"writable":false,"enumerable":true,"configurable":false}
+regexp freeze setPrototypeOf: false true
+regexp seal: true 010 lastIndex:0:w-- x:1:we-
+regexp seal keys: lastIndex,x | x | ["lastIndex","x"]
+regexp seal sloppy write: undefined undefined undefined undefined
+regexp seal strict write a: threw TypeError
+regexp seal strict write g: threw TypeError
+regexp seal strict write onlyGet: threw TypeError
+regexp seal strict write 0: threw TypeError
+regexp seal strict write sym: threw TypeError
+regexp seal sloppy add: undefined false
+regexp seal strict add: threw TypeError
+regexp seal strict add index: undefined
+regexp seal sloppy delete: true true true 010 lastIndex:0:w-- x:1:we-
+regexp seal strict delete: true
+regexp seal define: false false false false 010 lastIndex:0:w-- x:1:we-
+regexp seal define accessor: false false 010 lastIndex:0:w-- x:1:we-
+regexp seal twice: 011 lastIndex:0:--- x:1:-e-
+regexp seal descriptors: lastIndex={"value":0,"writable":true,"enumerable":false,"configurable":false};x={"value":1,"writable":true,"enumerable":true,"configurable":false}
+regexp seal setPrototypeOf: false true
+regexp preventExtensions: true 000 lastIndex:0:w-- x:1:wec
+regexp preventExtensions keys: lastIndex,x | x | ["lastIndex","x"]
+regexp preventExtensions sloppy write: undefined undefined undefined undefined
+regexp preventExtensions strict write a: threw TypeError
+regexp preventExtensions strict write g: threw TypeError
+regexp preventExtensions strict write onlyGet: threw TypeError
+regexp preventExtensions strict write 0: threw TypeError
+regexp preventExtensions strict write sym: threw TypeError
+regexp preventExtensions sloppy add: undefined false
+regexp preventExtensions strict add: threw TypeError
+regexp preventExtensions strict add index: undefined
+regexp preventExtensions sloppy delete: true true true 000 lastIndex:0:w-- x:1:wec
+regexp preventExtensions strict delete: true
+regexp preventExtensions define: false false false false 000 lastIndex:0:w-- x:1:wec
+regexp preventExtensions define accessor: false false 000 lastIndex:0:w-- x:1:wec
+regexp preventExtensions twice: 011 lastIndex:0:--- x:1:-e-
+regexp preventExtensions descriptors: lastIndex={"value":0,"writable":true,"enumerable":false,"configurable":false};x={"value":1,"writable":true,"enumerable":true,"configurable":true}
+regexp preventExtensions setPrototypeOf: false true
+typedEmpty freeze: true 011 
+typedEmpty freeze keys:  |  | []
+typedEmpty freeze sloppy write: undefined undefined undefined undefined
+typedEmpty freeze strict write a: threw TypeError
+typedEmpty freeze strict write g: threw TypeError
+typedEmpty freeze strict write onlyGet: threw TypeError
+typedEmpty freeze strict write 0: undefined
+typedEmpty freeze strict write sym: threw TypeError
+typedEmpty freeze sloppy add: undefined false
+typedEmpty freeze strict add: threw TypeError
+typedEmpty freeze strict add index: undefined
+typedEmpty freeze sloppy delete: true true true 011 
+typedEmpty freeze strict delete: true
+typedEmpty freeze define: false false false false 011 
+typedEmpty freeze define accessor: false false 011 
+typedEmpty freeze twice: 011 
+typedEmpty freeze descriptors: 
+typedEmpty freeze setPrototypeOf: false true
+typedEmpty seal: true 011 
+typedEmpty seal keys:  |  | []
+typedEmpty seal sloppy write: undefined undefined undefined undefined
+typedEmpty seal strict write a: threw TypeError
+typedEmpty seal strict write g: threw TypeError
+typedEmpty seal strict write onlyGet: threw TypeError
+typedEmpty seal strict write 0: undefined
+typedEmpty seal strict write sym: threw TypeError
+typedEmpty seal sloppy add: undefined false
+typedEmpty seal strict add: threw TypeError
+typedEmpty seal strict add index: undefined
+typedEmpty seal sloppy delete: true true true 011 
+typedEmpty seal strict delete: true
+typedEmpty seal define: false false false false 011 
+typedEmpty seal define accessor: false false 011 
+typedEmpty seal twice: 011 
+typedEmpty seal descriptors: 
+typedEmpty seal setPrototypeOf: false true
+typedEmpty preventExtensions: true 011 
+typedEmpty preventExtensions keys:  |  | []
+typedEmpty preventExtensions sloppy write: undefined undefined undefined undefined
+typedEmpty preventExtensions strict write a: threw TypeError
+typedEmpty preventExtensions strict write g: threw TypeError
+typedEmpty preventExtensions strict write onlyGet: threw TypeError
+typedEmpty preventExtensions strict write 0: undefined
+typedEmpty preventExtensions strict write sym: threw TypeError
+typedEmpty preventExtensions sloppy add: undefined false
+typedEmpty preventExtensions strict add: threw TypeError
+typedEmpty preventExtensions strict add index: undefined
+typedEmpty preventExtensions sloppy delete: true true true 011 
+typedEmpty preventExtensions strict delete: true
+typedEmpty preventExtensions define: false false false false 011 
+typedEmpty preventExtensions define accessor: false false 011 
+typedEmpty preventExtensions twice: 011 
+typedEmpty preventExtensions descriptors: 
+typedEmpty preventExtensions setPrototypeOf: false true
+private field write: 5 011 
+public field on frozen base: threw TypeError
+public field on sealed base: threw TypeError
+public field on frozen existing: threw TypeError
+frozen proto write: 1 false
+frozen proto strict write: threw TypeError
+sealed proto write: 2 true
+frozen proto accessor: 3 3
+plain by hand frozen: true 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+plain by hand sealed: true 010 a:1:we- b:"x":we- c:{"d":1}:we- Symbol(s):3:we-
+plain by hand then freeze: 011 a:1:-e- b:"x":-e- c:{"d":1}:-e- Symbol(s):3:-e-
+accessor by hand frozen: true 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+accessor by hand sealed: true 010 a:1:we- g:accessor:.e- onlyGet:accessor:.e- b:2:we-
+accessor by hand then freeze: 011 a:1:-e- g:accessor:.e- onlyGet:accessor:.e- b:2:-e-
+indexed by hand frozen: true 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+indexed by hand sealed: true 010 0:"zero":we- 1:"one":we- 10:"ten":we- a:1:we-
+indexed by hand then freeze: 011 0:"zero":-e- 1:"one":-e- 10:"ten":-e- a:1:-e-
+array by hand frozen: true 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+array by hand sealed: true 010 0:1:we- 1:2:we- 2:3:we- length:3:w--
+array by hand then freeze: 011 0:1:-e- 1:2:-e- 2:3:-e- length:3:---
+arrayExtra by hand frozen: true 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+arrayExtra by hand sealed: true 010 0:1:we- 2:3:we- length:3:w-- extra:1:we-
+arrayExtra by hand then freeze: 011 0:1:-e- 2:3:-e- length:3:--- extra:1:-e-
+function by hand frozen: true 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+function by hand sealed: true 010 length:2:--- name:"named":--- prototype:{}:w-- extra:1:we-
+function by hand then freeze: 011 length:2:--- name:"named":--- prototype:{}:--- extra:1:-e-
+arrow by hand frozen: true 011 length:1:--- name:"f":--- p:2:-e-
+arrow by hand sealed: true 010 length:1:--- name:"f":--- p:2:we-
+arrow by hand then freeze: 011 length:1:--- name:"f":--- p:2:-e-
+class by hand frozen: true 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+class by hand sealed: true 010 length:0:--- name:"C":--- prototype:{}:--- s:function:w--
+class by hand then freeze: 011 length:0:--- name:"C":--- prototype:{}:--- s:function:---
+instance by hand frozen: true 011 q:2:-e-
+instance by hand sealed: true 010 q:2:we-
+instance by hand then freeze: 011 q:2:-e-
+nullProto by hand frozen: true 011 a:1:-e- b:2:-e-
+nullProto by hand sealed: true 010 a:1:we- b:2:we-
+nullProto by hand then freeze: 011 a:1:-e- b:2:-e-
+empty by hand frozen: true 011 
+empty by hand sealed: true 011 
+empty by hand then freeze: 011 
+big by hand frozen: true 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+big by hand sealed: true 010 p0:0:we- p1:1:we- p2:2:we- p3:3:we- p4:4:we- p5:5:we- p6:6:we- p7:7:we- p8:8:we- p9:9:we- p10:10:we- p11:11:we- p12:12:we- p13:13:we- p14:14:we- p15:15:we- p16:16:we- p17:17:we- p18:18:we- p19:19:we- p20:20:we- p21:21:we- p22:22:we- p23:23:we- p24:24:we- p25:25:we- p26:26:we- p27:27:we- p28:28:we- p29:29:we- p30:30:we- p31:31:we- p32:32:we- p33:33:we- p34:34:we- p35:35:we- p36:36:we- p37:37:we- p38:38:we- p39:39:we-
+big by hand then freeze: 011 p0:0:-e- p1:1:-e- p2:2:-e- p3:3:-e- p4:4:-e- p5:5:-e- p6:6:-e- p7:7:-e- p8:8:-e- p9:9:-e- p10:10:-e- p11:11:-e- p12:12:-e- p13:13:-e- p14:14:-e- p15:15:-e- p16:16:-e- p17:17:-e- p18:18:-e- p19:19:-e- p20:20:-e- p21:21:-e- p22:22:-e- p23:23:-e- p24:24:-e- p25:25:-e- p26:26:-e- p27:27:-e- p28:28:-e- p29:29:-e- p30:30:-e- p31:31:-e- p32:32:-e- p33:33:-e- p34:34:-e- p35:35:-e- p36:36:-e- p37:37:-e- p38:38:-e- p39:39:-e-
+deleted by hand frozen: true 011 a:1:-e- c:3:-e-
+deleted by hand sealed: true 010 a:1:we- c:3:we-
+deleted by hand then freeze: 011 a:1:-e- c:3:-e-
+defined by hand frozen: true 011 a:1:-e- b:2:--- h:9:---
+defined by hand sealed: true 010 a:1:we- b:2:w-- h:9:w--
+defined by hand then freeze: 011 a:1:-e- b:2:--- h:9:---
+unique by hand frozen: true 011 a:1:-e- b:2:-e-
+unique by hand sealed: true 010 a:1:we- b:2:we-
+unique by hand then freeze: 011 a:1:-e- b:2:-e-
+args by hand frozen: true 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+args by hand sealed: true 010 0:1:we- 1:2:we- length:2:w-- callee:function:w-- Symbol(Symbol.iterator):function:w--
+args by hand then freeze: 011 0:1:-e- 1:2:-e- length:2:--- callee:function:--- Symbol(Symbol.iterator):function:---
+strictArgs by hand frozen: true 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+strictArgs by hand sealed: true 010 0:1:we- 1:2:we- length:2:w-- callee:accessor:.-- Symbol(Symbol.iterator):function:w--
+strictArgs by hand then freeze: 011 0:1:-e- 1:2:-e- length:2:--- callee:accessor:.-- Symbol(Symbol.iterator):function:---
+string by hand frozen: true 011 0:"a":-e- 1:"b":-e- length:2:---
+string by hand sealed: true 011 0:"a":-e- 1:"b":-e- length:2:---
+string by hand then freeze: 011 0:"a":-e- 1:"b":-e- length:2:---
+date by hand frozen: true 011 x:1:-e-
+date by hand sealed: true 010 x:1:we-
+date by hand then freeze: 011 x:1:-e-
+map by hand frozen: true 011 x:1:-e-
+map by hand sealed: true 010 x:1:we-
+map by hand then freeze: 011 x:1:-e-
+regexp by hand frozen: true 011 lastIndex:0:--- x:1:-e-
+regexp by hand sealed: true 010 lastIndex:0:w-- x:1:we-
+regexp by hand then freeze: 011 lastIndex:0:--- x:1:-e-
+typedEmpty by hand frozen: true 011 
+typedEmpty by hand sealed: true 011 
+typedEmpty by hand then freeze: 011 
+shared shape writes: 0:undefined:true,100:undefined:true,100:1:false,3:undefined:true,100:undefined:true,100:1:false,6:undefined:true,100:undefined:true,100:1:false,9:undefined:true,100:undefined:true,100:1:false,12:undefined:true,100:undefined:true,100:1:false,15:undefined:true,100:undefined:true,100:1:false,18:undefined:true,100:undefined:true,100:1:false,21:undefined:true,100:undefined:true,100:1:false,24:undefined:true,100:undefined:true,100:1:false,27:undefined:true,100:undefined:true,100:1:false
+shared shape strict writes: WADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwadWADwAdwad
+megamorphic: 51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined,51,0undefined
+instanceof: true,true,true
+hasInstance: true,true,false
+chain cache: 251
+isFrozen empty: true,false,false,true
+freeze primitives: 1,s,true,Symbol(s)
+freeze global: false
+freeze Math: function true
+JSON and spread: {"a":1,"b":{}} {"a":1,"b":{}} a,b a,b
+defineProperty then freeze: 011 a:1:-e- b:2:--- c:3:-e-
+freeze then add to sibling: 011 x:1:-e- / 100 x:2:w-c y:3:wec
+realm-like repeat: true,true,true,true,true

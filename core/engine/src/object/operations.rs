@@ -690,6 +690,36 @@ impl JsObject {
             return Ok(false);
         }
 
+        // For an ordinary object, steps 5 to 7 run no code and cannot fail. The named properties
+        // then change in one step, to a layout that other objects with the same layout share.
+        // Each indexed property still changes on its own.
+        if self.uses_ordinary_own_properties() {
+            let indexes: Vec<u32> = {
+                let mut object = self.borrow_mut();
+                let properties = object.properties_mut();
+                properties.shape = properties.shape.integrity_transition(level);
+                properties.index_property_keys().collect()
+            };
+            for index in indexes {
+                let key = PropertyKey::from(index);
+                let desc = PropertyDescriptor::builder().configurable(false);
+                let desc = if level.is_frozen()
+                    && self
+                        .__get_own_property__(
+                            &key,
+                            &mut InternalMethodPropertyContext::new(context),
+                        )?
+                        .is_some_and(|desc| desc.is_data_descriptor())
+                {
+                    desc.writable(false)
+                } else {
+                    desc
+                };
+                self.define_property_or_throw(key, desc.build(), context)?;
+            }
+            return Ok(true);
+        }
+
         // 5. Let keys be ? O.[[OwnPropertyKeys]]().
         let keys = self.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
 

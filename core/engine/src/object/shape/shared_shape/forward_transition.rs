@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc, empty_trace};
 use rustc_hash::FxHashMap;
 
-use crate::object::JsPrototype;
+use crate::object::{IntegrityLevel, JsPrototype};
 
 use super::{Inner as SharedShapeInner, TransitionKey};
 
@@ -61,11 +61,35 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
     }
 }
 
+/// The shapes that `Object.seal` and `Object.freeze` lead to.
+#[derive(Default, Debug, Trace, Finalize)]
+struct IntegrityTransitions {
+    sealed: Option<WeakGc<SharedShapeInner>>,
+    frozen: Option<WeakGc<SharedShapeInner>>,
+}
+
+impl IntegrityTransitions {
+    fn get(&self, level: IntegrityLevel) -> Option<&WeakGc<SharedShapeInner>> {
+        match level {
+            IntegrityLevel::Sealed => self.sealed.as_ref(),
+            IntegrityLevel::Frozen => self.frozen.as_ref(),
+        }
+    }
+
+    fn get_mut(&mut self, level: IntegrityLevel) -> &mut Option<WeakGc<SharedShapeInner>> {
+        match level {
+            IntegrityLevel::Sealed => &mut self.sealed,
+            IntegrityLevel::Frozen => &mut self.frozen,
+        }
+    }
+}
+
 /// The internal representation of [`ForwardTransition`].
 #[derive(Default, Debug, Trace, Finalize)]
 struct Inner {
     properties: Option<Box<TransitionMap<TransitionKey>>>,
     prototypes: Option<Box<TransitionMap<PrototypeAddress>>>,
+    integrity: Option<Box<IntegrityTransitions>>,
 }
 
 /// Holds a forward reference to a previously created transition.
@@ -101,6 +125,19 @@ impl ForwardTransition {
         prototypes
             .map
             .insert(PrototypeAddress::of(key), WeakGc::new(value));
+    }
+
+    /// Insert the transition of `Object.seal` or `Object.freeze`.
+    pub(super) fn insert_integrity(&self, level: IntegrityLevel, value: &Gc<SharedShapeInner>) {
+        let mut this = self.inner.borrow_mut();
+        let integrity = this.integrity.get_or_insert_with(Box::default);
+        *integrity.get_mut(level) = Some(WeakGc::new(value));
+    }
+
+    /// Get the transition of `Object.seal` or `Object.freeze`, return [`None`] otherwise.
+    pub(super) fn get_integrity(&self, level: IntegrityLevel) -> Option<Gc<SharedShapeInner>> {
+        let this = self.inner.borrow();
+        this.integrity.as_ref()?.get(level)?.upgrade()
     }
 
     /// Get a property transition, return [`None`] otherwise.

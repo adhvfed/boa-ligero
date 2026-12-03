@@ -632,6 +632,23 @@ impl JsObject {
             )
     }
 
+    /// Tests whether this object reads, defines and lists its own properties with the ordinary
+    /// internal methods. A change of attributes then runs no code and only changes the layout.
+    #[inline]
+    pub(crate) fn uses_ordinary_own_properties(&self) -> bool {
+        let methods = self.vtable();
+        fn_addr_eq(
+            methods.__define_own_property__,
+            ORDINARY_INTERNAL_METHODS.__define_own_property__,
+        ) && fn_addr_eq(
+            methods.__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) && fn_addr_eq(
+            methods.__own_property_keys__,
+            ORDINARY_INTERNAL_METHODS.__own_property_keys__,
+        )
+    }
+
     /// Tests whether a named write can update this object's property storage directly.
     #[inline]
     pub(crate) fn uses_ordinary_named_writes(&self) -> bool {

@@ -9,7 +9,11 @@ use std::{hash::Hash, rc::Rc};
 use bitflags::bitflags;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
 
-use crate::{JsObject, object::JsPrototype, property::PropertyKey};
+use crate::{
+    JsObject,
+    object::{IntegrityLevel, JsPrototype},
+    property::PropertyKey,
+};
 
 use self::forward_transition::ForwardTransition;
 
@@ -352,6 +356,40 @@ impl SharedShape {
             shape: base,
             action,
         }
+    }
+
+    /// The shape that `Object.seal` or `Object.freeze` gives to an object with this shape.
+    ///
+    /// Every property becomes non-configurable, and a frozen data property also non-writable. Each
+    /// shape keeps the result of each level, so objects that start from the same shape share it.
+    /// Returns this shape if no attribute changes.
+    pub(crate) fn integrity_transition(&self, level: IntegrityLevel) -> Self {
+        if let Some(inner) = self.forward_transitions().get_integrity(level) {
+            return Self { inner };
+        }
+
+        let attributes = self.attributes();
+        let changed: Vec<_> = attributes
+            .iter()
+            .map(|attributes| attributes.with_integrity(level))
+            .collect();
+        if changed == attributes {
+            return self.clone();
+        }
+
+        let shape = Self::new(Inner {
+            forward_transitions: ForwardTransition::default(),
+            prototype: self.prototype(),
+            property_table: self.property_table().clone(),
+            attributes: Some(changed.into()),
+            property_count: self.property_count(),
+            previous: Some(self.clone()),
+            transition_count: self.transition_count() + 1,
+            flags: ShapeFlags::configure_property_transition_from(self.flags()),
+        });
+        self.forward_transitions()
+            .insert_integrity(level, &shape.inner);
+        shape
     }
 
     /// Rollback to the shape before the insertion of the property with the given key.

@@ -23,7 +23,7 @@ use self::{
     unique_shape::WeakUniqueShape,
 };
 
-use super::JsPrototype;
+use super::{IntegrityLevel, JsPrototype};
 
 /// Action to be performed after a property attribute change
 //
@@ -219,6 +219,20 @@ impl Shape {
                 shape.into()
             }
             Inner::Unique(shape) => shape.remove_property_transition(key).into(),
+        }
+    }
+
+    /// The shape after `Object.seal` or `Object.freeze`, with the same slots.
+    pub(crate) fn integrity_transition(&self, level: IntegrityLevel) -> Self {
+        match &self.inner {
+            Inner::Shared(shape) => {
+                let shape = shape.integrity_transition(level);
+                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                    return shape.to_unique().into();
+                }
+                shape.into()
+            }
+            Inner::Unique(shape) => shape.integrity_transition(level).into(),
         }
     }
 

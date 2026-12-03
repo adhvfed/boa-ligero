@@ -236,3 +236,85 @@ fn attribute_changes_share_the_property_table_and_keep_their_attributes() {
         Some(data)
     );
 }
+
+#[test]
+fn seal_and_freeze_take_one_shared_transition() {
+    use crate::object::IntegrityLevel;
+
+    let data = SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+    let accessor = SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::CONFIGURABLE;
+    let mut built = SharedShape::root();
+    for i in 0..40 {
+        built = built.insert_property_transition(TransitionKey {
+            property_key: string_key(&format!("p{i}")),
+            attributes: data,
+        });
+    }
+    built = built.insert_property_transition(TransitionKey {
+        property_key: string_key("g"),
+        attributes: accessor,
+    });
+
+    let frozen = built.integrity_transition(IntegrityLevel::Frozen);
+    assert_eq!(frozen.transition_count(), built.transition_count() + 1);
+    assert_eq!(
+        built
+            .integrity_transition(IntegrityLevel::Frozen)
+            .to_addr_usize(),
+        frozen.to_addr_usize()
+    );
+    assert!(std::rc::Rc::ptr_eq(
+        &frozen.property_table().inner,
+        &built.property_table().inner
+    ));
+    assert_eq!(
+        attributes_of(&frozen, "p0"),
+        Some(SlotAttributes::ENUMERABLE)
+    );
+    assert_eq!(
+        attributes_of(&frozen, "p39"),
+        Some(SlotAttributes::ENUMERABLE)
+    );
+    assert_eq!(
+        attributes_of(&frozen, "g"),
+        Some(SlotAttributes::GET | SlotAttributes::SET)
+    );
+
+    let sealed = built.integrity_transition(IntegrityLevel::Sealed);
+    assert_eq!(
+        attributes_of(&sealed, "p3"),
+        Some(SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE)
+    );
+    // Freezing a sealed shape changes only the writable flags, and a frozen shape stays.
+    let sealed_then_frozen = sealed.integrity_transition(IntegrityLevel::Frozen);
+    assert_eq!(
+        attributes_of(&sealed_then_frozen, "p3"),
+        Some(SlotAttributes::ENUMERABLE)
+    );
+    assert_eq!(
+        frozen
+            .integrity_transition(IntegrityLevel::Frozen)
+            .to_addr_usize(),
+        frozen.to_addr_usize()
+    );
+    assert_eq!(
+        frozen
+            .integrity_transition(IntegrityLevel::Sealed)
+            .to_addr_usize(),
+        frozen.to_addr_usize()
+    );
+
+    // The new shape keeps its attributes through later changes and in a unique copy.
+    let moved = frozen.change_prototype_transition(Some(JsObject::with_null_proto()));
+    assert_eq!(
+        attributes_of(&moved, "p7"),
+        Some(SlotAttributes::ENUMERABLE)
+    );
+    assert_eq!(
+        moved
+            .to_unique()
+            .lookup(&string_key("p7"))
+            .map(|slot| slot.attributes),
+        Some(SlotAttributes::ENUMERABLE)
+    );
+}

@@ -6,7 +6,7 @@ use std::{
 
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
 
-use crate::property::PropertyKey;
+use crate::{object::IntegrityLevel, property::PropertyKey};
 
 use super::{
     ChangeTransition, ChangeTransitionAction, JsPrototype, Shape, Slot,
@@ -311,6 +311,23 @@ impl UniqueShape {
             shape: shape.into(),
             action,
         }
+    }
+
+    /// Make every property non-configurable, and for `Object.freeze` every data property also
+    /// non-writable.
+    ///
+    /// This will cause the current shape to be invalidated, and a new [`UniqueShape`] will be returned.
+    pub(crate) fn integrity_transition(&self, level: IntegrityLevel) -> Self {
+        self.changed();
+        let mut property_table = std::mem::take(&mut *self.property_table().borrow_mut());
+        for (_, slot) in &mut property_table.keys {
+            slot.attributes = slot.attributes.with_integrity(level);
+        }
+        for (_, slot) in property_table.map.values_mut() {
+            slot.attributes = slot.attributes.with_integrity(level);
+        }
+        let prototype = self.inner.prototype.borrow_mut().take();
+        Self::new(prototype, property_table)
     }
 
     /// Change the prototype of the [`UniqueShape`].
