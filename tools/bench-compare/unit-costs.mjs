@@ -64,7 +64,7 @@ const ops = {
   "new, empty": ["function P() {}", "var p = new P(); s = (s + i) | 0;"],
   "new, 4 fields and a method": ["function P(x, y) { this.x = x; this.y = y; this.z = 0; this.w = 1; } P.prototype.m = function () { return this.x; };", "var p = new P(i, s); s = (s + p.m() + p.y) | 0;"],
   "new, forwarding with apply": ["var P = function () { this.initialize.apply(this, arguments); }; P.prototype = { initialize: function (x, y) { this.x = x; this.y = y; } };", "var p = new P(i, s); s = (s + p.x + p.y) | 0;"],
-  "new, forwarding with apply, 8 classes": ["function create() { return function () { this.initialize.apply(this, arguments); }; } var cs = []; for (var k = 0; k < 8; k++) { var C = create(); C.prototype = { initialize: new Function('x', 'y', 'this.x' + k + ' = x; this.y = y;') }; cs.push(C); } var C0 = cs[0]; for (var k = 1; k < 8; k++) new cs[k](1, 2);", "var p = new C0(i, s); s = (s + p.x0 + p.y) | 0;"],
+  "new, forwarding with apply, 8 classes": ["function create() { return function () { this.initialize.apply(this, arguments); }; } var cs = []; for (var k = 0; k < 8; k++) { var C = create(); C.prototype = { initialize: function (x, y) { this.x = x; this.y = y; } }; cs.push(C); } var C0 = cs[0]; for (var k = 1; k < 8; k++) new cs[k](1, 2);", "var p = new C0(i, s); s = (s + p.x + p.y) | 0;"],
   "class with super": ["class A { constructor(x) { this.x = x; } } class B extends A { constructor(x, y) { super(x); this.y = y; } }", "var p = new B(i, s); s = (s + p.x + p.y) | 0;"],
   "object literal": ["", "var p = {x: i, y: s}; s = (s + p.x + p.y) | 0;"],
   "array literal": ["", "var p = [i, s]; s = (s + p[0] + p[1]) | 0;"],

@@ -42,6 +42,19 @@ mod tests;
 
 pub(crate) const PIC_CAPACITY: usize = 4;
 
+/// How many layouts a site that has seen more than [`PIC_CAPACITY`] of them keeps. The table has
+/// sets of [`MEGAMORPHIC_WAYS`] entries, and the address of a layout selects the set.
+const MEGAMORPHIC_CAPACITY: usize = 64;
+const MEGAMORPHIC_WAYS: usize = 4;
+
+type MegamorphicEntries = [Option<CacheEntry>; MEGAMORPHIC_CAPACITY];
+
+#[cfg(test)]
+thread_local! {
+    /// How many reads and writes the table of a megamorphic site answered on this thread.
+    pub(crate) static MEGAMORPHIC_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many reads a chain entry answered on this thread: data properties, getters and
@@ -278,9 +291,18 @@ pub(crate) struct InlineCache {
     #[unsafe_ignore_trace]
     native_own: std::cell::RefCell<std::rc::Weak<NativeOwnCache>>,
 
-    /// Whether this access site has seen too many shapes and should no longer be cached.
+    /// The entries of a site that has seen more layouts than `entries` holds. A layout that
+    /// lands on a used place replaces its entry. Only the interpreter's reads and writes look
+    /// here. The compiled code and the feedback for it treat the site as uncached.
+    megamorphic_entries: GcRefCell<Option<Box<MegamorphicEntries>>>,
+
+    /// Whether this access site has seen more layouts than `entries` holds.
     #[unsafe_ignore_trace]
     pub(crate) megamorphic: Cell<bool>,
+
+    /// The entry of a full set in `megamorphic_entries` that the next layout replaces.
+    #[unsafe_ignore_trace]
+    megamorphic_next: Cell<u8>,
 
     /// Whether `chain` has ever held an entry. Reads check it before they look at `chain`.
     #[unsafe_ignore_trace]
@@ -316,22 +338,25 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             native_own: std::cell::RefCell::default(),
+            megamorphic_entries: GcRefCell::new(None),
             megamorphic: Cell::new(false),
+            megamorphic_next: Cell::new(0),
             has_chain: Cell::new(false),
         }
     }
 
-    /// Cache a `(shape, slot)` pair for a data property. If the cache is full, transition to
-    /// megamorphic and stop caching. Stale (dead-weak) entries are evicted
-    /// before deciding whether the cache is full.
+    /// Cache a `(shape, slot)` pair for a data property. If the cache is full, the site becomes
+    /// megamorphic, and it keeps its entries in a larger table that only the interpreter reads.
+    /// Stale (dead-weak) entries are evicted before deciding whether the cache is full.
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
         let inherited = slot.attributes.contains(SlotAttributes::PROTOTYPE);
         // An inherited hit relies on the receiver having no own slot. A
         // unique shape can gain an own slot without changing its identity.
-        if self.megamorphic.get()
-            || slot.attributes.is_accessor_descriptor()
-            || (inherited && shape.is_unique())
-        {
+        if slot.attributes.is_accessor_descriptor() || (inherited && shape.is_unique()) {
+            return;
+        }
+        if self.megamorphic.get() {
+            self.set_megamorphic(shape, slot, inherited);
             return;
         }
 
@@ -359,10 +384,21 @@ impl InlineCache {
             slot,
         };
 
-        if entries.try_push(new_entry).is_err() {
+        if let Err(error) = entries.try_push(new_entry) {
             // Polymorphic cache is full, transition to megamorphic.
             self.megamorphic.set(true);
-            entries.clear();
+            let old = std::mem::take(&mut *entries);
+            drop(entries);
+            for entry in old {
+                if let Some(old_shape) = entry.shape.upgrade()
+                    && old_shape.is_shared()
+                {
+                    self.insert_megamorphic(&old_shape, entry);
+                }
+            }
+            if shape.is_shared() {
+                self.insert_megamorphic(shape, error.element());
+            }
         }
         #[cfg(all(
             feature = "jit",
@@ -376,6 +412,85 @@ impl InlineCache {
                 native.observe(shape, slot);
             }
         }
+    }
+
+    /// The first entry of the set of `shape` in the table of a megamorphic site.
+    #[inline]
+    fn megamorphic_set(shape: &Shape) -> usize {
+        // Layouts are at least 16 bytes apart, so the low bits carry no information.
+        let address = shape.to_addr_usize();
+        let sets = MEGAMORPHIC_CAPACITY / MEGAMORPHIC_WAYS;
+        (((address >> 4) ^ (address >> 9)) % sets) * MEGAMORPHIC_WAYS
+    }
+
+    /// Keep an entry of a megamorphic site. Only shared layouts are kept: their properties and
+    /// their prototype never change, so the layout alone fixes the slot, as it does in `entries`.
+    /// An entry holds weak layouts only, and no misses.
+    #[cold]
+    #[inline(never)]
+    fn set_megamorphic(&self, shape: &Shape, slot: Slot, inherited: bool) {
+        if !shape.is_shared() {
+            return;
+        }
+        // Creating weak references can collect, so prepare them outside the table borrow.
+        let prototype_shape = if inherited {
+            let Some(prototype_shape) =
+                shape.with_prototype(|prototype| prototype.map(|obj| obj.borrow().shape().into()))
+            else {
+                return;
+            };
+            Some(prototype_shape)
+        } else {
+            None
+        };
+        let entry = CacheEntry {
+            shape: shape.into(),
+            prototype_shape,
+            slot,
+        };
+        self.insert_megamorphic(shape, entry);
+    }
+
+    fn insert_megamorphic(&self, shape: &Shape, entry: CacheEntry) {
+        let first = Self::megamorphic_set(shape);
+        let mut table = self.megamorphic_entries.borrow_mut();
+        let table = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let set = &mut table[first..first + MEGAMORPHIC_WAYS];
+        // A free entry, or one whose layout is gone, comes first. Otherwise the entries of the
+        // set are replaced in turn.
+        let way = set
+            .iter()
+            .position(|entry| {
+                entry
+                    .as_ref()
+                    .is_none_or(|entry| !entry.shape.is_upgradable())
+            })
+            .unwrap_or_else(|| {
+                let way = self.megamorphic_next.get();
+                self.megamorphic_next
+                    .set((way + 1) % MEGAMORPHIC_WAYS as u8);
+                usize::from(way)
+            });
+        set[way] = Some(entry);
+    }
+
+    /// The entry of a megamorphic site for `shape`.
+    #[cold]
+    #[inline(never)]
+    fn with_megamorphic_entry<R>(
+        &self,
+        shape: &Shape,
+        f: impl FnOnce(&CacheEntry) -> Option<R>,
+    ) -> Option<R> {
+        let table = self.megamorphic_entries.borrow();
+        let first = Self::megamorphic_set(shape);
+        let entry = table.as_ref()?[first..first + MEGAMORPHIC_WAYS]
+            .iter()
+            .flatten()
+            .find(|entry| entry.shape.points_to(shape))?;
+        #[cfg(test)]
+        MEGAMORPHIC_HITS.with(|hits| hits.set(hits.get() + 1));
+        f(entry)
     }
 
     /// Cache what a walk of the prototype chain of `receiver` found: a property of `holder`, or no
@@ -541,7 +656,7 @@ impl InlineCache {
         object: &mut ErasedObject,
         value: JsValue,
     ) -> Result<(), JsValue> {
-        let slot = self.with_entry(object.shape(), |entry| {
+        let slot = self.with_entry_or_megamorphic(object.shape(), |entry| {
             let attributes = entry.slot.attributes;
             (!attributes.contains(SlotAttributes::PROTOTYPE)
                 && attributes.contains(SlotAttributes::WRITABLE))
@@ -624,7 +739,7 @@ impl InlineCache {
     )]
     pub(crate) fn read_data(&self, object: &ErasedObject) -> Option<JsValue> {
         let shape = object.shape();
-        self.with_entry(shape, |entry| {
+        self.with_entry_or_megamorphic(shape, |entry| {
             let index = entry.slot.index as usize;
             if let Some(prototype_shape) = &entry.prototype_shape {
                 return Self::read_inherited_slot(shape, prototype_shape, index);
@@ -770,6 +885,33 @@ impl InlineCache {
     fn with_entry<R>(&self, shape: &Shape, f: impl FnOnce(&CacheEntry) -> Option<R>) -> Option<R> {
         let entries = self.entries.borrow();
         let (first, rest) = entries.split_first()?;
+        let entry = if first.shape.points_to(shape) {
+            first
+        } else {
+            Self::find_secondary_entry(rest, shape)?
+        };
+        f(entry)
+    }
+
+    /// Like [`Self::with_entry`], and a megamorphic site also looks in its larger table.
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the slot access in the opcode handler"
+    )]
+    fn with_entry_or_megamorphic<R>(
+        &self,
+        shape: &Shape,
+        f: impl FnOnce(&CacheEntry) -> Option<R>,
+    ) -> Option<R> {
+        let entries = self.entries.borrow();
+        let Some((first, rest)) = entries.split_first() else {
+            if !self.megamorphic.get() {
+                return None;
+            }
+            drop(entries);
+            return self.with_megamorphic_entry(shape, f);
+        };
         let entry = if first.shape.points_to(shape) {
             first
         } else {

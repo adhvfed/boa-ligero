@@ -1785,3 +1785,31 @@ fn a_chain_entry_keeps_no_object_alive() -> JsResult<()> {
     assert!(!cell.is_valid());
     Ok(())
 }
+
+/// Reads and writes at sites with more layouts than `entries` holds, among them the constructors
+/// of classes that share one code block, while the layouts, prototypes and attributes change.
+/// `megamorphic_reads.expected` is what Node prints for `megamorphic_reads.js`.
+#[test]
+fn megamorphic_sites_match_node() {
+    let source = include_str!("megamorphic_reads.js");
+    let expected = include_str!("megamorphic_reads.expected").trim_end();
+    for (mode, mut context) in chain_contexts() {
+        let before = super::MEGAMORPHIC_HITS.with(std::cell::Cell::get);
+        let result = context
+            .eval(Source::from_bytes(source))
+            .unwrap_or_else(|error| panic!("{mode}: {error}"))
+            .to_string(&mut context)
+            .unwrap()
+            .to_std_string_escaped();
+        for (line, (actual, expected)) in result.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(actual, expected, "{mode}, line {}", line + 1);
+        }
+        assert_eq!(result.lines().count(), expected.lines().count(), "{mode}");
+
+        // The table of a megamorphic site answered reads and writes.
+        let hits = super::MEGAMORPHIC_HITS.with(std::cell::Cell::get) - before;
+        if matches!(mode, "interpreter" | "metered") {
+            assert!(hits > 100, "{mode}: {hits}");
+        }
+    }
+}

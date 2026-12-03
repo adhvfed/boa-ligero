@@ -1,0 +1,20 @@
+build 0/0/class0,1/0/class1,2/0/class2,3/0/class3,4/0/class4,5/0/class5,6/0/class6,7/0/class7,8/0/class8,9/0/class9,10/0/class10,11/0/class11,12/0/class12,13/0/class13
+build 0/1/class0,1/1/class1,2/1/class2,3/1/class3,4/1/class4,5/1/class5,6/1/class6,7/1/class7,8/1/class8,9/1/class9,10/1/class10,11/1/class11,12/1/class12,13/1/class13
+build 0/2/class0,1/2/class1,2/2/class2,3/2/class3,4/2/class4,5/2/class5,6/2/class6,7/2/class7,8/2/class8,9/2/class9,10/2/class10,11/2/class11,12/2/class12,13/2/class13
+replaced 0/3/class0,1/3/class1,2/3/class2,replaced3/undefined/class3,4/3/class4,5/3/class5,6/3/class6,7/3/class7,8/3/class8,9/3/class9,10/3/class10,11/3/class11,12/3/class12,13/3/class13
+getter 0/4/class0,1/4/class1,2/4/class2,replaced3/undefined/class3,getter4/4/class4,5/4/class5,6/4/class6,7/4/class7,8/4/class8,9/4/class9,10/4/class10,11/4/class11,12/4/class12,13/4/class13
+prototypes 0/5/class0,1/5/class1,2/5/class2,replaced3/undefined/class3,getter4/5/class4,new prototype 5/undefined/five,6/5/inherited getter,7/5/class7,8/5/class8,9/5/class9,10/5/class10,11/5/class11,12/5/class12,13/5/class13
+deleted true
+restored 0/7/class0,1/7/class1,2/7/class2,replaced3/undefined/class3,getter4/7/class4,new prototype 5/undefined/five,6/7/inherited getter,undefined/undefined/class7,8/7/class8,9/7/class9,10/7/class10,11/7/class11,12/7/class12,13/7/class13
+own apply own apply 2/undefined/class0,own apply 2/undefined/class1,own apply 2/undefined/class2,own apply 2/undefined/class3,own apply 2/undefined/class4,own apply 2/undefined/five,own apply 2/undefined/inherited getter,own apply 2/undefined/class7,own apply 2/undefined/class8,own apply 2/undefined/class9,own apply 2/undefined/class10,own apply 2/undefined/class11,own apply 2/undefined/class12,own apply 2/undefined/class13
+apply restored 0/9/class0,1/9/class1,2/9/class2,replaced3/undefined/class3,getter4/9/class4,new prototype 5/undefined/five,6/9/inherited getter,undefined/undefined/class7,8/9/class8,9/9/class9,10/9/class10,11/9/class11,12/9/class12,13/9/class13
+reads proto0,1,2,proto3,4,5,proto6,7,8,proto9,10,11,proto12,13,14,proto15,16,17,proto18,19 proto0,1,2,proto3,4,5,proto6,7,8,proto9,10,11,proto12,13,14,proto15,16,17,proto18,19
+changed shadow,,getter,changed,4,5,proto6,7,8,proto9,10,11,proto12,13,14,proto15,16,17,proto18,19 shadow,,getter,changed,4,5,proto6,7,8,proto9,10,11,proto12,13,14,proto15,16,17,proto18,19
+swapped shadow,,getter,changed,4,5,swapped,7,8,,10,11,proto12,13,14,proto15,16,17,proto18,19 shadow,,getter,changed,4,5,swapped,7,8,,10,11,proto12,13,14,proto15,16,17,proto18,19
+writes w0,w1,getter,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15,w16,w17,w18,w19 v0,v1,getter,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19
+locked u0,u1,getter,u3,v4,v5,u6,set u7,u8,u9,u10,u11,u12,u13,u14,u15,u16,u17,u18,u19 t0,t1,getter,t3,v4,v5,t6,set t7,t8,t9,t10,t11,t12,t13,t14,t15,t16,t17,t18,t19
+strict write 4 TypeError
+strict write 5 TypeError
+strict write 7 did not throw set strict
+strict write 8 did not throw strict
+setter 0:undefined,undefined:proto setter 1,2:undefined,undefined:proto setter 3,4:undefined,undefined:proto setter 5,6:undefined,undefined:proto setter 7
