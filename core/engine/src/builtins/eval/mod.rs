@@ -73,6 +73,27 @@ impl Eval {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-performeval
+    /// Parses the code of an `eval` call.
+    ///
+    /// The parser is large. In its own frame, it takes stack only while the code is parsed.
+    /// The frame of `perform_eval` stays on the stack while the code runs, once for each level
+    /// of nested `eval` calls, so the parser must not be in it.
+    #[inline(never)]
+    fn parse(
+        x: &JsString,
+        direct: bool,
+        strict: bool,
+        context: &mut Context,
+    ) -> JsResult<(boa_ast::Script, boa_ast::SourceText)> {
+        let x = x.to_vec();
+        let mut parser = Parser::new(Source::from_utf16(&x));
+        parser.set_identifier(context.next_parser_identifier());
+        if strict {
+            parser.set_strict();
+        }
+        Ok(parser.parse_eval(direct, &mut context.interner_mut())?)
+    }
+
     pub(crate) fn perform_eval(
         x: &JsValue,
         direct: bool,
@@ -127,15 +148,7 @@ impl Eval {
         //     b. If script is a List of errors, throw a SyntaxError exception.
         //     c. If script Contains ScriptBody is false, return undefined.
         //     d. Let body be the ScriptBody of script.
-        let x = x.to_vec();
-        let source = Source::from_utf16(&x);
-
-        let mut parser = Parser::new(source);
-        parser.set_identifier(context.next_parser_identifier());
-        if strict {
-            parser.set_strict();
-        }
-        let (mut body, source) = parser.parse_eval(direct, &mut context.interner_mut())?;
+        let (mut body, source) = Self::parse(&x, direct, strict, context)?;
 
         // 6. Let inFunction be false.
         // 7. Let inMethod be false.

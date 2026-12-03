@@ -503,6 +503,52 @@ impl BuiltInFunctionObject {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createdynamicfunction
+    /// Parses the parameters of a function that `Function` or one of its async and generator
+    /// forms makes.
+    ///
+    /// The parser is large. `create_dynamic_function` runs JavaScript before it parses, and that
+    /// code can call it again, so its frame can stay on the stack once for each level. In its
+    /// own frame, the parser takes stack only while it parses.
+    #[inline(never)]
+    fn parse_dynamic_parameters(
+        source: &[u16],
+        generator: bool,
+        r#async: bool,
+        context: &mut Context,
+    ) -> JsResult<FormalParameterList> {
+        let mut parser = Parser::new(Source::from_utf16(source));
+        parser.set_identifier(context.next_parser_identifier());
+        Ok(parser
+            .parse_formal_parameters(&mut context.interner_mut(), generator, r#async)
+            .map_err(|e| match e {
+                // The nesting limit is a `RangeError`, like the one for a script.
+                boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
+                e => JsNativeError::syntax()
+                    .with_message(format!("failed to parse function parameters: {e}")),
+            })?)
+    }
+
+    /// Parses the body of a function that `Function` or one of its async and generator forms
+    /// makes. It has its own frame for the reason that `parse_dynamic_parameters` gives.
+    #[inline(never)]
+    fn parse_dynamic_body(
+        source: &[u16],
+        generator: bool,
+        r#async: bool,
+        context: &mut Context,
+    ) -> JsResult<FunctionBody> {
+        let mut parser = Parser::new(Source::from_utf16(source));
+        parser.set_identifier(context.next_parser_identifier());
+        Ok(parser
+            .parse_function_body(&mut context.interner_mut(), generator, r#async)
+            .map_err(|e| match e {
+                // The nesting limit is a `RangeError`, like the one for a script.
+                boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
+                e => JsNativeError::syntax()
+                    .with_message(format!("failed to parse function body: {e}")),
+            })?)
+    }
+
     pub(crate) fn create_dynamic_function(
         constructor: JsObject,
         new_target: &JsValue,
@@ -604,19 +650,10 @@ impl BuiltInFunctionObject {
             )
             .flatten()
             .collect::<Vec<_>>();
-            let mut parser = Parser::new(Source::from_utf16(&parameters));
-            parser.set_identifier(context.next_parser_identifier());
-
             // 17. Let parameters be ParseText(StringToCodePoints(P), parameterSym).
             // 18. If parameters is a List of errors, throw a SyntaxError exception.
-            let parameters = parser
-                .parse_formal_parameters(&mut context.interner_mut(), generator, r#async)
-                .map_err(|e| match e {
-                    // The nesting limit is a `RangeError`, like the one for a script.
-                    boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
-                    e => JsNativeError::syntax()
-                        .with_message(format!("failed to parse function parameters: {e}")),
-                })?;
+            let parameters =
+                Self::parse_dynamic_parameters(&parameters, generator, r#async, context)?;
 
             // It is a Syntax Error if FormalParameters Contains YieldExpression is true.
             if generator && contains(&parameters, ContainsSymbol::YieldExpression) {
@@ -655,19 +692,7 @@ impl BuiltInFunctionObject {
 
             // 19. Let body be ParseText(StringToCodePoints(bodyParseString), bodySym).
             // 20. If body is a List of errors, throw a SyntaxError exception.
-            let mut parser = Parser::new(Source::from_utf16(&body_parse));
-            parser.set_identifier(context.next_parser_identifier());
-
-            // 19. Let body be ParseText(StringToCodePoints(bodyParseString), bodySym).
-            // 20. If body is a List of errors, throw a SyntaxError exception.
-            let body = parser
-                .parse_function_body(&mut context.interner_mut(), generator, r#async)
-                .map_err(|e| match e {
-                    // The nesting limit is a `RangeError`, like the one for a script.
-                    boa_parser::Error::NestingTooDeep => JsNativeError::from(e),
-                    e => JsNativeError::syntax()
-                        .with_message(format!("failed to parse function body: {e}")),
-                })?;
+            let body = Self::parse_dynamic_body(&body_parse, generator, r#async, context)?;
 
             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with argument « »
             // is false unless the source text containing ScriptBody is eval code that is being

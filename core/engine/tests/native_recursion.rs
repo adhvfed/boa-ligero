@@ -37,6 +37,18 @@ const CASES: &[(&str, &str)] = &[
         "globalThis.f = function (n) { return n >= 100000 ? 0 : (0, eval)('f(' + (n + 1) + ')'); }; f(0)",
     ),
     (
+        "Function parameters",
+        "function f(n) { return n > 0 ? Function({ toString() { f(n - 1); return 'a'; } }, '') : 0; } f(100000)",
+    ),
+    (
+        "new Function body",
+        "function f(n) { return n > 0 ? new Function({ toString() { f(n - 1); return ''; } }) : 0; } f(100000)",
+    ),
+    (
+        "generator Function",
+        "var G = Object.getPrototypeOf(function* () {}).constructor; function f(n) { return n > 0 ? G({ toString() { f(n - 1); return ''; } }) : 0; } f(100000)",
+    ),
+    (
         "sort",
         "function f(n) { return [2, 1].sort(function (a, b) { if (n > 0) f(n - 1); return a - b; }); } f(100000)",
     ),
