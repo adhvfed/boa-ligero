@@ -9,8 +9,10 @@
 //! Where each page and each slot is, between allocations:
 //!
 //! - A1. A page is in exactly one place: the current page of its class, the list of its class's
-//!   pages with free slots (`SizeClass::partial`), the free pages of its chunk, or nowhere,
-//!   because none of its slots is free (a full page). A free page belongs to no class.
+//!   pages with free slots (`SizeClass::partial`), the free list of its chunk (`Chunk::free`),
+//!   the clean pages of its chunk (`Chunk::clean`), or nowhere, because none of its slots is
+//!   free (a full page). A page in the free list or among the clean pages is free, and a free
+//!   page belongs to no class.
 //! - A2. A slot of a page that is not free is in exactly one place: a live box, the free
 //!   list of its class (`SizeClass::free`, only for slots of the current page), or the free list
 //!   of its page (`Page::free`). `Page::released` is the length of the page's free list.
@@ -29,10 +31,28 @@
 //!
 //! - A6. A chunk is aligned to `CHUNK_SIZE`. Its first page holds the `Chunk` header, and the
 //!   other pages serve the classes. `Chunk::free_count` counts its pages that are free: those in
-//!   its free page list and those never used (from `Chunk::unused` on). A chunk is in the
-//!   arena's list of chunks with free pages if and only if `free_count > 0`.
-//! - A7. A chunk goes back to the allocator only when all its pages are free. Then no class and
-//!   no box refers to any of them (A1, A3), and it leaves the list first.
+//!   its free list and its clean pages, each once, because a free page is in exactly one of the
+//!   two (A1). A chunk is in the arena's list of chunks with free pages if and only if
+//!   `free_count > 0`.
+//! - A7. A chunk goes back to the allocator only when all its pages are free, clean pages
+//!   included. Then no class and no box refers to any of them (A1, A3), and it leaves the list
+//!   first.
+//!
+//! Free pages give their memory back to the system without being unmapped:
+//!
+//! - A8. Nothing reads a clean page before it is handed out again. A clean page was never used,
+//!   or its memory was released, so it may read as zeros, as its old contents or as anything
+//!   else. `take_page` writes its header (`Page::init`) before it returns it, `fresh_page` sets
+//!   every field of the header and the link of every slot, and a box is written whole before it
+//!   is read. A free page in the free list is different: its header holds the link to the next
+//!   free page, so it is released only after it left the free list.
+//! - A9. The arena releases memory in whole pages of the system (`system::page_size`), and only
+//!   a system page whose arena pages are all clean after the release. The system page that holds
+//!   the chunk header is never released. `Chunk::released` marks the arena pages of released
+//!   system pages. Before `take_page` hands out one of them, it tells the system that the whole
+//!   system page is used again (`system::reuse`) and clears the marks of all its arena pages. A
+//!   page that was never used and shares a system page with released ones is marked too, so it
+//!   takes the same path.
 
 use std::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
@@ -108,6 +128,58 @@ mod system {
         // longer used.
         unsafe { libc::munmap(chunk.as_ptr().cast(), CHUNK_SIZE) };
     }
+
+    /// The size of a page of the system, or `None` if the arena cannot release memory in pages
+    /// of that size.
+    pub(super) fn page_size() -> Option<usize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SIZE: AtomicUsize = AtomicUsize::new(0);
+        let mut size = SIZE.load(Ordering::Relaxed);
+        if size == 0 {
+            // SAFETY: `sysconf` reads a value of the system and has no other effect.
+            size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(1);
+            SIZE.store(size, Ordering::Relaxed);
+        }
+        (size.is_power_of_two() && (super::PAGE_SIZE..CHUNK_SIZE).contains(&size)).then_some(size)
+    }
+
+    /// Lets the system take back the memory of a range of a chunk. The range stays mapped, and
+    /// reads as zeros or as its old contents (A8).
+    ///
+    /// # Safety
+    ///
+    /// The range must lie within a chunk from `map`, be aligned to `page_size`, and nothing may
+    /// read it before writing it.
+    pub(super) unsafe fn release(start: NonNull<u8>, length: usize) {
+        // On macOS, `MADV_FREE_REUSABLE` takes the pages out of the footprint at once.
+        // `MADV_FREE` would leave them in it until the system needs memory.
+        #[cfg(target_vendor = "apple")]
+        let advice = libc::MADV_FREE_REUSABLE;
+        // On Linux, private anonymous pages read as zeros after `MADV_DONTNEED`, and the
+        // resident size drops at once.
+        #[cfg(not(target_vendor = "apple"))]
+        let advice = libc::MADV_DONTNEED;
+        // SAFETY: The caller ensures that the range is page aligned, mapped, and unused. If the
+        // call fails, the memory stays with the process, which is also correct.
+        unsafe { libc::madvise(start.as_ptr().cast(), length, advice) };
+    }
+
+    /// Tells the system that a released range is used again.
+    ///
+    /// # Safety
+    ///
+    /// The range must be one that `release` was called on, and not in use.
+    pub(super) unsafe fn reuse(start: NonNull<u8>, length: usize) {
+        // macOS counts a page released with `MADV_FREE_REUSABLE` as reusable until it gets
+        // `MADV_FREE_REUSE`, and may then drop its contents. Linux needs no call.
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: The caller ensures that the range is a page-aligned part of a mapping.
+        unsafe {
+            libc::madvise(start.as_ptr().cast(), length, libc::MADV_FREE_REUSE)
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = (start, length);
+    }
 }
 
 /// Memory for chunks, from the global allocator.
@@ -132,6 +204,21 @@ mod system {
         // SAFETY: `map` allocated the chunk with this layout.
         unsafe { dealloc(chunk.as_ptr(), CHUNK_LAYOUT) };
     }
+
+    /// Memory from the global allocator cannot be released in parts.
+    pub(super) const fn page_size() -> Option<usize> {
+        None
+    }
+
+    /// # Safety
+    ///
+    /// Never called, because `page_size` is `None`.
+    pub(super) unsafe fn release(_start: NonNull<u8>, _length: usize) {}
+
+    /// # Safety
+    ///
+    /// Never called, because nothing is released.
+    pub(super) unsafe fn reuse(_start: NonNull<u8>, _length: usize) {}
 }
 
 /// A free slot holds the address of the next free slot in the place of the box's vtable. The
@@ -187,7 +274,7 @@ struct Page {
     class: Cell<u8>,
     state: Cell<PageState>,
     /// The neighbours in the list of the class's pages with free slots. A free page uses `next`
-    /// for the free pages of its chunk.
+    /// for the free list of its chunk.
     prev: Cell<Option<NonNull<Page>>>,
     next: Cell<Option<NonNull<Page>>>,
 }
@@ -226,14 +313,20 @@ impl Page {
     }
 }
 
+/// A set of the pages of a chunk, one bit for each page index.
+type PageSet = u128;
+const _: () = assert!(CHUNK_PAGES <= PageSet::BITS as usize);
+
 #[derive(Debug)]
 struct Chunk {
-    /// Free pages that were used before, linked through `Page::next`.
+    /// Free pages whose headers are used, linked through `Page::next`.
     free: Cell<Option<NonNull<Page>>>,
-    /// The number of free pages: those in `free`, and those from `unused` on.
+    /// The number of free pages: those in `free`, and the clean pages.
     free_count: Cell<usize>,
-    /// The index of the first page that was never used.
-    unused: Cell<usize>,
+    /// Free pages that were never used or whose memory was released (A8).
+    clean: Cell<PageSet>,
+    /// Pages in released system pages that were not used since (A9). A subset of `clean`.
+    released: Cell<PageSet>,
     /// The neighbours in the arena's list of chunks with free pages.
     prev: Cell<Option<NonNull<Chunk>>>,
     next: Cell<Option<NonNull<Chunk>>>,
@@ -242,6 +335,8 @@ struct Chunk {
 impl Chunk {
     /// The pages of a chunk that serve classes. The first page holds the header.
     const PAGES: usize = CHUNK_PAGES - 1;
+    /// The set of those pages.
+    const ALL: PageSet = (PageSet::MAX >> (PageSet::BITS as usize - CHUNK_PAGES)) & !1;
 
     fn new() -> NonNull<Self> {
         let chunk = system::map().cast::<Self>();
@@ -250,7 +345,8 @@ impl Chunk {
             chunk.write(Self {
                 free: Cell::new(None),
                 free_count: Cell::new(Self::PAGES),
-                unused: Cell::new(1),
+                clean: Cell::new(Self::ALL),
+                released: Cell::new(0),
                 prev: Cell::new(None),
                 next: Cell::new(None),
             });
@@ -264,6 +360,18 @@ impl Chunk {
     unsafe fn free(chunk: NonNull<Self>) {
         // SAFETY: Chunk::new mapped the chunk, and the header needs no drop.
         unsafe { system::unmap(chunk.cast()) };
+    }
+
+    /// The page with an index.
+    fn page(chunk: NonNull<Self>, index: usize) -> NonNull<Page> {
+        debug_assert!(index < CHUNK_PAGES);
+        // SAFETY: The index is within the chunk.
+        unsafe { chunk.cast::<u8>().add(index * PAGE_SIZE) }.cast()
+    }
+
+    /// The index of a page in its chunk.
+    fn index_of(page: NonNull<Page>) -> usize {
+        (page.addr().get() & (CHUNK_SIZE - 1)) / PAGE_SIZE
     }
 
     /// The chunk that holds a page.
@@ -293,7 +401,7 @@ pub(crate) struct ArenaUsage {
     pub(crate) mapped: usize,
     /// Pages that serve a size class.
     pub(crate) live: usize,
-    /// Free pages that were used before, whose memory the arena keeps.
+    /// Free pages whose memory the arena keeps: free pages that are not clean (A8).
     pub(crate) free: usize,
 }
 
@@ -306,8 +414,8 @@ pub(crate) struct Arena {
     free_pages: usize,
     /// Chunks taken from the allocator and not given back.
     chunks: usize,
-    /// Pages of those chunks that were ever used.
-    used_pages: usize,
+    /// The clean pages of those chunks (A8).
+    clean_pages: usize,
 }
 
 impl Default for Arena {
@@ -317,7 +425,7 @@ impl Default for Arena {
             chunks_with_free: None,
             free_pages: 0,
             chunks: 0,
-            used_pages: 0,
+            clean_pages: 0,
         }
     }
 }
@@ -461,6 +569,7 @@ impl Arena {
             let chunk = Chunk::new();
             self.chunks += 1;
             self.free_pages += Chunk::PAGES;
+            self.clean_pages += Chunk::PAGES;
             self.link_chunk(chunk);
             chunk
         });
@@ -471,14 +580,17 @@ impl Arena {
             chunk_ref.free.set(unsafe { page.as_ref() }.next.take());
             page
         } else {
-            // A6: a chunk with free pages and an empty free list has unused pages.
-            let index = chunk_ref.unused.get();
-            debug_assert!(index < CHUNK_PAGES);
-            chunk_ref.unused.set(index + 1);
-            self.used_pages += 1;
-            // SAFETY: The index is within the chunk.
-            let page = unsafe { chunk.cast::<u8>().add(index * PAGE_SIZE) }.cast::<Page>();
-            // SAFETY: The page was never used.
+            // A6: a chunk with free pages and an empty free list has clean pages.
+            let clean = chunk_ref.clean.get();
+            debug_assert_ne!(clean, 0);
+            let index = clean.trailing_zeros() as usize;
+            chunk_ref.clean.set(clean & !(1 << index));
+            self.clean_pages -= 1;
+            if chunk_ref.released.get() & (1 << index) != 0 {
+                Self::reuse(chunk, index);
+            }
+            let page = Chunk::page(chunk, index);
+            // SAFETY: The page is clean, so nothing reads it until it is written (A8).
             unsafe { Page::init(page) };
             page
         };
@@ -508,7 +620,7 @@ impl Arena {
         if free_count == Chunk::PAGES && self.free_pages - Chunk::PAGES >= POOL_PAGES {
             self.unlink_chunk(chunk);
             self.free_pages -= Chunk::PAGES;
-            self.used_pages -= chunk_ref.unused.get() - 1;
+            self.clean_pages -= chunk_ref.clean.get().count_ones() as usize;
             self.chunks -= 1;
             // SAFETY: All pages of the chunk are free (A7), and it left the list.
             unsafe { Chunk::free(chunk) };
@@ -574,24 +686,170 @@ impl Arena {
         }
     }
 
+    /// Tells the system that a released system page is used again, before a page of it is
+    /// handed out (A9).
+    #[cold]
+    fn reuse(chunk: NonNull<Chunk>, index: usize) {
+        let system_page = system::page_size().expect("only system pages are released");
+        let per_system_page = system_page / PAGE_SIZE;
+        let first = index / per_system_page * per_system_page;
+        let pages: PageSet = ((1 << per_system_page) - 1) << first;
+        // SAFETY: The arena owns the chunk.
+        let chunk_ref = unsafe { chunk.as_ref() };
+        chunk_ref.released.set(chunk_ref.released.get() & !pages);
+        // SAFETY: The system page lies within the chunk, and `release` was called on it. All its
+        // arena pages are clean (A9), so none is in use.
+        unsafe { system::reuse(Chunk::page(chunk, first).cast(), system_page) };
+    }
+
+    /// Lets the system take back the memory of the free pages, without unmapping them. Returns
+    /// the number of bytes released.
+    pub(crate) fn release_free_pages(&mut self) -> usize {
+        let Some(system_page) = system::page_size() else {
+            return 0;
+        };
+        let per_system_page = system_page / PAGE_SIZE;
+        let mut released = 0;
+        let mut next_chunk = self.chunks_with_free;
+        while let Some(chunk) = next_chunk {
+            // SAFETY: The arena owns the chunks in its list.
+            let chunk_ref = unsafe { chunk.as_ref() };
+            next_chunk = chunk_ref.next.get();
+            released += self.release_chunk(chunk_ref, chunk, per_system_page);
+        }
+        released * PAGE_SIZE
+    }
+
+    /// See `release_free_pages`. Returns the number of arena pages that were released.
+    fn release_chunk(
+        &mut self,
+        chunk_ref: &Chunk,
+        chunk: NonNull<Chunk>,
+        per_system_page: usize,
+    ) -> usize {
+        // The pages in the free list.
+        let mut candidates: PageSet = 0;
+        let mut page = chunk_ref.free.get();
+        while let Some(current) = page {
+            candidates |= 1 << Chunk::index_of(current);
+            // SAFETY: The arena owns the free pages of its chunks.
+            page = unsafe { current.as_ref() }.next.get();
+        }
+        if candidates == 0 {
+            return 0;
+        }
+
+        // A9: only system pages whose arena pages all become clean, and never the system page
+        // of the header.
+        let releasable = candidates | chunk_ref.clean.get();
+        let group: PageSet = (1 << per_system_page) - 1;
+        let mut system_pages: PageSet = 0;
+        for first in (per_system_page..CHUNK_PAGES).step_by(per_system_page) {
+            let pages = group << first;
+            if releasable & pages == pages && candidates & pages != 0 {
+                system_pages |= pages;
+            }
+        }
+        let moved = candidates & system_pages;
+        if moved == 0 {
+            return 0;
+        }
+
+        // A8: the moved pages leave the free list before their memory goes, since the list
+        // runs through their headers.
+        let mut kept: Option<NonNull<Page>> = None;
+        let mut page = chunk_ref.free.get();
+        while let Some(current) = page {
+            // SAFETY: The arena owns the free pages of its chunks, and the moved pages are
+            // still intact while the list is rebuilt.
+            let current_ref = unsafe { current.as_ref() };
+            page = current_ref.next.get();
+            if moved & (1 << Chunk::index_of(current)) == 0 {
+                current_ref.next.set(kept);
+                kept = Some(current);
+            }
+        }
+        chunk_ref.free.set(kept);
+        chunk_ref.clean.set(chunk_ref.clean.get() | moved);
+        chunk_ref
+            .released
+            .set(chunk_ref.released.get() | system_pages);
+        let count = moved.count_ones() as usize;
+        self.clean_pages += count;
+
+        // Release runs of system pages, one call for each run.
+        let mut rest = system_pages;
+        while rest != 0 {
+            let first = rest.trailing_zeros() as usize;
+            let run = (rest >> first).trailing_ones() as usize;
+            rest &= !(((1 << run) - 1) << first);
+            let start = Chunk::page(chunk, first).cast::<u8>();
+            #[cfg(debug_assertions)]
+            // SAFETY: The pages are clean and in no list, so nothing reads them (A8). The
+            // pattern makes a read of a released page visible in tests where the system keeps
+            // the old contents.
+            unsafe {
+                start.write_bytes(0xA5, run * PAGE_SIZE);
+            }
+            // SAFETY: The run is aligned to a system page, lies within the chunk, and holds
+            // only clean pages (A9).
+            unsafe { system::release(start, run * PAGE_SIZE) };
+        }
+        count
+    }
+
     /// How the arena's chunks are used, in bytes.
     pub(crate) const fn usage(&self) -> ArenaUsage {
-        let pages = self.chunks * Chunk::PAGES;
-        let never_used = pages - self.used_pages;
         ArenaUsage {
             mapped: self.chunks * CHUNK_SIZE,
-            live: (pages - self.free_pages) * PAGE_SIZE,
-            free: (self.free_pages - never_used) * PAGE_SIZE,
+            live: (self.chunks * Chunk::PAGES - self.free_pages) * PAGE_SIZE,
+            free: (self.free_pages - self.clean_pages) * PAGE_SIZE,
         }
     }
 
-    /// The pages of the arena's chunks that were ever used, and the free pages among them.
+    /// The pages of the arena's chunks that are not clean, and the free pages among them.
     #[cfg(test)]
     pub(crate) const fn page_counts(&self) -> (usize, usize) {
         (
-            self.used_pages,
-            self.free_pages - (self.chunks * Chunk::PAGES - self.used_pages),
+            self.chunks * Chunk::PAGES - self.clean_pages,
+            self.free_pages - self.clean_pages,
         )
+    }
+
+    /// Checks A6 and A9 for the chunks with free pages: each free page is in the free list or
+    /// among the clean pages, never both, and `free_count` counts each once.
+    #[cfg(test)]
+    pub(crate) fn check_free_pages(&self) {
+        let mut free_pages = 0;
+        let mut chunk = self.chunks_with_free;
+        while let Some(current) = chunk {
+            // SAFETY: The arena owns the chunks in its list.
+            let chunk_ref = unsafe { current.as_ref() };
+            let mut listed: PageSet = 0;
+            let mut page = chunk_ref.free.get();
+            while let Some(free) = page {
+                let bit = 1 << Chunk::index_of(free);
+                assert_eq!(listed & bit, 0, "a page is twice in the free list");
+                listed |= bit;
+                // SAFETY: The arena owns the free pages of its chunks.
+                let free_ref = unsafe { free.as_ref() };
+                assert_eq!(free_ref.state.get(), PageState::Empty);
+                page = free_ref.next.get();
+            }
+            let clean = chunk_ref.clean.get();
+            assert_eq!(listed & clean, 0, "a clean page is in the free list");
+            assert_eq!(clean & !Chunk::ALL, 0, "the header page is clean");
+            assert_eq!(
+                chunk_ref.released.get() & !clean,
+                0,
+                "a released page is in use"
+            );
+            let count = (listed | clean).count_ones() as usize;
+            assert_eq!(chunk_ref.free_count.get(), count);
+            free_pages += count;
+            chunk = chunk_ref.next.get();
+        }
+        assert_eq!(free_pages, self.free_pages);
     }
 
     /// The number of chunks that the arena holds.
@@ -627,7 +885,9 @@ impl Drop for Arena {
 #[cfg(test)]
 mod tests {
     use super::{BOX_ALIGNMENT, CHUNK_PAGES, PAGE_SIZE, POOL_PAGES, Page};
-    use crate::{BOA_GC, Gc, force_collect, force_collect_young, test::run_test};
+    use crate::{
+        BOA_GC, Gc, force_collect, force_collect_young, release_free_memory, test::run_test,
+    };
 
     /// The pages that were ever used, and the free pages among them.
     fn pages() -> (usize, usize) {
@@ -776,6 +1036,142 @@ mod tests {
                     .enumerate()
                     .all(|(i, gc)| **gc == [i as u64; 50])
             );
+        });
+    }
+
+    fn arena_free_bytes() -> usize {
+        BOA_GC.with(|gc| {
+            let gc = gc.borrow();
+            gc.arena.check_free_pages();
+            gc.arena.usage().free
+        })
+    }
+
+    /// Whether this platform releases memory, so that tests can expect it.
+    fn releases() -> bool {
+        super::system::page_size().is_some()
+    }
+
+    #[test]
+    fn released_pages_serve_new_boxes_with_every_value_intact() {
+        run_test(|| {
+            crate::test::without_stress();
+            let per_page = boxes_per_page::<u64>();
+            // Some pages keep a box, so their chunks and system pages stay partly in use.
+            let boxes: Vec<_> = (0..3 * CHUNK_PAGES * per_page)
+                .map(|i| Gc::new(i as u64))
+                .collect();
+            let survivors: Vec<_> = boxes.iter().step_by(13 * per_page).cloned().collect();
+            drop(boxes);
+            force_collect();
+            let before = arena_free_bytes();
+            assert!(before > 0);
+
+            let released = release_free_memory().arena_bytes;
+            let after = arena_free_bytes();
+            if releases() {
+                assert!(released > 0);
+                assert_eq!(before - after, released);
+            } else {
+                assert_eq!((released, after), (0, before));
+            }
+
+            // New boxes of two sizes take the released pages again.
+            let small: Vec<_> = (0..2 * CHUNK_PAGES * per_page)
+                .map(|i| Gc::new(i as u64))
+                .collect();
+            let large: Vec<_> = (0..CHUNK_PAGES * boxes_per_page::<[u64; 9]>())
+                .map(|i| Gc::new([i as u64; 9]))
+                .collect();
+            arena_free_bytes();
+            assert!(small.iter().enumerate().all(|(i, gc)| **gc == i as u64));
+            assert!(
+                large
+                    .iter()
+                    .enumerate()
+                    .all(|(i, gc)| **gc == [i as u64; 9])
+            );
+            assert!(
+                survivors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, gc)| **gc == (i * 13 * per_page) as u64)
+            );
+        });
+    }
+
+    #[test]
+    fn a_chunk_with_released_pages_goes_back_when_all_its_pages_are_free() {
+        run_test(|| {
+            crate::test::without_stress();
+            let per_page = boxes_per_page::<u64>();
+            let boxes: Vec<_> = (0..3 * POOL_PAGES * per_page)
+                .map(|i| Gc::new(i as u64))
+                .collect();
+            // Every other run of 16 pages dies, so released pages sit next to live ones.
+            let (dead, live): (Vec<_>, Vec<_>) = boxes
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| (i / per_page / 16).is_multiple_of(2));
+            drop(dead);
+            force_collect();
+            release_free_memory();
+            arena_free_bytes();
+
+            drop(live);
+            force_collect();
+            arena_free_bytes();
+            let nursery_chunks = POOL_PAGES.div_ceil(CHUNK_PAGES - 1);
+            let after = chunks();
+            assert!(
+                after <= nursery_chunks + 2,
+                "{after} chunks after freeing all boxes"
+            );
+        });
+    }
+
+    /// Like `random_allocations_keep_every_live_value`, with releases, and with the collections
+    /// of `gc-stress` when it is on.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn random_allocations_survive_releases() {
+        #[cfg(feature = "gc-stress")]
+        const ROUNDS: u64 = 3_000;
+        #[cfg(not(feature = "gc-stress"))]
+        const ROUNDS: u64 = 60_000;
+        run_test(|| {
+            let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+            let mut random = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut live: Vec<(u64, Gc<u64>, Gc<[u64; 20]>)> = Vec::new();
+            for n in 0..ROUNDS {
+                let r = random();
+                live.push((n, Gc::new(n), Gc::new([n; 20])));
+                if r % 3 == 0 {
+                    let index = (random() as usize) % live.len();
+                    live.swap_remove(index);
+                }
+                if r % 4000 == 0 {
+                    live.retain(|_| random() % 8 == 0);
+                }
+                match r % 1500 {
+                    0 => {
+                        release_free_memory();
+                    }
+                    1 => force_collect(),
+                    _ => {}
+                }
+            }
+            release_free_memory();
+            arena_free_bytes();
+            for (n, small, large) in &live {
+                assert_eq!(**small, *n);
+                assert!(large.iter().all(|v| v == n));
+            }
         });
     }
 

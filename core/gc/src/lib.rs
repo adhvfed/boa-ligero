@@ -879,6 +879,33 @@ pub fn force_collect() {
 #[cfg(test)]
 mod test;
 
+/// Memory that [`release_free_memory`] gave back to the system, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReleasedMemory {
+    /// Free pages of the collector's small boxes. They stay mapped and are reused for the next
+    /// boxes.
+    pub arena_bytes: usize,
+}
+
+/// Gives the memory that this thread's heap does not use back to the system, for example when a
+/// page goes idle or into the background.
+///
+/// This runs a full collection and releases the memory of all free pages of the collector's
+/// small boxes without unmapping them. Later allocations take the released pages again, so this
+/// costs page faults when the heap grows again. It does nothing on platforms where the collector
+/// does not map its own memory (Windows, wasm and Miri), except for the collection.
+#[allow(clippy::must_use_candidate)]
+pub fn release_free_memory() -> ReleasedMemory {
+    let arena_bytes = BOA_GC.with(|current| {
+        let mut gc = current.borrow_mut();
+        if gc.runtime.bytes_allocated > 0 {
+            Collector::collect(&mut gc, false);
+        }
+        gc.arena.release_free_pages()
+    });
+    ReleasedMemory { arena_bytes }
+}
+
 /// Runs a collection of the young generation: the allocations made since the last collection.
 ///
 /// Tests use it to check what such a collection keeps. Programs have no reason to call it.
