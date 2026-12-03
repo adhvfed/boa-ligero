@@ -664,6 +664,53 @@ impl IndexedProperties {
         }
     }
 
+    /// Sets the elements `start..end` of writable dense storage to `value`, and
+    /// appends the ones past its end. The elements after `end` stay. Widens the
+    /// storage when `value` needs it.
+    /// Returns `false`, and changes nothing, when the storage is not writable
+    /// dense storage or `start` is past its end.
+    pub(crate) fn fill_dense_range(&mut self, start: usize, end: usize, value: &JsValue) -> bool {
+        let Some(len) = self.dense_len() else {
+            return false;
+        };
+        if start > len {
+            return false;
+        }
+        if start >= end {
+            return true;
+        }
+        let kept = end.min(len);
+        match self {
+            Self::DenseI32(vec) if let Some(value) = value.as_i32() => {
+                vec[start..kept].fill(value);
+                vec.resize(end.max(len), value);
+            }
+            Self::DenseI32(vec) if let Some(value) = value.as_number() => {
+                let mut wide: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
+                wide[start..kept].fill(value);
+                wide.resize(end.max(len), value);
+                *self = Self::DenseF64(wide);
+            }
+            Self::DenseF64(vec) if let Some(value) = value.as_number() => {
+                vec[start..kept].fill(value);
+                vec.resize(end.max(len), value);
+            }
+            Self::DenseElement(vec) => {
+                vec[start..kept].fill(value.clone());
+                vec.resize(end.max(len), value.clone());
+            }
+            _ => {
+                let mut values = self
+                    .to_dense_values()
+                    .expect("writable dense storage has values");
+                values[start..kept].fill(value.clone());
+                values.resize(end.max(len), value.clone());
+                *self = Self::DenseElement(values);
+            }
+        }
+        true
+    }
+
     /// Whether there are no elements. Storage that is not dense counts as not empty.
     #[inline]
     pub(crate) fn is_known_empty(&self) -> bool {

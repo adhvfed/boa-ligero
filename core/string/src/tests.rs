@@ -688,3 +688,13 @@ fn index_of_matches_its_definition() {
         }
     }
 }
+
+#[test]
+fn extend_from_within_copies_a_range() {
+    let mut builder = Latin1JsStringBuilder::new();
+    builder.extend_from_slice(b"abc");
+    builder.extend_from_within(1..3);
+    builder.extend_from_within(0..5);
+    builder.extend_from_within(2..2);
+    assert_eq!(builder.as_slice(), b"abcbcabcbc");
+}

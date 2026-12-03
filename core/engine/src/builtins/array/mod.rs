@@ -31,6 +31,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::{IntegerOrInfinity, JsValue},
+    vm::NATIVE_WORK_CHUNK,
 };
 use std::cmp::{Ordering, min};
 
@@ -2171,6 +2172,11 @@ impl Array {
 
         let value = args.get_or_undefined(0);
 
+        if Self::fill_dense(&o, k, final_, value, context)? {
+            // 12. Return O.
+            return Ok(o.into());
+        }
+
         // 11. Repeat, while k < final,
         while k < final_ {
             context.consume_native_loop_iterations(1)?;
@@ -2183,6 +2189,71 @@ impl Array {
         }
         // 12. Return O.
         Ok(o.into())
+    }
+
+    /// Steps 11 and 12 of `Array.prototype.fill` for an array whose elements are in
+    /// writable dense storage, as far as it can write them without observable
+    /// steps. Returns `false`, having written nothing, when it cannot.
+    ///
+    /// Each `Set` then writes an own writable data element, or creates one past
+    /// the end of the storage. Creating one is ordinary when the array is
+    /// extensible and no object on its prototype chain has an element: the
+    /// chain is the original `Array.prototype` and `Object.prototype`, and
+    /// neither has one.
+    fn fill_dense(
+        o: &JsObject,
+        start: u64,
+        end: u64,
+        value: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        if start >= end || !o.is_array() {
+            return Ok(false);
+        }
+        let Some(dense_len) = o.borrow().properties().indexed_properties.dense_len() else {
+            return Ok(false);
+        };
+        // An array has fewer than 2^32 elements.
+        let (start, end) = (start as usize, end as usize);
+        if start > dense_len {
+            return Ok(false);
+        }
+        if end > dense_len {
+            let constructors = context.intrinsics().constructors();
+            let array_prototype = constructors.array().prototype();
+            let object_prototype = constructors.object().prototype();
+            let has_no_elements = |object: &JsObject| {
+                object
+                    .borrow()
+                    .properties()
+                    .indexed_properties
+                    .is_known_empty()
+            };
+            if !o.extensible()
+                || o.prototype().as_ref() != Some(&array_prototype)
+                || array_prototype.prototype().as_ref() != Some(&object_prototype)
+                || !has_no_elements(&array_prototype)
+                || !has_no_elements(&object_prototype)
+            {
+                return Ok(false);
+            }
+        }
+        // The work of each chunk is charged before it is done, so a deadline
+        // or budget can stop the fill between two chunks, like a `Set` that
+        // throws.
+        let mut k = start;
+        while k < end {
+            let chunk_end = end.min(k + NATIVE_WORK_CHUNK);
+            context.charge_native_work((chunk_end - k) as u64)?;
+            let filled = o
+                .borrow_mut()
+                .properties_mut()
+                .indexed_properties
+                .fill_dense_range(k, chunk_end, value);
+            debug_assert!(filled, "the storage stays writable and dense");
+            k = chunk_end;
+        }
+        Ok(true)
     }
 
     /// `Array.prototype.includes( valueToFind [, fromIndex] )`

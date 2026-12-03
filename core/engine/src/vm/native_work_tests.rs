@@ -252,3 +252,42 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
     assert_charges(setup, ("s.indexOf('x')", 2), ("s.indexOf('y')", 5001));
     assert_charges(setup, ("s.includes('x')", 2), ("s.includes('y')", 5001));
 }
+
+#[test]
+fn repeat_stops_and_charges_the_code_units_it_copies() {
+    assert_stops_at_limits("", "'x'.repeat(2 ** 28)");
+    assert_stops_at_limits("", "'\\u0100'.repeat(2 ** 27)");
+    assert_charges("", ("'abcd'.repeat(1)", 4), ("'abcd'.repeat(1000)", 4000));
+    assert_charges(
+        "",
+        ("'\\u0100b'.repeat(1)", 2),
+        ("'\\u0100b'.repeat(1000)", 2000),
+    );
+}
+
+#[test]
+fn fill_stops_and_charges_the_elements_it_writes() {
+    assert_stops_at_limits("var a = new Array(2 ** 26);", "a.fill(0)");
+    assert_stops_at_limits("var a = new Array(2 ** 26);", "a.fill('a')");
+    let setup = "var a = new Array(5000); var b = new Array(5000).fill(0);";
+    assert_charges(setup, ("a.fill(0, 0, 1)", 1), ("a.fill(0, 0, 5000)", 5000));
+    assert_charges(
+        setup,
+        ("b.fill(1.5, 0, 1)", 1),
+        ("b.fill(1.5, 0, 5000)", 5000),
+    );
+}
+
+#[test]
+fn fill_of_a_range_keeps_the_other_elements() {
+    let mut context = Context::default();
+    assert_eq!(
+        eval(
+            &mut context,
+            "[[1, 2, 3, 4].fill(0, 1, -1), [1.5, 2.5, 3.5].fill(7, 0, 1), \
+             ['a', 'b', 'c'].fill(1, 1, 2), [1, 2, 3].fill(0.5, 1, 2), new Array(4).fill(1, 0, 2)]\
+             .map(a => a.join()).join(' ')"
+        ),
+        JsValue::new(js_string!("1,0,0,4 7,2.5,3.5 a,1,c 1,0.5,3 1,1,,"))
+    );
+}

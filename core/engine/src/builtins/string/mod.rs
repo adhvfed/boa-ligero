@@ -18,7 +18,10 @@ use crate::{
     object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::{Attribute, PropertyDescriptor},
     realm::Realm,
-    string::{CodePoint, JsStr as StrSlice, StaticJsStrings},
+    string::{
+        CodePoint, JsStr as StrSlice, JsStrVariant, Latin1JsStringBuilder, StaticJsStrings,
+        Utf16JsStringBuilder,
+    },
     symbol::JsSymbol,
     value::IntegerOrInfinity,
     vm::NATIVE_WORK_CHUNK,
@@ -776,15 +779,36 @@ impl String {
         // rejected without proportional memory work.
         context.consume_loop_iterations(n as u64)?;
 
-        // Keep the best-effort allocation bounded so a configured loop limit
-        // can reject hostile counts before memory is reserved proportionally.
-        let mut result = Vec::with_capacity(n.min(1024));
-        for _ in 0..n {
-            result.push(string.as_str());
-        }
-
         // 6. Return the String value that is made from n copies of S appended together.
-        Ok(JsString::concat_array(&result).into())
+        // The result is one allocation. Each copy doubles the text that is
+        // already there, so the copies run at the speed of `memcpy`, and the
+        // checks of the deadline happen between them.
+        let total = len * n;
+        macro_rules! repeat {
+            ($builder:ty, $units:expr) => {{
+                let mut result = <$builder>::with_capacity(total);
+                context.charge_native_work(len as u64)?;
+                result.extend_from_slice($units);
+                while result.len() < total {
+                    let count = result
+                        .len()
+                        .min(total - result.len())
+                        .min(NATIVE_WORK_CHUNK);
+                    context.charge_native_work(count as u64)?;
+                    result.extend_from_within(0..count);
+                }
+                result
+            }};
+        }
+        let result = match string.as_str().variant() {
+            JsStrVariant::Latin1(units) => {
+                let result = repeat!(Latin1JsStringBuilder, units);
+                // SAFETY: Copies of Latin-1 text are Latin-1 text.
+                unsafe { result.build_as_latin1() }
+            }
+            JsStrVariant::Utf16(units) => repeat!(Utf16JsStringBuilder, units).build(),
+        };
+        Ok(result.into())
     }
 
     /// `String.prototype.slice( beginIndex [, endIndex] )`

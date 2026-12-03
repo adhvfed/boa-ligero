@@ -220,6 +220,33 @@ impl<D: InternalStringType> JsStringBuilder<D> {
         }
     }
 
+    /// Appends a copy of the elements in `range`, like [`Vec::extend_from_within`].
+    ///
+    /// # Panics
+    ///
+    /// If `range` is not within the length of the builder.
+    #[inline]
+    pub fn extend_from_within(&mut self, range: std::ops::Range<usize>) {
+        assert!(
+            range.start <= range.end && range.end <= self.len(),
+            "range out of bounds"
+        );
+        let count = range.end - range.start;
+        if count == 0 {
+            return;
+        }
+        self.allocate_if_needed(self.len() + count);
+        // SAFETY: The builder is allocated, because it has at least `range.end`
+        // elements. The source `range` is within the initialized length, the
+        // destination starts at the length and fits in the capacity, so the
+        // two do not overlap, and both are aligned for `D::Byte`.
+        unsafe {
+            let data = self.data();
+            ptr::copy_nonoverlapping(data.add(range.start), data.add(self.len()), count);
+        }
+        self.len += count;
+    }
+
     fn new_layout(cap: usize) -> Layout {
         let new_layout = Layout::array::<D::Byte>(cap)
             .and_then(|arr| Layout::new::<SequenceString<D>>().extend(arr))
