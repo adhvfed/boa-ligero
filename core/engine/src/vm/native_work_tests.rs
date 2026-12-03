@@ -167,3 +167,74 @@ fn a_regex_charges_its_steps() {
         ("/(a+)+$/.test(s)", steps),
     );
 }
+
+#[test]
+fn join_stops_and_charges_an_instruction_for_each_element() {
+    assert_stops_at_limits("var a = new Array(2 ** 26);", "a.join(',')");
+    let per_element = WORK_UNITS_PER_INSTRUCTION;
+    assert_charges(
+        "var a = new Array(1); var b = new Array(1000);",
+        ("a.join(',')", per_element),
+        ("b.join(',')", 1000 * per_element),
+    );
+}
+
+#[test]
+fn json_parse_stops_in_a_long_string_and_charges_the_text() {
+    assert_stops_at_limits(
+        "var t = '\"' + 'x'.repeat(2 ** 22) + '\"';",
+        "JSON.parse(t)",
+    );
+    assert_charges(
+        "var t = '\"x\"'; var u = '\"' + 'x'.repeat(5000) + '\"';",
+        ("JSON.parse(t)", 3),
+        ("JSON.parse(u)", 5002),
+    );
+}
+
+#[test]
+fn typed_array_loops_stop() {
+    let setup = "var t = new Uint8Array(2 ** 26);";
+    assert_stops_at_limits(setup, "t.fill(1)");
+    assert_stops_at_limits(setup, "t.join(',')");
+    assert_stops_at_limits(setup, "t.indexOf(1)");
+    assert_stops_at_limits(setup, "t.map(Math.abs)");
+}
+
+#[test]
+fn array_from_an_array_like_stops() {
+    assert_stops_at_limits("var o = { length: 2 ** 30 };", "Array.from(o)");
+}
+
+#[test]
+fn sort_stops_between_comparisons_and_leaves_the_array_unchanged() {
+    let setup = "var a = []; for (var i = 0; i < 2 ** 17; i++) a.push((i * 7919) % 1000);";
+    assert_stops_at_limits(setup, "a.sort()");
+
+    // Collecting 1000 elements costs 1000 instructions. Sorting them takes
+    // about 10,000 comparisons, which the budget does not cover.
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        "var b = []; for (var i = 0; i < 1000; i++) b.push((i * 7919) % 1000);",
+    );
+    context.set_instruction_budget(1500);
+    assert_stops(&mut context, "b.sort()", &EngineError::NoInstructionsRemain);
+    assert_eq!(
+        eval(&mut context, "b[1] === 919 && b[2] === 838"),
+        JsValue::new(true)
+    );
+}
+#[test]
+fn fill_of_an_array_like_stops() {
+    // Not an array: one `Set` for each element.
+    assert_stops_at_limits(
+        "var o = { length: 2 ** 30 };",
+        "Array.prototype.fill.call(o, 0)",
+    );
+}
+
+#[test]
+fn last_index_of_stops() {
+    assert_stops_at_limits("var s = 'x'.repeat(2 ** 22);", "s.lastIndexOf('yx')");
+}

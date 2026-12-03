@@ -1677,7 +1677,7 @@ impl JsValue {
         // 5. Let index be 0.
         // 6. Repeat, while index < len,
         for index in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let indexName be ! ToString(𝔽(index)).
             // b. Let next be ? Get(obj, indexName).

@@ -239,7 +239,7 @@ impl BuiltinTypedArray {
             // d. Let k be 0.
             // e. Repeat, while k < len,
             for (k, k_value) in values.iter().enumerate() {
-                context.consume_loop_iterations(1)?;
+                context.consume_native_loop_iterations(1)?;
 
                 // i. Let Pk be ! ToString(𝔽(k)).
                 // ii. Let kValue be the first element of values and remove that element from values.
@@ -278,7 +278,7 @@ impl BuiltinTypedArray {
         // 11. Let k be 0.
         // 12. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ? Get(arrayLike, Pk).
@@ -682,7 +682,7 @@ impl BuiltinTypedArray {
         // 6. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -775,7 +775,7 @@ impl BuiltinTypedArray {
 
         let ta = ta.upcast();
         for k in start_index..end_index {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Perform ! Set(O, Pk, value, true).
@@ -829,7 +829,7 @@ impl BuiltinTypedArray {
         // 8. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -1047,7 +1047,7 @@ impl BuiltinTypedArray {
         // 6. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -1114,7 +1114,7 @@ impl BuiltinTypedArray {
         // 11. Repeat, while k < len,
         let ta = ta.upcast();
         for k in k..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let elementK be ! Get(O, ! ToString(𝔽(k))).
             let element_k = ta.get(k, context).js_expect("Get cannot fail here")?;
@@ -1180,7 +1180,7 @@ impl BuiltinTypedArray {
         // 11. Repeat, while k < len,
         let ta = ta.upcast();
         for k in k..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let kPresent be ! HasProperty(O, ! ToString(𝔽(k))).
             // b. If kPresent is true, then
@@ -1235,7 +1235,7 @@ impl BuiltinTypedArray {
         // 8. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. If k > 0, set R to the string-concatenation of R and sep.
             if k > 0 {
@@ -1320,7 +1320,7 @@ impl BuiltinTypedArray {
         // 9. Repeat, while k ≥ 0,
         let ta = ta.upcast();
         for k in (0..k).rev() {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let kPresent be ! HasProperty(O, ! ToString(𝔽(k))).
             // b. If kPresent is true, then
@@ -1414,7 +1414,7 @@ impl BuiltinTypedArray {
         // 6. Let k be 0.
         // 7. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -1492,7 +1492,7 @@ impl BuiltinTypedArray {
 
         // 10. Repeat, while k < len,
         for k in k..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -1567,7 +1567,7 @@ impl BuiltinTypedArray {
 
         // 10. Repeat, while k ≥ 0,
         for k in (0..k).rev() {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -1615,7 +1615,7 @@ impl BuiltinTypedArray {
         let mut lower = 0;
         // 6. Repeat, while lower ≠ middle,
         while lower != middle {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let upper be len - lower - 1.
             let upper = len - lower - 1;
@@ -1666,7 +1666,7 @@ impl BuiltinTypedArray {
         // 6. Repeat, while k < length,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let from be ! ToString(𝔽(length - k - 1)).
             // b. Let Pk be ! ToString(𝔽(k)).
@@ -1843,6 +1843,7 @@ impl BuiltinTypedArray {
         }
 
         context.consume_loop_iterations(src_length)?;
+        context.charge_native_work(src_length)?;
 
         // 18. If IsSharedArrayBuffer(srcBuffer) is true, IsSharedArrayBuffer(targetBuffer) is true,
         //     and srcBuffer.[[ArrayBufferData]] is targetBuffer.[[ArrayBufferData]], let
@@ -2022,7 +2023,7 @@ impl BuiltinTypedArray {
         // 9. Repeat, while k < srcLength,
         let target = target.clone().upcast();
         for k in 0..src_length {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let value be ? Get(src, Pk).
@@ -2081,6 +2082,7 @@ impl BuiltinTypedArray {
         // 12. Let countBytes be max(endIndex - startIndex, 0).
         let count = end_index.saturating_sub(start_index);
         context.consume_loop_iterations(count)?;
+        context.charge_native_work(count)?;
 
         // 13. Let A be ? TypedArraySpeciesCreate(O, « 𝔽(countBytes) »).
         let target =
@@ -2272,7 +2274,7 @@ impl BuiltinTypedArray {
         // 6. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ! Get(O, Pk).
@@ -2582,7 +2584,7 @@ impl BuiltinTypedArray {
         let mut r = Vec::with_capacity((len + len.saturating_sub(1)) as usize);
 
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             if k > 0 {
                 r.extend(separator.iter());
@@ -2689,7 +2691,7 @@ impl BuiltinTypedArray {
         // 12. Repeat, while k < len,
         let ta = ta.upcast();
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             let value = if k == actual_index {
@@ -2871,7 +2873,7 @@ impl BuiltinTypedArray {
         // 3. Let k be 0.
         // 4. Repeat, while k < len,
         for (k, k_value) in values.into_iter().enumerate() {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be the first element of values and remove that element from values.
@@ -2969,6 +2971,7 @@ impl BuiltinTypedArray {
         // 9. Let elementLength be TypedArrayLength(srcRecord).
         let element_length = src_array.array_length(src_data.len());
         context.consume_loop_iterations(element_length)?;
+        context.charge_native_work(element_length)?;
         // 10. Let byteLength be elementSize × elementLength.
         let byte_length = element_size * element_length;
 
@@ -3211,7 +3214,7 @@ impl BuiltinTypedArray {
         // 3. Let k be 0.
         // 4. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kValue be ? Get(arrayLike, Pk).

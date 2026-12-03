@@ -642,7 +642,7 @@ impl Array {
             //     ...
             //     f. Set k to k + 1.
             for k in 0..len {
-                context.consume_loop_iterations(1)?;
+                context.consume_native_loop_iterations(1)?;
 
                 // a. Let Pk be ! ToString(𝔽(k)).
                 // b. Let kValue be ? Get(arrayLike, Pk).
@@ -877,7 +877,7 @@ impl Array {
                 }
                 // iv. Repeat, while k < len,
                 for k in 0..len {
-                    context.consume_loop_iterations(1)?;
+                    context.consume_native_loop_iterations(1)?;
 
                     // 1. Let P be ! ToString(𝔽(k)).
                     // 2. Let exists be ? HasProperty(E, P).
@@ -1025,7 +1025,7 @@ impl Array {
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
             // b. Let kPresent be ? HasProperty(O, Pk).
@@ -1080,7 +1080,7 @@ impl Array {
         // 6. Let k be 0.
         // 7. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. If k > 0, set R to the string-concatenation of R and sep.
             if k > 0 {
                 r.push(separator.clone());
@@ -1159,7 +1159,7 @@ impl Array {
         let mut lower = 0;
         // 5. Repeat, while lower ≠ middle,
         while lower != middle {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let upper be len - lower - 1.
             let upper = len - lower - 1;
             // Skipped: b. Let upperP be ! ToString(𝔽(upper)).
@@ -1230,7 +1230,7 @@ impl Array {
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for i in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let from be ! ToString(𝔽(len - k - 1)).
             let from = len - i - 1;
 
@@ -1311,7 +1311,7 @@ impl Array {
         // 5. Let k be 1.
         // 6. Repeat, while k < len,
         for k in 1..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let from be ! ToString(𝔽(k)).
             let from = k;
             // b. Let to be ! ToString(𝔽(k - 1)).
@@ -1373,7 +1373,7 @@ impl Array {
             let mut k = len;
             // c. Repeat, while k > 0,
             while k > 0 {
-                context.consume_loop_iterations(1)?;
+                context.consume_native_loop_iterations(1)?;
                 // i. Let from be ! ToString(𝔽(k - 1)).
                 let from = k - 1;
                 // ii. Let to be ! ToString(𝔽(k + argCount - 1)).
@@ -1440,7 +1440,7 @@ impl Array {
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
@@ -1504,7 +1504,7 @@ impl Array {
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let k_present be ? HasProperty(O, Pk).
             // c. If k_present is true, then
@@ -1616,14 +1616,17 @@ impl Array {
                 ) {
                     Ok((Some(found), scanned)) => {
                         context.consume_loop_iterations(scanned)?;
+                        context.charge_native_work(scanned)?;
                         return Ok(JsValue::from(found));
                     }
                     Ok((None, scanned)) => {
                         context.consume_loop_iterations(scanned)?;
+                        context.charge_native_work(scanned)?;
                         cursor = chunk_end;
                     }
                     Err((fallback_index, scanned)) => {
                         context.consume_loop_iterations(scanned)?;
+                        context.charge_native_work(scanned)?;
                         k = i64::from(fallback_index);
                         break;
                     }
@@ -1637,7 +1640,7 @@ impl Array {
         // 10. Repeat, while k < len,
         while k < len {
             // Charge native scans against the same loop limit as ECMAScript loops.
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let kPresent be ? HasProperty(O, ! ToString(𝔽(k))).
             // b. If kPresent is true, then
             // b.i. Let elementK be ? Get(O, ! ToString(𝔽(k))).
@@ -1713,7 +1716,7 @@ impl Array {
         // 8. Repeat, while k ≥ 0,
         while k >= 0 {
             // Charge native scans against the same loop limit as ECMAScript loops.
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let kPresent be ? HasProperty(O, ! ToString(𝔽(k))).
             // b. If kPresent is true, then
             // b.i. Let elementK be ? Get(O, ! ToString(𝔽(k))).
@@ -2052,7 +2055,7 @@ impl Array {
 
         // 6. Repeat, while R(sourceIndex) < sourceLen
         while source_index < source_len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let P be ToString(sourceIndex)
             let p = source_index;
@@ -2170,7 +2173,7 @@ impl Array {
 
         // 11. Repeat, while k < final,
         while k < final_ {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
             // b. Perform ? Set(O, Pk, value, true).
@@ -2243,7 +2246,7 @@ impl Array {
         // 10. Repeat, while k < len,
         while k < len {
             // Charge native scans against the same loop limit as ECMAScript loops.
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let elementK be ? Get(O, ! ToString(𝔽(k))).
             let element_k = o.get(k, context)?;
             // b. If SameValueZero(searchElement, elementK) is true, return true.
@@ -2304,7 +2307,7 @@ impl Array {
         let mut n: u64 = 0;
         // 14. Repeat, while k < final,
         while k < final_ {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
             // b. Let kPresent be ? HasProperty(O, Pk).
@@ -2389,7 +2392,7 @@ impl Array {
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. If k > 0, then
             if k > 0 {
                 // i. Set R to the string-concatenation of R and separator.
@@ -2511,7 +2514,7 @@ impl Array {
         // 13. Let k be 0.
         // 14. Repeat, while k < actualDeleteCount,
         for k in 0..actual_delete_count {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             // a. Let from be ! ToString(𝔽(actualStart + k)).
             // b. If ? HasProperty(O, from) is true, then
@@ -2535,7 +2538,7 @@ impl Array {
                 // a. Set k to actualStart.
                 // b. Repeat, while k < (len - actualDeleteCount),
                 for k in actual_start..(len - actual_delete_count) {
-                    context.consume_loop_iterations(1)?;
+                    context.consume_native_loop_iterations(1)?;
 
                     // i. Let from be ! ToString(𝔽(k + actualDeleteCount)).
                     let from = k + actual_delete_count;
@@ -2559,7 +2562,7 @@ impl Array {
                 // c. Set k to len.
                 // d. Repeat, while k > (len - actualDeleteCount + itemCount),
                 for k in ((len - actual_delete_count + item_count)..len).rev() {
-                    context.consume_loop_iterations(1)?;
+                    context.consume_native_loop_iterations(1)?;
 
                     // i. Perform ? DeletePropertyOrThrow(O, ! ToString(𝔽(k - 1))).
                     o.delete_property_or_throw(k, context)?;
@@ -2572,7 +2575,7 @@ impl Array {
                 // a. Set k to (len - actualDeleteCount).
                 // b. Repeat, while k > actualStart,
                 for k in (actual_start..len - actual_delete_count).rev() {
-                    context.consume_loop_iterations(1)?;
+                    context.consume_native_loop_iterations(1)?;
 
                     // i. Let from be ! ToString(𝔽(k + actualDeleteCount - 1)).
                     let from = k + actual_delete_count;
@@ -2657,7 +2660,7 @@ impl Array {
         let mut i = 0;
         // 16. Repeat, while i < actualStart,
         while i < actual_start {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             //     a. Let Pi be ! ToString(𝔽(i)).
             //     b. Let iValue be ? Get(O, Pi).
@@ -2687,7 +2690,7 @@ impl Array {
 
         // 18. Repeat, while i < newLen,
         while i < new_len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
 
             //     a. Let Pi be ! ToString(𝔽(i)).
             //     b. Let from be ! ToString(𝔽(r)).
@@ -2752,7 +2755,7 @@ impl Array {
         let mut to = 0u32;
         // 7. Repeat, while k < len,
         for idx in 0..length {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
@@ -2817,7 +2820,7 @@ impl Array {
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
@@ -2861,7 +2864,7 @@ impl Array {
         // 2. Let k be 0.
         // 3. Repeat, while k < len,
         for i in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. If holes is skip-holes, then
             let read = if skip_holes {
@@ -2887,6 +2890,12 @@ impl Array {
         let mut sort_err = Ok(());
         items.sort_by(|x, y| {
             if sort_err.is_ok() {
+                // A comparison costs an instruction, so that a long sort stops
+                // at the deadline and the budget.
+                if let Err(err) = context.charge_native_instructions(1) {
+                    sort_err = Err(err.into());
+                    return Ordering::Equal;
+                }
                 sort_compare(x, y, context).unwrap_or_else(|err| {
                     sort_err = Err(err);
                     Ordering::Equal
@@ -3074,7 +3083,7 @@ impl Array {
             let mut k_present = false;
             // b. Repeat, while kPresent is false and k < len,
             while !k_present && k < len {
-                context.consume_loop_iterations(1)?;
+                context.consume_native_loop_iterations(1)?;
                 // i. Let Pk be ! ToString(𝔽(k)).
                 let pk = k;
                 // ii. Set kPresent to ? HasProperty(O, Pk).
@@ -3099,7 +3108,7 @@ impl Array {
 
         // 9. Repeat, while k < len,
         while k < len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
             // b. Let kPresent be ? HasProperty(O, Pk).
@@ -3170,7 +3179,7 @@ impl Array {
             let mut k_present = false;
             // b. Repeat, while kPresent is false and k ≥ 0,
             while !k_present && k >= 0 {
-                context.consume_loop_iterations(1)?;
+                context.consume_native_loop_iterations(1)?;
                 // i. Let Pk be ! ToString(𝔽(k)).
                 let pk = k;
                 // ii. Set kPresent to ? HasProperty(O, Pk).
@@ -3195,7 +3204,7 @@ impl Array {
 
         // 9. Repeat, while k ≥ 0,
         while k >= 0 {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
             // b. Let kPresent be ? HasProperty(O, Pk).
@@ -3277,7 +3286,7 @@ impl Array {
 
         // 18. Repeat, while count > 0,
         while count > 0 {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let fromKey be ! ToString(𝔽(from)).
             let from_key = from;
 
@@ -3424,7 +3433,7 @@ impl Array {
         // 8. Let k be 0.
         // 9. Repeat, while k < len,
         for k in 0..len {
-            context.consume_loop_iterations(1)?;
+            context.consume_native_loop_iterations(1)?;
             // a. Let Pk be ! ToString(𝔽(k)).
             let from_value = if k == actual_index {
                 // b. If k is actualIndex, let fromValue be value.
@@ -3633,7 +3642,7 @@ pub(crate) fn find_via_predicate(
 
     // 4. For each integer k of indices, do
     for k in indices {
-        context.consume_loop_iterations(1)?;
+        context.consume_native_loop_iterations(1)?;
         // a. Let Pk be ! ToString(𝔽(k)).
         let pk = k;
 

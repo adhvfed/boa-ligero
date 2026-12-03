@@ -813,7 +813,7 @@ impl IteratorRecord {
     /// Charges one native iterator step and closes the iterator if the runtime
     /// loop limit has been exhausted.
     pub(crate) fn consume_loop_iteration(&self, context: &mut Context) -> JsResult<()> {
-        let Err(error) = context.consume_loop_iterations(1) else {
+        let Err(error) = context.consume_native_loop_iterations(1) else {
             return Ok(());
         };
 

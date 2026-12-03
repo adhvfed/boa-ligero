@@ -60,7 +60,7 @@ fn escape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
     // 6. Repeat, while k < len,
     //     a. Let C be the code unit at index k within string.
     for cp in &string {
-        context.consume_loop_iterations(1)?;
+        context.consume_native_loop_iterations(1)?;
 
         // b. If unescapedSet contains C, then
         if is_unescaped(cp) {
@@ -133,7 +133,7 @@ fn unescape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
     // 5. Repeat, while k < len,
     // a. Let C be the code unit at index k within string.
     while let Some(cp) = codepoints.next() {
-        context.consume_loop_iterations(1)?;
+        context.consume_native_loop_iterations(1)?;
 
         // b. If C is the code unit 0x0025 (PERCENT SIGN), then
         if cp != u16::from(b'%') {

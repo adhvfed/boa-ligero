@@ -21,6 +21,7 @@ use crate::{
     string::{CodePoint, StaticJsStrings},
     symbol::JsSymbol,
     value::IntegerOrInfinity,
+    vm::NATIVE_WORK_CHUNK,
 };
 use boa_macros::utf16;
 
@@ -1398,14 +1399,23 @@ impl String {
 
         if let Some(end) = len.checked_sub(search_len) {
             // 11. For each non-negative integer i starting with start such that i ≤ len - searchLen, in descending order, do
-            for i in (0..=min(start, end)).rev() {
-                // a. Let candidate be the substring of S from i to i + searchLen.
-                let candidate = string.get_expect(i..i + search_len);
+            // Each comparison is charged as up to `search_len` code units of
+            // work, in chunks of positions, before the chunk runs.
+            let positions_per_charge = (NATIVE_WORK_CHUNK / search_len).max(1);
+            let mut above = min(start, end) + 1;
+            while above > 0 {
+                let below = above.saturating_sub(positions_per_charge);
+                context.charge_native_work(((above - below) * search_len) as u64)?;
+                for i in (below..above).rev() {
+                    // a. Let candidate be the substring of S from i to i + searchLen.
+                    let candidate = string.get_expect(i..i + search_len);
 
-                // b. If candidate is the same sequence of code units as searchStr, return 𝔽(i).
-                if candidate == search_str {
-                    return Ok(i.into());
+                    // b. If candidate is the same sequence of code units as searchStr, return 𝔽(i).
+                    if candidate == search_str {
+                        return Ok(i.into());
+                    }
                 }
+                above = below;
             }
         }
 
@@ -1590,6 +1600,7 @@ impl String {
         // them before reserving the output buffer so finite runtime limits can
         // reject hostile target lengths without risking a large allocation.
         context.consume_loop_iterations(repetitions)?;
+        context.charge_native_work(fill_len)?;
 
         let mut truncated_string_filler = Vec::with_capacity(fill_len as usize);
         let filler_slice = filler.to_vec();

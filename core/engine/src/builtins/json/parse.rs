@@ -9,6 +9,7 @@ use crate::{
     object::JsObject,
     property::PropertyKey,
     string::{JsStr, JsStrVariant},
+    vm::NATIVE_WORK_CHUNK,
 };
 
 use super::JsonNode;
@@ -129,6 +130,8 @@ struct Parser<'a, 'ctx, T> {
     number: String,
     /// The values read since the last charge to the instruction budget.
     uncharged: usize,
+    /// The position up to which the text is charged as native work.
+    charged_position: usize,
 }
 
 impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
@@ -141,6 +144,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             buffer: Vec::new(),
             number: String::new(),
             uncharged: 0,
+            charged_position: 0,
         }
     }
 
@@ -163,8 +167,20 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             self.context
                 .consume_instruction_budget_batch(count)
                 .map_err(|error| Failure::Engine(error.into()))?;
+            self.charge_text()?;
         }
         Ok(())
+    }
+
+    /// Charges the text read since the last charge as native work, one unit
+    /// for each code unit.
+    #[cold]
+    fn charge_text(&mut self) -> Result<(), Failure> {
+        let units = self.position - self.charged_position;
+        self.charged_position = self.position;
+        self.context
+            .charge_native_work(units as u64)
+            .map_err(|error| Failure::Engine(error.into()))
     }
 
     /// Counts one more value, and charges the instruction budget now and then.
@@ -410,9 +426,16 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     fn read_string(&mut self) -> Result<JsString, Failure> {
         self.position += 1;
         let start = self.position;
+        // A long string is charged every `NATIVE_WORK_CHUNK` code units, so
+        // the deadline can stop it.
+        let mut next_charge = self.position + NATIVE_WORK_CHUNK;
 
         // Strings without escapes make up most of the text. They need no copy.
         loop {
+            if self.position == next_charge {
+                self.charge_text()?;
+                next_charge += NATIVE_WORK_CHUNK;
+            }
             match self.peek() {
                 Some(0x22) => {
                     let string = T::string(&self.text[start..self.position]);
@@ -428,6 +451,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         self.buffer.clear();
         T::append(&self.text[start..self.position], &mut self.buffer);
         loop {
+            if self.position >= next_charge {
+                self.charge_text()?;
+                next_charge = self.position + NATIVE_WORK_CHUNK;
+            }
             let Some(unit) = self.peek() else {
                 return Err(Failure::Syntax);
             };

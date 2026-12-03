@@ -12,7 +12,7 @@
 //! JavaScript that a built-in calls charges its own instructions. Only the
 //! work of the built-in itself is charged here.
 
-use crate::{Context, error::EngineError};
+use crate::{Context, JsResult, error::EngineError};
 
 /// The units of native work that cost one instruction of the budget.
 ///
@@ -21,6 +21,12 @@ use crate::{Context, error::EngineError};
 /// engine takes well under one. With this rate, a budget limits the time of
 /// native work about as much as the time of bytecode.
 pub(crate) const WORK_UNITS_PER_INSTRUCTION: u64 = 16;
+
+/// The most units that a built-in does between two charges, when it can split
+/// its work freely, like a copy of memory. This is well under a millisecond of
+/// work, so the deadline is checked often enough, and a charge costs nothing
+/// in comparison.
+pub(crate) const NATIVE_WORK_CHUNK: usize = 1 << 20;
 
 impl Context {
     /// Charges `units` of work that a built-in does, or is about to do,
@@ -47,12 +53,44 @@ impl Context {
     #[inline(never)]
     fn charge_native_work_with_checkpoints(&mut self, units: u64) -> Result<(), EngineError> {
         let total = u64::from(self.native_work_carry).saturating_add(units);
-        let instructions = total / WORK_UNITS_PER_INSTRUCTION;
         // The remainder is below the rate, which fits a `u8`.
         self.native_work_carry = (total % WORK_UNITS_PER_INSTRUCTION) as u8;
+        self.charge_native_instructions_with_checkpoints(total / WORK_UNITS_PER_INSTRUCTION)
+    }
+
+    /// Counts `count` iterations of a loop in a built-in toward the loop limit,
+    /// like [`Self::consume_loop_iterations`], and charges one instruction for
+    /// each. An iteration of such a loop reads or writes a property or converts
+    /// a value, which costs about as much as the instruction that would do it.
+    #[inline]
+    pub(crate) fn consume_native_loop_iterations(&mut self, count: u64) -> JsResult<()> {
+        self.consume_loop_iterations(count)?;
+        if self.requires_execution_checkpoints() {
+            self.charge_native_instructions_with_checkpoints(count)?;
+        }
+        Ok(())
+    }
+
+    /// Charges `count` instructions for work that a built-in does without
+    /// running bytecode, in steps that each cost about one instruction, like
+    /// a comparison in a sort.
+    #[inline]
+    pub(crate) fn charge_native_instructions(&mut self, count: u64) -> Result<(), EngineError> {
+        if !self.requires_execution_checkpoints() {
+            return Ok(());
+        }
+        self.charge_native_instructions_with_checkpoints(count)
+    }
+
+    #[inline(never)]
+    fn charge_native_instructions_with_checkpoints(
+        &mut self,
+        instructions: u64,
+    ) -> Result<(), EngineError> {
         if instructions == 0 {
             return Ok(());
         }
+        self.give_back_prepaid_instructions();
         if self.execution_deadline.is_some() {
             let countdown = u64::from(self.execution_deadline_check_countdown);
             if instructions > countdown {

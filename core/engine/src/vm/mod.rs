@@ -70,6 +70,7 @@ pub(crate) use inline_cache::{
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
 };
 mod native_work;
+pub(crate) use native_work::NATIVE_WORK_CHUNK;
 #[cfg(test)]
 mod native_work_tests;
 mod prepaid;
