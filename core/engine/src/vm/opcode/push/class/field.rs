@@ -1,20 +1,34 @@
 use crate::{
     Context, JsExpect, JsResult, JsValue,
     builtins::function::{FieldInitializer, OrdinaryFunction},
-    object::{JsFunction, JsObject},
+    object::{JsFunction, JsObject, PROTOTYPE},
     vm::opcode::{IndexOperand, Operation, RegisterOperand, set::with_class_private_name},
 };
 
-/// The initializer of a field: its function, or the value of a literal, which is never an
-/// object.
-fn field_initializer(value: JsValue, class: &JsObject) -> JsResult<FieldInitializer> {
+/// The initializer of an instance field: its function, or the value of a literal, which is
+/// never an object.
+///
+/// The home object of the function is the prototype of the class, as for the methods of its
+/// objects, so `super` in the initializer reads the prototype of that prototype.
+fn field_initializer(
+    value: JsValue,
+    class: &JsObject,
+    context: &mut Context,
+) -> JsResult<FieldInitializer> {
     let Some(function) = value.as_object() else {
         return Ok(FieldInitializer::Value(value));
     };
+    // The `prototype` of a class is a data property that cannot change, so the read runs
+    // no JavaScript.
+    let prototype = class
+        .get(PROTOTYPE, context)?
+        .as_object()
+        .js_expect("the prototype of a class must be an object")?
+        .clone();
     function
         .downcast_mut::<OrdinaryFunction>()
         .js_expect("field value must be function object")?
-        .set_home_object(class.clone());
+        .set_home_object(prototype);
     Ok(FieldInitializer::Function(
         JsFunction::from_object_unchecked(function.clone()),
     ))
@@ -47,7 +61,7 @@ impl PushClassField {
         let class = class
             .as_object()
             .js_expect("class must be function object")?;
-        let initializer = field_initializer(function, &class)?;
+        let initializer = field_initializer(function, &class, context)?;
 
         class
             .downcast_mut::<OrdinaryFunction>()
@@ -93,7 +107,7 @@ impl PushClassFieldPrivate {
         let class = class
             .as_object()
             .js_expect("class must be function object")?;
-        let initializer = field_initializer(function, &class)?;
+        let initializer = field_initializer(function, &class, context)?;
 
         class
             .downcast_mut::<OrdinaryFunction>()

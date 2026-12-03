@@ -335,3 +335,26 @@ fn public_literal_fields_define_through_the_cached_layout_change() {
     // Plain has four public fields, and 21 objects. All but the first object take the cache.
     assert!(cached >= 80, "{cached} cached definitions");
 }
+
+/// `super` in the initializer of an instance field reads the prototype of the class's
+/// prototype, as in its methods.
+#[test]
+fn super_in_an_instance_field_initializer_reads_the_parent_prototype() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class P { m() { return "parent"; } get g() { return 7; } }
+            class C extends P {
+                a = super.m();
+                #b = (() => super.g)();
+                c = eval("super.m()");
+                get b() { return this.#b; }
+            }
+            class Base { x = super.toString === Object.prototype.toString; }
+            const c = new C();
+        "#}),
+        TestAction::assert_eq("c.a", js_str!("parent")),
+        TestAction::assert_eq("c.b", 7),
+        TestAction::assert_eq("c.c", js_str!("parent")),
+        TestAction::assert("new Base().x"),
+    ]);
+}
