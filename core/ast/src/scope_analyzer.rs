@@ -390,7 +390,10 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             self.visit_expression_mut(super_ref)?;
         }
         if let Some(constructor) = &mut node.constructor {
-            self.visit_function_expression(constructor, true)?;
+            // A derived constructor keeps its `this` binding in its function
+            // environment until `super()` initializes it.
+            let force_function_scope = node.super_ref.is_some() || constructor.contains_direct_eval;
+            self.visit_function_expression(constructor, force_function_scope)?;
         }
         for element in &mut *node.elements {
             self.visit_class_element_mut(element)?;
@@ -422,7 +425,10 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             self.visit_expression_mut(super_ref)?;
         }
         if let Some(constructor) = &mut node.constructor {
-            self.visit_function_expression(constructor, true)?;
+            // A derived constructor keeps its `this` binding in its function
+            // environment until `super()` initializes it.
+            let force_function_scope = node.super_ref.is_some() || constructor.contains_direct_eval;
+            self.visit_function_expression(constructor, force_function_scope)?;
         }
         for element in &mut *node.elements {
             self.visit_class_element_mut(element)?;

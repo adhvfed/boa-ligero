@@ -145,10 +145,16 @@ impl ByteCompiler<'_> {
 
         compiler.code_block_flags |= CodeBlockFlags::IS_CLASS_CONSTRUCTOR;
 
-        let value = compiler.register_allocator.alloc();
         if let Some(expr) = &class.constructor {
-            compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
-            let _ = compiler.push_scope(expr.scopes().function_scope());
+            // As for a function, the scope analysis decides whether the constructor
+            // needs an environment. It always does in a derived class.
+            if expr.scopes().requires_function_scope() {
+                compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                let _ = compiler.push_scope(expr.scopes().function_scope());
+            } else {
+                compiler.variable_scope = expr.scopes().function_scope().clone();
+                compiler.lexical_scope = expr.scopes().function_scope().clone();
+            }
 
             compiler.length = expr.parameters().length();
             compiler.params = expr.parameters().clone();
@@ -171,23 +177,18 @@ impl ByteCompiler<'_> {
                     false,
                 );
             }
-
-            compiler.bytecode.emit_store_undefined(value.variable());
         } else if class.super_ref.is_some() {
             // We push an empty, unused function scope since the compiler expects a function scope.
             compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
             let _ = compiler.push_scope(&Scope::new(compiler.lexical_scope.clone(), true));
+            let value = compiler.register_allocator.alloc();
             compiler.bytecode.emit_super_call_derived();
             compiler.pop_into_register(&value);
             compiler.bytecode.emit_bind_this_value(value.variable());
-        } else {
-            // We push an empty, unused function scope since the compiler expects a function scope.
-            compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
-            let _ = compiler.push_scope(&Scope::new(compiler.lexical_scope.clone(), true));
-            compiler.bytecode.emit_store_undefined(value.variable());
+            compiler.bytecode.emit_set_accumulator(value.variable());
+            compiler.register_allocator.dealloc(value);
         }
-        compiler.bytecode.emit_set_accumulator(value.variable());
-        compiler.register_allocator.dealloc(value);
+        // The default constructor of a base class does nothing, so it needs no environment.
 
         // 17. If ClassHeritageopt is present, set F.[[ConstructorKind]] to derived.
         compiler.code_block_flags.set(

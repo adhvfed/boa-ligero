@@ -262,6 +262,9 @@ pub(crate) enum CallEntry {
     ShortMethod,
     /// A call can need a scope, an error, or a call plan.
     General,
+    /// The constructor of a base class that needs no environment. A construct only needs a
+    /// frame and the runtime limit checks. A call throws, so it takes the general path.
+    DirectConstruct,
 }
 
 #[cfg(not(feature = "trace"))]
@@ -573,7 +576,7 @@ impl CodeBlock {
     pub(crate) fn enters_directly(&self) -> bool {
         match self.call_entry.get() {
             CallEntry::Direct => true,
-            CallEntry::General | CallEntry::ShortMethod => false,
+            CallEntry::General | CallEntry::ShortMethod | CallEntry::DirectConstruct => false,
             CallEntry::Cold(calls) => {
                 self.classify_call_entry(calls);
                 false
@@ -588,6 +591,20 @@ impl CodeBlock {
     pub(crate) fn enters_directly_after_short_method(&self) -> bool {
         match self.call_entry.get() {
             CallEntry::Direct | CallEntry::ShortMethod => true,
+            CallEntry::General | CallEntry::DirectConstruct => false,
+            CallEntry::Cold(calls) => {
+                self.classify_call_entry(calls);
+                false
+            }
+        }
+    }
+
+    /// Whether an interpreted construct needs only a frame and the runtime limit checks.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn constructs_directly(&self) -> bool {
+        match self.call_entry.get() {
+            CallEntry::Direct | CallEntry::ShortMethod | CallEntry::DirectConstruct => true,
             CallEntry::General => false,
             CallEntry::Cold(calls) => {
                 self.classify_call_entry(calls);
@@ -603,12 +620,14 @@ impl CodeBlock {
             CallEntry::Cold(calls - 1)
         } else if self.is_lazy()
             || !self.is_ordinary()
-            || self.is_class_constructor()
+            || self.is_derived_constructor()
             || self.has_binding_identifier()
             || self.has_function_scope()
             || self.emotion_hash_instruction_base().is_some()
         {
             CallEntry::General
+        } else if self.is_class_constructor() {
+            CallEntry::DirectConstruct
         } else if self.bytecode.has_short_method(self) {
             CallEntry::ShortMethod
         } else {
