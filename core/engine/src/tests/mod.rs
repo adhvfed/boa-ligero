@@ -14,6 +14,7 @@ mod generators;
 mod iterators;
 mod job;
 mod lazy_functions;
+mod logical_assignment;
 mod operators;
 mod private_names;
 mod promise;

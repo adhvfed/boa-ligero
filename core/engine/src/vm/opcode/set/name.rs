@@ -295,6 +295,32 @@ impl SetNameByLocator {
     }
 }
 
+/// `PopBindingReference` implements the Opcode Operation for `Opcode::PopBindingReference`
+///
+/// Operation:
+///  - Drops the binding reference on top of the `bindings_stack` of the current frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopBindingReference;
+
+impl PopBindingReference {
+    #[inline(always)]
+    pub(crate) fn operation((): (), context: &mut Context) -> JsResult<()> {
+        context
+            .vm
+            .frame_mut()
+            .binding_stack
+            .pop()
+            .js_expect("a binding reference should have been captured before")?;
+        Ok(())
+    }
+}
+
+impl Operation for PopBindingReference {
+    const NAME: &'static str = "PopBindingReference";
+    const INSTRUCTION: &'static str = "INST - PopBindingReference";
+    const COST: u8 = 1;
+}
+
 impl Operation for SetNameByLocator {
     const NAME: &'static str = "SetNameByLocator";
     const INSTRUCTION: &'static str = "INST - SetNameByLocator";

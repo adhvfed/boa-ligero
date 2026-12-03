@@ -1704,6 +1704,7 @@ impl CodeBlock {
             | Instruction::AsyncGeneratorClose
             | Instruction::CreatePromiseCapability
             | Instruction::PopEnvironment
+            | Instruction::PopBindingReference
             | Instruction::IncrementLoopIteration
             | Instruction::PureReaderLoopIteration
             | Instruction::PureAffineLoopIteration
@@ -1761,8 +1762,7 @@ impl CodeBlock {
             | Instruction::Reserved50
             | Instruction::Reserved51
             | Instruction::Reserved52
-            | Instruction::Reserved53
-            | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

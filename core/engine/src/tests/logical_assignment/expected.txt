@@ -1,0 +1,37 @@
+global var and short: 0 0
+global assign and short: 0 0
+global let and short: 0 0
+global property and short: 0 0
+outer function with eval and short: 0 0 0 0
+with proxy and short: 0 0 [has z, has w, has w, get w]
+global var and assign: 2 2
+global assign and assign: 3 3
+global let and assign: 4 4
+global property and assign: 5 5
+outer function with eval and assign: 6 6 7 7
+with proxy and assign: 8 8 [has z, has w, has w, get w, has w, set w]
+global var or short: 1 1
+global assign or short: 1 1
+global let or short: 1 1
+global property or short: 1 1
+outer function with eval or short: 1 1 1 1
+with proxy or short: 1 1 [has z, has w, has w, get w]
+global var or assign: 2 2
+global assign or assign: 3 3
+global let or assign: 4 4
+global property or assign: 5 5
+outer function with eval or assign: 6 6 7 7
+with proxy or assign: 8 8 [has z, has w, has w, get w, has w, set w]
+global var nullish short: 1 1
+global assign nullish short: 1 1
+global let nullish short: 1 1
+global property nullish short: 1 1
+outer function with eval nullish short: 1 1 1 1
+with proxy nullish short: 1 1 [has z, has w, has w, get w]
+global var nullish assign: 2 2
+global assign nullish assign: 3 3
+global let nullish assign: 4 4
+global property nullish assign: 5 5
+outer function with eval nullish assign: 6 6 7 7
+with proxy nullish assign: 8 8 [has z, has w, has w, get w, has w, set w]
+after many: 1 1 5

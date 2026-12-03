@@ -210,7 +210,7 @@ impl ByteCompiler<'_> {
                 }
             };
 
-            let early_exit;
+            let mut early_exit;
 
             match access {
                 Access::Variable { name } => {
@@ -256,6 +256,16 @@ impl ByteCompiler<'_> {
                             &index,
                             dst,
                         );
+                        // `GetNameAndLocator` captured the reference of the target. When the
+                        // assignment short-circuits, nothing assigns it, so it is dropped here.
+                        // Left on the stack, an enclosing assignment by reference would assign
+                        // its value to this target instead of its own.
+                        if let Some(exit) = early_exit.take() {
+                            let skip = compiler.jump();
+                            compiler.patch_jump(exit);
+                            compiler.bytecode.emit_pop_binding_reference();
+                            compiler.patch_jump(skip);
+                        }
                     }
                 }
                 Access::Property { access } => match access {

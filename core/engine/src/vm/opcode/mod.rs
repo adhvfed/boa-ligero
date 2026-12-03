@@ -2976,8 +2976,11 @@ generate_opcodes! {
     Reserved52 => Reserved,
     /// Reserved [`Opcode`].
     Reserved53 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved54 => Reserved,
+    /// Drop the binding reference on top of the `bindings_stack` without assigning it.
+    ///
+    /// A logical assignment (`&&=`, `||=`, `??=`) that short-circuits uses it, because it
+    /// captured the reference of its target and then assigns nothing.
+    PopBindingReference,
     /// Push to a class the function that initializes a run of its fields.
     ///
     /// - Registers:
