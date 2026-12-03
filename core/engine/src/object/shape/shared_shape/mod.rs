@@ -4,7 +4,7 @@ pub(crate) mod template;
 #[cfg(test)]
 mod tests;
 
-use std::hash::Hash;
+use std::{hash::Hash, rc::Rc};
 
 use bitflags::bitflags;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
@@ -93,6 +93,17 @@ struct Inner {
     //         needs tracing
     #[unsafe_ignore_trace]
     property_table: PropertyTable,
+
+    /// The attributes of the first properties, where they can differ from the property table.
+    ///
+    /// A change of attributes keeps every slot, so the shape that it makes shares the property
+    /// table of the shape it starts from, and keeps the attributes of its properties here. A
+    /// property at an index past the end of this list has the attributes in the table.
+    /// [`SharedShape::lookup`] and [`SharedShape::attributes`] read both.
+    //
+    // SAFETY: Attributes are plain bits and need no tracing.
+    #[unsafe_ignore_trace]
+    attributes: Option<Rc<[SlotAttributes]>>,
 
     /// The previous shape in the transition chain.
     ///
@@ -185,6 +196,7 @@ impl SharedShape {
             property_count: 0,
             // Most of the time the root shape initiates with between 1-4 properties.
             property_table: PropertyTable::with_capacity(4),
+            attributes: None,
             previous: None,
             flags: ShapeFlags::default(),
             transition_count: 0,
@@ -212,6 +224,7 @@ impl SharedShape {
             forward_transitions: ForwardTransition::default(),
             prototype,
             property_table: self.property_table().clone(),
+            attributes: self.inner.attributes.clone(),
             property_count: self.property_count(),
             previous: Some(self.clone()),
             transition_count: self.transition_count() + 1,
@@ -245,6 +258,7 @@ impl SharedShape {
             prototype: self.prototype(),
             forward_transitions: ForwardTransition::default(),
             property_table,
+            attributes: self.inner.attributes.clone(),
             property_count: self.property_count() + 1,
             previous: Some(self.clone()),
             transition_count: self.transition_count() + 1,
@@ -263,7 +277,9 @@ impl SharedShape {
         &self,
         key: TransitionKey,
     ) -> ChangeTransition<Self> {
-        let slot = self.property_table().get_expect(&key.property_key);
+        let (index, slot) = self
+            .index_of(&key.property_key)
+            .expect("the property must exist");
 
         // Check if we have already created such a transition, if so use it!
         if let Some(shape) = self.forward_transitions().get_property(&key) {
@@ -289,12 +305,13 @@ impl SharedShape {
 
         // The attribute change transitions, didn't change from accessor to data property or vice-versa.
         if slot.attributes.width_match(key.attributes) {
-            let property_table = self.property_table().deep_clone_all();
-            property_table.set_attributes_at_index(&key.property_key, key.attributes);
+            let mut attributes = self.attributes();
+            attributes[index] = key.attributes;
             let inner_shape = Inner {
                 forward_transitions: ForwardTransition::default(),
                 prototype: self.prototype(),
-                property_table,
+                property_table: self.property_table().clone(),
+                attributes: Some(attributes.into()),
                 property_count: self.property_count(),
                 previous: Some(self.clone()),
                 transition_count: self.transition_count() + 1,
@@ -353,21 +370,23 @@ impl SharedShape {
     /// A rollback of `y` finds the shape `{ x }`, applies `CONFIGURE(x)` to it, and returns the
     /// result with the transition `INSERT(z)`.
     ///
-    /// The attributes come from the property table. A transition that changed the attributes of a
-    /// property does not store which property it changed.
+    /// The attributes come from [`Self::attributes`]. A transition that changed the attributes of
+    /// a property does not store which property it changed.
     fn rollback_before(&self, key: &PropertyKey) -> (Self, Vec<TransitionKey>) {
-        let transition = |(property_key, slot): &(PropertyKey, Slot)| TransitionKey {
-            property_key: property_key.clone(),
-            attributes: slot.attributes,
-        };
+        let attributes = self.attributes();
+        let (index, _) = self.index_of(key).expect("the property must exist");
 
         // The borrow ends before the transitions below, which can add to this table.
-        let (index, transitions) = {
+        let transitions = {
             let table = self.property_table().inner().borrow();
-            let (index, _) = table.map.get(key).expect("the property must exist");
-            let index = *index as usize;
-            let after = &table.keys[index + 1..self.property_count() as usize];
-            (index, after.iter().map(transition).collect())
+            table.keys[index + 1..self.property_count() as usize]
+                .iter()
+                .zip(&attributes[index + 1..])
+                .map(|((property_key, _), attributes)| TransitionKey {
+                    property_key: property_key.clone(),
+                    attributes: *attributes,
+                })
+                .collect()
         };
 
         // Only an insertion adds to the property count.
@@ -388,13 +407,17 @@ impl SharedShape {
         // The attributes of an earlier property can have changed after `key` was inserted.
         if configured {
             let changed: Vec<_> = {
+                let base_attributes = base.attributes();
                 let table = self.property_table().inner().borrow();
-                let base_table = base.property_table().inner().borrow();
                 table.keys[..index]
                     .iter()
-                    .zip(&base_table.keys[..index])
-                    .filter(|((_, slot), (_, base_slot))| slot.attributes != base_slot.attributes)
-                    .map(|(property, _)| transition(property))
+                    .zip(&attributes[..index])
+                    .zip(&base_attributes[..index])
+                    .filter(|((_, attributes), base_attributes)| attributes != base_attributes)
+                    .map(|(((property_key, _), attributes), _)| TransitionKey {
+                        property_key: property_key.clone(),
+                        attributes: *attributes,
+                    })
                     .collect()
             };
             for key in changed {
@@ -417,20 +440,45 @@ impl SharedShape {
     }
 
     /// Do a property lookup, returns [`None`] if property not found.
+    #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
+        self.index_of(key).map(|(_, slot)| slot)
+    }
+
+    /// The index of a property in insertion order, and its slot with its attributes in this shape.
+    fn index_of(&self, key: &PropertyKey) -> Option<(usize, Slot)> {
         let property_count = self.property_count();
         if property_count == 0 {
             return None;
         }
 
         let property_table_inner = self.property_table().inner().borrow();
-        // Check if we are trying to access properties that belong to another shape.
-        if let Some((property_table_index, slot)) = property_table_inner.map.get(key)
-            && *property_table_index < self.property_count()
-        {
-            return Some(*slot);
+        // The table can hold properties that only later shapes have.
+        let (index, slot) = property_table_inner.map.get(key)?;
+        if *index >= property_count {
+            return None;
         }
-        None
+        let index = *index as usize;
+        let mut slot = *slot;
+        if let Some(attributes) = self.inner.attributes.as_deref()
+            && let Some(attributes) = attributes.get(index)
+        {
+            slot.attributes = *attributes;
+        }
+        Some((index, slot))
+    }
+
+    /// The attributes of every property of this shape, in insertion order.
+    fn attributes(&self) -> Vec<SlotAttributes> {
+        let table = self.property_table().inner().borrow();
+        let mut attributes: Vec<_> = table.keys[..self.property_count() as usize]
+            .iter()
+            .map(|(_, slot)| slot.attributes)
+            .collect();
+        if let Some(changed) = self.inner.attributes.as_deref() {
+            attributes[..changed.len()].copy_from_slice(changed);
+        }
+        attributes
     }
 
     /// Gets all keys first strings then symbols in creation order.
@@ -441,13 +489,11 @@ impl SharedShape {
 
     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].
     pub(crate) fn to_unique(&self) -> UniqueShape {
-        UniqueShape::new(
-            self.prototype(),
-            self.property_table()
-                .inner()
-                .borrow()
-                .clone_count(self.property_count()),
-        )
+        let table = self.property_table().inner().borrow().clone_count(
+            self.property_count(),
+            self.inner.attributes.as_deref().unwrap_or_default(),
+        );
+        UniqueShape::new(self.prototype(), table)
     }
 
     /// Return location in memory of the [`SharedShape`].

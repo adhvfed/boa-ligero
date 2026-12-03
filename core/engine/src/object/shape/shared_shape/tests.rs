@@ -158,3 +158,81 @@ fn entry_of_a_freed_prototype_never_matches() {
     assert!(new_shape.has_prototype(&new));
     assert_eq!(new_shape.transition_count(), 1);
 }
+
+fn string_key(name: &str) -> PropertyKey {
+    crate::JsString::from(name).into()
+}
+
+fn attributes_of(shape: &SharedShape, name: &str) -> Option<SlotAttributes> {
+    shape.lookup(&string_key(name)).map(|slot| slot.attributes)
+}
+
+#[test]
+fn attribute_changes_share_the_property_table_and_keep_their_attributes() {
+    let data = SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+    let hidden = SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE;
+
+    let mut built = SharedShape::root();
+    for i in 0..40 {
+        built = built.insert_property_transition(TransitionKey {
+            property_key: string_key(&format!("p{i}")),
+            attributes: data,
+        });
+    }
+
+    let hide = |shape: &SharedShape, i: usize| {
+        shape
+            .change_attributes_transition(TransitionKey {
+                property_key: string_key(&format!("p{i}")),
+                attributes: hidden,
+            })
+            .shape
+    };
+    let mut shape = built.clone();
+    for i in 0..40 {
+        shape = hide(&shape, i);
+        assert!(std::rc::Rc::ptr_eq(
+            &shape.property_table().inner,
+            &built.property_table().inner
+        ));
+    }
+
+    // The same changes from the same shape lead to the same shape.
+    let mut again = built.clone();
+    for i in 0..40 {
+        again = hide(&again, i);
+    }
+    assert_eq!(again.to_addr_usize(), shape.to_addr_usize());
+
+    for i in 0..40 {
+        assert_eq!(attributes_of(&shape, &format!("p{i}")), Some(hidden));
+        assert_eq!(attributes_of(&built, &format!("p{i}")), Some(data));
+    }
+
+    // Later transitions keep the changed attributes.
+    let added = shape.insert_property_transition(TransitionKey {
+        property_key: string_key("x"),
+        attributes: data,
+    });
+    let prototype = JsObject::with_null_proto();
+    let moved = added.change_prototype_transition(Some(prototype));
+    let removed = moved.remove_property_transition(&string_key("p5"));
+    for shape in [&added, &moved, &removed] {
+        assert_eq!(attributes_of(shape, "p0"), Some(hidden));
+        assert_eq!(attributes_of(shape, "p39"), Some(hidden));
+        assert_eq!(attributes_of(shape, "x"), Some(data));
+    }
+    assert_eq!(attributes_of(&moved, "p5"), Some(hidden));
+    assert_eq!(attributes_of(&removed, "p5"), None);
+    assert_eq!(attributes_of(&removed, "p6"), Some(hidden));
+
+    let unique = removed.to_unique();
+    assert_eq!(
+        unique.lookup(&string_key("p6")).map(|slot| slot.attributes),
+        Some(hidden)
+    );
+    assert_eq!(
+        unique.lookup(&string_key("x")).map(|slot| slot.attributes),
+        Some(data)
+    );
+}

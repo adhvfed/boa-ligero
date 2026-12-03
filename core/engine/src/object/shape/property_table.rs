@@ -46,16 +46,21 @@ impl PropertyTableInner {
             .collect()
     }
 
-    /// Returns a new table with `n` cloned properties.
-    pub(crate) fn clone_count(&self, n: u32) -> Self {
+    /// Returns a new table with `n` cloned properties. The first properties get the attributes in
+    /// `attributes`, in order.
+    pub(crate) fn clone_count(&self, n: u32, attributes: &[SlotAttributes]) -> Self {
         let n = n as usize;
 
         let mut keys = Vec::with_capacity(n);
         let mut map = FxHashMap::default();
 
         for (index, (key, slot)) in self.keys.iter().take(n).enumerate() {
-            keys.push((key.clone(), *slot));
-            map.insert(key.clone(), (index as u32, *slot));
+            let mut slot = *slot;
+            if let Some(attributes) = attributes.get(index) {
+                slot.attributes = *attributes;
+            }
+            keys.push((key.clone(), slot));
+            map.insert(key.clone(), (index as u32, slot));
         }
 
         Self { map, keys }
@@ -120,43 +125,7 @@ impl PropertyTable {
     /// Deep clone the [`PropertyTable`] in insertion order with the first n properties.
     pub(crate) fn deep_clone(&self, n: u32) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(self.inner.borrow().clone_count(n))),
+            inner: Rc::new(RefCell::new(self.inner.borrow().clone_count(n, &[]))),
         }
-    }
-
-    /// Deep clone the [`PropertyTable`].
-    pub(crate) fn deep_clone_all(&self) -> Self {
-        Self {
-            inner: Rc::new(RefCell::new((*self.inner.borrow()).clone())),
-        }
-    }
-
-    /// Change the attributes of a property.
-    pub(crate) fn set_attributes_at_index(
-        &self,
-        key: &PropertyKey,
-        property_attributes: SlotAttributes,
-    ) {
-        let mut inner = self.inner.borrow_mut();
-        let Some((index, slot)) = inner.map.get_mut(key) else {
-            unreachable!("There should already be a property!")
-        };
-        slot.attributes = property_attributes;
-        let index = *index as usize;
-
-        inner.keys[index].1.attributes = property_attributes;
-    }
-
-    /// Get a property from the [`PropertyTable`].
-    ///
-    /// Panics:
-    ///
-    /// If it is not in the [`PropertyTable`].
-    pub(crate) fn get_expect(&self, key: &PropertyKey) -> Slot {
-        let inner = self.inner.borrow();
-        let Some((_, slot)) = inner.map.get(key) else {
-            unreachable!("There should already be a property!")
-        };
-        *slot
     }
 }

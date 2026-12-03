@@ -11,7 +11,9 @@ names.forEach((n) => {
 var getters = [0, 1, 2].map((i) => function () { return "got " + i; });
 var prototypes = [Object.prototype, null, { p: 1 }, { p: 2 }];
 var problems = [];
-function check(o, model, prototype, what) {
+function check(o, model, prototype, extensible, what) {
+  var sealed = !extensible && model.every((m) => !m.configurable), frozen = sealed && model.every((m) => m.get || !m.writable);
+  if (Object.isExtensible(o) !== extensible || Object.isSealed(o) !== sealed || Object.isFrozen(o) !== frozen) problems.push(what + ": integrity");
   var keys = Reflect.ownKeys(o).join(), expected = model.map((m) => m.key).join();
   if (keys !== expected) problems.push(what + ": keys " + keys + ", expected " + expected);
   if (Object.keys(o).join() !== model.filter((m) => m.enumerable).map((m) => m.key).join()) problems.push(what + ": enumerable keys");
@@ -24,16 +26,16 @@ function check(o, model, prototype, what) {
   }
 }
 function run(round, steps) {
-  var o = {}, model = [], prototype = Object.prototype, history = [];
+  var o = {}, model = [], prototype = Object.prototype, extensible = true, history = [];
   for (var step = 0; step < steps && problems.length < 3; step++) {
     var key = names[random(names.length)], at = model.findIndex((m) => m.key === key), m = model[at];
     var value = random(1000), enumerable = !random(2), configurable = !!random(5), writable = !!random(3);
-    switch (random(8)) {
+    switch (random(10)) {
       case 0: case 1:
         history.push("store " + key);
-        var stored = store[key](o, value), allowed = !m || (!m.get && m.writable);
+        var stored = store[key](o, value), allowed = m ? !m.get && m.writable : extensible;
         if (stored !== allowed) problems.push(history.join("; ") + ": store returned " + stored);
-        if (!m) model.push({ key, value, writable: true, enumerable: true, configurable: true, get: undefined });
+        if (!m && allowed) model.push({ key, value, writable: true, enumerable: true, configurable: true, get: undefined });
         else if (allowed) m.value = value;
         break;
       case 2: case 3:
@@ -43,14 +45,14 @@ function run(round, steps) {
         if (m && m.configurable) model.splice(at, 1);
         break;
       case 4: case 5:
-        if (m && !m.configurable) break;
+        if (m ? !m.configurable : !extensible) break;
         history.push("data " + key + " " + writable + enumerable + configurable);
         Object.defineProperty(o, key, { value, writable, enumerable, configurable });
         if (!m) model.push(m = { key });
         Object.assign(m, { value, writable, enumerable, configurable, get: undefined });
         break;
       case 6:
-        if (m && !m.configurable) break;
+        if (m ? !m.configurable : !extensible) break;
         history.push("accessor " + key + " " + enumerable + configurable);
         var get = getters[random(3)];
         Object.defineProperty(o, key, { get, enumerable, configurable });
@@ -59,14 +61,36 @@ function run(round, steps) {
         break;
       case 7:
         if (random(3)) break;
-        prototype = prototypes[random(prototypes.length)];
+        var next = prototypes[random(prototypes.length)];
         history.push("prototype");
-        Object.setPrototypeOf(o, prototype);
+        var changed = Reflect.setPrototypeOf(o, next);
+        if (changed !== (extensible || next === prototype)) problems.push(history.join("; ") + ": setPrototypeOf returned " + changed);
+        if (changed) prototype = next;
+        break;
+      case 8:
+        // Rare, so that most rounds keep changing the object afterwards.
+        if (random(steps < 100 ? 3 : 400)) break;
+        var level = ["freeze", "seal", "preventExtensions"][random(3)];
+        history.push(level);
+        Object[level](o);
+        extensible = false;
+        if (level !== "preventExtensions") for (var each of model) {
+          each.configurable = false;
+          if (level === "freeze" && !each.get) each.writable = false;
+        }
+        break;
+      case 9:
+        if (!m || !m.configurable || m.get || random(2)) break;
+        // A change of one flag of a data property, through a descriptor that names only that flag.
+        var flag = ["writable", "enumerable", "configurable"][random(3)];
+        history.push("flag " + key + " " + flag);
+        Object.defineProperty(o, key, { [flag]: !m[flag] });
+        m[flag] = !m[flag];
         break;
     }
-    if (steps < 100 || step % 50 === 0) check(o, model, prototype, "round " + round + " after " + history.slice(-12).join("; "));
+    if (steps < 100 || step % 50 === 0) check(o, model, prototype, extensible, "round " + round + " after " + history.slice(-12).join("; "));
   }
-  check(o, model, prototype, "end of round " + round);
+  check(o, model, prototype, extensible, "end of round " + round);
 }
 for (var round = 0; round < ROUNDS; round++) run(round, 25);
 // Long enough for the object to get a shape of its own.
