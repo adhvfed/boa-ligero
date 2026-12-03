@@ -1,0 +1,24 @@
+sloppy, no arguments true,object,0,, | true,object,0,, | true,object,0,, | true,object,0,,
+sloppy, more arguments true,object,5,0,3 | true,object,5,1,3 | true,object,5,2,3 | true,object,5,3,3
+strict, as a method false,object,2,b | false,object,2,b | false,object,2,b | false,object,2,b
+strict wrapper, primitive receiver false,number,2,y | false,number,2,y | false,number,2,y | false,number,2,y
+sloppy wrapper, primitive receiver false,object,1,x, | false,object,1,x, | false,object,1,x, | false,object,1,x,
+callee changes arguments changed,param,3 | changed,param,3 | changed,param,3 | changed,param,3
+bound target bound,first,0 | bound,first,1 | bound,first,2 | bound,first,3
+native target 7 | 7 | 7 | 7
+proxy target proxy 0+0 | proxy 1+1 | proxy 2+2 | proxy 3+3
+arrow inside target object1 | object1 | object1 | object1
+generator target 2,gen | 2,gen | 2,gen | 2,gen
+async target true | true | true | true
+class constructor target TypeError | TypeError | TypeError | TypeError
+throwing target even 0 | RangeError | even 2 | RangeError
+new.target in the target undefined | undefined | undefined | undefined
+replaced apply true,object,2,0, | own apply 2 [object Arguments] | own apply 2 [object Arguments] | true,object,2,3,
+shadowed apply shadowed target | shadowed target | own property | own property
+Prototype classes 0,1,undefined,3,0,,0,0 | 1,2,undefined,3,1,,1,1 | 2,3,undefined,3,2,,2,TypeError | 3,4,undefined,3,3,,3,TypeError
+changed classes 0,true | replaced 1,true | new prototype,true | new prototype,true
+captured target first 2 | first 2 | second 2 | second 3
+binding before its declaration ReferenceError,ReferenceError,ReferenceError,late 0 0,late 1 0,late 2 0 | ReferenceError,ReferenceError,ReferenceError,late 0 1,late 1 1,late 2 1 | ReferenceError,ReferenceError,ReferenceError,late 0 2,late 1 2,late 2 2 | ReferenceError,ReferenceError,ReferenceError,late 0 3,late 1 3,late 2 3
+target inside with with 1,with 2,outer,outer | with 1,with 2,outer,outer | with 1,with 2,outer,outer | with 1,with 2,outer,outer
+target shadowed by eval outer,outer,from eval 0,from eval 2 | outer,outer,from eval 0,from eval 2 | outer,outer,from eval 0,from eval 2 | outer,outer,from eval 0,from eval 2
+mutual recursion even | odd | even | odd

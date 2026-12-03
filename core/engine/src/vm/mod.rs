@@ -267,6 +267,12 @@ pub struct Vm {
     pub(crate) forwarded_apply_calls: u64,
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) forwarded_initializer_calls: u64,
+    /// Forwarded `apply` calls that the entry made without the native `apply`.
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) direct_forwarded_apply_calls: u64,
+    /// Makes forwarded `apply` calls go through the native `apply`.
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) direct_forwarded_apply_disabled: bool,
 
     #[cfg(test)]
     pub(crate) pure_affine_loop_reductions: u64,
@@ -935,6 +941,10 @@ impl Vm {
             forwarded_apply_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             forwarded_initializer_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            direct_forwarded_apply_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            direct_forwarded_apply_disabled: false,
             #[cfg(test)]
             pure_affine_loop_reductions: 0,
             #[cfg(test)]

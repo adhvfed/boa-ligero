@@ -7,10 +7,13 @@ use arrayvec::ArrayVec;
 use super::{Instruction, InstructionIterator, Opcode, short_methods::Local};
 use crate::{
     Context, JsValue,
-    builtins::function::{BuiltInFunctionObject, ThisMode},
+    builtins::function::{BuiltInFunctionObject, OrdinaryFunction, ThisMode},
     error::EngineError,
     js_string,
-    vm::{CodeBlock, CompletionRecord, Constant, inline_cache::read_data_through_chain},
+    vm::{
+        CallFrameFlags, CodeBlock, CompletionRecord, Constant, ResultPlace,
+        inline_cache::read_data_through_chain,
+    },
 };
 
 pub(super) const ENTRY: Opcode = Opcode::Reserved18;
@@ -26,6 +29,8 @@ enum Value {
     Receiver,
     Argument(usize),
     Global(usize),
+    /// A binding of an enclosing function or block, read only when it is initialized.
+    Name(usize),
     Property(usize, usize),
     Literal(usize),
     Null,
@@ -47,6 +52,9 @@ enum Operands {
 pub(super) struct ApplyForward {
     operands: Operands,
     pub(super) call_pc: u32,
+    /// The instruction after the call, where the caller continues when the
+    /// entry calls the target itself.
+    after_call_pc: u32,
     /// The canonical instructions the entry runs in place of the ones before
     /// the call, and the call itself.
     entry_instructions: u8,
@@ -114,7 +122,8 @@ impl ApplyForward {
 
                     // The suffix may discard the result or return it directly.
                     // Neither form needs any register from the skipped prefix.
-                    match instructions.next()?.2 {
+                    let (after_call_pc, _, suffix) = instructions.next()?;
+                    match suffix {
                         Instruction::Pop => {}
                         Instruction::PopIntoRegister { dst } => {
                             let Instruction::SetAccumulator { src } = instructions.next()?.2 else {
@@ -156,6 +165,7 @@ impl ApplyForward {
                     return Some(Self {
                         operands,
                         call_pc: pc as u32,
+                        after_call_pc: after_call_pc as u32,
                         // The first instruction is the entry, already charged
                         // by the interpreter loop. The call is dispatched next.
                         entry_instructions: u8::try_from(index).ok()?,
@@ -172,6 +182,9 @@ impl ApplyForward {
                     ic_index,
                 } if code.bindings[usize::from(binding_index)].is_global() => {
                     (dst, Value::Global(ic_index.into()))
+                }
+                Instruction::GetName { dst, binding_index } => {
+                    (dst, Value::Name(binding_index.into()))
                 }
                 Instruction::GetPropertyByName {
                     dst,
@@ -250,6 +263,10 @@ impl ApplyForward {
                         &code.ic[ic],
                     )?)
                 }
+                Value::Name(index) => Local::Owned(super::GetName::try_read(
+                    super::IndexOperand::new(u32::try_from(index).ok()?),
+                    context,
+                )?),
                 Value::Property(source, ic) => {
                     let object = values[source].value(&undefined).as_object_borrowed()?;
                     Local::Owned(read_data_through_chain(&object, &code.ic[ic])?)
@@ -272,10 +289,18 @@ impl CodeBlock {
     }
 }
 
-/// Stages the operands of the forwarded call. Returns the offset of the call
-/// to run next, `None` when the canonical instructions must run instead, or the
-/// error of an execution deadline that has passed.
-fn stage_arguments(context: &mut Context) -> Result<Option<u32>, EngineError> {
+/// The operands of a forwarded call, after the instructions before the call were charged.
+struct Prepared {
+    /// The target, `apply` and the receiver.
+    operands: [JsValue; 3],
+    call_pc: u32,
+    after_call_pc: u32,
+}
+
+/// Computes the operands of the forwarded call and charges the instructions
+/// before it. Returns `None` when the canonical instructions must run instead,
+/// or the error of an execution deadline that has passed.
+fn prepare(context: &mut Context) -> Result<Option<Prepared>, EngineError> {
     if context.observes_interpreter_instructions() || context.check_runtime_limits().is_err() {
         return Ok(None);
     }
@@ -287,6 +312,7 @@ fn stage_arguments(context: &mut Context) -> Result<Option<u32>, EngineError> {
         return Ok(None);
     };
     let call_pc = plan.call_pc;
+    let after_call_pc = plan.after_call_pc;
     let entry_instructions = plan.entry_instructions;
     // The operands are computed without side effects, so a miss here leaves the
     // canonical instructions to run one at a time.
@@ -300,10 +326,86 @@ fn stage_arguments(context: &mut Context) -> Result<Option<u32>, EngineError> {
         context.vm.frame_mut().pc = call_pc;
         return Err(error);
     }
-    context.vm.stack.stack.extend(operands);
+    Ok(Some(Prepared {
+        operands,
+        call_pc,
+        after_call_pc,
+    }))
+}
+
+/// Stages the operands of the forwarded call for the canonical call
+/// instruction, which calls the built-in `apply`. Returns the offset of that
+/// instruction.
+fn stage_canonical(context: &mut Context, prepared: Prepared) -> u32 {
+    context.vm.stack.stack.extend(prepared.operands);
     context.vm.stack.push(JsValue::undefined());
     context.vm.forward_apply_arguments = true;
-    Ok(Some(call_pc))
+    prepared.call_pc
+}
+
+/// Calls the target of `apply` with the arguments of the current frame, as the
+/// built-in `apply` does, without the native call. An initializer of a new
+/// receiver runs without a frame. A function that needs only a frame gets one,
+/// and the current frame continues after the call when it returns. Returns
+/// `None`, having changed nothing, for any other target.
+#[cfg(not(feature = "trace"))]
+fn call_target(
+    context: &mut Context,
+    prepared: &Prepared,
+) -> Option<ControlFlow<CompletionRecord>> {
+    #[cfg(test)]
+    if context.vm.direct_forwarded_apply_disabled {
+        return None;
+    }
+    let [target, _, receiver] = &prepared.operands;
+    let object = target.as_object_borrowed()?;
+    if !object.is::<OrdinaryFunction>() {
+        return None;
+    }
+    if let Some(executed) =
+        super::initializer::try_forwarded_initializer(&object, receiver, context)
+    {
+        context.charge_fused_instructions(executed);
+        #[cfg(test)]
+        {
+            context.vm.forwarded_initializer_calls += 1;
+            context.vm.direct_forwarded_apply_calls += 1;
+        }
+        context.vm.frame_mut().pc = prepared.after_call_pc;
+        context.vm.stack.push(JsValue::undefined());
+        return Some(ControlFlow::Continue(()));
+    }
+    if context.collects_jit_feedback() || !context.allows_direct_entry() {
+        return None;
+    }
+    // SAFETY: The type was checked above. Entering the frame only moves values and changes
+    // reference counts. It runs no JavaScript, so nothing borrows the function mutably while
+    // `function` is in use, and `target` keeps the object alive.
+    let function = unsafe { object.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+    if !function.code.enters_directly_after_short_method() {
+        return None;
+    }
+    let arguments = context.vm.frame().arguments_range();
+    let argument_count = arguments.len();
+    context.vm.frame_mut().pc = prepared.after_call_pc;
+    context.vm.stack.push(receiver.clone());
+    context.vm.stack.push(target.clone());
+    context
+        .vm
+        .stack
+        .calling_convention_copy_arguments(arguments);
+    let reuse_arguments = context.try_charge_argument_prologue(&function.code);
+    #[cfg(test)]
+    {
+        context.vm.direct_forwarded_apply_calls += 1;
+    }
+    context.vm.push_direct_frame(
+        function,
+        argument_count,
+        reuse_arguments,
+        CallFrameFlags::empty(),
+    );
+    Some(super::Call::enter_callee(ResultPlace::STACK, context))
 }
 
 pub(super) unsafe fn enter(
@@ -312,8 +414,17 @@ pub(super) unsafe fn enter(
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    match stage_arguments(context) {
-        Ok(Some(call_pc)) => {
+    match prepare(context) {
+        Ok(Some(prepared)) => {
+            #[cfg(not(feature = "trace"))]
+            if let Some(flow) = call_target(context, &prepared) {
+                if let ControlFlow::Break(record) = flow {
+                    *completion = Some(record);
+                    return true;
+                }
+                return false;
+            }
+            let call_pc = stage_canonical(context, prepared);
             let completed = Opcode::dispatch_canonical(context, call_pc, completion);
             context.vm.forward_apply_arguments = false;
             completed
@@ -342,9 +453,10 @@ pub(crate) extern "C" fn enter_native(
         if (*context).requires_execution_checkpoints() {
             return 0;
         }
-        let Ok(Some(call_pc)) = stage_arguments(&mut *context) else {
+        let Ok(Some(prepared)) = prepare(&mut *context) else {
             return 0;
         };
+        let call_pc = stage_canonical(&mut *context, prepared);
         #[cfg(test)]
         {
             (*context).vm.boxed_forwarded_apply_calls += 1;
@@ -584,8 +696,143 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ));
         eval(&mut context, "build(8)");
-        assert!(context.vm.forwarded_apply_calls > 10);
+        assert!(context.vm.direct_forwarded_apply_calls > 10);
         assert!(context.vm.forwarded_initializer_calls > 5);
+    }
+
+    /// Runs `build(4)` and `forward(4)` with an instruction budget, with or without the direct
+    /// call of the target of `apply`. Without it, the native `apply` calls the target.
+    fn build_with_budget(budget: usize, direct: bool) -> (bool, Option<JsValue>, Option<usize>) {
+        let mut context = interpreter();
+        eval(&mut context, WRAPPERS);
+        eval(&mut context, FORWARDERS);
+        eval(&mut context, "build(2); forward(2)");
+        context.vm.direct_forwarded_apply_disabled = !direct;
+        context.set_instruction_budget(budget);
+        let before = context.vm.direct_forwarded_apply_calls;
+        let result = context.eval(Source::from_bytes("build(3) + forward(3)"));
+        let used = context.vm.direct_forwarded_apply_calls - before;
+        assert!(direct || used == 0);
+        assert!(!direct || result.is_err() || used >= 15, "{used}");
+        (
+            result.is_ok(),
+            result.ok(),
+            context.instruction_budget_remaining(),
+        )
+    }
+
+    const FORWARDERS: &str = indoc! {r#"
+        function target(a, b) {
+            "use strict";
+            let t = 0;
+            for (let i = 0; i < arguments.length; i++) t += arguments[i];
+            if (a < 0) throw new Error("negative");
+            return t + (this === undefined ? 1 : 2);
+        }
+        function forwardTarget() { return target.apply(this, arguments); }
+        const forwardCaptured = (function () {
+            let inner = target;
+            return function () { return inner.apply(this, arguments); };
+        })();
+        function forward(n) {
+            let out = 0;
+            for (let i = 0; i < n; i++) {
+                out += forwardTarget(i, 2, 3) + forwardTarget.call({}, i) + forwardCaptured(i, i);
+                try { forwardTarget(-1); } catch (e) { out += 10; }
+            }
+            return out;
+        }
+    "#};
+
+    #[test]
+    fn a_direct_call_of_the_target_stops_where_the_native_apply_stops() {
+        let (done, value, left) = build_with_budget(10_000_000, false);
+        assert!(done);
+        assert_eq!(build_with_budget(10_000_000, true), (done, value, left));
+        let needed = 10_000_000 - left.expect("a budget is set");
+        // Every budget near the end, and a sample of the others.
+        let stride = if cfg!(feature = "gc-stress") {
+            needed / 40 + 1
+        } else {
+            needed / 300 + 1
+        };
+        let dense_from = needed.saturating_sub(40).max(1);
+        for budget in (1..dense_from)
+            .step_by(stride)
+            .chain(dense_from..=needed + 2)
+        {
+            assert_eq!(
+                build_with_budget(budget, true),
+                build_with_budget(budget, false),
+                "budget {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarders_with_direct_calls_stop_at_the_canonical_instruction_under_metering() {
+        // Each budget runs the call in a new context, which a collection on every allocation
+        // makes slow, so that build runs a shorter call.
+        let call = if cfg!(feature = "gc-stress") {
+            "forward(1)"
+        } else {
+            "forward(2)"
+        };
+        super::super::metering_tests::assert_fused_matches_canonical(FORWARDERS, call);
+    }
+
+    /// Forwarders to many kinds of targets. `apply_forward_cases.expected` is what Node prints
+    /// for `apply_forward_cases.js`.
+    #[test]
+    fn forwarders_match_node() {
+        let source = include_str!("apply_forward_cases.js");
+        let expected = include_str!("apply_forward_cases.expected").trim_end();
+        let mut contexts = vec![("interpreter", interpreter())];
+        let mut metered = interpreter();
+        metered.set_instruction_budget(usize::MAX / 2);
+        contexts.push(("metered", metered));
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        for (name, optimizing) in [("baseline", false), ("optimizing", true)] {
+            let mut context = Context::builder().jit(true).build().unwrap();
+            crate::jit::configure_for_tests(&mut context, optimizing);
+            contexts.push((name, context));
+        }
+        for (mode, mut context) in contexts {
+            let result = eval(&mut context, source)
+                .to_string(&mut context)
+                .unwrap()
+                .to_std_string_escaped();
+            for (line, (actual, expected)) in result.lines().zip(expected.lines()).enumerate() {
+                assert_eq!(actual, expected, "{mode}, line {}", line + 1);
+            }
+            assert_eq!(result.lines().count(), expected.lines().count(), "{mode}");
+            if matches!(mode, "interpreter" | "metered") {
+                assert!(context.vm.direct_forwarded_apply_calls > 20, "{mode}");
+            }
+        }
+    }
+
+    /// Forwarders that call each other without end run out of frames and throw, without
+    /// overflowing the native stack.
+    #[test]
+    fn endless_forwarding_throws_a_range_error() {
+        let mut context = interpreter();
+        let result = eval(
+            &mut context,
+            indoc! {r#"
+                function step(n) { return forwardStep(n + 1); }
+                function forwardStep() { return step.apply(this, arguments); }
+                let caught;
+                try { forwardStep(0); } catch (error) { caught = error.constructor.name; }
+                caught
+            "#},
+        );
+        assert_eq!(result, js_string!("RangeError").into());
+        assert!(context.vm.direct_forwarded_apply_calls > 100);
     }
 
     #[test]
