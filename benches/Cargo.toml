@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 boa_engine = { workspace = true, features = ["float16", "intl_bundled", "temporal", "xsum"] }
 boa_runtime = { workspace = true, default-features = false }
+boa_gc.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
@@ -37,3 +38,7 @@ harness = false
 [[bin]]
 name = "bench-compare-runner"
 path = "src/bin/bench-compare-runner.rs"
+
+[[bin]]
+name = "shape-memory"
+path = "src/bin/shape-memory.rs"
