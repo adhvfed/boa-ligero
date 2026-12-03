@@ -5,6 +5,8 @@ use crate::indexing;
 use crate::insn::CompiledRegex;
 use crate::optimizer;
 use crate::parse;
+#[cfg(feature = "utf16")]
+use crate::steps::{Counter, NoCount, StepCheck};
 use crate::types::MAX_CAPTURE_GROUPS;
 use std::iter::FusedIterator;
 
@@ -488,7 +490,22 @@ impl Regex {
     ) -> exec::Matches<BacktrackExecutor<'r, Utf16Input<'t>>> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, true),
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
+            start,
+        )
+    }
+
+    /// Like [`Self::find_from_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_from_utf16_checked<'r, 't>(
+        &'r self,
+        text: &'t [u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> exec::Matches<BacktrackExecutor<'r, Utf16Input<'t>, Counter<'r>>> {
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
         )
     }
@@ -502,7 +519,22 @@ impl Regex {
     ) -> exec::Matches<BacktrackExecutor<'r, Ucs2Input<'t>>> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, true),
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
+            start,
+        )
+    }
+
+    /// Like [`Self::find_from_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_from_ucs2_checked<'r, 't>(
+        &'r self,
+        text: &'t [u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> exec::Matches<BacktrackExecutor<'r, Ucs2Input<'t>, Counter<'r>>> {
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
         )
     }
@@ -516,7 +548,22 @@ impl Regex {
     ) -> exec::Matches<BacktrackExecutor<'r, Latin1Input<'t>>> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, true),
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
+            start,
+        )
+    }
+
+    /// Like [`Self::find_from_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_from_latin1_checked<'r, 't>(
+        &'r self,
+        text: &'t [u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> exec::Matches<BacktrackExecutor<'r, Latin1Input<'t>, Counter<'r>>> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
         )
     }
@@ -530,7 +577,23 @@ impl Regex {
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false),
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
+            start,
+        )
+        .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_ranges_from_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_ranges_from_utf16_checked<'r, 't>(
+        &'r self,
+        text: &'t [u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
             start,
         )
         .map(|matched| matched.range)
@@ -545,7 +608,23 @@ impl Regex {
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false),
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
+            start,
+        )
+        .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_ranges_from_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_ranges_from_ucs2_checked<'r, 't>(
+        &'r self,
+        text: &'t [u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
             start,
         )
         .map(|matched| matched.range)
@@ -560,7 +639,23 @@ impl Regex {
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false),
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
+            start,
+        )
+        .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_ranges_from_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_ranges_from_latin1_checked<'r, 't>(
+        &'r self,
+        text: &'t [u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
             start,
         )
         .map(|matched| matched.range)
@@ -570,28 +665,81 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_at_latin1(&self, text: &[u8], start: usize) -> Option<Match> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, true).match_at(start)
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
+    }
+
+    /// Like [`Self::find_at_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_at_latin1_checked<'r>(
+        &'r self,
+        text: &[u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .match_at(start)
     }
 
     /// Matches UTF-16 text at exactly the given code unit offset.
     #[cfg(feature = "utf16")]
     pub fn find_at_utf16(&self, text: &[u16], start: usize) -> Option<Match> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, true).match_at(start)
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
+    }
+
+    /// Like [`Self::find_at_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_at_utf16_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .match_at(start)
     }
 
     /// Matches UCS-2 text at exactly the given code unit offset.
     #[cfg(feature = "utf16")]
     pub fn find_at_ucs2(&self, text: &[u16], start: usize) -> Option<Match> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, true).match_at(start)
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
+    }
+
+    /// Like [`Self::find_at_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_at_ucs2_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .match_at(start)
     }
 
     /// Matches Latin-1 text at the given byte offset and returns only the range.
     #[cfg(feature = "utf16")]
     pub fn find_range_at_latin1(&self, text: &[u8], start: usize) -> Option<Range> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
+            .match_at(start)
+            .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_range_at_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_range_at_latin1_checked<'r>(
+        &'r self,
+        text: &[u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)
             .map(|matched| matched.range)
     }
@@ -600,7 +748,21 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_range_at_utf16(&self, text: &[u16], start: usize) -> Option<Range> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
+            .match_at(start)
+            .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_range_at_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_range_at_utf16_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)
             .map(|matched| matched.range)
     }
@@ -609,7 +771,21 @@ impl Regex {
     #[cfg(feature = "utf16")]
     pub fn find_range_at_ucs2(&self, text: &[u16], start: usize) -> Option<Range> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
+            .match_at(start)
+            .map(|matched| matched.range)
+    }
+
+    /// Like [`Self::find_range_at_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    pub fn find_range_at_ucs2_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)
             .map(|matched| matched.range)
     }

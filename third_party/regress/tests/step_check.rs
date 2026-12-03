@@ -1,26 +1,39 @@
-//! Tests of `with_step_check`, which lets the caller stop a long match.
+//! Tests of the step check, which lets the caller stop a long match.
+#![cfg(feature = "utf16")]
 
-use regress::{Regex, STEP_CHECK_INTERVAL, with_step_check};
+use std::cell::Cell;
+
+use regress::{Regex, STEP_CHECK_INTERVAL, StepCheck};
 
 /// 2^40 attempts without a check.
 const PATTERN: &str = "(a+)+$";
 
-fn text() -> String {
-    format!("{}b", "a".repeat(40))
+const INTERVAL: isize = STEP_CHECK_INTERVAL as isize;
+
+fn text(count: usize) -> Vec<u8> {
+    let mut text = vec![b'a'; count];
+    text.push(b'b');
+    text
 }
 
 #[test]
 fn a_check_that_returns_false_stops_the_match() {
     let regex = Regex::new(PATTERN).unwrap();
-    let text = text();
+    let text = text(40);
+    let mut steps_left = INTERVAL;
     let mut calls = 0;
-    let found = with_step_check(
-        &mut |steps| {
-            assert!(steps >= u64::from(STEP_CHECK_INTERVAL));
-            calls += 1;
-            calls < 3
+    let mut check = |steps: u64| {
+        assert!(steps > u64::from(STEP_CHECK_INTERVAL));
+        calls += 1;
+        calls < 3
+    };
+    let found = regex.find_at_latin1_checked(
+        &text,
+        0,
+        StepCheck {
+            steps_left: &mut steps_left,
+            check: &mut check,
         },
-        || regex.find(&text),
     );
     assert!(found.is_none());
     assert_eq!(calls, 3);
@@ -29,63 +42,80 @@ fn a_check_that_returns_false_stops_the_match() {
 #[test]
 fn every_match_of_a_stopped_iterator_stops() {
     let regex = Regex::new(PATTERN).unwrap();
-    let text = text();
+    let text = text(40);
+    let mut steps_left = INTERVAL;
     let mut calls = 0;
-    with_step_check(
-        &mut |_| {
-            calls += 1;
-            false
-        },
-        || {
-            let mut matches = regex.find_iter(&text);
-            assert!(matches.next().is_none());
-            assert!(matches.next().is_none());
+    let mut check = |_| {
+        calls += 1;
+        false
+    };
+    let mut matches = regex.find_from_latin1_checked(
+        &text,
+        0,
+        StepCheck {
+            steps_left: &mut steps_left,
+            check: &mut check,
         },
     );
+    assert!(matches.next().is_none());
+    assert!(matches.next().is_none());
+    drop(matches);
     assert_eq!(calls, 1);
 }
 
 #[test]
-fn the_check_receives_every_step() {
-    let regex = Regex::new("(a+)+$").unwrap();
-    let text = format!("{}b", "a".repeat(12));
-    let mut total = 0;
-    let found = with_step_check(
-        &mut |steps| {
-            total += steps;
-            true
-        },
-        || regex.find(&text),
-    );
-    assert!(found.is_none());
-    // Each of the 2^12 ways to split the `a`s is at least one step.
-    assert!(total > 1 << 12, "{total} steps");
+fn short_matches_add_up_until_the_check_is_due() {
+    let regex = Regex::new(PATTERN).unwrap();
+    let text = text(12);
+    let mut steps_left = INTERVAL;
+    let reported = Cell::new(0);
+    let mut check = |steps| {
+        reported.set(reported.get() + steps);
+        true
+    };
+    let mut matches = 0;
+    while reported.get() == 0 {
+        let found = regex
+            .find_ranges_from_latin1_checked(
+                &text,
+                0,
+                StepCheck {
+                    steps_left: &mut steps_left,
+                    check: &mut check,
+                },
+            )
+            .next();
+        assert!(found.is_none());
+        matches += 1;
+        assert!(matches < 1000, "the steps never reached the check");
+    }
+    // Each of the 2^12 ways to split the `a`s backtracks at least once.
+    let reported = reported.get();
+    assert!(reported > 1 << 12, "{reported} steps");
+    assert!((0..=INTERVAL).contains(&steps_left), "{steps_left}");
 
     // Without a check, the same match finds the same result.
-    assert!(regex.find(&text).is_none());
+    assert!(regex.find_ranges_from_latin1(&text, 0).next().is_none());
 }
 
 #[test]
-fn a_match_inside_the_check_runs_without_it() {
+fn a_utf16_match_reports_its_steps() {
     let regex = Regex::new(PATTERN).unwrap();
-    let inner = Regex::new("a+").unwrap();
-    let text = text();
-    let mut calls = 0;
-    with_step_check(
-        &mut |_| {
-            calls += 1;
-            assert!(inner.find("aaa").is_some());
-            calls < 2
+    let text: Vec<u16> = text(14).into_iter().map(u16::from).collect();
+    let mut steps_left = INTERVAL;
+    let mut reported = 0;
+    let mut check = |steps| {
+        reported += steps;
+        true
+    };
+    let found = regex.find_range_at_utf16_checked(
+        &text,
+        0,
+        StepCheck {
+            steps_left: &mut steps_left,
+            check: &mut check,
         },
-        || regex.find(&text),
     );
-    assert_eq!(calls, 2);
-}
-
-#[test]
-fn the_check_ends_with_its_scope() {
-    let regex = Regex::new("(a+)+$").unwrap();
-    let text = format!("{}b", "a".repeat(14));
-    with_step_check(&mut |_| false, || ());
-    assert!(regex.find(&text).is_none());
+    assert!(found.is_none());
+    assert!(reported > 1 << 13, "{reported} steps");
 }

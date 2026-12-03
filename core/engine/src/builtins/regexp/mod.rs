@@ -38,7 +38,7 @@ use boa_gc::{Finalize, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use itertools::Either;
-use regress::{Flags, Range, Regex};
+use regress::{Flags, Range, Regex, STEP_CHECK_INTERVAL, StepCheck};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -206,94 +206,207 @@ impl<'a> MatchInput<'a> {
         }
     }
 
-    fn find_at(&self, matcher: &Regex, start: usize) -> Option<regress::Match> {
-        match self {
-            Self::Latin1(bytes) => matcher.find_at_latin1(bytes, start),
-            Self::Ucs2(units) => matcher.find_at_ucs2(units, start),
-            Self::Utf16(units) => matcher.find_at_utf16(units, start),
-        }
-    }
-
-    fn find_range_at(&self, matcher: &Regex, start: usize) -> Option<Range> {
-        match self {
-            Self::Latin1(bytes) => matcher.find_range_at_latin1(bytes, start),
-            Self::Ucs2(units) => matcher.find_range_at_ucs2(units, start),
-            Self::Utf16(units) => matcher.find_range_at_utf16(units, start),
-        }
-    }
-
-    fn find_first_range(&self, matcher: &Regex, start: usize) -> Option<Range> {
-        match self {
-            Self::Latin1(bytes) => matcher.find_ranges_from_latin1(bytes, start).next(),
-            Self::Ucs2(units) => matcher.find_ranges_from_ucs2(units, start).next(),
-            Self::Utf16(units) => matcher.find_ranges_from_utf16(units, start).next(),
-        }
-    }
-
-    fn find_ranges_from<'b>(
+    fn find_at<'b, 'c: 'b>(
         &'b self,
         matcher: &'b Regex,
         start: usize,
+        check: Option<StepCheck<'c>>,
+    ) -> Option<regress::Match> {
+        let Some(check) = shorten(check) else {
+            return match self {
+                Self::Latin1(bytes) => matcher.find_at_latin1(bytes, start),
+                Self::Ucs2(units) => matcher.find_at_ucs2(units, start),
+                Self::Utf16(units) => matcher.find_at_utf16(units, start),
+            };
+        };
+        match self {
+            Self::Latin1(bytes) => matcher.find_at_latin1_checked(bytes, start, check),
+            Self::Ucs2(units) => matcher.find_at_ucs2_checked(units, start, check),
+            Self::Utf16(units) => matcher.find_at_utf16_checked(units, start, check),
+        }
+    }
+
+    fn find_range_at<'b, 'c: 'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+        check: Option<StepCheck<'c>>,
+    ) -> Option<Range> {
+        let Some(check) = shorten(check) else {
+            return match self {
+                Self::Latin1(bytes) => matcher.find_range_at_latin1(bytes, start),
+                Self::Ucs2(units) => matcher.find_range_at_ucs2(units, start),
+                Self::Utf16(units) => matcher.find_range_at_utf16(units, start),
+            };
+        };
+        match self {
+            Self::Latin1(bytes) => matcher.find_range_at_latin1_checked(bytes, start, check),
+            Self::Ucs2(units) => matcher.find_range_at_ucs2_checked(units, start, check),
+            Self::Utf16(units) => matcher.find_range_at_utf16_checked(units, start, check),
+        }
+    }
+
+    fn find_first_range<'b, 'c: 'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+        check: Option<StepCheck<'c>>,
+    ) -> Option<Range> {
+        let Some(check) = shorten(check) else {
+            return match self {
+                Self::Latin1(bytes) => matcher.find_ranges_from_latin1(bytes, start).next(),
+                Self::Ucs2(units) => matcher.find_ranges_from_ucs2(units, start).next(),
+                Self::Utf16(units) => matcher.find_ranges_from_utf16(units, start).next(),
+            };
+        };
+        match self {
+            Self::Latin1(bytes) => matcher
+                .find_ranges_from_latin1_checked(bytes, start, check)
+                .next(),
+            Self::Ucs2(units) => matcher
+                .find_ranges_from_ucs2_checked(units, start, check)
+                .next(),
+            Self::Utf16(units) => matcher
+                .find_ranges_from_utf16_checked(units, start, check)
+                .next(),
+        }
+    }
+
+    fn find_first<'b, 'c: 'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+        check: Option<StepCheck<'c>>,
+    ) -> Option<regress::Match> {
+        let Some(check) = shorten(check) else {
+            return match self {
+                Self::Latin1(bytes) => matcher.find_from_latin1(bytes, start).next(),
+                Self::Ucs2(units) => matcher.find_from_ucs2(units, start).next(),
+                Self::Utf16(units) => matcher.find_from_utf16(units, start).next(),
+            };
+        };
+        match self {
+            Self::Latin1(bytes) => matcher.find_from_latin1_checked(bytes, start, check).next(),
+            Self::Ucs2(units) => matcher.find_from_ucs2_checked(units, start, check).next(),
+            Self::Utf16(units) => matcher.find_from_utf16_checked(units, start, check).next(),
+        }
+    }
+
+    fn find_ranges_from<'b, 'c: 'b>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+        check: Option<StepCheck<'c>>,
     ) -> impl Iterator<Item = Range> + 'b {
-        match self {
-            Self::Latin1(bytes) => Either::Left(matcher.find_ranges_from_latin1(bytes, start)),
-            Self::Ucs2(units) => {
-                Either::Right(Either::Left(matcher.find_ranges_from_ucs2(units, start)))
+        let Some(check) = shorten(check) else {
+            return Either::Left(match self {
+                Self::Latin1(bytes) => Either::Left(matcher.find_ranges_from_latin1(bytes, start)),
+                Self::Ucs2(units) => {
+                    Either::Right(Either::Left(matcher.find_ranges_from_ucs2(units, start)))
+                }
+                Self::Utf16(units) => {
+                    Either::Right(Either::Right(matcher.find_ranges_from_utf16(units, start)))
+                }
+            });
+        };
+        Either::Right(match self {
+            Self::Latin1(bytes) => {
+                Either::Left(matcher.find_ranges_from_latin1_checked(bytes, start, check))
             }
-            Self::Utf16(units) => {
-                Either::Right(Either::Right(matcher.find_ranges_from_utf16(units, start)))
-            }
-        }
+            Self::Ucs2(units) => Either::Right(Either::Left(
+                matcher.find_ranges_from_ucs2_checked(units, start, check),
+            )),
+            Self::Utf16(units) => Either::Right(Either::Right(
+                matcher.find_ranges_from_utf16_checked(units, start, check),
+            )),
+        })
     }
 
-    fn find_from<'b>(
+    fn find_from<'b, 'c: 'b>(
         &'b self,
         matcher: &'b Regex,
         start: usize,
+        check: Option<StepCheck<'c>>,
     ) -> impl Iterator<Item = regress::Match> + 'b {
-        match self {
-            Self::Latin1(bytes) => Either::Left(matcher.find_from_latin1(bytes, start)),
-            Self::Ucs2(units) => Either::Right(Either::Left(matcher.find_from_ucs2(units, start))),
-            Self::Utf16(units) => {
-                Either::Right(Either::Right(matcher.find_from_utf16(units, start)))
+        let Some(check) = shorten(check) else {
+            return Either::Left(match self {
+                Self::Latin1(bytes) => Either::Left(matcher.find_from_latin1(bytes, start)),
+                Self::Ucs2(units) => {
+                    Either::Right(Either::Left(matcher.find_from_ucs2(units, start)))
+                }
+                Self::Utf16(units) => {
+                    Either::Right(Either::Right(matcher.find_from_utf16(units, start)))
+                }
+            });
+        };
+        Either::Right(match self {
+            Self::Latin1(bytes) => {
+                Either::Left(matcher.find_from_latin1_checked(bytes, start, check))
             }
-        }
+            Self::Ucs2(units) => Either::Right(Either::Left(
+                matcher.find_from_ucs2_checked(units, start, check),
+            )),
+            Self::Utf16(units) => Either::Right(Either::Right(
+                matcher.find_from_utf16_checked(units, start, check),
+            )),
+        })
     }
 }
 
-/// Evaluates `$find`, which matches a regular expression, and charges the
-/// steps of the match as native work. The match stops at the deadline and
-/// when the instruction budget runs out, and then the error of the
-/// interpreter is returned from the enclosing function. Without a budget or a
-/// deadline, this is `$find` and one check of a flag.
+/// The step check, borrowed for a shorter time. A check in an `Option` keeps
+/// its lifetime, which would tie the borrows of the regular expression and
+/// the text to it.
+fn shorten<'b, 'c: 'b>(check: Option<StepCheck<'c>>) -> Option<StepCheck<'b>> {
+    check.map(|check| StepCheck {
+        steps_left: check.steps_left,
+        check: check.check,
+    })
+}
+
+/// Evaluates `$find`, which matches a regular expression with the step check
+/// `$check`, and charges the steps of the match as native work. The match
+/// stops at the deadline and when the instruction budget runs out, and then
+/// the error of the interpreter is returned from the enclosing function.
+/// Without a budget or a deadline, `$check` is `None`, and this costs one
+/// check of a flag.
 macro_rules! limit_match {
-    ($context:expr, $find:expr) => {
+    ($context:expr, |$check:ident| $find:expr) => {
         if $context.requires_execution_checkpoints() {
-            limit_match_with_checkpoints($context, || $find)?
+            limit_match_with_checkpoints($context, |$check| $find)?
         } else {
+            let $check = None;
             $find
         }
     };
 }
 
-/// The part of `limit_match!` that runs with a budget or a deadline.
+/// The part of `limit_match!` that runs with a budget or a deadline. The
+/// steps of the matches add up in `Context::regex_steps_left`, and every
+/// [`STEP_CHECK_INTERVAL`] of them are charged at once, which reads the clock
+/// when it is due.
 #[inline(never)]
-fn limit_match_with_checkpoints<R>(context: &mut Context, find: impl FnOnce() -> R) -> JsResult<R> {
+fn limit_match_with_checkpoints<R>(
+    context: &mut Context,
+    find: impl FnOnce(Option<StepCheck<'_>>) -> R,
+) -> JsResult<R> {
+    let mut steps_left = context.regex_steps_left;
     let mut stop = None;
-    let result = regress::with_step_check(
-        &mut |steps| match context.charge_native_work(steps) {
+    let result = find(Some(StepCheck {
+        steps_left: &mut steps_left,
+        check: &mut |steps| match context.charge_native_work(steps) {
             Ok(()) => true,
             Err(error) => {
                 stop = Some(error);
                 false
             }
         },
-        find,
-    );
-    match stop {
-        Some(error) => Err(error.into()),
-        None => Ok(result),
+    }));
+    if let Some(error) = stop {
+        context.regex_steps_left = STEP_CHECK_INTERVAL as isize;
+        return Err(error.into());
     }
+    context.regex_steps_left = steps_left;
+    Ok(result)
 }
 
 /// A `replace` of a primitive string with an original `RegExp` and a
@@ -1433,14 +1546,11 @@ impl RegExp {
                 .flags
                 .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
-            limit_match!(
-                context,
-                if sticky {
-                    haystack.find_range_at(&regexp.matcher, start as usize)
-                } else {
-                    haystack.find_first_range(&regexp.matcher, start as usize)
-                }
-            )
+            limit_match!(context, |check| if sticky {
+                haystack.find_range_at(&regexp.matcher, start as usize, check)
+            } else {
+                haystack.find_first_range(&regexp.matcher, start as usize, check)
+            })
         } else {
             None
         };
@@ -1541,14 +1651,11 @@ impl RegExp {
         // 13.c. Let r be matcher(input, inputIndex).
         let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
-        let r = limit_match!(
-            context,
-            if sticky {
-                haystack.find_at(&matcher, start)
-            } else {
-                haystack.find_from(&matcher, start).next()
-            }
-        );
+        let r = limit_match!(context, |check| if sticky {
+            haystack.find_at(&matcher, start, check)
+        } else {
+            haystack.find_first(&matcher, start, check)
+        });
 
         let Some(match_value) = r else {
             // d. If r is failure, then
@@ -1964,19 +2071,20 @@ impl RegExp {
     ) -> JsResult<JsString> {
         Ok(limit_match!(
             context,
-            Self::replace_literal_unlimited(matcher, flags, input, replacement)
+            |check| Self::replace_literal_matches(matcher, flags, input, replacement, check)
         ))
     }
 
-    fn replace_literal_unlimited(
+    fn replace_literal_matches(
         matcher: &Regex,
         flags: RegExpFlags,
         input: &JsString,
         replacement: &JsString,
+        check: Option<StepCheck<'_>>,
     ) -> JsString {
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
-        let mut ranges = input_units.find_ranges_from(matcher, 0);
+        let mut ranges = input_units.find_ranges_from(matcher, 0, check);
         let Some(first) = ranges.next() else {
             return input.clone();
         };
@@ -2469,16 +2577,23 @@ impl RegExp {
         limit: u32,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        let pieces = limit_match!(context, Self::split_pieces(splitter, input, limit));
+        let pieces = limit_match!(context, |check| Self::split_pieces(
+            splitter, input, limit, check
+        ));
         Ok(Array::create_array_from_dense_elements(pieces, context))
     }
 
-    fn split_pieces(splitter: &Self, input: &JsString, limit: u32) -> ThinVec<JsValue> {
+    fn split_pieces(
+        splitter: &Self,
+        input: &JsString,
+        limit: u32,
+        check: Option<StepCheck<'_>>,
+    ) -> ThinVec<JsValue> {
         let full_unicode = splitter
             .flags
             .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
-        let mut matches = input_units.find_from(&splitter.matcher, 0);
+        let mut matches = input_units.find_from(&splitter.matcher, 0, check);
 
         if input.is_empty() {
             return matches

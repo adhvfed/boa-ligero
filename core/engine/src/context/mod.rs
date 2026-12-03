@@ -131,6 +131,10 @@ pub struct Context {
     /// Units of native work charged since the budget was last charged for
     /// them. Below `WORK_UNITS_PER_INSTRUCTION`.
     pub(crate) native_work_carry: u8,
+    /// The steps that regular expressions run before their steps are next
+    /// charged as native work. Matches add up, so that a short match costs
+    /// no charge of its own.
+    pub(crate) regex_steps_left: isize,
     /// Whether an instruction budget or execution deadline is active.
     execution_checkpoints_required: bool,
 
@@ -1657,6 +1661,7 @@ impl ContextBuilder {
             execution_deadline_check_countdown: 0,
             prepaid_instructions: 0,
             native_work_carry: 0,
+            regex_steps_left: regress::STEP_CHECK_INTERVAL as isize,
             execution_checkpoints_required: self.instruction_budget.is_some(),
             kept_alive: Vec::new(),
             host_hooks,

@@ -85,19 +85,28 @@ fn assert_charges(setup: &str, (base, base_units): (&str, u64), (work, units): (
     );
 }
 
-/// The steps that the regular expression engine reports for a match.
+/// The steps that the regular expression engine reports to the check of a
+/// match, which starts with a full interval like a new context.
 fn regex_steps(pattern: &str, text: &str) -> u64 {
     let regex = regress::Regex::new(pattern).unwrap();
     let text: Vec<u8> = text.bytes().collect();
-    let mut steps = 0;
-    regress::with_step_check(
-        &mut |count| {
-            steps += count;
-            true
-        },
-        || regex.find_from_latin1(&text, 0).next(),
-    );
-    steps
+    let mut steps_left = regress::STEP_CHECK_INTERVAL as isize;
+    let mut reported = 0;
+    let mut check = |count| {
+        reported += count;
+        true
+    };
+    regex
+        .find_from_latin1_checked(
+            &text,
+            0,
+            regress::StepCheck {
+                steps_left: &mut steps_left,
+                check: &mut check,
+            },
+        )
+        .next();
+    reported
 }
 
 #[test]
@@ -149,7 +158,9 @@ fn a_regex_charges_its_steps() {
     let text = format!("{}b", "a".repeat(14));
     let steps = regex_steps("(a+)+$", &text);
     let base = regex_steps("(c+)+$", &text);
-    assert!(steps > 10_000 && base < 100, "{steps} and {base} steps");
+    // Only the steps of whole intervals are reported and charged. The rest
+    // waits for the next match.
+    assert!(steps > 10_000 && base == 0, "{steps} and {base} steps");
     assert_charges(
         &format!("var s = '{text}';"),
         ("/(c+)+$/.test(s)", base),

@@ -20,8 +20,7 @@ use crate::position::IndexPosition;
 use crate::position::PositionType;
 use crate::scm;
 use crate::scm::SingleCharMatcher;
-use crate::steps;
-use crate::steps::STEP_CHECK_INTERVAL;
+use crate::steps::{NoCount, StepCounter};
 use crate::types::{CaptureGroupID, GroupData, IP, LoopData, LoopID, MAX_CAPTURE_GROUPS};
 use crate::util::DebugCheckIndex;
 #[cfg(not(feature = "std"))]
@@ -113,24 +112,21 @@ fn recycle_unit_scratch(mut scratch: MatchScratch<IndexPosition<'static>>) {
 type EndAnchoredLoopCache<Position> = (IP, Option<(Position, Position)>);
 
 #[derive(Debug)]
-pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
+pub(crate) struct MatchAttempter<'a, Input: InputIndexer, Steps: StepCounter> {
     re: &'a CompiledRegex,
     scratch: MatchScratch<Input::Position>,
     end_anchored_loop: EndAnchoredLoopCache<Input::Position>,
-    /// Steps left until the next report to the step check. Below zero when
-    /// the report is due, and forever below zero after the check stopped the
-    /// match.
-    steps_left: isize,
-    /// Whether the step check stopped the match. See `steps`.
-    stopped: bool,
+    /// Counts the steps of the match. See `steps`.
+    steps: Steps,
 }
 
-impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Steps> {
     fn new(
         re: &'a CompiledRegex,
         entry: Input::Position,
         track_captures: bool,
         mut scratch: MatchScratch<Input::Position>,
+        steps: Steps,
     ) -> Self {
         let groups = if track_captures {
             re.groups as usize
@@ -145,33 +141,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             re,
             scratch,
             end_anchored_loop: (IP::MAX, None),
-            steps_left: STEP_CHECK_INTERVAL as isize,
-            stopped: false,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn report_steps(&mut self) -> bool {
-        if self.stopped {
-            return false;
-        }
-        let used = (STEP_CHECK_INTERVAL as isize - self.steps_left) as u64;
-        self.steps_left = STEP_CHECK_INTERVAL as isize;
-        if steps::report(used) {
-            return true;
-        }
-        self.stopped = true;
-        self.steps_left = -1;
-        false
-    }
-
-    /// Reports the steps that have not been reported yet.
-    fn flush_steps(&mut self) {
-        let used = STEP_CHECK_INTERVAL as isize - self.steps_left;
-        if !self.stopped && used > 0 && steps::any_check_installed() {
-            self.steps_left = STEP_CHECK_INTERVAL as isize;
-            steps::report(used as u64);
+            steps,
         }
     }
 
@@ -492,7 +462,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         else {
             return false;
         };
-        self.steps_left -= Self::distance(input, pos, maximum) as isize;
+        self.steps.add(Self::distance(input, pos, maximum));
         (if Dir::FORWARD { maximum } else { minimum }) == end
     }
 
@@ -567,11 +537,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
 
         // A scan is linear in its length. It counts without a check, which
         // the next backtrack does.
-        self.steps_left -= if Dir::FORWARD {
+        self.steps.add(if Dir::FORWARD {
             max_pos - *pos
         } else {
             *pos - max_pos
-        } as isize;
+        });
 
         // Oh no where is the continuation? It's one past the loop body, which is one
         // past the loop. Strap in!
@@ -660,8 +630,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> bool {
         // Every backtrack counts a step, and checks the steps that the
         // forward run before it counted.
-        self.steps_left -= 1;
-        if self.steps_left < 0 && !self.report_steps() {
+        if !self.steps.backtrack() {
             self.scratch.bts.clear();
             return false;
         }
@@ -1040,8 +1009,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
-                            self.steps_left -=
-                                Self::distance(input, orig_range.start, orig_range.end) as isize;
+                            self.steps
+                                .add(Self::distance(input, orig_range.start, orig_range.end));
                             if re.flags.icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
@@ -1061,8 +1030,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                             .iter()
                             .find_map(|&group| self.scratch.groups.mat(group as usize).as_range());
                         if let Some(range) = &range {
-                            self.steps_left -=
-                                Self::distance(input, range.start, range.end) as isize;
+                            self.steps
+                                .add(Self::distance(input, range.start, range.end));
                         }
                         let matched = range.is_none_or(|range| {
                             if re.flags.icase {
@@ -1088,7 +1057,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                             end_group,
                             negate,
                         );
-                        if self.stopped {
+                        if self.steps.stopped() {
                             self.scratch.bts.clear();
                             return None;
                         }
@@ -1114,7 +1083,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                             end_group,
                             negate,
                         );
-                        if self.stopped {
+                        if self.steps.stopped() {
                             self.scratch.bts.clear();
                             return None;
                         }
@@ -1226,16 +1195,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
 }
 
 #[derive(Debug)]
-pub struct BacktrackExecutor<'r, Input: InputIndexer> {
+pub struct BacktrackExecutor<'r, Input: InputIndexer, Steps: StepCounter = NoCount> {
     input: Input,
-    matcher: MatchAttempter<'r, Input>,
+    matcher: MatchAttempter<'r, Input, Steps>,
     capture_results: bool,
     recycle: Option<fn(MatchScratch<Input::Position>)>,
 }
 
-impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
-    pub(crate) fn with_input(input: Input, re: &'r CompiledRegex) -> Self {
-        Self::with_scratch(input, re, true, MatchScratch::new(), None)
+impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, Steps> {
+    pub(crate) fn with_input(input: Input, re: &'r CompiledRegex, steps: Steps) -> Self {
+        Self::with_scratch(input, re, true, MatchScratch::new(), None, steps)
     }
 
     fn with_scratch(
@@ -1244,12 +1213,13 @@ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
         capture_results: bool,
         scratch: MatchScratch<Input::Position>,
         recycle: Option<fn(MatchScratch<Input::Position>)>,
+        steps: Steps,
     ) -> Self {
         // Backreferences still need capture state for range-only consumers.
         let track_captures = capture_results || re.has_backreference;
         Self {
             input,
-            matcher: MatchAttempter::new(re, input.left_end(), track_captures, scratch),
+            matcher: MatchAttempter::new(re, input.left_end(), track_captures, scratch, steps),
             capture_results,
             recycle,
         }
@@ -1269,11 +1239,14 @@ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
 }
 
 #[cfg(feature = "utf16")]
-impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>> BacktrackExecutor<'r, Input> {
+impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>, Steps: StepCounter>
+    BacktrackExecutor<'r, Input, Steps>
+{
     pub(crate) fn with_unit_input(
         input: Input,
         re: &'r CompiledRegex,
         capture_results: bool,
+        steps: Steps,
     ) -> Self {
         #[cfg(feature = "std")]
         if re.plain_literal.is_none()
@@ -1285,23 +1258,23 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>> BacktrackExecut
                 capture_results,
                 scratch,
                 Some(recycle_unit_scratch),
+                steps,
             );
         }
 
-        Self::with_scratch(input, re, capture_results, MatchScratch::new(), None)
+        Self::with_scratch(input, re, capture_results, MatchScratch::new(), None, steps)
     }
 }
 
-impl<Input: InputIndexer> Drop for BacktrackExecutor<'_, Input> {
+impl<Input: InputIndexer, Steps: StepCounter> Drop for BacktrackExecutor<'_, Input, Steps> {
     fn drop(&mut self) {
-        self.matcher.flush_steps();
         if let Some(recycle) = self.recycle {
             recycle(core::mem::take(&mut self.matcher.scratch));
         }
     }
 }
 
-impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps> {
     #[cfg(feature = "utf16")]
     fn match_literal_at(
         &self,
@@ -1508,7 +1481,9 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     }
 }
 
-impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
+impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
+    for BacktrackExecutor<'_, Input, Steps>
+{
     type Position = Input::Position;
 
     fn initial_position(&self, offset: usize) -> Option<Self::Position> {
@@ -1606,7 +1581,7 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, Utf8Input<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        Self::with_input(Utf8Input::new(text, re.flags.unicode), re)
+        Self::with_input(Utf8Input::new(text, re.flags.unicode), re, NoCount)
     }
 }
 
@@ -1614,6 +1589,6 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, AsciiInput<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        Self::with_input(AsciiInput::new(text, re.flags.unicode), re)
+        Self::with_input(AsciiInput::new(text, re.flags.unicode), re, NoCount)
     }
 }

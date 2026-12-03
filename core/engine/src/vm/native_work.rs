@@ -34,12 +34,18 @@ impl Context {
         if !self.requires_execution_checkpoints() {
             return Ok(());
         }
+        // Work worth less than an instruction only adds to the carry.
+        let total = u64::from(self.native_work_carry) + units.min(WORK_UNITS_PER_INSTRUCTION);
+        if total < WORK_UNITS_PER_INSTRUCTION {
+            // The total is below the rate, which fits a `u8`.
+            self.native_work_carry = total as u8;
+            return Ok(());
+        }
         self.charge_native_work_with_checkpoints(units)
     }
 
     #[inline(never)]
     fn charge_native_work_with_checkpoints(&mut self, units: u64) -> Result<(), EngineError> {
-        self.give_back_prepaid_instructions();
         let total = u64::from(self.native_work_carry).saturating_add(units);
         let instructions = total / WORK_UNITS_PER_INSTRUCTION;
         // The remainder is below the rate, which fits a `u8`.
@@ -57,6 +63,14 @@ impl Context {
                 // `instructions` is at most the countdown, which is a `u8`.
                 self.execution_deadline_check_countdown -= instructions as u8;
             }
+        }
+        // The instructions that the interpreter loop paid for in advance stay
+        // paid, unless the budget needs them to cover this work.
+        if self
+            .instruction_budget_remaining
+            .is_some_and(|remaining| (remaining as u64) < instructions)
+        {
+            self.give_back_prepaid_instructions();
         }
         if let Some(remaining) = &mut self.instruction_budget_remaining {
             let Some(left) = (*remaining as u64).checked_sub(instructions) else {
