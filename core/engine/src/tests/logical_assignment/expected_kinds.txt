@@ -1,0 +1,90 @@
+register var and short: 0 0
+register var statement and short: 0
+register let and short: 0 0
+parameter and short: 0 0
+strict register and short: 0 0
+captured and short: 0 0
+global from function and short: 0 0
+arrow and short: 0 0
+method and short: 0 0
+nested and short: 0 0 0
+generator register and short: 0 0
+generator global and short: 0 0
+async register and short: 0 0
+async global and short: 0 0
+async with eval and short: 0 0
+register var and assign: 2 2
+register var statement and assign: 3
+register let and assign: 4 4
+parameter and assign: 5 5
+strict register and assign: 6 6
+captured and assign: 7 7
+global from function and assign: 8 8
+arrow and assign: 9 9
+method and assign: 10 10
+nested and assign: 11 11 11
+generator register and assign: 12 12
+generator global and assign: 13 13
+register var or short: 1 1
+register var statement or short: 1
+register let or short: 1 1
+parameter or short: 1 1
+strict register or short: 1 1
+captured or short: 1 1
+global from function or short: 1 1
+arrow or short: 1 1
+method or short: 1 1
+nested or short: 1 1 1
+generator register or short: 1 1
+generator global or short: 1 1
+async register or short: 1 1
+async global or short: 1 1
+async with eval or short: 1 1
+register var or assign: 2 2
+register var statement or assign: 3
+register let or assign: 4 4
+parameter or assign: 5 5
+strict register or assign: 6 6
+captured or assign: 7 7
+global from function or assign: 8 8
+arrow or assign: 9 9
+method or assign: 10 10
+nested or assign: 11 11 11
+generator register or assign: 12 12
+generator global or assign: 13 13
+register var nullish short: 1 1
+register var statement nullish short: 1
+register let nullish short: 1 1
+parameter nullish short: 1 1
+strict register nullish short: 1 1
+captured nullish short: 1 1
+global from function nullish short: 1 1
+arrow nullish short: 1 1
+method nullish short: 1 1
+nested nullish short: 1 1 1
+generator register nullish short: 1 1
+generator global nullish short: 1 1
+async register nullish short: 1 1
+async global nullish short: 1 1
+async with eval nullish short: 1 1
+register var nullish assign: 2 2
+register var statement nullish assign: 3
+register let nullish assign: 4 4
+parameter nullish assign: 5 5
+strict register nullish assign: 6 6
+captured nullish assign: 7 7
+global from function nullish assign: 8 8
+arrow nullish assign: 9 9
+method nullish assign: 10 10
+nested nullish assign: 11 11 11
+generator register nullish assign: 12 12
+generator global nullish assign: 13 13
+async register and assign: 14 14
+async global and assign: 15 15
+async with eval and assign: 16 16
+async register or assign: 14 14
+async global or assign: 15 15
+async with eval or assign: 16 16
+async register nullish assign: 14 14
+async global nullish assign: 15 15
+async with eval nullish assign: 16 16
