@@ -172,13 +172,6 @@ pub struct Vm {
     pub(crate) pending_exception: Option<JsError>,
     pub(crate) runtime_limits: RuntimeLimits,
 
-    /// This is used to assign a native (rust) function as the active function,
-    /// because we don't push a frame for them.
-    pub(crate) native_active_function: Option<JsObject>,
-
-    /// Realm from which the currently executing native function was invoked.
-    pub(crate) native_caller_realm: Option<Realm>,
-
     /// Number of nested host calls that re-enter the VM via `Context::run()`.
     ///
     /// This is incremented by high-level host entry points such as
@@ -642,13 +635,48 @@ impl Stack {
         self.stack.split_off(index)
     }
 
-    /// Move the function arguments out of the VM stack without allocating.
-    pub(crate) fn calling_convention_drain_arguments(
+    /// Move a pending call out of the stack: return its `this` value and its function, and
+    /// put its arguments in `arguments`. The values move without a change of their
+    /// reference counts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `argument_count` is more than `N`, or if the stack holds no such call.
+    #[inline]
+    pub(crate) fn calling_convention_take_call<const N: usize>(
         &mut self,
         argument_count: usize,
-    ) -> impl Iterator<Item = JsValue> + '_ {
-        let index = self.stack.len() - argument_count;
-        self.stack.drain(index..)
+        arguments: &mut arrayvec::ArrayVec<JsValue, N>,
+    ) -> (JsValue, JsValue) {
+        assert!(argument_count <= N && arguments.is_empty());
+        let start = self
+            .stack
+            .len()
+            .checked_sub(argument_count + 2)
+            .expect("invalid calling convention call record");
+        // SAFETY: The slots from `start` to the end are initialized values of the stack.
+        // Setting the length first gives up the stack's ownership of them, so each one
+        // moves to exactly one new owner: `this`, `function` or `arguments`, which has
+        // room for `argument_count` values and was empty. Nothing can panic between the
+        // two steps.
+        unsafe {
+            let record = self.stack.as_ptr().add(start);
+            self.stack.set_len(start);
+            let this = std::ptr::read(record);
+            let function = std::ptr::read(record.add(1));
+            // One step for each place in `arguments`, because a copy of a length known only
+            // at run time calls `memmove`.
+            let target = arguments.as_mut_ptr();
+            for index in 0..N {
+                if index < argument_count {
+                    target
+                        .add(index)
+                        .write(std::ptr::read(record.add(2 + index)));
+                }
+            }
+            arguments.set_len(argument_count);
+            (this, function)
+        }
     }
 
     /// Push the function arguments according to the calling convention.
@@ -892,8 +920,6 @@ impl Vm {
             spare_binding_stack: ThinVec::new(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
-            native_active_function: None,
-            native_caller_realm: None,
             host_call_depth: 0,
             nested_data_depth: 0,
             shadow_stack: ShadowStack::default(),
@@ -3148,7 +3174,7 @@ impl Context {
     /// the first one on a context, does not nest in anything, so it does not count.
     #[inline]
     pub(crate) fn run_counted(&mut self) -> CompletionRecord {
-        self.run_as_host_call(self.vm.native_active_function.is_some())
+        self.run_as_host_call(self.vm.shadow_stack.runs_native_function())
     }
 
     /// Runs the current frame like [`Context::run`], as one more nested host call.

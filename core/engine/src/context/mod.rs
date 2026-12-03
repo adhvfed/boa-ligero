@@ -823,7 +823,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn native_caller_realm(&self) -> Option<&Realm> {
-        self.vm.native_caller_realm.as_ref()
+        self.vm.shadow_stack.native_caller_realm()
     }
 
     /// Set the value of trace on the context
@@ -1288,8 +1288,8 @@ impl Context {
     ///
     /// [spec]: https://tc39.es/ecma262/#active-function-object
     pub(crate) fn active_function_object(&self) -> Option<JsObject> {
-        if self.vm.native_active_function.is_some() {
-            return self.vm.native_active_function.clone();
+        if let Some(function) = self.vm.shadow_stack.active_native_function() {
+            return Some(function.clone());
         }
 
         self.vm.stack.get_function(self.vm.frame())
@@ -1884,6 +1884,6 @@ mod native_caller_realm_tests {
             .unwrap();
         assert_eq!(context.realm(), &origin);
         assert!(context.native_caller_realm().is_none());
-        assert!(context.vm.native_active_function.is_none());
+        assert!(!context.vm.shadow_stack.runs_native_function());
     }
 }

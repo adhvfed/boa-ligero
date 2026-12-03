@@ -13,7 +13,10 @@ use crate::{
     context::intrinsics::{StandardConstructor, StandardConstructors},
     environments::{PrivateNameKind, ResolvedPrivateName},
     error::JsNativeError,
-    native_function::{NativeFunctionObject, leaf_of, run_leaf, run_native_function},
+    native_function::{
+        NativeFunctionObject, is_native_function_without_leaf, leaf_of, run_leaf,
+        run_native_function,
+    },
     object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateSlot},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -454,13 +457,9 @@ impl JsObject {
 
         // A native function without a leaf runs on the arguments in hand. The leaf of a native
         // function needs them on the stack.
-        if self.is::<NativeFunctionObject>()
-            && self
-                .downcast_ref::<NativeFunctionObject>()
-                .is_some_and(|function| leaf_of(&function).is_none())
-        {
+        if is_native_function_without_leaf(self) {
             // The nested call counts like a host call, as it does when the arguments are staged.
-            let nested = usize::from(context.vm.native_active_function.is_some());
+            let nested = usize::from(context.vm.shadow_stack.runs_native_function());
             context.vm.host_call_depth += nested;
             let result = run_native_function(self, this, args, NativeSourceInfo::caller(), context);
             context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(nested);
@@ -514,7 +513,7 @@ impl JsObject {
         // that call each other, like `Array.prototype.toString` and `Array.prototype.join`
         // for nested arrays, run into the call depth limit.
         let native =
-            context.vm.native_active_function.is_some() && self.is::<NativeFunctionObject>();
+            context.vm.shadow_stack.runs_native_function() && self.is::<NativeFunctionObject>();
         context.vm.host_call_depth += usize::from(native);
         let leaf = if native {
             self.downcast_ref::<NativeFunctionObject>()
@@ -633,7 +632,7 @@ impl JsObject {
         let frame_index = context.vm.frames.len();
 
         let native =
-            context.vm.native_active_function.is_some() && self.is::<NativeFunctionObject>();
+            context.vm.shadow_stack.runs_native_function() && self.is::<NativeFunctionObject>();
         context.vm.host_call_depth += usize::from(native);
         let completed = self.__construct__(argument_count).resolve(context);
         context.vm.host_call_depth = context

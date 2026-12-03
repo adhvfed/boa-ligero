@@ -8,6 +8,7 @@ use super::{
     CallFrame,
     source_info::{NativeSourceInfo, SourceInfo},
 };
+use crate::{JsObject, native_function::NativeFunctionObject, realm::Realm};
 
 #[derive(Debug, Default, Clone, Trace, Finalize)]
 pub(crate) struct Backtrace {
@@ -142,8 +143,25 @@ impl Display for DisplayShadowEntry<'_> {
 struct NativeEntry {
     /// The number of frames when the call started. The entry sits above the last of them.
     depth: usize,
-    function_name: JsString,
+    /// The native function object. The entry keeps it alive while it runs.
+    function: JsObject,
+    /// The realm that was current when the call started.
+    caller_realm: Realm,
     source_info: NativeSourceInfo,
+}
+
+impl NativeEntry {
+    /// The name of the function. The name of a native function does not change after it is
+    /// built. A backtrace taken while the function object is mutably borrowed has no name.
+    fn function_name(&self) -> Option<JsString> {
+        let function = self
+            .function
+            .clone()
+            .downcast::<NativeFunctionObject>()
+            .ok()?;
+        let name = function.try_borrow().ok()?.data().name.clone();
+        Some(name)
+    }
 }
 
 /// The native functions that are running.
@@ -153,7 +171,7 @@ struct NativeEntry {
 /// it, so a call to bytecode does not need to record anything here.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ShadowStack {
-    natives: ThinVec<NativeEntry>,
+    natives: Vec<NativeEntry>,
 }
 
 impl ShadowStack {
@@ -162,7 +180,8 @@ impl ShadowStack {
     pub(crate) fn push_native(
         &mut self,
         depth: usize,
-        function_name: JsString,
+        function: JsObject,
+        caller_realm: Realm,
         native_source_info: NativeSourceInfo,
     ) {
         // A native function that calls another one without a frame between them
@@ -174,15 +193,43 @@ impl ShadowStack {
         }
         self.natives.push(NativeEntry {
             depth,
-            function_name,
+            function,
+            caller_realm,
             source_info: native_source_info,
         });
     }
 
-    /// Remove the native function that ran last.
+    /// The native function that runs, or that called the bytecode that runs, if any.
     #[inline]
-    pub(crate) fn pop(&mut self) {
-        self.natives.pop();
+    pub(crate) fn active_native_function(&self) -> Option<&JsObject> {
+        self.natives.last().map(|entry| &entry.function)
+    }
+
+    /// The realm that was current when the native function in
+    /// [`ShadowStack::active_native_function`] was called.
+    #[inline]
+    pub(crate) fn native_caller_realm(&self) -> Option<&Realm> {
+        self.natives.last().map(|entry| &entry.caller_realm)
+    }
+
+    /// Whether a native function runs, or called the bytecode that runs.
+    #[inline]
+    pub(crate) fn runs_native_function(&self) -> bool {
+        !self.natives.is_empty()
+    }
+
+    /// Remove the native function that ran last, and return the realm that was current
+    /// when it was called.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no native function runs.
+    #[inline]
+    pub(crate) fn pop_native(&mut self) -> Realm {
+        self.natives
+            .pop()
+            .expect("a native function must be running")
+            .caller_realm
     }
 
     /// The entries from the top of the stack down: the native functions that run above
@@ -204,7 +251,7 @@ impl ShadowStack {
                 native -= 1;
                 let native = &self.natives[native];
                 ShadowEntry::Native {
-                    function_name: Some(native.function_name.clone()),
+                    function_name: native.function_name(),
                     source_info: native.source_info,
                 }
             } else if frame > 1 {

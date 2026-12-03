@@ -29,6 +29,8 @@ use crate::{
 
 mod continuation;
 pub(crate) mod leaf;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
 
@@ -95,25 +97,41 @@ unsafe impl Trace for NativeFunctionObject {
     });
 }
 
+/// The internal methods of a native function object that is not a constructor.
+static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: native_function_call,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
+/// The internal methods of a native function object that is a constructor.
+static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: native_function_call,
+    __construct__: native_function_construct,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for NativeFunctionObject {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static FUNCTION: InternalObjectMethods = InternalObjectMethods {
-            __call__: native_function_call,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        static CONSTRUCTOR: InternalObjectMethods = InternalObjectMethods {
-            __call__: native_function_call,
-            __construct__: native_function_construct,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
         if self.constructor.is_some() {
-            &CONSTRUCTOR
+            &CONSTRUCTOR_METHODS
         } else {
-            &FUNCTION
+            &FUNCTION_METHODS
         }
     }
+}
+
+/// Whether `object` is a native function object, whose `[[Call]]` runs its native function.
+///
+/// Only [`NativeFunctionObject`] gives an object these internal methods, so the check of the
+/// address of the methods also checks the type of the data. It costs less than
+/// [`JsObject::is`], which compares type identifiers through a virtual call.
+#[inline]
+pub(crate) fn is_native_function_object(object: &JsObject) -> bool {
+    let methods = object.vtable();
+    let native = std::ptr::eq(methods, &raw const FUNCTION_METHODS)
+        || std::ptr::eq(methods, &raw const CONSTRUCTOR_METHODS);
+    debug_assert_eq!(native, object.is::<NativeFunctionObject>());
+    native
 }
 
 /// A callable Rust function that can be invoked by the engine.
@@ -341,6 +359,24 @@ impl NativeFunction {
     }
 }
 
+/// Whether `object` is a native function object without a leaf. A call of such a function
+/// can run it on the arguments in hand.
+#[inline]
+pub(crate) fn is_native_function_without_leaf(object: &JsObject) -> bool {
+    if !is_native_function_object(object) {
+        return false;
+    }
+    // SAFETY: The type was checked above, and the caller holds a reference to the object.
+    // The read only looks at two fields, and nothing runs while the reference is in use.
+    #[cfg(not(feature = "trace"))]
+    if let Some(native) = unsafe { object.downcast_ref_unguarded::<NativeFunctionObject>() } {
+        return leaf_of(native).is_none();
+    }
+    object
+        .downcast_ref::<NativeFunctionObject>()
+        .is_some_and(|function| leaf_of(&function).is_none())
+}
+
 /// The leaf of a native function object, if it has one and is called as a function.
 #[inline]
 pub(crate) fn leaf_of(native: &NativeFunctionObject) -> Option<leaf::LeafFunction> {
@@ -398,36 +434,120 @@ pub(crate) fn native_function_call(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    let inline_args: ArrayVec<_, 4>;
-    let heap_args;
-    let args: &[_] = if argument_count <= 4 {
-        inline_args = context
-            .vm
-            .stack
-            .calling_convention_drain_arguments(argument_count)
-            .collect();
-        &inline_args
-    } else {
-        heap_args = context
-            .vm
-            .stack
-            .calling_convention_pop_arguments(argument_count);
-        &heap_args
-    };
-    let _func = context.vm.stack.pop();
-    let this = context.vm.stack.pop();
-
     let native_source_info = context.native_source_info();
-    let result = run_native_function(obj, &this, args, native_source_info, context)?;
+    // Some callers run the `[[Call]]` of an object that is not the function of the
+    // call on the stack, like a proxy without an `apply` trap. So the callee is `obj`.
+    let result = call_native_on_stack(
+        Some(obj.clone()),
+        argument_count,
+        native_source_info,
+        context,
+    )?;
     context.vm.stack.push(result);
 
     Ok(CallValue::Complete)
 }
 
+/// Run a native function, with the receiver and the arguments of a call that the stack
+/// holds. The call takes them off the stack before the function runs. `function` is the
+/// native function object to run, or `None` if it is the function of the call on the stack.
+#[inline]
+pub(crate) fn call_native_on_stack(
+    function: Option<JsObject>,
+    argument_count: usize,
+    native_source_info: NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let callee = |function: Option<JsObject>, on_stack: JsValue| {
+        function.unwrap_or_else(|| {
+            on_stack
+                .into_object()
+                .expect("the function of the call must be a native function object")
+        })
+    };
+    if argument_count <= INLINE_ARGUMENTS {
+        let mut args = ArrayVec::<JsValue, INLINE_ARGUMENTS>::new();
+        let (this, on_stack) = context
+            .vm
+            .stack
+            .calling_convention_take_call(argument_count, &mut args);
+        let function = callee(function, on_stack);
+        invoke_native(function, &this, &args, native_source_info, context)
+    } else {
+        let args = context
+            .vm
+            .stack
+            .calling_convention_pop_arguments(argument_count);
+        let on_stack = context.vm.stack.pop();
+        let this = context.vm.stack.pop();
+        let function = callee(function, on_stack);
+        invoke_native(function, &this, &args, native_source_info, context)
+    }
+}
+
+/// The number of arguments that a call to a native function keeps in a buffer on the
+/// native stack. A call with more arguments moves them to the heap.
+pub(crate) const INLINE_ARGUMENTS: usize = 4;
+
 /// Run a native function with its receiver and arguments in hand, so that a call from native
 /// code does not stage them on the stack and take them off again.
 pub(crate) fn run_native_function(
     obj: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    native_source_info: NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    invoke_native(obj.clone(), this, args, native_source_info, context)
+}
+
+/// What a call needs from a native function object. The call copies it out of the
+/// object before the function runs, because the function can change its own object.
+struct NativeCallee {
+    function: NativeFunction,
+    is_constructor: bool,
+    /// The realm of the function, if it is not the realm that runs the call.
+    other_realm: Option<Realm>,
+}
+
+impl NativeCallee {
+    #[inline]
+    fn read(native: &NativeFunctionObject, context: &Context) -> Self {
+        Self {
+            function: native.f.clone(),
+            is_constructor: native.constructor.is_some(),
+            other_realm: native
+                .realm
+                .as_ref()
+                .filter(|realm| *realm != context.realm())
+                .cloned(),
+        }
+    }
+
+    /// Copy the callee out of `object`, which must be a native function object.
+    #[inline]
+    fn of(object: &JsObject, context: &Context) -> Self {
+        // SAFETY: Every caller passes a native function object. The reference is used only
+        // to copy four fields, and nothing runs until it ends. The caller holds a strong
+        // reference to the object. `downcast_ref_unguarded` refuses an object that is
+        // mutably borrowed, and the guarded borrow below then panics as it always did.
+        #[cfg(not(feature = "trace"))]
+        if let Some(native) = unsafe { object.downcast_ref_unguarded::<NativeFunctionObject>() } {
+            return Self::read(native, context);
+        }
+        let native = object
+            .downcast_ref::<NativeFunctionObject>()
+            .expect("the object should be a native function object");
+        Self::read(&native, context)
+    }
+}
+
+/// Run the native function object `function`. The object becomes the active function
+/// while it runs, and its realm the current realm. The entry of the function in the shadow
+/// stack holds the object until the call ends.
+#[inline]
+fn invoke_native(
+    function: JsObject,
     this: &JsValue,
     args: &[JsValue],
     native_source_info: NativeSourceInfo,
@@ -439,45 +559,38 @@ pub(crate) fn run_native_function(
         context.capture_error_backtrace(&mut error);
         return Err(error);
     }
-    let this_function_object = obj.clone();
+    let callee = NativeCallee::of(&function, context);
 
-    let NativeFunctionObject {
-        f: function,
-        name,
-        constructor,
-        realm,
-    } = obj
-        .downcast_ref::<NativeFunctionObject>()
-        .expect("the object should be a native function object")
-        .clone();
-
+    // The caller's realm moves to the shadow stack while the function runs in its own
+    // realm. A function of the caller's realm runs in it, and the entry gets a copy.
+    let switched = callee.other_realm.is_some();
+    let caller_realm = match callee.other_realm {
+        Some(mut realm) => {
+            context.swap_realm(&mut realm);
+            realm
+        }
+        None => context.realm().clone(),
+    };
     let depth = context.vm.frames.len();
     context
         .vm
         .shadow_stack
-        .push_native(depth, name, native_source_info);
+        .push_native(depth, function, caller_realm, native_source_info);
 
-    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
-
-    context.swap_realm(&mut realm);
-    let previous_function = context
-        .vm
-        .native_active_function
-        .replace(this_function_object);
-    let previous_caller = context.vm.native_caller_realm.replace(realm.clone());
-
-    let result = if constructor.is_some() {
-        function.call(&JsValue::undefined(), args, context)
+    let this = if callee.is_constructor {
+        &JsValue::undefined()
     } else {
-        function.call(this, args, context)
+        this
+    };
+    let result = callee
+        .function
+        .call(this, args, context)
+        .map_err(|err| err.inject_realm(context.realm().clone()));
+
+    let mut caller_realm = context.vm.shadow_stack.pop_native();
+    if switched {
+        context.swap_realm(&mut caller_realm);
     }
-    .map_err(|err| err.inject_realm(context.realm().clone()));
-
-    context.vm.native_active_function = previous_function;
-    context.vm.native_caller_realm = previous_caller;
-    context.swap_realm(&mut realm);
-
-    context.vm.shadow_stack.pop();
 
     result
 }
@@ -499,11 +612,9 @@ fn native_function_construct(
         context.capture_error_backtrace(&mut error);
         return Err(error);
     }
-    let this_function_object = obj.clone();
-
     let NativeFunctionObject {
         f: function,
-        name,
+        name: _,
         constructor,
         realm,
     } = obj
@@ -511,21 +622,15 @@ fn native_function_construct(
         .expect("the object should be a native function object")
         .clone();
 
+    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
+    context.swap_realm(&mut realm);
+
     let depth = context.vm.frames.len();
     let native_source_info = context.native_source_info();
     context
         .vm
         .shadow_stack
-        .push_native(depth, name, native_source_info);
-
-    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
-
-    context.swap_realm(&mut realm);
-    let previous_function = context
-        .vm
-        .native_active_function
-        .replace(this_function_object);
-    let previous_caller = context.vm.native_caller_realm.replace(realm.clone());
+        .push_native(depth, obj.clone(), realm, native_source_info);
 
     let new_target = context.vm.stack.pop();
     let args = context
@@ -561,11 +666,8 @@ fn native_function_construct(
             }
         });
 
-    context.vm.native_active_function = previous_function;
-    context.vm.native_caller_realm = previous_caller;
+    let mut realm = context.vm.shadow_stack.pop_native();
     context.swap_realm(&mut realm);
-
-    context.vm.shadow_stack.pop();
 
     context.vm.stack.push(result?);
 
