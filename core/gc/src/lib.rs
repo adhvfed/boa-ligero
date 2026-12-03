@@ -180,6 +180,12 @@ pub struct GcStats {
     pub bytes_allocated: usize,
     /// Allocation high-water mark that triggers the next collection.
     pub threshold: usize,
+    /// Memory that the collector mapped for pages of small boxes.
+    pub arena_mapped_bytes: usize,
+    /// The part of `arena_mapped_bytes` in pages that hold boxes.
+    pub arena_live_bytes: usize,
+    /// The part of `arena_mapped_bytes` in free pages that the collector keeps for the next boxes.
+    pub arena_free_bytes: usize,
 }
 
 /// Read this thread's collector state.
@@ -187,10 +193,14 @@ pub struct GcStats {
 pub fn stats() -> GcStats {
     BOA_GC.with(|gc| {
         let gc = gc.borrow();
+        let arena = gc.arena.usage();
         GcStats {
             collections: gc.runtime.collections,
             bytes_allocated: gc.runtime.bytes_allocated,
             threshold: gc.config.threshold,
+            arena_mapped_bytes: arena.mapped,
+            arena_live_bytes: arena.live,
+            arena_free_bytes: arena.free,
         }
     })
 }

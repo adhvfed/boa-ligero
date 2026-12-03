@@ -286,6 +286,17 @@ struct SizeClass {
     partial: Option<NonNull<Page>>,
 }
 
+/// See `Arena::usage`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArenaUsage {
+    /// The memory of all chunks, with their headers and the pages that were never used.
+    pub(crate) mapped: usize,
+    /// Pages that serve a size class.
+    pub(crate) live: usize,
+    /// Free pages that were used before, whose memory the arena keeps.
+    pub(crate) free: usize,
+}
+
 #[derive(Debug)]
 pub(crate) struct Arena {
     classes: [SizeClass; CLASSES],
@@ -563,6 +574,17 @@ impl Arena {
         }
     }
 
+    /// How the arena's chunks are used, in bytes.
+    pub(crate) const fn usage(&self) -> ArenaUsage {
+        let pages = self.chunks * Chunk::PAGES;
+        let never_used = pages - self.used_pages;
+        ArenaUsage {
+            mapped: self.chunks * CHUNK_SIZE,
+            live: (pages - self.free_pages) * PAGE_SIZE,
+            free: (self.free_pages - never_used) * PAGE_SIZE,
+        }
+    }
+
     /// The pages of the arena's chunks that were ever used, and the free pages among them.
     #[cfg(test)]
     pub(crate) const fn page_counts(&self) -> (usize, usize) {
@@ -753,6 +775,27 @@ mod tests {
                     .iter()
                     .enumerate()
                     .all(|(i, gc)| **gc == [i as u64; 50])
+            );
+        });
+    }
+
+    #[test]
+    fn stats_count_live_and_free_pages() {
+        run_test(|| {
+            crate::test::without_stress();
+            let per_page = boxes_per_page::<u64>();
+            let boxes: Vec<_> = (0..64 * per_page).map(|i| Gc::new(i as u64)).collect();
+            let live = crate::stats();
+            assert!(live.arena_live_bytes >= 64 * PAGE_SIZE);
+            assert!(live.arena_mapped_bytes >= live.arena_live_bytes + live.arena_free_bytes);
+
+            drop(boxes);
+            force_collect();
+            let freed = crate::stats();
+            assert!(freed.arena_free_bytes >= 63 * PAGE_SIZE);
+            assert_eq!(
+                freed.arena_live_bytes + freed.arena_free_bytes,
+                live.arena_live_bytes + live.arena_free_bytes
             );
         });
     }
