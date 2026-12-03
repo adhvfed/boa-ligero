@@ -228,9 +228,8 @@ impl Allocator {
             let mut gc = st.borrow_mut();
 
             Self::manage_state(&mut gc);
-            let ptr = if Arena::fits::<T>()
-                && let Some(ptr) = gc.arena.reserve::<T>()
-            {
+            let ptr = if Arena::fits::<T>() {
+                let ptr = gc.arena.reserve::<T>();
                 value.vtable = internals::arena_vtable_of::<T>();
                 // SAFETY: The reservation is aligned, uninitialized and exclusive.
                 unsafe { ptr.write(value) };
@@ -461,6 +460,7 @@ impl Collector {
                 &mut gc.weaks,
                 (!young_only).then_some(&mut gc.old_weaks),
                 &mut gc.runtime.bytes_allocated,
+                &mut gc.arena,
             );
         }
 
@@ -481,7 +481,6 @@ impl Collector {
         gc.remembered_weaks.clear();
         gc.old_weaks.append(&mut gc.weaks);
 
-        gc.arena.recycle_empty_pages();
         gc.old_strongs.append(&mut gc.strongs);
         if !young_only {
             gc.old_strongs.shrink_to_fit();
@@ -746,6 +745,7 @@ impl Collector {
         weak: &mut Vec<EphemeronPointer>,
         old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
+        arena: &mut Arena,
     ) {
         let _guard = DropGuard::new();
 
@@ -762,11 +762,17 @@ impl Collector {
                     // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
                     let drop_fn = node_ref.drop_fn();
                     let size = node_ref.size();
+                    let in_arena = node_ref.vtable.in_arena();
                     *total_allocated -= size;
 
                     // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
                     unsafe {
                         drop_fn(*node);
+                    }
+                    if in_arena {
+                        // SAFETY: The value is dropped, the box leaves the heap vectors here,
+                        // and it was unmarked, so no live box refers to it (A4 in `arena`).
+                        unsafe { arena.release(*node) };
                     }
 
                     false
@@ -816,11 +822,18 @@ impl Collector {
             .chain(mem::take(&mut gc.strongs))
         {
             // SAFETY: Both heap vectors contain valid collector allocations.
-            let drop_fn = unsafe { node.as_ref() }.drop_fn();
+            let node_ref = unsafe { node.as_ref() };
+            let drop_fn = node_ref.drop_fn();
+            let in_arena = node_ref.vtable.in_arena();
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
             unsafe {
                 drop_fn(node);
+            }
+            if in_arena {
+                // SAFETY: The value is dropped, and every box of the heap is dropped here, so
+                // no box will refer to it again. The arena then frees its pages.
+                unsafe { gc.arena.release(node) };
             }
         }
 

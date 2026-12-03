@@ -51,11 +51,10 @@ trait HasVTable: Trace + Sized + 'static {
         let _value = unsafe { Box::from_raw(this.as_ptr()) };
     }
 
+    /// Drops the value of an arena box. The collector gives the slot back to the arena.
     unsafe fn drop_in_arena(this: GcErasedPointer) {
         // SAFETY: The vtable belongs to the type stored in this arena box.
         unsafe { this.cast::<GcBox<Self>>().as_ptr().drop_in_place() };
-        // SAFETY: This box belongs to the arena and its value has been dropped.
-        unsafe { crate::arena::Arena::release_box(this) };
     }
 }
 
@@ -67,10 +66,12 @@ impl<T: Trace + 'static> HasVTable for T {
         drop_fn: T::drop_fn,
         type_id: TypeId::of::<T>(),
         size: size_of::<GcBox<T>>(),
+        in_arena: false,
     };
 
     const ARENA_VTABLE: &'static VTable = &VTable {
         drop_fn: T::drop_in_arena,
+        in_arena: true,
         ..*T::VTABLE
     };
 }
@@ -88,6 +89,8 @@ pub(crate) struct VTable {
     drop_fn: DropFn,
     type_id: TypeId,
     size: usize,
+    /// Whether the box sits in an arena slot, which the collector gives back after the drop.
+    in_arena: bool,
 }
 
 impl VTable {
@@ -113,5 +116,9 @@ impl VTable {
 
     pub(crate) fn size(&self) -> usize {
         self.size
+    }
+
+    pub(crate) const fn in_arena(&self) -> bool {
+        self.in_arena
     }
 }
