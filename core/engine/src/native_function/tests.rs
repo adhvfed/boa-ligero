@@ -151,6 +151,13 @@ fn calls_from_bytecode_pass_the_receiver_and_the_arguments() {
         expected.join("\n")
     );
     assert_eq!(counter.get(), 7);
+    // The calls with at most four arguments, of the functions themselves and of
+    // `receiver.pointer` and `receiver.captures`, and the calls with more.
+    assert!(
+        context.vm.direct_native_calls >= 30,
+        "{} calls ran directly",
+        context.vm.direct_native_calls
+    );
     let realm = context.realm().clone();
     assert_no_native_runs(&context, &realm);
 }
@@ -200,6 +207,7 @@ fn a_native_function_stays_active_across_calls_of_itself() {
     "#};
     let result = context.eval(Source::from_bytes(script)).unwrap();
     assert_eq!(result, js_string!("bottom,deep,direct,true,true").into());
+    assert!(context.vm.direct_native_calls > 10);
     assert_no_native_runs(&context, &realm);
 }
 

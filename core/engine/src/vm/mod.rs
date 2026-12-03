@@ -324,6 +324,10 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) native_builtin_fast_calls: u64,
 
+    /// Calls from bytecode that ran a native function without its `[[Call]]` method.
+    #[cfg(test)]
+    pub(crate) direct_native_calls: u64,
+
     /// The reads of a property of a primitive that its inline cache or its prototype chain
     /// served.
     #[cfg(test)]
@@ -1011,6 +1015,8 @@ impl Vm {
             pure_numeric_loop_cache_hits: 0,
             #[cfg(test)]
             native_builtin_fast_calls: 0,
+            #[cfg(test)]
+            direct_native_calls: 0,
             #[cfg(test)]
             primitive_reads: std::cell::Cell::new(0),
             #[cfg(test)]

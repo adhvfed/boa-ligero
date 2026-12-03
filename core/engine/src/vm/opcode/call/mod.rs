@@ -17,9 +17,12 @@ use crate::{
     error::JsNativeError,
     job::NativeAsyncJob,
     module::{ImportAttribute, Module, ModuleKind, ModuleRequest, Referrer},
-    native_function::{NativeFunctionObject, NativeFunctionPointer, leaf_of, run_leaf},
+    native_function::{
+        NativeFunctionObject, NativeFunctionPointer, call_native_on_stack,
+        is_native_function_object, leaf_of, run_leaf,
+    },
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::{ResultPlace, opcode::Operation},
+    vm::{ResultPlace, opcode::Operation, source_info::NativeSourceInfo},
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
@@ -617,31 +620,50 @@ impl Call {
         argument_count: usize,
         context: &mut Context,
     ) -> JsResult<bool> {
-        // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
-        // `Math.imul`, completes here without a native call. The leaf runs after the borrow of
-        // the function object ends, because it can borrow any object, this one among them.
-        let native = object.downcast_ref::<NativeFunctionObject>();
-        if let Some(leaf) = native.as_ref().and_then(|native| leaf_of(native)) {
-            drop(native);
-            if run_leaf(leaf, argument_count, context) {
-                return Ok(true);
-            }
-        } else {
-            drop(native);
+        if !is_native_function_object(object) {
+            return JsObject::clone(object)
+                .__call__(argument_count)
+                .resolve(context);
         }
-        let object = JsObject::clone(object);
-
-        let native = object.downcast_ref::<NativeFunctionObject>();
-        let is_realm_builtin = |function| {
-            native.as_ref().is_some_and(|native| {
-                native.f.is_pointer(function)
-                    && native.constructor.is_none()
-                    && native.realm.as_ref() == Some(context.realm())
-            })
+        // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
+        // `Math.imul`, completes here without a native call. The leaf runs after the read of
+        // the function object ends, because it can borrow any object, this one among them.
+        let (leaf, is_regexp_exec, is_string_replace) = {
+            let read = |native: &NativeFunctionObject| {
+                let is_realm_builtin = |function| {
+                    native.f.is_pointer(function)
+                        && native.constructor.is_none()
+                        && native.realm.as_ref() == Some(context.realm())
+                };
+                (
+                    leaf_of(native),
+                    is_realm_builtin(RegExp::exec),
+                    is_realm_builtin(String::replace),
+                )
+            };
+            // SAFETY: The type was checked above. The stack slot of the function holds a
+            // strong reference to it, and the read only copies fields, so nothing runs
+            // while the reference is in use. A mutably borrowed object takes the guarded
+            // borrow below, which panics as a call always did.
+            #[cfg(not(feature = "trace"))]
+            let unguarded = unsafe { object.downcast_ref_unguarded::<NativeFunctionObject>() };
+            #[cfg(feature = "trace")]
+            let unguarded = None;
+            match unguarded {
+                Some(native) => read(native),
+                None => read(
+                    &object
+                        .downcast_ref::<NativeFunctionObject>()
+                        .expect("the object should be a native function object"),
+                ),
+            }
         };
-        let is_regexp_exec = is_realm_builtin(RegExp::exec);
-        let is_string_replace = is_realm_builtin(String::replace);
-        drop(native);
+
+        if let Some(leaf) = leaf
+            && run_leaf(leaf, argument_count, context)
+        {
+            return Ok(true);
+        }
 
         if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
             return Ok(true);
@@ -651,7 +673,15 @@ impl Call {
             return Ok(true);
         }
 
-        object.__call__(argument_count).resolve(context)
+        #[cfg(test)]
+        {
+            context.vm.direct_native_calls += 1;
+        }
+        // The function of the call on the stack is `object`.
+        let result =
+            call_native_on_stack(None, argument_count, NativeSourceInfo::caller(), context)?;
+        context.vm.stack.push(result);
+        Ok(true)
     }
 
     /// Set the place of the new frame's result. A denied leaf also runs here.
