@@ -1030,8 +1030,9 @@ impl String {
         let search_value = args.get_or_undefined(0);
         let replace_value = args.get_or_undefined(1);
 
-        if let Some(result) = RegExp::try_replace_literal(o, search_value, replace_value, context) {
-            return Ok(result.into());
+        if let Some(replace) = RegExp::try_replace_literal(o, search_value, replace_value, context)
+        {
+            return Ok(replace.run(context)?.into());
         }
 
         // 2. If searchValue is an Object, then
@@ -1974,7 +1975,7 @@ impl String {
             && let Some(input) = this.as_string()
             && let Some(parts) = RegExp::try_split_builtin(&regexp, &input, limit, true, context)
         {
-            return Ok(parts.into());
+            return Ok(parts?.into());
         }
 
         // 2. If separator is an Object, then

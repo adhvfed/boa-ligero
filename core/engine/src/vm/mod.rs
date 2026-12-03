@@ -69,6 +69,9 @@ pub(crate) use inline_cache::CACHED_FIELD_DEFINITIONS;
 pub(crate) use inline_cache::{
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
 };
+mod native_work;
+#[cfg(test)]
+mod native_work_tests;
 mod prepaid;
 mod pure_reader;
 mod runtime_limits;

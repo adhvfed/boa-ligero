@@ -1,0 +1,72 @@
+//! Work that a built-in does without running bytecode.
+//!
+//! The interpreter checks the instruction budget and the execution deadline
+//! between two bytecode instructions. A built-in that loops over data that a
+//! page controls, such as a long string, a long array or a regular expression
+//! that backtracks, can run far longer than one instruction. It charges that
+//! work with [`Context::charge_native_work`], in units of one element, one
+//! code unit or one step of the regular expression engine. The charge spends
+//! the budget at [`WORK_UNITS_PER_INSTRUCTION`] units per instruction, and
+//! counts down to the next read of the clock like that many instructions.
+//!
+//! JavaScript that a built-in calls charges its own instructions. Only the
+//! work of the built-in itself is charged here.
+
+use crate::{Context, error::EngineError};
+
+/// The units of native work that cost one instruction of the budget.
+///
+/// An instruction of the interpreter takes a few nanoseconds. Copying one
+/// code unit, writing one array element or one step of the regular expression
+/// engine takes well under one. With this rate, a budget limits the time of
+/// native work about as much as the time of bytecode.
+pub(crate) const WORK_UNITS_PER_INSTRUCTION: u64 = 16;
+
+impl Context {
+    /// Charges `units` of work that a built-in does, or is about to do,
+    /// without running bytecode. Fails with the error of the interpreter when
+    /// the deadline has passed or the budget does not cover the work. Then the
+    /// built-in stops and returns the error, and the remaining budget is zero.
+    ///
+    /// Costs one check of a flag when there is no budget and no deadline.
+    #[inline]
+    pub(crate) fn charge_native_work(&mut self, units: u64) -> Result<(), EngineError> {
+        if !self.requires_execution_checkpoints() {
+            return Ok(());
+        }
+        self.charge_native_work_with_checkpoints(units)
+    }
+
+    #[inline(never)]
+    fn charge_native_work_with_checkpoints(&mut self, units: u64) -> Result<(), EngineError> {
+        self.give_back_prepaid_instructions();
+        let total = u64::from(self.native_work_carry).saturating_add(units);
+        let instructions = total / WORK_UNITS_PER_INSTRUCTION;
+        // The remainder is below the rate, which fits a `u8`.
+        self.native_work_carry = (total % WORK_UNITS_PER_INSTRUCTION) as u8;
+        if instructions == 0 {
+            return Ok(());
+        }
+        if self.execution_deadline.is_some() {
+            let countdown = u64::from(self.execution_deadline_check_countdown);
+            if instructions > countdown {
+                // A dispatch would have read the clock during this work.
+                self.execution_deadline_check_countdown = 0;
+                self.check_execution_deadline()?;
+            } else {
+                // `instructions` is at most the countdown, which is a `u8`.
+                self.execution_deadline_check_countdown -= instructions as u8;
+            }
+        }
+        if let Some(remaining) = &mut self.instruction_budget_remaining {
+            let Some(left) = (*remaining as u64).checked_sub(instructions) else {
+                *remaining = 0;
+                return Err(EngineError::NoInstructionsRemain);
+            };
+            *remaining = left as usize;
+        }
+        Ok(())
+    }
+}
+
+const _: () = assert!(WORK_UNITS_PER_INSTRUCTION <= u8::MAX as u64);

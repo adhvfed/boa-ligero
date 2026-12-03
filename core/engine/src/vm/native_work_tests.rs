@@ -1,0 +1,158 @@
+//! Tests that long built-in calls stop at the deadline and when the
+//! instruction budget runs out, and that they charge the budget for their
+//! work.
+
+use std::time::{Duration, Instant};
+
+use crate::{Context, JsValue, Source, error::EngineError, js_string};
+
+use super::{clock_probe, native_work::WORK_UNITS_PER_INSTRUCTION};
+
+/// How long a stopped call may take in a test. The calls in these tests take
+/// seconds or longer when nothing stops them, also in a release build.
+const STOPPED_WITHIN: Duration = Duration::from_secs(2);
+
+fn eval(context: &mut Context, code: &str) -> JsValue {
+    context
+        .eval(Source::from_bytes(code))
+        .unwrap_or_else(|error| panic!("`{code}` failed: {error}"))
+}
+
+/// Runs `call` inside `try`/`catch` and `try`/`finally` after `setup`, and
+/// checks that the call ends with `expected`, that the page cannot catch it
+/// and that the context runs code again afterwards.
+fn assert_stops(context: &mut Context, call: &str, expected: &EngineError) {
+    let start = Instant::now();
+    let error = context
+        .eval(Source::from_bytes(&format!(
+            "try {{ try {{ {call}; }} finally {{ globalThis.finished = true; }} }} \
+             catch {{ globalThis.caught = true; }}"
+        )))
+        .expect_err("the call must stop");
+    let elapsed = start.elapsed();
+    assert_eq!(error.as_engine(), Some(expected), "{call}: {error}");
+    assert!(elapsed < STOPPED_WITHIN, "{call} ran for {elapsed:?}");
+    context.clear_instruction_budget();
+    context.replace_execution_deadline(None);
+    assert_eq!(
+        eval(context, "typeof caught + typeof finished"),
+        JsValue::new(js_string!("undefinedundefined")),
+        "{call}: the page must not catch the error"
+    );
+    assert_eq!(eval(context, "40 + 2"), JsValue::new(42));
+}
+
+/// Checks that `call` stops at a deadline that passes while it runs, and at
+/// a budget of a few instructions.
+///
+/// The deadline uses the fake clock of [`clock_probe`]. The first read, by
+/// the first instruction, finds it ahead. The second read finds it passed.
+/// The call is the only code that runs long enough to read the clock a second
+/// time, so the call itself has to read it.
+fn assert_stops_at_limits(setup: &str, call: &str) {
+    let mut context = Context::default();
+    eval(&mut context, setup);
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
+    clock_probe::start(Some(2));
+    assert_stops(&mut context, call, &EngineError::ExecutionDeadlineExceeded);
+    assert_eq!(clock_probe::finish().reads.len(), 2, "{call}");
+
+    let mut context = Context::default();
+    eval(&mut context, setup);
+    context.set_instruction_budget(100);
+    assert_stops(&mut context, call, &EngineError::NoInstructionsRemain);
+    assert_eq!(context.instruction_budget_remaining(), None);
+}
+
+/// The instructions that `code` uses after `setup`, in a new context.
+fn instructions_used(setup: &str, code: &str) -> usize {
+    const BUDGET: usize = 1 << 40;
+    let mut context = Context::default();
+    eval(&mut context, setup);
+    context.set_instruction_budget(BUDGET);
+    eval(&mut context, code);
+    BUDGET - context.instruction_budget_remaining().unwrap()
+}
+
+/// Checks that `work` charges `units` units of native work and `base`, which
+/// has the same bytecode, charges `base_units`.
+fn assert_charges(setup: &str, (base, base_units): (&str, u64), (work, units): (&str, u64)) {
+    let charged = instructions_used(setup, work) - instructions_used(setup, base);
+    assert_eq!(
+        charged as u64,
+        units / WORK_UNITS_PER_INSTRUCTION - base_units / WORK_UNITS_PER_INSTRUCTION,
+        "{work} must charge {units} units, and {base} {base_units}"
+    );
+}
+
+/// The steps that the regular expression engine reports for a match.
+fn regex_steps(pattern: &str, text: &str) -> u64 {
+    let regex = regress::Regex::new(pattern).unwrap();
+    let text: Vec<u8> = text.bytes().collect();
+    let mut steps = 0;
+    regress::with_step_check(
+        &mut |count| {
+            steps += count;
+            true
+        },
+        || regex.find_from_latin1(&text, 0).next(),
+    );
+    steps
+}
+
+#[test]
+fn a_regex_stops_at_a_deadline_on_the_real_clock() {
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        "var re = /(a+)+$/; var s = 'a'.repeat(40) + 'b';",
+    );
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_millis(20)));
+    assert_stops(
+        &mut context,
+        "re.test(s)",
+        &EngineError::ExecutionDeadlineExceeded,
+    );
+}
+
+#[test]
+fn a_regex_that_backtracks_stops() {
+    let setup = "var re = /(a+)+$/; var s = 'a'.repeat(40) + 'b';";
+    assert_stops_at_limits(setup, "re.test(s)");
+    // The fast paths for a discarded result, `replace` and `split`.
+    assert_stops_at_limits(setup, "re.exec(s); 0");
+    assert_stops_at_limits(setup, "s.replace(/(a+)+$/g, '')");
+    assert_stops_at_limits(setup, "s.split(/(a+)+$/)");
+    assert_stops_at_limits(setup, "[...s.matchAll(/(a+)+$/g)]");
+    // A lookahead runs a match inside a match.
+    assert_stops_at_limits(setup, "/(?=(a+)+$)/.test(s)");
+}
+
+#[test]
+fn a_stopped_regex_leaves_last_index_unchanged() {
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        "var re = /(a+)+$/g; re.lastIndex = 3; var s = 'a'.repeat(40) + 'b';",
+    );
+    context.set_instruction_budget(100);
+    assert_stops(
+        &mut context,
+        "re.exec(s)",
+        &EngineError::NoInstructionsRemain,
+    );
+    assert_eq!(eval(&mut context, "re.lastIndex"), JsValue::new(3));
+}
+
+#[test]
+fn a_regex_charges_its_steps() {
+    let text = format!("{}b", "a".repeat(14));
+    let steps = regex_steps("(a+)+$", &text);
+    let base = regex_steps("(c+)+$", &text);
+    assert!(steps > 10_000 && base < 100, "{steps} and {base} steps");
+    assert_charges(
+        &format!("var s = '{text}';"),
+        ("/(c+)+$/.test(s)", base),
+        ("/(a+)+$/.test(s)", steps),
+    );
+}

@@ -138,6 +138,9 @@ The major interpreter is the "classical backtracking" which uses an explicit bac
 extern crate alloc;
 
 pub use crate::api::*;
+pub use crate::steps::STEP_CHECK_INTERVAL;
+#[cfg(feature = "std")]
+pub use crate::steps::with_step_check;
 
 #[macro_use]
 mod util;
@@ -159,6 +162,7 @@ mod parse;
 mod position;
 mod scm;
 mod startpredicate;
+mod steps;
 mod types;
 mod unicode;
 mod unicodetables;

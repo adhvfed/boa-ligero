@@ -128,6 +128,9 @@ pub struct Context {
     /// that loop. The budget that remains is this plus
     /// `instruction_budget_remaining`.
     pub(crate) prepaid_instructions: u32,
+    /// Units of native work charged since the budget was last charged for
+    /// them. Below `WORK_UNITS_PER_INSTRUCTION`.
+    pub(crate) native_work_carry: u8,
     /// Whether an instruction budget or execution deadline is active.
     execution_checkpoints_required: bool,
 
@@ -720,7 +723,8 @@ impl Context {
     /// value.
     ///
     /// This deadline is cooperative: it is checked at VM instruction
-    /// boundaries and cannot interrupt a long-running native host operation.
+    /// boundaries, and by the regular expression engine while it matches. It
+    /// cannot interrupt other long-running native operations.
     /// With the JIT enabled, deadline checks use the same per-instruction path
     /// as instruction-budget accounting.
     #[inline]
@@ -1652,6 +1656,7 @@ impl ContextBuilder {
             execution_deadline: None,
             execution_deadline_check_countdown: 0,
             prepaid_instructions: 0,
+            native_work_carry: 0,
             execution_checkpoints_required: self.instruction_budget.is_some(),
             kept_alive: Vec::new(),
             host_hooks,

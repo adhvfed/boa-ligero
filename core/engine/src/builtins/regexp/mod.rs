@@ -261,6 +261,63 @@ impl<'a> MatchInput<'a> {
     }
 }
 
+/// Evaluates `$find`, which matches a regular expression, and charges the
+/// steps of the match as native work. The match stops at the deadline and
+/// when the instruction budget runs out, and then the error of the
+/// interpreter is returned from the enclosing function. Without a budget or a
+/// deadline, this is `$find` and one check of a flag.
+macro_rules! limit_match {
+    ($context:expr, $find:expr) => {
+        if $context.requires_execution_checkpoints() {
+            limit_match_with_checkpoints($context, || $find)?
+        } else {
+            $find
+        }
+    };
+}
+
+/// The part of `limit_match!` that runs with a budget or a deadline.
+#[inline(never)]
+fn limit_match_with_checkpoints<R>(context: &mut Context, find: impl FnOnce() -> R) -> JsResult<R> {
+    let mut stop = None;
+    let result = regress::with_step_check(
+        &mut |steps| match context.charge_native_work(steps) {
+            Ok(()) => true,
+            Err(error) => {
+                stop = Some(error);
+                false
+            }
+        },
+        find,
+    );
+    match stop {
+        Some(error) => Err(error.into()),
+        None => Ok(result),
+    }
+}
+
+/// A `replace` of a primitive string with an original `RegExp` and a
+/// replacement without `$`, which runs without observable steps.
+pub(crate) struct LiteralReplace {
+    matcher: Rc<Regex>,
+    flags: RegExpFlags,
+    input: JsString,
+    replacement: JsString,
+}
+
+impl LiteralReplace {
+    /// Returns the string with the matches replaced.
+    pub(crate) fn run(&self, context: &mut Context) -> JsResult<JsString> {
+        RegExp::replace_literal(
+            &self.matcher,
+            self.flags,
+            &self.input,
+            &self.replacement,
+            context,
+        )
+    }
+}
+
 /// Distinct compiled patterns retained per thread. Bounded so a page that
 /// builds regexes from user input cannot grow this without limit; real code
 /// reuses a small set.
@@ -1339,19 +1396,25 @@ impl RegExp {
     }
 
     /// Execute a standard `RegExp` with primitive input when the caller discards the result.
-    pub(crate) fn try_discarded_exec(this: JsObject, input: &JsString, context: &Context) -> bool {
+    ///
+    /// Returns `Ok(false)` when the fast path does not apply.
+    pub(crate) fn try_discarded_exec(
+        this: JsObject,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         let Ok(this) = this.downcast::<Self>() else {
-            return false;
+            return Ok(false);
         };
         let Ok(object) = this.try_borrow() else {
-            return false;
+            return Ok(false);
         };
         let template = context.intrinsics().templates().regexp().shape();
         if object.shape().to_addr_usize() != template.to_addr_usize() {
-            return false;
+            return Ok(false);
         }
         let Some(index) = object.properties().storage[0].as_number() else {
-            return false;
+            return Ok(false);
         };
 
         let regexp = object.data();
@@ -1370,11 +1433,14 @@ impl RegExp {
                 .flags
                 .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
-            if sticky {
-                haystack.find_range_at(&regexp.matcher, start as usize)
-            } else {
-                haystack.find_first_range(&regexp.matcher, start as usize)
-            }
+            limit_match!(
+                context,
+                if sticky {
+                    haystack.find_range_at(&regexp.matcher, start as usize)
+                } else {
+                    haystack.find_first_range(&regexp.matcher, start as usize)
+                }
+            )
         } else {
             None
         };
@@ -1382,11 +1448,11 @@ impl RegExp {
 
         if update_last_index {
             let Ok(mut object) = this.try_borrow_mut() else {
-                return false;
+                return Ok(false);
             };
             object.properties_mut().storage[0] = JsValue::new(range.map_or(0, |range| range.end));
         }
-        true
+        Ok(true)
     }
 
     /// `22.2.7.2 RegExpBuiltinExec ( R, S )`
@@ -1475,11 +1541,14 @@ impl RegExp {
         // 13.c. Let r be matcher(input, inputIndex).
         let haystack = MatchInput::new(input, full_unicode);
         let start = last_index as usize;
-        let r = if sticky {
-            haystack.find_at(&matcher, start)
-        } else {
-            haystack.find_from(&matcher, start).next()
-        };
+        let r = limit_match!(
+            context,
+            if sticky {
+                haystack.find_at(&matcher, start)
+            } else {
+                haystack.find_from(&matcher, start).next()
+            }
+        );
 
         let Some(match_value) = r else {
             // d. If r is failure, then
@@ -1891,6 +1960,19 @@ impl RegExp {
         flags: RegExpFlags,
         input: &JsString,
         replacement: &JsString,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        Ok(limit_match!(
+            context,
+            Self::replace_literal_unlimited(matcher, flags, input, replacement)
+        ))
+    }
+
+    fn replace_literal_unlimited(
+        matcher: &Regex,
+        flags: RegExpFlags,
+        input: &JsString,
+        replacement: &JsString,
     ) -> JsString {
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
@@ -1976,12 +2058,14 @@ impl RegExp {
     }
 
     /// Replace a primitive string using the original `RegExp` methods and a literal replacement.
+    ///
+    /// Returns the replacement to run when the fast path applies.
     pub(crate) fn try_replace_literal(
         input: &JsValue,
         pattern: &JsValue,
         replacement: &JsValue,
         context: &Context,
-    ) -> Option<JsString> {
+    ) -> Option<LiteralReplace> {
         let object = pattern.as_object_borrowed()?;
         let regexp = object.downcast_ref::<Self>()?;
         let flags = regexp.flags;
@@ -2018,7 +2102,12 @@ impl RegExp {
         if global {
             object.try_borrow_mut().ok()?.properties_mut().storage[0] = JsValue::new(0);
         }
-        Some(Self::replace_literal(&matcher, flags, &input, &replacement))
+        Some(LiteralReplace {
+            matcher,
+            flags,
+            input,
+            replacement,
+        })
     }
 
     /// `RegExp.prototype [ @@replace ] ( string, replaceValue )`
@@ -2109,9 +2198,9 @@ impl RegExp {
         {
             // Global matching leaves lastIndex at the zero written above.
             // Single matching coerces its numeric lastIndex without writing it.
-            return Ok(
-                Self::replace_literal(&regexp.matcher, regexp.flags, &s, replacement).into(),
-            );
+            let (matcher, flags) = (Rc::clone(&regexp.matcher), regexp.flags);
+            drop(regexp);
+            return Ok(Self::replace_literal(&matcher, flags, &s, replacement, context)?.into());
         }
 
         // 10. Let results be a new empty List.
@@ -2374,7 +2463,17 @@ impl RegExp {
             })
     }
 
-    fn split_builtin(splitter: &Self, input: &JsString, limit: u32, context: &Context) -> JsObject {
+    fn split_builtin(
+        splitter: &Self,
+        input: &JsString,
+        limit: u32,
+        context: &mut Context,
+    ) -> JsResult<JsObject> {
+        let pieces = limit_match!(context, Self::split_pieces(splitter, input, limit));
+        Ok(Array::create_array_from_dense_elements(pieces, context))
+    }
+
+    fn split_pieces(splitter: &Self, input: &JsString, limit: u32) -> ThinVec<JsValue> {
         let full_unicode = splitter
             .flags
             .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
@@ -2382,10 +2481,12 @@ impl RegExp {
         let mut matches = input_units.find_from(&splitter.matcher, 0);
 
         if input.is_empty() {
-            return Array::create_array_from_list(
-                matches.next().is_none().then(|| input.clone().into()),
-                context,
-            );
+            return matches
+                .next()
+                .is_none()
+                .then(|| input.clone().into())
+                .into_iter()
+                .collect();
         }
 
         let limit = limit as usize;
@@ -2418,7 +2519,7 @@ impl RegExp {
         if pieces.len() < limit {
             pieces.push(input.get_expect(previous_end..).into());
         }
-        Array::create_array_from_dense_elements(pieces, context)
+        pieces
     }
 
     /// Split with the intrinsic `RegExp` matcher when the observable properties are original.
@@ -2427,8 +2528,8 @@ impl RegExp {
         input: &JsString,
         limit: &JsValue,
         require_builtin_split: bool,
-        context: &Context,
-    ) -> Option<JsObject> {
+        context: &mut Context,
+    ) -> Option<JsResult<JsObject>> {
         let limit = if limit.is_undefined() {
             u32::MAX
         } else {
@@ -2462,7 +2563,7 @@ impl RegExp {
         // The sticky flag of the temporary splitter selects match positions.
         // The original compiled matcher can already search from each position.
         Some(if limit == 0 {
-            Array::create_array_from_list([], context)
+            Ok(Array::create_array_from_list([], context))
         } else {
             Self::split_builtin(&regexp, input, limit, context)
         })
@@ -2494,7 +2595,7 @@ impl RegExp {
         let arg_str = args.get_or_undefined(0).to_string(context)?;
         let limit = args.get_or_undefined(1);
         if let Some(parts) = Self::try_split_builtin(&rx, &arg_str, limit, false, context) {
-            return Ok(parts.into());
+            return Ok(parts?.into());
         }
 
         // 4. Let C be ? SpeciesConstructor(rx, %RegExp%).
@@ -2540,7 +2641,7 @@ impl RegExp {
             && Self::has_builtin_exec(&splitter, context)
             && let Some(splitter) = splitter.downcast_ref::<Self>()
         {
-            return Ok(Self::split_builtin(&splitter, &arg_str, lim, context).into());
+            return Ok(Self::split_builtin(&splitter, &arg_str, lim, context)?.into());
         }
 
         // 11. Let A be ! ArrayCreate(0).

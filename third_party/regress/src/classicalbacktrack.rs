@@ -20,6 +20,8 @@ use crate::position::IndexPosition;
 use crate::position::PositionType;
 use crate::scm;
 use crate::scm::SingleCharMatcher;
+use crate::steps;
+use crate::steps::STEP_CHECK_INTERVAL;
 use crate::types::{CaptureGroupID, GroupData, IP, LoopData, LoopID, MAX_CAPTURE_GROUPS};
 use crate::util::DebugCheckIndex;
 #[cfg(not(feature = "std"))]
@@ -115,6 +117,12 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
     re: &'a CompiledRegex,
     scratch: MatchScratch<Input::Position>,
     end_anchored_loop: EndAnchoredLoopCache<Input::Position>,
+    /// Steps left until the next report to the step check. Below zero when
+    /// the report is due, and forever below zero after the check stopped the
+    /// match.
+    steps_left: isize,
+    /// Whether the step check stopped the match. See `steps`.
+    stopped: bool,
 }
 
 impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
@@ -137,7 +145,40 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             re,
             scratch,
             end_anchored_loop: (IP::MAX, None),
+            steps_left: STEP_CHECK_INTERVAL as isize,
+            stopped: false,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_steps(&mut self) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let used = (STEP_CHECK_INTERVAL as isize - self.steps_left) as u64;
+        self.steps_left = STEP_CHECK_INTERVAL as isize;
+        if steps::report(used) {
+            return true;
+        }
+        self.stopped = true;
+        self.steps_left = -1;
+        false
+    }
+
+    /// Reports the steps that have not been reported yet.
+    fn flush_steps(&mut self) {
+        let used = STEP_CHECK_INTERVAL as isize - self.steps_left;
+        if !self.stopped && used > 0 && steps::any_check_installed() {
+            self.steps_left = STEP_CHECK_INTERVAL as isize;
+            steps::report(used as u64);
+        }
+    }
+
+    /// The characters between two positions.
+    #[inline(always)]
+    fn distance(input: &Input, from: Input::Position, to: Input::Position) -> usize {
+        input.pos_to_offset(from).abs_diff(input.pos_to_offset(to))
     }
 
     #[inline(always)]
@@ -446,8 +487,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                 .fixed_width_end_starts(input, ip, min, max)
                 .is_some_and(|(earliest, latest)| earliest <= pos && pos <= latest);
         }
-        Self::with_scm_loop_impl(self.re, input, pos, min, max, dir, ip)
-            .is_some_and(|(minimum, maximum)| if Dir::FORWARD { maximum } else { minimum } == end)
+        let Some((minimum, maximum)) =
+            Self::with_scm_loop_impl(self.re, input, pos, min, max, dir, ip)
+        else {
+            return false;
+        };
+        self.steps_left -= Self::distance(input, pos, maximum) as isize;
+        (if Dir::FORWARD { maximum } else { minimum }) == end
     }
 
     fn fixed_width_end_starts(
@@ -518,6 +564,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             },
             "min should be <= (>=) max if cursor is tracking forwards (backwards)"
         );
+
+        // A scan is linear in its length. It counts without a check, which
+        // the next backtrack does.
+        self.steps_left -= if Dir::FORWARD {
+            max_pos - *pos
+        } else {
+            *pos - max_pos
+        } as isize;
 
         // Oh no where is the continuation? It's one past the loop body, which is one
         // past the loop. Strap in!
@@ -604,6 +658,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         pos: &mut Input::Position,
         _dir: Dir,
     ) -> bool {
+        // Every backtrack counts a step, and checks the steps that the
+        // forward run before it counted.
+        self.steps_left -= 1;
+        if self.steps_left < 0 && !self.report_steps() {
+            self.scratch.bts.clear();
+            return false;
+        }
         while let Some(bt) = self.scratch.bts.last_mut() {
             match bt {
                 BacktrackInsn::SetPosition {
@@ -979,6 +1040,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
+                            self.steps_left -=
+                                Self::distance(input, orig_range.start, orig_range.end) as isize;
                             if re.flags.icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
@@ -997,6 +1060,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         let range = groups
                             .iter()
                             .find_map(|&group| self.scratch.groups.mat(group as usize).as_range());
+                        if let Some(range) = &range {
+                            self.steps_left -=
+                                Self::distance(input, range.start, range.end) as isize;
+                        }
                         let matched = range.is_none_or(|range| {
                             if re.flags.icase {
                                 matchers::backref_icase(input, dir, range, &mut pos)
@@ -1013,14 +1080,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         end_group,
                         continuation,
                     } => {
-                        if self.run_lookaround::<Forward>(
+                        let matched = self.run_lookaround::<Forward>(
                             input,
                             ip + 1,
                             pos,
                             start_group,
                             end_group,
                             negate,
-                        ) {
+                        );
+                        if self.stopped {
+                            self.scratch.bts.clear();
+                            return None;
+                        }
+                        if matched {
                             ip = continuation as IP;
                             continue 'nextinsn;
                         } else {
@@ -1034,14 +1106,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         end_group,
                         continuation,
                     } => {
-                        if self.run_lookaround::<Backward>(
+                        let matched = self.run_lookaround::<Backward>(
                             input,
                             ip + 1,
                             pos,
                             start_group,
                             end_group,
                             negate,
-                        ) {
+                        );
+                        if self.stopped {
+                            self.scratch.bts.clear();
+                            return None;
+                        }
+                        if matched {
                             ip = continuation as IP;
                             continue 'nextinsn;
                         } else {
@@ -1217,6 +1294,7 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>> BacktrackExecut
 
 impl<Input: InputIndexer> Drop for BacktrackExecutor<'_, Input> {
     fn drop(&mut self) {
+        self.matcher.flush_steps();
         if let Some(recycle) = self.recycle {
             recycle(core::mem::take(&mut self.matcher.scratch));
         }

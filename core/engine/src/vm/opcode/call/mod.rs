@@ -357,7 +357,7 @@ impl Call {
         Ok(true)
     }
 
-    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> bool {
+    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> JsResult<bool> {
         let frame = context.vm.frame();
         if frame
             .code_block()
@@ -366,11 +366,11 @@ impl Call {
             .get(frame.pc as usize)
             != Some(&(Opcode::Pop as u8))
         {
-            return false;
+            return Ok(false);
         }
         #[cfg(feature = "trace")]
         if context.vm.trace || frame.code_block().traceable() {
-            return false;
+            return Ok(false);
         }
         let Some(input) = context
             .vm
@@ -378,7 +378,7 @@ impl Call {
             .calling_convention_get_argument(argument_count, 0)
             .and_then(JsValue::as_string)
         else {
-            return false;
+            return Ok(false);
         };
         let Some(this) = context
             .vm
@@ -386,12 +386,12 @@ impl Call {
             .calling_convention_get_this(argument_count)
             .as_object()
         else {
-            return false;
+            return Ok(false);
         };
         if context.check_runtime_limits().is_err()
-            || !RegExp::try_discarded_exec(this, &input, context)
+            || !RegExp::try_discarded_exec(this, &input, context)?
         {
-            return false;
+            return Ok(false);
         }
 
         // Keep the stack effect of Call. The following Pop consumes the placeholder.
@@ -399,26 +399,28 @@ impl Call {
             .vm
             .stack
             .calling_convention_complete_fast_call(argument_count, JsValue::undefined());
-        true
+        Ok(true)
     }
 
-    fn try_literal_regexp_replace(argument_count: usize, context: &mut Context) -> bool {
+    fn try_literal_regexp_replace(argument_count: usize, context: &mut Context) -> JsResult<bool> {
         let stack = &context.vm.stack;
         let input = stack.calling_convention_get_this(argument_count);
         let Some(pattern) = stack.calling_convention_get_argument(argument_count, 0) else {
-            return false;
+            return Ok(false);
         };
         let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
-            return false;
+            return Ok(false);
         };
-        let Some(result) = RegExp::try_replace_literal(input, pattern, replacement, context) else {
-            return false;
+        let Some(replace) = RegExp::try_replace_literal(input, pattern, replacement, context)
+        else {
+            return Ok(false);
         };
+        let result = replace.run(context)?;
         context
             .vm
             .stack
             .calling_convention_complete_fast_call(argument_count, result.into());
-        true
+        Ok(true)
     }
 
     #[inline(always)]
@@ -641,11 +643,11 @@ impl Call {
         let is_string_replace = is_realm_builtin(String::replace);
         drop(native);
 
-        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context) {
+        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
             return Ok(true);
         }
 
-        if is_string_replace && Self::try_literal_regexp_replace(argument_count, context) {
+        if is_string_replace && Self::try_literal_regexp_replace(argument_count, context)? {
             return Ok(true);
         }
 
