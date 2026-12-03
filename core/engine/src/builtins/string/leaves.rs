@@ -74,10 +74,21 @@ fn code_point_at(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValu
     })
 }
 
-fn index_of(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+/// The longest search, in code units, that a leaf runs with a budget or a
+/// deadline. A leaf cannot charge its work, so a longer search takes the
+/// native call, which charges it with [`super::string_index_of`].
+const LONGEST_UNCHARGED_SEARCH: usize = 1024;
+
+/// `Some` when a leaf may search `scanned` code units itself.
+fn short_search(scanned: usize, context: &Context) -> Option<()> {
+    (scanned <= LONGEST_UNCHARGED_SEARCH || !context.requires_execution_checkpoints()).then_some(())
+}
+
+fn index_of(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let string = this.as_string_borrowed()?;
     let search = args.first()?.as_string_borrowed()?;
     let start = integer(args, 1)?.clamp_finite(0, string.len() as i64) as usize;
+    short_search(string.len() - start, context)?;
     Some(
         string
             .index_of(search.as_str(), start)
@@ -86,10 +97,11 @@ fn index_of(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     )
 }
 
-fn includes(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+fn includes(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let string = this.as_string_borrowed()?;
     let search = args.first()?.as_string_borrowed()?;
     let start = integer(args, 1)?.clamp_finite(0, string.len() as i64) as usize;
+    short_search(string.len() - start, context)?;
     Some(string.index_of(search.as_str(), start).is_some().into())
 }
 

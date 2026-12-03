@@ -18,7 +18,7 @@ use crate::{
     object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::{Attribute, PropertyDescriptor},
     realm::Realm,
-    string::{CodePoint, StaticJsStrings},
+    string::{CodePoint, JsStr as StrSlice, StaticJsStrings},
     symbol::JsSymbol,
     value::IntegerOrInfinity,
     vm::NATIVE_WORK_CHUNK,
@@ -223,6 +223,43 @@ impl BuiltInConstructor for String {
             get_prototype_from_constructor(new_target, StandardConstructors::string, context)?;
         // 4. Return ! StringCreate(s, ? GetPrototypeFromConstructor(NewTarget, "%String.prototype%")).
         Ok(Self::string_create(string, prototype, context).into())
+    }
+}
+
+/// `StringIndexOf ( string, searchValue, fromIndex )`, which charges the code
+/// units that it scans as native work. With a budget or a deadline, it scans
+/// at most [`NATIVE_WORK_CHUNK`] code units between two charges.
+///
+/// [spec]: https://tc39.es/ecma262/#sec-stringindexof
+pub(crate) fn string_index_of(
+    string: StrSlice<'_>,
+    search: StrSlice<'_>,
+    from: usize,
+    context: &mut Context,
+) -> JsResult<Option<usize>> {
+    let len = string.len();
+    let mut start = from;
+    loop {
+        // A match that starts before `end - search.len()` ends in this window.
+        let end = if context.requires_execution_checkpoints() {
+            start
+                .saturating_add(NATIVE_WORK_CHUNK + search.len())
+                .min(len)
+        } else {
+            len
+        };
+        let window = string.get(..end).unwrap_or(string);
+        let found = window.index_of(search, start);
+        let scanned = match found {
+            Some(index) => index + search.len() - start,
+            None => end.saturating_sub(start),
+        };
+        context.charge_native_work(scanned as u64 + 1)?;
+        if found.is_some() || end >= len {
+            return Ok(found);
+        }
+        // The next window starts after the last start that this one checked.
+        start = end + 1 - search.len();
     }
 }
 
@@ -996,7 +1033,11 @@ impl String {
         // 10. Let index be ! StringIndexOf(S, searchStr, start).
         // 11. If index is not -1, return true.
         // 12. Return false.
-        Ok(string.index_of(search_str.as_str(), start).is_some().into())
+        Ok(
+            string_index_of(string.as_str(), search_str.as_str(), start, context)?
+                .is_some()
+                .into(),
+        )
     }
 
     /// `String.prototype.replace( regexp|substr, newSubstr|function )`
@@ -1070,7 +1111,8 @@ impl String {
 
         // 8. Let position be ! StringIndexOf(string, searchString, 0).
         // 9. If position is -1, return string.
-        let Some(position) = string.index_of(search_string.as_str(), 0) else {
+        let Some(position) = string_index_of(string.as_str(), search_string.as_str(), 0, context)?
+        else {
             return Ok(string.into());
         };
 
@@ -1200,7 +1242,7 @@ impl String {
         let mut match_positions = Vec::new();
 
         // 10. Let position be ! StringIndexOf(string, searchString, 0).
-        let mut position = string.index_of(search_string.as_str(), 0);
+        let mut position = string_index_of(string.as_str(), search_string.as_str(), 0, context)?;
 
         // 11. Repeat, while position is not -1,
         while let Some(p) = position {
@@ -1208,7 +1250,12 @@ impl String {
             match_positions.push(p);
 
             // b. Set position to ! StringIndexOf(string, searchString, position + advanceBy).
-            position = string.index_of(search_string.as_str(), p + advance_by);
+            position = string_index_of(
+                string.as_str(),
+                search_string.as_str(),
+                p + advance_by,
+                context,
+            )?;
         }
 
         // 12. Let endOfLastMatch be 0.
@@ -1310,10 +1357,11 @@ impl String {
         let start = pos.clamp_finite(0, len) as usize;
 
         // 8. Return 𝔽(! StringIndexOf(S, searchStr, start)).
-        Ok(string
-            .index_of(search_str.as_str(), start)
-            .map_or(-1, |i| i as i64)
-            .into())
+        Ok(
+            string_index_of(string.as_str(), search_str.as_str(), start, context)?
+                .map_or(-1, |i| i as i64)
+                .into(),
+        )
     }
 
     /// `String.prototype.isWellFormed ( )`
@@ -2053,7 +2101,7 @@ impl String {
         let mut i = 0;
 
         // 13. Let j be ! StringIndexOf(S, R, 0).
-        let mut j = this_str.index_of(separator_str.as_str(), 0);
+        let mut j = string_index_of(this_str.as_str(), separator_str.as_str(), 0, context)?;
 
         // 14. Repeat, while j is not -1
         while let Some(index) = j {
@@ -2073,7 +2121,7 @@ impl String {
             i = index + separator_length;
 
             // e. Set j to ! StringIndexOf(S, R, i).
-            j = this_str.index_of(separator_str.as_str(), i);
+            j = string_index_of(this_str.as_str(), separator_str.as_str(), i, context)?;
         }
 
         // 15. Let T be the substring of S from i.

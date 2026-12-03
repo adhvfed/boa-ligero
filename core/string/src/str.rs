@@ -238,10 +238,32 @@ impl<'a> JsStr<'a> {
         // a. Let candidate be the substring of string from i to i + searchLen.
         // b. If candidate is the same sequence of code units as searchValue, return i.
         // 8. Return -1.
-        self.windows(search_value.len())
-            .skip(from_index)
-            .position(|s| s == search_value)
-            .map(|i| i + from_index)
+        // Both searches take time linear in the length of the string and of
+        // the search value.
+        if from_index >= len {
+            return None;
+        }
+        let found = match (self.variant(), search_value.variant()) {
+            (JsStrVariant::Latin1(text), JsStrVariant::Latin1(search)) => {
+                memchr::memmem::find(&text[from_index..], search)
+            }
+            (JsStrVariant::Latin1(text), JsStrVariant::Utf16(search)) => {
+                // A code unit above 0xFF does not occur in Latin-1 text.
+                let search = search
+                    .iter()
+                    .map(|&unit| u8::try_from(unit).ok())
+                    .collect::<Option<Vec<u8>>>()?;
+                memchr::memmem::find(&text[from_index..], &search)
+            }
+            (JsStrVariant::Utf16(text), JsStrVariant::Latin1(search)) => {
+                let search: Vec<u16> = search.iter().copied().map(u16::from).collect();
+                find_code_units(&text[from_index..], &search)
+            }
+            (JsStrVariant::Utf16(text), JsStrVariant::Utf16(search)) => {
+                find_code_units(&text[from_index..], search)
+            }
+        };
+        found.map(|i| i + from_index)
     }
 
     /// Abstract operation `CodePointAt( string, position )`.
@@ -674,4 +696,51 @@ impl<'a> JsSliceIndex<'a> for std::ops::RangeFull {
     unsafe fn get_unchecked(value: JsStr<'a>, _index: Self) -> Self::Value {
         value
     }
+}
+
+/// The index of the first occurrence of `search` in `text`, which must not be
+/// empty. Knuth-Morris-Pratt search, which jumps to the next occurrence of the
+/// first code unit whenever no partial match is open, so it is linear in the
+/// length of both and fast when the first code unit is rare.
+fn find_code_units(text: &[u16], search: &[u16]) -> Option<usize> {
+    let first = *search.first()?;
+    if search.len() > text.len() {
+        return None;
+    }
+    if search.len() == 1 {
+        return text.iter().position(|&unit| unit == first);
+    }
+    // `longest[i]`: the length of the longest proper prefix of
+    // `search[..=i]` that is also its suffix.
+    let mut longest = vec![0; search.len()];
+    let mut matched = 0;
+    for (i, &unit) in search.iter().enumerate().skip(1) {
+        while matched > 0 && unit != search[matched] {
+            matched = longest[matched - 1];
+        }
+        if unit == search[matched] {
+            matched += 1;
+        }
+        longest[i] = matched;
+    }
+
+    let mut matched = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if matched == 0 {
+            i += text[i..].iter().position(|&unit| unit == first)?;
+        }
+        let unit = text[i];
+        while matched > 0 && unit != search[matched] {
+            matched = longest[matched - 1];
+        }
+        if unit == search[matched] {
+            matched += 1;
+        }
+        i += 1;
+        if matched == search.len() {
+            return Some(i - search.len());
+        }
+    }
+    None
 }

@@ -631,3 +631,60 @@ fn to_number() {
     assert_eq!(JsString::from("-1e400").to_number(), f64::NEG_INFINITY);
     assert_eq!(JsString::from("1e999").to_number(), f64::INFINITY);
 }
+
+/// `index_of` as the specification describes it: compare at every index.
+fn index_of_by_definition(text: &[u16], search: &[u16], from: usize) -> Option<usize> {
+    if search.is_empty() {
+        return (from <= text.len()).then_some(from);
+    }
+    (from..=text.len().checked_sub(search.len())?).find(|&i| &text[i..i + search.len()] == search)
+}
+
+#[test]
+fn index_of_matches_its_definition() {
+    // Small alphabets make many partial matches, which the search has to undo.
+    let alphabets: [&[u16]; 3] = [
+        &[0x61, 0x62],
+        &[0x61, 0x62, 0x100],
+        &[0x61, 0xFF, 0x100, 0x101],
+    ];
+    let mut seed = 0x2545_F491_u32;
+    let mut next = move |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % bound
+    };
+    let as_string = |units: &[u16]| {
+        if units.iter().all(|&unit| unit <= 0xFF) {
+            let bytes: Vec<u8> = units
+                .iter()
+                .map(|&unit| u8::try_from(unit).expect("checked to be Latin-1"))
+                .collect();
+            JsString::from(JsStr::latin1(&bytes))
+        } else {
+            JsString::from(units)
+        }
+    };
+    for _ in 0..20_000 {
+        let alphabet = alphabets[next(alphabets.len())];
+        let text: Vec<u16> = (0..next(24))
+            .map(|_| alphabet[next(alphabet.len())])
+            .collect();
+        let search: Vec<u16> = (0..next(6))
+            .map(|_| alphabet[next(alphabet.len())])
+            .collect();
+        let from = next(text.len() + 3);
+        let expected = index_of_by_definition(&text, &search, from);
+        // Each text and search value as Latin-1 when it fits, and as UTF-16.
+        for text_string in [as_string(&text), JsString::from(&*text)] {
+            for search_string in [as_string(&search), JsString::from(&*search)] {
+                assert_eq!(
+                    text_string.index_of(search_string.as_str(), from),
+                    expected,
+                    "{text:?} {search:?} {from}"
+                );
+            }
+        }
+    }
+}

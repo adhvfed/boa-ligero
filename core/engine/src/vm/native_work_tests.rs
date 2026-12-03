@@ -238,3 +238,17 @@ fn fill_of_an_array_like_stops() {
 fn last_index_of_stops() {
     assert_stops_at_limits("var s = 'x'.repeat(2 ** 22);", "s.lastIndexOf('yx')");
 }
+
+#[test]
+fn a_string_search_stops_and_charges_the_code_units_it_scans() {
+    let setup = "var s = 'x'.repeat(2 ** 22);";
+    assert_stops_at_limits(setup, "s.indexOf('y')");
+    assert_stops_at_limits(setup, "s.includes('y')");
+    assert_stops_at_limits(setup, "s.split('y')");
+    assert_stops_at_limits(setup, "s.replace('y', 'z')");
+    assert_stops_at_limits(setup, "s.replaceAll('y', 'z')");
+    let setup = "var s = 'x'.repeat(5000);";
+    // The search for `x` scans one code unit, and each search charges one more.
+    assert_charges(setup, ("s.indexOf('x')", 2), ("s.indexOf('y')", 5001));
+    assert_charges(setup, ("s.includes('x')", 2), ("s.includes('y')", 5001));
+}
