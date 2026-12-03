@@ -67,7 +67,12 @@ thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
     strongs: Vec::default(),
     old_strongs: Vec::default(),
     weaks: Vec::default(),
+    old_weaks: Vec::default(),
+    remembered_weaks: Vec::default(),
     weak_maps: Vec::default(),
+    free_weak_maps: Vec::default(),
+    young_weak_maps: Vec::default(),
+    weak_maps_to_clear: Vec::default(),
 }));
 
 const NURSERY_CAPACITY: usize = 8 * 1024 * 1024;
@@ -112,8 +117,23 @@ struct BoaGc {
     strongs: Vec<GcErasedPointer>,
     /// Survivors that stay marked between full collections.
     old_strongs: Vec<GcErasedPointer>,
+    /// Ephemerons allocated since the last collection.
     weaks: Vec<EphemeronPointer>,
-    weak_maps: Vec<ErasedWeakMapBoxPointer>,
+    /// Ephemerons that survived a collection. Like `old_strongs`, they stay marked between full
+    /// collections.
+    old_weaks: Vec<EphemeronPointer>,
+    /// Old ephemerons that got a key since the last collection. See `remember_old_ephemeron`.
+    remembered_weaks: Vec<EphemeronPointer>,
+    /// The weak maps, indexed by their id minus one. `None` is a free id, or an id whose map is
+    /// still being made.
+    weak_maps: Vec<Option<ErasedWeakMapBoxPointer>>,
+    /// Ids in `weak_maps` that are free.
+    free_weak_maps: Vec<usize>,
+    /// Ids of the weak maps made since the last collection.
+    young_weak_maps: Vec<usize>,
+    /// Ids of the weak maps that may hold cleared entries, because they were borrowed when the
+    /// collector tried to remove them.
+    weak_maps_to_clear: Vec<usize>,
 }
 
 impl Drop for BoaGc {
@@ -247,8 +267,20 @@ impl Allocator {
     }
 
     fn alloc_weak_map<K: Trace + ?Sized, V: Trace>() -> WeakMap<K, V> {
+        // The id is reserved first, so that every entry of the map can carry it. Until the map is
+        // registered below, its slot is `None`, which every user of `weak_maps` skips.
+        let id = BOA_GC.with(|st| {
+            let mut gc = st.borrow_mut();
+            if let Some(index) = gc.free_weak_maps.pop() {
+                index + 1
+            } else {
+                gc.weak_maps.push(None);
+                gc.weak_maps.len()
+            }
+        });
+
         let weak_map = WeakMap {
-            inner: Gc::new(GcRefCell::new(RawWeakMap::new())),
+            inner: Gc::new(GcRefCell::new(RawWeakMap::new(id))),
         };
         let weak = WeakGc::new(&weak_map.inner);
 
@@ -261,7 +293,8 @@ impl Allocator {
             let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(weak_box))) };
             let erased: ErasedWeakMapBoxPointer = ptr;
 
-            gc.weak_maps.push(erased);
+            gc.weak_maps[id - 1] = Some(erased);
+            gc.young_weak_maps.push(id);
 
             weak_map
         })
@@ -285,7 +318,58 @@ impl Allocator {
 
 struct Unreachables {
     strong: Vec<GcErasedPointer>,
-    weak: Vec<NonNull<dyn ErasedEphemeronBox>>,
+    weak: Vec<EphemeronPointer>,
+}
+
+/// An entry of a weak map that the collector cleared because its key died.
+///
+/// It holds addresses only, so it stays valid to use after the ephemeron or its key is freed.
+struct ClearedEntry {
+    map: usize,
+    ephemeron: usize,
+    key: usize,
+}
+
+/// The ephemerons that one collection visits.
+///
+/// A full collection visits all of them. A collection of the young generation visits the young
+/// ones and the remembered old ones, so that its cost does not grow with the old ones. Skipping
+/// an old ephemeron that is not remembered is sound because of these rules:
+///
+/// - I1. Outside a collection, an ephemeron is marked if and only if it is old. It is allocated
+///   unmarked, the sweep keeps the mark of every survivor, and a full collection unmarks the old
+///   ones before it marks again.
+/// - I2. The key of an old ephemeron that is not remembered is old. A key is written only by
+///   `EphemeronBox::new`, which makes a young ephemeron, and by `EphemeronBox::set`, which
+///   remembers the ephemeron when it is marked (old). A young key that survives becomes old in
+///   the same collection as its young ephemerons.
+/// - I3. Only a full collection frees old boxes, strong or ephemeron. So the key of a skipped
+///   ephemeron stays allocated, and the ephemeron needs no clearing.
+/// - I7. The value of an ephemeron is written only by `EphemeronBox::new` and
+///   `EphemeronBox::set`. `WeakMap::insert` with a key that the map holds replaces the
+///   ephemeron with a young one. A skipped ephemeron's value is not traced for non-roots, so
+///   every edge from it, including an edge that interior mutability in the value adds later,
+///   counts as a reference from outside the heap and makes its young target a root. That is
+///   what a collection of the young generation must do, because the key is old and is
+///   treated as live.
+#[derive(Clone, Copy)]
+struct Ephemerons<'a> {
+    old: &'a [EphemeronPointer],
+    young: &'a [EphemeronPointer],
+}
+
+impl<'a> Ephemerons<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a EphemeronPointer> {
+        self.old.iter().chain(self.young)
+    }
+
+    fn is_empty(self) -> bool {
+        self.old.is_empty() && self.young.is_empty()
+    }
+}
+
+fn address_of(ephemeron: EphemeronPointer) -> usize {
+    ephemeron.cast::<u8>().as_ptr().addr()
 }
 
 /// This collector currently functions in four main phases
@@ -307,6 +391,26 @@ impl Collector {
     fn collect(gc: &mut BoaGc, young_only: bool) {
         gc.runtime.collections += 1;
 
+        if young_only {
+            // I4. Visiting an ephemeron traces its value for non-roots, which counts each edge
+            // from the value as an edge inside the heap. Visiting it twice would count an edge
+            // twice, and a target that a root still holds could look unreachable. So each
+            // ephemeron is visited once: the remembered list holds old ephemerons only (I1), and
+            // a key can be set more than once.
+            gc.remembered_weaks
+                .sort_unstable_by_key(|eph| address_of(*eph));
+            gc.remembered_weaks.dedup_by_key(|eph| address_of(*eph));
+        } else {
+            // A full collection visits every old ephemeron anyway.
+            gc.remembered_weaks.clear();
+            // Old ephemerons keep their marks between full collections (I1), like old strong
+            // boxes. Clear them so tracing can test reachability.
+            for eph in &gc.old_weaks {
+                // SAFETY: All old ephemerons are still allocated.
+                unsafe { eph.as_ref() }.header().unmark();
+            }
+        }
+
         let old = if young_only {
             &[]
         } else {
@@ -319,30 +423,34 @@ impl Collector {
             gc.old_strongs.as_slice()
         };
 
-        Self::trace_non_roots(gc, old);
+        let ephemerons = Ephemerons {
+            old: if young_only {
+                &gc.remembered_weaks
+            } else {
+                &gc.old_weaks
+            },
+            young: &gc.weaks,
+        };
+
+        Self::trace_non_roots(gc, old, ephemerons);
 
         let mut tracer = Tracer::new();
 
-        let unreachables =
-            Self::mark_heap::<true>(&mut tracer, old, &gc.strongs, &gc.weaks, &gc.weak_maps);
+        let unreachables = Self::mark_heap::<true>(&mut tracer, old, &gc.strongs, ephemerons);
 
         assert!(tracer.is_empty(), "The queue should be empty");
+
+        let mut cleared = Vec::new();
 
         // Only finalize if there are any unreachable nodes.
         if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
             // Finalize all the unreachable nodes.
             // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-            unsafe { Self::finalize(&unreachables) };
+            unsafe { Self::finalize(&unreachables, &mut cleared) };
 
             // Only previously unmarked objects need a root check after
             // finalization.
-            Self::mark_heap::<false>(
-                &mut tracer,
-                &[],
-                &unreachables.strong,
-                &gc.weaks,
-                &gc.weak_maps,
-            );
+            Self::mark_heap::<false>(&mut tracer, &[], &unreachables.strong, ephemerons);
         }
 
         // SAFETY: The heap vectors contain only valid allocations.
@@ -351,33 +459,33 @@ impl Collector {
                 &mut gc.strongs,
                 (!young_only).then_some(&mut gc.old_strongs),
                 &mut gc.weaks,
+                (!young_only).then_some(&mut gc.old_weaks),
                 &mut gc.runtime.bytes_allocated,
             );
         }
 
         // Weak maps have to be cleared after the sweep, since the process dereferences GcBoxes.
-        gc.weak_maps.retain(|w| {
-            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
-            let node_ref = unsafe { w.as_ref() };
-
-            if node_ref.is_live() {
-                node_ref.clear_dead_entries();
-
-                true
-            } else {
-                // SAFETY:
-                // The `Allocator` must always ensure its start node is a valid, non-null pointer that
-                // was allocated by `Box::from_raw(Box::new(..))`.
-                let _unmarked_node = unsafe { Box::from_raw(w.as_ptr()) };
-
-                false
+        // I3: only a full collection can free an old map.
+        if young_only {
+            for id in mem::take(&mut gc.young_weak_maps) {
+                Self::free_weak_map_if_dead(gc, id);
             }
-        });
+        } else {
+            gc.young_weak_maps.clear();
+            for id in 1..=gc.weak_maps.len() {
+                Self::free_weak_map_if_dead(gc, id);
+            }
+        }
+        Self::remove_cleared_entries(gc, &cleared);
+
+        gc.remembered_weaks.clear();
+        gc.old_weaks.append(&mut gc.weaks);
 
         gc.arena.recycle_empty_pages();
         gc.old_strongs.append(&mut gc.strongs);
         if !young_only {
             gc.old_strongs.shrink_to_fit();
+            gc.old_weaks.shrink_to_fit();
             if gc.runtime.bytes_allocated
                 > gc.config.major_threshold / 100 * gc.config.used_space_percentage
             {
@@ -389,11 +497,69 @@ impl Collector {
             .config
             .major_threshold
             .min(gc.runtime.bytes_allocated.saturating_add(NURSERY_CAPACITY));
-        gc.weaks.shrink_to(gc.weaks.len() >> 2);
-        gc.weak_maps.shrink_to(gc.weak_maps.len() >> 2);
     }
 
-    fn trace_non_roots(gc: &BoaGc, old: &[GcErasedPointer]) {
+    /// Frees the weak map with id `id` if its map died.
+    fn free_weak_map_if_dead(gc: &mut BoaGc, id: usize) {
+        let Some(map) = gc.weak_maps[id - 1] else {
+            return;
+        };
+        // SAFETY: A registered weak map box is valid until this function frees it.
+        if unsafe { map.as_ref() }.is_live() {
+            return;
+        }
+        gc.weak_maps[id - 1] = None;
+        gc.free_weak_maps.push(id - 1);
+        // SAFETY:
+        // The `Allocator` must always ensure its start node is a valid, non-null pointer that
+        // was allocated by `Box::from_raw(Box::new(..))`.
+        let _unmarked_node = unsafe { Box::from_raw(map.as_ptr()) };
+    }
+
+    /// Removes the entries whose keys died from their maps.
+    ///
+    /// I5. This never dereferences a cleared ephemeron or its key. It finds an entry by the
+    /// hash of the key's address and compares the ephemeron's address. All of it happens in the
+    /// collection that cleared the entries, and the collector allocates nothing in between, so
+    /// no address can belong to a new allocation yet. An ephemeron that is not in its map's
+    /// table, because the entry was removed or the map is another one with a reused id, is
+    /// simply not found.
+    ///
+    /// I6. When the table of a map that survived the sweep holds an ephemeron, that ephemeron
+    /// survived the sweep too: tracing the table marks it, and a table that is not traced belongs
+    /// to an old map, which counts as a reference from outside the heap for each young entry and
+    /// keeps its mark on each old one (I1). So dropping a removed entry only touches live
+    /// ephemerons.
+    fn remove_cleared_entries(gc: &mut BoaGc, cleared: &[ClearedEntry]) {
+        let map_of =
+            |gc: &BoaGc, id: usize| gc.weak_maps.get(id.wrapping_sub(1)).copied().flatten();
+
+        // A map that was borrowed in an earlier collection may have been resized since, which
+        // hashes its cleared entries differently, so it gets one pass over all its entries.
+        let mut retry = mem::take(&mut gc.weak_maps_to_clear);
+        retry.retain(|&id| {
+            map_of(gc, id).is_some_and(|map| {
+                // SAFETY: A registered weak map box is valid during the collection.
+                !unsafe { map.as_ref() }.clear_dead_entries()
+            })
+        });
+
+        for entry in cleared {
+            let Some(map) = map_of(gc, entry.map) else {
+                continue;
+            };
+            // SAFETY: A registered weak map box is valid during the collection.
+            if !unsafe { map.as_ref() }.remove_cleared(entry.ephemeron, entry.key) {
+                retry.push(entry.map);
+            }
+        }
+
+        retry.sort_unstable();
+        retry.dedup();
+        gc.weak_maps_to_clear = retry;
+    }
+
+    fn trace_non_roots(gc: &BoaGc, old: &[GcErasedPointer], ephemerons: Ephemerons<'_>) {
         // Count all the handles located in GC heap.
         // Then, we can find whether there is a reference from other places, and they are the roots.
         // In a minor collection, incoming strong references from unscanned
@@ -408,7 +574,9 @@ impl Collector {
             }
         }
 
-        for eph in &gc.weaks {
+        // The values of the ephemerons that this collection skips count as references from
+        // outside the heap (I7).
+        for eph in ephemerons.iter() {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let eph_ref = unsafe { eph.as_ref() };
             eph_ref.trace_non_roots();
@@ -420,8 +588,7 @@ impl Collector {
         tracer: &mut Tracer,
         old: &[GcErasedPointer],
         strongs: &[GcErasedPointer],
-        weaks: &[EphemeronPointer],
-        weak_maps: &[ErasedWeakMapBoxPointer],
+        ephemerons: Ephemerons<'_>,
     ) -> Unreachables {
         // Walk the list, tracing and marking the nodes
         let mut strong_dead = Vec::new();
@@ -450,7 +617,7 @@ impl Collector {
         }
 
         // 0.1. Early return if there are no ephemerons in the GC
-        if weaks.is_empty() {
+        if ephemerons.is_empty() {
             if FIND_DEAD {
                 strong_dead.retain_mut(|node| {
                     // SAFETY: node must be valid as this phase cannot drop any node.
@@ -469,7 +636,11 @@ impl Collector {
         // 1. Get the naive list of ephemerons that are supposedly dead or their key is dead and
         // trace all the ephemerons that have roots and their keys are live. Also remove from
         // this list the ephemerons that are marked but their value is dead.
-        for eph in weaks {
+        //
+        // The ephemeron of the weak pointer in each weak map box is marked here too: the box
+        // belongs to the collector, so no handle in the heap counts toward that ephemeron, and it
+        // is always rooted. An old one keeps its mark (I1).
+        for eph in ephemerons.iter() {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let eph_ref = unsafe { eph.as_ref() };
             let header = eph_ref.header();
@@ -487,21 +658,7 @@ impl Collector {
             }
         }
 
-        // 2. Trace all the weak pointers in the live weak maps to make sure they do not get swept.
-        for w in weak_maps {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            let node_ref = unsafe { w.as_ref() };
-
-            // SAFETY: The garbage collector ensures that all nodes are valid.
-            unsafe { node_ref.trace(tracer) };
-
-            // SAFETY: all nodes must be valid as this phase cannot drop any node.
-            unsafe {
-                tracer.trace_until_empty();
-            }
-        }
-
-        // 3. Iterate through all pending ephemerons, removing the ones which have been successfully
+        // 2. Iterate through all pending ephemerons, removing the ones which have been successfully
         // traced. If there are no changes in the pending ephemerons list, it means that there are no
         // more reachable ephemerons from the remaining ephemeron values.
         let mut previous_len = pending_ephemerons.len();
@@ -527,7 +684,7 @@ impl Collector {
             previous_len = pending_ephemerons.len();
         }
 
-        // 4. The remaining list should contain the ephemerons that are either unreachable or its key
+        // 3. The remaining list should contain the ephemerons that are either unreachable or its key
         // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
         // pointers.
         if FIND_DEAD {
@@ -543,10 +700,13 @@ impl Collector {
         }
     }
 
+    /// Runs the finalizers of the unreachable nodes, and clears the unreachable ephemerons and
+    /// the ephemerons whose keys died. Records each cleared ephemeron of a weak map in `cleared`.
+    ///
     /// # Safety
     ///
     /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
-    unsafe fn finalize(unreachables: &Unreachables) {
+    unsafe fn finalize(unreachables: &Unreachables, cleared: &mut Vec<ClearedEntry>) {
         for &node in &unreachables.strong {
             // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
             let node_ref = unsafe { node.as_ref() };
@@ -559,8 +719,18 @@ impl Collector {
         }
         for &node in &unreachables.weak {
             // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
-            let node = unsafe { node.as_ref() };
-            node.finalize_and_clear();
+            let node_ref = unsafe { node.as_ref() };
+            let map = node_ref.owner();
+            if map != 0
+                && let Some(key) = node_ref.key_address()
+            {
+                cleared.push(ClearedEntry {
+                    map,
+                    ephemeron: address_of(node),
+                    key,
+                });
+            }
+            node_ref.finalize_and_clear();
         }
     }
 
@@ -574,6 +744,7 @@ impl Collector {
         strong: &mut Vec<GcErasedPointer>,
         old: Option<&mut Vec<GcErasedPointer>>,
         weak: &mut Vec<EphemeronPointer>,
+        old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
     ) {
         let _guard = DropGuard::new();
@@ -603,32 +774,34 @@ impl Collector {
             });
         }
 
-        weak.retain(|eph| {
-            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
-            let eph_ref = unsafe { eph.as_ref() };
-            let header = eph_ref.header();
-            if header.is_marked() {
-                header.unmark();
-                header.reset_non_root_count();
+        for weak in old_weak.into_iter().chain([weak]) {
+            weak.retain(|eph| {
+                // SAFETY: The caller must ensure the validity of every node of `heap_start`.
+                let eph_ref = unsafe { eph.as_ref() };
+                let header = eph_ref.header();
+                if header.is_marked() {
+                    // Survivors stay marked in the old generation (I1).
+                    header.reset_non_root_count();
 
-                true
-            } else {
-                // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
-                let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
-                let unallocated_bytes = size_of_val(&*unmarked_eph);
-                *total_allocated -= unallocated_bytes;
+                    true
+                } else {
+                    // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
+                    // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
+                    let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
+                    let unallocated_bytes = size_of_val(&*unmarked_eph);
+                    *total_allocated -= unallocated_bytes;
 
-                false
-            }
-        });
+                    false
+                }
+            });
+        }
     }
 
     // Clean up the heap when BoaGc is dropped
     fn dump(gc: &mut BoaGc) {
         // Weak maps have to be dropped first, since the process dereferences GcBoxes.
         // This can be done without initializing a dropguard since no GcBox's are being dropped.
-        for node in mem::take(&mut gc.weak_maps) {
+        for node in mem::take(&mut gc.weak_maps).into_iter().flatten() {
             // SAFETY:
             // The `Allocator` must always ensure its start node is a valid, non-null pointer that
             // was allocated by `Box::from_raw(Box::new(..))`.
@@ -651,13 +824,22 @@ impl Collector {
             }
         }
 
-        for node in mem::take(&mut gc.weaks) {
+        for node in mem::take(&mut gc.old_weaks)
+            .into_iter()
+            .chain(mem::take(&mut gc.weaks))
+        {
             // SAFETY:
             // The `Allocator` must always ensure its start node is a valid, non-null pointer that
             // was allocated by `Box::from_raw(Box::new(..))`.
             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
     }
+}
+
+/// Records an old ephemeron that got a key, for the next collection of the young generation.
+/// See `EphemeronBox::set` and I2.
+pub(crate) fn remember_old_ephemeron(ephemeron: EphemeronPointer) {
+    BOA_GC.with(|gc| gc.borrow_mut().remembered_weaks.push(ephemeron));
 }
 
 /// Forcefully runs a garbage collection of all inaccessible nodes.
@@ -674,6 +856,12 @@ pub fn force_collect() {
 #[cfg(test)]
 mod test;
 
+/// Runs a collection of the young generation.
+#[cfg(test)]
+pub(crate) fn force_collect_young() {
+    BOA_GC.with(|current| Collector::collect(&mut current.borrow_mut(), true));
+}
+
 /// Returns `true` is any weak maps are currently allocated.
 #[cfg(test)]
 #[must_use]
@@ -681,6 +869,6 @@ pub fn has_weak_maps() -> bool {
     BOA_GC.with(|current| {
         let gc = current.borrow();
 
-        !gc.weak_maps.is_empty()
+        gc.weak_maps.iter().any(Option::is_some)
     })
 }

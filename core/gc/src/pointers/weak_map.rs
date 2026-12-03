@@ -69,6 +69,9 @@ where
 {
     hash_builder: S,
     table: HashTable<Ephemeron<K, V>>,
+    /// The id that the collector gave this map, or 0 for a map that the collector does not track.
+    /// Every ephemeron in `table` carries it.
+    owner: usize,
 }
 
 impl<K, V, S> Finalize for RawWeakMap<K, V, S>
@@ -107,12 +110,15 @@ where
     K: Trace + ?Sized + 'static,
     V: Trace + 'static,
 {
-    /// Creates an empty `RawWeakMap`.
+    /// Creates an empty `RawWeakMap` with the id that the collector gave it.
     ///
     /// The map is initially created with a capacity of 0, so it will not allocate until it
     /// is first inserted into.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(owner: usize) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
     }
 
     /// Creates an empty `RawWeakMap` with the specified capacity.
@@ -139,6 +145,7 @@ where
         Self {
             hash_builder,
             table: HashTable::new(),
+            owner: 0,
         }
     }
 
@@ -151,6 +158,7 @@ where
         Self {
             hash_builder,
             table: HashTable::with_capacity(capacity),
+            owner: 0,
         }
     }
 
@@ -309,7 +317,7 @@ where
             RawEntry::Vacant(vacant_entry) => (None, vacant_entry),
         };
 
-        slot.insert(Ephemeron::new(k, v));
+        slot.insert(Ephemeron::new_in_map(k, v, self.owner));
         old
     }
 
@@ -328,6 +336,26 @@ where
     /// Clears all the expired keys in the map.
     pub(crate) fn clear_expired(&mut self) {
         self.retain(|eph| eph.value().is_some());
+    }
+
+    /// Removes the entry whose ephemeron is at `ephemeron` and whose key was at `key`, if the
+    /// table holds it. Returns `false` if the table has no such entry.
+    ///
+    /// Neither address is dereferenced. The table hashes an entry by the address of its key, so
+    /// the hash of an entry that the collector cleared in this collection is still the hash of
+    /// `key`, as long as the table was not resized since. Nothing can resize it during a
+    /// collection.
+    pub(crate) fn remove_cleared(&mut self, ephemeron: usize, key: usize) -> bool {
+        let hash = make_hash_from_address(&self.hash_builder, key);
+        if let Ok(entry) = self
+            .table
+            .find_entry(hash, |eph| eph.address() == ephemeron)
+        {
+            entry.remove();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -409,19 +437,11 @@ where
     K: Trace + ?Sized + 'static,
     V: Trace + 'static,
 {
-    use std::hash::Hasher;
-    let mut state = hash_builder.build_hasher();
-    // TODO: Is this true for custom hashers? if not, rewrite `key` to be safe.
-    // SAFETY: The return value of `key` is only used to hash it, which
-    // cannot trigger a garbage collection,
-    unsafe {
-        if let Some(val) = eph.inner().key() {
-            std::ptr::hash(val, &mut state);
-        } else {
-            std::ptr::hash(eph.inner_ptr().as_ptr(), &mut state);
-        }
-    }
-    state.finish()
+    // SAFETY: The key pointer is only used for its address, which cannot trigger a garbage
+    // collection.
+    let key = unsafe { eph.inner().key_ptr() };
+    let address = key.map_or_else(|| eph.address(), |key| key.cast::<u8>().as_ptr().addr());
+    make_hash_from_address(hash_builder, address)
 }
 
 fn make_hash_from_gc<K, S>(hash_builder: &S, gc: &Gc<K>) -> u64
@@ -429,9 +449,15 @@ where
     S: BuildHasher,
     K: Trace + ?Sized + 'static,
 {
+    make_hash_from_address(hash_builder, gc.inner_ptr().cast::<u8>().as_ptr().addr())
+}
+
+/// Hashes the address of a key. The address leaves out the metadata of a pointer to an unsized
+/// key, so the collector can hash an entry from the address alone after the key died.
+fn make_hash_from_address<S: BuildHasher>(hash_builder: &S, address: usize) -> u64 {
     use std::hash::Hasher;
     let mut state = hash_builder.build_hasher();
-    std::ptr::hash(gc.inner_ptr().as_ptr(), &mut state);
+    state.write_usize(address);
     state.finish()
 }
 

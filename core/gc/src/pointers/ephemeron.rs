@@ -50,6 +50,18 @@ impl<K: Trace + ?Sized, V: Trace> Ephemeron<K, V> {
         Self { inner_ptr }
     }
 
+    /// Creates a new `Ephemeron` for the table of the weak map with id `owner`.
+    pub(crate) fn new_in_map(key: &Gc<K>, value: V, owner: usize) -> Self {
+        let inner_ptr = Allocator::alloc_ephemeron(EphemeronBox::new(key, value).with_owner(owner));
+        Self { inner_ptr }
+    }
+
+    /// The address of the ephemeron's allocation. It is only compared, never dereferenced, so it
+    /// is valid to call while the collector runs.
+    pub(crate) fn address(&self) -> usize {
+        self.inner_ptr.cast::<u8>().as_ptr().addr()
+    }
+
     /// Gets the stored key of this `Ephemeron`, or `None` if the key was already garbage collected.
     #[inline]
     #[must_use]

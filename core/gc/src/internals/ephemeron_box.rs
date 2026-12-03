@@ -1,11 +1,19 @@
 use crate::{Gc, GcBox, Tracer, trace::Trace};
-use std::{cell::UnsafeCell, ptr::NonNull};
+use std::{
+    cell::{Cell, UnsafeCell},
+    ptr::NonNull,
+};
 
 use super::GcHeader;
 
 /// The inner allocation of an [`Ephemeron`][crate::Ephemeron] pointer.
 pub(crate) struct EphemeronBox<K: Trace + ?Sized + 'static, V: Trace + 'static> {
     pub(crate) header: GcHeader,
+    /// The id of the [`WeakMap`][crate::WeakMap] whose table holds this ephemeron, or 0.
+    ///
+    /// The collector uses it to remove the entry from that map when the key dies. It is only an
+    /// id: the map can die first, and the collector checks that the map still exists.
+    owner: Cell<usize>,
     data: UnsafeCell<Option<Data<K, V>>>,
 }
 
@@ -19,6 +27,7 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
     pub(crate) fn new(key: &Gc<K>, value: V) -> Self {
         Self {
             header: GcHeader::new(),
+            owner: Cell::new(0),
             data: UnsafeCell::new(Some(Data {
                 key: key.inner_ptr(),
                 value,
@@ -26,10 +35,17 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
         }
     }
 
+    /// Records the id of the weak map whose table will hold this ephemeron.
+    pub(crate) fn with_owner(self, owner: usize) -> Self {
+        self.owner.set(owner);
+        self
+    }
+
     /// Creates a new `EphemeronBox` with its inner data in the invalidated state.
     pub(crate) fn new_empty() -> Self {
         Self {
             header: GcHeader::new(),
+            owner: Cell::new(0),
             data: UnsafeCell::new(None),
         }
     }
@@ -96,6 +112,16 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
                 value,
             });
         }
+
+        // A collection of the young generation visits only young ephemerons and the ones in its
+        // remembered list. Outside a collection, an ephemeron is marked exactly when it is old.
+        // An old ephemeron can get a young key here and nowhere else, since `new` makes a young
+        // ephemeron. So recording every marked ephemeron that gets a key keeps the rule that a
+        // young key is never behind an ephemeron that the next young collection skips.
+        if self.header.is_marked() {
+            let this: &dyn ErasedEphemeronBox = self;
+            crate::remember_old_ephemeron(NonNull::from(this));
+        }
     }
 
     #[inline]
@@ -125,6 +151,15 @@ pub(crate) trait ErasedEphemeronBox {
     unsafe fn trace(&self, tracer: &mut Tracer) -> bool;
 
     fn trace_non_roots(&self);
+
+    /// The id of the weak map whose table holds this ephemeron, or 0.
+    fn owner(&self) -> usize;
+
+    /// The address of the key, or `None` once the ephemeron was cleared.
+    ///
+    /// Only the address is returned, so the caller can use it after the key is freed, to find
+    /// the entry in its map's table.
+    fn key_address(&self) -> Option<usize>;
 
     /// Runs the finalization logic of the `EphemeronBox`'s held value, if the key is still live,
     /// and clears its contents.
@@ -171,6 +206,15 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
                 value.trace_non_roots();
             }
         }
+    }
+
+    fn owner(&self) -> usize {
+        self.owner.get()
+    }
+
+    fn key_address(&self) -> Option<usize> {
+        // SAFETY: Only the collector calls this, and no reference to the data is live then.
+        unsafe { self.key_ptr() }.map(|key| key.cast::<u8>().as_ptr().addr())
     }
 
     fn finalize_and_clear(&self) {

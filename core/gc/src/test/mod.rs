@@ -3,6 +3,7 @@ use crate::BOA_GC;
 mod allocation;
 mod cell;
 mod erased;
+mod generations;
 mod std_types;
 mod weak;
 mod weak_map;
@@ -49,6 +50,13 @@ impl Harness {
         });
         assert_eq!(bytes_allocated, bytes);
     }
+}
+
+/// Turns off the collections of `gc-stress` on this thread, for a test that sets the age of each
+/// object with its own collections.
+pub(super) fn without_stress() {
+    #[cfg(feature = "gc-stress")]
+    BOA_GC.with(|gc| gc.borrow_mut().stress = None);
 }
 
 #[track_caller]
