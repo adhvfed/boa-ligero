@@ -53,6 +53,10 @@
 //!   system page is used again (`system::reuse`) and clears the marks of all its arena pages. A
 //!   page that was never used and shares a system page with released ones is marked too, so it
 //!   takes the same path.
+//! - A10. A full collection releases the free pages that were already free at the previous full
+//!   collection and were not taken since (`Page::idle`): the release marks the pages it keeps,
+//!   and `retire` clears the mark of a page that comes back. `release_free_memory` releases all
+//!   free pages.
 
 use std::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
@@ -277,6 +281,9 @@ struct Page {
     /// for the free list of its chunk.
     prev: Cell<Option<NonNull<Page>>>,
     next: Cell<Option<NonNull<Page>>>,
+    /// A page in the free list of its chunk that was not taken since the last full collection
+    /// (A10).
+    idle: Cell<bool>,
 }
 
 impl Page {
@@ -298,6 +305,7 @@ impl Page {
                 state: Cell::new(PageState::Empty),
                 prev: Cell::new(None),
                 next: Cell::new(None),
+                idle: Cell::new(false),
             });
         };
     }
@@ -609,6 +617,7 @@ impl Arena {
         // SAFETY: The arena owns the page and its chunk.
         let (page_ref, chunk_ref) = unsafe { (page.as_ref(), chunk.as_ref()) };
         page_ref.state.set(PageState::Empty);
+        page_ref.idle.set(false);
         page_ref.next.set(chunk_ref.free.get());
         chunk_ref.free.set(Some(page));
         let free_count = chunk_ref.free_count.get() + 1;
@@ -702,9 +711,11 @@ impl Arena {
         unsafe { system::reuse(Chunk::page(chunk, first).cast(), system_page) };
     }
 
-    /// Lets the system take back the memory of the free pages, without unmapping them. Returns
-    /// the number of bytes released.
-    pub(crate) fn release_free_pages(&mut self) -> usize {
+    /// Lets the system take back the memory of free pages, without unmapping them. With `all`,
+    /// this releases every free page. Without it, it releases the free pages that stayed free
+    /// since the last call, and marks the others for the next call (A10). Returns the number of
+    /// bytes released.
+    pub(crate) fn release_free_pages(&mut self, all: bool) -> usize {
         let Some(system_page) = system::page_size() else {
             return 0;
         };
@@ -715,7 +726,7 @@ impl Arena {
             // SAFETY: The arena owns the chunks in its list.
             let chunk_ref = unsafe { chunk.as_ref() };
             next_chunk = chunk_ref.next.get();
-            released += self.release_chunk(chunk_ref, chunk, per_system_page);
+            released += self.release_chunk(chunk_ref, chunk, all, per_system_page);
         }
         released * PAGE_SIZE
     }
@@ -725,15 +736,21 @@ impl Arena {
         &mut self,
         chunk_ref: &Chunk,
         chunk: NonNull<Chunk>,
+        all: bool,
         per_system_page: usize,
     ) -> usize {
-        // The pages in the free list.
+        // The free pages that may be released, and the others, which are marked for the next call.
         let mut candidates: PageSet = 0;
         let mut page = chunk_ref.free.get();
         while let Some(current) = page {
-            candidates |= 1 << Chunk::index_of(current);
             // SAFETY: The arena owns the free pages of its chunks.
-            page = unsafe { current.as_ref() }.next.get();
+            let current_ref = unsafe { current.as_ref() };
+            if all || current_ref.idle.get() {
+                candidates |= 1 << Chunk::index_of(current);
+            } else {
+                current_ref.idle.set(true);
+            }
+            page = current_ref.next.get();
         }
         if candidates == 0 {
             return 0;
@@ -1127,6 +1144,37 @@ mod tests {
                 after <= nursery_chunks + 2,
                 "{after} chunks after freeing all boxes"
             );
+        });
+    }
+
+    #[test]
+    fn a_full_collection_releases_only_pages_that_stayed_free() {
+        run_test(|| {
+            crate::test::without_stress();
+            let per_page = boxes_per_page::<u64>();
+            let _keep = Gc::new(0_u64);
+            let fill = || {
+                (0..POOL_PAGES / 2 * per_page)
+                    .map(|i| Gc::new(i as u64))
+                    .collect::<Vec<_>>()
+            };
+            drop(fill());
+            force_collect();
+            let pool = arena_free_bytes();
+            assert!(pool > 0);
+
+            // The pages are used between the two collections, so they stay.
+            drop(fill());
+            force_collect();
+            assert!(arena_free_bytes() >= pool);
+
+            // Nothing uses them before the next collection, so it releases them.
+            force_collect();
+            if releases() {
+                assert!(arena_free_bytes() < pool / 4, "{}", arena_free_bytes());
+            }
+            let again = fill();
+            assert!(again.iter().enumerate().all(|(i, gc)| **gc == i as u64));
         });
     }
 

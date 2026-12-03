@@ -396,8 +396,9 @@ fn address_of(ephemeron: EphemeronPointer) -> usize {
 struct Collector;
 
 impl Collector {
-    /// Collect the young generation or the full heap.
-    fn collect(gc: &mut BoaGc, young_only: bool) {
+    /// Collect the young generation or the full heap. Returns the bytes of free pages that a
+    /// full collection gave back to the system.
+    fn collect(gc: &mut BoaGc, young_only: bool) -> usize {
         gc.runtime.collections += 1;
 
         if young_only {
@@ -492,9 +493,13 @@ impl Collector {
         gc.old_weaks.append(&mut gc.weaks);
 
         gc.old_strongs.append(&mut gc.strongs);
+        let mut released = 0;
         if !young_only {
             gc.old_strongs.shrink_to_fit();
             gc.old_weaks.shrink_to_fit();
+            // Free pages that no allocation needed since the last full collection go back to the
+            // system (A10 in `arena`).
+            released = gc.arena.release_free_pages(false);
             if gc.runtime.bytes_allocated
                 > gc.config.major_threshold / 100 * gc.config.used_space_percentage
             {
@@ -506,6 +511,7 @@ impl Collector {
             .config
             .major_threshold
             .min(gc.runtime.bytes_allocated.saturating_add(NURSERY_CAPACITY));
+        released
     }
 
     /// Frees the weak map with id `id` if its map died.
@@ -902,10 +908,12 @@ pub struct ReleasedMemory {
 pub fn release_free_memory() -> ReleasedMemory {
     let arena_bytes = BOA_GC.with(|current| {
         let mut gc = current.borrow_mut();
-        if gc.runtime.bytes_allocated > 0 {
-            Collector::collect(&mut gc, false);
-        }
-        gc.arena.release_free_pages()
+        let collected = if gc.runtime.bytes_allocated > 0 {
+            Collector::collect(&mut gc, false)
+        } else {
+            0
+        };
+        collected + gc.arena.release_free_pages(true)
     });
     ReleasedMemory {
         arena_bytes,
