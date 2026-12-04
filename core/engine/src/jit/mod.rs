@@ -22,7 +22,6 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,9 +30,11 @@ use std::{cell::Cell, mem::ManuallyDrop, ptr::NonNull};
 
 mod baseline;
 mod compile_clock;
+mod memory;
 mod native;
 
 use compile_clock::CompileClock;
+use memory::JitModule;
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1652,7 +1653,7 @@ fn same_frame_jump_target(instr: &Instruction) -> Option<u32> {
 
 /// A JIT backend bound to the host machine.
 ///
-/// Owns the [`JITModule`]. Dropping the backend releases every executable page
+/// Owns the [`JitModule`]. Dropping the backend releases every executable page
 /// the module allocated (see the [`Drop`] impl), so callers must keep it alive
 /// for as long as any compiled function pointer is in use. The compiled
 /// pointers never leave this type, which is what makes that release sound; see
@@ -1664,10 +1665,10 @@ pub struct JitBackend {
     /// with the immutable artifact contract. A compromised backend is never
     /// retained or entered again by the context-owned scheduler.
     health: JitBackendHealth,
-    /// `ManuallyDrop` because reclamation needs `JITModule` by value:
-    /// `JITModule::free_memory` consumes it, while `JITModule`'s own `Drop`
+    /// `ManuallyDrop` because reclamation needs `JitModule` by value:
+    /// `JitModule::free_memory` consumes it, while `JitModule`'s own `Drop`
     /// deliberately leaks the pages. The destructor below is the only consumer.
-    pub(super) module: ManuallyDrop<JITModule>,
+    pub(super) module: ManuallyDrop<JitModule>,
     /// Monotonic counter for unique symbol names. `JITModule::declare_function`
     /// deduplicates by name, so reusing a fixed name (e.g. "`jit_codeblock`")
     /// across compilations makes the second `define_function` fail with
@@ -1844,7 +1845,7 @@ impl JitBackend {
 
     fn make_module(
         isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
-    ) -> Option<JITModule> {
+    ) -> Option<JitModule> {
         let isa_builder = isa_builder.ok()?;
         let mut flags = settings::builder();
         flags
@@ -1858,8 +1859,7 @@ impl JitBackend {
         // for execution speed.
         flags.set("opt_level", "speed").expect("valid flag");
         let isa = isa_builder.finish(settings::Flags::new(flags)).ok()?;
-        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        Some(JITModule::new(builder))
+        Some(memory::new_jit_module(isa))
     }
 
     /// Build a JIT backend configured for the host ISA.

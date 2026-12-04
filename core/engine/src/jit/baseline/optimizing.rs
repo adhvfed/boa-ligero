@@ -8,10 +8,10 @@ use std::{
     rc::Rc,
 };
 
+use crate::jit::memory::JitModule;
 use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
-use cranelift_jit::JITModule;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -828,7 +828,7 @@ enum Feedback {
 }
 
 pub(in crate::jit) struct Tier {
-    module: ManuallyDrop<JITModule>,
+    module: ManuallyDrop<JitModule>,
     functions: FxHashMap<Key, Option<Candidate>>,
     sites: FxHashMap<(u64, u32), Feedback>,
     /// The built-in function that a call site called when its optimized

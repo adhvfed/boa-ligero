@@ -235,7 +235,7 @@ cranelift-jit = { version = "0.130.2", optional = true }
 cranelift-module = { version = "0.130.2", optional = true }
 cranelift-native = { version = "0.130.2", optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
