@@ -16,7 +16,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::OrdinaryFunction,
-    object::ErasedObject,
+    object::{
+        ErasedObject, ObjectStorage, PropertyMap,
+        internal_methods::{InternalObjectMethods, ordinary_get_prototype_of},
+        shape::{Shape, SharedShape},
+    },
     vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot},
 };
 
@@ -29,8 +33,10 @@ use super::{
         self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
         Tier, Value as NativeValue,
     },
-    Call, Equality, Intrinsic, Operation, Selected, Step, binding_env_unpoisoned, captured_slot,
-    equal, global, length, read, read_indexed, truthy, type_of, write, write_indexed, write_slot,
+    BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
+    Step, binding_env_unpoisoned, captured_slot, equal, global, instance_of, length, read,
+    read_indexed, truthy, type_of, write, write_global, write_global_declarative, write_indexed,
+    write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -43,6 +49,7 @@ pub(in super::super) struct Dependencies {
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
+    instanceof_caches: Vec<Box<InstanceOfCache>>,
     callees: Vec<Rc<Artifact>>,
 }
 
@@ -200,10 +207,12 @@ struct Signatures {
     length: SigRef,
     write: SigRef,
     write_slot: SigRef,
+    write_global: SigRef,
     env_check: SigRef,
     global: SigRef,
     captured: SigRef,
     type_of: SigRef,
+    instance_of: SigRef,
     read_indexed: SigRef,
     write_indexed: SigRef,
     truth: SigRef,
@@ -230,10 +239,12 @@ impl Signatures {
             length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 5], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
+            write_global: signature(&[WORD; 4], Some(types::I8)),
             env_check: signature(&[WORD; 2], Some(types::I8)),
             global: signature(&[WORD; 5], Some(WORD)),
             captured: signature(&[WORD; 3], Some(WORD)),
             type_of: signature(&[WORD; 3], Some(WORD)),
+            instance_of: signature(&[WORD; 3], Some(types::I8)),
             read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
@@ -682,6 +693,44 @@ impl Emitter<'_, '_> {
                 let value = self.load_global(frame.function, frame.inputs[1], binding, cache, miss);
                 reg(dst).set(self.builder, value);
             }
+            S::StoreGlobal(src, binding, cache) => {
+                let value = reg(src).get(self.builder);
+                self.store_global(
+                    frame.function,
+                    frame.inputs[1],
+                    binding,
+                    cache,
+                    true,
+                    value,
+                    miss,
+                );
+            }
+            S::CaptureGlobalLocator(dst, binding, cache) => {
+                if let Some(dst) = dst {
+                    let value =
+                        self.load_global(frame.function, frame.inputs[1], binding, cache, miss);
+                    reg(dst).set(self.builder, value);
+                } else {
+                    self.guard_binding_env(frame.function, frame.inputs[1], miss);
+                }
+            }
+            S::StoreCapturedGlobal(src, binding) => {
+                let value = reg(src).get(self.builder);
+                let (binding_index, cache) = match binding {
+                    BindingRef::Global { ic_index } => (0, Some(ic_index as usize)),
+                    BindingRef::Declarative { binding_index } => (binding_index as usize, None),
+                };
+                self.store_global(
+                    frame.function,
+                    frame.inputs[1],
+                    binding_index,
+                    cache,
+                    false,
+                    value,
+                    miss,
+                );
+            }
+            S::PopBinding => {}
             S::Captured(dst, binding) => {
                 let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
                 reg(dst).set(self.builder, value);
@@ -701,6 +750,12 @@ impl Emitter<'_, '_> {
                     &[value.bits, value.owner, names],
                 );
                 let value = self.root_value(owner);
+                reg(dst).set(self.builder, value);
+            }
+            S::InstanceOf(dst, left, right) => {
+                let left = reg(left).get(self.builder);
+                let right = reg(right).get(self.builder);
+                let value = self.emit_instance_of(left, right, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Remainder(dst, left, right) => {
@@ -1065,10 +1120,10 @@ impl Emitter<'_, '_> {
             self.check(wrong_vtable, miss);
         } else {
             let [fn_vtable, ctor_vtable] = OrdinaryFunction::jit_vtables();
-            let is_fn = self
-                .builder
-                .ins()
-                .icmp_imm(IntCC::Equal, vtable, fn_vtable as usize as i64);
+            let is_fn =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, vtable, fn_vtable as usize as i64);
             let is_ctor =
                 self.builder
                     .ins()
@@ -1370,11 +1425,10 @@ impl Emitter<'_, '_> {
                 // Shapes fix the location of the method, while this guard
                 // verifies its value. A replacement can keep both shapes.
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                let changed = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    bits,
-                    entry.value_bits() as i64,
-                );
+                let changed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, bits, entry.value_bits() as i64);
                 let replaced = self.builder.create_block();
                 self.check(changed, replaced);
                 let selector = self.word(index + 1);
@@ -1560,6 +1614,320 @@ impl Emitter<'_, '_> {
         } else {
             self.load_global_slow(function, callee, binding, cache, miss)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_global(
+        &mut self,
+        function: &Rc<Function>,
+        callee: Pair,
+        binding: usize,
+        cache: Option<usize>,
+        check_env: bool,
+        src: Pair,
+        miss: Block,
+    ) {
+        if check_env {
+            self.guard_binding_env(function, callee, miss);
+        }
+        if let Some(cache) = cache {
+            if let Some(access) = function.global_writable_slot(cache) {
+                let fallback = self.builder.create_block();
+                let done = self.builder.create_block();
+                let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
+                self.dependencies.global_slots.push(access.field);
+                let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
+                let replace = self.builder.create_block();
+                self.builder.ins().brif(changed, replace, &[], done, &[]);
+                self.builder.switch_to_block(replace);
+                let combined = self.builder.ins().bor(src.bits, previous);
+                let may_own = is_owning(self.builder, combined);
+                let owned = self.builder.create_block();
+                let primitive = self.builder.create_block();
+                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
+                self.builder.switch_to_block(primitive);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(owned);
+                self.invoke(
+                    self.signatures.write_slot,
+                    write_slot as *const () as usize,
+                    &[slot, src.bits, src.owner],
+                );
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(fallback);
+                let func_ptr = self.word(Rc::as_ptr(function) as usize);
+                let index = self.word(cache);
+                let wrote = self.helper(
+                    self.signatures.write_global,
+                    write_global as *const () as usize,
+                    &[func_ptr, index, src.bits, src.owner],
+                );
+                self.require_nonzero(wrote, miss);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(done);
+                return;
+            }
+            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let index = self.word(cache);
+            let wrote = self.helper(
+                self.signatures.write_global,
+                write_global as *const () as usize,
+                &[func_ptr, index, src.bits, src.owner],
+            );
+            self.require_nonzero(wrote, miss);
+        } else {
+            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let index = self.word(binding);
+            let wrote = self.helper(
+                self.signatures.write_global,
+                write_global_declarative as *const () as usize,
+                &[func_ptr, index, src.bits, src.owner],
+            );
+            self.require_nonzero(wrote, miss);
+        }
+    }
+
+    fn emit_instance_of(&mut self, lhs: Pair, rhs: Pair, miss: Block) -> Pair {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+
+        let cache = Box::new(InstanceOfCache::default());
+        let cache_ptr = std::ptr::from_ref(&*cache) as usize;
+        let slot_ptr = cache.slot_ptr() as usize;
+        self.dependencies.instanceof_caches.push(cache);
+
+        let fallback = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I8);
+
+        let slot_addr = self.word(slot_ptr);
+        let cached_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, shape) as i32,
+        );
+        let uncached = self.builder.ins().icmp_imm(IntCC::Equal, cached_shape, 0);
+        self.check(uncached, fallback);
+
+        let rhs_kind = self.kind(rhs.bits);
+        let rhs_not_obj = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            rhs_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(rhs_not_obj, fallback);
+        let rhs_obj = self
+            .builder
+            .ins()
+            .band_imm(rhs.bits, JsValue::JIT_POINTER_MASK as i64);
+        let rhs_borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            rhs_obj,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let rhs_borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            rhs_borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(rhs_borrowed, fallback);
+        let rhs_vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            rhs_obj,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let cached_vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, vtable) as i32,
+        );
+        let wrong_vtable = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, rhs_vtable, cached_vtable);
+        self.check(wrong_vtable, fallback);
+        let rhs_shape_tag =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), rhs_obj, SHAPE_OFFSET);
+        let rhs_not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, rhs_shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(rhs_not_shared, fallback);
+        let rhs_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            rhs_obj,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let wrong_shape = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, rhs_shape, cached_shape);
+        self.check(wrong_shape, fallback);
+
+        let lhs_kind = self.kind(lhs.bits);
+        let lhs_is_obj = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            lhs_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        let check_proto = self.builder.create_block();
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder
+            .ins()
+            .brif(lhs_is_obj, check_proto, &[], done, &[zero.into()]);
+        self.builder.switch_to_block(check_proto);
+
+        let proto_index = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, proto_index) as i32,
+        );
+        let proto_index = self.builder.ins().uextend(WORD, proto_index);
+        let rhs_len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            rhs_obj,
+            STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
+        );
+        let out_of_bounds =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, proto_index, rhs_len);
+        self.check(out_of_bounds, fallback);
+        let rhs_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            rhs_obj,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let proto_offset = self
+            .builder
+            .ins()
+            .imul_imm(proto_index, size_of::<JsValue>() as i64);
+        let proto_addr = self.builder.ins().iadd(rhs_data, proto_offset);
+        let proto_bits = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), proto_addr, 0);
+        let proto_kind = self.kind(proto_bits);
+        let proto_not_obj = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            proto_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(proto_not_obj, fallback);
+        let expected_proto = self
+            .builder
+            .ins()
+            .band_imm(proto_bits, JsValue::JIT_POINTER_MASK as i64);
+
+        let lhs_obj = self
+            .builder
+            .ins()
+            .band_imm(lhs.bits, JsValue::JIT_POINTER_MASK as i64);
+        let loop_head = self.builder.create_block();
+        self.builder.append_block_param(loop_head, WORD);
+        self.builder.ins().jump(loop_head, &[lhs_obj.into()]);
+
+        self.builder.switch_to_block(loop_head);
+        let cursor = self.builder.block_params(loop_head)[0];
+        let cursor_borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cursor,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let cursor_borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            cursor_borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(cursor_borrowed, fallback);
+        let cursor_vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cursor,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let get_proto = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cursor_vtable,
+            offset_of!(InternalObjectMethods, __get_prototype_of__) as i32,
+        );
+        let non_ordinary_proto = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            get_proto,
+            ordinary_get_prototype_of as *const () as usize as i64,
+        );
+        self.check(non_ordinary_proto, fallback);
+        let cursor_shape_tag =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), cursor, SHAPE_OFFSET);
+        let cursor_not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, cursor_shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(cursor_not_shared, fallback);
+        let cursor_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cursor,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let parent = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cursor_shape,
+            SharedShape::JIT_PROTOTYPE_OFFSET as i32,
+        );
+        let matched = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, parent, expected_proto);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        let not_matched = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(matched, done, &[one.into()], not_matched, &[]);
+        self.builder.switch_to_block(not_matched);
+        let is_null = self.builder.ins().icmp_imm(IntCC::Equal, parent, 0);
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder
+            .ins()
+            .brif(is_null, done, &[zero.into()], loop_head, &[parent.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let cache_word = self.word(cache_ptr);
+        let status = self.helper(
+            self.signatures.instance_of,
+            instance_of as *const () as usize,
+            &[cache_word, lhs.owner, rhs.owner],
+        );
+        let deopt = self.builder.ins().icmp_imm(IntCC::Equal, status, 2);
+        let ok = self.builder.create_block();
+        self.builder.ins().brif(deopt, miss, &[], ok, &[]);
+        self.builder.switch_to_block(ok);
+        self.builder.ins().jump(done, &[status.into()]);
+
+        self.builder.switch_to_block(done);
+        let result = self.builder.block_params(done)[0];
+        self.boolean(result)
     }
 
     fn load_length(

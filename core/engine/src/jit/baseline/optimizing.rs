@@ -18,10 +18,10 @@ use crate::{
     builtins::function::{OrdinaryFunction, prepare_function_call},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
-    object::internal_methods::InternalMethodCallContext,
+    object::{internal_methods::InternalMethodCallContext, shape::slot::SlotAttributes},
     realm::Realm,
     vm::{
-        ActiveRunnable, CodeBlock, NativeNamedSlot,
+        ActiveRunnable, BindingReference, CodeBlock, NativeNamedSlot,
         opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
     },
 };
@@ -319,6 +319,29 @@ impl Function {
         })
     }
 
+    fn global_writable_slot(&self, cache: usize) -> Option<GlobalSlot> {
+        let object = self.realm.global_object();
+        if !object.uses_ordinary_named_writes() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let object = object.try_borrow().ok()?;
+        let key = self.code().ic[cache].name.clone().into();
+        let slot = object.shape().lookup(&key)?;
+        if slot
+            .attributes
+            .intersects(SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET)
+            || !slot.attributes.contains(SlotAttributes::WRITABLE)
+        {
+            return None;
+        }
+        object.properties().storage.get(slot.index as usize)?;
+        Some(GlobalSlot {
+            object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+            field: NativeNamedSlot::new(object.shape(), slot.index),
+        })
+    }
+
     fn same_origin(&self, realm: &Realm, runnable: Option<&ActiveRunnable>) -> bool {
         self.realm == *realm
             && match (self.runnable.as_ref(), runnable) {
@@ -375,6 +398,7 @@ struct Snapshot {
     inputs: Vec<JsValue>,
     registers: Vec<JsValue>,
     operands: Vec<JsValue>,
+    bindings: ArrayVec<BindingReference, { graph::MAX_BINDINGS }>,
     accumulator: JsValue,
     loop_iterations: u64,
     pc: u32,
@@ -417,12 +441,31 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     activation.exit_frames.push(snapshot);
 }
 
+fn binding_references(
+    function: &Function,
+    pc: u32,
+) -> ArrayVec<BindingReference, { graph::MAX_BINDINGS }> {
+    let code = function.code();
+    function
+        .plan
+        .bindings_at(pc)
+        .iter()
+        .map(|binding| match *binding {
+            graph::BindingRef::Global { ic_index } => BindingReference::Global { ic_index },
+            graph::BindingRef::Declarative { binding_index } => {
+                BindingReference::Locator(code.bindings[binding_index as usize].clone())
+            }
+        })
+        .collect()
+}
+
 impl Snapshot {
     unsafe fn capture(frame: &SavedFrame) -> Self {
         // SAFETY: the emitter initialized these spill ranges and all raw
         // owners refer to slots in the still-live activation.
         unsafe {
             let function = &*frame.function;
+            let pc = frame.pc as u32;
             let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 2);
             let registers = function.code().register_count as usize;
             let end = registers + frame.operands;
@@ -433,13 +476,14 @@ impl Snapshot {
                 inputs: owned(inputs),
                 registers: (0..registers).map(|index| frame.register(index)).collect(),
                 operands: owned(operands),
+                bindings: binding_references(function, pc),
                 accumulator: (*frame.state.add(end)).assume_init().clone_value(),
                 loop_iterations: if function.plan.has_loop_count {
                     frame.loop_iterations.assume_init()
                 } else {
                     0
                 },
-                pc: frame.pc as u32,
+                pc,
             }
         }
     }
@@ -458,8 +502,13 @@ impl Snapshot {
     }
 
     fn restore_state(self, ctx: &mut Context) {
-        ctx.vm.frame_mut().pc = self.pc;
-        ctx.vm.frame_mut().loop_iteration_count = self.loop_iterations;
+        let frame = ctx.vm.frame_mut();
+        frame.pc = self.pc;
+        frame.loop_iteration_count = self.loop_iterations;
+        frame.binding_stack.clear();
+        for binding in self.bindings {
+            frame.binding_stack.push(binding);
+        }
         for (index, value) in self.registers.into_iter().enumerate() {
             ctx.vm.set_register(index, value);
         }
@@ -522,10 +571,15 @@ impl SavedFrame {
         // operand and accumulator slots. A call cannot observe caller locals.
         unsafe {
             let function = &*self.function;
+            let pc = self.pc as u32;
             let frame = ctx.vm.frame_mut();
-            frame.pc = self.pc as u32;
+            frame.pc = pc;
             if function.plan.has_loop_count {
                 frame.loop_iteration_count = self.loop_iterations.assume_init();
+            }
+            frame.binding_stack.clear();
+            for binding in binding_references(function, pc) {
+                frame.binding_stack.push(binding);
             }
             let registers = function.code().register_count as usize;
             let end = registers + self.operands;
@@ -688,6 +742,8 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         }
         let value = ctx.vm.stack.pop();
         if boundary.retain_frame {
+            let frame = ctx.vm.frames.last_mut().expect("materialized caller");
+            frame.binding_stack.clear();
             let frame = ctx.vm.frames.last().expect("materialized caller");
             ctx.vm.stack.truncate_to_operands(frame);
         } else {

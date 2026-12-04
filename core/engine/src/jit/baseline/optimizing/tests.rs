@@ -1418,3 +1418,205 @@ fn deopt_and_boundary_preserve_live_callee_closure_identity() {
     let stats = differential(SOURCE, "720|42|alpha:12|beta:28");
     assert!(stats.entries >= 60 && stats.exits >= 2, "{stats:?}");
 }
+
+#[test]
+fn instance_of_fast_path_handles_ordinary_builtin_deep_chain_and_polymorphic_ctors() {
+    const SOURCE: &str = r#"
+        function Base() {}
+        function Mid() {}
+        Mid.prototype = Object.create(Base.prototype);
+        function Leaf() {}
+        Leaf.prototype = Object.create(Mid.prototype);
+        function Other() {}
+
+        function checkPair(x) { return x instanceof Base; }
+        function checkVec(x) { return x instanceof Array; }
+        function checkPoly(x, ctor) { return x instanceof ctor; }
+
+        const b = new Base();
+        const l = new Leaf();
+        const o = new Other();
+        const a = [1, 2, 3];
+
+        let hits = 0;
+        for (let i = 0; i < 60; ++i) {
+            if (checkPair(b)) ++hits;
+            if (checkPair(l)) ++hits;
+            if (checkPair(o)) hits += 1000;
+            if (checkPair(42)) hits += 1000;
+            if (checkPair(null)) hits += 1000;
+            if (checkVec(a)) ++hits;
+            if (checkVec(o)) hits += 1000;
+            if (checkVec('abc')) hits += 1000;
+            if (checkPoly(i % 2 === 0 ? l : a, i % 2 === 0 ? Base : Array)) ++hits;
+        }
+        Base.prototype = {};
+        const afterMut = checkPair(b) ? 1 : 0;
+        const afterNew = checkPair(new Base()) ? 1 : 0;
+        [hits, afterMut, afterNew].join('|');
+    "#;
+    let stats = differential(SOURCE, "240|0|1");
+    assert!(stats.entries >= 100 && stats.exits == 0, "{stats:?}");
+}
+
+#[test]
+fn instance_of_edge_cases_deopt_and_preserve_spec_ordering() {
+    const SOURCE: &str = r#"
+        function Ctor() {}
+        function check(lhs, rhs) {
+            return lhs instanceof rhs;
+        }
+        function testCtor(lhs, rhs) {
+            try {
+                return String(check(lhs, rhs));
+            } catch (e) {
+                return e.name;
+            }
+        }
+        const inst = new Ctor();
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            if (testCtor(inst, Ctor) === 'true') ++warm;
+        }
+
+        // Non-object LHS with non-object C.prototype must return false (not TypeError),
+        // whereas object LHS must throw TypeError.
+        function BadProto() {}
+        BadProto.prototype = 123;
+        const primBad = testCtor(1, BadProto);
+        const objBad = testCtor({}, BadProto);
+
+        // Custom Symbol.hasInstance intercepts even primitive LHS.
+        const Custom = {
+            [Symbol.hasInstance](x) { return x === 7; }
+        };
+        const customTrue = testCtor(7, Custom);
+        const customFalse = testCtor(8, Custom);
+
+        // Bound constructor.
+        const Bound = Ctor.bind(null);
+        const boundHit = testCtor(inst, Bound);
+        const boundMiss = testCtor({}, Bound);
+
+        // Proxy prototype chain.
+        let proxyCalls = 0;
+        const proxyProto = new Proxy(Object.create(Ctor.prototype), {
+            getPrototypeOf(t) { ++proxyCalls; return Reflect.getPrototypeOf(t); }
+        });
+        const fromProxy = Object.create(proxyProto);
+        const proxyHit = testCtor(fromProxy, Ctor);
+
+        // Non-callable RHS throws TypeError.
+        const nonCallable = testCtor({}, 123);
+
+        [warm, primBad, objBad, customTrue, customFalse, boundHit, boundMiss, proxyHit, proxyCalls, nonCallable].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "40|false|TypeError|true|false|true|false|true|1|TypeError",
+    );
+    assert!(stats.entries >= 35 && stats.exits >= 5, "{stats:?}");
+}
+
+#[test]
+fn global_writes_fast_path_handles_direct_compound_and_declarative_bindings() {
+    const SOURCE: &str = r#"
+        var counter = 0;
+        var lastObj = null;
+        let decl = 10;
+
+        function bump(n, obj) {
+            counter = counter + n;
+            ++counter;
+            lastObj = obj;
+            decl += n;
+            return counter + decl;
+        }
+        function helper(x) { return x * 2; }
+        function assignFromCall(x) {
+            counter = helper(x);
+            return counter;
+        }
+
+        let acc = 0;
+        const box = { v: 1 };
+        for (let i = 0; i < 60; ++i) {
+            acc += bump(2, box);
+        }
+        const afterCall = assignFromCall(21);
+        [counter, decl, lastObj === box ? 1 : 0, acc, afterCall].join('|');
+    "#;
+    let stats = differential(SOURCE, "42|130|1|9750|42");
+    assert!(stats.entries >= 40 && stats.exits == 0, "{stats:?}");
+}
+
+#[test]
+fn global_writes_edge_cases_deopt_and_restore_binding_stack() {
+    const SOURCE: &str = r#"
+        globalThis.mutableG = 1;
+        var accessorLog = 0;
+
+        function writeStrict(v) {
+            'use strict';
+            mutableG = v;
+            return mutableG;
+        }
+        function callWriteStrict(v) {
+            try { return String(writeStrict(v)); } catch (e) { return e.name; }
+        }
+        function bumpWithRhs(fn, v) {
+            mutableG = fn(v);
+            return mutableG;
+        }
+        function id(x) { return x + 1; }
+
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            warm += Number(callWriteStrict(i));
+            warm += bumpWithRhs(id, i);
+        }
+
+        // Deopt during RHS evaluation after GetLocatorGlobal must restore binding_stack
+        // so SetNameByLocator still writes the captured binding.
+        const afterDeopt = bumpWithRhs(function(x) {
+            if (x > 10) return x * 10;
+            return x;
+        }, 12);
+
+        // Non-writable global in strict mode throws TypeError.
+        Object.defineProperty(globalThis, 'mutableG', { writable: false, configurable: true });
+        const nonWritableErr = callWriteStrict(99);
+
+        // Accessor global invokes setter.
+        Object.defineProperty(globalThis, 'mutableG', {
+            get() { return accessorLog; },
+            set(v) { accessorLog = v * 3; },
+            configurable: true
+        });
+        const accessorRes = callWriteStrict(7);
+
+        // Deleted global in strict mode throws ReferenceError.
+        delete globalThis.mutableG;
+        const deletedErr = callWriteStrict(5);
+
+        // Enclosing direct eval poisons the environment chain after warmup:
+        // writeShadow must write the newly shadowed local binding,
+        // leaving globalThis.shadowG at its pre-eval value (39).
+        globalThis.shadowG = 1;
+        function testEvalPoison() {
+            function writeShadow(v) {
+                shadowG = v;
+                return shadowG;
+            }
+            for (let i = 0; i < 40; ++i) writeShadow(i);
+            eval('var shadowG = 100');
+            const localVal = writeShadow(55);
+            return localVal + ':' + globalThis.shadowG;
+        }
+        const evalPoisonRes = testEvalPoison();
+
+        [warm, afterDeopt, nonWritableErr, accessorRes, accessorLog, deletedErr, evalPoisonRes].join('|');
+    "#;
+    let stats = differential(SOURCE, "1600|120|TypeError|21|21|ReferenceError|55:39");
+    assert!(stats.entries >= 68 && stats.exits >= 4, "{stats:?}");
+}
