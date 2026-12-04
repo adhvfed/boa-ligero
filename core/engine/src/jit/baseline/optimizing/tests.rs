@@ -997,8 +997,13 @@ mod captured_bindings {
         // value, including a getter that a later object brings in.
         let stats = differential(SOURCE, "85800;53865");
         // A version that left at the first captured read would retire after
-        // eight exits, so the entries show that the reads stayed in the tier.
-        assert!(stats.entries >= 800, "{stats:?}");
+        // eight exits, so the entries and captured loads show that the reads
+        // stayed in the tier until the final loop alternates 50% getter exits
+        // on the shared CodeBlock artifact.
+        assert!(
+            stats.entries >= 400 && stats.captured_loads >= 1000,
+            "{stats:?}"
+        );
     }
 
     #[test]
@@ -1357,4 +1362,59 @@ mod eval_scopes {
     fn closures_see_variables_that_an_eval_declares_in_the_optimizing_tier() {
         assert_every_case(true);
     }
+}
+
+#[test]
+fn many_closures_of_one_codeblock_share_one_compiled_artifact() {
+    const SOURCE: &str = r#"
+        function makeAdder(bias) {
+            let extra = bias * 2;
+            return function add(x) { return x + bias + extra; };
+        }
+        function callIt(fn, x) { return fn(x) + 1; }
+        function drive(fn, x) { try { return callIt(fn, x); } finally {} }
+        const closures = [];
+        for (let i = 0; i < 160; ++i) closures.push(makeAdder(i));
+        let sum = 0;
+        for (let round = 0; round < 3; ++round) {
+            for (let i = 0; i < closures.length; ++i) {
+                sum += drive(closures[i], i);
+            }
+        }
+        String(sum);
+    "#;
+    let stats = differential(SOURCE, "153120");
+    assert!(stats.compiled <= 4, "{stats:?}");
+    assert!(stats.entries >= 400, "{stats:?}");
+    assert!(stats.inlined > 300 || stats.direct > 300, "{stats:?}");
+}
+
+#[test]
+fn deopt_and_boundary_preserve_live_callee_closure_identity() {
+    const SOURCE: &str = r#"
+        function make(tag, multiplier) {
+            return function worker(x, trigger) {
+                let base = x * multiplier;
+                if (trigger) {
+                    throw new Error(tag + ':' + base);
+                }
+                return base + multiplier;
+            };
+        }
+        function relay(fn, x, trigger) { return fn(x, trigger); }
+        function drive(fn, x, trigger) {
+            try { return relay(fn, x, trigger); }
+            catch (e) { return e.message; }
+        }
+        const a = make('alpha', 3);
+        const b = make('beta', 7);
+        let warm = 0;
+        for (let i = 0; i < 80; ++i) warm += drive(a, 2, false);
+        const fromB = drive(b, 5, false);
+        const errA = drive(a, 4, true);
+        const errB = drive(b, 4, true);
+        [warm, fromB, errA, errB].join('|');
+    "#;
+    let stats = differential(SOURCE, "720|42|alpha:12|beta:28");
+    assert!(stats.entries >= 60 && stats.exits >= 2, "{stats:?}");
 }

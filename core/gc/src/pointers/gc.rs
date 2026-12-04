@@ -216,6 +216,13 @@ impl<T: Trace + ?Sized> Gc<T> {
         ptr
     }
 
+    /// Returns the raw pointer to the underlying [`GcBox`].
+    #[inline]
+    #[must_use]
+    pub const fn as_raw(this: &Self) -> NonNull<GcBox<T>> {
+        this.inner_ptr
+    }
+
     /// Returns `true` if the two `Gc`s point to the same allocation.
     #[must_use]
     pub fn ptr_eq<U: Trace + ?Sized>(this: &Self, other: &Gc<U>) -> bool {

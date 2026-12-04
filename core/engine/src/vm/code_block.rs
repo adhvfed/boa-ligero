@@ -15,7 +15,7 @@ use crate::{
 use arrayvec::ArrayVec;
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
 use itertools::Itertools;
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -380,6 +380,13 @@ pub struct CodeBlock {
     /// The code of a lazy function, once compiled.
     pub(crate) lazy_compiled: OnceCell<Gc<CodeBlock>>,
 
+    /// The lazy shell that compiled into this code block, if any.
+    ///
+    /// Closures instantiated before the first call still hold the lazy shell
+    /// `Gc<CodeBlock>`, so the optimizing JIT can match them without forcing
+    /// an exit.
+    pub(crate) lazy_source: OnceCell<WeakGc<CodeBlock>>,
+
     pub(crate) global_lexs: Box<[u32]>,
     pub(crate) global_fns: Box<[GlobalFunctionBinding]>,
     pub(crate) global_vars: Box<[u32]>,
@@ -447,6 +454,7 @@ impl CodeBlock {
             ),
             lazy_function: RefCell::new(None),
             lazy_compiled: OnceCell::new(),
+            lazy_source: OnceCell::new(),
             global_lexs: Box::default(),
             global_fns: Box::default(),
             global_vars: Box::default(),
@@ -1949,6 +1957,7 @@ pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> G
     if code.lazy_compiled.set(compiled.clone()).is_err() {
         unreachable!("a lazy function is compiled once");
     }
+    drop(compiled.lazy_source.set(WeakGc::new(&code)));
     compiled
 }
 
@@ -1966,6 +1975,7 @@ pub(crate) fn create_function_object(
     prototype: JsObject,
     context: &mut Context,
 ) -> JsObject {
+    let code = code.lazy_compiled.get().cloned().unwrap_or(code);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 
@@ -2034,6 +2044,7 @@ pub(crate) fn create_function_object(
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
 pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+    let code = code.lazy_compiled.get().cloned().unwrap_or(code);
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
 

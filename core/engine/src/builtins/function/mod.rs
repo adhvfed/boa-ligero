@@ -281,10 +281,53 @@ impl OrdinaryFunction {
         self.code.compiled_if_ready().unwrap_or(&self.code)
     }
 
+    /// Returns the static vtable address for an ordinary function with or without a `prototype` property.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn jit_vtable(has_prototype_property: bool) -> *const InternalObjectMethods {
+        if has_prototype_property {
+            &raw const CONSTRUCTOR_METHODS
+        } else {
+            &raw const FUNCTION_METHODS
+        }
+    }
+
+    /// Returns both static vtable addresses used by [`OrdinaryFunction`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn jit_vtables() -> [*const InternalObjectMethods; 2] {
+        [&raw const FUNCTION_METHODS, &raw const CONSTRUCTOR_METHODS]
+    }
+
     /// Returns the compiled code of the function, or `None` before the first
     /// call of a function compiled lazily.
     pub(crate) fn compiled_codeblock(&self) -> Option<&CodeBlock> {
         self.code.compiled_if_ready()
+    }
+
+    /// Returns the compiled `Gc<CodeBlock>` of the function, or `None` before the
+    /// first call of a function compiled lazily.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn compiled_code_gc(&self) -> Option<Gc<CodeBlock>> {
+        if !self.code.is_lazy() {
+            Some(self.code.clone())
+        } else {
+            self.code.lazy_compiled.get().cloned()
+        }
     }
 
     /// Returns the compiled code of a function object, compiling it first if

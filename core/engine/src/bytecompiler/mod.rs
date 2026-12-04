@@ -3449,6 +3449,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_vars: self.global_vars.into_boxed_slice(),
             lazy_function: RefCell::new(None),
             lazy_compiled: std::cell::OnceCell::new(),
+            lazy_source: std::cell::OnceCell::new(),
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "jit")]
             jit_tiering: Cell::new(crate::vm::JitTieringCache::default()),
