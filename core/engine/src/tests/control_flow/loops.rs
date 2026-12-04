@@ -847,3 +847,44 @@ fn for_in_continue_label() {
         js_str!("00"),
     )]);
 }
+
+/// In strict code, a `for`-`in` or `for`-`of` loop that assigns to a name that does not exist
+/// throws, as an assignment does. In sloppy code, it creates a property of the global object.
+#[test]
+fn for_in_of_assigns_to_an_undeclared_name_like_an_assignment() {
+    run_test_actions([
+        TestAction::assert_native_error(
+            "(function () { 'use strict'; for (undeclaredOf of [1]) {} })()",
+            JsNativeErrorKind::Reference,
+            "cannot assign to uninitialized global property `undeclaredOf`",
+        ),
+        TestAction::assert_native_error(
+            "(function () { 'use strict'; for (undeclaredIn in { a: 1 }) {} })()",
+            JsNativeErrorKind::Reference,
+            "cannot assign to uninitialized global property `undeclaredIn`",
+        ),
+        TestAction::assert_eq(
+            "typeof undeclaredOf + typeof undeclaredIn",
+            js_str!("undefinedundefined"),
+        ),
+        TestAction::assert_native_error(
+            "(function () { 'use strict'; const c = 0; for (c of [1]) {} })()",
+            JsNativeErrorKind::Type,
+            "cannot mutate an immutable binding 'c'",
+        ),
+        TestAction::assert_eq(
+            indoc! {r#"
+                (function () {
+                    for (sloppyOf of [1, 2]) {}
+                    for (sloppyIn in { k: 1 }) {}
+                    var local;
+                    for (local of [3]) {}
+                    var target = { inWith: 0 };
+                    with (target) { for (inWith of [4]) {} }
+                    return [sloppyOf, sloppyIn, local, target.inWith].join();
+                })()
+            "#},
+            js_str!("2,k,3,4"),
+        ),
+    ]);
+}
