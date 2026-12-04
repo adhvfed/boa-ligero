@@ -887,6 +887,38 @@ impl JsError {
             .unwrap_or_default()
     }
 
+    /// Give an error that has only the position where it was made the backtrace that `take`
+    /// returns for that position. Such an error is a native error, or an `Error` object that
+    /// one became. Other errors keep what they have.
+    pub(crate) fn complete_backtrace(&mut self, take: impl FnOnce(&ShadowEntry) -> Backtrace) {
+        let backtrace = match &mut self.inner {
+            Repr::Native(err) => {
+                let ErrorStack::Position(position) = &err.stack.0 else {
+                    return;
+                };
+                let backtrace = take(position);
+                err.stack = IgnoreEq(ErrorStack::Backtrace(backtrace.clone()));
+                backtrace
+            }
+            Repr::Opaque(value) => {
+                let Some(object) = value.as_object() else {
+                    return;
+                };
+                let Some(mut error) = object.downcast_mut::<Error>() else {
+                    return;
+                };
+                let ErrorStack::Position(position) = &error.stack.0 else {
+                    return;
+                };
+                let backtrace = take(position);
+                error.stack = IgnoreEq(ErrorStack::Backtrace(backtrace.clone()));
+                backtrace
+            }
+            Repr::Engine(_) => return,
+        };
+        self.backtrace.get_or_insert(backtrace);
+    }
+
     /// Is the [`JsError`] catchable in JavaScript.
     #[inline]
     pub(crate) const fn is_catchable(&self) -> bool {

@@ -377,11 +377,12 @@ fn uncaught(script: &str) -> String {
 
 #[test]
 fn errors_through_native_functions_keep_their_backtraces() {
-    // The text shows the innermost JavaScript position.
+    // The text shows the innermost JavaScript position, and the backtrace has a frame for
+    // each native function that runs, also for the one that threw.
     let cases = [
         (
             "function f() { return Object.keys(null); }\nf();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:34)\n    at f (unknown at :1:34)\n    at <main> (unknown at :2:2)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:34)\n    at keys (native)\n    at f (unknown at :1:34)\n    at <main> (unknown at :2:2)",
         ),
         (
             "[1, 2].map(function g(x) {\n  throw new RangeError(\"in map \" + x);\n});",
@@ -389,31 +390,31 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "Object.keys.call(undefined, null);",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:17)\n    at <main> (unknown at :1:17)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:17)\n    at keys (native)\n    at call (native)\n    at <main> (unknown at :1:17)",
         ),
         (
             "Object.keys.apply(undefined, [null]);",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:18)\n    at <main> (unknown at :1:18)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:18)\n    at keys (native)\n    at apply (native)\n    at <main> (unknown at :1:18)",
         ),
         (
             "var o = { m: Object.keys };\nfunction f() {\n  return [0].map(() => o.m(null));\n}\nf();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :3:27)\n    at <main> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :3:27)\n    at keys (native)\n    at <main> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
         ),
         (
             "Reflect.apply(Object.keys, undefined, [null]);",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:14)\n    at <main> (unknown at :1:14)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:14)\n    at keys (native)\n    at apply (native)\n    at <main> (unknown at :1:14)",
         ),
         (
             "Object.defineProperty(globalThis, 'g', { get: Object.keys });\ng;",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :?:?)\n    at <main> (unknown at :?:?)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :?:?)\n    at keys (native)\n    at <main> (unknown at :?:?)",
         ),
         (
             "new Proxy(Object.keys, {})(null);",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:27)\n    at <main> (unknown at :1:27)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:27)\n    at keys (native)\n    at <main> (unknown at :1:27)",
         ),
         (
             "Object.keys.bind(null, null)();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:29)\n    at <main> (unknown at :1:29)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:29)\n    at keys (native)\n    at <main> (unknown at :1:29)",
         ),
         (
             "JSON.parse('[1]', function r(k, v) { if (k === '0') null.x; return v; });",

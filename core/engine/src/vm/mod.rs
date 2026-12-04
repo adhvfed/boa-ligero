@@ -2066,6 +2066,32 @@ impl Context {
         Ok(())
     }
 
+    /// Prepare an error that the running native function returns, before the function leaves
+    /// the shadow stack: the error gets the current realm, and the backtrace of
+    /// [`Context::native_function_backtrace`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn native_function_threw(&self, err: JsError) -> JsError {
+        let mut err = err.inject_realm(self.realm().clone());
+        self.native_function_backtrace(&mut err);
+        err
+    }
+
+    /// Give an error that the running native function made itself the backtrace of the stack
+    /// as it is now, before the function leaves the shadow stack, so that the backtrace names
+    /// the function. Other errors keep their backtrace.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn native_function_backtrace(&self, err: &mut JsError) {
+        err.complete_backtrace(|position| {
+            self.vm.shadow_stack.take_in_native(
+                &self.vm.frames,
+                self.vm.runtime_limits.backtrace_limit(),
+                position,
+            )
+        });
+    }
+
     pub(crate) fn capture_error_backtrace(&self, err: &mut JsError) {
         if err.backtrace.is_none() {
             err.backtrace = Some(

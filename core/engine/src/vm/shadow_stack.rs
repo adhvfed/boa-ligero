@@ -332,6 +332,29 @@ impl ShadowStack {
         Backtrace { stack }
     }
 
+    /// The innermost `n` entries, while the native function that runs throws an error that
+    /// was made at `position`. The entry of the function shows that position, so that a
+    /// build with native backtraces points at the line in the function that made the error.
+    pub(crate) fn take_in_native(
+        &self,
+        frames: &[CallFrame],
+        n: usize,
+        position: &ShadowEntry,
+    ) -> Backtrace {
+        let mut stack = self.collect(frames, 0, n);
+        if let (
+            Some(ShadowEntry::Native { source_info, .. }),
+            ShadowEntry::Native {
+                source_info: made_at,
+                ..
+            },
+        ) = (stack.last_mut(), position)
+        {
+            *source_info = *made_at;
+        }
+        Backtrace { stack }
+    }
+
     /// The innermost `n` entries below the function that runs now.
     pub(crate) fn caller_position(&self, frames: &[CallFrame], n: usize) -> Backtrace {
         // NOTE: We push the function that is currently executing, so skip the last one.

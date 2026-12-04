@@ -210,6 +210,60 @@ fn an_error_in_a_module_shows_the_module() {
 }
 
 #[test]
+fn a_native_function_that_throws_has_its_own_frame() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            function f() {
+              return Object.keys(null);
+            }
+            f();
+        "#},
+    )]);
+    // The text shows the call in `f`, and the stack names the built-in above it.
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:21)"
+    );
+    assert_eq!(
+        frames(&error),
+        ["keys native", "f app.js:2:21", "<main> app.js:4:2"]
+    );
+}
+
+#[test]
+fn the_stack_property_names_the_native_function_that_threw() {
+    let context = &mut Context::default();
+    let stack = context
+        .eval(
+            Source::from_bytes(indoc! {r#"
+                function f() {
+                  try { Object.keys(null); } catch (e) { return e.stack; }
+                }
+                f();
+            "#})
+            .with_path(Path::new("app.js")),
+        )
+        .expect("the script runs");
+    assert_eq!(
+        stack,
+        JsValue::from(js_string!(
+            "    at keys (native)\n    at f (app.js:2:20)\n    at <main> (app.js:4:2)\n"
+        ))
+    );
+}
+
+#[test]
+fn a_native_function_that_a_native_function_calls_is_the_innermost_frame() {
+    // `Reflect.apply` calls `Object.keys` without bytecode between them.
+    let error = thrown(&[("app.js", "Reflect.apply(Object.keys, undefined, [null]);")]);
+    assert_eq!(
+        frames(&error),
+        ["keys native", "apply native", "<main> app.js:1:14"]
+    );
+}
+
+#[test]
 fn an_error_from_javascript_through_a_native_function_keeps_its_frames() {
     // The error of `cb` already has its frames when it leaves `map`.
     let error = thrown(&[(
@@ -252,4 +306,27 @@ fn the_frames_of_the_running_code_include_native_functions() {
         ))
         .expect("the script runs");
     assert_eq!(names, JsValue::from(js_string!("frames,g,map,f,<main>")));
+}
+
+#[test]
+fn a_native_function_in_a_callback_of_a_native_function_has_its_own_frame() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            function f() {
+              return [1].map((x) => JSON.parse("{"));
+            }
+            f();
+        "#},
+    )]);
+    assert_eq!(
+        frames(&error),
+        [
+            "parse native",
+            " app.js:2:35",
+            "map native",
+            "f app.js:2:17",
+            "<main> app.js:4:2"
+        ]
+    );
 }

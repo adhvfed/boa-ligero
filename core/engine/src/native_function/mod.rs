@@ -585,7 +585,7 @@ fn invoke_native(
     let result = callee
         .function
         .call(this, args, context)
-        .map_err(|err| err.inject_realm(context.realm().clone()));
+        .map_err(|err| context.native_function_threw(err));
 
     let mut caller_realm = context.vm.shadow_stack.pop_native();
     if switched {
@@ -664,6 +664,10 @@ fn native_function_construct(
                         .into())
                 }
             }
+        })
+        .map_err(|mut err| {
+            context.native_function_backtrace(&mut err);
+            err
         });
 
     let mut realm = context.vm.shadow_stack.pop_native();
