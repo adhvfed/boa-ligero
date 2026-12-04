@@ -843,29 +843,8 @@ impl InlineCache {
     )]
     #[cfg(not(feature = "trace"))]
     pub(crate) unsafe fn read_data_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
-        let shape = object.shape();
-        // SAFETY: No user code, native code, or GC allocation runs while the
-        // unguarded reference to `self.entries` is live, so nothing can borrow
-        // `self.entries` mutably.
-        let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
-        let Some((first, rest)) = entries.split_first() else {
-            if !self.megamorphic.get() {
-                return None;
-            }
-            // SAFETY: Forwarded from caller.
-            return unsafe { self.read_megamorphic_unguarded(object, shape) };
-        };
-        let entry = if first.shape.points_to(shape) {
-            first
-        } else {
-            Self::find_secondary_entry(rest, shape)?
-        };
-        let index = entry.slot.index as usize;
-        if let Some(prototype_shape) = &entry.prototype_shape {
-            // SAFETY: Forwarded from caller.
-            return unsafe { Self::read_inherited_slot_unguarded(shape, prototype_shape, index) };
-        }
-        Some(object.properties().storage[index].clone())
+        // SAFETY: Forwarded from caller.
+        unsafe { self.read_data_unguarded_inner::<false>(object) }
     }
 
     /// Like [`Self::read_data_unguarded`], and also serves data properties
@@ -882,12 +861,85 @@ impl InlineCache {
     #[cfg(not(feature = "trace"))]
     pub(crate) unsafe fn read_data_deep_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
         // SAFETY: Forwarded from caller.
-        if let Some(value) = unsafe { self.read_data_unguarded(object) } {
-            return Some(value);
+        unsafe { self.read_data_unguarded_inner::<true>(object) }
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "monomorphic fast path stays in the caller without spilling callee-saved registers"
+    )]
+    #[cfg(not(feature = "trace"))]
+    unsafe fn read_data_unguarded_inner<const DEEP: bool>(
+        &self,
+        object: &ErasedObject,
+    ) -> Option<JsValue> {
+        let shape = object.shape();
+        // SAFETY: No user code, native code, or GC allocation runs while the
+        // unguarded reference to `self.entries` is live, so nothing can borrow
+        // `self.entries` mutably.
+        let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
+        if let Some(first) = entries.first()
+            && first.shape.points_to(shape)
+        {
+            let index = first.slot.index as usize;
+            let value = if let Some(prototype_shape) = &first.prototype_shape {
+                // SAFETY: Forwarded from caller.
+                unsafe { Self::read_inherited_slot_unguarded(shape, prototype_shape, index) }
+            } else {
+                Some(object.properties().storage[index].clone())
+            };
+            if value.is_some() {
+                return value;
+            }
+            if DEEP && self.has_chain.get() {
+                // SAFETY: Forwarded from caller.
+                return unsafe { self.read_chain_data_unguarded(shape) };
+            }
+            return None;
         }
-        if self.has_chain.get() {
+        // SAFETY: Forwarded from caller.
+        unsafe { self.read_data_unguarded_slow::<DEEP>(object) }
+    }
+
+    /// Out-of-line probe for polymorphic, megamorphic, and depth 2+ chain
+    /// entries so monomorphic hits keep a minimal prologue.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_data_unguarded`].
+    #[cold]
+    #[inline(never)]
+    #[cfg(not(feature = "trace"))]
+    unsafe fn read_data_unguarded_slow<const DEEP: bool>(
+        &self,
+        object: &ErasedObject,
+    ) -> Option<JsValue> {
+        let shape = object.shape();
+        // SAFETY: Forwarded from caller.
+        let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
+        let value = if let Some((_, rest)) = entries.split_first() {
+            Self::find_secondary_entry(rest, shape).and_then(|entry| {
+                let index = entry.slot.index as usize;
+                if let Some(prototype_shape) = &entry.prototype_shape {
+                    // SAFETY: Forwarded from caller.
+                    unsafe { Self::read_inherited_slot_unguarded(shape, prototype_shape, index) }
+                } else {
+                    Some(object.properties().storage[index].clone())
+                }
+            })
+        } else if self.megamorphic.get() {
             // SAFETY: Forwarded from caller.
-            return unsafe { self.read_chain_data_unguarded(object.shape()) };
+            unsafe { self.read_megamorphic_unguarded(object, shape) }
+        } else {
+            None
+        };
+        if value.is_some() {
+            return value;
+        }
+        if DEEP && self.has_chain.get() {
+            // SAFETY: Forwarded from caller.
+            return unsafe { self.read_chain_data_unguarded(shape) };
         }
         None
     }
@@ -900,22 +952,27 @@ impl InlineCache {
     /// Same as [`Self::read_data_unguarded`]: `shape` is live (keeping its
     /// prototype strongly referenced), and nothing mutably borrows the
     /// prototype while the unguarded reference is live.
-    #[inline]
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "depth-1 inherited reads stay inline without spills or unwind guards"
+    )]
     #[cfg(not(feature = "trace"))]
     unsafe fn read_inherited_slot_unguarded(
         shape: &Shape,
         prototype_shape: &WeakShape,
         index: usize,
     ) -> Option<JsValue> {
-        shape.with_prototype(|prototype| {
-            let prototype = prototype?;
-            // SAFETY: `shape` keeps `prototype` alive, and only shape
-            // comparison and `JsValue::clone` run while the reference is live.
-            let prototype = unsafe { prototype.try_borrow_unguarded() }?;
-            prototype_shape
-                .points_to(prototype.shape())
-                .then(|| prototype.properties().storage[index].clone())
-        })
+        // `InlineCache::set` never caches an inherited `CacheEntry` for a
+        // unique shape, so matching only `SharedShape` avoids touching the
+        // unique shape's `GcRefCell<JsPrototype>`.
+        let prototype = shape.as_shared()?.prototype_ref()?;
+        // SAFETY: `shape` keeps `prototype` alive, and only shape comparison
+        // and `JsValue::clone` run while the reference is live.
+        let prototype = unsafe { prototype.try_borrow_unguarded() }?;
+        prototype_shape
+            .points_to(prototype.shape())
+            .then(|| prototype.properties().storage[index].clone())
     }
 
     /// Probe the megamorphic table without recording `GcRefCell` borrows.

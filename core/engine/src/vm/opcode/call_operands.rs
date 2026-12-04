@@ -27,11 +27,14 @@ const PUSH_LITERAL: Opcode = Opcode::Reserved31;
 const PUSH_BINDING: Opcode = Opcode::Reserved53;
 
 /// A property read that a transfer of its object and a transfer of its result
-/// follow. The second and third opcodes also cover the instruction that puts
-/// a local or the receiver in the object's register.
+/// follow. The other opcodes also cover the instruction that puts a local, the
+/// receiver, a binding, a global, or a named property in the object's register.
 pub(super) const PUSH_METHOD: Opcode = Opcode::Reserved34;
 const PUSH_LOCAL_METHOD: Opcode = Opcode::Reserved35;
 const PUSH_RECEIVER_METHOD: Opcode = Opcode::Reserved36;
+const PUSH_BINDING_METHOD: Opcode = Opcode::Reserved39;
+const PUSH_GLOBAL_METHOD: Opcode = Opcode::Reserved40;
+const PUSH_NAMED_METHOD: Opcode = Opcode::Reserved41;
 
 /// A copy or a transfer that another operand or the call follows. A lone one
 /// keeps its own handler.
@@ -48,7 +51,7 @@ const READ_WIDTH: u32 = 1 + 3 * size_of::<u32>() as u32;
 const OPERAND_LIMIT: usize = 16;
 
 /// The opcodes that start a run of operands.
-pub(super) const OPCODES: [Opcode; 12] = [
+pub(super) const OPCODES: [Opcode; 15] = [
     START_WITH_COPY,
     START_WITH_TRANSFER,
     PUSH_GLOBAL,
@@ -61,6 +64,9 @@ pub(super) const OPCODES: [Opcode; 12] = [
     PUSH_METHOD,
     PUSH_LOCAL_METHOD,
     PUSH_RECEIVER_METHOD,
+    PUSH_BINDING_METHOD,
+    PUSH_GLOBAL_METHOD,
+    PUSH_NAMED_METHOD,
 ];
 
 /// The interpreter opcode for an instruction that writes a temporary
@@ -84,6 +90,9 @@ pub(super) const fn method_marker(opcode: Opcode) -> Option<Opcode> {
     match opcode {
         Opcode::Move => Some(PUSH_LOCAL_METHOD),
         Opcode::This => Some(PUSH_RECEIVER_METHOD),
+        Opcode::GetName => Some(PUSH_BINDING_METHOD),
+        Opcode::GetNameGlobal => Some(PUSH_GLOBAL_METHOD),
+        Opcode::GetPropertyByName => Some(PUSH_NAMED_METHOD),
         _ => None,
     }
 }
@@ -93,7 +102,12 @@ pub(super) const fn method_marker(opcode: Opcode) -> Option<Opcode> {
 pub(super) const fn is_method_read(opcode: Opcode) -> bool {
     matches!(
         opcode,
-        PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD
+        PUSH_METHOD
+            | PUSH_LOCAL_METHOD
+            | PUSH_RECEIVER_METHOD
+            | PUSH_BINDING_METHOD
+            | PUSH_GLOBAL_METHOD
+            | PUSH_NAMED_METHOD
     )
 }
 
@@ -135,13 +149,18 @@ fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsVal
     if !object.uses_ordinary_named_reads() {
         return None;
     }
-    // SAFETY: `source` strongly holds the object for the duration of this call,
-    // and `read_data_deep_unguarded` runs no user code, native code, or GC
-    // allocation while its unguarded references are live.
-    unsafe {
-        let erased = object.try_borrow_unguarded()?;
-        code.ic[ic_index as usize].read_data_deep_unguarded(erased)
+    #[cfg(not(feature = "trace"))]
+    {
+        // SAFETY: `source` strongly holds the object for the duration of this call,
+        // and `read_data_deep_unguarded` runs no user code, native code, or GC
+        // allocation while its unguarded references are live.
+        unsafe {
+            let erased = object.try_borrow_unguarded()?;
+            code.ic[ic_index as usize].read_data_deep_unguarded(erased)
+        }
     }
+    #[cfg(feature = "trace")]
+    code.ic[ic_index as usize].read_data_deep(&object.borrow())
 }
 
 /// Continue at `pc` after a run of operands.
@@ -232,6 +251,9 @@ const STEP_COSTS: [u8; 256] = {
     costs[PUSH_METHOD as usize] = 3;
     costs[PUSH_LOCAL_METHOD as usize] = 4;
     costs[PUSH_RECEIVER_METHOD as usize] = 4;
+    costs[PUSH_BINDING_METHOD as usize] = 4;
+    costs[PUSH_GLOBAL_METHOD as usize] = 4;
+    costs[PUSH_NAMED_METHOD as usize] = 4;
     costs
 };
 
@@ -361,21 +383,26 @@ unsafe fn evaluate_inner<const MODE: u8>(
                     read_binding(context, operand(instruction, 1)),
                     MOVE_WIDTH + REGISTER_INSTRUCTION_WIDTH,
                 ),
-                PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => {
+                PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD | PUSH_BINDING_METHOD
+                | PUSH_GLOBAL_METHOD | PUSH_NAMED_METHOD => {
                     let object = match opcode {
                         PUSH_METHOD => Some(std::mem::take(&mut *register(1))),
                         PUSH_LOCAL_METHOD => Some((*register(1)).clone()),
-                        _ => {
+                        PUSH_RECEIVER_METHOD => {
                             This::try_read_operand(frame, start).map(|receiver| (*receiver).clone())
                         }
+                        PUSH_BINDING_METHOD => read_binding(context, operand(instruction, 1)),
+                        PUSH_GLOBAL_METHOD => read_global(frame, operand(instruction, 2)),
+                        _ => read_named(&*register(1), &frame.code_block, operand(instruction, 2)),
                     };
                     let Some(object) = object else {
                         break LoopExit::Canonical;
                     };
                     let prefix = match opcode {
                         PUSH_METHOD => 0,
-                        PUSH_LOCAL_METHOD => MOVE_WIDTH,
-                        _ => REGISTER_INSTRUCTION_WIDTH,
+                        PUSH_LOCAL_METHOD | PUSH_BINDING_METHOD => MOVE_WIDTH,
+                        PUSH_RECEIVER_METHOD => REGISTER_INSTRUCTION_WIDTH,
+                        _ => READ_WIDTH,
                     };
                     let read = instruction.add(prefix as usize);
                     let code = &frame.code_block;
@@ -723,13 +750,14 @@ mod tests {
             let mut context = Context::default();
             #[cfg(feature = "jit")]
             context.disable_jit();
-            crate::vm::clock_probe::set_canonical_dispatch(canonical);
+            clock_probe::set_canonical_dispatch(canonical);
             context.set_instruction_budget(budget);
             if let Some(countdown) = deadline_countdown {
                 context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
                 context.execution_deadline_check_countdown = countdown;
             }
             let outcome = context.eval(Source::from_bytes(source));
+            clock_probe::set_canonical_dispatch(false);
             (
                 outcome.is_ok(),
                 outcome.ok(),
@@ -764,5 +792,228 @@ mod tests {
             }
         }
         assert!(full_value.and_then(|value| value.as_i32()).is_some());
+    }
+
+    /// Fused binding, global, and named-property method reads match canonical
+    /// single-instruction dispatch on own, inherited, deep-chain, megamorphic,
+    /// `with`, `Proxy`, `eval`, getter, primitive, `null`/`undefined`, and
+    /// non-callable cases, including exact trap order/count and error stacks.
+    #[test]
+    fn fused_method_reads_match_canonical_for_edge_cases() {
+        let source = indoc! {r#"
+            const log = [];
+            function recordError(tag, fn) {
+                try {
+                    fn();
+                    log.push(tag + ":ok");
+                } catch (e) {
+                    const stack = String(e.stack || "").split("\n").slice(0, 3).join("|");
+                    log.push(tag + ":" + e.name + ":" + e.message + ":" + stack);
+                }
+            }
+
+            // Depth-1 and depth-3 prototype chains + own + megamorphic via captured binding.
+            function Base() {}
+            Base.prototype.deep = function (x) { return this.k + x; };
+            function Mid() {}
+            Mid.prototype = Object.create(Base.prototype);
+            function Leaf(k) { this.k = k; }
+            Leaf.prototype = Object.create(Mid.prototype);
+            Leaf.prototype.shallow = function (x) { return this.k * 2 + x; };
+
+            let captured = new Leaf(5);
+            captured.own = function (x) { return this.k + x + 100; };
+            function runCaptured() {
+                let sum = 0;
+                for (let i = 0; i < 4; i++) {
+                    sum += captured.own(i) + captured.shallow(i) + captured.deep(i);
+                }
+                return sum;
+            }
+            log.push("captured:" + runCaptured());
+
+            // Captured receiver switching to getter, Proxy, primitive, null, non-callable.
+            const proxyTraps = [];
+            const proxyReceiver = new Proxy(
+                { k: 7, m(x) { return this.k + x; } },
+                {
+                    get(t, k, r) {
+                        if (typeof k === "string") proxyTraps.push("recv.get:" + k);
+                        return Reflect.get(t, k, r);
+                    },
+                }
+            );
+            let dynRecv = { k: 1, m(x) { return this.k + x; } };
+            function callDyn(x) { return dynRecv.m(x); }
+            log.push("dyn0:" + callDyn(1) + "," + callDyn(2));
+            Object.defineProperty(dynRecv, "m", {
+                get() {
+                    proxyTraps.push("getter:m");
+                    return function (x) { return this.k + x + 10; };
+                },
+            });
+            log.push("dynGetter:" + callDyn(3));
+            dynRecv = proxyReceiver;
+            log.push("dynProxy:" + callDyn(4));
+            dynRecv = "abc";
+            log.push("dynPrim:" + dynRecv.toUpperCase());
+            dynRecv = null;
+            recordError("dynNull", () => callDyn(5));
+            dynRecv = { m: 42 };
+            recordError("dynNotFn", () => callDyn(6));
+
+            // Global object method calls (`PUSH_GLOBAL_METHOD`): Math, own/inherited,
+            // Proxy global property, getter on globalThis, null, and eval/with shadowing.
+            globalThis.globalHolder = { k: 20, m(x) { return this.k + x; } };
+            function callGlobalHolder(x) {
+                return globalHolder.m(x) + Math.sqrt(16);
+            }
+            log.push("global0:" + callGlobalHolder(1) + "," + callGlobalHolder(2));
+            globalThis.globalHolder = proxyReceiver;
+            log.push("globalProxy:" + callGlobalHolder(3));
+            Object.defineProperty(globalThis, "globalGetterHolder", {
+                configurable: true,
+                get() {
+                    proxyTraps.push("global.getter");
+                    return { k: 30, m(x) { return this.k + x; } };
+                },
+            });
+            function callGlobalGetter(x) { return globalGetterHolder.m(x); }
+            log.push("globalGetter:" + callGlobalGetter(1) + "," + callGlobalGetter(2));
+            globalThis.globalHolder = null;
+            recordError("globalNull", () => callGlobalHolder(4));
+            function globalWithEval(code) {
+                eval(code);
+                return globalHolder.m(5);
+            }
+            globalThis.globalHolder = { k: 20, m(x) { return this.k + x; } };
+            log.push(
+                "globalEval:" +
+                globalWithEval("var globalHolder = { k: 99, m(x) { return this.k + x; } }") +
+                "," +
+                globalWithEval("")
+            );
+
+            // `with (proxy)` must fire traps in exact spec order and count.
+            const withTraps = [];
+            const withTarget = {
+                holder: new Proxy(
+                    { k: 50, m(x) { return this.k + x; } },
+                    {
+                        get(t, k, r) {
+                            if (typeof k === "string") withTraps.push("inner.get:" + k);
+                            return Reflect.get(t, k, r);
+                        },
+                    }
+                ),
+            };
+            const withProxy = new Proxy(withTarget, {
+                has(t, k) {
+                    if (typeof k === "string") withTraps.push("with.has:" + k);
+                    return k in t;
+                },
+                get(t, k, r) {
+                    if (typeof k === "string") withTraps.push("with.get:" + k);
+                    return Reflect.get(t, k, r);
+                },
+            });
+            function callInWith() {
+                let holder = { k: 1, m(x) { return this.k + x; } };
+                with (withProxy) {
+                    return holder.m(7) + holder.m(8);
+                }
+            }
+            log.push("with:" + callInWith() + ":" + withTraps.join(","));
+
+            // Chained named-property method calls (`PUSH_NAMED_METHOD`), including
+            // `dst == src` chains, conditionals, Proxy in chain, getter in chain, and null.
+            function callChained(root, cond) {
+                const a = root.sub.m(1);
+                const b = root.deep.mid.leaf.m(2);
+                const c = (cond ? root.sub : root.alt).m(3);
+                return a + b + c;
+            }
+            const root = {
+                sub: { k: 2, m(x) { return this.k + x; } },
+                alt: { k: 4, m(x) { return this.k + x; } },
+                deep: { mid: { leaf: { k: 8, m(x) { return this.k + x; } } } },
+            };
+            log.push("chain0:" + callChained(root, true) + "," + callChained(root, false));
+            const proxyChain = new Proxy(root, {
+                get(t, k, r) {
+                    if (typeof k === "string") proxyTraps.push("chain.get:" + k);
+                    return Reflect.get(t, k, r);
+                },
+            });
+            log.push("chainProxy:" + callChained(proxyChain, false));
+            const nullChain = { sub: null, alt: root.alt, deep: root.deep };
+            recordError("chainNull", () => callChained(nullChain, true));
+
+            log.push("traps:" + proxyTraps.join(","));
+            log.join("\n");
+        "#};
+
+        let eval_mode = |canonical: bool, budget: Option<usize>| {
+            let mut context = Context::default();
+            #[cfg(feature = "jit")]
+            context.disable_jit();
+            clock_probe::set_canonical_dispatch(canonical);
+            if let Some(budget) = budget {
+                context.set_instruction_budget(budget);
+            }
+            let result = context
+                .eval(Source::from_bytes(source))
+                .expect("edge-case script should evaluate");
+            clock_probe::set_canonical_dispatch(false);
+            result
+                .as_string()
+                .expect("result is a string")
+                .to_std_string_escaped()
+        };
+
+        let canonical = eval_mode(true, None);
+        let fused = eval_mode(false, None);
+        let metered = eval_mode(false, Some(10_000_000));
+        assert_eq!(fused, canonical, "unmetered fused diverged from canonical");
+        assert_eq!(metered, canonical, "metered fused diverged from canonical");
+    }
+
+    /// Fused binding, global, and named-property method reads (including
+    /// mid-step fallbacks to getters and proxies) stop at the exact same
+    /// canonical instruction for every budget.
+    #[test]
+    fn metered_fused_method_reads_stop_at_every_budget() {
+        let setup = indoc! {r#"
+            globalThis.gTarget = { k: 3, m(x) { return this.k + x; } };
+            globalThis.runMethods = (function () {
+                const captured = { k: 2, m(x) { return this.k + x; } };
+                const nested = {
+                    inner: { k: 5, m(x) { return this.k + x; } },
+                    run(x) {
+                        return this.inner.m(x);
+                    },
+                };
+                return function (n) {
+                    let sum = 0;
+                    for (let i = 0; i < n; i++) {
+                        const local = captured;
+                        sum += captured.m(i);
+                        sum += gTarget.m(i);
+                        sum += nested.inner.m(i);
+                        sum += nested.run(i);
+                        sum += local.m(i);
+                    }
+                    // Also trigger mid-step fallback: binding/global/named succeeds, method is a getter.
+                    const withGetter = {
+                        k: 1,
+                        get m() { return function (x) { return this.k + x; }; },
+                    };
+                    const holder = { inner: withGetter };
+                    sum += holder.inner.m(n);
+                    return sum;
+                };
+            })();
+        "#};
+        super::super::metering_tests::assert_every_budget_matches(setup, "runMethods(3)");
     }
 }

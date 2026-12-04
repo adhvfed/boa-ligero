@@ -336,8 +336,9 @@ impl BytecodeEmitter {
                 && operand(load, 1) == u32::from(receiver)
             {
                 (start, opcode) = (load, call_operands::PUSH_METHOD);
-                if let Some(marker) =
-                    call_operands::method_marker(Opcode::decode(self.bytes[object]))
+                if object < load
+                    && let Some(marker) =
+                        call_operands::method_marker(Opcode::decode(self.bytes[object]))
                     && operand(object, 0) == u32::from(receiver)
                 {
                     self.transfers.push((load, opcode));

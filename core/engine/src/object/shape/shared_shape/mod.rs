@@ -160,7 +160,7 @@ impl SharedShape {
     }
 
     #[inline]
-    pub(super) fn prototype_ref(&self) -> Option<&JsObject> {
+    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
         self.inner.prototype.as_ref()
     }
     /// Get the flags of the shape.
