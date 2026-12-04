@@ -166,3 +166,36 @@ mod miri {
         });
     }
 }
+
+/// A thread-local that the thread touches before its first allocation is destroyed after the
+/// collector's own. Handles kept in it drop after the heap is gone.
+#[test]
+fn handles_that_outlive_the_heap_drop_without_touching_freed_memory() {
+    use crate::{Ephemeron, Gc, GcRefCell, WeakGc};
+    use std::cell::RefCell;
+
+    type Kept = (
+        Gc<GcRefCell<Vec<Gc<u64>>>>,
+        WeakGc<u64>,
+        Ephemeron<u64, u64>,
+    );
+    thread_local! {
+        static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+
+    std::thread::spawn(|| {
+        KEPT.with(|kept| {
+            let inner = Gc::new(7_u64);
+            let list = Gc::new(GcRefCell::new(vec![inner.clone(); 100]));
+            let weak = WeakGc::new(&inner);
+            let ephemeron = Ephemeron::new(&inner, 8_u64);
+            // Garbage next to the kept boxes, so pages hold dead and live boxes.
+            for value in 0..10_000_u64 {
+                drop(Gc::new(value));
+            }
+            *kept.borrow_mut() = Some((list, weak, ephemeron));
+        });
+    })
+    .join()
+    .expect("the thread exits without a panic");
+}
