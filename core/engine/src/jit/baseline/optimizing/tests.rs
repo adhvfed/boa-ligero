@@ -1620,3 +1620,129 @@ fn global_writes_edge_cases_deopt_and_restore_binding_stack() {
     let stats = differential(SOURCE, "1600|120|TypeError|21|21|ReferenceError|55:39");
     assert!(stats.entries >= 68 && stats.exits >= 4, "{stats:?}");
 }
+
+#[test]
+fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
+    const SOURCE: &str = r#"
+        function fib(n) {
+            if (n <= 1) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        function makeTree(depth, base) {
+            if (depth === 0) return { val: base, left: null, right: null };
+            return {
+                val: base,
+                left: makeTree(depth - 1, base + 1),
+                right: makeTree(depth - 1, base + 2),
+            };
+        }
+        function sumTree(node) {
+            if (node === null) return 0;
+            return node.val + sumTree(node.left) + sumTree(node.right);
+        }
+        function deepDeopt(n, trigger) {
+            if (n === 0) return trigger ? Number('7') : 1;
+            return 1 + deepDeopt(n - 1, trigger);
+        }
+
+        // Warm fib, sumTree, and deepDeopt.
+        let fibSum = 0;
+        for (let i = 0; i < 20; ++i) fibSum += fib(10);
+
+        // Depth 9 full binary tree has 1023 nodes (> 4x MAX_ROOTS) so every
+        // traversal must reclaim borrowed object roots across recursive calls.
+        const tree = makeTree(9, 1);
+        let treeSum = 0;
+        for (let i = 0; i < 12; ++i) treeSum += sumTree(tree);
+
+        let deepWarm = 0;
+        for (let i = 0; i < 20; ++i) deepWarm += deepDeopt(20, false);
+        const deepAfterDeopt = deepDeopt(24, true);
+
+        [fibSum, treeSum, deepWarm, deepAfterDeopt].join('|');
+    "#;
+    let stats = differential(SOURCE, "1100|159768|420|31");
+    assert!(stats.direct >= 10_000, "{stats:?}");
+    assert!(stats.exits <= 4, "{stats:?}");
+}
+
+#[test]
+fn mutual_recursion_runs_natively_for_small_and_large_cycles() {
+    const SOURCE: &str = r#"
+        // Small mutual recursion (inlines one step into a self-recursive loop).
+        function isEven(n) { return n === 0 ? 1 : isOdd(n - 1); }
+        function isOdd(n) { return n === 0 ? 0 : isEven(n - 1); }
+
+        // Large non-inlineable mutual recursion (> MAX_INLINE_BYTECODES each).
+        function ping(n, acc) {
+            let a = acc + 1;
+            let b = a + 2;
+            let c = b - 1;
+            let d = c + 3;
+            let e = d - 3;
+            let f = e + (n & 1);
+            let g = f - (n & 1);
+            let h = g + 4;
+            let k = h - 4;
+            if (n <= 0) return k;
+            return pong(n - 1, k);
+        }
+        function pong(n, acc) {
+            let a = acc + 2;
+            let b = a - 1;
+            let c = b + 3;
+            let d = c - 3;
+            let e = d + (n & 1);
+            let f = e - (n & 1);
+            let g = f + 5;
+            let h = g - 5;
+            let k = h + 1;
+            if (n <= 0) return k;
+            return ping(n - 1, k);
+        }
+
+        let smallSum = 0;
+        let largeSum = 0;
+        for (let i = 0; i < 40; ++i) {
+            smallSum += isEven(20);
+            largeSum += ping(20, 0);
+        }
+        [smallSum, largeSum].join('|');
+    "#;
+    let stats = differential(SOURCE, "40|1680");
+    assert!(stats.direct >= 500, "{stats:?}");
+}
+
+#[test]
+fn recursive_stack_overflow_throws_range_error_under_recursion_and_stack_limits() {
+    const SOURCE: &str = r#"
+        function blow(n) {
+            let a = n + 1;
+            let b = a + 1;
+            return blow(b);
+        }
+        function guarded() {
+            try {
+                return String(blow(0));
+            } catch (e) {
+                return e.name;
+            }
+        }
+        let ok = 0;
+        for (let i = 0; i < 12; ++i) {
+            if (guarded() === 'RangeError') ++ok;
+        }
+        String(ok);
+    "#;
+    // Default runtime limits.
+    differential(SOURCE, "12");
+    // Tight recursion limit.
+    differential_with_setup(SOURCE, "12", |ctx| {
+        ctx.runtime_limits_mut().set_recursion_limit(32);
+    });
+    // Tight value-stack limit with generous recursion limit.
+    differential_with_setup(SOURCE, "12", |ctx| {
+        ctx.runtime_limits_mut().set_recursion_limit(512);
+        ctx.runtime_limits_mut().set_stack_size_limit(200);
+    });
+}

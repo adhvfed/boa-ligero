@@ -4,8 +4,8 @@ use std::{cell::Cell, mem::offset_of, rc::Rc};
 
 use boa_gc::GcRefCell;
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
-    Value,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData,
+    StackSlotKind, Type, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -30,8 +30,8 @@ use super::super::super::{
 };
 use super::{
     super::{
-        self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
-        Tier, Value as NativeValue,
+        self as runtime, Activation, Artifact, Entry, Function, NativeTarget, ObjectRoots,
+        RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
     Step, binding_env_unpoisoned, captured_slot, equal, global, instance_of, length, read,
@@ -50,26 +50,34 @@ pub(in super::super) struct Dependencies {
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
     instanceof_caches: Vec<Box<InstanceOfCache>>,
-    callees: Vec<Rc<Artifact>>,
+    targets: Vec<Rc<NativeTarget>>,
+    call_sites: Vec<(u64, u32, runtime::Key)>,
 }
 
 impl Dependencies {
     pub(in super::super) fn has_retired_callee(&self) -> bool {
-        self.callees.iter().any(|artifact| {
-            artifact.enabled.get() == 0 || artifact.dependencies.has_retired_callee()
-        })
+        self.targets.iter().any(|target| !target.is_active())
     }
 
-    pub(in super::super) fn calls_directly(&self, callee: &Rc<Artifact>) -> bool {
-        self.callees
+    pub(in super::super) fn calls_target(&self, target: &Rc<NativeTarget>) -> bool {
+        self.targets
             .iter()
-            .any(|artifact| Rc::ptr_eq(artifact, callee))
+            .any(|existing| Rc::ptr_eq(existing, target))
+    }
+
+    pub(in super::super) fn has_dynamic_target(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    pub(in super::super) fn has_call_target(&self, code: u64, pc: u32, key: runtime::Key) -> bool {
+        self.call_sites.contains(&(code, pc, key))
     }
 }
 
 pub(in super::super) fn compile(
     tier: &mut Tier,
     function: &Rc<Function>,
+    target: &Rc<NativeTarget>,
     selected: &Selected,
     serial: usize,
     reclaims_roots: bool,
@@ -88,6 +96,19 @@ pub(in super::super) fn compile(
         .signature
         .returns
         .push(AbiParam::new(types::I8));
+    let (predeclared_id, self_func) = if selected.has_self_recursion {
+        let id = module
+            .declare_function(
+                &format!("optimized_{serial}"),
+                Linkage::Local,
+                &context.func.signature,
+            )
+            .ok()?;
+        let func_ref = module.declare_func_in_func(id, &mut context.func);
+        (Some(id), Some(func_ref))
+    } else {
+        (None, None)
+    };
     let mut builder_context = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let entry = builder.create_block();
@@ -112,6 +133,7 @@ pub(in super::super) fn compile(
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
         activation,
+        self_func,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
         // A loop that runs longer than the root areas have room for would
@@ -155,13 +177,16 @@ pub(in super::super) fn compile(
         return None;
     }
     let result = (|| {
-        let id = module
-            .declare_function(
-                &format!("optimized_{serial}"),
-                Linkage::Local,
-                &context.func.signature,
-            )
-            .ok()?;
+        let id = match predeclared_id {
+            Some(id) => id,
+            None => module
+                .declare_function(
+                    &format!("optimized_{serial}"),
+                    Linkage::Local,
+                    &context.func.signature,
+                )
+                .ok()?,
+        };
         module.define_function(id, &mut context).ok()?;
         let code_bytes = context.compiled_code()?.code_buffer().len();
         module.finalize_definitions().ok()?;
@@ -178,8 +203,11 @@ pub(in super::super) fn compile(
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(address) };
     Some(Rc::new(Artifact {
         entry,
+        target: Rc::clone(target),
         depth: selected.depth,
         stack: selected.stack,
+        frame_stack: selected.frame_stack,
+        recursive: selected.recursive,
         materializes: function.plan.materializes,
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
@@ -196,6 +224,7 @@ pub(in super::super) fn compile(
 struct Signatures {
     capture: SigRef,
     clone: SigRef,
+    release_call_roots: SigRef,
     read: SigRef,
     length: SigRef,
     write: SigRef,
@@ -227,6 +256,7 @@ impl Signatures {
         Self {
             capture: signature(&[WORD, WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
+            release_call_roots: signature(&[WORD; 3], Some(WORD)),
             read: signature(&[WORD; 4], Some(WORD)),
             length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 5], Some(types::I8)),
@@ -412,6 +442,7 @@ struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     signatures: Signatures,
     activation: Value,
+    self_func: Option<FuncRef>,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
@@ -985,6 +1016,12 @@ impl Emitter<'_, '_> {
             return false;
         };
         let targets = &site.targets;
+        let caller_code = frame.function.code().debug_id;
+        for target in targets {
+            self.dependencies
+                .call_sites
+                .push((caller_code, op.pc, target.function().key));
+        }
         let first = op.depth - argc - 2;
         let function = frame.operands[first + 1].get(self.builder);
         // The callee guard is after method resolution, including a guarded
@@ -1223,56 +1260,171 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
-            Call::Native(function, artifact) => {
+            Call::Native(function, target) => {
                 self.dependencies.functions.push(Rc::clone(function));
-                self.dependencies.callees.push(Rc::clone(artifact));
-                let address = self.word(artifact.enabled.as_ptr() as usize);
-                let enabled = self
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), address, 0);
-                self.require_nonzero(enabled, miss);
-                let input_ptr = self.spill_values(inputs);
-                let limit = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    self.activation,
-                    offset_of!(Activation, stack_floor) as i32,
+                self.dependencies.targets.push(Rc::clone(target));
+                let entry_slot = self.word(target.entry_ptr() as usize);
+                let callee_entry =
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), entry_slot, 0);
+                self.require_nonzero(callee_entry, miss);
+                self.emit_native_call(
+                    Some(callee_entry),
+                    inputs,
+                    depth,
+                    returns,
+                    saved,
+                    callers,
+                    miss,
                 );
-                let overflow = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
-                self.check(overflow, miss);
-                let undefined = self.word(JsValue::undefined().jit_bits() as usize);
-                let first = inputs.get(2).map_or(undefined, |value| value.bits);
-                let second = inputs.get(3).map_or(undefined, |value| value.bits);
-                let result = self.values(1);
-                self.event(1);
-                let status = self.helper(
-                    self.signatures.call,
-                    artifact.entry as *const () as usize,
-                    &[
-                        self.activation,
-                        input_ptr,
-                        inputs[0].bits,
-                        first,
-                        second,
-                        result,
-                        depth,
-                    ],
-                );
-                let failed = self.builder.create_block();
-                let complete = self.builder.create_block();
-                self.builder.ins().brif(status, complete, &[], failed, &[]);
-                self.builder.switch_to_block(failed);
-                self.capture_exit(saved, callers);
-                self.builder.switch_to_block(complete);
-                let value = Pair::load(self.builder, result, 0);
-                self.builder
-                    .ins()
-                    .jump(returns, &[value.bits.into(), value.owner.into()]);
             }
+            Call::SelfRecursive(function) => {
+                self.dependencies.functions.push(Rc::clone(function));
+                self.emit_native_call(None, inputs, depth, returns, saved, callers, miss);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_native_call(
+        &mut self,
+        indirect_entry: Option<Value>,
+        inputs: &[Pair],
+        depth: Value,
+        returns: Block,
+        saved: &Snapshot,
+        callers: &[&Snapshot],
+        miss: Block,
+    ) {
+        let input_ptr = self.spill_values(inputs);
+        let limit = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, stack_floor) as i32,
+        );
+        let overflow = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
+        self.check(overflow, miss);
+        let object_base = self.root_count::<true>();
+        let owned_base = self.root_count::<false>();
+        let undefined = self.word(JsValue::undefined().jit_bits() as usize);
+        let first = inputs.get(2).map_or(undefined, |value| value.bits);
+        let second = inputs.get(3).map_or(undefined, |value| value.bits);
+        let result = self.values(1);
+        self.event(1);
+        let args = [
+            self.activation,
+            input_ptr,
+            inputs[0].bits,
+            first,
+            second,
+            result,
+            depth,
+        ];
+        let call = match indirect_entry {
+            Some(address) => self
+                .builder
+                .ins()
+                .call_indirect(self.signatures.call, address, &args),
+            None => {
+                let func_ref = self.self_func.expect("predeclared self-recursive FuncRef");
+                self.builder.ins().call(func_ref, &args)
+            }
+        };
+        let status = self.builder.inst_results(call)[0];
+        let failed = self.builder.create_block();
+        let complete = self.builder.create_block();
+        self.builder.ins().brif(status, complete, &[], failed, &[]);
+        self.builder.switch_to_block(failed);
+        self.capture_exit(saved, callers);
+        self.builder.switch_to_block(complete);
+        let value = Pair::load(self.builder, result, 0);
+        let value = self.release_call_roots(value, object_base, owned_base);
+        self.builder
+            .ins()
+            .jump(returns, &[value.bits.into(), value.owner.into()]);
+    }
+
+    fn release_call_roots(&mut self, value: Pair, object_base: Value, owned_base: Value) -> Pair {
+        let object_count = self.root_count::<true>();
+        let objects_low = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            object_count,
+            (runtime::MAX_ROOTS * 3 / 4) as i64,
+        );
+        let after_objects = self.builder.create_block();
+        self.builder.append_block_param(after_objects, WORD);
+        let reclaim_objects = self.builder.create_block();
+        self.builder.ins().brif(
+            objects_low,
+            after_objects,
+            &[value.owner.into()],
+            reclaim_objects,
+            &[],
+        );
+
+        self.builder.switch_to_block(reclaim_objects);
+        let first = self.root_slot::<true>(object_base);
+        let end = self.root_slot::<true>(object_count);
+        let bytes = self.builder.ins().isub(end, first);
+        let offset = self.builder.ins().isub(value.owner, first);
+        let keep_object = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, offset, bytes);
+        let preserve_object = self.builder.create_block();
+        let drop_objects = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(keep_object, preserve_object, &[], drop_objects, &[]);
+
+        self.builder.switch_to_block(preserve_object);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), value.bits, first, 0);
+        let kept_count = self.builder.ins().iadd_imm(object_base, 1);
+        self.set_object_count(kept_count);
+        self.builder.ins().jump(after_objects, &[first.into()]);
+
+        self.builder.switch_to_block(drop_objects);
+        self.set_object_count(object_base);
+        self.builder
+            .ins()
+            .jump(after_objects, &[value.owner.into()]);
+
+        self.builder.switch_to_block(after_objects);
+        let owner = self.builder.block_params(after_objects)[0];
+
+        let owned_count = self.root_count::<false>();
+        let owned_low = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            owned_count,
+            (runtime::MAX_ROOTS * 3 / 4) as i64,
+        );
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        let reclaim_owned = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(owned_low, done, &[owner.into()], reclaim_owned, &[]);
+
+        self.builder.switch_to_block(reclaim_owned);
+        let new_owner = self.helper(
+            self.signatures.release_call_roots,
+            runtime::release_call_roots as *const () as usize,
+            &[self.activation, owned_base, owner],
+        );
+        self.builder.ins().jump(done, &[new_owner.into()]);
+
+        self.builder.switch_to_block(done);
+        let final_owner = self.builder.block_params(done)[0];
+        Pair {
+            bits: value.bits,
+            owner: final_owner,
         }
     }
 
