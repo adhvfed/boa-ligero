@@ -8,7 +8,9 @@
 
 use std::{ops::ControlFlow, ptr::NonNull};
 
-use super::{GetNameGlobal, Opcode, REGISTER_INSTRUCTION_WIDTH, This, transfers::TAKE_TO_STACK};
+use super::{
+    GetName, GetNameGlobal, Opcode, REGISTER_INSTRUCTION_WIDTH, This, transfers::TAKE_TO_STACK,
+};
 use crate::{
     Context, JsValue,
     vm::{CallFrame, CodeBlock, CompletionRecord},
@@ -20,6 +22,9 @@ const PUSH_RECEIVER: Opcode = Opcode::Reserved28;
 const PUSH_ZERO: Opcode = Opcode::Reserved29;
 const PUSH_NULL: Opcode = Opcode::Reserved30;
 const PUSH_LITERAL: Opcode = Opcode::Reserved31;
+/// A read of a variable by its binding, such as a function that a closure
+/// captured or a `let` of the script.
+const PUSH_BINDING: Opcode = Opcode::Reserved53;
 
 /// A property read that a transfer of its object and a transfer of its result
 /// follow. The second and third opcodes also cover the instruction that puts
@@ -43,7 +48,7 @@ const READ_WIDTH: u32 = 1 + 3 * size_of::<u32>() as u32;
 const OPERAND_LIMIT: usize = 16;
 
 /// The opcodes that start a run of operands.
-pub(super) const OPCODES: [Opcode; 11] = [
+pub(super) const OPCODES: [Opcode; 12] = [
     START_WITH_COPY,
     START_WITH_TRANSFER,
     PUSH_GLOBAL,
@@ -52,6 +57,7 @@ pub(super) const OPCODES: [Opcode; 11] = [
     PUSH_ZERO,
     PUSH_NULL,
     PUSH_LITERAL,
+    PUSH_BINDING,
     PUSH_METHOD,
     PUSH_LOCAL_METHOD,
     PUSH_RECEIVER_METHOD,
@@ -62,6 +68,7 @@ pub(super) const OPCODES: [Opcode; 11] = [
 pub(super) const fn marker(producer: Opcode) -> Option<Opcode> {
     match producer {
         Opcode::GetNameGlobal => Some(PUSH_GLOBAL),
+        Opcode::GetName => Some(PUSH_BINDING),
         Opcode::GetPropertyByName => Some(PUSH_NAMED),
         Opcode::This => Some(PUSH_RECEIVER),
         Opcode::StoreZero => Some(PUSH_ZERO),
@@ -100,6 +107,17 @@ fn read_global(frame: &CallFrame, ic_index: u32) -> Option<JsValue> {
         return None;
     }
     GetNameGlobal::read_cached_global(frame, ic_index.into())
+}
+
+#[inline(never)]
+fn read_binding(context: &Context, index: u32) -> Option<JsValue> {
+    let value = GetName::try_read(index.into(), context);
+    #[cfg(test)]
+    if value.is_some() {
+        let reads = &context.vm.binding_operand_reads;
+        reads.set(reads.get() + 1);
+    }
+    value
 }
 
 #[inline(never)]
@@ -256,7 +274,7 @@ unsafe fn evaluate_inner<const MODE: u8>(
                     | TAKE_TO_STACK
                     | START_WITH_TRANSFER => 1,
                     PUSH_ZERO | PUSH_NULL | PUSH_RECEIVER | PUSH_LITERAL | PUSH_NAMED
-                    | PUSH_GLOBAL => 2,
+                    | PUSH_GLOBAL | PUSH_BINDING => 2,
                     PUSH_METHOD => 3,
                     PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => 4,
                     _ => 0,
@@ -301,6 +319,12 @@ unsafe fn evaluate_inner<const MODE: u8>(
                 PUSH_GLOBAL => (
                     read_global(frame, operand(instruction, 2)),
                     READ_WIDTH + REGISTER_INSTRUCTION_WIDTH,
+                ),
+                // The read only clones a value. It runs no JavaScript and does not
+                // allocate, so the stack keeps its storage.
+                PUSH_BINDING => (
+                    read_binding(context, operand(instruction, 1)),
+                    MOVE_WIDTH + REGISTER_INSTRUCTION_WIDTH,
                 ),
                 PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => {
                     let object = match opcode {
@@ -403,7 +427,213 @@ mod tests {
 
     use indoc::indoc;
 
-    use crate::{Context, Source};
+    use crate::{Context, JsValue, Source, vm::clock_probe};
+
+    /// Calls whose callee or arguments are variables of every kind: captured
+    /// by a closure, held in a register, of the script, of the global object,
+    /// inside `with` (with traps that log each look-up), next to a direct
+    /// `eval`, in strict code, across `yield` and `await`, before their
+    /// initialization, and not defined at all. Each line of the log comes
+    /// from one case.
+    const BINDINGS: &str = r#"
+        const log = [];
+        const note = (...values) => { log.push(values.join(" ")); return values.length; };
+        function captured() {
+            function add(a, b) { return a + b; }
+            let x = 2;
+            const y = 3;
+            const read = () => add(x, y) + add(y, x) + add(x, add(y, 4));
+            const first = read();
+            x = 10;
+            return [first, read(), (() => add)()(x, y)].join();
+        }
+        note("captured", captured());
+        function inRegisters() {
+            function twice(a) { return a * 2; }
+            const k = 4;
+            return twice(k) + twice(twice(k));
+        }
+        note("registers", inRegisters());
+        function globalObjectCallee(a) { return "g" + a; }
+        let scriptCallee = (a, b) => "s" + a + b;
+        const scriptValue = 5;
+        note("script", scriptCallee(scriptValue, scriptValue), globalObjectCallee(scriptValue));
+        function strict() {
+            "use strict";
+            const inner = (a) => this === undefined ? "undefined this " + a : "this " + a;
+            const v = 7;
+            return (() => inner(v))();
+        }
+        note("strict", strict());
+        const traps = [];
+        const target = {
+            m(a) { return (this === target ? "target" : "other") + a; },
+            v: "W",
+        };
+        const proxy = new Proxy(target, {
+            has(t, k) { if (typeof k === "string") traps.push("has " + k); return k in t; },
+            get(t, k, r) { if (typeof k === "string") traps.push("get " + k); return t[k]; },
+        });
+        function inWith() {
+            let v = "local";
+            const m = (a) => "outer" + a;
+            const results = [];
+            with (proxy) {
+                results.push(m(v), note.length, m(v, v));
+                var later = function () { return m(v); };
+            }
+            results.push(later());
+            return results.join();
+        }
+        note("with", inWith(), traps.join(","));
+        function withEval(code) {
+            var k = (a) => "outer k" + a;
+            const keep = () => k;
+            eval(code);
+            return k(1) + "/" + keep()(2);
+        }
+        note("eval", withEval("var k = (a) => 'eval k' + a"), withEval("var unrelated = 1"));
+        function shadowedByEval() {
+            const q = (a) => "outer q" + a;
+            function inner(code) {
+                eval(code);
+                return q(3);
+            }
+            return [inner("var q = (a) => 'inner q' + a"), inner(""), q(4)].join();
+        }
+        note("shadowed", shadowedByEval());
+        function beforeInitialization() {
+            const results = [];
+            const use = (...values) => values.length;
+            try { results.push(use(1, later)); } catch (e) { results.push(e.constructor.name); }
+            try { results.push(laterFunction(1)); } catch (e) { results.push(e.constructor.name); }
+            try { results.push(use(missingEverywhere)); } catch (e) { results.push(e.constructor.name); }
+            let later = 2;
+            let laterFunction = (a) => a;
+            const keep = () => [later, laterFunction];
+            results.push(use(1, later), laterFunction(later));
+            return results.join();
+        }
+        note("tdz", beforeInitialization(), beforeInitialization());
+        function mapped(a, b) {
+            const keep = () => a + b;
+            arguments[0] = 9;
+            return note.length + "/" + String(a) + "/" + [a, b].map((x) => x).join() + "/" + keep();
+        }
+        note("arguments", mapped(1, 2));
+        function* generator() {
+            let cap = (a) => "cap" + a;
+            const keep = () => cap;
+            yield cap(1);
+            const sent = yield 2;
+            yield cap(sent, cap);
+            cap = (a) => "new" + a;
+            yield cap(yield 3);
+        }
+        {
+            const it = generator();
+            const values = [it.next().value, it.next().value, it.next("S").value, it.next().value, it.next("T").value];
+            note("generator", values.join());
+        }
+        async function asynchronous() {
+            let cap = (a) => "acap" + a;
+            const keep = () => cap;
+            await null;
+            const first = cap(await 5);
+            cap = (a) => "anew" + a;
+            return first + cap(await 6);
+        }
+        asynchronous().then((value) => note("async", value));
+        const object = {
+            n: 1,
+            m(a, b) { return this.n + a + b; },
+        };
+        function methods() {
+            const a = 1, b = 2;
+            const keep = () => a + b;
+            return object.m(a, b) + object.m(b, object.m(a, a));
+        }
+        note("methods", methods(), methods());
+    "#;
+
+    fn log_of(canonical: bool, budget: Option<usize>) -> (JsValue, u64) {
+        clock_probe::set_canonical_dispatch(canonical);
+        #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+        let mut context = Context::default();
+        #[cfg(feature = "jit")]
+        context.disable_jit();
+        if let Some(budget) = budget {
+            context.set_instruction_budget(budget);
+        }
+        context
+            .eval(Source::from_bytes(BINDINGS))
+            .expect("the cases evaluate");
+        context.run_jobs().expect("the jobs run");
+        let log = context
+            .eval(Source::from_bytes("log.join(\"\\n\")"))
+            .expect("the log is a string");
+        clock_probe::set_canonical_dispatch(false);
+        (log, context.vm.binding_operand_reads.get())
+    }
+
+    #[test]
+    fn binding_operands_match_single_dispatch_for_every_kind_of_binding() {
+        let (expected, canonical_reads) = log_of(true, None);
+        assert_eq!(canonical_reads, 0, "single dispatch runs no operand run");
+        for budget in [None, Some(10_000_000)] {
+            let (log, reads) = log_of(false, budget);
+            assert_eq!(log, expected, "budget={budget:?}");
+            assert!(reads >= 30, "the runs read variables: {reads}");
+        }
+        // The log that Node prints for the same cases, except in `with`. There
+        // the specification asks the object twice whether it has each name: to
+        // find the binding, and again in `GetBindingValue`. V8 asks once.
+        let node = [
+            "captured 19,43,13",
+            "registers 24",
+            "script s55 g5",
+            "strict undefined this 7",
+            "with otherW,0,otherW,otherW has results,has m,has m,get m,has v,has v,get v,has note,has m,has m,get m,has v,has v,get v,has v,has v,get v,has later,has m,has m,get m,has v,has v,get v",
+            "eval eval k1/eval k2 outer k1/outer k2",
+            "shadowed inner q3,outer q3,outer q4",
+            "tdz ReferenceError,ReferenceError,ReferenceError,2,2 ReferenceError,ReferenceError,ReferenceError,2,2",
+            "arguments 0/9/9,2/11",
+            "generator cap1,2,capS,3,newT",
+            "methods 10 10",
+            "async acap5anew6",
+        ]
+        .join("\n");
+        assert_eq!(
+            expected
+                .as_string()
+                .expect("the log is a string")
+                .to_std_string_escaped(),
+            node
+        );
+    }
+
+    /// Calls of closures with captured arguments, with every instruction
+    /// budget. The variables are read in runs of two charges each.
+    #[test]
+    fn metered_binding_operands_stop_at_every_budget() {
+        let setup = indoc! {r#"
+            globalThis.drive = (function () {
+                function add(a, b) { return a + b; }
+                let x = 2;
+                const y = 3;
+                return function (n) {
+                    let total = 0;
+                    x = 2;
+                    for (let i = 0; i < n; i++) {
+                        total += add(x, y) + add(i, x);
+                        x = (x + 1) & 7;
+                    }
+                    return total;
+                };
+            })();
+        "#};
+        super::super::metering_tests::assert_every_budget_matches(setup, "drive(6)");
+    }
 
     #[test]
     fn metered_operand_runs_match_canonical_instruction_accounting() {

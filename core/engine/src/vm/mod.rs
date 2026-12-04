@@ -328,6 +328,10 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) direct_native_calls: u64,
 
+    /// The reads of a variable that a run of call operands appended to the stack.
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) binding_operand_reads: std::cell::Cell<u64>,
+
     /// The reads of a property of a primitive that its inline cache or its prototype chain
     /// served.
     #[cfg(test)]
@@ -1017,6 +1021,8 @@ impl Vm {
             native_builtin_fast_calls: 0,
             #[cfg(test)]
             direct_native_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            binding_operand_reads: std::cell::Cell::new(0),
             #[cfg(test)]
             primitive_reads: std::cell::Cell::new(0),
             #[cfg(test)]
