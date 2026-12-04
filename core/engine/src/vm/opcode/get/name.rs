@@ -1,8 +1,8 @@
-use boa_ast::scope::BindingLocatorScope;
+use boa_ast::scope::{BindingLocator, BindingLocatorScope};
 
 use crate::{
     Context, JsResult, JsValue,
-    environments::Environment,
+    environments::{Environment, missing_binding_error},
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
@@ -11,6 +11,23 @@ use crate::{
         opcode::{IndexOperand, Operation, RegisterOperand},
     },
 };
+
+/// Resolves the binding at `index` of the current code block through the environment chain
+/// and reads its value. The fast paths of the name reads fall back to it, so it stays out of
+/// the interpreter loop.
+#[cold]
+#[inline(never)]
+fn read_resolved_binding(
+    index: usize,
+    context: &mut Context,
+) -> JsResult<(JsValue, BindingLocator)> {
+    let mut binding_locator = context.vm.frame().code_block.bindings[index].clone();
+    context.find_runtime_binding(&mut binding_locator)?;
+    let result = context
+        .get_binding(&binding_locator)?
+        .ok_or_else(|| missing_binding_error(&binding_locator))?;
+    Ok((result, binding_locator))
+}
 
 /// `GetName` implements the Opcode Operation for `Opcode::GetName`
 ///
@@ -29,14 +46,7 @@ impl GetName {
             context.vm.set_register(value.into(), result);
             return Ok(());
         }
-
-        let mut binding_locator =
-            context.vm.frame().code_block.bindings[usize::from(index)].clone();
-        context.find_runtime_binding(&mut binding_locator)?;
-        let result = context.get_binding(&binding_locator)?.ok_or_else(|| {
-            let name = binding_locator.name().to_std_string_escaped();
-            JsNativeError::reference().with_message(format!("{name} is not defined"))
-        })?;
+        let (result, _) = read_resolved_binding(usize::from(index), context)?;
         context.vm.set_register(value.into(), result);
         Ok(())
     }
@@ -91,7 +101,18 @@ impl GetNameGlobal {
         if context.binding_locator_stable() {
             return Self::get_global(dst, ic_index, context);
         }
+        Self::operation_redirected(dst, binding_index, ic_index, context)
+    }
 
+    /// Reads the binding when direct eval or `with` can redirect the lookup.
+    #[cold]
+    #[inline(never)]
+    fn operation_redirected(
+        dst: RegisterOperand,
+        binding_index: usize,
+        ic_index: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<()> {
         let mut binding_locator = context.vm.frame().code_block.bindings[binding_index].clone();
         context.find_runtime_binding(&mut binding_locator)?;
 
@@ -99,10 +120,9 @@ impl GetNameGlobal {
             return Self::get_global(dst, ic_index, context);
         }
 
-        let result = context.get_binding(&binding_locator)?.ok_or_else(|| {
-            let name = binding_locator.name().to_std_string_escaped();
-            JsNativeError::reference().with_message(format!("{name} is not defined"))
-        })?;
+        let result = context
+            .get_binding(&binding_locator)?
+            .ok_or_else(|| missing_binding_error(&binding_locator))?;
 
         context.vm.set_register(dst.into(), result);
         Ok(())
@@ -212,13 +232,7 @@ impl GetNameGlobalAndLocator {
             return Ok(());
         }
 
-        let mut binding_locator = context.vm.frame().code_block.bindings[binding_index].clone();
-        context.find_runtime_binding(&mut binding_locator)?;
-        let result = context.get_binding(&binding_locator)?.ok_or_else(|| {
-            let name = binding_locator.name().to_std_string_escaped();
-            JsNativeError::reference().with_message(format!("{name} is not defined"))
-        })?;
-
+        let (result, binding_locator) = read_resolved_binding(binding_index, context)?;
         context
             .vm
             .push_binding_reference(BindingReference::Locator(binding_locator));
@@ -316,10 +330,9 @@ impl GetNameAndLocator {
         let mut binding_locator =
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
         context.find_runtime_binding(&mut binding_locator)?;
-        let result = context.get_binding(&binding_locator)?.ok_or_else(|| {
-            let name = binding_locator.name().to_std_string_escaped();
-            JsNativeError::reference().with_message(format!("{name} is not defined"))
-        })?;
+        let result = context
+            .get_binding(&binding_locator)?
+            .ok_or_else(|| missing_binding_error(&binding_locator))?;
 
         context
             .vm
@@ -358,10 +371,7 @@ impl GetNameOrUndefined {
         } else if binding_locator.is_global() {
             JsValue::undefined()
         } else {
-            let name = binding_locator.name().to_std_string_escaped();
-            return Err(JsNativeError::reference()
-                .with_message(format!("{name} is not defined"))
-                .into());
+            return Err(missing_binding_error(&binding_locator).into());
         };
 
         context.vm.set_register(value.into(), result);

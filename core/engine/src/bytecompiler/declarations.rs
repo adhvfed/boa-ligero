@@ -1056,7 +1056,7 @@ impl ByteCompiler<'_> {
                     let binding = self.lexical_scope.get_identifier_reference(ident);
                     let binding = self.insert_binding(binding);
                     reuse_argument_slots &= value.index() == 1
-                        && matches!(binding, BindingKind::Local(Some(index))
+                        && matches!(binding, BindingKind::Local(index)
                             if index == i as u32 + CallFrame::FUNCTION_PROLOGUE);
                     self.emit_binding_access(
                         BindingAccessOpcode::PutLexicalValue,

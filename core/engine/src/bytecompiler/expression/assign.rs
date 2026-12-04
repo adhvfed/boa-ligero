@@ -37,7 +37,7 @@ impl ByteCompiler<'_> {
 
         let name = self.resolve_identifier_expect(*name);
         let binding = self.lexical_scope.get_identifier_reference(name.clone());
-        let BindingKind::Local(Some(local)) = self.get_binding(&binding) else {
+        let BindingKind::Local(local) = self.get_binding(&binding) else {
             return false;
         };
         if self.lexical_scope.is_binding_mutable(&name) != Some(true) {

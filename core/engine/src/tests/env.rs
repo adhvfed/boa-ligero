@@ -318,3 +318,93 @@ fn eval_created_bindings_can_be_deleted_5333() {
         ),
     ]);
 }
+
+/// A read or a write of a binding before its declaration throws V8's message, wherever the
+/// binding lives: in a register, in an environment, in the script, behind `with`, as a class
+/// name or a parameter.
+#[test]
+fn a_binding_before_its_declaration_throws_cannot_access() {
+    let reference = |code: &'static str, message: &'static str| {
+        TestAction::assert_native_error(code, JsNativeErrorKind::Reference, message)
+    };
+    run_test_actions([
+        // Reads.
+        reference(
+            "(function () { x; let x; })()",
+            "Cannot access 'x' before initialization",
+        ),
+        reference(
+            "(function () { function g() { return y; } g(); let y; })()",
+            "Cannot access 'y' before initialization",
+        ),
+        reference(
+            "(function () { return typeof z; let z; })()",
+            "Cannot access 'z' before initialization",
+        ),
+        reference(
+            "(function () { with ({}) { w; } let w; })()",
+            "Cannot access 'w' before initialization",
+        ),
+        reference(
+            "(function () { class C extends C {} })()",
+            "Cannot access 'C' before initialization",
+        ),
+        reference(
+            "(function (a = b, b) {})()",
+            "Cannot access 'b' before initialization",
+        ),
+        reference(
+            "(function (a = () => b, b = a()) {})()",
+            "Cannot access 'b' before initialization",
+        ),
+        reference(
+            "(function () { u++; let u = 1; })()",
+            "Cannot access 'u' before initialization",
+        ),
+        reference(
+            "script1 + 1; let script1;",
+            "Cannot access 'script1' before initialization",
+        ),
+        // Writes.
+        reference(
+            "(function () { r = 1; let r; })()",
+            "Cannot access 'r' before initialization",
+        ),
+        reference(
+            "(function () { function g() { s = 1; } g(); let s; })()",
+            "Cannot access 's' before initialization",
+        ),
+        reference(
+            "(function () { 'use strict'; for (t of [1]) {} let t; })()",
+            "Cannot access 't' before initialization",
+        ),
+        reference(
+            "script2 = 1; let script2;",
+            "Cannot access 'script2' before initialization",
+        ),
+        // A name that does not exist is not defined.
+        TestAction::assert_native_error(
+            "(function () { return missing; })()",
+            JsNativeErrorKind::Reference,
+            "missing is not defined",
+        ),
+    ]);
+}
+
+/// A declaration initializes a binding in a register; only an assignment before it throws.
+#[test]
+fn a_declaration_initializes_a_binding_in_a_register() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            (function () {
+                class C {}
+                let [a] = [1];
+                const { b } = { b: 2 };
+                for (const c of [3]) { var d = c; }
+                for (let e in { k: 1 }) { var f = e; }
+                return [typeof C, a, b, d, f].join();
+            })()
+        "#},
+        js_str!("function,1,2,3,k"),
+    )]);
+}

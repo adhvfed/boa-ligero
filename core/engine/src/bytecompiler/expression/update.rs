@@ -29,7 +29,7 @@ impl ByteCompiler<'_> {
         };
         let name = ident.to_js_string(self.interner());
         let binding = self.lexical_scope.get_identifier_reference(name.clone());
-        let BindingKind::Local(Some(local)) = self.get_binding(&binding) else {
+        let BindingKind::Local(local) = self.get_binding(&binding) else {
             return None;
         };
         if self.lexical_scope.is_binding_mutable(&name) != Some(true) {
@@ -86,7 +86,7 @@ impl ByteCompiler<'_> {
                 //
                 // Skip for const bindings — they must fall through to emit ThrowMutateImmutable.
                 if is_lexical
-                    && let BindingKind::Local(Some(local_reg)) = &index
+                    && let BindingKind::Local(local_reg) = &index
                     && compiler
                         .lexical_scope
                         .set_mutable_binding(name.clone())

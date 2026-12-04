@@ -283,7 +283,7 @@ fn typeof_edge_cases() {
                 f();
             "#},
             JsNativeErrorKind::Reference,
-            "access of uninitialized binding",
+            "Cannot access 'x' before initialization",
         ),
         TestAction::assert_native_error(
             indoc! {r#"
@@ -294,7 +294,7 @@ fn typeof_edge_cases() {
                 f();
             "#},
             JsNativeErrorKind::Reference,
-            "access of uninitialized binding",
+            "Cannot access 'x' before initialization",
         ),
     ]);
 }

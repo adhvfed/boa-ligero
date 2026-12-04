@@ -29,6 +29,7 @@ mod runtime;
 pub(crate) use runtime::{
     DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
     PrivateNameCache, PrivateNameKind, ResolvedPrivateName, SavedEnvironments, ThisBindingStatus,
+    missing_binding_error, uninitialized_binding_message,
 };
 
 #[cfg(test)]

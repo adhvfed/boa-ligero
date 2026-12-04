@@ -43,7 +43,7 @@ use std::{
 use crate::{
     JsBigInt, JsString, SourceText, SpannedSourceText,
     builtins::function::{ThisMode, arguments::MappedArguments},
-    environments::PrivateNameCache,
+    environments::{PrivateNameCache, uninitialized_binding_message},
     js_string,
     optimizer::OptimizerOptions,
     vm::{
@@ -600,7 +600,11 @@ pub struct ByteCompiler<'ctx> {
 
 pub(crate) enum BindingKind {
     Stack(u32),
-    Local(Option<u32>),
+    /// A binding in a register.
+    Local(u32),
+    /// A binding that will be in a register, read before its declaration. The value is the
+    /// index of the message of the `ReferenceError` that an access throws.
+    Uninitialized(u32),
     Global(u32),
 }
 
@@ -844,7 +848,13 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
 
         if binding.local() {
-            return BindingKind::Local(self.local_binding_registers.get(binding).copied());
+            if let Some(&register) = self.local_binding_registers.get(binding) {
+                return BindingKind::Local(register);
+            }
+            let message = uninitialized_binding_message(binding.locator().name());
+            return BindingKind::Uninitialized(
+                self.get_or_insert_literal(Literal::String(message)),
+            );
         }
 
         if let Some(index) = self.bindings_map.get(&binding.locator()) {
@@ -871,12 +881,12 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
 
         if binding.local() {
-            return BindingKind::Local(Some(
+            return BindingKind::Local(
                 *self
                     .local_binding_registers
                     .entry(binding)
                     .or_insert_with(|| self.register_allocator.alloc_persistent().index()),
-            ));
+            );
         }
 
         if let Some(index) = self.bindings_map.get(&binding.locator()) {
@@ -895,6 +905,16 @@ impl<'ctx> ByteCompiler<'ctx> {
         let index = self.constants.len() as u32;
         self.constants.push(Constant::Function(function));
         index
+    }
+
+    /// Locates `binding` for an assignment. A lexical binding gets its register at its
+    /// declaration, so an assignment before the declaration finds it uninitialized.
+    fn binding_for_write(&mut self, binding: IdentifierReference) -> BindingKind {
+        if binding.is_lexical() {
+            self.get_binding(&binding)
+        } else {
+            self.insert_binding(binding)
+        }
     }
 
     fn emit_binding(&mut self, opcode: BindingOpcode, name: JsString, value: &Register) {
@@ -924,7 +944,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             }
             BindingOpcode::SetName => match self.lexical_scope.set_mutable_binding(name.clone()) {
                 Ok(binding) => {
-                    let index = self.insert_binding(binding);
+                    let index = self.binding_for_write(binding);
                     self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
                 }
                 Err(BindingLocatorError::MutateImmutable) => {
@@ -1076,14 +1096,11 @@ impl<'ctx> ByteCompiler<'ctx> {
                     .bytecode
                     .emit_delete_name(value.variable(), (*index).into()),
             },
-            BindingKind::Local(None) => {
-                let error_msg = self.get_or_insert_literal(Literal::String(js_string!(
-                    "access of uninitialized binding"
-                )));
+            BindingKind::Uninitialized(message) => {
                 self.bytecode
-                    .emit_throw_new_reference_error(error_msg.into());
+                    .emit_throw_new_reference_error((*message).into());
             }
-            BindingKind::Local(Some(index)) => match opcode {
+            BindingKind::Local(index) => match opcode {
                 BindingAccessOpcode::GetName
                 | BindingAccessOpcode::GetNameOrUndefined
                 | BindingAccessOpcode::GetNameAndLocator => {
@@ -1807,7 +1824,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 if is_lexical {
                     match self.lexical_scope.set_mutable_binding(name.clone()) {
                         Ok(binding) => {
-                            let index = self.insert_binding(binding);
+                            let index = self.binding_for_write(binding);
                             self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
                         }
                         Err(BindingLocatorError::MutateImmutable) => {
@@ -2201,7 +2218,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// The `inner_fn` passed in will be called before the register get deallocated.
     ///
     /// Callers must not emit code inside `inner_fn` that could write to a
-    /// mutable local binding — the operand handed back for a `Local(Some(reg))`
+    /// mutable local binding — the operand handed back for a `Local(reg)`
     /// identifier *is* the binding's storage. If `inner_fn` evaluates arbitrary
     /// JS (e.g. an assignment RHS) it can clobber that operand before the
     /// caller consumes it. Pass the intervening expressions to
@@ -2225,7 +2242,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             let name = self.resolve_identifier_expect(*ident);
             let binding = self.lexical_scope.get_identifier_reference(name);
             let index = self.get_binding(&binding);
-            if let BindingKind::Local(Some(local_reg)) = &index {
+            if let BindingKind::Local(local_reg) = &index {
                 if !following
                     .iter()
                     .any(|later| expression::writes_local_binding(later, ident.sym()))
@@ -2268,7 +2285,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             let resolved = self.resolve_identifier_expect(*name);
             let binding = self.lexical_scope.get_identifier_reference(resolved);
             let index = self.get_binding(&binding);
-            if let BindingKind::Local(Some(local_reg)) = &index {
+            if let BindingKind::Local(local_reg) = &index {
                 let snapshot = self.register_allocator.alloc();
                 self.bytecode
                     .emit_move(snapshot.variable(), RegisterOperand::from(*local_reg));
@@ -2631,7 +2648,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         let binding = self.lexical_scope.get_identifier_reference(ident.clone());
                         let index = self.insert_binding(binding);
                         // Arithmetic and bitwise lowering write the result after both operands.
-                        if let BindingKind::Local(Some(local)) = index
+                        if let BindingKind::Local(local) = index
                             && let Expression::Binary(binary) = expr.flatten()
                             && matches!(binary.op(), BinaryOp::Arithmetic(_) | BinaryOp::Bitwise(_))
                         {
@@ -3181,7 +3198,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         let binding = self.lexical_scope.get_identifier_reference(name);
                         let index = self.get_binding(&binding);
                         assert!(
-                            !matches!(index, BindingKind::Local(_)),
+                            !matches!(index, BindingKind::Local(_) | BindingKind::Uninitialized(_)),
                             "with binding cannot be local"
                         );
                         let function = self.register_allocator.alloc();

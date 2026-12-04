@@ -14,6 +14,26 @@ pub(crate) use self::{
     private::{PrivateEnvironment, PrivateNameCache, PrivateNameKind, ResolvedPrivateName},
 };
 
+/// The message of the `ReferenceError` for a read or a write of the binding `name` before its
+/// declaration ran.
+pub(crate) fn uninitialized_binding_message(name: &JsString) -> JsString {
+    JsString::from(format!(
+        "Cannot access '{}' before initialization",
+        name.to_std_string_escaped()
+    ))
+}
+
+/// The error for a read of `locator`, resolved at run time, that found no value. A property of
+/// the global object does not exist. Any other binding exists, so it is not initialized yet.
+pub(crate) fn missing_binding_error(locator: &BindingLocator) -> JsNativeError {
+    let message = if locator.is_global() {
+        format!("{} is not defined", locator.name().to_std_string_escaped())
+    } else {
+        uninitialized_binding_message(locator.name()).to_std_string_escaped()
+    };
+    JsNativeError::reference().with_message(message)
+}
+
 /// A single node in the environment chain.
 ///
 /// Each node holds one [`Environment`] and a pointer to its parent.
