@@ -4,6 +4,7 @@ mod allocation;
 mod cell;
 mod erased;
 mod generations;
+mod raw;
 mod std_types;
 mod weak;
 mod weak_map;

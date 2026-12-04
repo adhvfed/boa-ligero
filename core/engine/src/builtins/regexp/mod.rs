@@ -868,13 +868,13 @@ impl RegExp {
                 .regexp_without_proto()
                 .clone();
             template.set_prototype(prototype);
-            template.create(regexp, vec![0.into()])
+            template.create(regexp, [0.into()])
         } else {
             context
                 .intrinsics()
                 .templates()
                 .regexp()
-                .create(regexp, vec![0.into()])
+                .create(regexp, [0.into()])
         };
 
         // 23. Return obj.
@@ -1711,7 +1711,7 @@ impl RegExp {
                 .regexp_match_array()
                 .create_with_indexed_properties(
                     Array,
-                    vec![
+                    [
                         JsValue::new(elements.len()),
                         JsValue::new(last_index),
                         input.clone().into(),

@@ -539,7 +539,7 @@ impl Promise {
         // 6. Perform ! CreateDataPropertyOrThrow(obj, "reject", promiseCapability.[[Reject]]).
         let obj = context.intrinsics().templates().with_resolvers().create(
             OrdinaryObject,
-            vec![promise.into(), resolve.into(), reject.into()],
+            [promise.into(), resolve.into(), reject.into()],
         );
 
         // 7. Return obj.

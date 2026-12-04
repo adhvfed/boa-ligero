@@ -7,7 +7,9 @@ use super::{
     short_methods::{BYTECODE_LIMIT, INSTRUCTION_LIMIT, Plan, REGISTER_LIMIT},
 };
 use crate::{
-    Context, JsObject, JsValue, builtins::function::OrdinaryFunction, object::ErasedObject,
+    Context, JsObject, JsValue,
+    builtins::function::OrdinaryFunction,
+    object::{ErasedObject, ObjectStorage},
     vm::CodeBlock,
 };
 
@@ -176,7 +178,7 @@ impl Initializer {
                     // No guarded operation has changed the receiver. An exit
                     // before here leaves every assignment to the ordinary VM.
                     let properties = object.properties_mut();
-                    properties.storage = writes.into_iter().cloned().collect::<Vec<_>>().into();
+                    properties.storage = ObjectStorage::from_values(writes.into_iter().cloned());
                     properties.shape = shape;
                     return Some(executed);
                 }

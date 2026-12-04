@@ -106,7 +106,7 @@ impl ModuleNamespace {
                 exports,
                 resolved_bindings,
             },
-            vec![js_string!("Module").into()],
+            [js_string!("Module").into()],
         )
     }
 
