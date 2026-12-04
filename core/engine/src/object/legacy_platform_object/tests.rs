@@ -1389,6 +1389,57 @@ fn a_claim_of_no_names_lets_reads_use_the_caches_until_a_name_appears() {
 }
 
 #[test]
+fn a_claim_of_no_names_invalidates_method_call_operands() {
+    for (mode, mut context) in contexts() {
+        let mut run = |source: &str| {
+            context
+                .eval(Source::from_bytes(source))
+                .unwrap_or_else(|error| panic!("{mode}: {error}"))
+        };
+        run(r#"
+            var ds = makeBag('dataset');
+            function callLocal(d) { return d.method(); }
+            var callCaptured = (function () {
+                var target = ds;
+                return function () { return target.method(); };
+            })();
+            __claim(ds, false);
+            for (var i = 0; i < 50; i++) {
+                callLocal(ds);
+                callCaptured();
+            }
+            "#);
+        let before = NAMED_CALLS.with(Cell::get);
+        run("for (var i = 0; i < 50; i++) { callLocal(ds); callCaptured(); }");
+        assert_eq!(
+            NAMED_CALLS.with(Cell::get),
+            before,
+            "{mode}: warmed method-call sites should hit the IC while the claim stands"
+        );
+
+        let result = run(r#"
+            var out = [callLocal(ds), callCaptured()];
+            __put(ds, 'method', 9);
+            __claim(ds, true);
+            try { out.push(callLocal(ds)); } catch (e) { out.push(e.name); }
+            try { out.push(callCaptured()); } catch (e) { out.push(e.name); }
+            __drop(ds, 'method');
+            __claim(ds, false);
+            out.push(callLocal(ds), callCaptured());
+            out.join();
+            "#);
+        assert_eq!(
+            result
+                .to_string(&mut context)
+                .unwrap()
+                .to_std_string_escaped(),
+            "proto method,proto method,TypeError,TypeError,proto method,proto method",
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn a_claim_of_no_names_does_not_serve_a_second_prototype_after_a_name_appears() {
     check(
         r#"
