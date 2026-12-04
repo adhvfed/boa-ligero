@@ -1459,7 +1459,7 @@ impl Vm {
         self.frame_mut().pc += place.collector_width();
         match place {
             ResultPlace::STACK => self.stack.push(value),
-            ResultPlace::DISCARD => drop(value),
+            ResultPlace::DISCARD => value.release(),
             ResultPlace::ACCUMULATOR => self.set_return_value(value),
             register => self.set_register(register.to_bits() as usize, value),
         }
@@ -1501,7 +1501,7 @@ impl Vm {
     }
 
     pub(crate) fn set_return_value(&mut self, value: JsValue) {
-        self.return_value = value;
+        self.return_value.overwrite(value);
     }
 
     pub(crate) fn take_return_value(&mut self) -> JsValue {

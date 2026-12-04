@@ -472,7 +472,13 @@ pub(crate) fn call_native_on_stack(
             .stack
             .calling_convention_take_call(argument_count, &mut args);
         let function = callee(function, on_stack);
-        invoke_native(function, &this, &args, native_source_info, context)
+        let result = invoke_native(function, &this, &args, native_source_info, context);
+        // The receiver and the arguments are often primitives, which need no drop glue.
+        this.release();
+        while let Some(argument) = args.pop() {
+            argument.release();
+        }
+        result
     } else {
         let args = context
             .vm
