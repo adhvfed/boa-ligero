@@ -205,6 +205,16 @@ pub(super) unsafe fn interpret_method_call(
     }
 }
 
+/// How [`Call::try_call`] ended when it did not throw.
+pub(super) enum CallOutcome {
+    /// The callee's frame is the current frame. Its return delivers the result.
+    Entered,
+    /// The result is on the stack, in the place of the call's operands.
+    OnStack,
+    /// The call is complete, and its operands are off the stack.
+    Returned(JsValue),
+}
+
 /// `Call` implements the Opcode Operation for `Opcode::Call`
 ///
 /// Operation:
@@ -440,18 +450,22 @@ impl Call {
         context: &mut Context,
     ) -> ControlFlow<crate::vm::CompletionRecord> {
         match Self::try_call::<SHORT_METHODS, BOXED>(argument_count, context) {
-            Ok(false) => Self::enter_callee(ResultPlace::STACK, context),
-            Ok(true) => ControlFlow::Continue(()),
+            Ok(CallOutcome::Entered) => Self::enter_callee(ResultPlace::STACK, context),
+            Ok(CallOutcome::OnStack) => ControlFlow::Continue(()),
+            Ok(CallOutcome::Returned(value)) => {
+                context.vm.stack.push(value);
+                ControlFlow::Continue(())
+            }
             Err(error) => context.handle_error(error),
         }
     }
 
-    /// Call the prepared operands. Returns whether the result is complete.
+    /// Call the prepared operands.
     #[inline(always)]
     pub(super) fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
         argument_count: IndexOperand,
         context: &mut Context,
-    ) -> JsResult<bool> {
+    ) -> JsResult<CallOutcome> {
         let argument_count = usize::from(argument_count);
         let func = std::ptr::from_ref(
             context
@@ -488,7 +502,7 @@ impl Call {
                         reuse_arguments,
                         CallFrameFlags::empty(),
                     );
-                    return Ok(false);
+                    return Ok(CallOutcome::Entered);
                 }
             }
             // SAFETY: The type was checked above.
@@ -528,7 +542,7 @@ impl Call {
                                     .vm
                                     .stack
                                     .calling_convention_complete_fast_call(argument_count, result);
-                                return Ok(true);
+                                return Ok(CallOutcome::OnStack);
                             }
                         }
                         super::short_methods::Plan::Forward(call) => {
@@ -564,7 +578,7 @@ impl Call {
                                         context.vm.boxed_prepared_forward_calls += 1;
                                     }
                                 }
-                                return Ok(false);
+                                return Ok(CallOutcome::Entered);
                             }
                         }
                         super::short_methods::Plan::Body(_)
@@ -589,7 +603,7 @@ impl Call {
                     reuse_arguments,
                     CallFrameFlags::empty(),
                 );
-                return Ok(false);
+                return Ok(CallOutcome::Entered);
             }
 
             // The general path can complete the call and release the stack's
@@ -599,7 +613,7 @@ impl Call {
             if !matches!(completed, Ok(false)) {
                 // End the borrow before the callee's reference.
                 drop(function);
-                return completed;
+                return completed.map(|_| CallOutcome::OnStack);
             }
             prepare_function_call::<BOXED>(
                 &callee,
@@ -607,7 +621,7 @@ impl Call {
                 argument_count,
                 &mut InternalMethodCallContext::new(context),
             )?;
-            return Ok(false);
+            return Ok(CallOutcome::Entered);
         }
         Self::call_other(&object, argument_count, context)
     }
@@ -619,11 +633,18 @@ impl Call {
         object: &JsObject,
         argument_count: usize,
         context: &mut Context,
-    ) -> JsResult<bool> {
+    ) -> JsResult<CallOutcome> {
         if !is_native_function_object(object) {
             return JsObject::clone(object)
                 .__call__(argument_count)
-                .resolve(context);
+                .resolve(context)
+                .map(|complete| {
+                    if complete {
+                        CallOutcome::OnStack
+                    } else {
+                        CallOutcome::Entered
+                    }
+                });
         }
         // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
         // `Math.imul`, completes here without a native call. The leaf runs after the read of
@@ -662,15 +683,15 @@ impl Call {
         if let Some(leaf) = leaf
             && run_leaf(leaf, argument_count, context)
         {
-            return Ok(true);
+            return Ok(CallOutcome::OnStack);
         }
 
         if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
-            return Ok(true);
+            return Ok(CallOutcome::OnStack);
         }
 
         if is_string_replace && Self::try_literal_regexp_replace(argument_count, context)? {
-            return Ok(true);
+            return Ok(CallOutcome::OnStack);
         }
 
         #[cfg(test)]
@@ -678,10 +699,8 @@ impl Call {
             context.vm.direct_native_calls += 1;
         }
         // The function of the call on the stack is `object`.
-        let result =
-            call_native_on_stack(None, argument_count, NativeSourceInfo::caller(), context)?;
-        context.vm.stack.push(result);
-        Ok(true)
+        call_native_on_stack(None, argument_count, NativeSourceInfo::caller(), context)
+            .map(CallOutcome::Returned)
     }
 
     /// Set the place of the new frame's result. A denied leaf also runs here.

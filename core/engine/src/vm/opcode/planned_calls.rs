@@ -6,7 +6,9 @@
 
 use std::{ops::ControlFlow, ptr::NonNull};
 
-use super::{Argument, Call, IndexOperand, New, Opcode, REGISTER_INSTRUCTION_WIDTH, read};
+use super::{
+    Argument, Call, IndexOperand, New, Opcode, REGISTER_INSTRUCTION_WIDTH, call::CallOutcome, read,
+};
 use crate::{
     Context,
     vm::{CompletionRecord, ResultPlace},
@@ -100,21 +102,31 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
     // Delivering the result advances it.
     context.vm.frame_mut().pc = pc + REGISTER_INSTRUCTION_WIDTH;
     let completed = if CONSTRUCT {
-        New::try_construct(argument_count, context)
+        New::try_construct(argument_count, context).map(|complete| {
+            if complete {
+                CallOutcome::OnStack
+            } else {
+                CallOutcome::Entered
+            }
+        })
     } else {
         Call::try_call::<true, false>(argument_count, context)
     };
     let control = match completed {
-        Ok(true) => {
+        Ok(CallOutcome::Returned(value)) => {
+            context.deliver_call_result(result, value);
+            ControlFlow::Continue(())
+        }
+        Ok(CallOutcome::OnStack) => {
             let value = context.vm.stack.pop();
             context.deliver_call_result(result, value);
             ControlFlow::Continue(())
         }
-        Ok(false) if CONSTRUCT => {
+        Ok(CallOutcome::Entered) if CONSTRUCT => {
             context.vm.frame_mut().result_place = result;
             ControlFlow::Continue(())
         }
-        Ok(false) => Call::enter_callee(result, context),
+        Ok(CallOutcome::Entered) => Call::enter_callee(result, context),
         Err(error) => context.handle_error(error),
     };
     if let ControlFlow::Break(record) = control {
