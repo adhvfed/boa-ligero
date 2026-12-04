@@ -277,6 +277,13 @@ fn an_error_from_javascript_through_a_native_function_keeps_its_frames() {
 }
 
 #[test]
+fn an_anonymous_function_is_not_top_level_code_in_the_text() {
+    let error = thrown(&[("app.js", "[1].map(() => null.x);")]);
+    let text = error.to_string();
+    assert!(text.contains("\n    at <anonymous> (app.js:1:"), "{text}");
+}
+
+#[test]
 fn an_error_that_never_ran_has_no_frames() {
     let error = JsError::from_opaque(js_string!("x").into());
     assert_eq!(error.stack_frames(), Vec::new());
@@ -328,5 +335,13 @@ fn a_native_function_in_a_callback_of_a_native_function_has_its_own_frame() {
             "f app.js:2:17",
             "<main> app.js:4:2"
         ]
+    );
+    let text = error.to_string();
+    assert!(
+        text.ends_with(
+            "(app.js:2:35)\n    at parse (native)\n    at <anonymous> (app.js:2:35)\n    \
+             at map (native)\n    at f (app.js:2:17)\n    at <main> (app.js:4:2)"
+        ),
+        "{text}"
     );
 }

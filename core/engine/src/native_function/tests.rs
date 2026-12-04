@@ -398,7 +398,7 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "var o = { m: Object.keys };\nfunction f() {\n  return [0].map(() => o.m(null));\n}\nf();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :3:27)\n    at keys (native)\n    at <main> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :3:27)\n    at keys (native)\n    at <anonymous> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
         ),
         (
             "Reflect.apply(Object.keys, undefined, [null]);",

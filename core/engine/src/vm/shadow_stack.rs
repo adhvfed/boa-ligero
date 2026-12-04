@@ -148,11 +148,13 @@ impl Display for DisplayShadowEntry<'_> {
             }
             ShadowEntry::Bytecode { pc, source_info } => {
                 if self.show_function_name {
+                    // Top-level code has the name `<main>` or `<eval>`, so an empty name
+                    // is a function without a name.
                     let has_function_name = !source_info.function_name().is_empty();
                     if has_function_name {
                         write!(f, "{}", source_info.function_name().to_std_string_escaped())?;
                     } else {
-                        f.write_str("<main>")?;
+                        f.write_str("<anonymous>")?;
                     }
                 }
                 f.write_str(" (")?;
