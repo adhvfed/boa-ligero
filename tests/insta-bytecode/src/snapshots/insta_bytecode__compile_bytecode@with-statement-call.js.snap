@@ -30,4 +30,5 @@ Bindings:
     0000: fn, scope: GlobalObject
 Handlers: <empty>
 Source Map:
-    0000: 69..79: (14, 5)
+    0000: 41..69: (14, 3)
+    0001: 69..79: (14, 5)

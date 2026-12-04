@@ -3,6 +3,7 @@ use crate::{
     vm::opcode::BindingOpcode,
 };
 use boa_ast::{
+    Spanned,
     pattern::{ArrayPatternElement, ObjectPatternElement, Pattern},
     property::PropertyName,
 };
@@ -74,7 +75,8 @@ impl ByteCompiler<'_> {
                                 self.patch_jump(skip);
                             }
 
-                            self.emit_binding(def, ident.to_js_string(self.interner()), &dst);
+                            let name = ident.to_js_string(self.interner());
+                            self.emit_binding_at(def, name, Some(ident.span().start()), &dst);
                             self.register_allocator.dealloc(dst);
                         }
                         //  BindingRestProperty : ... BindingIdentifier
@@ -94,7 +96,8 @@ impl ByteCompiler<'_> {
                             while let Some(r) = excluded_keys_registers.pop() {
                                 self.register_allocator.dealloc(r);
                             }
-                            self.emit_binding(def, ident.to_js_string(self.interner()), &value);
+                            let name = ident.to_js_string(self.interner());
+                            self.emit_binding_at(def, name, Some(ident.span().start()), &value);
                             self.register_allocator.dealloc(value);
                         }
                         AssignmentRestPropertyAccess { access } => {
@@ -289,7 +292,8 @@ impl ByteCompiler<'_> {
                     self.patch_jump(skip);
                 }
 
-                self.emit_binding(def, ident.to_js_string(self.interner()), &value);
+                let name = ident.to_js_string(self.interner());
+                self.emit_binding_at(def, name, Some(ident.span().start()), &value);
                 self.register_allocator.dealloc(value);
             }
             PropertyAccess {
@@ -342,7 +346,8 @@ impl ByteCompiler<'_> {
             SingleNameRest { ident } => {
                 let value = self.register_allocator.alloc();
                 self.bytecode.emit_iterator_to_array(value.variable());
-                self.emit_binding(def, ident.to_js_string(self.interner()), &value);
+                let name = ident.to_js_string(self.interner());
+                self.emit_binding_at(def, name, Some(ident.span().start()), &value);
                 self.register_allocator.dealloc(value);
             }
             PropertyAccessRest { access } => {

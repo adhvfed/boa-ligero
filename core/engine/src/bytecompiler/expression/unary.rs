@@ -1,6 +1,6 @@
 use crate::bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Register, ToJsString};
-use boa_ast::Expression;
 use boa_ast::expression::operator::{Unary, unary::UnaryOp};
+use boa_ast::{Expression, Spanned};
 
 impl ByteCompiler<'_> {
     pub(crate) fn compile_unary(&mut self, unary: &Unary, dst: &Register) {
@@ -36,11 +36,14 @@ impl ByteCompiler<'_> {
             UnaryOp::TypeOf => {
                 match unary.target().flatten() {
                     Expression::Identifier(identifier) => {
+                        let position = Some(unary.span().start());
                         let identifier = identifier.to_js_string(self.interner());
                         let binding = self.lexical_scope.get_identifier_reference(identifier);
                         let index = self.get_binding(&binding);
-                        self.emit_binding_access(
+                        self.emit_name_access(
                             BindingAccessOpcode::GetNameOrUndefined,
+                            position,
+                            &binding,
                             &index,
                             dst,
                         );

@@ -222,6 +222,69 @@ fn compact_map_matches_its_entries() {
     }
 }
 
+/// A read of a name that cannot throw adds no entry to the source map: a name in a register,
+/// a `var` and a parameter that a closure captured. A read of a global name does.
+#[test]
+fn only_names_that_can_throw_have_a_position() {
+    use crate::{
+        Context, Source,
+        script::Script,
+        vm::{CodeBlock, Constant},
+    };
+
+    fn positions(code: &CodeBlock, name: &str, out: &mut Vec<Vec<Option<Position>>>) {
+        if code.name().to_std_string_escaped() == name {
+            let mut found = code
+                .source_info
+                .map()
+                .entries()
+                .map(|entry| entry.position)
+                .collect::<Vec<_>>();
+            found.dedup();
+            out.push(found);
+        }
+        for constant in &code.constants {
+            if let Constant::Function(function) = constant {
+                positions(function, name, out);
+            }
+        }
+    }
+
+    let source = indoc::indoc! {"
+        function plain(a, b) {
+          var c = a + b;
+          let d = c;
+          return d + a + c;
+        }
+        function outer(p) {
+          var v = p;
+          return function inner() {
+            return p + v + p;
+          };
+        }
+        function global() {
+          return 1 + Math;
+        }
+    "};
+    let context = &mut Context::default();
+    context.set_lazy_functions(false);
+    let script = Script::parse(Source::from_bytes(source), None, context).expect("parse");
+    let code = script.codeblock(context).expect("compile");
+    let body = |line, column| Some(Position::new(line, column));
+    for (name, expected) in [
+        ("plain", vec![body(1, 22), None]),
+        ("inner", vec![body(8, 27), None]),
+        (
+            "global",
+            vec![body(12, 19), body(13, 14), body(12, 19), None],
+        ),
+    ] {
+        let mut found = Vec::new();
+        positions(&code, name, &mut found);
+        assert_eq!(found, [expected], "{name}");
+    }
+}
+
 /// Prints the size of the source maps of the bundles in `tools/bench-compare/bundle-corpus`,
 /// with every nested function compiled. Run it with
 /// `cargo test -p boa_engine --lib bundle_source_map_size -- --ignored --nocapture`.

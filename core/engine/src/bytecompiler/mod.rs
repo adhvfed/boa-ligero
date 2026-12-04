@@ -918,6 +918,18 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     fn emit_binding(&mut self, opcode: BindingOpcode, name: JsString, value: &Register) {
+        self.emit_binding_at(opcode, name, None, value);
+    }
+
+    /// Like [`Self::emit_binding`]. When an assignment can throw, an error points at
+    /// `position`, the name in the source.
+    fn emit_binding_at(
+        &mut self,
+        opcode: BindingOpcode,
+        name: JsString,
+        position: Option<Position>,
+        value: &Register,
+    ) {
         match opcode {
             BindingOpcode::Var => {
                 let binding = self.variable_scope.get_identifier_reference(name);
@@ -926,33 +938,22 @@ impl<'ctx> ByteCompiler<'ctx> {
                     self.emit_binding_access(BindingAccessOpcode::DefVar, &index, value);
                 }
             }
-            BindingOpcode::InitVar => match self.lexical_scope.set_mutable_binding(name.clone()) {
-                Ok(binding) => {
-                    let index = self.insert_binding(binding);
-                    self.emit_binding_access(BindingAccessOpcode::DefInitVar, &index, value);
-                }
-                Err(BindingLocatorError::MutateImmutable) => {
-                    let index = self.get_or_insert_string(name);
-                    self.bytecode.emit_throw_mutate_immutable(index.into());
-                }
-                Err(BindingLocatorError::Silent) => {}
-            },
+            BindingOpcode::InitVar => {
+                self.emit_set_mutable_binding(
+                    BindingAccessOpcode::DefInitVar,
+                    name,
+                    position,
+                    value,
+                );
+            }
             BindingOpcode::InitLexical => {
                 let binding = self.lexical_scope.get_identifier_reference(name);
                 let index = self.insert_binding(binding);
                 self.emit_binding_access(BindingAccessOpcode::PutLexicalValue, &index, value);
             }
-            BindingOpcode::SetName => match self.lexical_scope.set_mutable_binding(name.clone()) {
-                Ok(binding) => {
-                    let index = self.binding_for_write(binding);
-                    self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
-                }
-                Err(BindingLocatorError::MutateImmutable) => {
-                    let index = self.get_or_insert_string(name);
-                    self.bytecode.emit_throw_mutate_immutable(index.into());
-                }
-                Err(BindingLocatorError::Silent) => {}
-            },
+            BindingOpcode::SetName => {
+                self.emit_set_mutable_binding(BindingAccessOpcode::SetName, name, position, value);
+            }
         }
     }
 
@@ -1117,6 +1118,77 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
                 BindingAccessOpcode::DeleteName => self.bytecode.emit_store_false(value.variable()),
             },
+        }
+    }
+
+    /// Whether an access of a name can throw or run JavaScript.
+    ///
+    /// A name in a register, and a name in an environment outside `with` that is always
+    /// initialized, has a value. Any other name can be missing or not initialized yet, or it
+    /// can be a property of the global object or of a `with` object, which can have a
+    /// getter, a setter or a proxy.
+    fn name_access_can_throw(&self, reference: &IdentifierReference, kind: &BindingKind) -> bool {
+        match kind {
+            BindingKind::Local(_) => false,
+            BindingKind::Uninitialized(_) | BindingKind::Global(_) => true,
+            BindingKind::Stack(_) => self.in_with || !reference.is_always_initialized(),
+        }
+    }
+
+    /// Runs `emit` with `position` in the source map, so an error that its instructions
+    /// throw points at `position`.
+    fn with_source_position(&mut self, position: Option<Position>, emit: impl FnOnce(&mut Self)) {
+        let Some(position) = position else {
+            emit(self);
+            return;
+        };
+        self.push_source_position(position);
+        emit(self);
+        self.pop_source_position();
+    }
+
+    /// Emits an access of the name `reference`, which `kind` locates. When the access can
+    /// throw, an error points at `position`, the name in the source.
+    fn emit_name_access(
+        &mut self,
+        opcode: BindingAccessOpcode,
+        position: Option<Position>,
+        reference: &IdentifierReference,
+        kind: &BindingKind,
+        value: &Register,
+    ) {
+        let position = position.filter(|_| self.name_access_can_throw(reference, kind));
+        self.with_source_position(position, |compiler| {
+            compiler.emit_binding_access(opcode, kind, value);
+        });
+    }
+
+    /// Emits a write of `value` to the mutable binding `name` with `opcode`: an assignment, or
+    /// with `DefInitVar` an initialization. When the write can throw, an error points at
+    /// `position`, the name in the source.
+    fn emit_set_mutable_binding(
+        &mut self,
+        opcode: BindingAccessOpcode,
+        name: JsString,
+        position: Option<Position>,
+        value: &Register,
+    ) {
+        match self.lexical_scope.set_mutable_binding(name.clone()) {
+            Ok(binding) => {
+                let index = if matches!(opcode, BindingAccessOpcode::DefInitVar) {
+                    self.insert_binding(binding.clone())
+                } else {
+                    self.binding_for_write(binding.clone())
+                };
+                self.emit_name_access(opcode, position, &binding, &index, value);
+            }
+            Err(BindingLocatorError::MutateImmutable) => {
+                let index = self.get_or_insert_string(name);
+                self.with_source_position(position, |compiler| {
+                    compiler.bytecode.emit_throw_mutate_immutable(index.into());
+                });
+            }
+            Err(BindingLocatorError::Silent) => {}
         }
     }
 
@@ -1701,8 +1773,8 @@ impl<'ctx> ByteCompiler<'ctx> {
 
     fn access_get(&mut self, access: Access<'_>, dst: &Register) {
         match access {
-            Access::Variable { name } => {
-                let name = self.resolve_identifier_expect(name);
+            Access::Variable { name: ident } => {
+                let name = self.resolve_identifier_expect(ident);
                 let binding = self.lexical_scope.get_identifier_reference(name);
                 let index = self.get_binding(&binding);
                 if !self.in_with
@@ -1711,7 +1783,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                     self.bytecode.emit_move(dst.variable(), cached_reg.into());
                     return;
                 }
-                self.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
+                let position = Some(ident.span().start());
+                self.emit_name_access(
+                    BindingAccessOpcode::GetName,
+                    position,
+                    &binding,
+                    &index,
+                    dst,
+                );
             }
             Access::Property { access } => match access {
                 PropertyAccess::Simple(access) => {
@@ -1807,34 +1886,42 @@ impl<'ctx> ByteCompiler<'ctx> {
         F: FnOnce(&mut ByteCompiler<'_>) -> &'a Register,
     {
         match access {
-            Access::Variable { name } => {
-                let name = self.resolve_identifier_expect(name);
+            Access::Variable { name: ident } => {
+                let position = Some(ident.span().start());
+                let name = self.resolve_identifier_expect(ident);
                 let binding = self.lexical_scope.get_identifier_reference(name.clone());
                 let is_lexical = binding.is_lexical();
                 let index = self.get_binding(&binding);
 
                 let value = self.register_allocator.alloc();
                 if !is_lexical {
-                    self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
+                    self.emit_name_access(
+                        BindingAccessOpcode::GetLocator,
+                        position,
+                        &binding,
+                        &index,
+                        &value,
+                    );
                 }
                 self.register_allocator.dealloc(value);
 
                 let value = expr_fn(self);
 
                 if is_lexical {
-                    match self.lexical_scope.set_mutable_binding(name.clone()) {
-                        Ok(binding) => {
-                            let index = self.binding_for_write(binding);
-                            self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
-                        }
-                        Err(BindingLocatorError::MutateImmutable) => {
-                            let index = self.get_or_insert_string(name);
-                            self.bytecode.emit_throw_mutate_immutable(index.into());
-                        }
-                        Err(BindingLocatorError::Silent) => {}
-                    }
+                    self.emit_set_mutable_binding(
+                        BindingAccessOpcode::SetName,
+                        name,
+                        position,
+                        value,
+                    );
                 } else {
-                    self.emit_binding_access(BindingAccessOpcode::SetNameByLocator, &index, value);
+                    self.emit_name_access(
+                        BindingAccessOpcode::SetNameByLocator,
+                        position,
+                        &binding,
+                        &index,
+                        value,
+                    );
                 }
             }
             Access::Property { access } => match access {
@@ -2642,11 +2729,12 @@ impl<'ctx> ByteCompiler<'ctx> {
     fn compile_var_decl(&mut self, decl: &VarDeclaration) {
         for variable in decl.0.as_ref() {
             match variable.binding() {
-                Binding::Identifier(ident) => {
-                    let ident = ident.to_js_string(self.interner());
+                Binding::Identifier(identifier) => {
+                    let position = Some(identifier.span().start());
+                    let ident = identifier.to_js_string(self.interner());
                     if let Some(expr) = variable.init() {
                         let binding = self.lexical_scope.get_identifier_reference(ident.clone());
-                        let index = self.insert_binding(binding);
+                        let index = self.insert_binding(binding.clone());
                         // Arithmetic and bitwise lowering write the result after both operands.
                         if let BindingKind::Local(local) = index
                             && let Expression::Binary(binary) = expr.flatten()
@@ -2656,10 +2744,18 @@ impl<'ctx> ByteCompiler<'ctx> {
                             continue;
                         }
                         let value = self.register_allocator.alloc();
-                        self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
+                        self.emit_name_access(
+                            BindingAccessOpcode::GetLocator,
+                            position,
+                            &binding,
+                            &index,
+                            &value,
+                        );
                         self.compile_expr(expr, &value);
-                        self.emit_binding_access(
+                        self.emit_name_access(
                             BindingAccessOpcode::SetNameByLocator,
+                            position,
+                            &binding,
                             &index,
                             &value,
                         );
@@ -3202,8 +3298,10 @@ impl<'ctx> ByteCompiler<'ctx> {
                             "with binding cannot be local"
                         );
                         let function = self.register_allocator.alloc();
-                        self.emit_binding_access(
+                        self.emit_name_access(
                             BindingAccessOpcode::GetNameAndLocator,
+                            Some(ident.span().start()),
+                            &binding,
                             &index,
                             &function,
                         );

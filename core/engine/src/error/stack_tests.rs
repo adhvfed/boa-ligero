@@ -392,3 +392,176 @@ fn a_native_function_without_a_name_is_anonymous_in_the_text() {
     let text = JsError::from_opaque(reason).to_string();
     assert!(text.ends_with("\n    at <anonymous> (native)"), "{text}");
 }
+
+/// The frames of the error that `f` in `code` throws. The script calls `f` 200 times, so the
+/// JIT compiles it in builds with the JIT, and keeps the last error. Also returns whether the
+/// JIT compiled a function.
+fn frames_of_f(code: &str) -> (Vec<String>, bool) {
+    let context = &mut Context::default();
+    let source = format!(
+        "{code}\nvar caught;\nfor (var i = 0; i < 200; i++) {{ try {{ f(); }} catch (e) {{ caught = e; }} }}"
+    );
+    context
+        .eval(Source::from_bytes(&source).with_path(Path::new("case.js")))
+        .expect("the script runs");
+    context.run_jobs().expect("the jobs run");
+    let caught = context
+        .global_object()
+        .get(js_string!("caught"), context)
+        .expect("read `caught`");
+    assert!(!caught.is_undefined(), "`f` throws:\n{code}");
+    #[cfg(feature = "jit")]
+    let compiled = context
+        .jit_stats()
+        .is_some_and(|stats| stats.native_compilations > 0);
+    #[cfg(not(feature = "jit"))]
+    let compiled = false;
+    (frames(&JsError::from_opaque(caught)), compiled)
+}
+
+#[test]
+fn an_error_from_a_name_shows_the_name() {
+    // Each case is the code and the frame that shows the error: the innermost one, or for a
+    // getter, the one that reads the name. The column is that of the name.
+    let cases = [
+        // A read of an undeclared name.
+        ("function f() {\n  return 1 + nope;\n}", "f case.js:2:14"),
+        (
+            "function f() {\n  'use strict';\n  return 1 + nope;\n}",
+            "f case.js:3:14",
+        ),
+        // Before the declaration: in a register, in an environment, of the script.
+        (
+            "function f() {\n  var a = 1 + x;\n  let x = 2;\n}",
+            "f case.js:2:15",
+        ),
+        (
+            "function f() {\n  function g() { return 1 + y; }\n  g();\n  let y;\n}",
+            "g case.js:2:29",
+        ),
+        ("function f(a = b, b) {\n  return a;\n}", "f case.js:1:16"),
+        (
+            "function f(a = () => b, b = a()) {\n  return b;\n}",
+            " case.js:1:22",
+        ),
+        // `typeof` throws only for a name before its declaration.
+        (
+            "function f() {\n  var t = typeof z;\n  let z;\n}",
+            "f case.js:2:11",
+        ),
+        // A write: of an undeclared name in strict code, before the declaration.
+        (
+            "function f() {\n  'use strict';\n  [nope] = [1];\n}",
+            "f case.js:3:4",
+        ),
+        (
+            "function f() {\n  'use strict';\n  for (nope of [1]) {}\n}",
+            "f case.js:3:8",
+        ),
+        (
+            "function f() {\n  var v = 1;\n  w = v;\n  let w;\n}",
+            "f case.js:3:3",
+        ),
+        // `with`, and a name in a closure.
+        (
+            "function f() {\n  with ({}) {\n    return 1 + nope;\n  }\n}",
+            "f case.js:3:16",
+        ),
+        (
+            "function f() {\n  var k = 1;\n  return (function () {\n    return k + nope;\n  })();\n}",
+            " case.js:4:16",
+        ),
+        // In the run of call operands: the function, an argument, a method's argument.
+        (
+            "function c() {}\nfunction f() {\n  return c(1) + nope();\n}",
+            "f case.js:3:17",
+        ),
+        (
+            "function c() {}\nfunction f() {\n  return c(1, 2, nope);\n}",
+            "f case.js:3:18",
+        ),
+        (
+            "var o = { m() {} };\nfunction f() {\n  return o.m(1, nope);\n}",
+            "f case.js:3:17",
+        ),
+        (
+            "function c() {}\nfunction f() {\n  function g() { return c(1, w); }\n  g();\n  let w;\n}",
+            "g case.js:3:30",
+        ),
+        // A generator after `yield`.
+        (
+            "function* gen() {\n  yield 1;\n  yield 1 + nope;\n}\nfunction f() {\n  var it = gen();\n  it.next();\n  it.next();\n}",
+            "gen case.js:3:13",
+        ),
+        // `eval` code.
+        (
+            "function f() {\n  eval('1;\\n  1 + nope');\n}",
+            "<eval> eval:2:7",
+        ),
+    ];
+    let mut compiled_any = false;
+    for (code, expected) in cases {
+        let (frames, compiled) = frames_of_f(code);
+        compiled_any |= compiled;
+        assert_eq!(frames[0], expected, "{code}");
+    }
+    // In builds with the JIT, the cases also ran as compiled code.
+    assert_eq!(compiled_any, cfg!(feature = "jit"));
+}
+
+#[test]
+fn an_error_from_a_getter_of_a_name_shows_the_name_in_the_reader() {
+    let setup = "Object.defineProperty(globalThis, 'boom', {\n  get() { throw new Error('get'); },\n  configurable: true,\n});\n";
+    let cases = [
+        ("function f() {\n  return 1 + boom;\n}", "f case.js:6:14"),
+        ("function f() {\n  return typeof boom;\n}", "f case.js:6:10"),
+        (
+            "function c() {}\nfunction f() {\n  return c(1, boom);\n}",
+            "f case.js:7:15",
+        ),
+        (
+            "var w = { get boom() { throw new Error('with'); } };\nfunction f() {\n  with (w) {\n    return 1 + boom;\n  }\n}",
+            "f case.js:8:16",
+        ),
+        (
+            "var p = new Proxy({}, { has(t, k) { if (k === 'q') throw new Error('has'); return false; } });\nfunction f() {\n  with (p) {\n    return q;\n  }\n}",
+            "f case.js:8:12",
+        ),
+    ];
+    for (code, expected) in cases {
+        let code = format!("{setup}{code}");
+        let (frames, _) = frames_of_f(&code);
+        assert_eq!(frames[1], expected, "{code}");
+    }
+}
+
+#[test]
+fn an_error_from_a_name_in_global_code_or_a_module_shows_the_name() {
+    let error = thrown(&[("app.js", "var a = 1;\nlet b = a + nope;")]);
+    assert_eq!(frames(&error), ["<main> app.js:2:13"]);
+    let error = thrown(&[("app.js", "var a = 1;\na + late;\nlet late;")]);
+    assert_eq!(frames(&error), ["<main> app.js:2:5"]);
+
+    let context = &mut Context::default();
+    let source = Source::from_bytes("const a = 1;\nexport const b = a + nope;")
+        .with_path(Path::new("module.js"));
+    let module = Module::parse(source, None, context).expect("the module parses");
+    let promise = module.load_link_evaluate(context);
+    context.run_jobs().expect("the jobs run");
+    let PromiseState::Rejected(reason) = promise.state() else {
+        panic!("the module throws");
+    };
+    assert_eq!(
+        frames(&JsError::from_opaque(reason))[0],
+        "<main> module.js:2:22"
+    );
+}
+
+#[test]
+fn an_async_function_shows_the_name_after_await() {
+    let error = thrown(&[(
+        "app.js",
+        "var caught;\nasync function f() {\n  await null;\n  return 1 + nope;\n}\nf().catch((e) => { caught = e; });",
+    )]);
+    assert_eq!(frames(&error)[0], "f app.js:4:14");
+}

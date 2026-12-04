@@ -406,7 +406,7 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "Object.defineProperty(globalThis, 'g', { get: Object.keys });\ng;",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :?:?)\n    at keys (native)\n    at <main> (unknown at :?:?)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :2:1)\n    at keys (native)\n    at <main> (unknown at :2:1)",
         ),
         (
             "new Proxy(Object.keys, {})(null);",
