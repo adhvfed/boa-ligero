@@ -211,7 +211,7 @@ impl FunctionCompiler {
         code.flags.set(flags | CodeBlockFlags::LAZY);
         code.this_mode = this_mode;
         code.source_info = SourceInfo::new(
-            SourceMap::new(Box::default(), self.source_path.clone()),
+            SourceMap::new(&[], self.source_path.clone()),
             self.name.clone(),
             self.spanned_source_text.clone(),
         );

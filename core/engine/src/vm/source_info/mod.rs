@@ -62,63 +62,273 @@ struct Inner {
 }
 
 /// Bytecode to source code mapping.
+///
+/// The map is a list of entries, sorted by `pc`. Each entry gives the position of the
+/// instructions from its `pc` up to the `pc` of the next entry.
+///
+/// The entries are stored as a stream of variable-length integers, because most entries
+/// differ from the one before by a small amount. An entry takes three or four bytes, where
+/// an [`Entry`] takes twelve. See [`SourceMap::new`] for the format.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SourceMap {
-    entries: Box<[Entry]>,
+    /// The number of checkpoints, then the checkpoints, then the entries.
+    encoded: Box<[u8]>,
     path: SourcePath,
 }
 
+/// The number of entries from one checkpoint to the next. A lookup decodes at most this
+/// many entries.
+const ENTRIES_PER_CHECKPOINT: usize = 32;
+
+/// The size of a checkpoint: the `pc` of its entry and the offset of the entry in the
+/// stream, as two little-endian `u32`s.
+const CHECKPOINT_SIZE: usize = 8;
+
 impl SourceMap {
-    pub(crate) fn new(entries: Box<[Entry]>, path: SourcePath) -> Self {
-        Self { entries, path }
+    /// Encodes `entries`, which must be sorted by `pc`.
+    ///
+    /// The encoding starts with the number of checkpoints, as a variable-length integer.
+    /// A checkpoint follows for every [`ENTRIES_PER_CHECKPOINT`] entries after the first
+    /// ones. Then come the entries. Each entry is encoded against the state left by the one
+    /// before, or against a state of zeros when it starts a checkpoint:
+    /// - the `pc` minus the previous `pc`.
+    /// - `0` for no position. Otherwise the line minus the previous line, in zigzag
+    ///   encoding, plus one.
+    /// - With a position, the column minus the previous column in zigzag encoding when the
+    ///   line is the same, or else the column.
+    ///
+    /// The previous line and column are those of the last entry with a position.
+    pub(crate) fn new(entries: &[Entry], path: SourcePath) -> Self {
+        debug_assert!(entries.is_sorted_by_key(|entry| entry.pc));
+        let checkpoints = entries.len().saturating_sub(1) / ENTRIES_PER_CHECKPOINT;
+        let mut stream = Vec::with_capacity(entries.len() * 4);
+        let mut table = Vec::with_capacity(checkpoints * CHECKPOINT_SIZE);
+        let mut state = DecoderState::default();
+        for (index, entry) in entries.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(ENTRIES_PER_CHECKPOINT) {
+                state = DecoderState::default();
+                let offset = u32::try_from(stream.len()).expect("a source map is under 4 GiB");
+                table.extend_from_slice(&entry.pc.to_le_bytes());
+                table.extend_from_slice(&offset.to_le_bytes());
+            }
+            state.encode(*entry, &mut stream);
+        }
+        let mut encoded = Vec::with_capacity(5 + table.len() + stream.len());
+        write_varint(&mut encoded, checkpoints as u64);
+        encoded.extend_from_slice(&table);
+        encoded.extend_from_slice(&stream);
+        Self {
+            encoded: encoded.into_boxed_slice(),
+            path,
+        }
     }
 
-    pub(crate) fn entries(&self) -> &[Entry] {
-        &self.entries
+    /// Returns the size of the encoded entries in bytes.
+    #[cfg(test)]
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.encoded.len()
     }
 
+    /// Returns whether the map has no entries.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stream().1.is_empty()
+    }
+
+    /// Returns the entries, in order of `pc`.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        let (checkpoints, stream) = self.stream();
+        Entries {
+            stream,
+            offset: 0,
+            index: 0,
+            state: DecoderState::default(),
+            checkpoints,
+        }
+    }
+
+    /// Returns the position of the instruction at `pc`: that of the last entry whose `pc` is
+    /// not greater than `pc`.
     pub(crate) fn find(&self, pc: u32) -> Option<Position> {
-        find_entry(self.entries(), pc)
+        let (checkpoints, stream) = self.stream();
+        // The checkpoints are sorted by `pc`. Start at the last one that is not after `pc`.
+        let mut low = 0;
+        let mut high = checkpoints.len() / CHECKPOINT_SIZE;
+        while low < high {
+            let mid = low.midpoint(high);
+            if read_u32(checkpoints, mid * CHECKPOINT_SIZE) <= pc {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let (mut offset, mut remaining) = match low {
+            0 => (0, ENTRIES_PER_CHECKPOINT),
+            checkpoint => {
+                let at = (checkpoint - 1) * CHECKPOINT_SIZE;
+                (
+                    read_u32(checkpoints, at + 4) as usize,
+                    ENTRIES_PER_CHECKPOINT,
+                )
+            }
+        };
+        let mut state = DecoderState::default();
+        let mut found = None;
+        while remaining > 0 && offset < stream.len() {
+            let entry = state.decode(stream, &mut offset);
+            if entry.pc > pc {
+                break;
+            }
+            found = Some(entry.position);
+            remaining -= 1;
+        }
+        found.flatten()
     }
 
     pub(crate) fn path(&self) -> &SourcePath {
         &self.path
     }
+
+    /// Splits the encoding into the checkpoints and the stream of entries.
+    fn stream(&self) -> (&[u8], &[u8]) {
+        if self.encoded.is_empty() {
+            return (&[], &[]);
+        }
+        let mut offset = 0;
+        let checkpoints = read_varint(&self.encoded, &mut offset) as usize;
+        let end = offset + checkpoints * CHECKPOINT_SIZE;
+        (&self.encoded[offset..end], &self.encoded[end..])
+    }
 }
 
-fn find_entry(entries: &[Entry], pc: u32) -> Option<Position> {
-    let first = entries.first()?;
+/// The entries of a [`SourceMap`], decoded in order.
+struct Entries<'a> {
+    stream: &'a [u8],
+    offset: usize,
+    index: usize,
+    state: DecoderState,
+    checkpoints: &'a [u8],
+}
 
-    if pc < first.pc() {
-        return None;
+impl Iterator for Entries<'_> {
+    type Item = Entry;
+
+    fn next(&mut self) -> Option<Entry> {
+        if self.offset >= self.stream.len() {
+            return None;
+        }
+        if self.index > 0 && self.index.is_multiple_of(ENTRIES_PER_CHECKPOINT) {
+            debug_assert_eq!(
+                read_u32(
+                    self.checkpoints,
+                    (self.index / ENTRIES_PER_CHECKPOINT - 1) * CHECKPOINT_SIZE + 4
+                ) as usize,
+                self.offset
+            );
+            self.state = DecoderState::default();
+        }
+        self.index += 1;
+        Some(self.state.decode(self.stream, &mut self.offset))
+    }
+}
+
+/// What an entry of a [`SourceMap`] is encoded against: the `pc` of the entry before it, and
+/// the last position.
+#[derive(Debug, Default, Clone, Copy)]
+struct DecoderState {
+    pc: u32,
+    line: u32,
+    column: u32,
+}
+
+impl DecoderState {
+    fn encode(&mut self, entry: Entry, out: &mut Vec<u8>) {
+        write_varint(out, u64::from(entry.pc - self.pc));
+        self.pc = entry.pc;
+        let Some(position) = entry.position else {
+            out.push(0);
+            return;
+        };
+        let (line, column) = (position.line_number(), position.column_number());
+        let line_delta = i64::from(line) - i64::from(self.line);
+        write_varint(out, zigzag(line_delta) + 1);
+        if line_delta == 0 {
+            write_varint(out, zigzag(i64::from(column) - i64::from(self.column)));
+        } else {
+            write_varint(out, u64::from(column));
+        }
+        self.line = line;
+        self.column = column;
     }
 
-    let mut low = 0;
-    let mut high = entries.len() - 1;
-
-    while low <= high {
-        let mid = low.midpoint(high);
-        let entry = &entries[mid];
-        let start = entry.pc;
-
-        let end = entries.get(mid + 1).map_or(u32::MAX, |entry| entry.pc);
-
-        if pc < start {
-            high = mid;
-        } else if pc >= end {
-            low = mid + 1;
+    fn decode(&mut self, stream: &[u8], offset: &mut usize) -> Entry {
+        // The values were encoded from `u32`s, so the casts restore them.
+        #[allow(clippy::cast_possible_truncation)]
+        let pc = self.pc + read_varint(stream, offset) as u32;
+        self.pc = pc;
+        let head = read_varint(stream, offset);
+        if head == 0 {
+            return Entry { pc, position: None };
+        }
+        let line_delta = unzigzag(head - 1);
+        let column = read_varint(stream, offset);
+        #[allow(clippy::cast_possible_truncation)]
+        let (line, column) = if line_delta == 0 {
+            (
+                self.line,
+                (i64::from(self.column) + unzigzag(column)) as u32,
+            )
         } else {
-            return entry.position();
+            ((i64::from(self.line) + line_delta) as u32, column as u32)
+        };
+        self.line = line;
+        self.column = column;
+        Entry {
+            pc,
+            position: Some(Position::new(line, column)),
         }
     }
-
-    // Since the last element defines the start of the end of the range,
-    // therefore we return the last element's position.
-    entries.last().and_then(Entry::position)
 }
 
-// TODO: The line number increments slower than column,
-//       maybe we can take advantage of this, for memory optimization?
+#[allow(clippy::cast_sign_loss)]
+const fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+#[allow(clippy::cast_possible_wrap)]
+const fn unzigzag(value: u64) -> i64 {
+    (value >> 1) as i64 ^ -((value & 1) as i64)
+}
+
+/// Writes `value` in LEB128: seven bits per byte, the high bit set on all bytes but the last.
+#[allow(clippy::cast_possible_truncation)]
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint(bytes: &[u8], offset: &mut usize) -> u64 {
+    let mut value = 0;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[*offset];
+        *offset += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(word)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
     /// Represents the start of a bytecode range that falls under the given position.
@@ -129,16 +339,6 @@ pub(crate) struct Entry {
 
     /// Source code [`Position`].
     pub(crate) position: Option<Position>,
-}
-
-impl Entry {
-    pub(crate) const fn pc(&self) -> u32 {
-        self.pc
-    }
-
-    pub(crate) const fn position(&self) -> Option<Position> {
-        self.position
-    }
 }
 
 /// The Path and type of [`boa_engine::Source`]. This applies to functions and objects.

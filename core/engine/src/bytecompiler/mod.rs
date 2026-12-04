@@ -3325,7 +3325,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             element_ic: self.element_ic.into_boxed_slice(),
             private_name_caches: self.private_name_caches.into_boxed_slice(),
             source_info: SourceInfo::new(
-                SourceMap::new(source_map_entries, self.source_path),
+                SourceMap::new(&source_map_entries, self.source_path),
                 self.function_name,
                 self.spanned_source_text,
             ),

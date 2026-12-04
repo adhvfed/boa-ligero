@@ -1,6 +1,10 @@
-use crate::vm::source_info::find_entry;
+use boa_ast::Position;
 
-use super::Entry;
+use super::{Entry, SourceMap, SourcePath};
+
+fn find_entry(entries: &[Entry], pc: u32) -> Option<Position> {
+    SourceMap::new(entries, SourcePath::None).find(pc)
+}
 
 #[test]
 fn find_empty() {
@@ -170,4 +174,99 @@ fn find_with_single_entry() {
 
     assert_eq!(find_entry(entries, 33), None);
     assert_eq!(find_entry(entries, u32::MAX), None);
+}
+
+/// Decodes every entry and finds every `pc` the same as a binary search over the entries,
+/// across checkpoints, with entries without a position, lines that go back and columns of
+/// minified code.
+#[test]
+fn compact_map_matches_its_entries() {
+    fn expected(entries: &[Entry], pc: u32) -> Option<Position> {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.pc <= pc)
+            .and_then(|entry| entry.position)
+    }
+
+    for count in [0, 1, 2, 31, 32, 33, 64, 65, 100, 1000] {
+        // A small generator, so the test needs no dependency.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ count as u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut pc = (next() % 3) as u32;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let position = match next() % 6 {
+                0 => None,
+                1 => Some(Position::new(1, (next() % 2_000_000) as u32 + 1)),
+                2 => Some(Position::new(u32::MAX, u32::MAX)),
+                _ => Some(Position::new(
+                    (next() % 300) as u32 + 1,
+                    (next() % 120) as u32 + 1,
+                )),
+            };
+            entries.push(Entry { pc, position });
+            pc += (next() % 40) as u32 + 1;
+        }
+        let map = SourceMap::new(&entries, SourcePath::None);
+        assert_eq!(map.entries().collect::<Vec<_>>(), entries);
+        assert_eq!(map.is_empty(), entries.is_empty());
+        for probe in (0..pc + 5).chain([u32::MAX]) {
+            assert_eq!(map.find(probe), expected(&entries, probe), "pc {probe}");
+        }
+    }
+}
+
+/// Prints the size of the source maps of the bundles in `tools/bench-compare/bundle-corpus`,
+/// with every nested function compiled. Run it with
+/// `cargo test -p boa_engine --lib bundle_source_map_size -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures memory, prints the result"]
+fn bundle_source_map_size() {
+    use crate::{
+        Context, Source,
+        script::Script,
+        vm::{CodeBlock, Constant},
+    };
+    use boa_gc::Gc;
+
+    fn sum(code: &CodeBlock, entries: &mut usize, bytes: &mut usize, bytecode: &mut usize) {
+        *entries += code.source_info.map().entries().count();
+        *bytes += code.source_info.map().encoded_len();
+        *bytecode += code.bytecode.canonical_bytes().len();
+        for constant in &code.constants {
+            if let Constant::Function(function) = constant {
+                sum(function, entries, bytes, bytecode);
+            }
+        }
+    }
+
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/bench-compare/bundle-corpus");
+    let mut names = std::fs::read_dir(&corpus)
+        .expect("read the bundle corpus")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "js"))
+        .collect::<Vec<_>>();
+    names.sort();
+    for path in names {
+        let source = std::fs::read(&path).expect("read a bundle");
+        let context = &mut Context::default();
+        context.set_lazy_functions(false);
+        let script =
+            Script::parse(Source::from_bytes(&source), None, context).expect("parse a bundle");
+        let code: Gc<CodeBlock> = script.codeblock(context).expect("compile a bundle");
+        let (mut entries, mut bytes, mut bytecode) = (0, 0, 0);
+        sum(&code, &mut entries, &mut bytes, &mut bytecode);
+        println!(
+            "{}: {entries} source map entries, {bytes} bytes encoded, {} bytes as entries, bytecode {bytecode} bytes",
+            path.file_name().expect("a file name").display(),
+            entries * size_of::<Entry>(),
+        );
+    }
 }
