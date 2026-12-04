@@ -934,6 +934,22 @@ impl Context {
         self.vm.frames.iter().skip(1).rev()
     }
 
+    /// The frames that run now, from the innermost to the outermost, with the native
+    /// functions among them.
+    ///
+    /// A native function that calls this gets its own frame first, and then the frames
+    /// of the JavaScript code that called it. Unlike [`Context::stack_trace`], the list has
+    /// the native functions, and it has no more than
+    /// [`RuntimeLimits::backtrace_limit`][crate::vm::RuntimeLimits::backtrace_limit] frames.
+    /// See [`StackFrame`][crate::error::StackFrame] for what each frame holds.
+    #[must_use]
+    pub fn stack_frames(&self) -> Vec<crate::error::StackFrame> {
+        self.vm
+            .shadow_stack
+            .take(&self.vm.frames, self.vm.runtime_limits.backtrace_limit())
+            .stack_frames()
+    }
+
     /// Replaces the currently active realm with `realm`, and returns the old realm.
     #[inline]
     pub fn enter_realm(&mut self, realm: Realm) -> Realm {

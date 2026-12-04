@@ -1,6 +1,8 @@
 //! Error-related types and conversions.
 
 #[cfg(test)]
+mod stack_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::{
@@ -21,6 +23,10 @@ use crate::{
 use boa_gc::{Finalize, Trace, custom_trace};
 use std::{borrow::Cow, error, fmt};
 use thiserror::Error;
+
+mod stack_frame;
+
+pub use stack_frame::StackFrame;
 
 /// Create an error object from a value or string literal. Optionally the
 /// first argument of the macro can be a type of error (such as `TypeError`,
@@ -840,6 +846,45 @@ impl JsError {
             _ => {}
         }
         self
+    }
+
+    /// The frames of the stack where the error was made or thrown, from the innermost to the
+    /// outermost.
+    ///
+    /// For an `Error` object, these are the frames of its `stack` property, which shows the
+    /// stack where the object was made. A native error, such as the `TypeError` that
+    /// `Object.keys(null)` throws, has the stack where it was thrown, with the native function
+    /// that threw it as its innermost frame. Another value that JavaScript code throws has the
+    /// stack of the `throw`. An error that never went through the engine, such as one that
+    /// Rust code makes and does not throw into JavaScript, has no frames.
+    ///
+    /// The frames stay as they were when the error was made, also when JavaScript code
+    /// changes the `stack` property. The runtime limit
+    /// [`RuntimeLimits::backtrace_limit`][crate::vm::RuntimeLimits::backtrace_limit] caps
+    /// their number, and the outermost frames are the ones left out.
+    ///
+    /// See [`StackFrame`] for an example.
+    #[must_use]
+    pub fn stack_frames(&self) -> Vec<StackFrame> {
+        // These are the frames that `stack` shows: a native error that becomes an `Error`
+        // object takes the backtrace of the `JsError` (see `JsError::into_opaque`).
+        let from_object = || {
+            let object = self.as_opaque()?.as_object()?;
+            let error = object.downcast_ref::<Error>()?;
+            error.stack.0.backtrace().map(Backtrace::stack_frames)
+        };
+        let from_error = || self.backtrace.as_ref().map(Backtrace::stack_frames);
+        let from_native = || {
+            self.as_native()?
+                .stack
+                .0
+                .backtrace()
+                .map(Backtrace::stack_frames)
+        };
+        from_object()
+            .or_else(from_error)
+            .or_else(from_native)
+            .unwrap_or_default()
     }
 
     /// Is the [`JsError`] catchable in JavaScript.

@@ -8,8 +8,12 @@ use super::{
     CallFrame,
     source_info::{NativeSourceInfo, SourceInfo},
 };
-use crate::{JsObject, native_function::NativeFunctionObject, realm::Realm};
+use crate::{
+    JsObject, error::StackFrame, native_function::NativeFunctionObject, realm::Realm,
+    vm::SourcePath,
+};
 
+/// The entries of a stack, from the outermost to the innermost.
 #[derive(Debug, Default, Clone, Trace, Finalize)]
 pub(crate) struct Backtrace {
     // SAFETY: Nothing in `ShadowEntry` requires trace, so this is safe.
@@ -20,6 +24,15 @@ pub(crate) struct Backtrace {
 impl Backtrace {
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &ShadowEntry> {
         self.stack.iter()
+    }
+
+    /// The entries as frames of the public API, from the innermost to the outermost.
+    pub(crate) fn stack_frames(&self) -> Vec<StackFrame> {
+        self.stack
+            .iter()
+            .rev()
+            .map(ShadowEntry::to_stack_frame)
+            .collect()
     }
 }
 
@@ -62,6 +75,24 @@ pub(crate) enum ShadowEntry {
 }
 
 impl ShadowEntry {
+    /// The entry as a frame of the public API.
+    pub(crate) fn to_stack_frame(&self) -> StackFrame {
+        match self {
+            Self::Native { function_name, .. } => StackFrame {
+                function_name: function_name.clone().unwrap_or_default(),
+                path: SourcePath::None,
+                position: None,
+                is_native: true,
+            },
+            Self::Bytecode { pc, source_info } => StackFrame {
+                function_name: source_info.function_name().clone(),
+                path: source_info.map().path().clone(),
+                position: source_info.map().find(*pc),
+                is_native: false,
+            },
+        }
+    }
+
     /// Create a display wrapper for this entry.
     ///
     /// # Arguments
