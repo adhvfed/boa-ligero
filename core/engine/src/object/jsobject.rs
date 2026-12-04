@@ -468,6 +468,25 @@ impl JsObject {
         Some(object.data())
     }
 
+    /// Reads the object's inner data without recording a borrow. Returns `None` if the object is
+    /// currently mutably borrowed.
+    ///
+    /// # Safety
+    ///
+    /// - While the returned reference is in use, nothing may borrow the object mutably (see
+    ///   `GcRefCell::try_borrow_unguarded`), and the object must stay alive. So the code that
+    ///   uses the reference must not run JavaScript, a native function, a getter, a proxy trap,
+    ///   a finalizer, or anything else that can reach the object. Reading fields and cloning `Gc`
+    ///   pointers or `JsValue`s are sound.
+    /// - The caller must hold a strong reference to the object.
+    #[must_use]
+    #[inline]
+    #[cfg(not(feature = "trace"))]
+    pub(crate) unsafe fn try_borrow_unguarded(&self) -> Option<&ErasedObject> {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.inner.object.try_borrow_unguarded() }.ok()
+    }
+
     /// Downcasts a mutable reference to the object,
     /// if the object is type native object type `T`.
     ///

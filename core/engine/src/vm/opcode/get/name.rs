@@ -150,6 +150,18 @@ impl GetNameGlobal {
         if !object.uses_ordinary_property_reads() {
             return None;
         }
+        #[cfg(not(feature = "trace"))]
+        {
+            // SAFETY: `frame.realm.global_object()` keeps the global object
+            // alive for the duration of this call, and `read_data_unguarded`
+            // runs no user code, native code, or GC allocation while its
+            // unguarded references are live.
+            unsafe {
+                let erased = object.try_borrow_unguarded()?;
+                ic.read_data_unguarded(erased)
+            }
+        }
+        #[cfg(feature = "trace")]
         ic.read_data(&object.borrow())
     }
 

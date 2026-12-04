@@ -823,6 +823,167 @@ impl InlineCache {
         })
     }
 
+    /// Load a cached own, depth-1 inherited, or megamorphic data property
+    /// without recording `GcRefCell` borrows.
+    ///
+    /// The caller must already have verified that the receiver uses ordinary
+    /// reads for the key being loaded (for example `uses_ordinary_named_reads`
+    /// or `uses_ordinary_property_reads`).
+    ///
+    /// # Safety
+    ///
+    /// - `object` must be kept alive by a strong reference in the caller.
+    /// - No JavaScript, native function, getter, proxy trap, finalizer, or
+    ///   garbage-collected allocation may run while this function executes, so
+    ///   no `GcRefCell` read here can be mutably borrowed or freed.
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the monomorphic unguarded probe inline in hot readers"
+    )]
+    #[cfg(not(feature = "trace"))]
+    pub(crate) unsafe fn read_data_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
+        let shape = object.shape();
+        // SAFETY: No user code, native code, or GC allocation runs while the
+        // unguarded reference to `self.entries` is live, so nothing can borrow
+        // `self.entries` mutably.
+        let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
+        let Some((first, rest)) = entries.split_first() else {
+            if !self.megamorphic.get() {
+                return None;
+            }
+            // SAFETY: Forwarded from caller.
+            return unsafe { self.read_megamorphic_unguarded(object, shape) };
+        };
+        let entry = if first.shape.points_to(shape) {
+            first
+        } else {
+            Self::find_secondary_entry(rest, shape)?
+        };
+        let index = entry.slot.index as usize;
+        if let Some(prototype_shape) = &entry.prototype_shape {
+            // SAFETY: Forwarded from caller.
+            return unsafe { Self::read_inherited_slot_unguarded(shape, prototype_shape, index) };
+        }
+        Some(object.properties().storage[index].clone())
+    }
+
+    /// Like [`Self::read_data_unguarded`], and also serves data properties
+    /// cached in chain entries (depth 2+ prototypes).
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_data_unguarded`].
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps the unguarded probe inline in call_operands"
+    )]
+    #[cfg(not(feature = "trace"))]
+    pub(crate) unsafe fn read_data_deep_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
+        // SAFETY: Forwarded from caller.
+        if let Some(value) = unsafe { self.read_data_unguarded(object) } {
+            return Some(value);
+        }
+        if self.has_chain.get() {
+            // SAFETY: Forwarded from caller.
+            return unsafe { self.read_chain_data_unguarded(object.shape()) };
+        }
+        None
+    }
+
+    /// Read a cached slot from the immediate prototype without recording a
+    /// `GcRefCell` borrow.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_data_unguarded`]: `shape` is live (keeping its
+    /// prototype strongly referenced), and nothing mutably borrows the
+    /// prototype while the unguarded reference is live.
+    #[inline]
+    #[cfg(not(feature = "trace"))]
+    unsafe fn read_inherited_slot_unguarded(
+        shape: &Shape,
+        prototype_shape: &WeakShape,
+        index: usize,
+    ) -> Option<JsValue> {
+        shape.with_prototype(|prototype| {
+            let prototype = prototype?;
+            // SAFETY: `shape` keeps `prototype` alive, and only shape
+            // comparison and `JsValue::clone` run while the reference is live.
+            let prototype = unsafe { prototype.try_borrow_unguarded() }?;
+            prototype_shape
+                .points_to(prototype.shape())
+                .then(|| prototype.properties().storage[index].clone())
+        })
+    }
+
+    /// Probe the megamorphic table without recording `GcRefCell` borrows.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_data_unguarded`].
+    #[inline(never)]
+    #[cfg(not(feature = "trace"))]
+    unsafe fn read_megamorphic_unguarded(
+        &self,
+        object: &ErasedObject,
+        shape: &Shape,
+    ) -> Option<JsValue> {
+        // SAFETY: No user code, native code, or GC allocation runs while the
+        // unguarded reference to `self.megamorphic_entries` is live.
+        let table = unsafe { self.megamorphic_entries.try_borrow_unguarded() }.ok()?;
+        let first = Self::megamorphic_set(shape);
+        let entry = table.as_ref()?[first..first + MEGAMORPHIC_WAYS]
+            .iter()
+            .flatten()
+            .find(|entry| entry.shape.points_to(shape))?;
+        #[cfg(test)]
+        MEGAMORPHIC_HITS.with(|hits| hits.set(hits.get() + 1));
+        let index = entry.slot.index as usize;
+        if let Some(prototype_shape) = &entry.prototype_shape {
+            // SAFETY: Forwarded from caller.
+            return unsafe { Self::read_inherited_slot_unguarded(shape, prototype_shape, index) };
+        }
+        Some(object.properties().storage[index].clone())
+    }
+
+    /// Probe chain entries for a cached data property without recording
+    /// `GcRefCell` borrows.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_data_unguarded`].
+    #[inline(never)]
+    #[cfg(not(feature = "trace"))]
+    unsafe fn read_chain_data_unguarded(&self, shape: &Shape) -> Option<JsValue> {
+        let (holder, index) = {
+            // SAFETY: No user code, native code, or GC allocation runs while
+            // the unguarded reference to `self.chain` is live. `upgrade()` only
+            // increments a refcount and cannot collect or mutably borrow `chain`.
+            let entries = unsafe { self.chain.try_borrow_unguarded() }.ok()?;
+            let version = shape.layout_version();
+            let entry = entries
+                .as_ref()?
+                .iter()
+                .find(|entry| entry.shape.points_to(shape) && entry.version == version)?;
+            if !entry.cell.is_valid() {
+                return None;
+            }
+            let ChainRead::Data { index, .. } = entry.read else {
+                return None;
+            };
+            (entry.holder.as_ref()?.upgrade()?, index)
+        };
+        // SAFETY: `holder` is strongly referenced above, and only a slot read
+        // and `JsValue::clone` run while the unguarded reference is live.
+        let holder_obj = unsafe { holder.try_borrow_unguarded() }?;
+        let value = holder_obj.properties().storage.get(index as usize)?.clone();
+        #[cfg(test)]
+        count_chain_read(0);
+        Some(value)
+    }
+
     /// Like [`Self::read_chain`], for a caller that cannot call a getter. It answers for a data
     /// property, and for a missing property when `object` uses ordinary reads for every key.
     /// The caller checks that `object` uses ordinary named reads.
