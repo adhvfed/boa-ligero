@@ -88,6 +88,15 @@ pub(super) const fn method_marker(opcode: Opcode) -> Option<Opcode> {
     }
 }
 
+/// Whether this interpreter opcode reads a method and its receiver directly
+/// onto the operand stack.
+pub(super) const fn is_method_read(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        PUSH_METHOD | PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD
+    )
+}
+
 /// Find the opcode that starts a run with this operand, which another operand
 /// or the call follows.
 pub(super) const fn run_start(operand: Opcode) -> Option<Opcode> {

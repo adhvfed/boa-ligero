@@ -305,11 +305,18 @@ impl RegisterBlocks {
             steps.clear();
         };
 
+        let interpreter = code.interpreter_bytes();
         let mut iter = InstructionIterator::new(code);
         while let Some((pc, _, instruction)) = iter.next() {
             // The VM can enter directly after installing the arguments.
             if pc == argument_prologue_end as usize {
                 finish(&mut steps, pc);
+            }
+            // Leave method reads to `call_operands`, which pushes the receiver
+            // and method directly onto the stack and enters the call in one run.
+            if super::call_operands::is_method_read(Opcode::decode(interpreter[pc])) {
+                finish(&mut steps, pc);
+                continue;
             }
             if let Some(step) = Step::from_instruction(pc as u32, &instruction) {
                 steps.push(step);
@@ -615,5 +622,58 @@ mod tests {
                 .jit_stats()
                 .is_some_and(|stats| stats.native_entries != 0)
         );
+    }
+
+    #[test]
+    fn register_blocks_stop_before_method_call_operands() {
+        let setup = indoc! {r#"
+            globalThis.runLocalMethod = function () {
+                const holder = {
+                    k: 3,
+                    m(a) { return (this.k + a) | 0; },
+                };
+                const list = [holder];
+                let sum = 1;
+                let mix = 1;
+                for (let i = 0; i < 12; ++i) {
+                    mix = ((mix << 1) ^ i) | 0;
+                    sum = (sum + i) | 0;
+                    sum = (sum + holder.m(sum)) | 0;
+                    sum = (sum + list[0].m(mix)) | 0;
+                }
+                return sum ^ mix;
+            };
+        "#};
+        let mut context = interpreter();
+        eval(&mut context, setup);
+        let result = eval(&mut context, "runLocalMethod()");
+        let code = function_code(&mut context, "runLocalMethod");
+        let blocks = code
+            .bytecode
+            .register_blocks
+            .get()
+            .and_then(Option::as_ref)
+            .expect("the hot loop installs register blocks");
+        let interpreter_bytes = code.bytecode.interpreter_bytes();
+        let mut method_reads = 0;
+        let mut iter = InstructionIterator::new(&code.bytecode);
+        while let Some((pc, _, _)) = iter.next() {
+            if super::super::call_operands::is_method_read(Opcode::decode(interpreter_bytes[pc])) {
+                method_reads += 1;
+                for run in &blocks.runs {
+                    assert!(
+                        run.steps.iter().all(|step| step.pc as usize != pc),
+                        "register block swallowed method read at pc={pc}"
+                    );
+                }
+            }
+        }
+        assert!(
+            method_reads >= 2,
+            "expected preserved method reads in interpreter image, found {method_reads}"
+        );
+        assert!(result.as_i32().is_some());
+
+        super::super::metering_tests::assert_fused_matches_canonical(setup, "runLocalMethod()");
     }
 }
