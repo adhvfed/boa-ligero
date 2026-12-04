@@ -815,6 +815,22 @@ impl Collector {
 
     // Clean up the heap when BoaGc is dropped
     fn dump(gc: &mut BoaGc) {
+        if Self::has_external_handles(gc) {
+            // A handle outside the heap outlives it: for example, a `Context` kept in a
+            // thread-local that is destroyed after `BOA_GC`. Its `Gc` and `Ephemeron` handles
+            // still drop later, and each drop writes the reference count in its box. So the heap
+            // is leaked whole: no box, ephemeron or weak map is dropped or freed, and the arena's
+            // chunks stay mapped. Those later drops then touch only boxes that are still
+            // allocated. Each remaining drop only changes counts, since nothing collects anymore.
+            mem::forget(mem::take(&mut gc.arena));
+            mem::forget(mem::take(&mut gc.strongs));
+            mem::forget(mem::take(&mut gc.old_strongs));
+            mem::forget(mem::take(&mut gc.weaks));
+            mem::forget(mem::take(&mut gc.old_weaks));
+            mem::forget(mem::take(&mut gc.weak_maps));
+            return;
+        }
+
         // Weak maps have to be dropped first, since the process dereferences GcBoxes.
         // This can be done without initializing a dropguard since no GcBox's are being dropped.
         for node in mem::take(&mut gc.weak_maps).into_iter().flatten() {
@@ -856,6 +872,37 @@ impl Collector {
             // was allocated by `Box::from_raw(Box::new(..))`.
             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
+    }
+}
+
+impl Collector {
+    /// Whether a box or an ephemeron of the heap has a handle outside the heap. Counts the handles
+    /// inside the heap as a full collection does, and compares them with the reference counts.
+    fn has_external_handles(gc: &BoaGc) -> bool {
+        // Old boxes and ephemerons keep their marks between full collections, and a mark hides
+        // the count. Clear them, as a full collection does.
+        for node in &gc.old_strongs {
+            // SAFETY: All boxes of the heap vectors are still allocated.
+            unsafe { node.as_ref() }.header.unmark();
+        }
+        for eph in &gc.old_weaks {
+            // SAFETY: All ephemerons of the heap vectors are still allocated.
+            unsafe { eph.as_ref() }.header().unmark();
+        }
+        let ephemerons = Ephemerons {
+            old: &gc.old_weaks,
+            young: &gc.weaks,
+        };
+        Self::trace_non_roots(gc, &gc.old_strongs, ephemerons);
+        gc.old_strongs
+            .iter()
+            .chain(&gc.strongs)
+            // SAFETY: See above.
+            .any(|node| unsafe { node.as_ref() }.is_rooted())
+            || ephemerons
+                .iter()
+                // SAFETY: See above.
+                .any(|eph| unsafe { eph.as_ref() }.header().is_rooted())
     }
 }
 
