@@ -200,7 +200,7 @@ impl ConstructorPrototypeCache {
 
 /// Whether `holder` has the built-in `Symbol.hasInstance` of `Function.prototype` in an own data
 /// property that is neither writable nor configurable, so that the property never changes.
-fn has_fixed_builtin(holder: &JsObject) -> bool {
+pub(crate) fn has_fixed_builtin(holder: &JsObject) -> bool {
     if !holder.uses_ordinary_property_reads() {
         return false;
     }
@@ -277,7 +277,7 @@ fn has_ordinary_prototype(object: &JsObject) -> bool {
     )
 }
 
-fn ordinary_chain_contains(object: &JsObject, expected: &JsObject) -> Option<bool> {
+pub(crate) fn ordinary_chain_contains(object: &JsObject, expected: &JsObject) -> Option<bool> {
     enum Step {
         Match,
         Next(JsObject),

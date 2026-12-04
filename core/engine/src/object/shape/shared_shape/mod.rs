@@ -136,6 +136,17 @@ impl SharedShape {
     ))]
     pub(crate) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_PROTOTYPE_OFFSET: usize = {
+        assert!(size_of::<JsPrototype>() == size_of::<usize>());
+        assert!(align_of::<JsPrototype>() == align_of::<usize>());
+        boa_gc::GcBox::<Inner>::VALUE_OFFSET + std::mem::offset_of!(Inner, prototype)
+    };
+
     fn property_table(&self) -> &PropertyTable {
         &self.inner.property_table
     }

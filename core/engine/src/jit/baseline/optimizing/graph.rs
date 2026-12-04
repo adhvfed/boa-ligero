@@ -1,27 +1,66 @@
 //! Bytecode subset, control flow and guarded call targets for optimized code.
 
-use std::{ptr, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+    rc::Rc,
+};
 
+use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
 use boa_gc::Gc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    JsValue,
-    builtins::function::{OrdinaryFunction, ThisMode},
+    JsSymbol, JsValue,
+    builtins::function::{BoundFunction, OrdinaryFunction, ThisMode},
     environments::{DeclarativeEnvironment, Environment},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
-    object::{IndexedProperties, shape::Shape},
+    object::{
+        IndexedProperties, PROTOTYPE,
+        internal_methods::prototype::{has_fixed_builtin, ordinary_chain_contains},
+        shape::{Shape, SharedShape, slot::SlotAttributes},
+    },
     property::PropertyKey,
     string::StaticJsStrings,
     vm::{CodeBlock, Constant, Instruction, opcode::RegisterOperand},
 };
 
 use super::super::primitive::Primitive;
-use super::{Activation, Artifact, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
+use super::{
+    Activation, Artifact, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value,
+};
 
 mod emit;
 pub(super) use emit::{Dependencies, compile};
+
+pub(super) const MAX_BINDINGS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingRef {
+    Global { ic_index: u32 },
+    Declarative { binding_index: u32 },
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct InstanceOfSlot {
+    vtable: usize,
+    shape: usize,
+    proto_index: u32,
+}
+
+#[derive(Default)]
+struct InstanceOfCache {
+    slot: Cell<InstanceOfSlot>,
+    owner: RefCell<Option<SharedShape>>,
+}
+
+impl InstanceOfCache {
+    fn slot_ptr(&self) -> *const InstanceOfSlot {
+        self.slot.as_ptr()
+    }
+}
 
 /// The results of `typeof`, in the order of the tier's table of names.
 pub(super) const TYPE_NAMES: [&str; 8] = [
@@ -55,11 +94,16 @@ enum Step {
     LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     Global(RegisterOperand, usize, Option<usize>),
+    StoreGlobal(RegisterOperand, usize, Option<usize>),
+    CaptureGlobalLocator(Option<RegisterOperand>, usize, Option<usize>),
+    StoreCapturedGlobal(RegisterOperand, BindingRef),
+    PopBinding,
     /// A binding of an environment that the closure captured.
     Captured(RegisterOperand, usize),
     /// A string of the constant pool.
     Literal(RegisterOperand, usize),
     TypeOf(RegisterOperand),
+    InstanceOf(RegisterOperand, RegisterOperand, RegisterOperand),
     Remainder(RegisterOperand, RegisterOperand, RegisterOperand),
     Equal(
         RegisterOperand,
@@ -159,6 +203,48 @@ impl Step {
             {
                 Self::Global(dst, binding_index.into(), None)
             }
+            I::SetNameGlobal {
+                src,
+                binding_index,
+                ic_index,
+            } if code.bindings[usize::from(binding_index)].is_global() => {
+                Self::StoreGlobal(src, binding_index.into(), Some(ic_index.into()))
+            }
+            I::SetName { src, binding_index }
+                if code.bindings[usize::from(binding_index)].scope()
+                    == BindingLocatorScope::GlobalDeclarative =>
+            {
+                Self::StoreGlobal(src, binding_index.into(), None)
+            }
+            I::GetLocatorGlobal {
+                binding_index,
+                ic_index,
+            } if code.bindings[usize::from(binding_index)].is_global() => {
+                Self::CaptureGlobalLocator(None, binding_index.into(), Some(ic_index.into()))
+            }
+            I::GetNameGlobalAndLocator {
+                dst,
+                binding_index,
+                ic_index,
+            } if code.bindings[usize::from(binding_index)].is_global() => {
+                Self::CaptureGlobalLocator(Some(dst), binding_index.into(), Some(ic_index.into()))
+            }
+            I::GetLocator { binding_index }
+                if code.bindings[usize::from(binding_index)].scope()
+                    == BindingLocatorScope::GlobalDeclarative =>
+            {
+                Self::CaptureGlobalLocator(None, binding_index.into(), None)
+            }
+            I::GetNameAndLocator { dst, binding_index }
+                if code.bindings[usize::from(binding_index)].scope()
+                    == BindingLocatorScope::GlobalDeclarative =>
+            {
+                Self::CaptureGlobalLocator(Some(dst), binding_index.into(), None)
+            }
+            I::SetNameByLocator { src } => {
+                Self::StoreCapturedGlobal(src, BindingRef::Global { ic_index: 0 })
+            }
+            I::PopBindingReference => Self::PopBinding,
             I::GetName { dst, binding_index }
                 if matches!(
                     code.bindings[usize::from(binding_index)].scope(),
@@ -173,6 +259,7 @@ impl Step {
                 Self::Literal(dst, index.into())
             }
             I::TypeOf { value } => Self::TypeOf(value),
+            I::InstanceOf { dst, lhs, rhs } => Self::InstanceOf(dst, lhs, rhs),
             I::Mod { dst, lhs, rhs } => Self::Remainder(dst, lhs, rhs),
             I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
             I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
@@ -214,11 +301,14 @@ impl Step {
             | Self::FromAccumulator(dst)
             | Self::Pop(Some(dst))
             | Self::Global(dst, ..)
+            | Self::CaptureGlobalLocator(Some(dst), ..)
             | Self::Captured(dst, _)
             | Self::Literal(dst, _)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::Accumulator(src)
             | Self::Push(src)
+            | Self::StoreGlobal(src, ..)
+            | Self::StoreCapturedGlobal(src, _)
             | Self::Primitive(
                 Primitive::BooleanBranch(src, _) | Primitive::NullishBranch(src, _),
             ) => (bit(src), 0),
@@ -233,6 +323,7 @@ impl Step {
                 (bit(src), bit(dst))
             }
             Self::LoadIndexed(dst, lhs, rhs)
+            | Self::InstanceOf(dst, lhs, rhs)
             | Self::Equal(dst, lhs, rhs, ..)
             | Self::Remainder(dst, lhs, rhs)
             | Self::Primitive(Primitive::Binary(dst, lhs, rhs, _)) => {
@@ -244,6 +335,8 @@ impl Step {
             }
             Self::StoreIndexed(object, key, src) => (bit(object) | bit(key) | bit(src), 0),
             Self::Pop(None)
+            | Self::CaptureGlobalLocator(None, ..)
+            | Self::PopBinding
             | Self::Jump
             | Self::LoopIteration
             | Self::Call(_)
@@ -268,6 +361,7 @@ struct Operation {
     next: u32,
     target: Option<u32>,
     depth: usize,
+    bindings: ArrayVec<BindingRef, MAX_BINDINGS>,
     step: Step,
     reads: u32,
     writes: u32,
@@ -306,7 +400,7 @@ impl Plan {
         {
             return None;
         }
-        let mut pending = vec![(0, 0)];
+        let mut pending = vec![(0, 0, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
         let mut operations: Vec<Option<Operation>> =
             (0..baseline.operations.len()).map(|_| None).collect();
         let mut plan = Self {
@@ -317,13 +411,13 @@ impl Plan {
             materializes: false,
             methods: FxHashMap::default(),
         };
-        while let Some((pc, depth)) = pending.pop() {
+        while let Some((pc, depth, bindings)) = pending.pop() {
             let index = baseline
                 .operations
                 .binary_search_by_key(&pc, |op| op.pc)
                 .ok()?;
             if let Some(operation) = &operations[index] {
-                if operation.depth != depth {
+                if operation.depth != depth || operation.bindings != bindings {
                     return None;
                 }
                 continue;
@@ -331,10 +425,35 @@ impl Plan {
             let op = &baseline.operations[index];
             // A cold, unsupported path can resume at the original bytecode.
             // Its register map must retain every value for the interpreter.
-            let step = Step::decode(&op.instruction, code).unwrap_or(Step::Interpret);
+            let mut step = Step::decode(&op.instruction, code).unwrap_or(Step::Interpret);
             let after = step.stack_effect(depth)?;
             if after > MAX_OPERANDS || (op.targets.len() > 1 && !matches!(step, Step::Interpret)) {
                 return None;
+            }
+            let mut after_bindings = bindings.clone();
+            match step {
+                Step::CaptureGlobalLocator(_, binding_index, cache) => {
+                    let binding = match cache {
+                        Some(ic_index) => BindingRef::Global {
+                            ic_index: ic_index as u32,
+                        },
+                        None => BindingRef::Declarative {
+                            binding_index: binding_index as u32,
+                        },
+                    };
+                    if after_bindings.try_push(binding).is_err() {
+                        return None;
+                    }
+                }
+                Step::StoreCapturedGlobal(src, _) => {
+                    let binding = after_bindings.pop()?;
+                    step = Step::StoreCapturedGlobal(src, binding);
+                }
+                Step::PopBinding => {
+                    after_bindings.pop()?;
+                }
+                Step::Return if !bindings.is_empty() => return None,
+                _ => {}
             }
             let target = if matches!(step, Step::Interpret) {
                 None
@@ -346,7 +465,7 @@ impl Plan {
                 target
                     .into_iter()
                     .chain(fallthrough)
-                    .map(|successor| (successor, after)),
+                    .map(|successor| (successor, after, after_bindings.clone())),
             );
             plan.stack = plan.stack.max(depth).max(after);
             plan.has_loop_count |= matches!(step, Step::LoopIteration);
@@ -357,6 +476,7 @@ impl Plan {
                 next: op.next,
                 target,
                 depth,
+                bindings,
                 step,
                 reads,
                 writes,
@@ -412,6 +532,14 @@ impl Plan {
             Step::Call(argc) => Some(argc),
             _ => None,
         }
+    }
+
+    pub(super) fn bindings_at(&self, pc: u32) -> &[BindingRef] {
+        let index = self
+            .operations
+            .binary_search_by_key(&pc, |op| op.pc)
+            .expect("reachable snapshot PC");
+        &self.operations[index].bindings
     }
 
     fn live_registers(&self, pc: u32) -> u32 {
@@ -868,6 +996,134 @@ extern "C" fn global(
     value.map_or(ptr::null(), |value| unsafe {
         (&*activation).roots.push(value)
     })
+}
+
+extern "C" fn write_global(
+    function: *const Function,
+    cache: usize,
+    bits: u64,
+    owner: *const JsValue,
+) -> u8 {
+    // SAFETY: metadata and source owner remain live for the activation.
+    let function = unsafe { &*function };
+    let global = function.realm.global_object();
+    if !global.uses_ordinary_named_writes() {
+        return 0;
+    }
+    let Ok(mut object) = global.try_borrow_mut() else {
+        return 0;
+    };
+    let key: PropertyKey = function.code().ic[cache].name.clone().into();
+    let Some(slot) = object.shape().lookup(&key) else {
+        return 0;
+    };
+    if slot
+        .attributes
+        .intersects(SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET)
+        || !slot.attributes.contains(SlotAttributes::WRITABLE)
+    {
+        return 0;
+    }
+    let Some(dest) = object.properties_mut().storage.get_mut(slot.index as usize) else {
+        return 0;
+    };
+    let value = unsafe { Value { bits, owner }.clone_value() };
+    dest.overwrite(value);
+    1
+}
+
+extern "C" fn write_global_declarative(
+    function: *const Function,
+    binding: usize,
+    bits: u64,
+    owner: *const JsValue,
+) -> u8 {
+    // SAFETY: metadata and source owner remain live for the activation.
+    let function = unsafe { &*function };
+    let env = function.realm.environment();
+    let index = function.code().bindings[binding].binding_index() as usize;
+    let Some(global_env) = env.kind().as_global() else {
+        return 0;
+    };
+    let Ok(mut bindings) = global_env.bindings().try_borrow_mut() else {
+        return 0;
+    };
+    let Some(Some(dest)) = bindings.get_mut(index) else {
+        return 0;
+    };
+    let value = unsafe { Value { bits, owner }.clone_value() };
+    dest.overwrite(value);
+    1
+}
+
+/// Zero-GC fallback for `lhs instanceof rhs`.
+/// Returns `0` for `false`, `1` for `true`, and `2` when generated code must deopt.
+extern "C" fn instance_of(
+    cache: *const InstanceOfCache,
+    lhs_owner: *const JsValue,
+    rhs_owner: *const JsValue,
+) -> u8 {
+    // SAFETY: cache lives in the artifact's dependencies and value owners stay live
+    // for the entire activation.
+    let cache = unsafe { &*cache };
+    let Some(rhs_obj) = (unsafe { rhs_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 2;
+    };
+    if !rhs_obj.is_callable()
+        || !rhs_obj.uses_ordinary_property_reads()
+        || rhs_obj.is::<BoundFunction>()
+    {
+        return 2;
+    }
+    let Ok(rhs_borrow) = rhs_obj.try_borrow() else {
+        return 2;
+    };
+    let shape = rhs_borrow.shape();
+    if shape
+        .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
+        .is_some()
+        || !shape.with_prototype(|holder| holder.is_some_and(has_fixed_builtin))
+    {
+        return 2;
+    }
+    let Some(proto_index) = rhs_borrow
+        .properties()
+        .get_own_named_data_property_index(&PropertyKey::String(PROTOTYPE))
+    else {
+        return 2;
+    };
+    if cache.slot.get().shape == 0
+        && let Some(shared) = shape.as_shared()
+    {
+        let (tag, shape_id) = shape.jit_identity();
+        debug_assert_eq!(tag, Shape::JIT_SHARED_TAG);
+        *cache.owner.borrow_mut() = Some(shared.clone());
+        cache.slot.set(InstanceOfSlot {
+            vtable: ptr::from_ref(rhs_obj.vtable()) as usize,
+            shape: shape_id,
+            proto_index,
+        });
+    }
+    // Check `lhs` is an object after confirming `rhs` uses the built-in
+    // `Function.prototype[@@hasInstance]` and before validating `rhs.prototype`.
+    let Some(lhs_obj) = (unsafe { lhs_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(expected) = rhs_borrow
+        .properties()
+        .storage
+        .get(proto_index as usize)
+        .and_then(JsValue::as_object_borrowed)
+    else {
+        return 2;
+    };
+    match ordinary_chain_contains(&lhs_obj, &expected) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => 2,
+    }
 }
 
 /// The address of an initialized binding in an environment that the live callee
