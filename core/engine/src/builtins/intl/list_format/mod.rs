@@ -321,7 +321,7 @@ impl ListFormat {
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, vec![]);
+            .create(OrdinaryObject, []);
 
         // 4. For each row of Table 11, except the header row, in table order, do
         //     a. Let p be the Property value of the current row.

@@ -1,7 +1,7 @@
 use std::{
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
-    ptr::NonNull,
+    ptr::{self, NonNull},
     slice,
 };
 
@@ -11,6 +11,13 @@ use crate::JsValue;
 
 /// Storage for named property values. Generated code can address slots using
 /// the data pointer and length without depending on Rust's `Vec` layout.
+///
+/// The values live in one block. A block of up to [`ObjectStorage::ARENA_VALUES`] values is a
+/// raw slot of the collector's arena (`boa_gc::raw`), and a larger one comes from the global
+/// allocator. `capacity` alone tells which: a raw slot when it is between 1 and
+/// `ARENA_VALUES`, an allocation of `Vec<JsValue>` when it is larger, and no block when it is 0.
+/// Small blocks are common, and a freed `malloc` block of that size stays in the allocator's
+/// zone, which the system does not take back. The arena's pages go back with their chunks.
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct ObjectStorage {
@@ -33,62 +40,138 @@ impl ObjectStorage {
     ))]
     pub(crate) const LENGTH_OFFSET: usize = std::mem::offset_of!(Self, length);
 
+    /// The largest number of values in a block from the collector's arena.
+    const ARENA_VALUES: usize = boa_gc::raw::MAX_BYTES / size_of::<JsValue>();
+
+    /// The capacity of the first block that `push` allocates.
+    const FIRST_CAPACITY: usize = 4;
+
+    /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
+    /// capacity, which uses the whole raw slot.
+    fn allocate(capacity: usize) -> (NonNull<JsValue>, usize) {
+        debug_assert!(capacity > 0);
+        if capacity <= Self::ARENA_VALUES {
+            let bytes = capacity * size_of::<JsValue>();
+            let capacity =
+                (boa_gc::raw::slot_size(bytes) / size_of::<JsValue>()).min(Self::ARENA_VALUES);
+            (boa_gc::raw::allocate(bytes).cast(), capacity)
+        } else {
+            let mut values = ManuallyDrop::new(Vec::<JsValue>::with_capacity(capacity));
+            // SAFETY: A `Vec` with a nonzero capacity has a non-null pointer.
+            let data = unsafe { NonNull::new_unchecked(values.as_mut_ptr()) };
+            (data, values.capacity())
+        }
+    }
+
+    /// Frees a block without dropping its values.
+    ///
+    /// # Safety
+    ///
+    /// `data` and `capacity` must describe a block from `allocate` or `From<Vec>` that nothing
+    /// uses afterwards.
+    unsafe fn deallocate(data: NonNull<JsValue>, capacity: usize) {
+        if capacity == 0 {
+        } else if capacity <= Self::ARENA_VALUES {
+            // SAFETY: A block of this capacity is a raw slot (see the type's documentation), and
+            // the caller gives it back once.
+            unsafe { boa_gc::raw::deallocate(data.cast(), capacity * size_of::<JsValue>()) };
+        } else {
+            // SAFETY: A larger block is the allocation of a `Vec<JsValue>` with this capacity.
+            drop(unsafe { Vec::from_raw_parts(data.as_ptr(), 0, capacity) });
+        }
+    }
+
+    /// Moves the values to a block of at least `capacity` values.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, capacity: usize) {
+        debug_assert!(capacity > self.capacity);
+        let (data, capacity) = Self::allocate(capacity);
+        // SAFETY: Both blocks hold at least `length` values and do not overlap. The values move,
+        // so the old block is freed without dropping them.
+        unsafe {
+            ptr::copy_nonoverlapping(self.data.as_ptr(), data.as_ptr(), self.length);
+            Self::deallocate(self.data, self.capacity);
+        }
+        self.data = data;
+        self.capacity = capacity;
+    }
+
+    /// Makes room for one more value.
+    #[inline]
+    fn reserve_one(&mut self) {
+        if self.length == self.capacity {
+            self.grow((self.capacity * 2).max(Self::FIRST_CAPACITY));
+        }
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, value: JsValue) {
-        if self.length == self.capacity {
-            self.with_vec(|values| values.push(value));
-        } else {
-            // SAFETY: the allocation has a spare slot at length, beyond all
-            // initialized values, and is uniquely borrowed.
-            unsafe { self.data.as_ptr().add(self.length).write(value) };
-            self.length += 1;
-        }
+        self.reserve_one();
+        // SAFETY: The block has a spare slot at length, beyond all initialized values, and is
+        // uniquely borrowed.
+        unsafe { self.data.as_ptr().add(self.length).write(value) };
+        self.length += 1;
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, index: usize, value: JsValue) {
-        self.with_vec(|values| values.insert(index, value));
+        assert!(index <= self.length, "insertion index is out of bounds");
+        self.reserve_one();
+        // SAFETY: The block has room for `length + 1` values. The values from `index` move up by
+        // one, and the slot at `index` is written before anything reads it.
+        unsafe {
+            let slot = self.data.as_ptr().add(index);
+            ptr::copy(slot, slot.add(1), self.length - index);
+            slot.write(value);
+        }
+        self.length += 1;
     }
 
     #[inline]
     pub(crate) fn remove(&mut self, index: usize) -> JsValue {
-        self.with_vec(|values| values.remove(index))
+        assert!(index < self.length, "removal index is out of bounds");
+        // SAFETY: The value at `index` is initialized. It is moved out, and the values after it
+        // move down by one, so each initialized value is held once.
+        unsafe {
+            let slot = self.data.as_ptr().add(index);
+            let value = slot.read();
+            ptr::copy(slot.add(1), slot, self.length - index - 1);
+            self.length -= 1;
+            value
+        }
     }
 
-    #[inline]
-    fn into_vec(self) -> Vec<JsValue> {
-        let storage = ManuallyDrop::new(self);
-        // SAFETY: the allocation originated in a Vec and is owned by storage.
-        unsafe { Vec::from_raw_parts(storage.data.as_ptr(), storage.length, storage.capacity) }
-    }
-
-    #[inline]
-    fn with_vec<R>(&mut self, operation: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
-        struct Restore<'a> {
-            storage: &'a mut ObjectStorage,
-            values: Vec<JsValue>,
+    /// Storage for the values of a new object, in a block of exactly their number when the
+    /// iterator knows it.
+    pub(crate) fn from_values<I: IntoIterator<Item = JsValue>>(values: I) -> Self {
+        let mut values = values.into_iter();
+        let (low, high) = values.size_hint();
+        if high != Some(low) {
+            return values.collect::<Vec<_>>().into();
         }
-
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                *self.storage = std::mem::take(&mut self.values).into();
-            }
+        let mut storage = Self::default();
+        if low > 0 {
+            (storage.data, storage.capacity) = Self::allocate(low);
         }
-
-        let values = std::mem::take(self).into_vec();
-        let mut restore = Restore {
-            storage: self,
-            values,
-        };
-        operation(&mut restore.values)
+        // An iterator that yields more than it said grows the block, and one that yields
+        // fewer leaves spare slots.
+        for value in values.by_ref() {
+            storage.push(value);
+        }
+        storage
     }
 }
 
 impl From<Vec<JsValue>> for ObjectStorage {
     #[inline]
     fn from(values: Vec<JsValue>) -> Self {
+        if values.capacity() <= Self::ARENA_VALUES {
+            // A `Vec` of this capacity would read as a raw slot, so its values move to one.
+            return Self::from_values(values);
+        }
         let mut values = ManuallyDrop::new(values);
-        // SAFETY: Vec's data pointer is non-null, including for an empty Vec.
+        // SAFETY: Vec's data pointer is non-null.
         let data = unsafe { NonNull::new_unchecked(values.as_mut_ptr()) };
         Self {
             data,
@@ -100,7 +183,11 @@ impl From<Vec<JsValue>> for ObjectStorage {
 
 impl Default for ObjectStorage {
     fn default() -> Self {
-        Vec::new().into()
+        Self {
+            data: NonNull::dangling(),
+            length: 0,
+            capacity: 0,
+        }
     }
 }
 
@@ -109,7 +196,7 @@ impl Deref for ObjectStorage {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: storage owns an allocation containing length initialized values.
+        // SAFETY: storage owns a block containing length initialized values.
         unsafe { slice::from_raw_parts(self.data.as_ptr(), self.length) }
     }
 }
@@ -124,8 +211,15 @@ impl DerefMut for ObjectStorage {
 
 impl Drop for ObjectStorage {
     fn drop(&mut self) {
-        // SAFETY: storage still owns the allocation originally taken from Vec.
-        drop(unsafe { Vec::from_raw_parts(self.data.as_ptr(), self.length, self.capacity) });
+        // SAFETY: storage owns `length` initialized values in its block, and the block is freed
+        // once, after them.
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                self.data.as_ptr(),
+                self.length,
+            ));
+            Self::deallocate(self.data, self.capacity);
+        }
     }
 }
 

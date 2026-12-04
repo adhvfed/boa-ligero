@@ -53,18 +53,36 @@
 //!   system page is used again (`system::reuse`) and clears the marks of all its arena pages. A
 //!   page that was never used and shares a system page with released ones is marked too, so it
 //!   takes the same path.
+//!
+//! Raw slots are untraced memory that an owner outside the collector frees itself, such as the
+//! property values of an object (`crate::raw`):
+//!
+//! - A10. Raw slots come from their own classes (`Arena::raw_classes`), so a page holds boxes or
+//!   raw slots, never both (`Page::raw`). A1 to A3 hold for them as for boxes, with a reserved
+//!   raw slot in the place of a live box. The collector never traces, marks or sweeps a raw
+//!   slot. Only its owner gives it back, once. A reserved slot is held by its owner, or is free
+//!   in the thread's cache (`raw::CACHE`), where it holds its link at `LINK_OFFSET`. Owners take
+//!   slots from the cache and give them back to it without the arena, so an owner can be
+//!   dropped while the collector sweeps or dumps and holds the arena. Only code that holds the
+//!   arena moves slots between the cache and the pages: a cache miss outside the collector,
+//!   and the trim after the boxes' drops of each sweep, dump and `release_free_memory`. So a
+//!   slot is never released while a page is being changed for a box. A raw allocation never
+//!   starts a collection. Raw slots are reserved only outside the collector (A5). The dump
+//!   empties the cache and marks the heap as gone, so a later cache miss panics. The arena
+//!   keeps all its chunks mapped while it still has reserved raw slots, so an owner that
+//!   outlives the heap reads mapped memory, and a slot it gives back stays in the cache.
 
 use std::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
 use crate::{GcBox, GcErasedPointer, NURSERY_CAPACITY, Trace, pointers::NonTraceable};
 
 const PAGE_SIZE: usize = 2 * 1024;
-const BOX_ALIGNMENT: usize = 8;
+pub(crate) const BOX_ALIGNMENT: usize = 8;
 const MAX_BOX_SIZE: usize = PAGE_SIZE / 4;
 /// One class for each multiple of `BOX_ALIGNMENT` up to `MAX_BOX_SIZE`, indexed by the slot size
 /// divided by `BOX_ALIGNMENT`. The smallest indices stay unused, because every box has a header
 /// and a vtable.
-const CLASSES: usize = MAX_BOX_SIZE / BOX_ALIGNMENT + 1;
+pub(crate) const CLASSES: usize = MAX_BOX_SIZE / BOX_ALIGNMENT + 1;
 const CHUNK_SIZE: usize = 256 * 1024;
 const CHUNK_PAGES: usize = CHUNK_SIZE / PAGE_SIZE;
 /// Free pages kept for reuse. One nursery fits in them, so a program that frees what it
@@ -226,15 +244,19 @@ mod system {
 /// break a free list. Nothing reads the vtable of a dead box: the sweep reads it before it drops
 /// the value, and no handle reaches the box afterwards (A4).
 const LINK_OFFSET: usize = std::mem::offset_of!(GcBox<NonTraceable>, vtable);
+/// The smallest raw class: a free slot holds its link at `LINK_OFFSET`.
+const MIN_RAW_CLASS: usize = (LINK_OFFSET + size_of::<Option<Slot>>()).div_ceil(BOX_ALIGNMENT);
+/// The largest raw slot, in bytes.
+pub(crate) const MAX_RAW_SIZE: usize = MAX_BOX_SIZE;
 
-type Slot = NonNull<u8>;
+pub(crate) type Slot = NonNull<u8>;
 
 /// Reads the link of a free slot.
 ///
 /// # Safety
 ///
 /// The slot must be a free slot of a page that the arena owns.
-unsafe fn next_free(slot: Slot) -> Option<Slot> {
+pub(crate) unsafe fn next_free(slot: Slot) -> Option<Slot> {
     // SAFETY: A slot is at least as large as a box with a vtable, and the link sits where the
     // vtable is, aligned like it. The caller ensures the slot is free, so the link is written.
     unsafe { slot.add(LINK_OFFSET).cast::<Option<Slot>>().read() }
@@ -245,7 +267,7 @@ unsafe fn next_free(slot: Slot) -> Option<Slot> {
 /// # Safety
 ///
 /// The slot must belong to a page that the arena owns, and must not hold a live box.
-unsafe fn set_next_free(slot: Slot, next: Option<Slot>) {
+pub(crate) unsafe fn set_next_free(slot: Slot, next: Option<Slot>) {
     // SAFETY: See `next_free`. The caller ensures that no live box uses the slot.
     unsafe { slot.add(LINK_OFFSET).cast::<Option<Slot>>().write(next) };
 }
@@ -272,6 +294,8 @@ struct Page {
     capacity: Cell<u32>,
     /// The size class of the page, unless it is empty.
     class: Cell<u8>,
+    /// Whether the class is one of the raw classes, whose slots hold untraced memory (A10).
+    raw: Cell<bool>,
     state: Cell<PageState>,
     /// The neighbours in the list of the class's pages with free slots. A free page uses `next`
     /// for the free list of its chunk.
@@ -295,6 +319,7 @@ impl Page {
                 released: Cell::new(0),
                 capacity: Cell::new(0),
                 class: Cell::new(0),
+                raw: Cell::new(false),
                 state: Cell::new(PageState::Empty),
                 prev: Cell::new(None),
                 next: Cell::new(None),
@@ -408,6 +433,10 @@ pub(crate) struct ArenaUsage {
 #[derive(Debug)]
 pub(crate) struct Arena {
     classes: [SizeClass; CLASSES],
+    /// The classes of raw slots (A10). Their pages hold no boxes.
+    raw_classes: [SizeClass; CLASSES],
+    /// Raw slots that are reserved and not released.
+    raw_live: usize,
     /// The first of the chunks with free pages.
     chunks_with_free: Option<NonNull<Chunk>>,
     /// The free pages of all chunks.
@@ -422,6 +451,8 @@ impl Default for Arena {
     fn default() -> Self {
         Self {
             classes: [SizeClass::default(); CLASSES],
+            raw_classes: [SizeClass::default(); CLASSES],
+            raw_live: 0,
             chunks_with_free: None,
             free_pages: 0,
             chunks: 0,
@@ -447,32 +478,83 @@ impl Arena {
         let class = Self::class_of::<T>();
         let slot = match self.classes[class].free {
             Some(slot) => slot,
-            None => self.refill(class),
+            None => self.refill(class, false),
         };
         // SAFETY: The slot is the first of the class's free list (A2).
         self.classes[class].free = unsafe { next_free(slot) };
         slot.cast()
     }
 
+    /// The class of the raw slots that hold `bytes`. A free slot holds its link at
+    /// `LINK_OFFSET`, so the smallest raw class has room for it.
+    pub(crate) const fn raw_class(bytes: usize) -> usize {
+        let class = bytes.div_ceil(BOX_ALIGNMENT);
+        if class < MIN_RAW_CLASS {
+            MIN_RAW_CLASS
+        } else {
+            class
+        }
+    }
+
+    /// Returns an uninitialized raw slot of a class from `raw_class` (A10).
+    #[inline]
+    pub(crate) fn reserve_raw(&mut self, class: usize) -> Slot {
+        debug_assert!((MIN_RAW_CLASS..CLASSES).contains(&class));
+        let slot = match self.raw_classes[class].free {
+            Some(slot) => slot,
+            None => self.refill(class, true),
+        };
+        // SAFETY: The slot is the first of the class's free list (A2).
+        self.raw_classes[class].free = unsafe { next_free(slot) };
+        self.raw_live += 1;
+        slot
+    }
+
+    /// Gives back a raw slot. Returns its size in bytes.
+    ///
+    /// # Safety
+    ///
+    /// The slot must come from `reserve_raw` of this arena, and its owner must not use it
+    /// afterwards (A10). It is released once.
+    pub(crate) unsafe fn release_raw(&mut self, slot: Slot) -> usize {
+        // SAFETY: The caller ensures the slot belongs to a page of this arena.
+        let page_ref = unsafe { Page::of(slot).as_ref() };
+        debug_assert!(page_ref.raw.get(), "a box was released as a raw slot");
+        let size = usize::from(page_ref.class.get()) * BOX_ALIGNMENT;
+        self.raw_live -= 1;
+        // SAFETY: The caller ensures that nothing uses the slot.
+        unsafe { self.release_slot(slot) };
+        size
+    }
+
+    /// The class tables of boxes or of raw slots.
+    fn table(&mut self, raw: bool) -> &mut [SizeClass; CLASSES] {
+        if raw {
+            &mut self.raw_classes
+        } else {
+            &mut self.classes
+        }
+    }
+
     /// Fills the empty free list of a class and returns its first slot.
     #[cold]
     #[inline(never)]
-    fn refill(&mut self, class: usize) -> Slot {
-        if let Some(current) = self.classes[class].current {
+    fn refill(&mut self, class: usize, raw: bool) -> Slot {
+        if let Some(current) = self.table(raw)[class].current {
             // SAFETY: The arena owns the current page of each class.
             let page = unsafe { current.as_ref() };
             // Slots released by the last sweep come first, from the page the class already uses.
             if let Some(first) = page.free.take() {
                 page.released.set(0);
-                self.classes[class].free = Some(first);
+                self.table(raw)[class].free = Some(first);
                 return first;
             }
             // Every slot of the page holds a box. A release makes it partial again.
             page.state.set(PageState::Full);
-            self.classes[class].current = None;
+            self.table(raw)[class].current = None;
         }
 
-        let (page, first) = if let Some(partial) = self.classes[class].partial {
+        let (page, first) = if let Some(partial) = self.table(raw)[class].partial {
             self.unlink(partial);
             // SAFETY: The arena owns the pages in the lists of its classes.
             let page_ref = unsafe { partial.as_ref() };
@@ -483,18 +565,18 @@ impl Arena {
             page_ref.released.set(0);
             (partial, first)
         } else {
-            self.fresh_page(class)
+            self.fresh_page(class, raw)
         };
         // SAFETY: The arena owns the page.
         unsafe { page.as_ref() }.state.set(PageState::Current);
-        self.classes[class].current = Some(page);
-        self.classes[class].free = Some(first);
+        self.table(raw)[class].current = Some(page);
+        self.table(raw)[class].free = Some(first);
         first
     }
 
     /// Takes an empty page for a class and links all its slots. Returns the page and its first
     /// slot.
-    fn fresh_page(&mut self, class: usize) -> (NonNull<Page>, Slot) {
+    fn fresh_page(&mut self, class: usize, raw: bool) -> (NonNull<Page>, Slot) {
         let page = self.take_page();
         let slot_size = class * BOX_ALIGNMENT;
         let capacity = (PAGE_SIZE - Page::FIRST_SLOT) / slot_size;
@@ -506,6 +588,7 @@ impl Arena {
         page_ref
             .class
             .set(u8::try_from(class).expect("there are fewer than 256 classes"));
+        page_ref.raw.set(raw);
         page_ref.free.set(None);
         page_ref.released.set(0);
 
@@ -532,6 +615,18 @@ impl Arena {
     /// refer to it (A4). The collector calls this once for each such box.
     pub(crate) unsafe fn release(&mut self, node: GcErasedPointer) {
         let slot = node.cast::<u8>();
+        // SAFETY: The caller ensures the box is in a page of this arena.
+        debug_assert!(!unsafe { Page::of(slot).as_ref() }.raw.get());
+        // SAFETY: The caller ensures that no live box uses the slot.
+        unsafe { self.release_slot(slot) };
+    }
+
+    /// Puts a slot that nothing uses back on the free list of its page.
+    ///
+    /// # Safety
+    ///
+    /// The slot must belong to a page of this arena, and nothing may use it.
+    unsafe fn release_slot(&mut self, slot: Slot) {
         let page = Page::of(slot);
         // SAFETY: The rounded pointer is the page of the slot, which the arena owns, and it
         // keeps the page allocation's provenance.
@@ -658,7 +753,7 @@ impl Arena {
     fn link(&mut self, page: NonNull<Page>) {
         // SAFETY: The arena owns the page and the pages in its lists.
         let page_ref = unsafe { page.as_ref() };
-        let class = &mut self.classes[usize::from(page_ref.class.get())];
+        let class = &mut self.table(page_ref.raw.get())[usize::from(page_ref.class.get())];
         page_ref.state.set(PageState::Partial);
         page_ref.prev.set(None);
         page_ref.next.set(class.partial);
@@ -682,7 +777,9 @@ impl Arena {
         match prev {
             // SAFETY: See above.
             Some(prev) => unsafe { prev.as_ref() }.next.set(next),
-            None => self.classes[usize::from(page_ref.class.get())].partial = next,
+            None => {
+                self.table(page_ref.raw.get())[usize::from(page_ref.class.get())].partial = next;
+            }
         }
     }
 
@@ -861,12 +958,21 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        // The collector drops and releases every box before it drops the arena. So every page
-        // that is not current went back to its chunk (A3).
-        for class in 0..CLASSES {
-            self.classes[class].free = None;
-            if let Some(page) = self.classes[class].current.take() {
-                self.retire(page);
+        if self.raw_live > 0 {
+            // A10: a raw slot outlives the heap, for example in storage kept in a thread-local
+            // that is destroyed after `BOA_GC`. Its owner may still read it, so every chunk
+            // stays mapped.
+            return;
+        }
+        // The collector drops and releases every box before it drops the arena, and every raw
+        // slot was released (A10). So every page that is not current went back to its chunk
+        // (A3).
+        for raw in [false, true] {
+            for class in 0..CLASSES {
+                self.table(raw)[class].free = None;
+                if let Some(page) = self.table(raw)[class].current.take() {
+                    self.retire(page);
+                }
             }
         }
         while let Some(chunk) = self.chunks_with_free {

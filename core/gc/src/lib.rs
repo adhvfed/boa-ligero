@@ -25,6 +25,7 @@ extern crate self as boa_gc;
 mod arena;
 mod cell;
 mod pointers;
+pub mod raw;
 mod roots;
 #[cfg(feature = "gc-stress")]
 mod stress;
@@ -186,6 +187,8 @@ pub struct GcStats {
     pub arena_live_bytes: usize,
     /// The part of `arena_mapped_bytes` in free pages that the collector keeps for the next boxes.
     pub arena_free_bytes: usize,
+    /// Bytes in raw slots that are in use, such as the property values of objects.
+    pub raw_bytes: usize,
 }
 
 /// Read this thread's collector state.
@@ -201,6 +204,7 @@ pub fn stats() -> GcStats {
             arena_mapped_bytes: arena.mapped,
             arena_live_bytes: arena.live,
             arena_free_bytes: arena.free,
+            raw_bytes: raw::bytes_in_use(),
         }
     })
 }
@@ -811,6 +815,9 @@ impl Collector {
                 }
             });
         }
+        // A10: the owners dropped above gave their raw slots to the cache. Most go back to the
+        // arena here, so that their pages can be freed.
+        raw::trim_after_collection(arena);
     }
 
     // Clean up the heap when BoaGc is dropped
@@ -828,6 +835,7 @@ impl Collector {
             mem::forget(mem::take(&mut gc.weaks));
             mem::forget(mem::take(&mut gc.old_weaks));
             mem::forget(mem::take(&mut gc.weak_maps));
+            raw::heap_is_gone();
             return;
         }
 
@@ -872,6 +880,11 @@ impl Collector {
             // was allocated by `Box::from_raw(Box::new(..))`.
             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
+
+        // A10: every cached raw slot goes back to the arena, so that the arena can unmap its
+        // chunks. A slot that an owner outside the heap still holds keeps them mapped.
+        raw::trim(&mut gc.arena, 0);
+        raw::heap_is_gone();
     }
 }
 
@@ -952,6 +965,7 @@ pub fn release_free_memory() -> ReleasedMemory {
         if gc.runtime.bytes_allocated > 0 {
             Collector::collect(&mut gc, false);
         }
+        raw::trim(&mut gc.arena, 0);
         gc.arena.release_free_pages()
     });
     ReleasedMemory {

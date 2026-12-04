@@ -159,7 +159,7 @@ pub(crate) fn relative_time_parts_into_js_array(
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, vec![]);
+            .create(OrdinaryObject, []);
         object
             .create_data_property_or_throw(js_string!("type"), js_string!(part.kind), context)
             .js_expect("creating a property on a fresh ordinary object must not fail")?;
@@ -191,7 +191,7 @@ fn parts_into_js_array(
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, vec![]);
+            .create(OrdinaryObject, []);
         object
             .create_data_property_or_throw(js_string!("type"), js_string!(kind), context)
             .js_expect("creating a property on a fresh ordinary object must not fail")?;

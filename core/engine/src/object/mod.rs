@@ -410,7 +410,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
                 constructor: self.constructor,
                 realm: Some(self.realm.clone()),
             },
-            vec![self.length.into(), self.name.into()],
+            [self.length.into(), self.name.into()],
         );
 
         JsFunction::from_object_unchecked(object)
