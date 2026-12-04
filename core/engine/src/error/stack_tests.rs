@@ -183,6 +183,32 @@ fn an_error_in_a_promise_job_shows_the_job() {
 }
 
 #[test]
+fn an_error_in_eval_code_shows_the_eval_code() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            function caller() {
+              return eval("function inEval() {\n  return null.e;\n}\ninEval()");
+            }
+            caller();
+        "#},
+    )]);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (eval at :2:15)"
+    );
+    assert_eq!(
+        frames(&error),
+        [
+            "inEval eval:2:15",
+            "<eval> eval:4:7",
+            "caller app.js:2:14",
+            "<main> app.js:4:7"
+        ]
+    );
+}
+
+#[test]
 fn an_error_in_a_module_shows_the_module() {
     let context = &mut Context::default();
     let source = Source::from_bytes(indoc! {r#"
