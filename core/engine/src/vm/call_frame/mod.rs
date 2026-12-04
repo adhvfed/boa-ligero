@@ -8,12 +8,14 @@ use crate::{
     builtins::{iterable::IteratorRecord, resource_management::DisposableResourceStack},
     bytecompiler::Register,
     environments::EnvironmentStack,
+    module::Module,
     realm::Realm,
+    script::Script,
     vm::{CodeBlock, SourcePath},
 };
 use boa_ast::Position;
 use boa_ast::scope::BindingLocator;
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
@@ -100,6 +102,165 @@ impl ResultPlace {
     }
 }
 
+/// Cold per-frame state allocated lazily only when a frame uses iterators,
+/// binding references, or explicit resource management (`using`).
+#[derive(Clone, Debug, Default, Finalize, Trace)]
+// SAFETY: Empty finalizer; fields manage their own drops.
+#[boa_gc(unsafe_no_drop)]
+pub(crate) struct ColdFrameState {
+    /// Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
+    pub(crate) iterators: ThinVec<IteratorRecord>,
+
+    /// The stack of bindings being updated.
+    // SAFETY: `BindingReference` only contains `BindingLocator` data, which does not require tracing.
+    #[unsafe_ignore_trace]
+    pub(crate) binding_stack: ThinVec<BindingReference>,
+
+    /// Lexically scoped resources owned by this invocation.
+    pub(crate) disposable_resources: Option<Box<DisposableResourceStack>>,
+}
+
+/// Pointer-sized representation of `Option<ActiveRunnable>`.
+///
+/// Encoding:
+/// - `0`: `None`
+/// - non-zero with bit 0 == `0`: `Some(ActiveRunnable::Script(_))`
+/// - non-zero with bit 0 == `1`: `Some(ActiveRunnable::Module(_))`
+#[repr(transparent)]
+pub(crate) struct CompactActiveRunnable(usize);
+
+impl CompactActiveRunnable {
+    pub(crate) const NONE: Self = Self(0);
+    const MODULE_TAG: usize = 1;
+
+    /// Converts an `Option<ActiveRunnable>` into its compact tagged representation.
+    #[inline]
+    pub(crate) fn from_option(runnable: Option<ActiveRunnable>) -> Self {
+        match runnable {
+            None => Self::NONE,
+            Some(ActiveRunnable::Script(script)) => Self(script.into_raw_addr()),
+            Some(ActiveRunnable::Module(module)) => {
+                Self(module.into_raw_addr() | Self::MODULE_TAG)
+            }
+        }
+    }
+
+    /// Clones from an `Option<&ActiveRunnable>` into a compact representation.
+    #[inline]
+    pub(crate) fn from_option_ref(runnable: Option<&ActiveRunnable>) -> Self {
+        match runnable {
+            None => Self::NONE,
+            Some(ActiveRunnable::Script(script)) => Self(script.clone().into_raw_addr()),
+            Some(ActiveRunnable::Module(module)) => {
+                Self(module.clone().into_raw_addr() | Self::MODULE_TAG)
+            }
+        }
+    }
+
+    /// Returns `true` if no runnable is stored.
+    #[inline]
+    pub(crate) const fn is_none(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Clones the stored runnable as an `Option<ActiveRunnable>`.
+    #[inline]
+    pub(crate) fn to_option(&self) -> Option<ActiveRunnable> {
+        let raw = self.0;
+        if raw == 0 {
+            None
+        } else if raw & Self::MODULE_TAG == 0 {
+            // SAFETY: `raw` is a live `Script` `GcBox` address owned by `self`.
+            Some(ActiveRunnable::Script(unsafe {
+                Script::with_raw_ref(raw, Clone::clone)
+            }))
+        } else {
+            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `self`.
+            Some(ActiveRunnable::Module(unsafe {
+                Module::with_raw_ref(raw & !Self::MODULE_TAG, Clone::clone)
+            }))
+        }
+    }
+
+    /// Returns `true` if `self` refers to the same runnable record as `other`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn same_as(&self, other: Option<&ActiveRunnable>) -> bool {
+        let other_bits = match other {
+            None => 0,
+            Some(ActiveRunnable::Script(script)) => script.raw_addr(),
+            Some(ActiveRunnable::Module(module)) => module.raw_addr() | Self::MODULE_TAG,
+        };
+        self.0 == other_bits
+    }
+}
+
+impl Clone for CompactActiveRunnable {
+    #[inline]
+    fn clone(&self) -> Self {
+        let raw = self.0;
+        if raw == 0 {
+            Self::NONE
+        } else if raw & Self::MODULE_TAG == 0 {
+            // SAFETY: `raw` is a live `Script` `GcBox` address owned by `self`.
+            Self(unsafe { Script::with_raw_ref(raw, |s| s.clone().into_raw_addr()) })
+        } else {
+            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `self`.
+            Self(
+                unsafe { Module::with_raw_ref(raw & !Self::MODULE_TAG, |m| m.clone().into_raw_addr()) }
+                    | Self::MODULE_TAG,
+            )
+        }
+    }
+}
+
+impl Drop for CompactActiveRunnable {
+    #[inline]
+    fn drop(&mut self) {
+        let raw = self.0;
+        if raw != 0 {
+            if raw & Self::MODULE_TAG == 0 {
+                // SAFETY: `self` owns this `Script` handle and will not use `raw` again.
+                drop(unsafe { Script::from_raw_addr(raw) });
+            } else {
+                // SAFETY: `self` owns this `Module` handle and will not use `raw` again.
+                drop(unsafe { Module::from_raw_addr(raw & !Self::MODULE_TAG) });
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for CompactActiveRunnable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_option().fmt(f)
+    }
+}
+
+impl Finalize for CompactActiveRunnable {}
+
+unsafe impl Trace for CompactActiveRunnable {
+    custom_trace!(this, mark, {
+        let raw = this.0;
+        if raw != 0 {
+            if raw & Self::MODULE_TAG == 0 {
+                // SAFETY: `raw` is a live `Script` `GcBox` address owned by `this`.
+                unsafe {
+                    Script::with_raw_ref(raw, |script| mark(script));
+                }
+            } else {
+                // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `this`.
+                unsafe {
+                    Module::with_raw_ref(raw & !Self::MODULE_TAG, |module| mark(module));
+                }
+            }
+        }
+    });
+}
+
 /// A `CallFrame` holds the state of a function call.
 #[derive(Clone, Debug, Finalize, Trace)]
 // SAFETY: The frame has an empty finalizer and its fields manage their own drops.
@@ -122,17 +283,8 @@ pub struct CallFrame {
     #[unsafe_ignore_trace]
     pub(crate) result_place: ResultPlace,
 
-    // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
-    pub(crate) iterators: ThinVec<IteratorRecord>,
-
-    // The stack of bindings being updated.
-    // SAFETY: BindingReference only contains BindingLocator data, which does
-    // not require tracing.
-    #[unsafe_ignore_trace]
-    pub(crate) binding_stack: ThinVec<BindingReference>,
-
-    /// Lexically scoped resources owned by this invocation.
-    pub(crate) disposable_resources: Option<Box<DisposableResourceStack>>,
+    /// Cold per-frame containers (iterators, binding stack, disposable resources).
+    pub(crate) cold: Option<Box<ColdFrameState>>,
 
     /// How many iterations a loop has done.
     pub(crate) loop_iteration_count: u64,
@@ -142,7 +294,7 @@ pub struct CallFrame {
     pub(crate) pure_loop_guard_misses: u8,
 
     /// `[[ScriptOrModule]]`
-    pub(crate) active_runnable: Option<ActiveRunnable>,
+    pub(crate) active_runnable: CompactActiveRunnable,
 
     /// \[\[Environment\]\]
     pub(crate) environments: EnvironmentStack,
@@ -154,6 +306,9 @@ pub struct CallFrame {
     #[unsafe_ignore_trace]
     pub(crate) flags: CallFrameFlags,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<CallFrame>() == 96);
 
 /// ---- `CallFrame` public API ----
 impl CallFrame {
@@ -214,6 +369,22 @@ impl CallFrame {
         environments: EnvironmentStack,
         realm: Realm,
     ) -> Self {
+        Self::with_compact_runnable(
+            code_block,
+            CompactActiveRunnable::from_option(active_runnable),
+            environments,
+            realm,
+        )
+    }
+
+    /// Creates a new `CallFrame` with an already-compact `active_runnable`.
+    #[inline]
+    pub(crate) fn with_compact_runnable(
+        code_block: Gc<CodeBlock>,
+        active_runnable: CompactActiveRunnable,
+        environments: EnvironmentStack,
+        realm: Realm,
+    ) -> Self {
         Self {
             pc: 0,
             fp: 0,
@@ -222,9 +393,7 @@ impl CallFrame {
             rp: 0,
             this_offset: 0,
             result_place: ResultPlace::STACK,
-            iterators: ThinVec::new(),
-            binding_stack: ThinVec::new(),
-            disposable_resources: None,
+            cold: None,
             code_block,
             loop_iteration_count: 0,
             pure_loop_guard_misses: 0,
@@ -261,9 +430,50 @@ impl CallFrame {
             .is_some_and(|env| !env.with() && !env.poisoned())
     }
 
+    /// Clones this frame's `[[ScriptOrModule]]`.
+    #[inline]
+    pub(crate) fn active_runnable(&self) -> Option<ActiveRunnable> {
+        self.active_runnable.to_option()
+    }
+
+    /// Returns `true` if this frame's `[[ScriptOrModule]]` matches `other`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn same_active_runnable(&self, other: Option<&ActiveRunnable>) -> bool {
+        self.active_runnable.same_as(other)
+    }
+
+    /// Returns or lazily allocates this frame's cold state.
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut ColdFrameState {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    /// Returns the slice of active iterators on this frame.
+    #[inline]
+    pub(crate) fn iterators(&self) -> &[IteratorRecord] {
+        self.cold.as_deref().map_or(&[], |c| c.iterators.as_slice())
+    }
+
+    /// Pops the top iterator record from this frame, if any.
+    #[inline]
+    pub(crate) fn pop_iterator(&mut self) -> Option<IteratorRecord> {
+        self.cold.as_deref_mut()?.iterators.pop()
+    }
+
+    /// Pops the top captured binding reference from this frame, if any.
+    #[inline]
+    pub(crate) fn pop_binding_reference(&mut self) -> Option<BindingReference> {
+        self.cold.as_deref_mut()?.binding_stack.pop()
+    }
+
     /// The resources of this frame's lexical scopes.
     pub(crate) fn disposable_resources(&mut self) -> &mut DisposableResourceStack {
-        self.disposable_resources.get_or_insert_default()
+        self.cold_mut().disposable_resources.get_or_insert_default()
     }
 
     /// Returns the index of `this` in the stack.

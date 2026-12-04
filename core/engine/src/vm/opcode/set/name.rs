@@ -270,8 +270,7 @@ impl SetNameByLocator {
         let binding = context
             .vm
             .frame_mut()
-            .binding_stack
-            .pop()
+            .pop_binding_reference()
             .js_expect("locator should have been popped before")?;
 
         match binding {
@@ -308,8 +307,7 @@ impl PopBindingReference {
         context
             .vm
             .frame_mut()
-            .binding_stack
-            .pop()
+            .pop_binding_reference()
             .js_expect("a binding reference should have been captured before")?;
         Ok(())
     }

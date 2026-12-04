@@ -31,6 +31,9 @@ use crate::{
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-script-records
 #[derive(Clone, Trace, Finalize)]
+// SAFETY: `Script` has an empty finalizer and its `Gc<Inner>` field manages its own drop.
+#[boa_gc(unsafe_no_drop)]
+#[repr(transparent)]
 pub struct Script {
     inner: Gc<Inner>,
 }
@@ -68,6 +71,52 @@ struct Inner {
 }
 
 impl Script {
+    /// Consumes this `Script` and returns its aligned raw `GcBox` pointer address.
+    #[inline]
+    pub(crate) fn into_raw_addr(self) -> usize {
+        const { assert!(align_of::<Inner>() >= 2) };
+        let addr = Gc::into_raw(self.inner).as_ptr() as usize;
+        debug_assert_eq!(addr & 1, 0);
+        addr
+    }
+
+    /// Returns the raw `GcBox` pointer address of this `Script` without consuming it.
+    #[inline]
+    pub(crate) fn raw_addr(&self) -> usize {
+        // SAFETY: Both `Script` and `Gc<Inner>` are `#[repr(transparent)]` over `NonNull<GcBox<Inner>>`.
+        let raw: usize = unsafe { std::ptr::read(std::ptr::from_ref(self).cast::<usize>()) };
+        debug_assert_eq!(raw & 1, 0);
+        raw
+    }
+
+    /// Reconstructs a `Script` from an address produced by [`Self::into_raw_addr`].
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be a valid non-null address previously returned by [`Self::into_raw_addr`]
+    /// or [`Self::raw_addr`] whose `GcBox` is still alive.
+    #[inline]
+    pub(crate) unsafe fn from_raw_addr(addr: usize) -> Self {
+        debug_assert!(addr != 0 && addr & 1 == 0);
+        // SAFETY: Caller guarantees `addr` is a valid `NonNull<GcBox<Inner>>` address.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(addr as *mut _) };
+        Self {
+            inner: unsafe { Gc::from_raw(ptr) },
+        }
+    }
+
+    /// Borrows a `Script` from a raw address without affecting its refcount.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be a valid non-null address of a live `Script` `GcBox`.
+    #[inline]
+    pub(crate) unsafe fn with_raw_ref<R>(addr: usize, f: impl FnOnce(&Self) -> R) -> R {
+        // SAFETY: `ManuallyDrop` ensures the reconstructed handle is never dropped.
+        let script = std::mem::ManuallyDrop::new(unsafe { Self::from_raw_addr(addr) });
+        f(&script)
+    }
+
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",

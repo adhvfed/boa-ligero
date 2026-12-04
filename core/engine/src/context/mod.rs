@@ -1286,15 +1286,15 @@ impl Context {
         // 1. If the execution context stack is empty, return null.
         // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
         // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
-        if let Some(active_runnable) = &self.vm.frame().active_runnable {
-            return Some(active_runnable.clone());
+        if let Some(active_runnable) = self.vm.frame().active_runnable() {
+            return Some(active_runnable);
         }
 
         self.vm
             .frames
             .iter()
             .rev()
-            .find_map(|frame| frame.active_runnable.clone())
+            .find_map(CallFrame::active_runnable)
     }
 
     /// Get `active function object`
