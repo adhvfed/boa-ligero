@@ -24,6 +24,9 @@ bitflags! {
         /// A sloppy direct `eval` added the binding to the scope of a function.
         /// Only calls in which an `eval` declares it have this variable.
         const EVAL     = 1 << 5;
+        /// The binding has its value before any code reads it, although it is lexical: a
+        /// parameter of a function without parameter expressions, or `arguments`.
+        const INITIALIZED = 1 << 6;
     }
 }
 
@@ -45,6 +48,10 @@ impl BindingFlags {
     }
     fn is_eval(self) -> bool {
         self.contains(BindingFlags::EVAL)
+    }
+    /// Whether every read of the binding finds a value.
+    fn is_always_initialized(self) -> bool {
+        (!self.is_lex() || self.contains(BindingFlags::INITIALIZED)) && !self.is_eval()
     }
 }
 
@@ -330,8 +337,8 @@ impl Scope {
                 .bindings
                 .borrow()
                 .get(&name, hash)
-                .map(|binding| (binding.index, binding.is_lex(), binding.escapes()));
-            if let Some((index, lex, escapes)) = found {
+                .map(|binding| (binding.index, binding.flags));
+            if let Some((index, flags)) = found {
                 return IdentifierReference::new(
                     BindingLocator::declarative(
                         name,
@@ -339,9 +346,10 @@ impl Scope {
                         index,
                         current.inner.unique_id,
                     ),
-                    lex,
-                    escapes,
-                );
+                    flags.is_lex(),
+                    flags.escapes(),
+                )
+                .always_initialized(flags.is_always_initialized());
             }
             match &current.inner.outer {
                 Some(outer) => current = outer,
@@ -473,16 +481,19 @@ impl Scope {
     pub fn get_binding_reference(&self, name: &JsString) -> Option<IdentifierReference> {
         let bindings = self.inner.bindings.borrow();
         let binding = bindings.get(name, name_hash(name))?;
-        Some(IdentifierReference::new(
-            BindingLocator::declarative(
-                name.clone(),
-                self.inner.index.get(),
-                binding.index,
-                self.inner.unique_id,
-            ),
-            binding.is_lex(),
-            binding.escapes(),
-        ))
+        Some(
+            IdentifierReference::new(
+                BindingLocator::declarative(
+                    name.clone(),
+                    self.inner.index.get(),
+                    binding.index,
+                    self.inner.unique_id,
+                ),
+                binding.is_lex(),
+                binding.escapes(),
+            )
+            .always_initialized(binding.flags.is_always_initialized()),
+        )
     }
 
     /// Simulate a binding access.
@@ -563,6 +574,17 @@ impl Scope {
             binding_index,
             self.inner.unique_id,
         )
+    }
+
+    /// Marks a lexical binding that has its value before any code reads it.
+    pub(crate) fn mark_initialized(&self, name: &JsString) {
+        let hash = name_hash(name);
+        let mut bindings = self.inner.bindings.borrow_mut();
+        if let Some(position) = bindings.position(name, hash) {
+            bindings.list[position]
+                .flags
+                .insert(BindingFlags::INITIALIZED);
+        }
     }
 
     /// Marks a binding that a sloppy direct `eval` added to the scope of a
@@ -647,7 +669,8 @@ impl Scope {
                             ),
                             binding.is_lex(),
                             binding.escapes(),
-                        ))
+                        )
+                        .always_initialized(binding.flags.is_always_initialized()))
                     } else if binding.is_strict() {
                         Err(BindingLocatorError::MutateImmutable)
                     } else {
@@ -713,6 +736,7 @@ pub struct IdentifierReference {
     locator: BindingLocator,
     lexical: bool,
     escapes: bool,
+    initialized: bool,
 }
 
 impl IdentifierReference {
@@ -722,7 +746,14 @@ impl IdentifierReference {
             locator,
             lexical,
             escapes,
+            initialized: !lexical,
         }
+    }
+
+    /// Sets whether every read of the binding finds a value.
+    const fn always_initialized(mut self, initialized: bool) -> Self {
+        self.initialized = initialized;
+        self
     }
 
     /// Get the binding locator for this identifier reference.
@@ -747,6 +778,15 @@ impl IdentifierReference {
     #[must_use]
     pub fn is_lexical(&self) -> bool {
         self.lexical
+    }
+
+    /// Returns if every read of the binding finds a value. A lexical binding can be read
+    /// before its declaration runs, and a parameter before its default value is set. A `var`
+    /// that a sloppy direct `eval` declared exists only in the calls in which an `eval`
+    /// declared it, and `delete` can remove it.
+    #[must_use]
+    pub fn is_always_initialized(&self) -> bool {
+        self.initialized
     }
 }
 

@@ -1461,6 +1461,7 @@ fn function_declaration_instantiation(
             // i. Perform ! env.CreateMutableBinding("arguments", false).
             drop(env.create_mutable_binding(arguments.clone(), false));
         }
+        env.mark_initialized(&arguments);
     }
 
     // 21. For each String paramName of parameterNames, do
@@ -1477,6 +1478,12 @@ fn function_declaration_instantiation(
         if !already_declared {
             // i. Perform ! env.CreateMutableBinding(paramName, false).
             drop(env.create_mutable_binding(param_name.clone(), false));
+
+            // Without parameter expressions, every parameter has its value before any code
+            // of the function runs.
+            if !has_parameter_expressions {
+                env.mark_initialized(&param_name);
+            }
 
             // Note: In this case the function contains a mapped arguments object.
             // Because we do not track (yet) if the mapped arguments object escapes the function,
