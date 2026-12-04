@@ -377,15 +377,15 @@ fn uncaught(script: &str) -> String {
 
 #[test]
 fn errors_through_native_functions_keep_their_backtraces() {
-    // The same as before calls from bytecode ran native functions directly.
+    // The text shows the innermost JavaScript position.
     let cases = [
         (
             "function f() { return Object.keys(null); }\nf();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :2:2)\n    at f (unknown at :1:34)\n    at <main> (unknown at :2:2)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:34)\n    at f (unknown at :1:34)\n    at <main> (unknown at :2:2)",
         ),
         (
             "[1, 2].map(function g(x) {\n  throw new RangeError(\"in map \" + x);\n});",
-            "RangeError: in map 1 (unknown at :1:11)\n    at g (unknown at :2:9)\n    at map (native)\n    at <main> (unknown at :1:11)",
+            "RangeError: in map 1 (unknown at :2:9)\n    at g (unknown at :2:9)\n    at map (native)\n    at <main> (unknown at :1:11)",
         ),
         (
             "Object.keys.call(undefined, null);",
@@ -397,7 +397,7 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "var o = { m: Object.keys };\nfunction f() {\n  return [0].map(() => o.m(null));\n}\nf();",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :5:2)\n    at <main> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :3:27)\n    at <main> (unknown at :3:27)\n    at map (native)\n    at f (unknown at :3:17)\n    at <main> (unknown at :5:2)",
         ),
         (
             "Reflect.apply(Object.keys, undefined, [null]);",
@@ -417,11 +417,11 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "JSON.parse('[1]', function r(k, v) { if (k === '0') null.x; return v; });",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:11)\n    at r (unknown at :1:58)\n    at parse (native)\n    at <main> (unknown at :1:11)",
+            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:58)\n    at r (unknown at :1:58)\n    at parse (native)\n    at <main> (unknown at :1:11)",
         ),
         (
             "function h() { throw new Error(\"deep\"); }\nreenter(reenter, h);",
-            "Error: deep (unknown at :2:8)\n    at h (unknown at :1:22)\n    at reenter (native)\n    at reenter (native)\n    at <main> (unknown at :2:8)",
+            "Error: deep (unknown at :1:22)\n    at h (unknown at :1:22)\n    at reenter (native)\n    at reenter (native)\n    at <main> (unknown at :2:8)",
         ),
     ];
     for (script, expected) in cases {

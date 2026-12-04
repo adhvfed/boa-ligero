@@ -50,10 +50,17 @@ impl ErrorStack {
         }
     }
 
+    /// The entry that the text of the error shows: the innermost bytecode entry, which is the
+    /// JavaScript code that threw or that called the native function that threw. An error
+    /// that no JavaScript code is part of shows its innermost entry.
     pub(crate) fn position(&self) -> Option<&ShadowEntry> {
         match self {
             Self::Position(position) => Some(position),
-            Self::Backtrace(bt) => bt.iter().next(),
+            Self::Backtrace(bt) => bt
+                .iter()
+                .rev()
+                .find(|entry| matches!(entry, ShadowEntry::Bytecode { .. }))
+                .or_else(|| bt.iter().next_back()),
         }
     }
 

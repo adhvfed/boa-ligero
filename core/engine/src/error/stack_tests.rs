@@ -3,7 +3,11 @@
 
 use std::path::Path;
 
-use crate::{Context, JsError, JsValue, Source, js_string, vm::SourcePath};
+use crate::{
+    Context, JsError, JsValue, Source, builtins::promise::PromiseState, js_string, module::Module,
+    vm::SourcePath,
+};
+use indoc::indoc;
 
 /// Run each `(path, code)` in order in one context. Returns the error that the last one
 /// throws, or else the value that it stores in `caught` once the jobs have run.
@@ -57,6 +61,152 @@ fn frames(error: &JsError) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The first line of the text of the error, which ends with the position of the error.
+fn first_line(error: &JsError) -> String {
+    error
+        .to_string()
+        .lines()
+        .next()
+        .expect("the text has a line")
+        .to_owned()
+}
+
+#[test]
+fn an_error_in_a_callback_shows_the_callback() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            [1].map(function cb() {
+              return null.x;
+            });
+        "#},
+    )]);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+    );
+    assert_eq!(
+        frames(&error),
+        ["cb app.js:2:15", "map native", "<main> app.js:1:8"]
+    );
+}
+
+#[test]
+fn an_error_in_a_callback_from_another_script_shows_the_callback() {
+    // `lib.js` calls the callback that `app.js` gave it, from its own top-level code. The
+    // text shows the line in `app.js` where the error is, not the call in `lib.js`.
+    let error = thrown(&[
+        (
+            "app.js",
+            indoc! {r#"
+                function onReady() {
+                  return null.y;
+                }
+            "#},
+        ),
+        (
+            "lib.js",
+            indoc! {r#"
+                function run(callback) {
+                  return callback();
+                }
+                run(onReady);
+            "#},
+        ),
+    ]);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+    );
+    assert_eq!(
+        frames(&error),
+        [
+            "onReady app.js:2:15",
+            "run lib.js:2:18",
+            "<main> lib.js:4:4"
+        ]
+    );
+}
+
+#[test]
+fn an_error_in_a_getter_shows_the_getter() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            const o = {
+              get g() {
+                throw new RangeError("getter");
+              },
+            };
+            try { o.g; } catch (e) { caught = e; }
+        "#},
+    )]);
+    assert_eq!(first_line(&error), "RangeError: getter (app.js:3:11)");
+    assert_eq!(frames(&error), ["get g app.js:3:11", "<main> app.js:6:9"]);
+}
+
+#[test]
+fn an_error_in_a_function_that_apply_calls_shows_the_function() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            function f() {
+              return undefined.z;
+            }
+            f.apply(null, []);
+        "#},
+    )]);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:20)"
+    );
+    assert_eq!(frames(&error)[0], "f app.js:2:20");
+}
+
+#[test]
+fn an_error_in_a_promise_job_shows_the_job() {
+    let error = thrown(&[(
+        "app.js",
+        indoc! {r#"
+            Promise.resolve().then(function job() {
+              return null.p;
+            }).catch((e) => { caught = e; });
+        "#},
+    )]);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+    );
+    assert_eq!(frames(&error)[0], "job app.js:2:15");
+}
+
+#[test]
+fn an_error_in_a_module_shows_the_module() {
+    let context = &mut Context::default();
+    let source = Source::from_bytes(indoc! {r#"
+        function inModule() {
+          return null.m;
+        }
+        inModule();
+    "#})
+    .with_path(Path::new("mod.js"));
+    let module = Module::parse(source, None, context).expect("the module parses");
+    let promise = module.load_link_evaluate(context);
+    context.run_jobs().expect("the jobs run");
+    let PromiseState::Rejected(reason) = promise.state() else {
+        panic!("the module throws");
+    };
+    let error = JsError::from_opaque(reason);
+    assert_eq!(
+        first_line(&error),
+        "TypeError: cannot convert 'null' or 'undefined' to object (mod.js:2:15)"
+    );
+    assert_eq!(
+        frames(&error)[..2],
+        ["inModule mod.js:2:15", "<main> mod.js:4:9"]
+    );
 }
 
 #[test]
