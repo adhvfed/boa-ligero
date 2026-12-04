@@ -2,6 +2,7 @@
 
 use std::{cell::Cell, mem::offset_of, rc::Rc};
 
+use boa_gc::GcRefCell;
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
     Value,
@@ -13,7 +14,9 @@ use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    JsValue,
+    JsObject, JsValue,
+    builtins::function::OrdinaryFunction,
+    object::ErasedObject,
     vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot},
 };
 
@@ -26,8 +29,8 @@ use super::{
         self as runtime, Activation, Artifact, Entry, Function, ObjectRoots, RootSlots, SavedFrame,
         Tier, Value as NativeValue,
     },
-    Call, Equality, Intrinsic, Operation, Selected, Step, captured_slot, equal, global, length,
-    read, read_indexed, truthy, type_of, write, write_indexed, write_slot,
+    Call, Equality, Intrinsic, Operation, Selected, Step, binding_env_unpoisoned, captured_slot,
+    equal, global, length, read, read_indexed, truthy, type_of, write, write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -190,6 +193,7 @@ struct Signatures {
     length: SigRef,
     write: SigRef,
     write_slot: SigRef,
+    env_check: SigRef,
     global: SigRef,
     captured: SigRef,
     type_of: SigRef,
@@ -218,8 +222,9 @@ impl Signatures {
             length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 5], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
-            global: signature(&[WORD; 4], Some(WORD)),
-            captured: signature(&[WORD; 2], Some(WORD)),
+            env_check: signature(&[WORD; 2], Some(types::I8)),
+            global: signature(&[WORD; 5], Some(WORD)),
+            captured: signature(&[WORD; 3], Some(WORD)),
             type_of: signature(&[WORD; 3], Some(WORD)),
             read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
@@ -436,11 +441,14 @@ impl Emitter<'_, '_> {
     }
 
     fn inputs(&mut self, input: Value, fast: &[Value; 3], argc: usize) -> Vec<Pair> {
-        (0..=argc)
+        (0..argc + 2)
             .map(|index| {
                 let mut pair = Pair::load(self.builder, input, index);
-                if let Some(&bits) = fast.get(index) {
-                    pair.bits = bits;
+                match index {
+                    0 => pair.bits = fast[0],
+                    2 => pair.bits = fast[1],
+                    3 => pair.bits = fast[2],
+                    _ => {}
                 }
                 pair
             })
@@ -545,7 +553,7 @@ impl Emitter<'_, '_> {
             S::Argument(dst, index) => {
                 let value = frame
                     .inputs
-                    .get(index + 1)
+                    .get(index + 2)
                     .copied()
                     .unwrap_or_else(|| self.immediate(JsValue::undefined().jit_bits()));
                 reg(dst).set(self.builder, value);
@@ -609,11 +617,11 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(wrote, miss);
             }
             S::Global(dst, binding, cache) => {
-                let value = self.load_global(frame.function, binding, cache, miss);
+                let value = self.load_global(frame.function, frame.inputs[1], binding, cache, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Captured(dst, binding) => {
-                let value = self.load_captured(frame.function, binding, miss);
+                let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Literal(dst, index) => {
@@ -924,10 +932,9 @@ impl Emitter<'_, '_> {
         let targets = &site.targets;
         let first = op.depth - argc - 2;
         let function = frame.operands[first + 1].get(self.builder);
-        // The identity guard is after method resolution, including a guarded
+        // The callee guard is after method resolution, including a guarded
         // inherited lookup, and before any native call effects.
-        let inputs = std::iter::once(first)
-            .chain(first + 2..op.depth)
+        let inputs = (first..op.depth)
             .map(|index| frame.operands[index].get(self.builder))
             .collect::<Vec<_>>();
         let saved = frame.snapshot(self.builder, op.next, first);
@@ -955,15 +962,98 @@ impl Emitter<'_, '_> {
             dispatch.emit(self.builder, selector, by_identity);
             self.builder.switch_to_block(by_identity);
         }
+        let kind = self.kind(function.bits);
+        let not_object = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(not_object, miss);
+        let object = self
+            .builder
+            .ins()
+            .band_imm(function.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, miss);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let first_vtable = targets[0].function().vtable;
+        if targets
+            .iter()
+            .all(|target| target.function().vtable == first_vtable)
+        {
+            let wrong_vtable =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, vtable, first_vtable as i64);
+            self.check(wrong_vtable, miss);
+        } else {
+            let [fn_vtable, ctor_vtable] = OrdinaryFunction::jit_vtables();
+            let is_fn = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, vtable, fn_vtable as usize as i64);
+            let is_ctor =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, vtable, ctor_vtable as usize as i64);
+            let is_ordinary = self.builder.ins().bor(is_fn, is_ctor);
+            self.require_nonzero(is_ordinary, miss);
+        }
+        let realm = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_ORDINARY_REALM_OFFSET as i32,
+        );
+        let expected_realm = targets[0].function().realm_raw;
+        debug_assert!(
+            targets
+                .iter()
+                .all(|target| target.function().realm_raw == expected_realm)
+        );
+        let wrong_realm =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, realm, expected_realm as i64);
+        self.check(wrong_realm, miss);
+        let code = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_ORDINARY_CODE_OFFSET as i32,
+        );
         for (&arm, target) in arms.iter().zip(targets) {
             let other = self.builder.create_block();
-            let matches = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                function.bits,
-                target.function().key.function as i64,
-            );
+            let matches =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, code, target.function().code_raw as i64);
             self.builder.ins().brif(matches, arm, &[], other, &[]);
             self.builder.switch_to_block(other);
+        }
+        for (&arm, target) in arms.iter().zip(targets) {
+            let lazy = target.function().lazy_code_raw;
+            if lazy != 0 {
+                let other = self.builder.create_block();
+                let matches = self.builder.ins().icmp_imm(IntCC::Equal, code, lazy as i64);
+                self.builder.ins().brif(matches, arm, &[], other, &[]);
+                self.builder.switch_to_block(other);
+            }
         }
         self.builder.ins().jump(miss, &[]);
         for (arm, target) in arms.into_iter().zip(targets) {
@@ -1100,8 +1190,8 @@ impl Emitter<'_, '_> {
                     .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
                 self.check(overflow, miss);
                 let undefined = self.word(JsValue::undefined().jit_bits() as usize);
-                let first = inputs.get(1).map_or(undefined, |value| value.bits);
-                let second = inputs.get(2).map_or(undefined, |value| value.bits);
+                let first = inputs.get(2).map_or(undefined, |value| value.bits);
+                let second = inputs.get(3).map_or(undefined, |value| value.bits);
                 let result = self.values(1);
                 self.event(1);
                 let status = self.helper(
@@ -1210,26 +1300,24 @@ impl Emitter<'_, '_> {
             let slot = inherited_slot(self.builder, fallback, entry);
             self.event(6);
             if let Some(method) = method
-                && let Some((index, target)) = method
-                    .targets
-                    .iter()
-                    .enumerate()
-                    .find(|(_, target)| target.function().key.function == entry.value_bits)
+                && let Some((index, _)) = method.targets.iter().enumerate().find(|(_, target)| {
+                    runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                        == Some(target.function().key)
+                })
             {
                 // Shapes fix the location of the method, while this guard
                 // verifies its value. A replacement can keep both shapes.
-                let function = target.function();
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
                 let changed = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
                     bits,
-                    function.key.function as i64,
+                    entry.value_bits() as i64,
                 );
                 let replaced = self.builder.create_block();
                 self.check(changed, replaced);
                 let selector = self.word(index + 1);
                 self.builder.def_var(method.selector, selector);
-                let owner = self.word(std::ptr::from_ref(&function.object) as usize);
+                let owner = self.word(std::ptr::from_ref(&*entry.value) as usize);
                 self.event(7);
                 self.builder
                     .ins()
@@ -1329,9 +1417,63 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(done);
     }
 
+    fn guard_binding_env(&mut self, function: &Rc<Function>, callee: Pair, miss: Block) {
+        let object = self
+            .builder
+            .ins()
+            .band_imm(callee.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let unborrowed = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        let check_depth = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let ok = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(unborrowed, check_depth, &[], slow, &[]);
+        self.builder.switch_to_block(check_depth);
+        let env_depth = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_ORDINARY_ENV_DEPTH_OFFSET as i32,
+        );
+        let top_level = self.builder.ins().icmp_imm(IntCC::Equal, env_depth, 0);
+        let check_global = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(top_level, check_global, &[], slow, &[]);
+        self.builder.switch_to_block(check_global);
+        let flag = self.word(function.realm.environment().jit_poison_flag() as usize);
+        let poisoned = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), flag, 0);
+        self.builder.ins().brif(poisoned, miss, &[], ok, &[]);
+        self.builder.switch_to_block(slow);
+        let func_ptr = self.word(Rc::as_ptr(function) as usize);
+        let clean = self.helper(
+            self.signatures.env_check,
+            binding_env_unpoisoned as *const () as usize,
+            &[func_ptr, callee.owner],
+        );
+        self.require_nonzero(clean, miss);
+        self.builder.ins().jump(ok, &[]);
+        self.builder.switch_to_block(ok);
+    }
+
     fn load_global(
         &mut self,
         function: &Rc<Function>,
+        callee: Pair,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
@@ -1341,25 +1483,20 @@ impl Emitter<'_, '_> {
             let joined = self.builder.create_block();
             self.builder.append_block_param(joined, WORD);
             self.builder.append_block_param(joined, WORD);
-            let flag = self.word(access.poisoned as usize);
-            let poisoned = self
-                .builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), flag, 0);
-            self.check(poisoned, miss);
+            self.guard_binding_env(function, callee, miss);
             let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
             self.dependencies.global_slots.push(access.field);
             self.event(8);
             self.retain_slot(slot, joined, miss);
             self.builder.switch_to_block(fallback);
-            let value = self.load_global_slow(function, binding, cache, miss);
+            let value = self.load_global_slow(function, callee, binding, cache, miss);
             self.builder
                 .ins()
                 .jump(joined, &[value.bits.into(), value.owner.into()]);
             self.builder.switch_to_block(joined);
             Pair::block_params(self.builder, joined)
         } else {
-            self.load_global_slow(function, binding, cache, miss)
+            self.load_global_slow(function, callee, binding, cache, miss)
         }
     }
 
@@ -1400,39 +1537,25 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
-    fn load_captured(&mut self, function: &Rc<Function>, binding: usize, miss: Block) -> Pair {
+    fn load_captured(
+        &mut self,
+        function: &Rc<Function>,
+        callee: Pair,
+        binding: usize,
+        miss: Block,
+    ) -> Pair {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let slot = if let Some(captured) = function.captured_address(binding)
-            && let Some(environment) = &function.binding_environment
-        {
-            // An `eval` poisons an environment before it resizes the
-            // bindings of that environment.
-            let innermost = self.word(environment.jit_poison_flag() as usize);
-            for flag in std::iter::once(innermost)
-                .chain(captured.owner_poisoned.map(|flag| self.word(flag)))
-                .collect::<Vec<_>>()
-            {
-                let poisoned = self
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), flag, 0);
-                self.check(poisoned, miss);
-            }
-            self.event(11);
-            self.word(captured.slot)
-        } else {
-            let function = self.word(Rc::as_ptr(function) as usize);
-            let binding = self.word(binding);
-            let slot = self.helper(
-                self.signatures.captured,
-                captured_slot as *const () as usize,
-                &[function, binding],
-            );
-            self.require_nonzero(slot, miss);
-            slot
-        };
+        let function = self.word(Rc::as_ptr(function) as usize);
+        let binding = self.word(binding);
+        let slot = self.helper(
+            self.signatures.captured,
+            captured_slot as *const () as usize,
+            &[function, callee.owner, binding],
+        );
+        self.require_nonzero(slot, miss);
+        self.event(11);
         self.retain_slot(slot, joined, miss);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
@@ -1441,6 +1564,7 @@ impl Emitter<'_, '_> {
     fn load_global_slow(
         &mut self,
         function: &Rc<Function>,
+        callee: Pair,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
@@ -1451,7 +1575,7 @@ impl Emitter<'_, '_> {
         let owner = self.helper(
             self.signatures.global,
             global as *const () as usize,
-            &[self.activation, function, binding, cache],
+            &[self.activation, function, callee.owner, binding, cache],
         );
         self.require_nonzero(owner, miss);
         self.root_value(owner)

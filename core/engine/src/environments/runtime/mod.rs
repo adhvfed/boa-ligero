@@ -106,6 +106,14 @@ impl Environment {
 }
 
 impl EnvironmentStack {
+    /// Offset of `depth` inside [`EnvironmentStack`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_DEPTH_OFFSET: usize = std::mem::offset_of!(Self, depth);
+
     /// Create a new environment stack.
     pub(crate) fn new() -> Self {
         Self {

@@ -3,12 +3,13 @@
 use std::{ptr, rc::Rc};
 
 use boa_ast::scope::BindingLocatorScope;
+use boa_gc::Gc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     JsValue,
-    builtins::function::ThisMode,
-    environments::Environment,
+    builtins::function::{OrdinaryFunction, ThisMode},
+    environments::{DeclarativeEnvironment, Environment},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{IndexedProperties, shape::Shape},
     property::PropertyKey,
@@ -17,7 +18,7 @@ use crate::{
 };
 
 use super::super::primitive::Primitive;
-use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
+use super::{Activation, Artifact, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
 
 mod emit;
 pub(super) use emit::{Dependencies, compile};
@@ -619,7 +620,7 @@ pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
 fn choose(
     tier: &Tier,
     function: &Function,
-    ancestors: &mut Vec<super::Key>,
+    ancestors: &mut Vec<Key>,
     budget: &mut usize,
 ) -> Option<Selected> {
     *budget = budget.checked_sub(function.plan.operations.len())?;
@@ -649,7 +650,7 @@ fn choose(
             if argc != key.arguments
                 || ancestors
                     .iter()
-                    .any(|ancestor| ancestor.function == key.function)
+                    .any(|ancestor| ancestor.code == key.code && ancestor.realm == key.realm)
             {
                 continue;
             }
@@ -708,9 +709,9 @@ fn choose(
                 calls
                     .iter()
                     .filter(|target| {
-                        slots
-                            .iter()
-                            .any(|slot| slot.value_bits == target.function().key.function)
+                        slots.iter().any(|slot| {
+                            Key::from_value(&slot.value, argc) == Some(target.function().key)
+                        })
                     })
                     .take(2)
                     .count()
@@ -808,19 +809,44 @@ extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {
     }
 }
 
+fn binding_env_unpoisoned_ref(
+    callee: *const JsValue,
+    global_env: &Gc<DeclarativeEnvironment>,
+) -> bool {
+    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return false;
+    };
+    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+        return false;
+    }
+    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+        return false;
+    };
+    ordinary
+        .environments
+        .current_declarative_ref(global_env)
+        .is_some_and(|environment| !environment.with() && !environment.poisoned())
+}
+
+extern "C" fn binding_env_unpoisoned(function: *const Function, callee: *const JsValue) -> u8 {
+    // SAFETY: metadata and callee owner remain live for the activation.
+    let function = unsafe { &*function };
+    u8::from(binding_env_unpoisoned_ref(
+        callee,
+        function.realm.environment(),
+    ))
+}
+
 extern "C" fn global(
     activation: *mut Activation,
     function: *const Function,
+    callee: *const JsValue,
     binding: usize,
     cache: usize,
 ) -> *const JsValue {
-    // SAFETY: metadata contains the actual strongly rooted ordinary callee.
+    // SAFETY: metadata and callee owner remain live for the activation.
     let function = unsafe { &*function };
-    if function
-        .binding_environment
-        .as_ref()
-        .is_none_or(|environment| environment.poisoned())
-    {
+    if !binding_env_unpoisoned_ref(callee, function.realm.environment()) {
         return ptr::null();
     }
     let realm = &function.realm;
@@ -844,17 +870,30 @@ extern "C" fn global(
     })
 }
 
-/// The address of an initialized binding in an environment that the closure
-/// captured, or null when generated code has to leave for the interpreter.
+/// The address of an initialized binding in an environment that the live callee
+/// closure captured, or null when generated code has to leave for the interpreter.
 /// An index beyond the captured environments names a scope that the function
 /// itself pushes. The captured stack has no such environment.
-extern "C" fn captured_slot(function: *const Function, binding: usize) -> *const JsValue {
-    // SAFETY: metadata contains the actual strongly rooted ordinary callee.
+extern "C" fn captured_slot(
+    function: *const Function,
+    callee: *const JsValue,
+    binding: usize,
+) -> *const JsValue {
+    // SAFETY: metadata and callee owner remain live for the activation.
     let function = unsafe { &*function };
-    if function
-        .binding_environment
-        .as_ref()
-        .is_none_or(|environment| environment.poisoned())
+    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return ptr::null();
+    };
+    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+        return ptr::null();
+    }
+    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+        return ptr::null();
+    };
+    if ordinary
+        .environments
+        .current_declarative_ref(function.realm.environment())
+        .is_none_or(|environment| environment.with() || environment.poisoned())
     {
         return ptr::null();
     }
@@ -862,7 +901,7 @@ extern "C" fn captured_slot(function: *const Function, binding: usize) -> *const
     let BindingLocatorScope::Stack(index) = locator.scope() else {
         return ptr::null();
     };
-    let Some(Environment::Declarative(environment)) = function.environments.get(index as usize)
+    let Some(Environment::Declarative(environment)) = ordinary.environments.get(index as usize)
     else {
         return ptr::null();
     };

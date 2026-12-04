@@ -115,6 +115,26 @@ impl Realm {
         &self.inner.intrinsics
     }
 
+    /// Offset of the `Gc<Inner>` pointer word inside [`Realm`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_INNER_OFFSET: usize = std::mem::offset_of!(Self, inner);
+
+    /// Returns a stable pointer identity for this realm allocation.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn jit_identity(&self) -> usize {
+        Gc::as_raw(&self.inner).as_ptr() as usize
+    }
+
     /// Returns an immutable reference to the [`ECMAScript specification`][spec] defined
     /// [`\[\[\HostDefined]\]`][`HostDefined`] field of the [`Realm`].
     ///

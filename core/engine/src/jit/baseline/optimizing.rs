@@ -9,7 +9,6 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use boa_ast::scope::BindingLocatorScope;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use cranelift_jit::JITModule;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,7 +16,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{OrdinaryFunction, prepare_function_call},
-    environments::{DeclarativeEnvironment, Environment, EnvironmentStack},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::internal_methods::InternalMethodCallContext,
@@ -34,8 +32,8 @@ pub(super) mod loops;
 const MAX_ARGUMENTS: usize = 8;
 const MAX_FRAMES: usize = 8;
 const MAX_ROOTS: usize = 256;
-const MAX_FUNCTIONS: usize = 96;
-const MAX_SITES: usize = 256;
+const MAX_FUNCTIONS: usize = 512;
+const MAX_SITES: usize = 1024;
 const MAX_WORK: usize = 100_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
@@ -44,7 +42,7 @@ const MAX_VERSIONS: u8 = 2;
 const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
-const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS);
+const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 
 type Entry = extern "C" fn(*mut Activation, *const Value, u64, u64, u64, *mut Value, usize) -> u8;
 
@@ -204,19 +202,36 @@ extern "C" fn clone_root(activation: *mut Activation, value: *const JsValue) -> 
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
-    function: u64,
+    code: u64,
+    realm: usize,
     arguments: usize,
+}
+
+impl Key {
+    fn from_value(value: &JsValue, arguments: usize) -> Option<Self> {
+        let object = value.as_object_borrowed()?;
+        if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+            return None;
+        }
+        let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
+        let code = ordinary.compiled_codeblock()?;
+        Some(Self {
+            code: code.debug_id,
+            realm: ordinary.realm().jit_identity(),
+            arguments,
+        })
+    }
 }
 
 struct Function {
     key: Key,
-    object: JsValue,
     code: Gc<CodeBlock>,
+    code_raw: usize,
+    _lazy_code: Option<Gc<CodeBlock>>,
+    lazy_code_raw: usize,
+    vtable: usize,
     realm: Realm,
-    binding_environment: Option<Gc<DeclarativeEnvironment>>,
-    /// The environments the closure captured. A binding that lives in one of
-    /// them has the same address in every call of the closure.
-    environments: EnvironmentStack,
+    realm_raw: usize,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
     /// The string constants that the plan loads. Optimized code names them
@@ -227,14 +242,12 @@ struct Function {
 impl Function {
     fn new(key: Key, value: &JsValue) -> Option<Self> {
         let object = value.as_object_borrowed()?;
+        if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+            return None;
+        }
         let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
-        let code = ordinary.compiled_codeblock()?;
-        let plan = graph::Plan::new(code)?;
-        let binding_environment = ordinary
-            .environments
-            .current_declarative_ref(ordinary.realm().environment())
-            .filter(|environment| !environment.with())
-            .cloned();
+        let code = ordinary.compiled_code_gc()?;
+        let plan = graph::Plan::new(&code)?;
         let literals = plan
             .literal_indices()
             .map(|index| {
@@ -244,27 +257,34 @@ impl Function {
                 )
             })
             .collect();
+        let code_raw = Gc::as_raw(&code).as_ptr() as usize;
+        let lazy_code = code.lazy_source.get().and_then(boa_gc::WeakGc::upgrade);
+        let lazy_code_raw = lazy_code
+            .as_ref()
+            .map_or(0, |lazy| Gc::as_raw(lazy).as_ptr() as usize);
+        let vtable = OrdinaryFunction::jit_vtable(code.has_prototype_property()) as usize;
+        let realm = ordinary.realm().clone();
+        let realm_raw = realm.jit_identity();
         Some(Self {
             key,
-            object: value.clone(),
-            code: ordinary.code.clone(),
+            code,
+            code_raw,
+            _lazy_code: lazy_code,
+            lazy_code_raw,
+            vtable,
             plan,
             literals,
-            realm: ordinary.realm().clone(),
-            binding_environment,
-            environments: ordinary.environments.clone(),
+            realm,
+            realm_raw,
             runnable: ordinary.script_or_module.clone(),
         })
     }
 
     fn code(&self) -> &CodeBlock {
-        self.code
-            .compiled_if_ready()
-            .expect("published function bytecode")
+        &self.code
     }
 
     fn global_slot(&self, cache: usize) -> Option<GlobalSlot> {
-        let environment = self.binding_environment.as_ref()?;
         let object = self.realm.global_object();
         if !object.uses_ordinary_property_reads() {
             return None;
@@ -280,41 +300,6 @@ impl Function {
         Some(GlobalSlot {
             object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
             field: NativeNamedSlot::new(object.shape(), slot.index),
-            poisoned: environment.jit_poison_flag(),
-        })
-    }
-
-    /// The address of a captured binding that is initialized now.
-    ///
-    /// The binding lives in an environment that the closure captured, which
-    /// is not always the closure's innermost one. The address stays valid
-    /// until an `eval` resizes the bindings of a function environment. That
-    /// `eval` poisons the environment first, so generated code checks the flag
-    /// of the environment that owns the binding. The flag of the closure's
-    /// innermost environment decides whether the compiler's choice of
-    /// binding still holds, and generated code checks it too. The closure
-    /// keeps all of the environments alive.
-    fn captured_address(&self, binding: usize) -> Option<CapturedAddress> {
-        let locator = &self.code().bindings[binding];
-        let BindingLocatorScope::Stack(index) = locator.scope() else {
-            return None;
-        };
-        let Some(Environment::Declarative(environment)) = self.environments.get(index as usize)
-        else {
-            return None;
-        };
-        let owner_poisoned = if environment.is_function() {
-            if environment.poisoned() {
-                return None;
-            }
-            Some(environment.jit_poison_flag() as usize)
-        } else {
-            // The bindings of any other environment have a fixed size.
-            None
-        };
-        Some(CapturedAddress {
-            slot: environment.jit_slot(locator.binding_index())? as usize,
-            owner_poisoned,
         })
     }
 
@@ -333,18 +318,9 @@ impl Function {
     }
 }
 
-/// A binding of a captured environment, see [`Function::captured_address`].
-struct CapturedAddress {
-    slot: usize,
-    /// The poison flag of the environment that owns the binding, when it can
-    /// resize its bindings.
-    owner_poisoned: Option<usize>,
-}
-
 struct GlobalSlot {
     object: usize,
     field: NativeNamedSlot,
-    poisoned: *const bool,
 }
 
 struct Artifact {
@@ -379,7 +355,7 @@ struct CallExit {
 }
 
 struct Snapshot {
-    function: JsValue,
+    /// `[this, callee, arg0, ..., arg(argc-1)]`
     inputs: Vec<JsValue>,
     registers: Vec<JsValue>,
     operands: Vec<JsValue>,
@@ -389,16 +365,13 @@ struct Snapshot {
 }
 
 struct CallRecord {
-    function: JsValue,
-    inputs: ArrayVec<JsValue, { MAX_ARGUMENTS + 1 }>,
+    /// `[this, callee, arg0, ..., arg(argc-1)]`
+    inputs: ArrayVec<JsValue, { MAX_ARGUMENTS + 2 }>,
 }
 
 impl CallRecord {
     fn push(self, ctx: &mut Context) {
-        let mut inputs = self.inputs.into_iter();
-        ctx.vm.stack.push(inputs.next().expect("receiver"));
-        ctx.vm.stack.push(self.function);
-        for value in inputs {
+        for value in self.inputs {
             ctx.vm.stack.push(value);
         }
     }
@@ -434,14 +407,13 @@ impl Snapshot {
         // owners refer to slots in the still-live activation.
         unsafe {
             let function = &*frame.function;
-            let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 1);
+            let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 2);
             let registers = function.code().register_count as usize;
             let end = registers + frame.operands;
             let operands =
                 std::slice::from_raw_parts(frame.state.add(registers).cast(), frame.operands);
             let owned = |values: &[Value]| values.iter().map(|value| value.clone_value()).collect();
             Self {
-                function: function.object.clone(),
                 inputs: owned(inputs),
                 registers: (0..registers).map(|index| frame.register(index)).collect(),
                 operands: owned(operands),
@@ -457,14 +429,11 @@ impl Snapshot {
     }
 
     fn restore(mut self, ctx: &mut Context, entry: bool) {
-        let argument_count = self.inputs.len() - 1;
-        let object = self.function.as_object().expect("ordinary callee");
+        let argument_count = self.inputs.len() - 2;
+        let object = self.inputs[1].as_object().expect("ordinary callee");
         let object_this = self.inputs[0].is_object();
         if !entry {
-            let mut inputs = std::mem::take(&mut self.inputs).into_iter();
-            ctx.vm.stack.push(inputs.next().expect("receiver"));
-            ctx.vm.stack.push(std::mem::take(&mut self.function));
-            for input in inputs {
+            for input in std::mem::take(&mut self.inputs) {
                 ctx.vm.stack.push(input);
             }
         }
@@ -521,12 +490,11 @@ impl SavedFrame {
         unsafe {
             let function = &*self.function;
             let argc = function.key.arguments;
-            let inputs = std::slice::from_raw_parts(self.inputs, argc + 1);
+            let inputs = std::slice::from_raw_parts(self.inputs, argc + 2);
             let record = CallRecord {
-                function: function.object.clone(),
                 inputs: inputs.iter().map(|input| input.clone_value()).collect(),
             };
-            let object = function.object.as_object().expect("ordinary callee");
+            let object = record.inputs[1].as_object().expect("ordinary callee");
             prepare_frame(ctx, &object, argc, record.inputs[0].is_object());
             self.install_operands(ctx);
             record
@@ -988,9 +956,8 @@ impl Tier {
             }
             return;
         }
-        let key = Key {
-            function: exit.callee.jit_bits(),
-            arguments: exit.arguments,
+        let Some(key) = Key::from_value(&exit.callee, exit.arguments) else {
+            return;
         };
         if Self::remember_function(
             &mut self.functions,
@@ -1060,10 +1027,7 @@ impl Tier {
         viable: &mut bool,
     ) -> Option<(Key, Rc<Artifact>)> {
         let value = ctx.vm.stack.calling_convention_get_function(argc);
-        let key = Key {
-            function: value.jit_bits(),
-            arguments: argc,
-        };
+        let key = Key::from_value(value, argc)?;
         let candidate = Self::remember_function(
             &mut self.functions,
             &mut self.stats,
@@ -1254,10 +1218,7 @@ impl Tier {
         }
         let argc = frame.argument_count as usize;
         let value = ctx.vm.stack.frame_function(frame);
-        let key = Key {
-            function: value.jit_bits(),
-            arguments: argc,
-        };
+        let key = Key::from_value(value, argc)?;
         let candidate = Self::remember_function(
             &mut self.functions,
             &mut self.stats,
@@ -1367,26 +1328,28 @@ impl PreparedEntry {
             collect: self.collect,
         };
         let stack = &ctx.vm.stack;
-        let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 1];
+        let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
         let mut borrowed =
-            [const { MaybeUninit::<ManuallyDrop<JsValue>>::uninit() }; MAX_ARGUMENTS + 1];
+            [const { MaybeUninit::<ManuallyDrop<JsValue>>::uninit() }; MAX_ARGUMENTS + 2];
         for (index, (input, slot)) in inputs
             .iter_mut()
             .zip(&mut borrowed)
-            .take(argc + 1)
+            .take(argc + 2)
             .enumerate()
         {
             let value = if PREPARED {
                 let frame = ctx.vm.frame();
-                if index == 0 {
-                    stack.frame_this(frame)
-                } else {
-                    stack.get_argument(frame, index - 1)?
+                match index {
+                    0 => stack.frame_this(frame),
+                    1 => stack.frame_function(frame),
+                    _ => stack.get_argument(frame, index - 2)?,
                 }
-            } else if index == 0 {
-                stack.calling_convention_get_this(argc)
             } else {
-                stack.calling_convention_get_argument(argc, index - 1)?
+                match index {
+                    0 => stack.calling_convention_get_this(argc),
+                    1 => stack.calling_convention_get_function(argc),
+                    _ => stack.calling_convention_get_argument(argc, index - 2)?,
+                }
             };
             // SAFETY: the original call record owns the value. Copy just
             // its typed representation into a fixed native slot. A runtime
@@ -1399,8 +1362,8 @@ impl PreparedEntry {
             &raw mut activation,
             inputs.as_ptr(),
             inputs[0].bits,
-            inputs[1].bits,
             inputs[2].bits,
+            inputs[3].bits,
             &raw mut result,
             1,
         );

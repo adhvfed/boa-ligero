@@ -100,6 +100,32 @@ impl JsObject {
     pub(crate) const JIT_PROPERTIES_OFFSET: usize = Self::JIT_CELL_OFFSET
         + GcRefCell::<ErasedObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedObject, properties);
+    const JIT_ORDINARY_DATA_OFFSET: usize = {
+        use crate::builtins::function::OrdinaryFunction;
+        assert!(
+            GcBox::<VTableObject<OrdinaryFunction>>::VALUE_OFFSET
+                == GcBox::<ErasedVTableObject>::VALUE_OFFSET
+        );
+        assert!(
+            std::mem::offset_of!(VTableObject<OrdinaryFunction>, object)
+                == std::mem::offset_of!(ErasedVTableObject, object)
+        );
+        assert!(
+            GcRefCell::<Object<OrdinaryFunction>>::VALUE_OFFSET
+                == GcRefCell::<ErasedObject>::VALUE_OFFSET
+        );
+        Self::JIT_CELL_OFFSET
+            + GcRefCell::<Object<OrdinaryFunction>>::VALUE_OFFSET
+            + Object::<OrdinaryFunction>::JIT_DATA_OFFSET
+    };
+    pub(crate) const JIT_ORDINARY_CODE_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::function::OrdinaryFunction, code);
+    pub(crate) const JIT_ORDINARY_REALM_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::function::OrdinaryFunction, realm)
+        + crate::realm::Realm::JIT_INNER_OFFSET;
+    pub(crate) const JIT_ORDINARY_ENV_DEPTH_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::function::OrdinaryFunction, environments)
+        + crate::environments::EnvironmentStack::JIT_DEPTH_OFFSET;
 }
 
 impl JsObject {

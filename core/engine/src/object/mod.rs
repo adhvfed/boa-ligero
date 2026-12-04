@@ -186,6 +186,15 @@ pub struct Object<T: ?Sized> {
     data: ObjectData<T>,
 }
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl<T> Object<T> {
+    pub(crate) const JIT_DATA_OFFSET: usize = std::mem::offset_of!(Self, data);
+}
+
 impl<T: Default> Default for Object<T> {
     fn default() -> Self {
         Self {
