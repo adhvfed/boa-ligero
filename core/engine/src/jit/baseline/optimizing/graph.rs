@@ -28,7 +28,7 @@ use crate::{
 
 use super::super::primitive::Primitive;
 use super::{
-    Activation, Artifact, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value,
+    Activation, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, NativeTarget, Tier, Value,
 };
 
 mod emit;
@@ -76,6 +76,7 @@ pub(super) const TYPE_NAMES: [&str; 8] = [
 const MAX_BYTECODES: usize = 512;
 const MAX_REGISTERS: usize = 32;
 const MAX_OPERANDS: usize = 24;
+pub(super) const MAX_FRAME_STACK: usize = MAX_ARGUMENTS + 2 + MAX_REGISTERS + MAX_OPERANDS;
 const MAX_INLINE_BYTECODES: usize = 24;
 const MAX_INLINE_DEPTH: usize = 2;
 const MAX_EXPANDED_BYTECODES: usize = 192;
@@ -370,7 +371,7 @@ struct Operation {
 
 pub(super) struct Plan {
     operations: Vec<Operation>,
-    stack: usize,
+    pub(super) stack: usize,
     bytecodes: usize,
     pub(super) has_loop_count: bool,
     pub(super) materializes: bool,
@@ -617,13 +618,16 @@ impl Plan {
 
 enum Call {
     Inline(Rc<Function>, Box<Selected>),
-    Native(Rc<Function>, Rc<Artifact>),
+    Native(Rc<Function>, Rc<NativeTarget>),
+    SelfRecursive(Rc<Function>),
 }
 
 impl Call {
     fn function(&self) -> &Rc<Function> {
         match self {
-            Self::Inline(function, _) | Self::Native(function, _) => function,
+            Self::Inline(function, _)
+            | Self::Native(function, _)
+            | Self::SelfRecursive(function) => function,
         }
     }
 }
@@ -687,6 +691,9 @@ pub(super) struct Selected {
     intrinsics: FxHashMap<u32, (u64, Intrinsic)>,
     depth: usize,
     stack: usize,
+    frame_stack: usize,
+    recursive: bool,
+    has_self_recursion: bool,
 }
 
 impl Selected {
@@ -717,10 +724,17 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
             continue;
         };
         for key in targets {
+            if *key == function.key {
+                continue;
+            }
             let Some(Some(candidate)) = tier.functions.get(key) else {
                 continue;
             };
-            if !nested && targets.len() < 2 && !candidate.dependency_refresh {
+            if !nested
+                && targets.len() < 2
+                && !candidate.dependency_refresh
+                && candidate.calls < tier.threshold / 2
+            {
                 continue;
             }
             let callee = &candidate.function;
@@ -739,15 +753,24 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
     dependencies
 }
 
-pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
+pub(super) fn select(tier: &Tier, function: &Rc<Function>, compiling: &[Key]) -> Option<Selected> {
     let mut ancestors = vec![function.key];
     let mut budget = MAX_EXPANDED_BYTECODES.max(function.plan.operations.len());
-    choose(tier, function, &mut ancestors, &mut budget)
+    choose(
+        tier,
+        function.key,
+        function,
+        compiling,
+        &mut ancestors,
+        &mut budget,
+    )
 }
 
 fn choose(
     tier: &Tier,
+    root: Key,
     function: &Function,
+    compiling: &[Key],
     ancestors: &mut Vec<Key>,
     budget: &mut usize,
 ) -> Option<Selected> {
@@ -758,6 +781,9 @@ fn choose(
         intrinsics: FxHashMap::default(),
         depth: 1,
         stack: registers + function.plan.stack,
+        frame_stack: function.frame_stack(),
+        recursive: false,
+        has_self_recursion: false,
     };
     for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
@@ -775,11 +801,7 @@ fn choose(
         };
         let mut calls = Vec::with_capacity(targets.len());
         for &key in targets {
-            if argc != key.arguments
-                || ancestors
-                    .iter()
-                    .any(|ancestor| ancestor.code == key.code && ancestor.realm == key.realm)
-            {
+            if argc != key.arguments {
                 continue;
             }
             let Some(Some(candidate)) = tier.functions.get(&key) else {
@@ -791,39 +813,94 @@ fn choose(
             {
                 continue;
             }
+            let is_ancestor = ancestors
+                .iter()
+                .any(|ancestor| ancestor.code == key.code && ancestor.realm == key.realm);
+            if key == root {
+                selected.recursive = true;
+                selected.has_self_recursion = true;
+                selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
+                calls.push(Call::SelfRecursive(Rc::clone(callee)));
+                continue;
+            }
+            if is_ancestor {
+                if let Some(artifact) = &candidate.artifact
+                    && artifact.enabled.get() != 0
+                {
+                    selected.recursive = true;
+                    selected.frame_stack = selected.frame_stack.max(artifact.frame_stack);
+                    calls.push(Call::Native(
+                        Rc::clone(callee),
+                        Rc::clone(&candidate.target),
+                    ));
+                } else if compiling.contains(&key) {
+                    selected.recursive = true;
+                    selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
+                    calls.push(Call::Native(
+                        Rc::clone(callee),
+                        Rc::clone(&candidate.target),
+                    ));
+                }
+                continue;
+            }
             let inline = if ancestors.len() <= MAX_INLINE_DEPTH && callee.plan.inlineable() {
                 ancestors.push(key);
                 let mut inline_budget = *budget;
-                let result = choose(tier, callee, ancestors, &mut inline_budget);
+                let result = choose(tier, root, callee, compiling, ancestors, &mut inline_budget);
                 ancestors.pop();
                 result.inspect(|_| *budget = inline_budget)
             } else {
                 None
             };
-            let (call, depth, stack) = if let Some(inline) = inline {
-                let (depth, stack) = (inline.depth, inline.stack);
-                (
-                    Call::Inline(Rc::clone(callee), Box::new(inline)),
-                    depth,
-                    stack,
-                )
-            } else if let Some(artifact) = &candidate.artifact
-                && artifact.enabled.get() != 0
-            {
-                (
-                    Call::Native(Rc::clone(callee), Rc::clone(artifact)),
-                    artifact.depth,
-                    artifact.stack,
-                )
-            } else {
-                continue;
-            };
-            if depth >= MAX_FRAMES {
+            let (call, depth, stack, frame_stack, recursive, has_self_recursion) =
+                if let Some(inline) = inline {
+                    let (depth, stack, frame_stack, recursive, has_self_recursion) = (
+                        inline.depth,
+                        inline.stack,
+                        inline.frame_stack,
+                        inline.recursive,
+                        inline.has_self_recursion,
+                    );
+                    (
+                        Call::Inline(Rc::clone(callee), Box::new(inline)),
+                        depth,
+                        stack,
+                        frame_stack,
+                        recursive,
+                        has_self_recursion,
+                    )
+                } else if let Some(artifact) = &candidate.artifact
+                    && artifact.enabled.get() != 0
+                {
+                    (
+                        Call::Native(Rc::clone(callee), Rc::clone(&candidate.target)),
+                        artifact.depth,
+                        artifact.stack,
+                        artifact.frame_stack,
+                        artifact.recursive,
+                        false,
+                    )
+                } else if compiling.contains(&key) {
+                    (
+                        Call::Native(Rc::clone(callee), Rc::clone(&candidate.target)),
+                        1,
+                        callee.frame_stack(),
+                        callee.frame_stack(),
+                        true,
+                        false,
+                    )
+                } else {
+                    continue;
+                };
+            if !recursive && depth >= MAX_FRAMES {
                 continue;
             }
             selected.depth = selected.depth.max(1 + depth);
             // The caller's call record is included in its current operand depth.
             selected.stack = selected.stack.max(registers + op.depth + stack);
+            selected.frame_stack = selected.frame_stack.max(frame_stack);
+            selected.recursive |= recursive;
+            selected.has_self_recursion |= has_self_recursion;
             calls.push(call);
         }
         if !calls.is_empty() {
