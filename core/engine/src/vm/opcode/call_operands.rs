@@ -199,6 +199,27 @@ const PREPAID: u8 = 1;
 /// A metered run that charges the budget and the deadline countdown.
 const CHECKED: u8 = 2;
 
+/// The canonical instructions that each step of a run replaces, by its opcode.
+/// An opcode that is not a step costs nothing.
+const STEP_COSTS: [u8; 256] = {
+    let mut costs = [0; 256];
+    costs[Opcode::PushFromRegister as usize] = 1;
+    costs[START_WITH_COPY as usize] = 1;
+    costs[TAKE_TO_STACK as usize] = 1;
+    costs[START_WITH_TRANSFER as usize] = 1;
+    costs[PUSH_ZERO as usize] = 2;
+    costs[PUSH_NULL as usize] = 2;
+    costs[PUSH_RECEIVER as usize] = 2;
+    costs[PUSH_LITERAL as usize] = 2;
+    costs[PUSH_NAMED as usize] = 2;
+    costs[PUSH_GLOBAL as usize] = 2;
+    costs[PUSH_BINDING as usize] = 2;
+    costs[PUSH_METHOD as usize] = 3;
+    costs[PUSH_LOCAL_METHOD as usize] = 4;
+    costs[PUSH_RECEIVER_METHOD as usize] = 4;
+    costs
+};
+
 /// The fewest prepaid instructions with which a run spends only those. With
 /// fewer, a run could end too early to append more than one operand.
 const PREPAID_RUN_MINIMUM: u32 = 8;
@@ -212,8 +233,8 @@ const PREPAID_RUN_MINIMUM: u32 = 8;
 /// A `PREPAID` run spends fewer instructions than are prepaid. Those end before
 /// the budget does and before the next clock read, so the run only subtracts
 /// its instructions from them, and the clock read is not due after the run.
-/// Every step checks that its instructions fit in all but one of the prepaid
-/// instructions before it runs. A step that falls back to its canonical
+/// The run appends so few values that its instructions fit in all but one of
+/// the prepaid instructions. A step that falls back to its canonical
 /// instruction has not charged its own, so at least that many stay prepaid.
 ///
 /// # Safety
@@ -253,7 +274,16 @@ unsafe fn evaluate_inner<const MODE: u8>(
         let bytes = frame.code_block.bytecode.interpreter_bytes();
         let registers = start.add(frame.rp as usize);
         let mut top = start.add(length);
-        let limit = top.add(OPERAND_LIMIT - 1);
+        // No step charges more than two instructions for each value that it
+        // appends, and a step can start below the limit and append two values.
+        // A prepaid run with this limit therefore fits in its allowance, and
+        // its steps do not check it.
+        let values = if MODE == PREPAID {
+            (usize::from(extra_allowance) / 2 - 1).min(OPERAND_LIMIT - 1)
+        } else {
+            OPERAND_LIMIT - 1
+        };
+        let limit = top.add(values);
         let mut instruction = bytes.as_ptr().add(pc as usize);
         let operand = |instruction: *const u8, index: usize| {
             let operand = instruction.add(1 + index * size_of::<u32>());
@@ -268,18 +298,8 @@ unsafe fn evaluate_inner<const MODE: u8>(
                 break LoopExit::YieldToVm;
             }
             let step_cost: u8 = if metered {
-                let cost = match opcode {
-                    Opcode::PushFromRegister
-                    | START_WITH_COPY
-                    | TAKE_TO_STACK
-                    | START_WITH_TRANSFER => 1,
-                    PUSH_ZERO | PUSH_NULL | PUSH_RECEIVER | PUSH_LITERAL | PUSH_NAMED
-                    | PUSH_GLOBAL | PUSH_BINDING => 2,
-                    PUSH_METHOD => 3,
-                    PUSH_LOCAL_METHOD | PUSH_RECEIVER_METHOD => 4,
-                    _ => 0,
-                };
-                if cost > 0 && executed + cost - 1 > extra_allowance {
+                let cost = STEP_COSTS[opcode as usize];
+                if MODE == CHECKED && cost > 0 && executed + cost - 1 > extra_allowance {
                     break if executed == 0 {
                         LoopExit::Canonical
                     } else {
@@ -610,6 +630,27 @@ mod tests {
                 .to_std_string_escaped(),
             node
         );
+    }
+
+    /// Calls with up to sixteen operands that each replace two instructions,
+    /// with every instruction budget, so that runs meet every number of
+    /// prepaid instructions.
+    #[test]
+    fn long_metered_operand_runs_stop_at_every_budget() {
+        let setup = indoc! {r#"
+            globalThis.long = (function () {
+                function count(...values) { return values.length; }
+                return function (n) {
+                    let total = 0;
+                    for (let i = 0; i < n; i++) {
+                        total += count(0, null, 7, null, 0, null, 7, null, 0, null, 7, null, 0, null);
+                        total += count(i, 0, i, null, i, 7, i, 0, i, null, i, 7, i, 0, i, null);
+                    }
+                    return total;
+                };
+            })();
+        "#};
+        super::super::metering_tests::assert_every_budget_matches(setup, "long(3)");
     }
 
     /// Calls of closures with captured arguments, with every instruction
