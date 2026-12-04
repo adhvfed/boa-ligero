@@ -6,7 +6,10 @@
 
 use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
-    builtins::promise::{PromiseCapability, ResolvingFunctions},
+    builtins::{
+        iterable::IteratorRecord,
+        promise::{PromiseCapability, ResolvingFunctions},
+    },
     environments::EnvironmentStack,
     error::RuntimeLimitError,
     object::JsFunction,
@@ -18,7 +21,6 @@ use crate::{
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
-use thin_vec::ThinVec;
 
 #[cfg(not(feature = "trace"))]
 use crate::builtins::function::OrdinaryFunction;
@@ -31,7 +33,7 @@ use crate::vm::opcode::OPCODE_HANDLERS;
 pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 
 pub(crate) use {
-    call_frame::CallFrameFlags,
+    call_frame::{CallFrameFlags, ColdFrameState, CompactActiveRunnable},
     code_block::{
         CodeBlockFlags, Constant, Handler, compiled_function, create_function_object,
         create_function_object_fast,
@@ -167,9 +169,9 @@ pub struct Vm {
 
     pub(crate) return_value: JsValue,
 
-    /// The empty binding stack of an earlier frame. The next frame that
-    /// assigns a binding by reference uses its allocation.
-    spare_binding_stack: ThinVec<BindingReference>,
+    /// Recycled cold frame state from an earlier frame. All fields are cleared
+    /// before storing here so this holds no GC references.
+    spare_cold: Option<Box<ColdFrameState>>,
 
     /// When an error is thrown, the pending exception is set.
     ///
@@ -945,7 +947,7 @@ impl Vm {
             current_frame_ptr,
             stack: Stack::new(1024),
             return_value: JsValue::undefined(),
-            spare_binding_stack: ThinVec::new(),
+            spare_cold: None,
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
             host_call_depth: 0,
@@ -1321,10 +1323,11 @@ impl Vm {
         if depth == self.frames.capacity() {
             self.frames.reserve(1);
         }
-        let active_runnable = function
-            .script_or_module
-            .clone()
-            .or_else(|| self.frame().active_runnable.clone());
+        let active_runnable = if let Some(runnable) = &function.script_or_module {
+            CompactActiveRunnable::from_option_ref(Some(runnable))
+        } else {
+            self.frame().active_runnable.clone()
+        };
         let environments = function.environments.clone();
         let env_fp = environments.len() as u32;
         // SAFETY: The capacity covers the new frame, which is initialized
@@ -1340,7 +1343,7 @@ impl Vm {
                 this_offset: slots.this_offset,
                 env_fp,
                 flags,
-                ..CallFrame::new(
+                ..CallFrame::with_compact_runnable(
                     code.clone(),
                     active_runnable,
                     environments,
@@ -1357,7 +1360,7 @@ impl Vm {
         // yields.
         if frame.active_runnable.is_none() {
             let current = self.frame();
-            frame.active_runnable.clone_from(&current.active_runnable);
+            frame.active_runnable = current.active_runnable.clone();
         }
         self.start_frame();
         self.add_frame(frame);
@@ -1421,14 +1424,33 @@ impl Vm {
         popped
     }
 
+    /// Clears and saves a frame's cold state for reuse by a later frame.
+    #[cold]
+    #[inline(never)]
+    fn recycle_cold(&mut self, mut cold: Box<ColdFrameState>) {
+        cold.iterators.clear();
+        cold.binding_stack.clear();
+        cold.disposable_resources = None;
+        self.spare_cold = Some(cold);
+    }
+
+    /// Returns the current frame's cold state, recycling `spare_cold` if available.
+    #[inline]
+    fn current_cold_mut(&mut self) -> &mut ColdFrameState {
+        // SAFETY: `current_frame_ptr` points to the active frame inside `self.frames`,
+        // which is disjoint from `self.spare_cold`.
+        let frame = unsafe { self.current_frame_ptr.as_mut() };
+        frame
+            .cold
+            .get_or_insert_with(|| self.spare_cold.take().unwrap_or_default())
+    }
+
     /// Pop a frame that has run to its end, or was left by an error. The next frame that
-    /// assigns a binding by reference can use the allocation of its binding stack.
+    /// needs cold state can reuse its allocation.
     pub(crate) fn pop_finished_frame(&mut self) -> Option<()> {
         let mut frame = self.pop_frame()?;
-        if frame.binding_stack.capacity() != 0 {
-            let mut bindings = std::mem::take(&mut frame.binding_stack);
-            bindings.clear();
-            self.spare_binding_stack = bindings;
+        if let Some(cold) = frame.cold.take() {
+            self.recycle_cold(cold);
         }
         Some(())
     }
@@ -1436,13 +1458,13 @@ impl Vm {
     /// Save the reference of a binding that the current frame assigns later.
     #[inline]
     pub(crate) fn push_binding_reference(&mut self, binding: BindingReference) {
-        // SAFETY: The same invariant as `frame_mut`. The frame is not part of
-        // the spare stack.
-        let frame = unsafe { self.current_frame_ptr.as_mut() };
-        if frame.binding_stack.capacity() == 0 {
-            frame.binding_stack = std::mem::take(&mut self.spare_binding_stack);
-        }
-        frame.binding_stack.push(binding);
+        self.current_cold_mut().binding_stack.push(binding);
+    }
+
+    /// Push an active iterator onto the current frame's iterator stack.
+    #[inline]
+    pub(crate) fn push_iterator(&mut self, iterator: IteratorRecord) {
+        self.current_cold_mut().iterators.push(iterator);
     }
 
     /// Drop the current frame in place after an ordinary return.
@@ -1457,25 +1479,16 @@ impl Vm {
         unsafe {
             let slot = self.current_frame_ptr.as_ptr();
             let frame = &mut *slot;
-            if frame.binding_stack.capacity() != 0 {
-                let mut bindings = std::mem::take(&mut frame.binding_stack);
-                bindings.clear();
-                self.spare_binding_stack = bindings;
-            }
+            let cold = frame.cold.take();
             self.frames.set_len(depth - 1);
             self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot.sub(1));
-            // Most frames own only references. Dropping them one by one avoids the
-            // calls that the generic drop makes for fields that hold nothing.
-            if frame.iterators.capacity() != 0 {
-                std::ptr::drop_in_place(&raw mut frame.iterators);
-            }
-            if frame.disposable_resources.is_some() {
-                std::ptr::drop_in_place(&raw mut frame.disposable_resources);
-            }
             std::ptr::drop_in_place(&raw mut frame.active_runnable);
             std::ptr::drop_in_place(&raw mut frame.environments);
             std::ptr::drop_in_place(&raw mut frame.realm);
             std::ptr::drop_in_place(&raw mut frame.code_block);
+            if let Some(cold) = cold {
+                self.recycle_cold(cold);
+            }
         }
     }
 

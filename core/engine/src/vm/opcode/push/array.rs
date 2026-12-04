@@ -122,8 +122,7 @@ impl PushIteratorToArray {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator stack should have at least an iterator")?;
         while let Some(next) = iterator.step_value(context)? {
             Array::push(&array, &[next], context)?;

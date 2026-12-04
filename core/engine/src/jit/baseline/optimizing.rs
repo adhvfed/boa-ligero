@@ -435,6 +435,10 @@ impl Function {
                 _ => false,
             }
     }
+
+    fn same_frame_origin(&self, frame: &crate::vm::CallFrame) -> bool {
+        self.realm == frame.realm && frame.same_active_runnable(self.runnable.as_ref())
+    }
 }
 
 struct GlobalSlot {
@@ -1609,10 +1613,7 @@ impl Tier {
             value,
         )?;
         let caller = ctx.vm.frame();
-        if !candidate
-            .function
-            .same_origin(&caller.realm, caller.active_runnable.as_ref())
-        {
+        if !candidate.function.same_frame_origin(caller) {
             return None;
         }
         Self::observe(&mut self.sites, caller.code_block().debug_id, pc, key);
@@ -1830,9 +1831,7 @@ impl Tier {
         )?;
         if !candidate.function.plan.has_loop_count
             || candidate.function.plan.materializes
-            || !candidate
-                .function
-                .same_origin(&frame.realm, frame.active_runnable.as_ref())
+            || !candidate.function.same_frame_origin(frame)
         {
             return None;
         }

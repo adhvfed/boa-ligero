@@ -4191,7 +4191,7 @@ mod tests {
         let (active_runnable, environments, realm) = {
             let frame = context.vm.frame();
             (
-                frame.active_runnable.clone(),
+                frame.active_runnable(),
                 frame.environments.clone(),
                 frame.realm.clone(),
             )

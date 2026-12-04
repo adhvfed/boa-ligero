@@ -31,8 +31,7 @@ impl IteratorPop {
         let iterator_record = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator stack should have at least an iterator")?;
 
         context
@@ -78,9 +77,7 @@ impl IteratorPush {
 
         context
             .vm
-            .frame_mut()
-            .iterators
-            .push(IteratorRecord::new(iterator, next));
+            .push_iterator(IteratorRecord::new(iterator, next));
 
         Ok(())
     }
@@ -108,15 +105,14 @@ impl IteratorUpdateResult {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator stack should have at least an iterator")?;
         let result_v = context.vm.take_register(result.into());
         iterator.update_result(result_v, context)?;
         context
             .vm
             .set_register(result.into(), iterator.done().into());
-        context.vm.frame_mut().iterators.push(iterator);
+        context.vm.push_iterator(iterator);
 
         Ok(())
     }
@@ -141,13 +137,12 @@ impl IteratorNext {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator stack should have at least an iterator")?;
 
         iterator.step(context)?;
 
-        context.vm.frame_mut().iterators.push(iterator);
+        context.vm.push_iterator(iterator);
 
         Ok(())
     }
@@ -176,8 +171,7 @@ impl IteratorFinishAsyncNext {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator on the call frame must exist")?;
 
         let resume_kind = context
@@ -194,7 +188,7 @@ impl IteratorFinishAsyncNext {
 
         let value = context.vm.get_register(value.into());
         iterator.update_result(value.clone(), context)?;
-        context.vm.frame_mut().iterators.push(iterator);
+        context.vm.push_iterator(iterator);
         Ok(())
     }
 }
@@ -218,7 +212,7 @@ impl IteratorResult {
         let last_result = context
             .vm
             .frame()
-            .iterators
+            .iterators()
             .last()
             .expect("iterator on the call frame must exist")
             .last_result()
@@ -247,14 +241,13 @@ impl IteratorValue {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator on the call frame must exist")?;
 
         let iter_value = iterator.value(context)?;
         context.vm.set_register(value.into(), iter_value);
 
-        context.vm.frame_mut().iterators.push(iterator);
+        context.vm.push_iterator(iterator);
 
         Ok(())
     }
@@ -279,7 +272,7 @@ impl IteratorDone {
         let value = context
             .vm
             .frame()
-            .iterators
+            .iterators()
             .last()
             .expect("iterator on the call frame must exist")
             .done();
@@ -306,7 +299,7 @@ impl IteratorReturn {
         (value, called): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let Some(record) = context.vm.frame_mut().iterators.pop() else {
+        let Some(record) = context.vm.frame_mut().pop_iterator() else {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
         };
@@ -356,8 +349,7 @@ impl IteratorToArray {
         let mut iterator = context
             .vm
             .frame_mut()
-            .iterators
-            .pop()
+            .pop_iterator()
             .js_expect("iterator on the call frame must exist")?;
 
         let mut values = Vec::new();
@@ -366,7 +358,7 @@ impl IteratorToArray {
             let done = match iterator.step(context) {
                 Ok(done) => done,
                 Err(err) => {
-                    context.vm.frame_mut().iterators.push(iterator);
+                    context.vm.push_iterator(iterator);
                     return Err(err);
                 }
             };
@@ -378,13 +370,13 @@ impl IteratorToArray {
             match iterator.value(context) {
                 Ok(value) => values.push(value),
                 Err(err) => {
-                    context.vm.frame_mut().iterators.push(iterator);
+                    context.vm.push_iterator(iterator);
                     return Err(err);
                 }
             }
         }
 
-        context.vm.frame_mut().iterators.push(iterator);
+        context.vm.push_iterator(iterator);
         let result = Array::create_array_from_list(values, context);
         context.vm.set_register(array.into(), result.into());
         Ok(())
@@ -407,7 +399,7 @@ pub(crate) struct IteratorStackEmpty;
 impl IteratorStackEmpty {
     #[inline(always)]
     pub(crate) fn operation(empty: RegisterOperand, context: &mut Context) {
-        let is_empty = context.vm.frame().iterators.is_empty();
+        let is_empty = context.vm.frame().iterators().is_empty();
         context.vm.set_register(empty.into(), is_empty.into());
     }
 }

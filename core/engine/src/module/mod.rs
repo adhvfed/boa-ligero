@@ -169,8 +169,60 @@ impl ModuleRequest {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-abstract-module-records
 #[derive(Clone, Trace, Finalize)]
+// SAFETY: `Module` has an empty finalizer and its `Gc<ModuleRepr>` field manages its own drop.
+#[boa_gc(unsafe_no_drop)]
+#[repr(transparent)]
 pub struct Module {
     inner: Gc<ModuleRepr>,
+}
+
+impl Module {
+    /// Consumes this `Module` and returns its aligned raw `GcBox` pointer address.
+    #[inline]
+    pub(crate) fn into_raw_addr(self) -> usize {
+        const { assert!(align_of::<ModuleRepr>() >= 2) };
+        let addr = Gc::into_raw(self.inner).as_ptr() as usize;
+        debug_assert_eq!(addr & 1, 0);
+        addr
+    }
+
+    /// Returns the raw `GcBox` pointer address of this `Module` without consuming it.
+    #[inline]
+    pub(crate) fn raw_addr(&self) -> usize {
+        // SAFETY: Both `Module` and `Gc<ModuleRepr>` are `#[repr(transparent)]` over
+        // `NonNull<GcBox<ModuleRepr>>`.
+        let raw: usize = unsafe { std::ptr::read(std::ptr::from_ref(self).cast::<usize>()) };
+        debug_assert_eq!(raw & 1, 0);
+        raw
+    }
+
+    /// Reconstructs a `Module` from an address produced by [`Self::into_raw_addr`].
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be a valid non-null address previously returned by [`Self::into_raw_addr`]
+    /// or [`Self::raw_addr`] whose `GcBox` is still alive.
+    #[inline]
+    pub(crate) unsafe fn from_raw_addr(addr: usize) -> Self {
+        debug_assert!(addr != 0 && addr & 1 == 0);
+        // SAFETY: Caller guarantees `addr` is a valid `NonNull<GcBox<ModuleRepr>>` address.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(addr as *mut _) };
+        Self {
+            inner: unsafe { Gc::from_raw(ptr) },
+        }
+    }
+
+    /// Borrows a `Module` from a raw address without affecting its refcount.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be a valid non-null address of a live `Module` `GcBox`.
+    #[inline]
+    pub(crate) unsafe fn with_raw_ref<R>(addr: usize, f: impl FnOnce(&Self) -> R) -> R {
+        // SAFETY: `ManuallyDrop` ensures the reconstructed handle is never dropped.
+        let module = std::mem::ManuallyDrop::new(unsafe { Self::from_raw_addr(addr) });
+        f(&module)
+    }
 }
 
 impl std::fmt::Debug for Module {

@@ -29,6 +29,8 @@ use rustc_hash::FxHashMap;
 ///
 /// In the specification these are called Realm Records.
 #[derive(Clone, Trace, Finalize)]
+// SAFETY: `Realm` has an empty finalizer and its `Gc<Inner>` field manages its own drop.
+#[boa_gc(unsafe_no_drop)]
 pub struct Realm {
     inner: Gc<Inner>,
 }

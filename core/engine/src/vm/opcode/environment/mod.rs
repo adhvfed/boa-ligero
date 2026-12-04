@@ -178,8 +178,7 @@ impl ThisForObjectEnvironmentName {
         let binding = context
             .vm
             .frame_mut()
-            .binding_stack
-            .pop()
+            .pop_binding_reference()
             .js_expect("binding locator must be captured before resolving its this value")?;
         let this = match binding {
             BindingReference::Locator(locator)
