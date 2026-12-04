@@ -353,6 +353,41 @@ fn no_slow_step_runs_between_a_late_fused_run_and_the_next_clock_read() {
     assert!(late_runs > 0, "some fused run ends after a due read");
 }
 
+/// Calls whose operands end in a read that the operand run cannot do: a native
+/// getter, which stands for a step that can take long. The run falls back to
+/// the instruction of the read after it has appended the other operands, with
+/// every number of prepaid instructions left.
+const GETTER_OPERANDS: &str = r#"
+    const holder = { v: 1 };
+    Object.defineProperty(holder, "slow", { get: slowStep });
+    function take() {}
+    globalThis.reads = function (n) {
+        const h = holder, t = take;
+        let total = 0;
+        for (let i = 0; i < n; i++) {
+            const k = i * 3;
+            t(i, k, h.slow);
+            t(i, k, i, k, i, h.slow);
+            t(i, k, i, k, i, k, i, k, h.slow);
+            t(i, k, i, k, i, k, i, k, i, k, i, h.slow);
+            total += k;
+        }
+        return total;
+    };
+"#;
+
+#[test]
+fn an_operand_run_that_falls_back_to_a_slow_read_reads_a_due_clock_first() {
+    let mut late_runs = 0;
+    for countdown in 0..=130u8 {
+        for warm in [false, true] {
+            late_runs += clock_reads_of(GETTER_OPERANDS, "reads(12)", warm, countdown).late_runs;
+        }
+    }
+    assert!(late_runs > 0, "some operand run ends where a read is due");
+    assert_fused_matches_canonical(GETTER_OPERANDS, "reads(6)");
+}
+
 #[test]
 fn the_switch_for_single_dispatch_turns_fused_paths_and_payments_off() {
     // A comparison with single dispatch means nothing when the switch has no

@@ -160,33 +160,64 @@ pub(super) unsafe fn evaluate(
     if context.observes_interpreter_instructions() {
         return dispatch_canonical(context, pc, completion);
     }
-    if context.requires_execution_checkpoints() {
+    if !context.requires_execution_checkpoints() {
         // SAFETY: forwarded from `evaluate`'s contract.
-        unsafe { evaluate_inner::<true>(context, pc, completion) }
+        unsafe { evaluate_inner::<FREE>(context, pc, completion) }
+    } else if context.prepaid_instructions >= PREPAID_RUN_MINIMUM {
+        // SAFETY: forwarded from `evaluate`'s contract.
+        unsafe { evaluate_inner::<PREPAID>(context, pc, completion) }
     } else {
         // SAFETY: forwarded from `evaluate`'s contract.
-        unsafe { evaluate_inner::<false>(context, pc, completion) }
+        unsafe { evaluate_inner::<CHECKED>(context, pc, completion) }
     }
 }
 
+/// A run without an instruction budget or a deadline.
+const FREE: u8 = 0;
+
+/// A metered run that the prepaid instructions pay for. See [`evaluate_inner`].
+const PREPAID: u8 = 1;
+
+/// A metered run that charges the budget and the deadline countdown.
+const CHECKED: u8 = 2;
+
+/// The fewest prepaid instructions with which a run spends only those. With
+/// fewer, a run could end too early to append more than one operand.
+const PREPAID_RUN_MINIMUM: u32 = 8;
+
 /// Inner operand-run evaluator specialized for unmetered and metered execution.
 ///
-/// When `METERED` is true, every fused step checks and charges the exact number
-/// of canonical instructions it replaces, stopping before any instruction-budget
+/// When metered, every fused step checks and charges the exact number of
+/// canonical instructions it replaces, stopping before any instruction-budget
 /// or execution-deadline checkpoint.
+///
+/// A `PREPAID` run spends fewer instructions than are prepaid. Those end before
+/// the budget does and before the next clock read, so the run only subtracts
+/// its instructions from them, and the clock read is not due after the run.
+/// Every step checks that its instructions fit in all but one of the prepaid
+/// instructions before it runs. A step that falls back to its canonical
+/// instruction has not charged its own, so at least that many stay prepaid.
 ///
 /// # Safety
 /// Same as [`evaluate`].
-unsafe fn evaluate_inner<const METERED: bool>(
+unsafe fn evaluate_inner<const MODE: u8>(
     context: &mut Context,
     pc: u32,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
+    let metered = MODE != FREE;
     // The VM loop already charged 1 instruction for the opcode at `pc`.
-    let extra_allowance = if METERED {
-        context.fused_instruction_allowance()
-    } else {
-        u8::MAX
+    let extra_allowance = match MODE {
+        FREE => u8::MAX,
+        PREPAID => u8::try_from(context.prepaid_instructions - 1).unwrap_or(u8::MAX),
+        _ => context.fused_instruction_allowance(),
+    };
+    let charge = |context: &mut Context, count: u8| {
+        if MODE == PREPAID {
+            context.prepaid_instructions -= u32::from(count);
+        } else {
+            context.charge_fused_instructions(count);
+        }
     };
     let length = context.vm.stack.stack.len();
     if context.vm.stack.stack.capacity() - length < OPERAND_LIMIT {
@@ -218,7 +249,7 @@ unsafe fn evaluate_inner<const METERED: bool>(
             if top >= limit {
                 break LoopExit::YieldToVm;
             }
-            let step_cost: u8 = if METERED {
+            let step_cost: u8 = if metered {
                 let cost = match opcode {
                     Opcode::PushFromRegister
                     | START_WITH_COPY
@@ -293,7 +324,7 @@ unsafe fn evaluate_inner<const METERED: bool>(
                         // Continue at the read, which finds its object in the register.
                         (*registers.add(operand(read, 1) as usize)).overwrite(object);
                         instruction = read;
-                        if METERED && prefix > 0 {
+                        if metered && prefix > 0 {
                             executed += 1;
                         }
                         break LoopExit::Canonical;
@@ -311,7 +342,7 @@ unsafe fn evaluate_inner<const METERED: bool>(
             top.write(value);
             top = top.add(1);
             instruction = instruction.add(width as usize);
-            if METERED {
+            if metered {
                 executed += step_cost;
             }
         };
@@ -321,27 +352,31 @@ unsafe fn evaluate_inner<const METERED: bool>(
         let pc = instruction.offset_from(bytes.as_ptr()) as u32;
         match exit {
             LoopExit::Canonical => {
-                if METERED && executed > 0 {
-                    context.charge_fused_instructions(executed);
-                    if let Some(stopped) = read_clock_before_slow_step(context, pc, completion) {
+                if metered && executed > 0 {
+                    charge(context, executed);
+                    if MODE == CHECKED
+                        && let Some(stopped) = read_clock_before_slow_step(context, pc, completion)
+                    {
                         return stopped;
                     }
                 }
                 dispatch_canonical(context, pc, completion)
             }
             LoopExit::YieldToVm => {
-                if METERED && executed > 1 {
-                    context.charge_fused_instructions(executed - 1);
+                if metered && executed > 1 {
+                    charge(context, executed - 1);
                 }
                 context.vm.frame_mut().pc = pc;
                 false
             }
             LoopExit::Done(opcode) => {
-                if super::planned_calls::calls(opcode) && (!METERED || executed <= extra_allowance)
+                if super::planned_calls::calls(opcode) && (!metered || executed <= extra_allowance)
                 {
-                    if METERED {
-                        context.charge_fused_instructions(executed);
-                        if let Some(stopped) = read_clock_before_slow_step(context, pc, completion)
+                    if metered {
+                        charge(context, executed);
+                        if MODE == CHECKED
+                            && let Some(stopped) =
+                                read_clock_before_slow_step(context, pc, completion)
                         {
                             return stopped;
                         }
@@ -352,8 +387,8 @@ unsafe fn evaluate_inner<const METERED: bool>(
                     let operands = NonNull::new_unchecked(operands);
                     return opcode.dispatch_interpreter(context, pc, operands, completion);
                 }
-                if METERED && executed > 1 {
-                    context.charge_fused_instructions(executed - 1);
+                if metered && executed > 1 {
+                    charge(context, executed - 1);
                 }
                 context.vm.frame_mut().pc = pc;
                 false
