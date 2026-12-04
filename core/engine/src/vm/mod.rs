@@ -1914,7 +1914,16 @@ impl Context {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub(crate) fn try_charge_argument_prologue(&mut self, code: &CodeBlock) -> bool {
-        !self.requires_execution_checkpoints() || self.charge_argument_prologue(code)
+        if !self.requires_execution_checkpoints() {
+            return true;
+        }
+        // Prepaid instructions come first, as in `try_charge_fused_instructions`.
+        let count = code.argument_prologue_instructions;
+        if count <= self.prepaid_instructions {
+            self.prepaid_instructions -= count;
+            return true;
+        }
+        self.charge_argument_prologue(code)
     }
 
     #[cfg(not(feature = "trace"))]
