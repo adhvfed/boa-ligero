@@ -127,7 +127,9 @@ impl Display for DisplayShadowEntry<'_> {
                 source_info,
             } => {
                 if self.show_function_name {
-                    if let Some(function_name) = function_name {
+                    if let Some(function_name) = function_name
+                        && !function_name.is_empty()
+                    {
                         write!(f, "{}", function_name.to_std_string_escaped())?;
                     } else {
                         f.write_str("<anonymous>")?;

@@ -264,6 +264,12 @@ fn a_native_function_that_a_native_function_calls_is_the_innermost_frame() {
 }
 
 #[test]
+fn a_native_constructor_that_throws_has_its_own_frame() {
+    let error = thrown(&[("app.js", "new ArrayBuffer(-1);")]);
+    assert_eq!(frames(&error), ["ArrayBuffer native", "<main> app.js:1:1"]);
+}
+
+#[test]
 fn an_error_from_javascript_through_a_native_function_keeps_its_frames() {
     // The error of `cb` already has its frames when it leaves `map`.
     let error = thrown(&[(
@@ -344,4 +350,19 @@ fn a_native_function_in_a_callback_of_a_native_function_has_its_own_frame() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn a_native_function_without_a_name_is_anonymous_in_the_text() {
+    // Module code runs from a promise job, whose function has no name.
+    let context = &mut Context::default();
+    let source = Source::from_bytes("null.m;").with_path(Path::new("mod.js"));
+    let module = Module::parse(source, None, context).expect("the module parses");
+    let promise = module.load_link_evaluate(context);
+    context.run_jobs().expect("the jobs run");
+    let PromiseState::Rejected(reason) = promise.state() else {
+        panic!("the module throws");
+    };
+    let text = JsError::from_opaque(reason).to_string();
+    assert!(text.ends_with("\n    at <anonymous> (native)"), "{text}");
 }
