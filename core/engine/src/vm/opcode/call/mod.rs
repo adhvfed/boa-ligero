@@ -480,7 +480,7 @@ impl Call {
             return Err(Self::handle_not_callable());
         };
 
-        if object.is::<OrdinaryFunction>() {
+        if OrdinaryFunction::is_function_object(&object) {
             // Tiering counts entries and can start native code from a frame with
             // separate argument slots. The code's own flag comes first, because most
             // callees that cannot enter directly are short methods, which are common.

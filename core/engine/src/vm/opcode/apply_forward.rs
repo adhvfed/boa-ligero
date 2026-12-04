@@ -359,7 +359,7 @@ fn call_target(
     }
     let [target, _, receiver] = &prepared.operands;
     let object = target.as_object_borrowed()?;
-    if !object.is::<OrdinaryFunction>() {
+    if !OrdinaryFunction::is_function_object(&object) {
         return None;
     }
     if let Some(executed) =

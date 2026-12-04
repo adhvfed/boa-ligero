@@ -64,7 +64,7 @@ impl New {
         let Some(constructor) = func.as_object_borrowed() else {
             return Ok(false);
         };
-        if !constructor.is::<OrdinaryFunction>() || !constructor.is_constructor() {
+        if !OrdinaryFunction::is_function_object(&constructor) || !constructor.is_constructor() {
             return Ok(false);
         }
         // SAFETY: The type was checked above. Nothing in this block runs JavaScript.

@@ -207,19 +207,21 @@ pub struct OrdinaryFunction {
     private_method_count: u32,
 }
 
+/// The internal methods of an ordinary function object that is not a constructor.
+static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
+/// The internal methods of an ordinary function object that is a constructor.
+static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    __construct__: function_construct,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for OrdinaryFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            __construct__: function_construct,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
         if self.code.has_prototype_property() {
             &CONSTRUCTOR_METHODS
         } else {
@@ -229,6 +231,20 @@ impl JsData for OrdinaryFunction {
 }
 
 impl OrdinaryFunction {
+    /// Whether `object` is an ordinary function object.
+    ///
+    /// Only [`OrdinaryFunction`] gives an object these internal methods, so the check of
+    /// the address of the methods also checks the type of the data. It costs less than
+    /// [`JsObject::is`], which compares type identifiers through a virtual call.
+    #[inline]
+    pub(crate) fn is_function_object(object: &JsObject) -> bool {
+        let methods = object.vtable();
+        let ordinary = std::ptr::eq(methods, &raw const FUNCTION_METHODS)
+            || std::ptr::eq(methods, &raw const CONSTRUCTOR_METHODS);
+        debug_assert_eq!(ordinary, object.is::<Self>());
+        ordinary
+    }
+
     #[inline]
     pub(crate) fn has_ordinary_call(object: &JsObject) -> bool {
         std::ptr::fn_addr_eq::<
