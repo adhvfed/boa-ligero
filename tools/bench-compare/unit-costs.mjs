@@ -99,7 +99,12 @@ const ops = {
   "new, class with 2 public fields": ["class P { x = 0; y = 0; constructor(x, y) { this.x = x; this.y = y; } }", "var p = new P(i, s); s = (s + p.x + p.y) | 0;"],
   "WeakMap get": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "s = (s + m.get(k) + i) | 0;"],
   "WeakMap has": ["var m = new WeakMap(); var k = {}; m.set(k, 3); m.set({}, 4);", "if (m.has(k)) s = (s + 1) | 0; s = (s + i) | 0;"],
+  // The statement that the call rows below run before their call. Subtract it to get the call alone.
+  "statement of the call rows": ["", "s = (s + i) | 0;"],
+  "JavaScript call, 0 args": ["function jsNoop() {}", "s = (s + i) | 0; jsNoop();"],
   "JavaScript call, 1 arg": ["function jsNoop(a) {}", "s = (s + i) | 0; jsNoop(s);"],
+  "JavaScript call, 2 args": ["function jsNoop(a, b) {}", "s = (s + i) | 0; jsNoop(s, i);"],
+  "JavaScript method, 1 arg": ["var o = { m: function (a) {} };", "s = (s + i) | 0; o.m(s);"],
   "native call, read only": ["", "s = (s + i) | 0; nativeNoop;"],
   "native method, read only": ["var o = nativeObject;", "s = (s + i) | 0; o.m;"],
   "native call, 0 args": ["", "s = (s + i) | 0; nativeNoop();"],
