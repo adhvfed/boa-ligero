@@ -57,18 +57,67 @@ pub(crate) struct ChangeTransition<T> {
 }
 
 /// The internal representation of [`Shape`].
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Clone)]
 #[repr(C, u8)]
 enum Inner {
     Unique(UniqueShape) = 0,
     Shared(SharedShape) = 1,
 }
 
+impl Finalize for Inner {}
+
+// SAFETY: Traces and finalizes the active shape variant.
+unsafe impl Trace for Inner {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        match self {
+            Self::Unique(shape) => unsafe { Trace::trace(shape, tracer) },
+            Self::Shared(shape) => unsafe { Trace::trace(shape, tracer) },
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        match self {
+            Self::Unique(shape) => unsafe { Trace::trace_non_roots(shape) },
+            Self::Shared(shape) => unsafe { Trace::trace_non_roots(shape) },
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        match self {
+            Self::Unique(shape) => Trace::run_finalizer(shape),
+            Self::Shared(shape) => Trace::run_finalizer(shape),
+        }
+    }
+}
+
 /// Represents the shape of an object.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct Shape {
     inner: Inner,
+}
+
+impl Finalize for Shape {}
+
+// SAFETY: Forwards trace and finalization to `inner`.
+unsafe impl Trace for Shape {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        unsafe { Trace::trace(&self.inner, tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        unsafe { Trace::trace_non_roots(&self.inner) };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.inner);
+    }
 }
 
 #[cfg(all(

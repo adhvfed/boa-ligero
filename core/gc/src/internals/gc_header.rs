@@ -19,7 +19,8 @@ pub(crate) struct GcHeader {
 
 impl GcHeader {
     /// Creates a new [`GcHeader`] with a root of 1 and next set to None.
-    pub(crate) fn new() -> Self {
+    #[inline]
+    pub(crate) const fn new() -> Self {
         Self {
             ref_count: Cell::new(1),
             non_root_count: Cell::new(0),
@@ -27,16 +28,19 @@ impl GcHeader {
     }
 
     /// Returns the [`GcHeader`]'s current ref count.
+    #[inline]
     pub(crate) fn ref_count(&self) -> u32 {
         self.ref_count.get()
     }
 
     /// Returns the [`GcHeader`]'s current non-roots count
+    #[inline]
     pub(crate) fn non_root_count(&self) -> u32 {
         self.non_root_count.get() & NON_ROOTS_MASK
     }
 
     /// Increments [`GcHeader`]'s non-roots count.
+    #[inline]
     pub(crate) fn inc_non_root_count(&self) {
         let non_root_count = self.non_root_count.get();
         let ref_count = self.ref_count.get();
@@ -55,16 +59,23 @@ impl GcHeader {
     }
 
     /// Decreases [`GcHeader`]'s current non-roots count.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reset_non_root_count(&self) {
-        self.non_root_count
-            .set(self.non_root_count.get() & !NON_ROOTS_MASK);
+        let val = self.non_root_count.get();
+        let cleared = val & !NON_ROOTS_MASK;
+        if val != cleared {
+            self.non_root_count.set(cleared);
+        }
     }
 
     /// Returns a bool for whether [`GcHeader`]'s mark bit is 1.
+    #[inline]
     pub(crate) fn is_marked(&self) -> bool {
         self.non_root_count.get() & MARK_MASK != 0
     }
 
+    #[inline]
     pub(crate) fn inc_ref_count(&self) {
         // Mark this as `cold` since the ref count will
         // (almost) never overflow.
@@ -87,6 +98,7 @@ impl GcHeader {
         self.ref_count.set(count);
     }
 
+    #[inline]
     pub(crate) fn dec_ref_count(&self) {
         self.ref_count.set(self.ref_count.get() - 1);
     }
@@ -97,20 +109,38 @@ impl GcHeader {
     ///
     /// This only gives valid result if the we have run through the
     /// tracing non roots phase.
+    #[inline]
     pub(crate) fn is_rooted(&self) -> bool {
         self.non_root_count() < self.ref_count()
     }
 
     /// Sets [`GcHeader`]'s mark bit to 1.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mark(&self) {
         self.non_root_count
             .set(self.non_root_count.get() | MARK_MASK);
     }
 
+    /// Sets [`GcHeader`]'s mark bit to 1 and resets its non-root count to 0 in a single store.
+    #[inline]
+    pub(crate) fn mark_and_reset_non_root_count(&self) {
+        self.non_root_count.set(MARK_MASK);
+    }
+
     /// Sets [`GcHeader`]'s mark bit to 0.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unmark(&self) {
         self.non_root_count
             .set(self.non_root_count.get() & !MARK_MASK);
+    }
+
+    /// Clears both the mark bit and the non-root count in a single zero store.
+    #[inline]
+    pub(crate) fn clear_mark_and_non_root_count(&self) {
+        debug_assert_eq!(self.non_root_count(), 0);
+        self.non_root_count.set(0);
     }
 }
 

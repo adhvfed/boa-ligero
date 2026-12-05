@@ -93,7 +93,7 @@ mod tests {
             drop(outer);
             with_roots(&inner_area, || {
                 drop(inner);
-                BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true));
+                BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true, false));
                 force_collect();
                 assert_eq!(**outer_area.0, 17);
                 assert_eq!(**inner_area.0, 42);

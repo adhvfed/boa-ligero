@@ -5,7 +5,7 @@ use std::{
     slice,
 };
 
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_gc::{Finalize, Trace};
 
 use crate::JsValue;
 
@@ -48,6 +48,7 @@ impl ObjectStorage {
 
     /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
     /// capacity, which uses the whole raw slot.
+    #[inline]
     fn allocate(capacity: usize) -> (NonNull<JsValue>, usize) {
         debug_assert!(capacity > 0);
         if capacity <= Self::ARENA_VALUES {
@@ -69,6 +70,7 @@ impl ObjectStorage {
     ///
     /// `data` and `capacity` must describe a block from `allocate` or `From<Vec>` that nothing
     /// uses afterwards.
+    #[inline]
     unsafe fn deallocate(data: NonNull<JsValue>, capacity: usize) {
         if capacity == 0 {
         } else if capacity <= Self::ARENA_VALUES {
@@ -211,15 +213,47 @@ impl DerefMut for ObjectStorage {
 
 impl Drop for ObjectStorage {
     fn drop(&mut self) {
-        // SAFETY: storage owns `length` initialized values in its block, and the block is freed
-        // once, after them.
-        unsafe {
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                self.data.as_ptr(),
-                self.length,
-            ));
-            Self::deallocate(self.data, self.capacity);
+        let len = self.length;
+        if len > 0 {
+            #[cfg(not(feature = "trace"))]
+            {
+                let data = self.data.as_ptr();
+                if boa_gc::finalizer_safe() {
+                    for i in 0..len {
+                        // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
+                        let slot = unsafe { data.add(i) };
+                        // SAFETY: Reading the value's tag bits only.
+                        if unsafe { (*slot).has_pointer() } {
+                            // SAFETY: Each initialized value is dropped once before deallocating.
+                            unsafe { ptr::drop_in_place(slot) };
+                        }
+                    }
+                } else {
+                    // During GC sweep, `Gc::drop` is a no-op because `Gc::finalize` already
+                    // decremented reference counts. Only non-object heap pointers (`JsString`,
+                    // `JsSymbol`, `JsBigInt`) need dropping.
+                    for i in 0..len {
+                        // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
+                        let slot = unsafe { data.add(i) };
+                        // SAFETY: Reading the value's tag bits only.
+                        let value = unsafe { &*slot };
+                        if value.has_pointer() && !value.is_object() {
+                            // SAFETY: Non-object heap pointer is dropped once before deallocating.
+                            unsafe { ptr::drop_in_place(slot) };
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "trace")]
+            // SAFETY: storage owns `length` initialized values in its block, and the block is
+            // freed once, after them.
+            unsafe {
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data.as_ptr(), len));
+            }
         }
+        // SAFETY: All initialized values that needed dropping have been dropped; free the block
+        // once.
+        unsafe { Self::deallocate(self.data, self.capacity) };
     }
 }
 
@@ -227,9 +261,26 @@ impl Finalize for ObjectStorage {}
 
 // SAFETY: trace and finalize every initialized value held by storage.
 unsafe impl Trace for ObjectStorage {
-    custom_trace!(this, mark, {
-        for value in &**this {
-            mark(value);
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        for value in &**self {
+            // SAFETY: Forwarding trace to each initialized value in storage.
+            unsafe { Trace::trace(value, tracer) };
         }
-    });
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        for value in &**self {
+            // SAFETY: Forwarding trace_non_roots to each initialized value in storage.
+            unsafe { Trace::trace_non_roots(value) };
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        for value in &**self {
+            Trace::run_finalizer(value);
+        }
+    }
 }

@@ -110,7 +110,7 @@ use crate::{
     JsBigInt, JsObject, JsSymbol, JsVariant, bigint::RawBigInt, object::ErasedVTableObject,
     symbol::RawJsSymbol, value::Type,
 };
-use boa_gc::{Finalize, GcBox, Trace, custom_trace};
+use boa_gc::{Finalize, GcBox, Trace};
 use boa_string::JsString;
 use core::fmt;
 use static_assertions::const_assert;
@@ -349,21 +349,40 @@ impl fmt::Debug for NanBoxedValue {
     }
 }
 
-impl Finalize for NanBoxedValue {
-    fn finalize(&self) {
-        if let Some(o) = self.as_object() {
-            o.finalize();
+impl Finalize for NanBoxedValue {}
+
+// SAFETY: Only `JsObject` values contain a GC pointer. `as_object_unchecked` creates a
+// `ManuallyDrop<JsObject>` without touching the reference count, and forwards `trace`,
+// `trace_non_roots`, and `run_finalizer` directly.
+unsafe impl Trace for NanBoxedValue {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        if self.is_object() {
+            // SAFETY: Tag confirmed this is a `JsObject`.
+            let object = unsafe { self.as_object_unchecked() };
+            // SAFETY: Forwarding `Trace::trace` to the contained `JsObject`.
+            unsafe { Trace::trace(&*object, tracer) };
         }
     }
-}
 
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe impl Trace for NanBoxedValue {
-    custom_trace! {this, mark, {
-        if let Some(o) = this.as_object() {
-            mark(&o);
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if self.is_object() {
+            // SAFETY: Tag confirmed this is a `JsObject`.
+            let object = unsafe { self.as_object_unchecked() };
+            // SAFETY: Forwarding `Trace::trace_non_roots` to the contained `JsObject`.
+            unsafe { Trace::trace_non_roots(&*object) };
         }
-    }}
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        if self.is_object() {
+            // SAFETY: Tag confirmed this is a `JsObject`.
+            let object = unsafe { self.as_object_unchecked() };
+            Trace::run_finalizer(&*object);
+        }
+    }
 }
 
 impl Clone for NanBoxedValue {

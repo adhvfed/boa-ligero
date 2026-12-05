@@ -40,6 +40,7 @@ const BORROWFLAG_INIT: BorrowFlag = BorrowFlag(UNUSED);
 
 impl BorrowFlag {
     /// Check the current `BorrowState` of `BorrowFlag`.
+    #[inline]
     const fn borrowed(self) -> BorrowState {
         match self.0 {
             UNUSED => BorrowState::Unused,
@@ -49,6 +50,7 @@ impl BorrowFlag {
     }
 
     /// Set the `BorrowFlag`'s state to writing.
+    #[inline]
     const fn set_writing(self) -> Self {
         Self(self.0 | WRITING)
     }
@@ -60,23 +62,22 @@ impl BorrowFlag {
     ///  - This method will panic after incrementing if the borrow count overflows.
     #[inline]
     fn add_reading(self) -> Self {
-        assert_ne!(self.borrowed(), BorrowState::Writing);
-        let flags = Self(self.0 + 1);
-
-        // This will fail if the borrow count overflows, which shouldn't happen,
-        // but let's be safe
-        {
-            assert_eq!(flags.borrowed(), BorrowState::Reading);
+        #[cold]
+        #[inline(never)]
+        fn borrow_overflow() -> ! {
+            panic!("GcRefCell borrow count overflowed or cell is mutably borrowed")
         }
-        flags
+
+        if self.0 >= WRITING - 1 {
+            borrow_overflow();
+        }
+        Self(self.0 + 1)
     }
 
     /// Decrements the counter to remove a borrow.
-    ///
-    /// # Panic
-    ///  - This method will panic if the current `BorrowState` is not reading.
+    #[inline]
     fn sub_reading(self) -> Self {
-        assert_eq!(self.borrowed(), BorrowState::Reading);
+        debug_assert_eq!(self.borrowed(), BorrowState::Reading);
         Self(self.0 - 1)
     }
 }
@@ -108,6 +109,7 @@ impl<T> GcRefCell<T> {
     pub const UNBORROWED: usize = UNUSED;
 
     /// Creates a new `GcCell` containing `value`.
+    #[inline]
     pub const fn new(value: T) -> Self {
         Self {
             borrow: Cell::new(BORROWFLAG_INIT),
@@ -116,9 +118,24 @@ impl<T> GcRefCell<T> {
     }
 
     /// Consumes the `GcCell`, returning the wrapped value.
+    #[inline]
     pub fn into_inner(self) -> T {
         self.cell.into_inner()
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_borrow_error(e: BorrowError) -> ! {
+    panic!("{e}")
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_borrow_mut_error(e: BorrowMutError) -> ! {
+    panic!("{e}")
 }
 
 impl<T: ?Sized> GcRefCell<T> {
@@ -130,10 +147,12 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Panics
     ///
     /// Panics if the value is currently mutably borrowed.
+    #[inline]
+    #[track_caller]
     pub fn borrow(&self) -> GcRef<'_, T> {
         match self.try_borrow() {
             Ok(value) => value,
-            Err(e) => panic!("{}", e),
+            Err(e) => panic_borrow_error(e),
         }
     }
 
@@ -145,11 +164,12 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Panics
     ///
     /// Panics if the value is currently borrowed.
+    #[inline]
     #[track_caller]
     pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
         match self.try_borrow_mut() {
             Ok(value) => value,
-            Err(e) => panic!("{}", e),
+            Err(e) => panic_borrow_mut_error(e),
         }
     }
 
@@ -164,11 +184,13 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Errors
     ///
     /// Returns an `Err` if the value is currently mutably borrowed.
+    #[inline]
     pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
-        if self.borrow.get().borrowed() == BorrowState::Writing {
+        let borrow = self.borrow.get();
+        if borrow.0 >= WRITING - 1 {
             return Err(BorrowError);
         }
-        self.borrow.set(self.borrow.get().add_reading());
+        self.borrow.set(BorrowFlag(borrow.0 + 1));
 
         // SAFETY: calling value on a rooted value may cause Undefined Behavior
         unsafe {
@@ -224,11 +246,13 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Errors
     ///
     /// Returns an `Err` if the value is currently borrowed.
+    #[inline]
     pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, T>, BorrowMutError> {
-        if self.borrow.get().borrowed() != BorrowState::Unused {
+        let borrow = self.borrow.get();
+        if borrow.0 != UNUSED {
             return Err(BorrowMutError);
         }
-        self.borrow.set(self.borrow.get().set_writing());
+        self.borrow.set(borrow.set_writing());
 
         // SAFETY: This is safe as the value is rooted if it was not previously rooted,
         // so it cannot be dropped.
@@ -271,6 +295,7 @@ impl<T: Trace + ?Sized> Finalize for GcRefCell<T> {}
 // Implementing a Trace while the cell is being written to or incorrectly implementing Trace
 // on GcCell's value may cause Undefined Behavior
 unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
+    #[inline]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         match self.borrow.get().borrowed() {
             BorrowState::Writing => (),
@@ -279,6 +304,7 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
         }
     }
 
+    #[inline]
     unsafe fn trace_non_roots(&self) {
         match self.borrow.get().borrowed() {
             BorrowState::Writing => (),
@@ -287,6 +313,7 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
         }
     }
 
+    #[inline]
     fn run_finalizer(&self) {
         Finalize::finalize(self);
         match self.borrow.get().borrowed() {
@@ -302,8 +329,8 @@ struct BorrowGcRef<'a> {
 }
 
 impl Drop for BorrowGcRef<'_> {
+    #[inline]
     fn drop(&mut self) {
-        debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Reading);
         self.borrow.set(self.borrow.get().sub_reading());
     }
 }
@@ -430,6 +457,7 @@ impl<'a, T: ?Sized> GcRef<'a, T> {
 impl<T: ?Sized> Deref for GcRef<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         unsafe { self.value.as_ref() }
     }
@@ -452,6 +480,7 @@ struct BorrowGcRefMut<'a> {
 }
 
 impl Drop for BorrowGcRefMut<'_> {
+    #[inline]
     fn drop(&mut self) {
         debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Writing);
         self.borrow.set(BorrowFlag(UNUSED));
@@ -474,6 +503,7 @@ impl<'a, T: ?Sized> GcRefMut<'a, T> {
     ///
     /// # Safety
     /// * The caller must ensure that `U` can be safely cast to `V`.
+    #[inline]
     #[must_use]
     pub unsafe fn cast<V>(orig: Self) -> GcRefMut<'a, V> {
         let value = orig.value.cast::<V>();
@@ -493,6 +523,7 @@ impl<'a, T: ?Sized> GcRefMut<'a, T> {
     /// This is an associated function that needs to be used as
     /// `GcCellRefMut::map(...)`. A method would interfere with methods of the same
     /// name on the contents of a `GcCell` used through `Deref`.
+    #[inline]
     pub fn try_map<V, F>(mut orig: GcRefMut<'a, T>, f: F) -> Option<GcRefMut<'a, V>>
     where
         V: ?Sized,
@@ -517,6 +548,7 @@ impl<'a, T: ?Sized> GcRefMut<'a, T> {
     /// This is an associated function that needs to be used as
     /// `GcCellRefMut::map(...)`. A method would interfere with methods of the same
     /// name on the contents of a `GcCell` used through `Deref`.
+    #[inline]
     pub fn map<V, F>(mut orig: Self, f: F) -> GcRefMut<'a, V>
     where
         V: ?Sized,
@@ -535,6 +567,7 @@ impl<'a, T: ?Sized> GcRefMut<'a, T> {
 impl<T: ?Sized> Deref for GcRefMut<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         // SAFETY: the value is accessible as long as we hold our borrow.
         unsafe { self.value.as_ref() }
@@ -542,6 +575,7 @@ impl<T: ?Sized> Deref for GcRefMut<'_, T> {
 }
 
 impl<T: ?Sized> DerefMut for GcRefMut<'_, T> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: the value is accessible as long as we hold our borrow.
         unsafe { self.value.as_mut() }

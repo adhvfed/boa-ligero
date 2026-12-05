@@ -42,7 +42,7 @@ pub use holey::{HoleyElements, HoleyIter};
 ///
 /// This method uses more space, since we also have to store the property descriptors, not just the value.
 /// It is also slower because we need to do a hash lookup.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug)]
 pub enum IndexedProperties {
     /// Dense [`i32`] storage.
     DenseI32(ThinVec<i32>),
@@ -66,6 +66,166 @@ pub enum IndexedProperties {
 
     /// Sparse storage that keeps full property descriptors.
     SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>),
+}
+
+impl IndexedProperties {
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_slow(&self, tracer: &mut boa_gc::Tracer) {
+        match self {
+            Self::HoleyElement(elements) => {
+                // SAFETY: Forwarding trace to holey storage.
+                unsafe { Trace::trace(&**elements, tracer) };
+            }
+            Self::SparseElement(map) => {
+                for value in map.values() {
+                    // SAFETY: Forwarding trace to each sparse value.
+                    unsafe { Trace::trace(value, tracer) };
+                }
+            }
+            Self::SparseProperty(map) => {
+                for descriptor in map.values() {
+                    // SAFETY: Forwarding trace to each sparse descriptor.
+                    unsafe { Trace::trace(descriptor, tracer) };
+                }
+            }
+            Self::DenseI32(_)
+            | Self::DenseF64(_)
+            | Self::DenseElement(_)
+            | Self::DenseReadOnlyElement(_) => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_non_roots_slow(&self) {
+        match self {
+            Self::HoleyElement(elements) => {
+                // SAFETY: Forwarding trace_non_roots to holey storage.
+                unsafe { Trace::trace_non_roots(&**elements) };
+            }
+            Self::SparseElement(map) => {
+                for value in map.values() {
+                    // SAFETY: Forwarding trace_non_roots to each sparse value.
+                    unsafe { Trace::trace_non_roots(value) };
+                }
+            }
+            Self::SparseProperty(map) => {
+                for descriptor in map.values() {
+                    // SAFETY: Forwarding trace_non_roots to each sparse descriptor.
+                    unsafe { Trace::trace_non_roots(descriptor) };
+                }
+            }
+            Self::DenseI32(_)
+            | Self::DenseF64(_)
+            | Self::DenseElement(_)
+            | Self::DenseReadOnlyElement(_) => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_finalizer_slow(&self) {
+        match self {
+            Self::HoleyElement(elements) => {
+                Trace::run_finalizer(&**elements);
+            }
+            Self::SparseElement(map) => {
+                for value in map.values() {
+                    Trace::run_finalizer(value);
+                }
+            }
+            Self::SparseProperty(map) => {
+                for descriptor in map.values() {
+                    Trace::run_finalizer(descriptor);
+                }
+            }
+            Self::DenseI32(_)
+            | Self::DenseF64(_)
+            | Self::DenseElement(_)
+            | Self::DenseReadOnlyElement(_) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(not(feature = "trace"))]
+impl Drop for IndexedProperties {
+    #[inline]
+    fn drop(&mut self) {
+        if let Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) = self {
+            let len = vec.len();
+            if len > 0 && !boa_gc::finalizer_safe() {
+                let data = vec.as_mut_ptr();
+                // SAFETY: Setting length to 0 keeps the heap buffer allocated (owned by `vec`
+                // so `ThinVec::drop` frees it without re-dropping elements). During GC sweep,
+                // `Gc::drop` is a no-op, so only non-object heap pointers need dropping.
+                unsafe { vec.set_len(0) };
+                for i in 0..len {
+                    // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
+                    let slot = unsafe { data.add(i) };
+                    // SAFETY: Reading the value's tag bits only.
+                    let value = unsafe { &*slot };
+                    if value.has_pointer() && !value.is_object() {
+                        // SAFETY: Non-object heap pointer is dropped once before buffer free.
+                        unsafe { std::ptr::drop_in_place(slot) };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Finalize for IndexedProperties {}
+
+// SAFETY: `DenseI32` and `DenseF64` hold only primitive numbers and no GC pointers. All other
+// variants trace and finalize every contained `JsValue` / `PropertyDescriptor` / `HoleyElements`.
+unsafe impl Trace for IndexedProperties {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        match self {
+            Self::DenseI32(_) | Self::DenseF64(_) => {}
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                for value in vec {
+                    // SAFETY: Forwarding trace to each element.
+                    unsafe { Trace::trace(value, tracer) };
+                }
+            }
+            _ => {
+                // SAFETY: Forwarding trace to cold non-dense variants.
+                unsafe { self.trace_slow(tracer) };
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        match self {
+            Self::DenseI32(_) | Self::DenseF64(_) => {}
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                for value in vec {
+                    // SAFETY: Forwarding trace_non_roots to each element.
+                    unsafe { Trace::trace_non_roots(value) };
+                }
+            }
+            _ => {
+                // SAFETY: Forwarding trace_non_roots to cold non-dense variants.
+                unsafe { self.trace_non_roots_slow() };
+            }
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        match self {
+            Self::DenseI32(_) | Self::DenseF64(_) => {}
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                for value in vec {
+                    Trace::run_finalizer(value);
+                }
+            }
+            _ => self.run_finalizer_slow(),
+        }
+    }
 }
 
 impl Default for IndexedProperties {
@@ -840,13 +1000,45 @@ impl<'a> IntoIterator for &'a IndexedProperties {
 /// A [`PropertyMap`] contains all the properties of an object.
 ///
 /// The property values are stored in different data structures based on keys.
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug)]
 pub struct PropertyMap {
     /// Properties stored with integers as keys.
     pub(crate) indexed_properties: IndexedProperties,
 
     pub(crate) shape: Shape,
     pub(crate) storage: ObjectStorage,
+}
+
+impl Finalize for PropertyMap {}
+
+// SAFETY: Traces and finalizes `shape`, `storage`, and `indexed_properties`.
+unsafe impl Trace for PropertyMap {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Forwarding trace to all owned GC-containing fields.
+        unsafe {
+            Trace::trace(&self.shape, tracer);
+            Trace::trace(&self.storage, tracer);
+            Trace::trace(&self.indexed_properties, tracer);
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to all owned GC-containing fields.
+        unsafe {
+            Trace::trace_non_roots(&self.shape);
+            Trace::trace_non_roots(&self.storage);
+            Trace::trace_non_roots(&self.indexed_properties);
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.shape);
+        Trace::run_finalizer(&self.storage);
+        Trace::run_finalizer(&self.indexed_properties);
+    }
 }
 
 impl PropertyMap {

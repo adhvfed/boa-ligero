@@ -256,6 +256,7 @@ pub(crate) type Slot = NonNull<u8>;
 /// # Safety
 ///
 /// The slot must be a free slot of a page that the arena owns.
+#[inline]
 pub(crate) unsafe fn next_free(slot: Slot) -> Option<Slot> {
     // SAFETY: A slot is at least as large as a box with a vtable, and the link sits where the
     // vtable is, aligned like it. The caller ensures the slot is free, so the link is written.
@@ -267,6 +268,7 @@ pub(crate) unsafe fn next_free(slot: Slot) -> Option<Slot> {
 /// # Safety
 ///
 /// The slot must belong to a page that the arena owns, and must not hold a live box.
+#[inline]
 pub(crate) unsafe fn set_next_free(slot: Slot, next: Option<Slot>) {
     // SAFETY: See `next_free`. The caller ensures that no live box uses the slot.
     unsafe { slot.add(LINK_OFFSET).cast::<Option<Slot>>().write(next) };
@@ -328,6 +330,7 @@ impl Page {
     }
 
     /// The page that holds a slot.
+    #[inline]
     fn of(slot: Slot) -> NonNull<Self> {
         slot.map_addr(|address| {
             // SAFETY: A page is aligned to PAGE_SIZE and its base is non-null. Rounding the
@@ -388,6 +391,7 @@ impl Chunk {
     }
 
     /// The page with an index.
+    #[inline]
     fn page(chunk: NonNull<Self>, index: usize) -> NonNull<Page> {
         debug_assert!(index < CHUNK_PAGES);
         // SAFETY: The index is within the chunk.
@@ -395,11 +399,13 @@ impl Chunk {
     }
 
     /// The index of a page in its chunk.
+    #[inline]
     fn index_of(page: NonNull<Page>) -> usize {
         (page.addr().get() & (CHUNK_SIZE - 1)) / PAGE_SIZE
     }
 
     /// The chunk that holds a page.
+    #[inline]
     fn of(page: NonNull<Page>) -> NonNull<Self> {
         page.map_addr(|address| {
             // SAFETY: A chunk is aligned to CHUNK_SIZE and its base is non-null. Rounding the
@@ -467,26 +473,27 @@ impl Arena {
         size_of::<GcBox<T>>() <= MAX_BOX_SIZE && align_of::<GcBox<T>>() <= BOX_ALIGNMENT
     }
 
-    const fn class_of<T: Trace + 'static>() -> usize {
+    #[inline]
+    pub(crate) const fn class_of<T: Trace + 'static>() -> usize {
         size_of::<GcBox<T>>().div_ceil(BOX_ALIGNMENT)
     }
 
-    /// Returns an uninitialized slot for a `GcBox<T>`.
+    /// Returns an uninitialized slot for a box of size class `class`.
     #[inline]
-    pub(crate) fn reserve<T: Trace + 'static>(&mut self) -> NonNull<GcBox<T>> {
-        debug_assert!(Self::fits::<T>());
-        let class = Self::class_of::<T>();
+    pub(crate) fn reserve_box_class(&mut self, class: usize) -> Slot {
+        debug_assert!(class > 0 && class < CLASSES);
         let slot = match self.classes[class].free {
             Some(slot) => slot,
             None => self.refill(class, false),
         };
         // SAFETY: The slot is the first of the class's free list (A2).
         self.classes[class].free = unsafe { next_free(slot) };
-        slot.cast()
+        slot
     }
 
     /// The class of the raw slots that hold `bytes`. A free slot holds its link at
     /// `LINK_OFFSET`, so the smallest raw class has room for it.
+    #[inline]
     pub(crate) const fn raw_class(bytes: usize) -> usize {
         let class = bytes.div_ceil(BOX_ALIGNMENT);
         if class < MIN_RAW_CLASS {
@@ -510,24 +517,8 @@ impl Arena {
         slot
     }
 
-    /// Gives back a raw slot. Returns its size in bytes.
-    ///
-    /// # Safety
-    ///
-    /// The slot must come from `reserve_raw` of this arena, and its owner must not use it
-    /// afterwards (A10). It is released once.
-    pub(crate) unsafe fn release_raw(&mut self, slot: Slot) -> usize {
-        // SAFETY: The caller ensures the slot belongs to a page of this arena.
-        let page_ref = unsafe { Page::of(slot).as_ref() };
-        debug_assert!(page_ref.raw.get(), "a box was released as a raw slot");
-        let size = usize::from(page_ref.class.get()) * BOX_ALIGNMENT;
-        self.raw_live -= 1;
-        // SAFETY: The caller ensures that nothing uses the slot.
-        unsafe { self.release_slot(slot) };
-        size
-    }
-
     /// The class tables of boxes or of raw slots.
+    #[inline]
     fn table(&mut self, raw: bool) -> &mut [SizeClass; CLASSES] {
         if raw {
             &mut self.raw_classes
@@ -607,43 +598,34 @@ impl Arena {
         )
     }
 
-    /// Gives back the slot of a box whose value was dropped.
+    /// Splices a batch of `count` slots linked from `head` to `tail` back into `page`.
     ///
     /// # Safety
     ///
-    /// The box must have been reserved from this arena, its value dropped, and no live box can
-    /// refer to it (A4). The collector calls this once for each such box.
-    pub(crate) unsafe fn release(&mut self, node: GcErasedPointer) {
-        let slot = node.cast::<u8>();
-        // SAFETY: The caller ensures the box is in a page of this arena.
-        debug_assert!(!unsafe { Page::of(slot).as_ref() }.raw.get());
-        // SAFETY: The caller ensures that no live box uses the slot.
-        unsafe { self.release_slot(slot) };
-    }
-
-    /// Puts a slot that nothing uses back on the free list of its page.
-    ///
-    /// # Safety
-    ///
-    /// The slot must belong to a page of this arena, and nothing may use it.
-    unsafe fn release_slot(&mut self, slot: Slot) {
-        let page = Page::of(slot);
-        // SAFETY: The rounded pointer is the page of the slot, which the arena owns, and it
-        // keeps the page allocation's provenance.
+    /// Every slot in the list from `head` to `tail` must belong to `page`, which must belong to
+    /// this arena, and nothing may use those slots.
+    unsafe fn release_batch(&mut self, page: NonNull<Page>, head: Slot, tail: Slot, count: u32) {
+        // SAFETY: The arena owns `page`.
         let page_ref = unsafe { page.as_ref() };
-        // SAFETY: The caller ensures that no live box uses the slot.
-        unsafe { set_next_free(slot, page_ref.free.get()) };
-        page_ref.free.set(Some(slot));
-        let released = page_ref.released.get() + 1;
-        page_ref.released.set(released);
+        let released = page_ref.released.get() + count;
 
         match page_ref.state.get() {
             // A3: the class may still hold slots of its current page.
-            PageState::Current => {}
+            PageState::Current => {
+                // SAFETY: The caller ensures no live box uses `tail`.
+                unsafe { set_next_free(tail, page_ref.free.get()) };
+                page_ref.free.set(Some(head));
+                page_ref.released.set(released);
+            }
             PageState::Full => {
                 if released == page_ref.capacity.get() {
+                    // Page emptied in one batch: retire directly without touching `partial`.
                     self.retire(page);
                 } else {
+                    // SAFETY: The caller ensures no live box uses `tail`.
+                    unsafe { set_next_free(tail, page_ref.free.get()) };
+                    page_ref.free.set(Some(head));
+                    page_ref.released.set(released);
                     self.link(page);
                 }
             }
@@ -652,6 +634,11 @@ impl Arena {
                     // A3: the page holds no box.
                     self.unlink(page);
                     self.retire(page);
+                } else {
+                    // SAFETY: The caller ensures no live box uses `tail`.
+                    unsafe { set_next_free(tail, page_ref.free.get()) };
+                    page_ref.free.set(Some(head));
+                    page_ref.released.set(released);
                 }
             }
             PageState::Empty => unreachable!("a box was released into a free page"),
@@ -985,6 +972,97 @@ impl Drop for Arena {
             unsafe { Chunk::free(chunk) };
         }
         debug_assert_eq!(self.chunks, 0, "a chunk still held a box");
+    }
+}
+
+/// Batches consecutive slot releases that land on the same [`Page`], updating the page header
+/// and page state list once per contiguous run instead of once per slot.
+pub(crate) struct ReleaseBatch {
+    page: Option<NonNull<Page>>,
+    head: Option<Slot>,
+    tail: Option<Slot>,
+    count: u32,
+}
+
+impl ReleaseBatch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            page: None,
+            head: None,
+            tail: None,
+            count: 0,
+        }
+    }
+
+    /// Gives back the slot of a box whose value was dropped.
+    ///
+    /// # Safety
+    ///
+    /// The box must have been reserved from `arena`, its value dropped, and no live box can
+    /// refer to it (A4). The collector calls this once for each such box.
+    #[inline]
+    pub(crate) unsafe fn release(&mut self, arena: &mut Arena, node: GcErasedPointer) {
+        let slot = node.cast::<u8>();
+        // SAFETY: The caller ensures the box is in a page of this arena.
+        debug_assert!(!unsafe { Page::of(slot).as_ref() }.raw.get());
+        // SAFETY: The caller ensures that no live box uses the slot.
+        unsafe { self.push_slot(arena, slot) };
+    }
+
+    /// Gives back a raw slot.
+    ///
+    /// # Safety
+    ///
+    /// The slot must come from `reserve_raw` of `arena`, and its owner must not use it
+    /// afterwards (A10). It is released once.
+    #[inline]
+    pub(crate) unsafe fn release_raw(&mut self, arena: &mut Arena, slot: Slot) {
+        // SAFETY: The caller ensures the slot belongs to a page of this arena.
+        debug_assert!(
+            unsafe { Page::of(slot).as_ref() }.raw.get(),
+            "a box was released as a raw slot"
+        );
+        arena.raw_live -= 1;
+        // SAFETY: The caller ensures that nothing uses the slot.
+        unsafe { self.push_slot(arena, slot) };
+    }
+
+    #[inline]
+    unsafe fn push_slot(&mut self, arena: &mut Arena, slot: Slot) {
+        let page = Page::of(slot);
+        if self.page == Some(page) {
+            // SAFETY: The caller ensures that no live box uses the slot.
+            unsafe { set_next_free(slot, self.head) };
+            self.head = Some(slot);
+            self.count += 1;
+        } else {
+            if self.page.is_some() {
+                // SAFETY: Buffered slots belong to `self.page` in `arena`.
+                unsafe { self.flush(arena) };
+            }
+            self.page = Some(page);
+            self.head = Some(slot);
+            self.tail = Some(slot);
+            self.count = 1;
+        }
+    }
+
+    /// Flushes any buffered slots into `arena`.
+    ///
+    /// # Safety
+    ///
+    /// All buffered slots must belong to `arena`.
+    #[inline]
+    pub(crate) unsafe fn flush(&mut self, arena: &mut Arena) {
+        if let (Some(page), Some(head), Some(tail)) =
+            (self.page.take(), self.head.take(), self.tail.take())
+        {
+            let count = self.count;
+            self.count = 0;
+            // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `page`.
+            unsafe { arena.release_batch(page, head, tail, count) };
+        }
     }
 }
 

@@ -46,7 +46,7 @@ mod miri {
             let young = Gc::new(42_u32);
             let weak = WeakGc::new(&young);
             *holder.borrow_mut() = Some(young);
-            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true));
+            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true, false));
 
             assert_eq!(holder.borrow().as_deref(), Some(&42));
             assert!(weak.is_upgradable());
@@ -67,7 +67,7 @@ mod miri {
             let weak = WeakGc::new(&young);
             let ephemeron = Ephemeron::new(&key, young);
 
-            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true));
+            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true, false));
             assert_eq!(weak.upgrade().as_deref(), Some(&42));
             assert!(ephemeron.has_value());
 

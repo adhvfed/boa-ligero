@@ -17,46 +17,57 @@ use std::{
 
 use crate::GcErasedPointer;
 
-/// A queue used to trace [`crate::Gc<T>`] non-recursively.
+/// A stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
-    queue: VecDeque<GcErasedPointer>,
+    stack: Vec<GcErasedPointer>,
 }
 
 impl Tracer {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            queue: VecDeque::default(),
+        Self { stack: Vec::new() }
+    }
+
+    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>) -> Self {
+        stack.clear();
+        Self { stack }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
+        self.stack
+    }
+
+    #[inline]
+    pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
+        // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
+        let node_ref = unsafe { node.as_ref() };
+        if !node_ref.is_marked() {
+            node_ref.header.mark_and_reset_non_root_count();
+            self.stack.push(node);
         }
     }
 
-    pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
-        self.queue.push_back(node);
-    }
-
-    /// Traces through all the queued nodes until the queue is empty.
+    /// Traces through all the queued nodes until the stack is empty.
     ///
     /// # Safety
     ///
-    /// All the pointers inside of the queue must point to valid memory.
+    /// All the pointers inside of the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
-        while let Some(node) = self.queue.pop_front() {
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.is_marked() {
-                continue;
-            }
-            node_ref.header.mark();
-            let trace_fn = node_ref.trace_fn();
+        while let Some(node) = self.stack.pop() {
+            // SAFETY: The caller guarantees all queued pointers are valid.
+            let trace_fn = unsafe { node.as_ref() }.trace_fn();
 
-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
+            // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
             // Additionally, the node pointer is valid per the caller's guarantee.
             unsafe { trace_fn(node, self) }
         }
     }
 
-    pub(crate) fn is_empty(&mut self) -> bool {
-        self.queue.is_empty()
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stack.is_empty()
     }
 }
 
@@ -239,15 +250,74 @@ simple_empty_finalize_trace![atomic::AtomicI64, atomic::AtomicU64];
 #[cfg(target_has_atomic = "ptr")]
 simple_empty_finalize_trace![atomic::AtomicIsize, atomic::AtomicUsize];
 
+macro_rules! iter_trace {
+    () => {
+        #[inline]
+        unsafe fn trace(&self, tracer: &mut $crate::Tracer) {
+            for e in self.iter() {
+                // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+                unsafe {
+                    $crate::Trace::trace(e, tracer);
+                }
+            }
+        }
+        #[inline]
+        unsafe fn trace_non_roots(&self) {
+            for e in self.iter() {
+                // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+                unsafe {
+                    $crate::Trace::trace_non_roots(e);
+                }
+            }
+        }
+        #[inline]
+        fn run_finalizer(&self) {
+            $crate::Finalize::finalize(self);
+            for e in self.iter() {
+                $crate::Trace::run_finalizer(e);
+            }
+        }
+    };
+}
+
+macro_rules! map_iter_trace {
+    () => {
+        #[inline]
+        unsafe fn trace(&self, tracer: &mut $crate::Tracer) {
+            for (k, v) in self {
+                // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+                unsafe {
+                    $crate::Trace::trace(k, tracer);
+                    $crate::Trace::trace(v, tracer);
+                }
+            }
+        }
+        #[inline]
+        unsafe fn trace_non_roots(&self) {
+            for (k, v) in self {
+                // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+                unsafe {
+                    $crate::Trace::trace_non_roots(k);
+                    $crate::Trace::trace_non_roots(v);
+                }
+            }
+        }
+        #[inline]
+        fn run_finalizer(&self) {
+            $crate::Finalize::finalize(self);
+            for (k, v) in self {
+                $crate::Trace::run_finalizer(k);
+                $crate::Trace::run_finalizer(v);
+            }
+        }
+    };
+}
+
 impl<T: Trace, const N: usize> Finalize for [T; N] {}
 // SAFETY:
 // All elements inside the array are correctly marked.
 unsafe impl<T: Trace, const N: usize> Trace for [T; N] {
-    custom_trace!(this, mark, {
-        for v in this {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 macro_rules! fn_finalize_trace_one {
@@ -282,14 +352,31 @@ macro_rules! tuple_finalize_trace {
         // SAFETY:
         // All elements inside the tuple are correctly marked.
         unsafe impl<$($args: $crate::Trace),*> Trace for ($($args,)*) {
-            custom_trace!(this, mark, {
-                #[allow(non_snake_case, unused_unsafe, unused_mut)]
-                let mut avoid_lints = |&($(ref $args,)*): &($($args,)*)| {
-                    // SAFETY: The implementor must ensure a correct implementation.
-                    unsafe { $(mark($args);)* }
-                };
-                avoid_lints(this)
-            });
+            #[inline]
+            #[allow(non_snake_case)]
+            unsafe fn trace(&self, tracer: &mut $crate::Tracer) {
+                let ($(ref $args,)*) = *self;
+                // SAFETY: All elements inside the tuple are correctly marked.
+                unsafe {
+                    $($crate::Trace::trace($args, tracer);)*
+                }
+            }
+            #[inline]
+            #[allow(non_snake_case)]
+            unsafe fn trace_non_roots(&self) {
+                let ($(ref $args,)*) = *self;
+                // SAFETY: All elements inside the tuple are correctly marked.
+                unsafe {
+                    $($crate::Trace::trace_non_roots($args);)*
+                }
+            }
+            #[inline]
+            #[allow(non_snake_case)]
+            fn run_finalizer(&self) {
+                $crate::Finalize::finalize(self);
+                let ($(ref $args,)*) = *self;
+                $($crate::Trace::run_finalizer($args);)*
+            }
         }
     }
 }
@@ -346,34 +433,22 @@ unsafe impl<T: Trace + ?Sized> Trace for Box<T> {
 impl<T: Trace> Finalize for Box<[T]> {}
 // SAFETY: All the inner elements of the `Box` array are correctly marked.
 unsafe impl<T: Trace> Trace for Box<[T]> {
-    custom_trace!(this, mark, {
-        for e in &**this {
-            mark(e);
-        }
-    });
+    iter_trace!();
 }
 
 impl<T: Trace> Finalize for Vec<T> {}
 // SAFETY: All the inner elements of the `Vec` are correctly marked.
 unsafe impl<T: Trace> Trace for Vec<T> {
-    custom_trace!(this, mark, {
-        for e in this {
-            mark(e);
-        }
-    });
+    iter_trace!();
 }
 
 #[cfg(feature = "thin-vec")]
 impl<T: Trace> Finalize for thin_vec::ThinVec<T> {}
 
 #[cfg(feature = "thin-vec")]
-// SAFETY: All the inner elements of the `Vec` are correctly marked.
+// SAFETY: All the inner elements of the `ThinVec` are correctly marked.
 unsafe impl<T: Trace> Trace for thin_vec::ThinVec<T> {
-    custom_trace!(this, mark, {
-        for e in this {
-            mark(e);
-        }
-    });
+    iter_trace!();
 }
 
 #[cfg(feature = "arrayvec")]
@@ -382,63 +457,88 @@ impl<T: Trace, const N: usize> Finalize for arrayvec::ArrayVec<T, N> {}
 #[cfg(feature = "arrayvec")]
 // SAFETY: All the inner elements of the `ArrayVec` are correctly marked.
 unsafe impl<T: Trace, const N: usize> Trace for arrayvec::ArrayVec<T, N> {
-    custom_trace!(this, mark, {
-        for e in this {
-            mark(e);
-        }
-    });
+    iter_trace!();
 }
 
 impl<T: Trace> Finalize for Option<T> {}
 // SAFETY: The inner value of the `Option` is correctly marked.
 unsafe impl<T: Trace> Trace for Option<T> {
-    custom_trace!(this, mark, {
-        if let Some(ref v) = *this {
-            mark(v);
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let Some(ref v) = *self {
+            // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+            unsafe {
+                Trace::trace(v, tracer);
+            }
         }
-    });
+    }
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if let Some(ref v) = *self {
+            // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+            unsafe {
+                Trace::trace_non_roots(v);
+            }
+        }
+    }
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        if let Some(ref v) = *self {
+            Trace::run_finalizer(v);
+        }
+    }
 }
 
 impl<T: Trace, E: Trace> Finalize for Result<T, E> {}
 // SAFETY: Both inner values of the `Result` are correctly marked.
 unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
-    custom_trace!(this, mark, {
-        match *this {
-            Ok(ref v) => mark(v),
-            Err(ref v) => mark(v),
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+        unsafe {
+            match *self {
+                Ok(ref v) => Trace::trace(v, tracer),
+                Err(ref v) => Trace::trace(v, tracer),
+            }
         }
-    });
+    }
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+        unsafe {
+            match *self {
+                Ok(ref v) => Trace::trace_non_roots(v),
+                Err(ref v) => Trace::trace_non_roots(v),
+            }
+        }
+    }
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        match *self {
+            Ok(ref v) => Trace::run_finalizer(v),
+            Err(ref v) => Trace::run_finalizer(v),
+        }
+    }
 }
 
 impl<T: Ord + Trace> Finalize for BinaryHeap<T> {}
 // SAFETY: All the elements of the `BinaryHeap` are correctly marked.
 unsafe impl<T: Ord + Trace> Trace for BinaryHeap<T> {
-    custom_trace!(this, mark, {
-        for v in this {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 impl<K: Trace, V: Trace> Finalize for BTreeMap<K, V> {}
 // SAFETY: All the elements of the `BTreeMap` are correctly marked.
 unsafe impl<K: Trace, V: Trace> Trace for BTreeMap<K, V> {
-    custom_trace!(this, mark, {
-        for (k, v) in this {
-            mark(k);
-            mark(v);
-        }
-    });
+    map_iter_trace!();
 }
 
 impl<T: Trace> Finalize for BTreeSet<T> {}
 // SAFETY: All the elements of the `BTreeSet` are correctly marked.
 unsafe impl<T: Trace> Trace for BTreeSet<T> {
-    custom_trace!(this, mark, {
-        for v in this {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 impl<K: Eq + Hash + Trace, V: Trace, S: BuildHasher> Finalize
@@ -449,44 +549,25 @@ impl<K: Eq + Hash + Trace, V: Trace, S: BuildHasher> Finalize
 unsafe impl<K: Eq + Hash + Trace, V: Trace, S: BuildHasher> Trace
     for hashbrown::hash_map::HashMap<K, V, S>
 {
-    custom_trace!(this, mark, {
-        for (k, v) in this {
-            mark(k);
-            mark(v);
-        }
-    });
+    map_iter_trace!();
 }
 
 impl<K: Eq + Hash + Trace, V: Trace, S: BuildHasher> Finalize for HashMap<K, V, S> {}
 // SAFETY: All the elements of the `HashMap` are correctly marked.
 unsafe impl<K: Eq + Hash + Trace, V: Trace, S: BuildHasher> Trace for HashMap<K, V, S> {
-    custom_trace!(this, mark, {
-        for (k, v) in this {
-            mark(k);
-            mark(v);
-        }
-    });
+    map_iter_trace!();
 }
 
 impl<T: Eq + Hash + Trace, S: BuildHasher> Finalize for HashSet<T, S> {}
 // SAFETY: All the elements of the `HashSet` are correctly marked.
 unsafe impl<T: Eq + Hash + Trace, S: BuildHasher> Trace for HashSet<T, S> {
-    custom_trace!(this, mark, {
-        for v in this {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 impl<T: Eq + Hash + Trace> Finalize for LinkedList<T> {}
 // SAFETY: All the elements of the `LinkedList` are correctly marked.
 unsafe impl<T: Eq + Hash + Trace> Trace for LinkedList<T> {
-    custom_trace!(this, mark, {
-        #[allow(clippy::explicit_iter_loop)]
-        for v in this.iter() {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 impl<T> Finalize for PhantomData<T> {}
@@ -498,11 +579,7 @@ unsafe impl<T> Trace for PhantomData<T> {
 impl<T: Trace> Finalize for VecDeque<T> {}
 // SAFETY: All the elements of the `VecDeque` are correctly marked.
 unsafe impl<T: Trace> Trace for VecDeque<T> {
-    custom_trace!(this, mark, {
-        for v in this {
-            mark(v);
-        }
-    });
+    iter_trace!();
 }
 
 impl<T: ToOwned + Trace + ?Sized> Finalize for Cow<'static, T> {}
@@ -512,32 +589,92 @@ unsafe impl<T: ToOwned + Trace + ?Sized> Trace for Cow<'static, T>
 where
     T::Owned: Trace,
 {
-    custom_trace!(this, mark, {
-        if let Cow::Owned(v) = this {
-            mark(v);
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let Cow::Owned(v) = self {
+            // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+            unsafe {
+                Trace::trace(v, tracer);
+            }
         }
-    });
+    }
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if let Cow::Owned(v) = self {
+            // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+            unsafe {
+                Trace::trace_non_roots(v);
+            }
+        }
+    }
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        if let Cow::Owned(v) = self {
+            Trace::run_finalizer(v);
+        }
+    }
 }
 
 impl<T: Trace + Default> Finalize for Cell<T> {}
 // SAFETY: Taking and setting is done in a single action, and recursive traces should find a default
 // value instead of the original `T`, making this safe.
 unsafe impl<T: Trace + Default> Trace for Cell<T> {
-    custom_trace!(this, mark, {
-        let v = this.take();
-        mark(&v);
-        this.set(v);
-    });
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        let v = self.take();
+        // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+        unsafe {
+            Trace::trace(&v, tracer);
+        }
+        self.set(v);
+    }
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        let v = self.take();
+        // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+        unsafe {
+            Trace::trace_non_roots(&v);
+        }
+        self.set(v);
+    }
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        let v = self.take();
+        Trace::run_finalizer(&v);
+        self.set(v);
+    }
 }
 
 impl<T: Trace> Finalize for OnceCell<T> {}
 // SAFETY: We only trace the inner cell if the cell has a value.
 unsafe impl<T: Trace> Trace for OnceCell<T> {
-    custom_trace!(this, mark, {
-        if let Some(v) = this.get() {
-            mark(v);
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let Some(v) = self.get() {
+            // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+            unsafe {
+                Trace::trace(v, tracer);
+            }
         }
-    });
+    }
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if let Some(v) = self.get() {
+            // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+            unsafe {
+                Trace::trace_non_roots(v);
+            }
+        }
+    }
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        if let Some(v) = self.get() {
+            Trace::run_finalizer(v);
+        }
+    }
 }
 
 #[cfg(feature = "icu")]
@@ -574,16 +711,38 @@ mod boa_string_trace {
 }
 #[cfg(feature = "either")]
 mod either_trace {
-    use crate::{Finalize, Trace};
+    use crate::{Finalize, Trace, Tracer};
 
     impl<L: Trace, R: Trace> Finalize for either::Either<L, R> {}
 
     unsafe impl<L: Trace, R: Trace> Trace for either::Either<L, R> {
-        custom_trace!(this, mark, {
-            match this {
-                either::Either::Left(l) => mark(l),
-                either::Either::Right(r) => mark(r),
+        #[inline]
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            // SAFETY: The implementor must ensure that `trace` is correctly implemented.
+            unsafe {
+                match self {
+                    either::Either::Left(l) => Trace::trace(l, tracer),
+                    either::Either::Right(r) => Trace::trace(r, tracer),
+                }
             }
-        });
+        }
+        #[inline]
+        unsafe fn trace_non_roots(&self) {
+            // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
+            unsafe {
+                match self {
+                    either::Either::Left(l) => Trace::trace_non_roots(l),
+                    either::Either::Right(r) => Trace::trace_non_roots(r),
+                }
+            }
+        }
+        #[inline]
+        fn run_finalizer(&self) {
+            Finalize::finalize(self);
+            match self {
+                either::Either::Left(l) => Trace::run_finalizer(l),
+                either::Either::Right(r) => Trace::run_finalizer(r),
+            }
+        }
     }
 }

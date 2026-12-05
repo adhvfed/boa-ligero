@@ -95,7 +95,7 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
     /// This doesn't mark the inner value of the ephemeron. [`ErasedEphemeronBox::trace`]
     /// does this, and it's called by the garbage collector on demand.
     pub(crate) unsafe fn mark(&self) {
-        self.header.mark();
+        self.header.mark_and_reset_non_root_count();
     }
 
     /// Sets the inner data of the `EphemeronBox` to the specified key and value.

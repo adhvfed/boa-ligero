@@ -1,6 +1,8 @@
 use crate::Trace;
 
-use super::{DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, vtable_of};
+use super::{
+    DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of, vtable_of,
+};
 
 /// A garbage collected allocation.
 #[derive(Debug)]
@@ -16,6 +18,7 @@ impl<T: Trace> GcBox<T> {
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
 
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
+    #[inline]
     pub(crate) fn new(value: T) -> Self {
         let vtable = vtable_of::<T>();
         Self {
@@ -24,15 +27,33 @@ impl<T: Trace> GcBox<T> {
             value,
         }
     }
+
+    /// Initializes an uninitialized arena slot with an arena-backed `GcBox<T>` in place.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_in_arena(slot: std::ptr::NonNull<Self>, value: T) {
+        let raw = slot.as_ptr();
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of::<T>());
+            std::ptr::addr_of_mut!((*raw).value).write(value);
+        }
+    }
 }
 
 impl<T: Trace + ?Sized> GcBox<T> {
     /// Returns a reference to the `GcBox`'s value.
+    #[inline]
     pub(crate) const fn value(&self) -> &T {
         &self.value
     }
 
     /// Returns `true` if the header is marked.
+    #[inline]
     pub(crate) fn is_marked(&self) -> bool {
         self.header.is_marked()
     }
@@ -52,36 +73,38 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.header.inc_non_root_count();
     }
 
-    pub(crate) fn reset_non_root_count(&self) {
-        self.header.reset_non_root_count();
-    }
-
     /// Check if the gc object is rooted.
     ///
     /// # Note
     ///
     /// This only gives valid result if the we have run through the
     /// tracing non roots phase.
+    #[inline]
     pub(crate) fn is_rooted(&self) -> bool {
         self.header.is_rooted()
     }
 
+    #[inline]
     pub(crate) fn trace_fn(&self) -> TraceFn {
         self.vtable.trace_fn()
     }
 
+    #[inline]
     pub(crate) fn trace_non_roots_fn(&self) -> TraceNonRootsFn {
         self.vtable.trace_non_roots_fn()
     }
 
+    #[inline]
     pub(crate) fn run_finalizer_fn(&self) -> RunFinalizerFn {
         self.vtable.run_finalizer_fn()
     }
 
+    #[inline]
     pub(crate) fn drop_fn(&self) -> DropFn {
         self.vtable.drop_fn()
     }
 
+    #[inline]
     pub(crate) fn size(&self) -> usize {
         self.vtable.size()
     }

@@ -7,18 +7,22 @@
 use std::{cell::Cell, ptr::NonNull};
 
 use crate::{
-    BOA_GC,
-    arena::{self, Arena, CLASSES, Slot},
+    arena::{self, Arena, CLASSES, ReleaseBatch, Slot},
+    with_gc,
 };
 
 /// The largest size that [`allocate`] serves, in bytes.
 pub const MAX_BYTES: usize = arena::MAX_RAW_SIZE;
 
 /// The slots that a cache miss takes from the arena at once.
-const BATCH: usize = 16;
+const BATCH: usize = 64;
 
-/// The bytes of free slots of each class that the cache keeps after a collection.
-const KEEP_BYTES: usize = 8 * 1024;
+/// The bytes of free slots of each class that the cache keeps after a forced collection.
+const KEEP_BYTES_FORCE: usize = 8 * 1024;
+
+/// The bytes of free slots of each class that the cache keeps after an automatic collection,
+/// avoiding trim/refill churn for short-lived `ObjectStorage` blocks between nurseries.
+const KEEP_BYTES_AUTO: usize = 16 * 1024 * 1024;
 
 /// Free raw slots of this thread, by class (A10). They are reserved in the arena, so the arena
 /// is not needed to hand them out or to take them back, which also works while the collector
@@ -46,8 +50,85 @@ thread_local! {
     };
 }
 
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+mod fast_cache {
+    use super::Cache;
+    use std::{
+        cell::OnceCell,
+        sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    };
+
+    // 0 = unclaimed, 1 = transitioning, even non-zero = owning thread's `apple_thread_token()`.
+    static OWNER: AtomicUsize = AtomicUsize::new(0);
+    static PTR: AtomicPtr<Cache> = AtomicPtr::new(std::ptr::null_mut());
+
+    struct Guard {
+        token: usize,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if OWNER.load(Ordering::Relaxed) == self.token {
+                PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
+                OWNER.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    thread_local! {
+        static UNREGISTER: OnceCell<Guard> = const { OnceCell::new() };
+    }
+
+    #[inline]
+    pub(super) fn with_cache<R>(f: impl FnOnce(&Cache) -> R) -> R {
+        let token = crate::apple_thread_token();
+        if OWNER.load(Ordering::Relaxed) == token {
+            let ptr = PTR.load(Ordering::Relaxed);
+            // SAFETY: `OWNER == token` guarantees this is the owning thread and its `UNREGISTER`
+            // guard has not been dropped yet, so `CACHE` is alive at `ptr`.
+            return f(unsafe { &*ptr });
+        }
+        with_cache_slow(token, f)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_cache_slow<R>(token: usize, f: impl FnOnce(&Cache) -> R) -> R {
+        super::CACHE.with(|cache| {
+            if OWNER.load(Ordering::Relaxed) == 0 {
+                // Only claim if `UNREGISTER` is still accessible (not torn down during thread exit).
+                let _ = UNREGISTER.try_with(|cell| {
+                    if cell.get().is_none()
+                        && OWNER
+                            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        PTR.store(std::ptr::from_ref(cache).cast_mut(), Ordering::Relaxed);
+                        cell.get_or_init(|| Guard { token });
+                        OWNER.store(token, Ordering::Release);
+                    }
+                });
+            }
+            f(cache)
+        })
+    }
+}
+
+#[inline]
+fn with_cache<R>(f: impl FnOnce(&Cache) -> R) -> R {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        fast_cache::with_cache(f)
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    {
+        CACHE.with(f)
+    }
+}
+
 /// The size of the slot that [`allocate`] returns for `bytes`. The owner may use all of it.
 #[must_use]
+#[inline]
 pub const fn slot_size(bytes: usize) -> usize {
     Arena::raw_class(bytes) * arena::BOX_ALIGNMENT
 }
@@ -67,7 +148,7 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
         "a raw slot holds 1 to {MAX_BYTES} bytes"
     );
     let class = Arena::raw_class(bytes);
-    CACHE.with(|cache| {
+    with_cache(|cache| {
         cache
             .in_use
             .set(cache.in_use.get() + class * arena::BOX_ALIGNMENT);
@@ -90,15 +171,20 @@ fn refill(cache: &Cache, class: usize) -> Slot {
         !cache.gone.get(),
         "raw memory was requested after the collector of this thread was dropped"
     );
-    BOA_GC.with(|gc| {
+    with_gc(|gc| {
         let mut gc = gc
             .try_borrow_mut()
             .expect("raw memory was requested while the collector runs");
         let slot = gc.arena.reserve_raw(class);
+        let mut head = cache.lists[class].get();
         for _ in 1..BATCH {
             let spare = gc.arena.reserve_raw(class);
-            push(cache, class, spare);
+            // SAFETY: Nothing else uses the slot, and a raw slot has room for the link.
+            unsafe { arena::set_next_free(spare, head) };
+            head = Some(spare);
         }
+        cache.lists[class].set(head);
+        cache.counts[class].set(cache.counts[class].get() + (BATCH - 1));
         slot
     })
 }
@@ -112,7 +198,7 @@ fn refill(cache: &Cache, class: usize) -> Slot {
 #[inline]
 pub unsafe fn deallocate(slot: NonNull<u8>, bytes: usize) {
     let class = Arena::raw_class(bytes);
-    CACHE.with(|cache| {
+    with_cache(|cache| {
         cache
             .in_use
             .set(cache.in_use.get() - class * arena::BOX_ALIGNMENT);
@@ -121,6 +207,7 @@ pub unsafe fn deallocate(slot: NonNull<u8>, bytes: usize) {
     });
 }
 
+#[inline]
 fn push(cache: &Cache, class: usize, slot: Slot) {
     // SAFETY: Nothing else uses the slot, and a raw slot has room for the link
     // (`Arena::raw_class`).
@@ -132,33 +219,49 @@ fn push(cache: &Cache, class: usize, slot: Slot) {
 /// Releases the cached slots beyond `keep` bytes of each class into the arena (A10). The collector
 /// calls it after each sweep with the arena it holds.
 pub(crate) fn trim(arena: &mut Arena, keep: usize) {
-    CACHE.with(|cache| {
+    with_cache(|cache| {
+        let mut batch = ReleaseBatch::new();
         for class in 1..CLASSES {
-            while cache.counts[class].get() * class * arena::BOX_ALIGNMENT > keep {
-                let slot = cache.lists[class]
-                    .get()
-                    .expect("the count matches the list");
-                // SAFETY: A slot in the cache is free and holds its link.
-                cache.lists[class].set(unsafe { arena::next_free(slot) });
-                cache.counts[class].set(cache.counts[class].get() - 1);
-                // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
-                unsafe { arena.release_raw(slot) };
+            let max_keep = keep / (class * arena::BOX_ALIGNMENT);
+            let mut count = cache.counts[class].get();
+            if count <= max_keep {
+                continue;
             }
+            let mut head = cache.lists[class].get();
+            while count > max_keep {
+                let slot = head.expect("the count matches the list");
+                // SAFETY: A slot in the cache is free and holds its link.
+                head = unsafe { arena::next_free(slot) };
+                count -= 1;
+                // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
+                unsafe { batch.release_raw(arena, slot) };
+            }
+            cache.lists[class].set(head);
+            cache.counts[class].set(count);
         }
+        // SAFETY: All buffered slots belong to `arena`.
+        unsafe { batch.flush(arena) };
     });
 }
 
 /// Trims the cache to what it keeps between collections.
-pub(crate) fn trim_after_collection(arena: &mut Arena) {
-    trim(arena, KEEP_BYTES);
+pub(crate) fn trim_after_collection(arena: &mut Arena, tight: bool) {
+    trim(
+        arena,
+        if tight {
+            KEEP_BYTES_FORCE
+        } else {
+            KEEP_BYTES_AUTO
+        },
+    );
 }
 
 /// The bytes of the slots that owners hold.
 pub(crate) fn bytes_in_use() -> usize {
-    CACHE.with(|cache| cache.in_use.get())
+    with_cache(|cache| cache.in_use.get())
 }
 
 /// Marks the heap of the thread as gone (A10): a cache miss then panics.
 pub(crate) fn heap_is_gone() {
-    CACHE.with(|cache| cache.gone.set(true));
+    with_cache(|cache| cache.gone.set(true));
 }
