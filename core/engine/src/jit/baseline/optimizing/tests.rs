@@ -1663,7 +1663,8 @@ fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
     "#;
     let stats = differential(SOURCE, "1100|159768|420|31");
     assert!(stats.direct >= 10_000, "{stats:?}");
-    assert!(stats.exits <= 4, "{stats:?}");
+    // `makeTree` now compiles natively too and adds one cold call-site observation exit.
+    assert!(stats.exits <= 5, "{stats:?}");
 }
 
 #[test]
@@ -2134,6 +2135,87 @@ fn float_remainder_preserves_js_semantics_without_retiring() {
     assert!(stats.compiled >= 2, "{stats:?}");
     assert!(stats.entries >= 100, "{stats:?}");
     // Only the final non-number `'5' % 2` call should exit.
+    assert!(stats.exits <= 2, "{stats:?}");
+}
+
+#[test]
+fn object_and_array_literals_and_string_concat_run_natively_including_recursion() {
+    const SOURCE: &str = r#"
+        function generatePayloadTree(depth, tag) {
+            if (depth == 0) {
+                return {
+                    array: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    string: 'String for key ' + tag + ' in leaf node',
+                };
+            }
+            return {
+                left: generatePayloadTree(depth - 1, tag),
+                right: generatePayloadTree(depth - 1, tag),
+            };
+        }
+
+        function countLeaves(node, depth) {
+            if (depth === 0) return node.array.length;
+            return countLeaves(node.left, depth - 1) + countLeaves(node.right, depth - 1);
+        }
+
+        function makeObjWithDup(x, y) {
+            return { a: x, b: y, a: x + y };
+        }
+
+        function concatMixed(a, b) {
+            return a + b;
+        }
+
+        // Warm up recursive object/array literal construction + string concat.
+        let total = 0;
+        let sample = '';
+        for (let i = 0; i < 20; ++i) {
+            const tree = generatePayloadTree(3, String(i));
+            total += countLeaves(tree, 3);
+            if (i === 19) sample = tree.left.right.left.string;
+        }
+
+        // Depth 6 allocates >256 roots across 64 leaves, exercising root reclamation.
+        const deep = generatePayloadTree(6, 'deep');
+        const deepCount = countLeaves(deep, 6);
+
+        // DefineOwnPropertyByName must NOT invoke a setter installed on Object.prototype.
+        let protoSetterCalls = 0;
+        Object.defineProperty(Object.prototype, 'protoTrapProp', {
+            configurable: true,
+            set() { protoSetterCalls++; },
+            get() { return -1; },
+        });
+        function makeTrapObj(v) {
+            return { protoTrapProp: v };
+        }
+        let trapSum = 0;
+        for (let i = 0; i < 30; ++i) {
+            trapSum += makeTrapObj(i).protoTrapProp;
+        }
+        delete Object.prototype.protoTrapProp;
+
+        // Duplicate literal keys and string+int32 / int32+string / object coercion.
+        let dupSum = 0;
+        let concatOut = '';
+        for (let i = 0; i < 30; ++i) {
+            const o = makeObjWithDup(i, 10);
+            dupSum += o.a + o.b;
+            concatOut = concatMixed(concatMixed('k', i), concatMixed(i, 'v'));
+        }
+        const coerced = concatMixed('obj:', { toString() { return 'ok'; } });
+
+        [total, sample, deepCount, protoSetterCalls, trapSum, dupSum, concatOut, coerced].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "1600|String for key 19 in leaf node|640|0|435|1035|k2929v|obj:ok",
+    );
+    assert!(stats.compiled >= 4, "{stats:?}");
+    assert!(stats.entries >= 80, "{stats:?}");
+    assert!(stats.direct >= 700, "{stats:?}");
+    // Only the final object-coercion `concatMixed('obj:', { toString() ... })` should exit.
     assert!(stats.exits <= 2, "{stats:?}");
 }
 

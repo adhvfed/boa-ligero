@@ -12,8 +12,11 @@ use boa_gc::{Gc, with_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    JsSymbol, JsValue,
-    builtins::function::{BoundFunction, OrdinaryFunction, ThisMode},
+    JsString, JsSymbol, JsValue,
+    builtins::{
+        Array, OrdinaryObject,
+        function::{BoundFunction, OrdinaryFunction, ThisMode},
+    },
     environments::{DeclarativeEnvironment, Environment},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
@@ -28,7 +31,8 @@ use crate::{
 
 use super::super::primitive::Primitive;
 use super::{
-    Activation, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, NativeTarget, Tier, Value,
+    Activation, Feedback, Function, Key, MAX_ARGUMENTS, MAX_FRAMES, MAX_ROOTS, NativeTarget, Tier,
+    Value,
 };
 
 mod emit;
@@ -92,6 +96,10 @@ enum Step {
     Load(RegisterOperand, RegisterOperand, usize),
     Length(RegisterOperand, RegisterOperand, usize),
     Store(RegisterOperand, RegisterOperand, usize),
+    EmptyObject(RegisterOperand),
+    DefineOwnProperty(RegisterOperand, RegisterOperand, usize),
+    NewArray(RegisterOperand),
+    PushArray(RegisterOperand, RegisterOperand),
     LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     Global(RegisterOperand, usize, Option<usize>),
@@ -178,6 +186,14 @@ impl Step {
             } if u32::from(object) == u32::from(receiver) => {
                 Self::Store(object, value, ic_index.into())
             }
+            I::StoreEmptyObject { dst } => Self::EmptyObject(dst),
+            I::DefineOwnPropertyByName {
+                object,
+                value,
+                ic_index,
+            } => Self::DefineOwnProperty(object, value, ic_index.into()),
+            I::StoreNewArray { dst } => Self::NewArray(dst),
+            I::PushValueToArray { value, array } => Self::PushArray(value, array),
             I::GetPropertyByValue {
                 dst, object, key, ..
             }
@@ -301,6 +317,8 @@ impl Step {
             | Self::Argument(dst, _)
             | Self::FromAccumulator(dst)
             | Self::Pop(Some(dst))
+            | Self::EmptyObject(dst)
+            | Self::NewArray(dst)
             | Self::Global(dst, ..)
             | Self::CaptureGlobalLocator(Some(dst), ..)
             | Self::Captured(dst, _)
@@ -331,6 +349,8 @@ impl Step {
                 (bit(lhs) | bit(rhs), bit(dst))
             }
             Self::Store(object, src, _)
+            | Self::DefineOwnProperty(object, src, _)
+            | Self::PushArray(src, object)
             | Self::Primitive(Primitive::IntegerBranch(object, src, _)) => {
                 (bit(object) | bit(src), 0)
             }
@@ -543,12 +563,14 @@ impl Plan {
                 | Step::PopBinding
                 | Step::StoreIndexed(..)
                 | Step::Interpret => return false,
-                Step::Store(target, _, _) => {
+                Step::Store(target, _, _)
+                | Step::DefineOwnProperty(target, _, _)
+                | Step::PushArray(_, target) => {
                     if mask & (1_u32 << u32::from(target)) == 0 {
                         return false;
                     }
                 }
-                Step::This(dst) => {
+                Step::This(dst) | Step::EmptyObject(dst) | Step::NewArray(dst) => {
                     mask |= 1_u32 << u32::from(dst);
                 }
                 Step::Primitive(Primitive::Move(dst, src)) => {
@@ -1202,6 +1224,207 @@ extern "C" fn write(
 
 extern "C" fn float_rem(lhs: f64, rhs: f64) -> f64 {
     (lhs % rhs).copysign(lhs)
+}
+
+extern "C" fn new_empty_object(
+    activation: *mut Activation,
+    function: *const Function,
+) -> *const JsValue {
+    // SAFETY: activation and function metadata stay live for the native call.
+    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+        return ptr::null();
+    }
+    let object = with_roots(unsafe { &(*activation).objects }, || {
+        unsafe { &*function }
+            .realm
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .create(OrdinaryObject, Vec::default())
+    });
+    unsafe { (&*activation).roots.push(JsValue::from(object)) }
+}
+
+extern "C" fn define_own_property(
+    activation: *mut Activation,
+    function: *const Function,
+    index: usize,
+    receiver: *const JsValue,
+    bits: u64,
+    owner: *const JsValue,
+) -> u8 {
+    // SAFETY: owners stay live for the activation. The fast path runs no JS
+    // and allocates no GC objects.
+    let (object_ref, value) = unsafe {
+        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+            return 0;
+        };
+        if !object.uses_ordinary_named_writes() {
+            return 0;
+        }
+        let primitive;
+        let value_ref = if let Some(owner) = owner.as_ref() {
+            owner
+        } else {
+            primitive = JsValue::from_jit_primitive(bits);
+            &primitive
+        };
+        let defined = {
+            let Ok(mut borrowed) = object.try_borrow_mut() else {
+                return 0;
+            };
+            (&*function).code().ic[index].define_data(&mut borrowed, value_ref)
+        };
+        if defined {
+            return 1;
+        }
+        (object, value_ref.clone())
+    };
+
+    let ic = unsafe { &(&*function).code().ic[index] };
+    let key: PropertyKey = ic.name.clone().into();
+    if matches!(key, PropertyKey::Index(_)) {
+        return 0;
+    }
+
+    // Slow path: ordinary own data property definition (never consults
+    // prototypes or invokes setters). Root borrowed objects and avoid holding
+    // a mutable GcRefCell borrow across any GC allocation.
+    with_roots(unsafe { &(*activation).objects }, || {
+        let Ok(obj_ref) = object_ref.try_borrow() else {
+            return 0;
+        };
+        let default_attributes =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+        if let Some(slot) = obj_ref.shape().lookup(&key) {
+            if slot.attributes != default_attributes {
+                return 0;
+            }
+            let slot_index = slot.index as usize;
+            if slot_index >= obj_ref.properties().storage.len() {
+                return 0;
+            }
+            drop(obj_ref);
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            obj_mut.properties_mut().storage[slot_index].overwrite(value);
+            return 1;
+        }
+
+        if !obj_ref.extensible {
+            return 0;
+        }
+
+        let before = obj_ref.shape().clone();
+        drop(obj_ref);
+
+        if before.is_shared() {
+            let mut after = before.clone();
+            after.insert_property_transition(TransitionKey {
+                property_key: key.clone(),
+                attributes: default_attributes,
+            });
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            let properties = obj_mut.properties_mut();
+            properties.shape = after;
+            properties.storage.push(value);
+            drop(obj_mut);
+            if let Ok(obj_ref) = object_ref.try_borrow() {
+                ic.cache_definition(&key, &before, &obj_ref);
+            }
+            1
+        } else {
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            u8::from(obj_mut.properties_mut().try_insert_default_named(&key, &value))
+        }
+    })
+}
+
+extern "C" fn new_array(activation: *mut Activation, function: *const Function) -> *const JsValue {
+    // SAFETY: activation and function metadata stay live for the native call.
+    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+        return ptr::null();
+    }
+    let array = with_roots(unsafe { &(*activation).objects }, || {
+        unsafe { &*function }
+            .realm
+            .intrinsics()
+            .templates()
+            .array()
+            .create(Array, [JsValue::new(0)])
+    });
+    unsafe { (&*activation).roots.push(JsValue::from(array)) }
+}
+
+extern "C" fn push_array(array: *const JsValue, bits: u64, owner: *const JsValue) -> u8 {
+    // SAFETY: source and array owners stay live for the native call.
+    let Some(object) = (unsafe { array.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return 0;
+    };
+    if !object.is_array() {
+        return 0;
+    }
+    let Ok(mut object) = object.try_borrow_mut() else {
+        return 0;
+    };
+    let Some(len) = object.properties().storage.first().and_then(JsValue::as_i32) else {
+        return 0;
+    };
+    let Some(next_len) = (len >= 0).then(|| len.checked_add(1)).flatten() else {
+        return 0;
+    };
+    let primitive;
+    let value = if let Some(owner) = unsafe { owner.as_ref() } {
+        owner
+    } else {
+        primitive = unsafe { JsValue::from_jit_primitive(bits) };
+        &primitive
+    };
+    if object.properties_mut().indexed_properties.push_dense(value) {
+        object.properties_mut().storage[0] = JsValue::new(next_len);
+        return 1;
+    }
+    0
+}
+
+extern "C" fn concat_strings(
+    activation: *mut Activation,
+    lhs_bits: u64,
+    lhs_owner: *const JsValue,
+    rhs_bits: u64,
+    rhs_owner: *const JsValue,
+) -> *const JsValue {
+    // SAFETY: non-null owners stay live for the activation; null owners hold
+    // valid non-owning primitives.
+    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+        return ptr::null();
+    }
+    let result = unsafe {
+        if let Some(left) = lhs_owner.as_ref().and_then(JsValue::as_string) {
+            if let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string) {
+                JsString::concat(left.as_str(), right.as_str())
+            } else if rhs_owner.is_null()
+                && let Some(right) = JsValue::from_jit_primitive(rhs_bits).as_i32()
+            {
+                left.concat_number(right)
+            } else {
+                return ptr::null();
+            }
+        } else if lhs_owner.is_null()
+            && let Some(left) = JsValue::from_jit_primitive(lhs_bits).as_i32()
+            && let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string)
+        {
+            right.concat_after_number(left)
+        } else {
+            return ptr::null();
+        }
+    };
+    unsafe { (&*activation).roots.push(JsValue::from(result)) }
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {

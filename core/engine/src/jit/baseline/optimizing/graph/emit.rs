@@ -34,9 +34,10 @@ use super::{
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
-    Step, binding_env_poison_flag, captured_slot, equal, float_rem, global, instance_of, length,
-    read, read_indexed, truthy, type_of, write, write_global, write_global_declarative,
-    write_indexed, write_slot,
+    Step, binding_env_poison_flag, captured_slot, concat_strings, define_own_property, equal,
+    float_rem, global, instance_of, length, new_array, new_empty_object, push_array, read,
+    read_indexed, truthy, type_of, write, write_global, write_global_declarative, write_indexed,
+    write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -726,6 +727,57 @@ impl Emitter<'_, '_> {
                 let target = reg(target).get(self.builder);
                 let src = reg(src).get(self.builder);
                 self.store(frame.function, index, target, src, miss);
+            }
+            S::EmptyObject(dst) => {
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let owner = self.helper(
+                    self.signatures.clone,
+                    new_empty_object as *const () as usize,
+                    &[self.activation, function],
+                );
+                self.require_nonzero(owner, miss);
+                let value = self.root_value(owner);
+                reg(dst).set(self.builder, value);
+            }
+            S::DefineOwnProperty(target, src, index) => {
+                let target = reg(target).get(self.builder);
+                let src = reg(src).get(self.builder);
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let index = self.word(index);
+                let defined = self.helper(
+                    self.signatures.write,
+                    define_own_property as *const () as usize,
+                    &[
+                        self.activation,
+                        function,
+                        index,
+                        target.owner,
+                        src.bits,
+                        src.owner,
+                    ],
+                );
+                self.require_nonzero(defined, miss);
+            }
+            S::NewArray(dst) => {
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let owner = self.helper(
+                    self.signatures.clone,
+                    new_array as *const () as usize,
+                    &[self.activation, function],
+                );
+                self.require_nonzero(owner, miss);
+                let value = self.root_value(owner);
+                reg(dst).set(self.builder, value);
+            }
+            S::PushArray(src, array) => {
+                let array = reg(array).get(self.builder);
+                let src = reg(src).get(self.builder);
+                let pushed = self.helper(
+                    self.signatures.instance_of,
+                    push_array as *const () as usize,
+                    &[array.owner, src.bits, src.owner],
+                );
+                self.require_nonzero(pushed, miss);
             }
             S::LoadIndexed(dst, object, index) => {
                 let object = reg(object).get(self.builder);
@@ -2759,6 +2811,7 @@ impl Emitter<'_, '_> {
                         let result = self.compare_numbers(lhs, rhs, condition, false, miss);
                         self.boolean(result)
                     }
+                    Binary::Add => self.add(lhs, rhs, miss),
                     _ => self.arithmetic(operation, lhs, rhs, miss),
                 };
                 (dst, result)
@@ -2823,6 +2876,50 @@ impl Emitter<'_, '_> {
         self.integer_value(result)
     }
 
+    fn add(&mut self, lhs: Pair, rhs: Pair, miss: Block) -> Pair {
+        let float = self.builder.create_block();
+        let string = self.builder.create_block();
+        self.builder.set_cold_block(string);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+        let zero = self.word(0);
+
+        let left = self.integer(lhs, float);
+        let right = self.integer(rhs, float);
+        let (result, needs_float) =
+            checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+        self.check(needs_float, float);
+        let bits = self.integer_value(result).bits;
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), zero.into()]);
+
+        self.builder.switch_to_block(float);
+        let left = self.number(lhs, string);
+        let right = self.number(rhs, string);
+        let result = self.builder.ins().fadd(left, right);
+        let bits = self.float_bits(result);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), zero.into()]);
+
+        self.builder.switch_to_block(string);
+        let owner = self.helper(
+            self.signatures.global,
+            concat_strings as *const () as usize,
+            &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
+        );
+        self.require_nonzero(owner, miss);
+        let value = self.root_value(owner);
+        self.builder
+            .ins()
+            .jump(joined, &[value.bits.into(), value.owner.into()]);
+
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
     fn arithmetic(&mut self, operation: Binary, lhs: Pair, rhs: Pair, miss: Block) -> Pair {
         let float = self.builder.create_block();
         let joined = self.builder.create_block();
@@ -2865,7 +2962,6 @@ impl Emitter<'_, '_> {
         let left = self.number(lhs, miss);
         let right = self.number(rhs, miss);
         let result = match operation {
-            Binary::Add => self.builder.ins().fadd(left, right),
             Binary::Sub => self.builder.ins().fsub(left, right),
             Binary::Mul => self.builder.ins().fmul(left, right),
             Binary::Div => self.builder.ins().fdiv(left, right),
