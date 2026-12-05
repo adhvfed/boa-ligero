@@ -64,8 +64,98 @@ enum BacktrackInsn<Position: PositionType> {
 }
 
 #[derive(Debug)]
+struct BacktrackStack<Position: PositionType> {
+    inline: [Option<BacktrackInsn<Position>>; 2],
+    inline_len: u8,
+    overflow: Vec<BacktrackInsn<Position>>,
+}
+
+impl<Position: PositionType> BacktrackStack<Position> {
+    const fn new() -> Self {
+        Self {
+            inline: [None, None],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline(always)]
+    fn push(
+        &mut self,
+        bt: BacktrackInsn<Position>,
+        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Position>>>,
+    ) {
+        match self.inline_len {
+            0 => {
+                self.inline[0] = Some(bt);
+                self.inline_len = 1;
+            }
+            1 => {
+                self.inline[1] = Some(bt);
+                self.inline_len = 2;
+            }
+            _ => self.push_overflow(bt, take_bts),
+        }
+    }
+
+    fn push_overflow(
+        &mut self,
+        bt: BacktrackInsn<Position>,
+        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Position>>>,
+    ) {
+        if self.overflow.capacity() == 0
+            && let Some(take_bts) = take_bts.take()
+        {
+            self.overflow = take_bts();
+        }
+        self.overflow.push(bt);
+    }
+
+    #[inline(always)]
+    fn last_mut(&mut self) -> Option<&mut BacktrackInsn<Position>> {
+        if !self.overflow.is_empty() {
+            return self.overflow.last_mut();
+        }
+        match self.inline_len {
+            0 => None,
+            1 => self.inline[0].as_mut(),
+            _ => self.inline[1].as_mut(),
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else {
+            debug_assert!(self.inline_len > 0);
+            self.inline_len -= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+}
+
+impl<Position: PositionType> Default for BacktrackStack<Position> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
 struct MatchScratch<Position: PositionType> {
-    bts: Vec<BacktrackInsn<Position>>,
+    bts: BacktrackStack<Position>,
     loops: Vec<LoopData<Position>>,
     groups: Vec<GroupData<Position>>,
 }
@@ -73,7 +163,7 @@ struct MatchScratch<Position: PositionType> {
 impl<Position: PositionType> MatchScratch<Position> {
     const fn new() -> Self {
         Self {
-            bts: Vec::new(),
+            bts: BacktrackStack::new(),
             loops: Vec::new(),
             groups: Vec::new(),
         }
@@ -138,12 +228,13 @@ fn return_buffer<T>(cell: &core::cell::Cell<Vec<T>>, mut buffer: Vec<T>) {
 #[cfg(all(feature = "utf16", feature = "std"))]
 fn recycle_unit_scratch(scratch: MatchScratch<IndexPosition<'static>>) {
     // Bound the amount of storage retained after unusually large matches.
-    let retained = scratch.bts.capacity() * size_of::<BacktrackInsn<IndexPosition<'static>>>()
+    let retained = scratch.bts.overflow.capacity()
+        * size_of::<BacktrackInsn<IndexPosition<'static>>>()
         + scratch.loops.capacity() * size_of::<LoopData<IndexPosition<'static>>>()
         + scratch.groups.capacity() * size_of::<GroupData<IndexPosition<'static>>>();
     if retained <= 64 * 1024 {
         let _ = UNIT_SCRATCH.try_with(|cells| {
-            return_buffer(&cells.bts, scratch.bts);
+            return_buffer(&cells.bts, scratch.bts.overflow);
             return_buffer(&cells.loops, scratch.loops);
             return_buffer(&cells.groups, scratch.groups);
         });
@@ -236,34 +327,29 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
 
     #[inline(always)]
     fn push_backtrack(&mut self, bt: BacktrackInsn<Input::Position>) {
-        if self.scratch.bts.capacity() == 0
-            && let Some(take_bts) = self.take_bts.take()
-        {
-            self.scratch.bts = take_bts();
-        }
-        self.scratch.bts.push(bt);
+        self.scratch.bts.push(bt, &mut self.take_bts);
     }
 
     #[inline(always)]
     fn pop_backtrack(&mut self) {
         debug_assert!(!self.scratch.bts.is_empty());
-        if cfg!(feature = "prohibit-unsafe") {
-            self.scratch.bts.pop();
-        } else {
-            unsafe { self.scratch.bts.set_len(self.scratch.bts.len() - 1) }
-        }
+        self.scratch.bts.pop();
     }
 
     fn prepare_to_enter_loop(
-        bts: &mut Vec<BacktrackInsn<Input::Position>>,
+        bts: &mut BacktrackStack<Input::Position>,
+        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
         pos: Input::Position,
         loop_fields: &LoopFields,
         loop_data: &mut LoopData<Input::Position>,
     ) {
-        bts.push(BacktrackInsn::SetLoopData {
-            id: loop_fields.loop_id,
-            data: *loop_data,
-        });
+        bts.push(
+            BacktrackInsn::SetLoopData {
+                id: loop_fields.loop_id,
+                data: *loop_data,
+            },
+            take_bts,
+        );
         loop_data.iters += 1;
         loop_data.entry = pos;
     }
@@ -302,28 +388,46 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
             }
             (true, false) => {
                 // Only entering is viable.
-                Self::prepare_to_enter_loop(&mut self.scratch.bts, pos, loop_fields, loop_data);
+                Self::prepare_to_enter_loop(
+                    &mut self.scratch.bts,
+                    &mut self.take_bts,
+                    pos,
+                    loop_fields,
+                    loop_data,
+                );
                 Some(loop_taken_ip)
             }
             (true, true) if !loop_fields.greedy => {
                 // Both arms are viable; backtrack into the loop.
                 let orig_pos = loop_data.entry;
                 loop_data.entry = pos;
-                self.scratch.bts.push(BacktrackInsn::EnterNonGreedyLoop {
-                    ip,
-                    orig_pos,
-                    data: *loop_data,
-                });
+                self.scratch.bts.push(
+                    BacktrackInsn::EnterNonGreedyLoop {
+                        ip,
+                        orig_pos,
+                        data: *loop_data,
+                    },
+                    &mut self.take_bts,
+                );
                 Some(loop_not_taken_ip)
             }
             (true, true) => {
                 debug_assert!(loop_fields.greedy, "Should be greedy");
                 // Both arms are viable; backtrack out of the loop.
-                self.scratch.bts.push(BacktrackInsn::SetPosition {
-                    ip: loop_not_taken_ip,
+                self.scratch.bts.push(
+                    BacktrackInsn::SetPosition {
+                        ip: loop_not_taken_ip,
+                        pos,
+                    },
+                    &mut self.take_bts,
+                );
+                Self::prepare_to_enter_loop(
+                    &mut self.scratch.bts,
+                    &mut self.take_bts,
                     pos,
-                });
-                Self::prepare_to_enter_loop(&mut self.scratch.bts, pos, loop_fields, loop_data);
+                    loop_fields,
+                    loop_data,
+                );
                 Some(loop_taken_ip)
             }
         }
@@ -689,8 +793,29 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         max: usize,
         ip: IP,
         greedy: bool,
+        possessive: bool,
     ) -> Option<IP> {
         let continuation = ip + 2;
+
+        // If the loop is provably possessive (infallible continuation, or greedy
+        // followed by a disjoint character), we never need backtracking and
+        // non-greedy loops do not need max_pos at all.
+        if possessive {
+            let (min_pos, max_pos) = if greedy {
+                Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, max, dir, ip)?
+            } else {
+                Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, min, dir, ip)?
+            };
+            let target = if greedy { max_pos } else { min_pos };
+            self.steps.add(if Dir::FORWARD {
+                target - *pos
+            } else {
+                *pos - target
+            });
+            *pos = target;
+            return Some(continuation);
+        }
+
         let hint = Self::continuation_hint(self.insns, continuation);
 
         // If the continuation always succeeds immediately (e.g. Goal), we never need
@@ -911,6 +1036,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                     *loop_data = data;
                     Self::prepare_to_enter_loop(
                         &mut self.scratch.bts,
+                        &mut self.take_bts,
                         *pos,
                         loop_fields,
                         loop_data,
@@ -1227,10 +1353,13 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                             ip += 1;
                             continue 'nextinsn;
                         };
-                        self.scratch.bts.push(BacktrackInsn::SetCaptureGroup {
-                            id: cg_idx,
-                            data: *cg,
-                        });
+                        self.scratch.bts.push(
+                            BacktrackInsn::SetCaptureGroup {
+                                id: cg_idx,
+                                data: *cg,
+                            },
+                            &mut self.take_bts,
+                        );
                         if Dir::FORWARD {
                             cg.start = Some(pos);
                             debug_assert!(
@@ -1273,10 +1402,13 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                             ip += 1;
                             continue 'nextinsn;
                         };
-                        self.scratch.bts.push(BacktrackInsn::SetCaptureGroup {
-                            id: cg_idx,
-                            data: *cg,
-                        });
+                        self.scratch.bts.push(
+                            BacktrackInsn::SetCaptureGroup {
+                                id: cg_idx,
+                                data: *cg,
+                            },
+                            &mut self.take_bts,
+                        );
                         cg.reset();
                         next_or_bt!(true)
                     }
@@ -1382,7 +1514,11 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         next_or_bt!(true);
                     }
 
-                    &Insn::AltIfChar { ch, secondary } => {
+                    &Insn::AltIfChar {
+                        ch,
+                        secondary,
+                        infallible,
+                    } => {
                         let saved = pos;
                         let m =
                             match <<Input as InputIndexer>::Element as ElementType>::try_from(ch) {
@@ -1390,10 +1526,12 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                                 None => false,
                             };
                         if m {
-                            self.push_backtrack(BacktrackInsn::SetPosition {
-                                ip: secondary as IP,
-                                pos: saved,
-                            });
+                            if !infallible {
+                                self.push_backtrack(BacktrackInsn::SetPosition {
+                                    ip: secondary as IP,
+                                    pos: saved,
+                                });
+                            }
                             ip += 2;
                             continue 'nextinsn;
                         }
@@ -1402,13 +1540,19 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         continue 'nextinsn;
                     }
 
-                    &Insn::AltIfCharPair { pair, secondary } => {
+                    &Insn::AltIfCharPair {
+                        pair,
+                        secondary,
+                        infallible,
+                    } => {
                         let saved = pos;
                         if cursor::try_match_char_pair(input, dir, &mut pos, pair) {
-                            self.push_backtrack(BacktrackInsn::SetPosition {
-                                ip: secondary as IP,
-                                pos: saved,
-                            });
+                            if !infallible {
+                                self.push_backtrack(BacktrackInsn::SetPosition {
+                                    ip: secondary as IP,
+                                    pos: saved,
+                                });
+                            }
                             ip += 3;
                             continue 'nextinsn;
                         }
@@ -1449,10 +1593,11 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         min_iters,
                         max_iters,
                         greedy,
+                        possessive,
                     } => {
-                        if let Some(next_ip) = self
-                            .run_scm_loop(input, dir, &mut pos, min_iters, max_iters, ip, greedy)
-                        {
+                        if let Some(next_ip) = self.run_scm_loop(
+                            input, dir, &mut pos, min_iters, max_iters, ip, greedy, possessive,
+                        ) {
                             ip = next_ip;
                             continue 'nextinsn;
                         } else {
@@ -1597,8 +1742,7 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>, Steps: StepCoun
             let mut scratch = MatchScratch::new();
             if needs_upfront {
                 let _ = UNIT_SCRATCH.try_with(|cells| {
-                    // Loop and capture steps push to the backtrack stack directly.
-                    scratch.bts = cells.bts.take();
+                    scratch.bts.overflow = cells.bts.take();
                     if loops != 0 {
                         scratch.loops = cells.loops.take();
                     }
@@ -1639,7 +1783,8 @@ impl<Input: InputIndexer, Steps: StepCounter> Drop for BacktrackExecutor<'_, Inp
     fn drop(&mut self) {
         if let Some(recycle) = self.recycle {
             let s = &self.matcher.scratch;
-            if s.bts.capacity() != 0 || s.loops.capacity() != 0 || s.groups.capacity() != 0 {
+            if s.bts.overflow.capacity() != 0 || s.loops.capacity() != 0 || s.groups.capacity() != 0
+            {
                 recycle(core::mem::take(&mut self.matcher.scratch));
             }
         }

@@ -302,6 +302,18 @@ impl Plan {
         let mut end_of_integer_chain = 0;
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let mut end_of_ssa_region = 0;
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum"),
+            not(feature = "trace")
+        ))]
+        let mut end_of_fused_regexp = 0;
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum"),
+            not(feature = "trace")
+        ))]
+        let mut fused_loop_sites = Vec::new();
         let call_sites = (inline && backend.optimizing_calls()).then(|| {
             self.operations
                 .iter()
@@ -417,6 +429,48 @@ impl Plan {
                     prototype,
                 ));
                 builder.switch_to_block(slow);
+            }
+            #[cfg(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            if let Some(linear) = &linear
+                && !backend.observes_interpreted_sites()
+                && let Some(fused_loop) =
+                    FusedRegExpLoopMatch::match_at(&self.operations, index, code, &transfer_at)
+                && let Some(&exit_block) = blocks.get(&fused_loop.exit_pc)
+            {
+                let site = BoxedCallSite::for_fused_loop(fused_loop.loop_data);
+                let site_ptr = site.fused_loop_ptr();
+                fused_loop_sites.push(site);
+                linear.emit_fused_regexp_loop(&mut builder, ctx, exit_block, site_ptr);
+            }
+            #[cfg(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            if let Some(linear) = &linear
+                && !backend.observes_interpreted_sites()
+                && index >= end_of_fused_regexp
+                && let Some(fused) =
+                    FusedRegExpCall::match_at(&self.operations, index, code, &transfer_at)
+                && let Some(&next) = blocks.get(&fused.after_pop)
+            {
+                end_of_fused_regexp = fused.after_pop_idx;
+                linear.emit_fused_regexp(
+                    &mut builder,
+                    ctx,
+                    next,
+                    fused.is_replace,
+                    fused.re_kind,
+                    fused.re_a,
+                    fused.re_b,
+                    fused.str_kind,
+                    fused.str_a,
+                    fused.str_b,
+                );
             }
             #[cfg(not(feature = "trace"))]
             if let Some(signature) = block_signature
@@ -685,6 +739,16 @@ impl Plan {
         if let Some(call_sites) = call_sites {
             backend.boxed_call_sites.push(call_sites);
         }
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum"),
+            not(feature = "trace")
+        ))]
+        if !fused_loop_sites.is_empty() {
+            backend
+                .boxed_call_sites
+                .push(fused_loop_sites.into_boxed_slice());
+        }
         Ok((entry, code_bytes))
     }
 }
@@ -702,6 +766,948 @@ fn opcode_can_call(opcode: Opcode) -> bool {
             | Opcode::SuperCallSpread
             | Opcode::SuperCallDerived
     )
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+struct FusedRegExpCall {
+    is_replace: bool,
+    re_kind: u8,
+    re_a: u32,
+    re_b: u32,
+    str_kind: u8,
+    str_a: u32,
+    str_b: u32,
+    after_pop: u32,
+    after_pop_idx: usize,
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+impl FusedRegExpCall {
+    fn match_at(
+        operations: &[Operation],
+        index: usize,
+        code: &CodeBlock,
+        transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+    ) -> Option<Self> {
+        // First try matching `.exec(arg)` and `.replace(pat, lit)` sequences.
+        Self::match_exec(operations, index, code, transfer_at)
+            .or_else(|| Self::match_replace(operations, index, code, transfer_at))
+            .filter(|fused| {
+                // Ensure every bytecode inside the fused span flows straight through.
+                (index..fused.after_pop_idx.saturating_sub(1))
+                    .all(|i| operations[i].next == operations[i + 1].pc)
+                    && operations
+                        .get(fused.after_pop_idx)
+                        .is_some_and(|op| op.pc == fused.after_pop)
+            })
+    }
+
+    fn match_exec(
+        operations: &[Operation],
+        index: usize,
+        code: &CodeBlock,
+        transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+    ) -> Option<Self> {
+        use crate::js_str;
+        use crate::vm::Constant;
+
+        let first = operations.get(index)?;
+        let (re_kind, re_a, re_b, r_this, wrote_this, get_prop_idx) = match first.instruction {
+            Instruction::GetName { dst, binding_index } => (
+                linear::RE_BINDING,
+                u32::from(binding_index),
+                0u32,
+                u32::from(dst),
+                true,
+                index + 1,
+            ),
+            Instruction::GetNameGlobal {
+                dst,
+                binding_index,
+                ic_index,
+            } => (
+                linear::RE_GLOBAL,
+                u32::from(binding_index),
+                u32::from(ic_index),
+                u32::from(dst),
+                true,
+                index + 1,
+            ),
+            Instruction::StoreRegexp {
+                dst,
+                pattern_index,
+                flags_index,
+            } => (
+                linear::RE_LITERAL,
+                u32::from(pattern_index),
+                u32::from(flags_index),
+                u32::from(dst),
+                true,
+                index + 1,
+            ),
+            Instruction::Move { dst, src } => (
+                linear::RE_LOCAL,
+                u32::from(src),
+                0u32,
+                u32::from(dst),
+                true,
+                index + 1,
+            ),
+            Instruction::GetPropertyByName { value, .. } => (
+                linear::RE_LOCAL,
+                u32::from(value),
+                0u32,
+                u32::from(value),
+                false,
+                index,
+            ),
+            _ => return None,
+        };
+
+        let Instruction::GetPropertyByName {
+            dst: r_fn,
+            value,
+            ic_index,
+        } = operations.get(get_prop_idx)?.instruction
+        else {
+            return None;
+        };
+        let r_fn = u32::from(r_fn);
+        if u32::from(value) != r_this || r_fn == r_this {
+            return None;
+        }
+        if code.ic.get(usize::from(ic_index))?.name != js_str!("exec") {
+            return None;
+        }
+
+        let push_this = operations.get(get_prop_idx + 1)?;
+        let Instruction::PushFromRegister { src: pushed_this } = push_this.instruction else {
+            return None;
+        };
+        if u32::from(pushed_this) != r_this {
+            return None;
+        }
+        if wrote_this && transfer_at(push_this.pc) != Some(RegisterTransfer::Stack) {
+            return None;
+        }
+
+        let push_fn = operations.get(get_prop_idx + 2)?;
+        let Instruction::PushFromRegister { src: pushed_fn } = push_fn.instruction else {
+            return None;
+        };
+        if u32::from(pushed_fn) != r_fn || transfer_at(push_fn.pc) != Some(RegisterTransfer::Stack)
+        {
+            return None;
+        }
+
+        let arg_idx = get_prop_idx + 3;
+        let (str_kind, str_a, str_b, extra_dead, call_idx) =
+            match operations.get(arg_idx)?.instruction {
+                Instruction::GetName {
+                    dst: r_arr,
+                    binding_index,
+                } => {
+                    let r_arr = u32::from(r_arr);
+                    match operations.get(arg_idx + 1)?.instruction {
+                        Instruction::GetPropertyByValue {
+                            dst: r_val,
+                            key,
+                            receiver,
+                            object,
+                            ..
+                        } if u32::from(receiver) == r_arr
+                            && u32::from(object) == r_arr
+                            && u32::from(key) != r_arr =>
+                        {
+                            let r_val = u32::from(r_val);
+                            let key = u32::from(key);
+                            if key == r_fn || (wrote_this && key == r_this) {
+                                return None;
+                            }
+                            let push_arg = operations.get(arg_idx + 2)?;
+                            let Instruction::PushFromRegister { src } = push_arg.instruction else {
+                                return None;
+                            };
+                            if u32::from(src) != r_val
+                                || transfer_at(push_arg.pc) != Some(RegisterTransfer::Stack)
+                            {
+                                return None;
+                            }
+                            (
+                                linear::STR_INDEXED_BINDING,
+                                u32::from(binding_index),
+                                key,
+                                (r_arr != r_val).then_some(r_arr),
+                                arg_idx + 3,
+                            )
+                        }
+                        Instruction::PushFromRegister { src } if u32::from(src) == r_arr => {
+                            let push_arg = operations.get(arg_idx + 1)?;
+                            if transfer_at(push_arg.pc) != Some(RegisterTransfer::Stack) {
+                                return None;
+                            }
+                            (
+                                linear::STR_BINDING,
+                                u32::from(binding_index),
+                                0,
+                                None,
+                                arg_idx + 2,
+                            )
+                        }
+                        _ => return None,
+                    }
+                }
+                Instruction::GetPropertyByValue {
+                    dst: r_val,
+                    key,
+                    receiver,
+                    object,
+                    ..
+                } if u32::from(receiver) == u32::from(object) => {
+                    let r_val = u32::from(r_val);
+                    let object = u32::from(object);
+                    let key = u32::from(key);
+                    if object == r_fn
+                        || key == r_fn
+                        || (wrote_this && (object == r_this || key == r_this))
+                    {
+                        return None;
+                    }
+                    let push_arg = operations.get(arg_idx + 1)?;
+                    let Instruction::PushFromRegister { src } = push_arg.instruction else {
+                        return None;
+                    };
+                    if u32::from(src) != r_val
+                        || transfer_at(push_arg.pc) != Some(RegisterTransfer::Stack)
+                    {
+                        return None;
+                    }
+                    (linear::STR_INDEXED_LOCAL, object, key, None, arg_idx + 2)
+                }
+                Instruction::GetNameGlobal {
+                    dst: r_val,
+                    binding_index,
+                    ic_index,
+                } => {
+                    let push_arg = operations.get(arg_idx + 1)?;
+                    let Instruction::PushFromRegister { src } = push_arg.instruction else {
+                        return None;
+                    };
+                    if u32::from(src) != u32::from(r_val)
+                        || transfer_at(push_arg.pc) != Some(RegisterTransfer::Stack)
+                    {
+                        return None;
+                    }
+                    (
+                        linear::STR_GLOBAL,
+                        u32::from(binding_index),
+                        u32::from(ic_index),
+                        None,
+                        arg_idx + 2,
+                    )
+                }
+                Instruction::StoreLiteral {
+                    dst: r_val,
+                    index: lit_idx,
+                } => {
+                    if !matches!(
+                        code.constants.get(usize::from(lit_idx)),
+                        Some(Constant::String(_))
+                    ) {
+                        return None;
+                    }
+                    let push_arg = operations.get(arg_idx + 1)?;
+                    let Instruction::PushFromRegister { src } = push_arg.instruction else {
+                        return None;
+                    };
+                    if u32::from(src) != u32::from(r_val)
+                        || transfer_at(push_arg.pc) != Some(RegisterTransfer::Stack)
+                    {
+                        return None;
+                    }
+                    (
+                        linear::STR_LITERAL,
+                        u32::from(lit_idx),
+                        0,
+                        None,
+                        arg_idx + 2,
+                    )
+                }
+                Instruction::PushFromRegister { src } => {
+                    let src = u32::from(src);
+                    if src == r_fn || (wrote_this && src == r_this) {
+                        return None;
+                    }
+                    (linear::STR_LOCAL, src, 0, None, arg_idx + 1)
+                }
+                _ => return None,
+            };
+
+        let Instruction::Call { argument_count } = operations.get(call_idx)?.instruction else {
+            return None;
+        };
+        if u32::from(argument_count) != 1 {
+            return None;
+        }
+        let pop_op = operations.get(call_idx + 1)?;
+        if !matches!(pop_op.instruction, Instruction::Pop) {
+            return None;
+        }
+        let after_pop_idx = call_idx + 2;
+        if let Some(dead_reg) = extra_dead
+            && !register_is_dead_after(operations, code, after_pop_idx, dead_reg)
+        {
+            return None;
+        }
+
+        Some(Self {
+            is_replace: false,
+            re_kind,
+            re_a,
+            re_b,
+            str_kind,
+            str_a,
+            str_b,
+            after_pop: pop_op.next,
+            after_pop_idx,
+        })
+    }
+
+    fn match_replace(
+        operations: &[Operation],
+        index: usize,
+        code: &CodeBlock,
+        transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+    ) -> Option<Self> {
+        use crate::js_str;
+        use crate::vm::Constant;
+
+        let first = operations.get(index)?;
+        let (str_kind, str_a, str_b, r_this, wrote_this, extra_dead, get_prop_idx) = match first
+            .instruction
+        {
+            Instruction::GetName {
+                dst: r_arr,
+                binding_index,
+            } => {
+                let r_arr = u32::from(r_arr);
+                match operations.get(index + 1)?.instruction {
+                    Instruction::GetPropertyByValue {
+                        dst: r_this,
+                        key,
+                        receiver,
+                        object,
+                        ..
+                    } if u32::from(receiver) == r_arr
+                        && u32::from(object) == r_arr
+                        && u32::from(key) != r_arr =>
+                    {
+                        let r_this = u32::from(r_this);
+                        (
+                            linear::STR_INDEXED_BINDING,
+                            u32::from(binding_index),
+                            u32::from(key),
+                            r_this,
+                            true,
+                            (r_arr != r_this).then_some(r_arr),
+                            index + 2,
+                        )
+                    }
+                    Instruction::GetPropertyByName { value, .. } if u32::from(value) == r_arr => (
+                        linear::STR_BINDING,
+                        u32::from(binding_index),
+                        0,
+                        r_arr,
+                        true,
+                        None,
+                        index + 1,
+                    ),
+                    _ => return None,
+                }
+            }
+            Instruction::GetPropertyByValue {
+                dst: r_this,
+                key,
+                receiver,
+                object,
+                ..
+            } if u32::from(receiver) == u32::from(object) => (
+                linear::STR_INDEXED_LOCAL,
+                u32::from(object),
+                u32::from(key),
+                u32::from(r_this),
+                true,
+                None,
+                index + 1,
+            ),
+            Instruction::GetNameGlobal {
+                dst: r_this,
+                binding_index,
+                ic_index,
+            } => (
+                linear::STR_GLOBAL,
+                u32::from(binding_index),
+                u32::from(ic_index),
+                u32::from(r_this),
+                true,
+                None,
+                index + 1,
+            ),
+            Instruction::StoreLiteral {
+                dst: r_this,
+                index: lit_idx,
+            } => {
+                if !matches!(
+                    code.constants.get(usize::from(lit_idx)),
+                    Some(Constant::String(_))
+                ) {
+                    return None;
+                }
+                (
+                    linear::STR_LITERAL,
+                    u32::from(lit_idx),
+                    0,
+                    u32::from(r_this),
+                    true,
+                    None,
+                    index + 1,
+                )
+            }
+            Instruction::Move { dst: r_this, src } => (
+                linear::STR_LOCAL,
+                u32::from(src),
+                0,
+                u32::from(r_this),
+                true,
+                None,
+                index + 1,
+            ),
+            Instruction::GetPropertyByName { value, .. } => (
+                linear::STR_LOCAL,
+                u32::from(value),
+                0,
+                u32::from(value),
+                false,
+                None,
+                index,
+            ),
+            _ => return None,
+        };
+
+        let Instruction::GetPropertyByName {
+            dst: r_fn,
+            value,
+            ic_index,
+        } = operations.get(get_prop_idx)?.instruction
+        else {
+            return None;
+        };
+        let r_fn = u32::from(r_fn);
+        if u32::from(value) != r_this || r_fn == r_this {
+            return None;
+        }
+        if code.ic.get(usize::from(ic_index))?.name != js_str!("replace") {
+            return None;
+        }
+
+        let push_this = operations.get(get_prop_idx + 1)?;
+        let Instruction::PushFromRegister { src: pushed_this } = push_this.instruction else {
+            return None;
+        };
+        if u32::from(pushed_this) != r_this {
+            return None;
+        }
+        if wrote_this && transfer_at(push_this.pc) != Some(RegisterTransfer::Stack) {
+            return None;
+        }
+
+        let push_fn = operations.get(get_prop_idx + 2)?;
+        let Instruction::PushFromRegister { src: pushed_fn } = push_fn.instruction else {
+            return None;
+        };
+        if u32::from(pushed_fn) != r_fn || transfer_at(push_fn.pc) != Some(RegisterTransfer::Stack)
+        {
+            return None;
+        }
+
+        let arg0_idx = get_prop_idx + 3;
+        let (re_kind, re_a, re_b, arg1_idx) = match operations.get(arg0_idx)?.instruction {
+            Instruction::GetName {
+                dst: r_pat,
+                binding_index,
+            } => {
+                let push_pat = operations.get(arg0_idx + 1)?;
+                let Instruction::PushFromRegister { src } = push_pat.instruction else {
+                    return None;
+                };
+                if u32::from(src) != u32::from(r_pat)
+                    || transfer_at(push_pat.pc) != Some(RegisterTransfer::Stack)
+                {
+                    return None;
+                }
+                (
+                    linear::RE_BINDING,
+                    u32::from(binding_index),
+                    0,
+                    arg0_idx + 2,
+                )
+            }
+            Instruction::GetNameGlobal {
+                dst: r_pat,
+                binding_index,
+                ic_index,
+            } => {
+                let push_pat = operations.get(arg0_idx + 1)?;
+                let Instruction::PushFromRegister { src } = push_pat.instruction else {
+                    return None;
+                };
+                if u32::from(src) != u32::from(r_pat)
+                    || transfer_at(push_pat.pc) != Some(RegisterTransfer::Stack)
+                {
+                    return None;
+                }
+                (
+                    linear::RE_GLOBAL,
+                    u32::from(binding_index),
+                    u32::from(ic_index),
+                    arg0_idx + 2,
+                )
+            }
+            Instruction::StoreRegexp {
+                dst: r_pat,
+                pattern_index,
+                flags_index,
+            } => {
+                let push_pat = operations.get(arg0_idx + 1)?;
+                let Instruction::PushFromRegister { src } = push_pat.instruction else {
+                    return None;
+                };
+                if u32::from(src) != u32::from(r_pat)
+                    || transfer_at(push_pat.pc) != Some(RegisterTransfer::Stack)
+                {
+                    return None;
+                }
+                (
+                    linear::RE_LITERAL,
+                    u32::from(pattern_index),
+                    u32::from(flags_index),
+                    arg0_idx + 2,
+                )
+            }
+            Instruction::PushFromRegister { src } => {
+                let src = u32::from(src);
+                if src == r_fn
+                    || (wrote_this && src == r_this)
+                    || extra_dead.is_some_and(|r| r == src)
+                {
+                    return None;
+                }
+                (linear::RE_LOCAL, src, 0, arg0_idx + 1)
+            }
+            _ => return None,
+        };
+
+        let Instruction::StoreLiteral {
+            dst: r_rep,
+            index: rep_idx,
+        } = operations.get(arg1_idx)?.instruction
+        else {
+            return None;
+        };
+        let Some(Constant::String(replacement)) = code.constants.get(usize::from(rep_idx)) else {
+            return None;
+        };
+        if replacement.contains(b'$') {
+            return None;
+        }
+        let push_rep = operations.get(arg1_idx + 1)?;
+        let Instruction::PushFromRegister { src: pushed_rep } = push_rep.instruction else {
+            return None;
+        };
+        if u32::from(pushed_rep) != u32::from(r_rep)
+            || transfer_at(push_rep.pc) != Some(RegisterTransfer::Stack)
+        {
+            return None;
+        }
+
+        let call_idx = arg1_idx + 2;
+        let Instruction::Call { argument_count } = operations.get(call_idx)?.instruction else {
+            return None;
+        };
+        if u32::from(argument_count) != 2 {
+            return None;
+        }
+        let pop_op = operations.get(call_idx + 1)?;
+        if !matches!(pop_op.instruction, Instruction::Pop) {
+            return None;
+        }
+        let after_pop_idx = call_idx + 2;
+        if let Some(dead_reg) = extra_dead
+            && !register_is_dead_after(operations, code, after_pop_idx, dead_reg)
+        {
+            return None;
+        }
+
+        Some(Self {
+            is_replace: true,
+            re_kind,
+            re_a,
+            re_b,
+            str_kind,
+            str_a,
+            str_b,
+            after_pop: pop_op.next,
+            after_pop_idx,
+        })
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+struct FusedRegExpLoopMatch {
+    exit_pc: u32,
+    loop_data: linear::FusedRegExpLoop,
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+impl FusedRegExpLoopMatch {
+    fn match_at(
+        operations: &[Operation],
+        index: usize,
+        code: &CodeBlock,
+        transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+    ) -> Option<Self> {
+        if index == 0 {
+            return None;
+        }
+        let cond_op = &operations[index];
+        let (lhs, rhs, inclusive) = match cond_op.instruction {
+            Instruction::JumpIfNotLessThan { lhs, rhs, .. } => (lhs, rhs, false),
+            Instruction::JumpIfNotLessThanOrEqual { lhs, rhs, .. } => (lhs, rhs, true),
+            _ => return None,
+        };
+        let i_reg = u32::from(lhs);
+        let limit_reg = u32::from(rhs);
+        if limit_reg == i_reg {
+            return None;
+        }
+        let exit_pc = *cond_op.targets.first()?;
+
+        // Match either `let i`: `Inc(i, i)` or `var i`: `Move(t1, i); Inc(t2, t1); Move(i, t2)`.
+        let start_address = match operations[index - 1].instruction {
+            Instruction::Inc { dst, src }
+                if u32::from(dst) == i_reg
+                    && u32::from(src) == i_reg
+                    && operations[index - 1].next == cond_op.pc =>
+            {
+                operations[index - 1].pc
+            }
+            Instruction::Move { dst, src: t2 }
+                if index >= 3
+                    && u32::from(dst) == i_reg
+                    && operations[index - 1].next == cond_op.pc =>
+            {
+                let t2 = u32::from(t2);
+                let inc_op = &operations[index - 2];
+                let load_op = &operations[index - 3];
+                let Instruction::Inc {
+                    dst: inc_dst,
+                    src: t1,
+                } = inc_op.instruction
+                else {
+                    return None;
+                };
+                let t1 = u32::from(t1);
+                let Instruction::Move {
+                    dst: load_dst,
+                    src: load_src,
+                } = load_op.instruction
+                else {
+                    return None;
+                };
+                if u32::from(inc_dst) != t2
+                    || u32::from(load_dst) != t1
+                    || u32::from(load_src) != i_reg
+                    || t1 == i_reg
+                    || t2 == i_reg
+                    || t1 == limit_reg
+                    || t2 == limit_reg
+                    || load_op.next != inc_op.pc
+                    || inc_op.next != operations[index - 1].pc
+                {
+                    return None;
+                }
+                load_op.pc
+            }
+            _ => return None,
+        };
+
+        let iter_op = operations.get(index + 1)?;
+        if cond_op.next != iter_op.pc
+            || !matches!(iter_op.instruction, Instruction::IncrementLoopIteration)
+        {
+            return None;
+        }
+
+        let mut ops = Vec::new();
+        let mut has_replace = false;
+        let mut cur = index + 2;
+        if operations.get(cur)?.pc != iter_op.next {
+            return None;
+        }
+
+        loop {
+            let op = operations.get(cur)?;
+            if let Instruction::Jump { address } = op.instruction {
+                if ops.is_empty() || address.as_u32() != start_address {
+                    return None;
+                }
+                return Some(Self {
+                    exit_pc,
+                    loop_data: linear::FusedRegExpLoop {
+                        i_reg,
+                        limit_reg,
+                        inclusive,
+                        has_replace,
+                        ops: ops.into_boxed_slice(),
+                    },
+                });
+            }
+            if ops.len() >= linear::MAX_FUSED_LOOP_OPS {
+                return None;
+            }
+            let fused = FusedRegExpCall::match_at(operations, cur, code, transfer_at)?;
+            has_replace |= fused.is_replace;
+            ops.push(linear::FusedRegExpOp {
+                is_replace: fused.is_replace,
+                re_kind: fused.re_kind,
+                re_a: fused.re_a,
+                re_b: fused.re_b,
+                str_kind: fused.str_kind,
+                str_a: fused.str_a,
+                str_b: fused.str_b,
+            });
+            cur = fused.after_pop_idx;
+        }
+    }
+}
+
+/// Conservatively proves that `reg` is not read along any control-flow path
+/// reachable from `start_idx` before being overwritten or returning.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+fn register_is_dead_after(
+    operations: &[Operation],
+    code: &CodeBlock,
+    start_idx: usize,
+    reg: u32,
+) -> bool {
+    if !code.handlers.is_empty() || start_idx >= operations.len() {
+        return false;
+    }
+
+    enum Effect {
+        Reads,
+        Overwrites,
+        Unrelated,
+        Unknown,
+    }
+
+    let effect_of = |instruction: &Instruction| -> Effect {
+        if let Some(prim) = primitive::Primitive::from_instruction(instruction) {
+            return match prim {
+                primitive::Primitive::Constant(dst, _) => {
+                    if u32::from(dst) == reg {
+                        Effect::Overwrites
+                    } else {
+                        Effect::Unrelated
+                    }
+                }
+                primitive::Primitive::Move(dst, src)
+                | primitive::Primitive::Update(dst, src, _) => {
+                    if u32::from(src) == reg {
+                        Effect::Reads
+                    } else if u32::from(dst) == reg {
+                        Effect::Overwrites
+                    } else {
+                        Effect::Unrelated
+                    }
+                }
+                primitive::Primitive::Binary(dst, lhs, rhs, _) => {
+                    if u32::from(lhs) == reg || u32::from(rhs) == reg {
+                        Effect::Reads
+                    } else if u32::from(dst) == reg {
+                        Effect::Overwrites
+                    } else {
+                        Effect::Unrelated
+                    }
+                }
+                primitive::Primitive::IntegerBranch(lhs, rhs, _) => {
+                    if u32::from(lhs) == reg || u32::from(rhs) == reg {
+                        Effect::Reads
+                    } else {
+                        Effect::Unrelated
+                    }
+                }
+                primitive::Primitive::BooleanBranch(value, _)
+                | primitive::Primitive::NullishBranch(value, _) => {
+                    if u32::from(value) == reg {
+                        Effect::Reads
+                    } else {
+                        Effect::Unrelated
+                    }
+                }
+            };
+        }
+        match *instruction {
+            Instruction::GetName { dst, .. }
+            | Instruction::GetNameGlobal { dst, .. }
+            | Instruction::StoreLiteral { dst, .. }
+            | Instruction::StoreRegexp { dst, .. }
+            | Instruction::This { dst }
+            | Instruction::GetArgument { dst, .. }
+            | Instruction::PopIntoRegister { dst }
+            | Instruction::SetRegisterFromAccumulator { dst } => {
+                if u32::from(dst) == reg {
+                    Effect::Overwrites
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::GetPropertyByName { dst, value, .. }
+            | Instruction::GetLengthProperty { dst, value, .. } => {
+                if u32::from(value) == reg {
+                    Effect::Reads
+                } else if u32::from(dst) == reg {
+                    Effect::Overwrites
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::GetPropertyByNameWithThis {
+                dst,
+                value,
+                receiver,
+                ..
+            } => {
+                if u32::from(value) == reg || u32::from(receiver) == reg {
+                    Effect::Reads
+                } else if u32::from(dst) == reg {
+                    Effect::Overwrites
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::GetPropertyByValue {
+                dst,
+                key,
+                receiver,
+                object,
+                ..
+            } => {
+                if u32::from(key) == reg || u32::from(receiver) == reg || u32::from(object) == reg {
+                    Effect::Reads
+                } else if u32::from(dst) == reg {
+                    Effect::Overwrites
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::PushFromRegister { src }
+            | Instruction::SetAccumulator { src }
+            | Instruction::SetName { src, .. }
+            | Instruction::LogicalNot { value: src } => {
+                if u32::from(src) == reg {
+                    Effect::Reads
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::SetPropertyByName { value, object, .. } => {
+                if u32::from(value) == reg || u32::from(object) == reg {
+                    Effect::Reads
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::SetPropertyByValue {
+                value,
+                key,
+                receiver,
+                object,
+                ..
+            } => {
+                if u32::from(value) == reg
+                    || u32::from(key) == reg
+                    || u32::from(receiver) == reg
+                    || u32::from(object) == reg
+                {
+                    Effect::Reads
+                } else {
+                    Effect::Unrelated
+                }
+            }
+            Instruction::Pop
+            | Instruction::Call { .. }
+            | Instruction::New { .. }
+            | Instruction::IncrementLoopIteration
+            | Instruction::Jump { .. }
+            | Instruction::CheckReturn
+            | Instruction::Return => Effect::Unrelated,
+            _ => Effect::Unknown,
+        }
+    };
+
+    let mut visited = vec![false; operations.len()];
+    let mut stack = vec![start_idx];
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let op = &operations[idx];
+        match effect_of(&op.instruction) {
+            Effect::Reads | Effect::Unknown => return false,
+            Effect::Overwrites => continue,
+            Effect::Unrelated => {}
+        }
+        if matches!(op.instruction, Instruction::Return) {
+            continue;
+        }
+        if !matches!(op.instruction, Instruction::Jump { .. }) {
+            let next_idx = idx + 1;
+            if next_idx < operations.len() && operations[next_idx].pc == op.next {
+                stack.push(next_idx);
+            } else {
+                return false;
+            }
+        }
+        for &target_pc in &op.targets {
+            let Ok(target_idx) = operations.binary_search_by_key(&target_pc, |o| o.pc) else {
+                return false;
+            };
+            stack.push(target_idx);
+        }
+    }
+    true
 }
 
 #[cfg(test)]

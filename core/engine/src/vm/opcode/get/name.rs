@@ -72,6 +72,36 @@ impl GetName {
             BindingLocatorScope::GlobalObject => None,
         }
     }
+
+    /// Returns a pointer to an initialized declarative binding slot without
+    /// cloning its value. The pointer stays valid only while no JavaScript,
+    /// GC allocation, or environment mutation occurs.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline(always)]
+    pub(crate) fn try_read_slot(index: u32, context: &Context) -> Option<*const JsValue> {
+        if !context.binding_locator_stable() {
+            return None;
+        }
+        let binding = &context.vm.frame().code_block.bindings[index as usize];
+        let binding_index = binding.binding_index();
+        match binding.scope() {
+            BindingLocatorScope::Stack(env_index) => match context.environment_expect(env_index) {
+                Environment::Declarative(env) => env.jit_slot(binding_index),
+                Environment::Object(_) => None,
+            },
+            BindingLocatorScope::GlobalDeclarative => context
+                .vm
+                .frame()
+                .realm
+                .environment()
+                .jit_slot(binding_index),
+            BindingLocatorScope::GlobalObject => None,
+        }
+    }
 }
 
 impl Operation for GetName {

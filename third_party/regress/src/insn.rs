@@ -80,6 +80,7 @@ pub enum Insn {
         min_iters: usize,
         max_iters: usize,
         greedy: bool,
+        possessive: bool,
     },
 
     /// Match a single-character loop up to an absolute end anchor.
@@ -104,6 +105,7 @@ pub enum Insn {
     AltIfChar {
         ch: u32,
         secondary: JumpTarget,
+        infallible: bool,
     },
 
     /// Fused `Alt { secondary }` followed by `CharPair(pair)`.
@@ -111,6 +113,7 @@ pub enum Insn {
     AltIfCharPair {
         pair: [u32; 2],
         secondary: JumpTarget,
+        infallible: bool,
     },
 
     /// Enter a capture group.

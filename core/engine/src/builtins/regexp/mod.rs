@@ -118,10 +118,13 @@ pub(crate) struct RegExpPrototypeSlots {
     constructor_shape: Shape,
     species: IntrinsicSlot,
     constructor_prototype: IntrinsicSlot,
+    string_prototype: JsObject,
+    string_shape: Shape,
+    string_replace: IntrinsicSlot,
 }
 
 impl RegExpPrototypeSlots {
-    fn new(prototype: &JsObject) -> Self {
+    fn new(prototype: &JsObject, string_prototype: &JsObject) -> Self {
         let object = prototype.borrow();
         let shape = object.shape().clone();
         let storage = &object.properties().storage;
@@ -141,6 +144,13 @@ impl RegExpPrototypeSlots {
             let prototype = IntrinsicSlot::new(shape, storage, &js_string!("prototype").into());
             (shape.clone(), species, prototype)
         };
+        let (string_shape, string_replace) = {
+            let object = string_prototype.borrow();
+            let shape = object.shape();
+            let storage = &object.properties().storage;
+            let replace = IntrinsicSlot::new(shape, storage, &js_string!("replace").into());
+            (shape.clone(), replace)
+        };
         Self {
             prototype: prototype.clone(),
             shape,
@@ -154,6 +164,9 @@ impl RegExpPrototypeSlots {
             constructor_shape,
             species,
             constructor_prototype,
+            string_prototype: string_prototype.clone(),
+            string_shape,
+            string_replace,
         }
     }
 
@@ -189,6 +202,20 @@ impl RegExpPrototypeSlots {
             return false;
         }
         self.exec.is_original(&prototype.properties().storage)
+    }
+
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    fn string_replace_is_original(&self) -> bool {
+        // SAFETY: No JS or GC allocation runs while `prototype` is borrowed.
+        let Some(prototype) = (unsafe { self.string_prototype.try_borrow_unguarded() }) else {
+            return false;
+        };
+        if prototype.shape().to_addr_usize() != self.string_shape.to_addr_usize() {
+            return false;
+        }
+        self.string_replace
+            .is_original(&prototype.properties().storage)
     }
 
     fn splitter_is_builtin(&self, require_builtin_split: bool) -> bool {
@@ -593,6 +620,24 @@ fn cached_literal(source: &JsString, flags_source: &JsString) -> Option<RegExp> 
     })
 }
 
+/// Runs `f` with the cached compiled matcher and flags for a regex literal
+/// without cloning `Rc<Regex>`, source/flags strings, or allocating a `JsObject`.
+#[cfg(all(feature = "jit", not(feature = "trace")))]
+#[inline]
+fn with_cached_literal<R>(
+    source: &JsString,
+    flags_source: &JsString,
+    f: impl FnOnce(&Regex, RegExpFlags) -> R,
+) -> Option<R> {
+    LITERAL_REGEXP_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache[literal_regexp_slot(source)].as_ref()?;
+        (JsString::ptr_eq(&entry.source, source)
+            && JsString::ptr_eq(&entry.flags_source, flags_source))
+        .then(|| f(&entry.matcher, entry.flags))
+    })
+}
+
 fn cache_literal(regexp: &RegExp) {
     let slot = literal_regexp_slot(&regexp.original_source);
     LITERAL_REGEXP_CACHE.with(|cache| {
@@ -778,9 +823,10 @@ impl IntrinsicObject for RegExp {
         regexp.build();
         let intrinsics = realm.intrinsics();
         let prototype = intrinsics.constructors().regexp().prototype();
+        let string_prototype = intrinsics.constructors().string().prototype();
         intrinsics
             .regexp_prototype_slots
-            .set(RegExpPrototypeSlots::new(&prototype))
+            .set(RegExpPrototypeSlots::new(&prototype, &string_prototype))
             .expect("RegExp intrinsics must be initialized once");
     }
 
@@ -1778,7 +1824,7 @@ impl RegExp {
             return false;
         }
         #[cfg(not(feature = "trace"))]
-        let (update_last_index, range) = {
+        let next_last_index = {
             // SAFETY: Caller holds a strong reference to `this` on the VM stack; only pure Rust
             // matching runs while `erased` is borrowed, with no JS or mutable borrows of `this`.
             let Some(erased) = (unsafe { this.try_borrow_unguarded() }) else {
@@ -1815,16 +1861,23 @@ impl RegExp {
             } else {
                 None
             };
-            (update_last_index, range)
+            let next_last_index = if update_last_index {
+                let next = range.map_or(0, |range| range.end);
+                (object.properties().storage[0].as_i32() != i32::try_from(next).ok())
+                    .then_some(next)
+            } else {
+                std::hint::black_box(range);
+                None
+            };
+            next_last_index
         };
         #[cfg(not(feature = "trace"))]
         {
-            if update_last_index {
+            if let Some(next_last_index) = next_last_index {
                 let Ok(mut object) = this.try_borrow_mut() else {
                     return false;
                 };
-                object.properties_mut().storage[0] =
-                    JsValue::new(range.map_or(0, |range| range.end));
+                object.properties_mut().storage[0] = JsValue::new(next_last_index);
             }
             true
         }
@@ -1870,6 +1923,179 @@ impl RegExp {
                     JsValue::new(range.map_or(0, |range| range.end));
             }
             true
+        }
+    }
+
+    /// Execute a fused `re.exec(str)` whose result is discarded when
+    /// `RegExp.prototype.exec` is original and `re` has the standard shape.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn try_fused_discarded_exec_obj(
+        this: &JsObject,
+        input: &JsString,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        if !slots.exec_is_original() {
+            return false;
+        }
+        Self::try_discarded_exec_unchecked(this, input, intrinsics)
+    }
+
+    /// Execute a fused `/pattern/flags.exec(str)` whose result is discarded
+    /// without allocating a temporary `RegExp` object when `RegExp.prototype.exec`
+    /// is original and the compiled pattern is already in `LITERAL_REGEXP_CACHE`.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn try_fused_discarded_exec_literal(
+        source: &JsString,
+        flags_source: &JsString,
+        input: &JsString,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        if !slots.exec_is_original() {
+            return false;
+        }
+        with_cached_literal(source, flags_source, |matcher, flags| {
+            let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let haystack = MatchInput::new(input, unicode);
+            let range = if sticky {
+                haystack.find_range_at(matcher, 0, None)
+            } else {
+                haystack.find_first_range(matcher, 0, None)
+            };
+            std::hint::black_box(range);
+        })
+        .is_some()
+    }
+
+    /// Check whether `RegExp.prototype.exec` is unmodified for fused loop execution.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn fused_exec_prototypes_original(intrinsics: &Intrinsics) -> bool {
+        intrinsics
+            .regexp_prototype_slots
+            .get()
+            .is_some_and(RegExpPrototypeSlots::exec_is_original)
+    }
+
+    /// Check whether `String.prototype.replace` and `RegExp.prototype` methods/flag
+    /// getters are unmodified for fused loop execution.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn fused_replace_prototypes_original(intrinsics: &Intrinsics) -> bool {
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        slots.string_replace_is_original()
+            && slots.getters_are_original(|storage| {
+                slots.replace.is_original(storage)
+                    && slots.flags.is_original(storage)
+                    && slots.exec.is_original(storage)
+            })
+    }
+
+    /// Clone a cached literal pattern's compiled `Regex` and flags once before a loop.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn clone_cached_literal(
+        source: &JsString,
+        flags_source: &JsString,
+    ) -> Option<(Rc<Regex>, RegExpFlags)> {
+        LITERAL_REGEXP_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let entry = cache[literal_regexp_slot(source)].as_ref()?;
+            (JsString::ptr_eq(&entry.source, source)
+                && JsString::ptr_eq(&entry.flags_source, flags_source))
+            .then(|| (Rc::clone(&entry.matcher), entry.flags))
+        })
+    }
+
+    /// Borrow a standard `RegExp` object's compiled matcher, flags, and numeric
+    /// `lastIndex` without cloning or refcount traffic.
+    ///
+    /// # Safety
+    /// Caller must keep `this` rooted and must not execute JavaScript, allocate on
+    /// the GC heap, or mutably borrow `this` while the returned `&Regex` is live.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) unsafe fn borrow_standard_matcher<'a>(
+        this: &'a JsObject,
+        intrinsics: &Intrinsics,
+    ) -> Option<(&'a Regex, RegExpFlags, u64, Option<i32>)> {
+        if !this.is::<Self>() {
+            return None;
+        }
+        // SAFETY: Guaranteed by caller's contract.
+        let erased = unsafe { this.try_borrow_unguarded() }?;
+        // SAFETY: Verified `this.is::<Self>()` above.
+        let object = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
+        let template = intrinsics.templates().regexp().shape();
+        if object.shape().to_addr_usize() != template.to_addr_usize() {
+            return None;
+        }
+        let raw_last_index = &object.properties().storage[0];
+        let index = raw_last_index.as_number()?;
+        let flags = object.data().flags;
+        let last_index = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
+        Some((
+            &object.data().matcher,
+            flags,
+            last_index,
+            raw_last_index.as_i32(),
+        ))
+    }
+
+    /// Run a single discarded `exec` match against a pre-validated matcher,
+    /// updating `last_index` in place for global/sticky regexes.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline(always)]
+    pub(crate) fn run_fused_exec_matcher(
+        matcher: &Regex,
+        flags: RegExpFlags,
+        last_index: &mut u64,
+        input: &JsString,
+    ) {
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let update = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+        let start = if update { *last_index } else { 0 };
+        let range = if start <= input.len() as u64 {
+            let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            let haystack = MatchInput::new(input, unicode);
+            if sticky {
+                haystack.find_range_at(matcher, start as usize, None)
+            } else {
+                haystack.find_first_range(matcher, start as usize, None)
+            }
+        } else {
+            None
+        };
+        if update {
+            *last_index = range.map_or(0, |r| r.end) as u64;
+        } else {
+            std::hint::black_box(range);
+        }
+    }
+
+    /// Run a single discarded literal-replacement `replace` scan against a
+    /// pre-validated non-sticky matcher, resetting `last_index` to 0 if global.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline(always)]
+    pub(crate) fn run_fused_replace_matcher(
+        matcher: &Regex,
+        flags: RegExpFlags,
+        last_index: &mut u64,
+        input: &JsString,
+    ) {
+        Self::scan_literal_matches(matcher, flags, input);
+        if flags.contains(RegExpFlags::GLOBAL) {
+            *last_index = 0;
         }
     }
 
@@ -2668,6 +2894,99 @@ impl RegExp {
             |matcher, flags, input, _| Self::scan_literal_matches(matcher, flags, input),
         )
         .is_some()
+    }
+
+    /// Execute a fused `str.replace(re, 'lit')` whose result is discarded and
+    /// whose literal replacement has already been verified to contain no `$`.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn try_fused_discarded_replace_obj(
+        input: &JsString,
+        pattern: &JsObject,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        if !slots.string_replace_is_original()
+            || !slots.getters_are_original(|storage| {
+                slots.replace.is_original(storage)
+                    && slots.flags.is_original(storage)
+                    && slots.exec.is_original(storage)
+            })
+        {
+            return false;
+        }
+        if !pattern.is::<Self>() {
+            return false;
+        }
+        let template = intrinsics.templates().regexp().shape();
+        let needs_reset = {
+            // SAFETY: Caller keeps `pattern` rooted; only pure Rust matching runs
+            // while `erased` is borrowed.
+            let Some(erased) = (unsafe { pattern.try_borrow_unguarded() }) else {
+                return false;
+            };
+            // SAFETY: Verified `pattern.is::<Self>()` above, so layout is `Object<Self>`.
+            let borrowed = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
+            if borrowed.shape().to_addr_usize() != template.to_addr_usize() {
+                return false;
+            }
+            let flags = borrowed.data().flags;
+            if flags.contains(RegExpFlags::STICKY) {
+                return false;
+            }
+            let needs_reset = if flags.contains(RegExpFlags::GLOBAL) {
+                borrowed.properties().storage[0].as_i32() != Some(0)
+            } else {
+                if borrowed.properties().storage[0].as_number().is_none() {
+                    return false;
+                }
+                false
+            };
+            Self::scan_literal_matches(&borrowed.data().matcher, flags, input);
+            needs_reset
+        };
+        if needs_reset {
+            let Ok(mut mut_obj) = pattern.try_borrow_mut() else {
+                return false;
+            };
+            mut_obj.properties_mut().storage[0] = JsValue::new(0);
+        }
+        true
+    }
+
+    /// Execute a fused `str.replace(/pattern/flags, 'lit')` whose result is
+    /// discarded without allocating a temporary `RegExp` object when the
+    /// compiled literal is already cached in `LITERAL_REGEXP_CACHE`.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn try_fused_discarded_replace_literal(
+        input: &JsString,
+        source: &JsString,
+        flags_source: &JsString,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        if !slots.string_replace_is_original()
+            || !slots.getters_are_original(|storage| {
+                slots.replace.is_original(storage)
+                    && slots.flags.is_original(storage)
+                    && slots.exec.is_original(storage)
+            })
+        {
+            return false;
+        }
+        with_cached_literal(source, flags_source, |matcher, flags| {
+            if flags.contains(RegExpFlags::STICKY) {
+                return false;
+            }
+            Self::scan_literal_matches(matcher, flags, input);
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Finds the matches that a `replace` with a literal replacement replaces,

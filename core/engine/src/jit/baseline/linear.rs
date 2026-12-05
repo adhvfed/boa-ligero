@@ -12,9 +12,50 @@ use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direc
 use crate::vm::opcode::{
     Call, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
     LogicalNot, Move, New, Opcode, Pop, PopIntoRegister, PushFromRegister, RegisterTransfer,
-    SetAccumulator, SetRegisterFromAccumulator, This, try_read_by_name_or_chain, try_write_by_name,
+    SetAccumulator, SetRegisterFromAccumulator, StoreLiteral, This, try_read_by_name_or_chain,
+    try_write_by_name,
 };
 use crate::{Context, JsValue};
+
+/// Maximum number of fused calls hoisted in a single counted `RegExp` loop.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const MAX_FUSED_LOOP_OPS: usize = 64;
+
+/// One discarded `.exec()` or `.replace()` call inside a fused counted loop.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[derive(Clone, Copy)]
+pub(super) struct FusedRegExpOp {
+    pub(super) is_replace: bool,
+    pub(super) re_kind: u8,
+    pub(super) re_a: u32,
+    pub(super) re_b: u32,
+    pub(super) str_kind: u8,
+    pub(super) str_a: u32,
+    pub(super) str_b: u32,
+}
+
+/// Counted `for (i = ...; i < limit; i++)` loop whose body consists solely of
+/// fused discarded `RegExp` calls.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) struct FusedRegExpLoop {
+    pub(super) i_reg: u32,
+    pub(super) limit_reg: u32,
+    pub(super) inclusive: bool,
+    pub(super) has_replace: bool,
+    pub(super) ops: Box<[FusedRegExpOp]>,
+}
 
 /// Decoded operands and tiering state owned by the code's backend.
 pub(in crate::jit) struct BoxedCallSite {
@@ -22,6 +63,12 @@ pub(in crate::jit) struct BoxedCallSite {
     pc: u32,
     next: u32,
     pub(super) probe: Cell<u8>,
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    fused_loop: Option<Box<FusedRegExpLoop>>,
 }
 
 impl BoxedCallSite {
@@ -31,9 +78,103 @@ impl BoxedCallSite {
             pc,
             next,
             probe: Cell::new(0),
+            #[cfg(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            fused_loop: None,
         }
     }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(super) fn for_fused_loop(fused: FusedRegExpLoop) -> Self {
+        Self {
+            argument_count: 0,
+            pc: 0,
+            next: 0,
+            probe: Cell::new(0),
+            fused_loop: Some(Box::new(fused)),
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(super) fn fused_loop_ptr(&self) -> *const FusedRegExpLoop {
+        self.fused_loop
+            .as_deref()
+            .map_or(std::ptr::null(), std::ptr::from_ref)
+    }
 }
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const RE_BINDING: u8 = 0;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const RE_GLOBAL: u8 = 1;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const RE_LOCAL: u8 = 2;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const RE_LITERAL: u8 = 3;
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_INDEXED_BINDING: u8 = 0;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_INDEXED_LOCAL: u8 = 1;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_BINDING: u8 = 2;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_GLOBAL: u8 = 3;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_LITERAL: u8 = 4;
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) const STR_LOCAL: u8 = 5;
 
 pub(super) struct LinearHelpers {
     pointer_type: Type,
@@ -42,6 +183,18 @@ pub(super) struct LinearHelpers {
     push: SigRef,
     push_pair: SigRef,
     guarded: SigRef,
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    fused_regexp: SigRef,
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    fused_regexp_loop: SigRef,
     return_: SigRef,
     call: SigRef,
     discarded_call: SigRef,
@@ -88,6 +241,35 @@ impl LinearHelpers {
         let comparison = builder.import_signature(guarded.clone());
         guarded.returns.push(AbiParam::new(types::I8));
         let guarded = builder.import_signature(guarded);
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum"),
+            not(feature = "trace")
+        ))]
+        let fused_regexp = {
+            let mut signature = module.make_signature();
+            signature.params.extend([
+                AbiParam::new(pointer_type),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I32),
+            ]);
+            signature.returns.push(AbiParam::new(types::I8));
+            builder.import_signature(signature)
+        };
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum"),
+            not(feature = "trace")
+        ))]
+        let fused_regexp_loop = {
+            let mut signature = module.make_signature();
+            signature
+                .params
+                .extend([AbiParam::new(pointer_type), AbiParam::new(pointer_type)]);
+            signature.returns.push(AbiParam::new(types::I8));
+            builder.import_signature(signature)
+        };
 
         let mut return_ = module.make_signature();
         return_
@@ -121,11 +303,94 @@ impl LinearHelpers {
             push,
             push_pair,
             guarded,
+            #[cfg(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            fused_regexp,
+            #[cfg(all(
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            fused_regexp_loop,
             return_,
             call,
             discarded_call,
             optimizing_call,
         }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(super) fn emit_fused_regexp(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        next: Block,
+        is_replace: bool,
+        re_kind: u8,
+        re_a: u32,
+        re_b: u32,
+        str_kind: u8,
+        str_a: u32,
+        str_b: u32,
+    ) {
+        let helper: extern "C" fn(*mut Context, u64, u64, u32) -> u8 = if is_replace {
+            fused_discarded_replace
+        } else {
+            fused_discarded_exec
+        };
+        let helper = builder
+            .ins()
+            .iconst(self.pointer_type, helper as *const () as usize as i64);
+        let re_packed = (u64::from(re_a) << 32) | u64::from(re_b);
+        let str_packed = (u64::from(str_a) << 32) | u64::from(str_b);
+        let tag = (u32::from(re_kind) << 8) | u32::from(str_kind);
+        let re_arg = builder.ins().iconst(types::I64, re_packed as i64);
+        let str_arg = builder.ins().iconst(types::I64, str_packed as i64);
+        let tag_arg = builder.ins().iconst(types::I32, i64::from(tag));
+        let call = builder.ins().call_indirect(
+            self.fused_regexp,
+            helper,
+            &[context, re_arg, str_arg, tag_arg],
+        );
+        let hit = builder.inst_results(call)[0];
+        let slow = builder.create_block();
+        builder.ins().brif(hit, next, &[], slow, &[]);
+        builder.switch_to_block(slow);
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(super) fn emit_fused_regexp_loop(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        context: Value,
+        exit: Block,
+        site: *const FusedRegExpLoop,
+    ) {
+        let helper = builder.ins().iconst(
+            self.pointer_type,
+            fused_regexp_loop as *const () as usize as i64,
+        );
+        let site = builder
+            .ins()
+            .iconst(self.pointer_type, site as usize as i64);
+        let call = builder
+            .ins()
+            .call_indirect(self.fused_regexp_loop, helper, &[context, site]);
+        let done = builder.inst_results(call)[0];
+        let slow = builder.create_block();
+        builder.ins().brif(done, exit, &[], slow, &[]);
+        builder.switch_to_block(slow);
     }
 
     /// These operations leave the current frame and runtime limits intact.
@@ -180,6 +445,7 @@ impl LinearHelpers {
 
         let (helper, first, second): (Helper, u32, u32) = match *instruction {
             Instruction::Move { dst, src } => (move_value, dst.into(), src.into()),
+            Instruction::StoreLiteral { dst, index } => (store_literal, dst.into(), index.into()),
             Instruction::LogicalNot { value } => (logical_not, value.into(), 0),
             Instruction::GetArgument { index, dst } => (get_argument, index.into(), dst.into()),
             Instruction::CreateMappedArgumentsObject { dst } => {
@@ -524,6 +790,7 @@ extern "C" fn call_optimizing(
             pc,
             next,
             probe,
+            ..
         } = unsafe { &*site };
         let state = probe.get();
         let mut viable = false;
@@ -918,4 +1185,743 @@ extern "C" fn push_pair<const FIRST: bool, const SECOND: bool>(
         .jit_push_register_pair::<FIRST, SECOND>(first as usize, second as usize);
     // SAFETY: the unmetered activation supplies a live, aligned register slot.
     unsafe { register_slot.write(context.vm.jit_registers()) };
+}
+
+extern "C" fn store_literal(context: *mut Context, dst: u32, index: u32) {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    StoreLiteral::operation((dst.into(), index.into()), context);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[inline]
+fn read_dense_array_string(
+    arr: &crate::JsObject,
+    key_reg: u32,
+    context: &Context,
+    f: impl FnOnce(&boa_string::JsString) -> bool,
+) -> bool {
+    use crate::object::IndexedProperties;
+
+    if !arr.is_array() {
+        return false;
+    }
+    let Some(index) = context.vm.get_register(key_reg as usize).as_index() else {
+        return false;
+    };
+    let Some(s) = ({
+        // SAFETY: `arr` is rooted by the active environment or register file;
+        // no JS, GC allocation, or mutable borrow of `arr` runs here.
+        let Some(erased) = (unsafe { arr.try_borrow_unguarded() }) else {
+            return false;
+        };
+        let elem = match &erased.properties().indexed_properties {
+            IndexedProperties::DenseElement(elements)
+            | IndexedProperties::DenseReadOnlyElement(elements) => elements.get(index as usize),
+            _ => None,
+        };
+        elem.and_then(JsValue::as_string_borrowed)
+    }) else {
+        return false;
+    };
+    f(&s)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[inline]
+fn with_resolved_string(
+    context: &Context,
+    str_kind: u8,
+    str_a: u32,
+    str_b: u32,
+    f: impl FnOnce(&boa_string::JsString) -> bool,
+) -> bool {
+    use crate::vm::Constant;
+
+    match str_kind {
+        STR_INDEXED_BINDING => {
+            let Some(slot) = GetName::try_read_slot(str_a, context) else {
+                return false;
+            };
+            // SAFETY: `slot` points to an initialized binding in a live
+            // declarative environment and no JS or GC runs while reading it.
+            let Some(arr) = (unsafe { (*slot).as_object_borrowed() }) else {
+                return false;
+            };
+            read_dense_array_string(&arr, str_b, context, f)
+        }
+        STR_INDEXED_LOCAL => {
+            let Some(arr) = context.vm.get_register(str_a as usize).as_object_borrowed() else {
+                return false;
+            };
+            read_dense_array_string(&arr, str_b, context, f)
+        }
+        STR_BINDING => {
+            let Some(slot) = GetName::try_read_slot(str_a, context) else {
+                return false;
+            };
+            // SAFETY: `slot` points to an initialized binding in a live
+            // declarative environment and no JS or GC runs while reading it.
+            let Some(s) = (unsafe { (*slot).as_string_borrowed() }) else {
+                return false;
+            };
+            f(&s)
+        }
+        STR_GLOBAL => {
+            let Some(val) = GetNameGlobal::try_read(str_a.into(), str_b.into(), context) else {
+                return false;
+            };
+            let Some(s) = val.as_string_borrowed() else {
+                return false;
+            };
+            f(&s)
+        }
+        STR_LITERAL => {
+            let Some(Constant::String(s)) = context
+                .vm
+                .frame()
+                .code_block()
+                .constants
+                .get(str_a as usize)
+            else {
+                return false;
+            };
+            f(s)
+        }
+        STR_LOCAL => {
+            let Some(s) = context.vm.get_register(str_a as usize).as_string_borrowed() else {
+                return false;
+            };
+            f(&s)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+extern "C" fn fused_discarded_exec(
+    context: *mut Context,
+    re_packed: u64,
+    str_packed: u64,
+    tag: u32,
+) -> u8 {
+    use crate::builtins::regexp::RegExp;
+    use crate::vm::Constant;
+
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    if context.active_jit_observes_interpreted_sites
+        || context.requires_execution_checkpoints()
+        || context.exceeds_runtime_limits()
+    {
+        return 0;
+    }
+
+    let re_a = (re_packed >> 32) as u32;
+    let re_b = re_packed as u32;
+    let str_a = (str_packed >> 32) as u32;
+    let str_b = str_packed as u32;
+    let re_kind = (tag >> 8) as u8;
+    let str_kind = tag as u8;
+
+    let handled = match re_kind {
+        RE_BINDING => {
+            let Some(slot) = GetName::try_read_slot(re_a, context) else {
+                return 0;
+            };
+            // SAFETY: `slot` points to an initialized binding in a live
+            // declarative environment and no JS or GC runs while reading it.
+            let Some(re) = (unsafe { (*slot).as_object_borrowed() }) else {
+                return 0;
+            };
+            with_resolved_string(context, str_kind, str_a, str_b, |input| {
+                RegExp::try_fused_discarded_exec_obj(&re, input, context.intrinsics())
+            })
+        }
+        RE_LITERAL => {
+            let constants = &context.vm.frame().code_block().constants;
+            let (Some(Constant::String(source)), Some(Constant::String(flags))) =
+                (constants.get(re_a as usize), constants.get(re_b as usize))
+            else {
+                return 0;
+            };
+            with_resolved_string(context, str_kind, str_a, str_b, |input| {
+                RegExp::try_fused_discarded_exec_literal(source, flags, input, context.intrinsics())
+            })
+        }
+        RE_LOCAL => {
+            let Some(re) = context.vm.get_register(re_a as usize).as_object_borrowed() else {
+                return 0;
+            };
+            with_resolved_string(context, str_kind, str_a, str_b, |input| {
+                RegExp::try_fused_discarded_exec_obj(&re, input, context.intrinsics())
+            })
+        }
+        RE_GLOBAL => {
+            let Some(val) = GetNameGlobal::try_read(re_a.into(), re_b.into(), context) else {
+                return 0;
+            };
+            let Some(re) = val.as_object_borrowed() else {
+                return 0;
+            };
+            with_resolved_string(context, str_kind, str_a, str_b, |input| {
+                RegExp::try_fused_discarded_exec_obj(&re, input, context.intrinsics())
+            })
+        }
+        _ => false,
+    };
+    u8::from(handled)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+extern "C" fn fused_discarded_replace(
+    context: *mut Context,
+    re_packed: u64,
+    str_packed: u64,
+    tag: u32,
+) -> u8 {
+    use crate::builtins::regexp::RegExp;
+    use crate::vm::Constant;
+
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    if context.active_jit_observes_interpreted_sites
+        || context.requires_execution_checkpoints()
+        || context.exceeds_runtime_limits()
+    {
+        return 0;
+    }
+
+    let re_a = (re_packed >> 32) as u32;
+    let re_b = re_packed as u32;
+    let str_a = (str_packed >> 32) as u32;
+    let str_b = str_packed as u32;
+    let re_kind = (tag >> 8) as u8;
+    let str_kind = tag as u8;
+
+    let handled = with_resolved_string(context, str_kind, str_a, str_b, |input| match re_kind {
+        RE_BINDING => {
+            let Some(slot) = GetName::try_read_slot(re_a, context) else {
+                return false;
+            };
+            // SAFETY: `slot` points to an initialized binding in a live
+            // declarative environment and no JS or GC runs while reading it.
+            let Some(re) = (unsafe { (*slot).as_object_borrowed() }) else {
+                return false;
+            };
+            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+        }
+        RE_LITERAL => {
+            let constants = &context.vm.frame().code_block().constants;
+            let (Some(Constant::String(source)), Some(Constant::String(flags))) =
+                (constants.get(re_a as usize), constants.get(re_b as usize))
+            else {
+                return false;
+            };
+            RegExp::try_fused_discarded_replace_literal(input, source, flags, context.intrinsics())
+        }
+        RE_LOCAL => {
+            let Some(re) = context.vm.get_register(re_a as usize).as_object_borrowed() else {
+                return false;
+            };
+            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+        }
+        RE_GLOBAL => {
+            let Some(val) = GetNameGlobal::try_read(re_a.into(), re_b.into(), context) else {
+                return false;
+            };
+            let Some(re) = val.as_object_borrowed() else {
+                return false;
+            };
+            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+        }
+        _ => false,
+    });
+    u8::from(handled)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpLoop) -> u8 {
+    use std::rc::Rc;
+
+    use arrayvec::ArrayVec;
+    use boa_parser::lexer::regex::RegExpFlags;
+    use boa_string::JsString;
+
+    use crate::JsObject;
+    use crate::builtins::regexp::RegExp;
+    use crate::object::IndexedProperties;
+    use crate::vm::Constant;
+
+    // SAFETY: generated code supplies its exclusively borrowed context and a
+    // stable site pointer owned by the JIT backend.
+    let context = unsafe { &mut *context };
+    let site = unsafe { &*site };
+
+    if context.active_jit_observes_interpreted_sites
+        || context.requires_execution_checkpoints()
+        || context.exceeds_runtime_limits()
+        || context.runtime_limits().loop_iteration_limit() != u64::MAX
+        || context.preemption_countdown <= 0
+    {
+        return 0;
+    }
+
+    let (Some(i_start), Some(limit_val)) = (
+        context.vm.get_register(site.i_reg as usize).as_i32(),
+        context.vm.get_register(site.limit_reg as usize).as_i32(),
+    ) else {
+        return 0;
+    };
+    let Some(end) = (if site.inclusive {
+        limit_val.checked_add(1)
+    } else {
+        Some(limit_val)
+    }) else {
+        return 0;
+    };
+    if i_start >= end {
+        return 1;
+    }
+
+    let ops = &*site.ops;
+    if ops.is_empty() || ops.len() > MAX_FUSED_LOOP_OPS {
+        return 0;
+    }
+
+    let intrinsics = context.intrinsics();
+    if !RegExp::fused_exec_prototypes_original(intrinsics) {
+        return 0;
+    }
+    if site.has_replace && !RegExp::fused_replace_prototypes_original(intrinsics) {
+        return 0;
+    }
+
+    struct StateSlot {
+        obj: JsObject,
+        last_index: u64,
+        initial_i32: Option<i32>,
+    }
+
+    enum LoopInput {
+        Indexed(*const JsValue),
+        Const(JsString),
+    }
+
+    struct ResolvedOp {
+        is_replace: bool,
+        matcher: *const regress::Regex,
+        flags: RegExpFlags,
+        state_slot: Option<u8>,
+        input: LoopInput,
+    }
+
+    let max_iters = i64::from(end) - i64::from(i_start);
+    let budget = i64::from(context.preemption_countdown);
+    let run_iters = max_iters.min(budget) as i32;
+    let end_i = i_start + run_iters;
+
+    let mut state_slots = ArrayVec::<StateSlot, MAX_FUSED_LOOP_OPS>::new();
+
+    let cur = {
+        let mut owned_globals = ArrayVec::<JsValue, MAX_FUSED_LOOP_OPS>::new();
+        let mut owned_literals = ArrayVec::<Rc<regress::Regex>, MAX_FUSED_LOOP_OPS>::new();
+        let mut resolved = ArrayVec::<ResolvedOp, MAX_FUSED_LOOP_OPS>::new();
+        let mut min_indexed_len = usize::MAX;
+        let mut has_indexed = false;
+
+        let constants = &context.vm.frame().code_block().constants;
+
+        for op in ops {
+            // 1. Resolve the RegExp matcher, flags, and optional mutable lastIndex slot.
+            let (matcher, flags, state_slot): (*const regress::Regex, RegExpFlags, Option<u8>) =
+                if op.re_kind == RE_LITERAL {
+                    let (Some(Constant::String(source)), Some(Constant::String(flags_src))) = (
+                        constants.get(op.re_a as usize),
+                        constants.get(op.re_b as usize),
+                    ) else {
+                        return 0;
+                    };
+                    let Some((rc_matcher, flags)) = RegExp::clone_cached_literal(source, flags_src)
+                    else {
+                        return 0;
+                    };
+                    if op.is_replace && flags.contains(RegExpFlags::STICKY) {
+                        return 0;
+                    }
+                    let ptr = Rc::as_ptr(&rc_matcher);
+                    owned_literals.push(rc_matcher);
+                    // Literals allocate a fresh RegExp with `lastIndex = 0` on every iteration.
+                    (ptr, flags, None)
+                } else {
+                    let mut resolve_obj = |obj: &JsObject| -> Option<(
+                        *const regress::Regex,
+                        RegExpFlags,
+                        Option<u8>,
+                    )> {
+                        // SAFETY: `obj` is rooted in a live environment, register, or
+                        // `owned_globals`; no JS, GC, or mutable borrows run inside this block.
+                        let (matcher_ref, flags, last_index, initial_i32) =
+                            unsafe { RegExp::borrow_standard_matcher(obj, intrinsics) }?;
+                        if op.is_replace && flags.contains(RegExpFlags::STICKY) {
+                            return None;
+                        }
+                        let ptr = std::ptr::from_ref(matcher_ref);
+                        let needs_state =
+                            flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+                        let slot = if needs_state {
+                            if let Some(existing) = state_slots
+                                .iter()
+                                .position(|slot| JsObject::equals(&slot.obj, obj))
+                            {
+                                Some(existing as u8)
+                            } else {
+                                // Verify the object is currently unborrowed so post-loop
+                                // writeback via `try_borrow_mut()` is guaranteed to succeed.
+                                if obj.try_borrow_mut().is_err() {
+                                    return None;
+                                }
+                                let idx = state_slots.len() as u8;
+                                state_slots.push(StateSlot {
+                                    obj: obj.clone(),
+                                    last_index,
+                                    initial_i32,
+                                });
+                                Some(idx)
+                            }
+                        } else {
+                            None
+                        };
+                        Some((ptr, flags, slot))
+                    };
+
+                    let resolved_re = match op.re_kind {
+                        RE_BINDING => {
+                            let Some(slot) = GetName::try_read_slot(op.re_a, context) else {
+                                return 0;
+                            };
+                            // SAFETY: `slot` points to an initialized binding in a live
+                            // declarative environment; no JS or GC runs here.
+                            let Some(obj) = (unsafe { (*slot).as_object_borrowed() }) else {
+                                return 0;
+                            };
+                            resolve_obj(&obj)
+                        }
+                        RE_LOCAL => {
+                            let Some(obj) = context
+                                .vm
+                                .get_register(op.re_a as usize)
+                                .as_object_borrowed()
+                            else {
+                                return 0;
+                            };
+                            resolve_obj(&obj)
+                        }
+                        RE_GLOBAL => {
+                            let Some(val) =
+                                GetNameGlobal::try_read(op.re_a.into(), op.re_b.into(), context)
+                            else {
+                                return 0;
+                            };
+                            owned_globals.push(val);
+                            let Some(obj) =
+                                owned_globals.last().and_then(JsValue::as_object_borrowed)
+                            else {
+                                return 0;
+                            };
+                            resolve_obj(&obj)
+                        }
+                        _ => None,
+                    };
+                    let Some(resolved_re) = resolved_re else {
+                        return 0;
+                    };
+                    resolved_re
+                };
+
+            // 2. Resolve the input string or dense array slice.
+            let input = match op.str_kind {
+                STR_INDEXED_BINDING | STR_INDEXED_LOCAL => {
+                    let resolve_arr = |arr: &JsObject| -> Option<(*const JsValue, usize)> {
+                        if !arr.is_array() {
+                            return None;
+                        }
+                        // SAFETY: `arr` is rooted in a live environment or register;
+                        // no JS, GC, or mutable borrows run inside this block.
+                        let erased = unsafe { arr.try_borrow_unguarded() }?;
+                        match &erased.properties().indexed_properties {
+                            IndexedProperties::DenseElement(elems)
+                            | IndexedProperties::DenseReadOnlyElement(elems) => {
+                                Some((elems.as_ptr(), elems.len()))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let arr_slice = if op.str_kind == STR_INDEXED_BINDING {
+                        let Some(slot) = GetName::try_read_slot(op.str_a, context) else {
+                            return 0;
+                        };
+                        // SAFETY: `slot` points to an initialized binding in a live
+                        // declarative environment; no JS or GC runs here.
+                        let Some(arr) = (unsafe { (*slot).as_object_borrowed() }) else {
+                            return 0;
+                        };
+                        resolve_arr(&arr)
+                    } else {
+                        let Some(arr) = context
+                            .vm
+                            .get_register(op.str_a as usize)
+                            .as_object_borrowed()
+                        else {
+                            return 0;
+                        };
+                        resolve_arr(&arr)
+                    };
+                    let Some((slice_ptr, slice_len)) = arr_slice else {
+                        return 0;
+                    };
+                    if op.str_b == site.i_reg {
+                        if i_start < 0 {
+                            return 0;
+                        }
+                        has_indexed = true;
+                        min_indexed_len = min_indexed_len.min(slice_len);
+                        LoopInput::Indexed(slice_ptr)
+                    } else {
+                        let Some(idx) = context.vm.get_register(op.str_b as usize).as_index()
+                        else {
+                            return 0;
+                        };
+                        let idx = idx as usize;
+                        if idx >= slice_len {
+                            return 0;
+                        }
+                        // SAFETY: `idx < slice_len` within the live dense element buffer.
+                        let Some(s) = (unsafe { (*slice_ptr.add(idx)).as_string() }) else {
+                            return 0;
+                        };
+                        LoopInput::Const(s)
+                    }
+                }
+                STR_BINDING => {
+                    let Some(slot) = GetName::try_read_slot(op.str_a, context) else {
+                        return 0;
+                    };
+                    // SAFETY: `slot` points to an initialized binding in a live
+                    // declarative environment; no JS or GC runs here.
+                    let Some(s) = (unsafe { (*slot).as_string() }) else {
+                        return 0;
+                    };
+                    LoopInput::Const(s)
+                }
+                STR_GLOBAL => {
+                    let Some(val) =
+                        GetNameGlobal::try_read(op.str_a.into(), op.str_b.into(), context)
+                    else {
+                        return 0;
+                    };
+                    let Some(s) = val.as_string() else {
+                        return 0;
+                    };
+                    LoopInput::Const(s)
+                }
+                STR_LITERAL => {
+                    let Some(Constant::String(s)) = constants.get(op.str_a as usize) else {
+                        return 0;
+                    };
+                    LoopInput::Const(s.clone())
+                }
+                STR_LOCAL => {
+                    let Some(s) = context.vm.get_register(op.str_a as usize).as_string() else {
+                        return 0;
+                    };
+                    LoopInput::Const(s)
+                }
+                _ => return 0,
+            };
+
+            resolved.push(ResolvedOp {
+                is_replace: op.is_replace,
+                matcher,
+                flags,
+                state_slot,
+                input,
+            });
+        }
+
+        let fast_end = if has_indexed {
+            end_i.min(i32::try_from(min_indexed_len).unwrap_or(i32::MAX))
+        } else {
+            end_i
+        };
+
+        let mut cur = i_start;
+        if resolved.len() == 1 {
+            let op = &resolved[0];
+            // SAFETY: `op.matcher` points into a live `Rc<Regex>` rooted for this block.
+            let matcher = unsafe { &*op.matcher };
+            let flags = op.flags;
+            let mut local_last = op
+                .state_slot
+                .map_or(0u64, |idx| state_slots[idx as usize].last_index);
+            let stateful = op.state_slot.is_some();
+
+            match &op.input {
+                LoopInput::Indexed(slice_ptr) => {
+                    let slice_ptr = *slice_ptr;
+                    if op.is_replace {
+                        while cur < fast_end {
+                            // SAFETY: `0 <= i_start <= cur < fast_end <= min_indexed_len`.
+                            let Some(input) =
+                                (unsafe { (*slice_ptr.add(cur as usize)).as_string_borrowed() })
+                            else {
+                                break;
+                            };
+                            let mut fresh = 0u64;
+                            let li = if stateful {
+                                &mut local_last
+                            } else {
+                                &mut fresh
+                            };
+                            RegExp::run_fused_replace_matcher(matcher, flags, li, &input);
+                            cur += 1;
+                        }
+                    } else {
+                        while cur < fast_end {
+                            // SAFETY: `0 <= i_start <= cur < fast_end <= min_indexed_len`.
+                            let Some(input) =
+                                (unsafe { (*slice_ptr.add(cur as usize)).as_string_borrowed() })
+                            else {
+                                break;
+                            };
+                            let mut fresh = 0u64;
+                            let li = if stateful {
+                                &mut local_last
+                            } else {
+                                &mut fresh
+                            };
+                            RegExp::run_fused_exec_matcher(matcher, flags, li, &input);
+                            cur += 1;
+                        }
+                    }
+                }
+                LoopInput::Const(input) => {
+                    if op.is_replace {
+                        while cur < fast_end {
+                            let mut fresh = 0u64;
+                            let li = if stateful {
+                                &mut local_last
+                            } else {
+                                &mut fresh
+                            };
+                            RegExp::run_fused_replace_matcher(matcher, flags, li, input);
+                            cur += 1;
+                        }
+                    } else {
+                        while cur < fast_end {
+                            let mut fresh = 0u64;
+                            let li = if stateful {
+                                &mut local_last
+                            } else {
+                                &mut fresh
+                            };
+                            RegExp::run_fused_exec_matcher(matcher, flags, li, input);
+                            cur += 1;
+                        }
+                    }
+                }
+            }
+
+            if let Some(idx) = op.state_slot {
+                state_slots[idx as usize].last_index = local_last;
+            }
+        } else {
+            while cur < fast_end {
+                let idx = cur as usize;
+                // Validate every indexed input for this iteration before running any op
+                // so a non-string element leaves iteration `cur` untouched for slow fallback.
+                if has_indexed
+                    && resolved.iter().any(|op| match &op.input {
+                        // SAFETY: `0 <= idx < fast_end <= min_indexed_len`.
+                        LoopInput::Indexed(ptr) => unsafe { !(*ptr.add(idx)).is_string() },
+                        LoopInput::Const(_) => false,
+                    })
+                {
+                    break;
+                }
+
+                for op in &resolved {
+                    // SAFETY: `op.matcher` points into a live `Rc<Regex>` rooted for this block.
+                    let matcher = unsafe { &*op.matcher };
+                    let mut fresh = 0u64;
+                    let li = match op.state_slot {
+                        Some(slot_idx) => &mut state_slots[slot_idx as usize].last_index,
+                        None => &mut fresh,
+                    };
+                    match &op.input {
+                        LoopInput::Indexed(ptr) => {
+                            // SAFETY: validated `is_string()` above and `idx < min_indexed_len`.
+                            let input = unsafe {
+                                (*ptr.add(idx))
+                                    .as_string_borrowed()
+                                    .expect("verified string")
+                            };
+                            if op.is_replace {
+                                RegExp::run_fused_replace_matcher(matcher, op.flags, li, &input);
+                            } else {
+                                RegExp::run_fused_exec_matcher(matcher, op.flags, li, &input);
+                            }
+                        }
+                        LoopInput::Const(input) => {
+                            if op.is_replace {
+                                RegExp::run_fused_replace_matcher(matcher, op.flags, li, input);
+                            } else {
+                                RegExp::run_fused_exec_matcher(matcher, op.flags, li, input);
+                            }
+                        }
+                    }
+                }
+                cur += 1;
+            }
+        }
+
+        cur
+    };
+
+    let executed = cur - i_start;
+    if executed > 0 {
+        context
+            .vm
+            .set_register(site.i_reg as usize, JsValue::new(cur));
+        context.preemption_countdown = context.preemption_countdown.saturating_sub(executed);
+        for slot in &state_slots {
+            if i32::try_from(slot.last_index).ok() != slot.initial_i32
+                && let Ok(mut obj) = slot.obj.try_borrow_mut()
+            {
+                obj.properties_mut().storage[0] = JsValue::new(slot.last_index);
+            }
+        }
+    }
+
+    u8::from(cur == end)
 }

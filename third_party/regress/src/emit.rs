@@ -1,6 +1,6 @@
 //! Regex compiler back-end: transforms IR into a CompiledRegex
 
-use crate::bytesearch::{AsciiBitmap, ByteArraySet};
+use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteSet, charset_contains};
 use crate::insn::{CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH};
 use crate::ir;
 use crate::ir::Node;
@@ -286,6 +286,7 @@ impl Emitter {
                             min_iters: quant.min,
                             max_iters: quant.max.unwrap_or(usize::MAX),
                             greedy: quant.greedy,
+                            possessive: false,
                         });
                         stack.push(Emitter::Node(loopee));
                     }
@@ -481,6 +482,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             fold_end_anchored_char_loops(&mut stripped);
             fold_char_pairs(&mut stripped);
             fold_alt_guards(&mut stripped);
+            fold_possessive_loops(&mut stripped, &result.brackets);
             result.insns_no_captures = Some(stripped.into_boxed_slice());
             result.loops_no_captures = stripped_loops;
         }
@@ -488,6 +490,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     if !n.flags.no_opt {
         fold_char_pairs(&mut result.insns);
         fold_alt_guards(&mut result.insns);
+        fold_possessive_loops(&mut result.insns, &result.brackets);
     }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
@@ -776,13 +779,147 @@ fn fold_alt_guards(insns: &mut [Insn]) {
         if let Insn::Alt { secondary } = insns[index] {
             match insns[index + 1] {
                 Insn::Char(ch) => {
-                    insns[index] = Insn::AltIfChar { ch, secondary };
+                    insns[index] = Insn::AltIfChar {
+                        ch,
+                        secondary,
+                        infallible: false,
+                    };
                 }
                 Insn::CharPair(pair) => {
-                    insns[index] = Insn::AltIfCharPair { pair, secondary };
+                    insns[index] = Insn::AltIfCharPair {
+                        pair,
+                        secondary,
+                        infallible: false,
+                    };
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// Returns true if a single-character loop body instruction can never match `ch`.
+fn body_disjoint_from_char(body: &Insn, ch: u32, brackets: &[CompiledBracket]) -> bool {
+    match body {
+        Insn::Char(c) => *c != ch,
+        Insn::AsciiBracket(bitmap) => ch > 127 || !bitmap.contains(ch as u8),
+        Insn::Bracket(idx) => !brackets[*idx].matches(ch),
+        Insn::CharSet(chars) => !charset_contains(chars, ch),
+        Insn::ByteSet2(bs) => ch <= 127 && !bs.contains(ch as u8),
+        Insn::ByteSet3(bs) => ch <= 127 && !bs.contains(ch as u8),
+        Insn::ByteSet4(bs) => ch <= 127 && !bs.contains(ch as u8),
+        Insn::MatchAnyExceptLineTerminator => matches!(ch, 0x0A | 0x0D | 0x2028 | 0x2029),
+        _ => false,
+    }
+}
+
+/// Annotate `Loop1CharBody` instructions that can never backtrack (`possessive = true`)
+/// and `AltIfChar`/`AltIfCharPair` instructions whose primary continuation always succeeds
+/// (`infallible = true`).
+fn fold_possessive_loops(insns: &mut [Insn], brackets: &[CompiledBracket]) {
+    let len = insns.len();
+    if len == 0 {
+        return;
+    }
+    let mut infallible = Vec::new();
+    infallible.resize(len, false);
+
+    // Bottom-up pass over strictly forward control-flow edges to find instructions
+    // that are guaranteed to reach `Insn::Goal` without backtracking past entry.
+    for ip in (0..len).rev() {
+        infallible[ip] = match &insns[ip] {
+            Insn::Goal => true,
+            Insn::BeginCaptureGroup(_) | Insn::EndCaptureGroup(_) | Insn::ResetCaptureGroup(_) => {
+                ip + 1 < len && infallible[ip + 1]
+            }
+            Insn::Jump { target } => {
+                let target = *target as usize;
+                target > ip && target < len && infallible[target]
+            }
+            Insn::Alt { secondary } => {
+                let sec = *secondary as usize;
+                (ip + 1 < len && infallible[ip + 1]) || (sec > ip && sec < len && infallible[sec])
+            }
+            Insn::AltIfChar { secondary, .. } | Insn::AltIfCharPair { secondary, .. } => {
+                let sec = *secondary as usize;
+                sec > ip && sec < len && infallible[sec]
+            }
+            Insn::Loop1CharBody { min_iters: 0, .. } => ip + 2 < len && infallible[ip + 2],
+            Insn::EnterLoop(lf) if lf.min_iters == 0 => {
+                let exit = lf.exit as usize;
+                exit > ip && exit < len && infallible[exit]
+            }
+            _ => false,
+        };
+    }
+
+    for ip in 0..len {
+        match insns[ip] {
+            Insn::AltIfChar {
+                ch,
+                secondary,
+                infallible: _,
+            } => {
+                if ip + 2 < len && infallible[ip + 2] {
+                    insns[ip] = Insn::AltIfChar {
+                        ch,
+                        secondary,
+                        infallible: true,
+                    };
+                }
+            }
+            Insn::AltIfCharPair {
+                pair,
+                secondary,
+                infallible: _,
+            } => {
+                if ip + 3 < len && infallible[ip + 3] {
+                    insns[ip] = Insn::AltIfCharPair {
+                        pair,
+                        secondary,
+                        infallible: true,
+                    };
+                }
+            }
+            Insn::Loop1CharBody {
+                min_iters,
+                max_iters,
+                greedy,
+                possessive: false,
+            } if ip + 2 < len => {
+                let mut is_possessive = infallible[ip + 2];
+                if !is_possessive && greedy {
+                    let mut next = ip + 2;
+                    while next < len
+                        && matches!(
+                            insns[next],
+                            Insn::BeginCaptureGroup(_)
+                                | Insn::EndCaptureGroup(_)
+                                | Insn::ResetCaptureGroup(_)
+                        )
+                    {
+                        next += 1;
+                    }
+                    let next_char = match insns.get(next) {
+                        Some(&Insn::Char(ch)) | Some(&Insn::CharPair([ch, _])) => Some(ch),
+                        _ => None,
+                    };
+                    if let Some(ch) = next_char
+                        && body_disjoint_from_char(&insns[ip + 1], ch, brackets)
+                    {
+                        is_possessive = true;
+                    }
+                }
+                if is_possessive {
+                    insns[ip] = Insn::Loop1CharBody {
+                        min_iters,
+                        max_iters,
+                        greedy,
+                        possessive: true,
+                    };
+                }
+            }
+            _ => {}
         }
     }
 }

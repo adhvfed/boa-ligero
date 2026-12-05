@@ -672,3 +672,304 @@ fn discarded_exec_and_replace_under_the_jit_match_the_interpreter() {
     let stats = jit.jit_stats().expect("active JIT");
     assert!(stats.native_compilations > 0, "{stats:?}");
 }
+
+#[test]
+fn possessive_loops_and_infallible_alts_preserve_backtracking() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const urlRe = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+            // Full URL with port, query, fragment
+            const m1 = urlRe.exec("http://example.com:8080/a/b?k=v#top");
+            if (!m1 || m1[3] !== "http" || m1[4] !== "example.com" || m1[6] !== "8080"
+                || m1[7] !== "/a/b" || m1[9] !== "k=v" || m1[11] !== "top") {
+                return false;
+            }
+            // Colon NOT followed by digits must backtrack out of (:(\d+))?
+            const m2 = urlRe.exec("http://example.com:/path?q=1#h");
+            if (!m2 || m2[3] !== "http" || m2[4] !== "example.com" || m2[6] !== undefined
+                || m2[7] !== ":/path" || m2[9] !== "q=1" || m2[11] !== "h") {
+                return false;
+            }
+            // Relative path (no scheme) must backtrack out of outer optional group
+            const m3 = urlRe.exec("/rel/path?x=1");
+            if (!m3 || m3[1] !== undefined || m3[7] !== "/rel/path" || m3[9] !== "x=1") {
+                return false;
+            }
+            // Scheme-like word without :// must backtrack out of outer optional group
+            const m4 = urlRe.exec("foo:bar");
+            if (!m4 || m4[1] !== undefined || m4[7] !== "foo:bar") {
+                return false;
+            }
+            // Disjoint greedy vs non-greedy and lookbehind
+            if (/a+?b/.exec("aaab")[0] !== "aaab") return false;
+            if (/(?<=a+)b/.exec("aaab")[0] !== "b") return false;
+            if ("  hi  ".replace(/^\s*|\s*$/g, "") !== "hi") return false;
+            if ("plain".replace(/^\s*|\s*$/g, "") !== "plain") return false;
+            return true;
+        })()
+        "#,
+    )]);
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_regexp_loops_match_interpreter() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        var gUrlRe = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+        var gTrimRe = /^\s*|\s*$/g;
+        var gGlobalRe = /ab/g;
+        var gStickyRe = /ab/y;
+        var gData = [
+            "http://example.com:80/x?a=1#b",
+            "  ab ab  ",
+            "abab",
+            "Ωab😀ab",
+            "  no-match  ",
+            "ab",
+        ];
+
+        function runVarAndLet() {
+            var out = [];
+            gGlobalRe.lastIndex = 0;
+            gStickyRe.lastIndex = 0;
+
+            for (var i = 0; i < 6; i++) {
+                gUrlRe.exec(gData[i]);
+            }
+            out.push(gUrlRe.lastIndex);
+
+            for (var i = 0; i < 6; i++) {
+                gGlobalRe.exec(gData[i]);
+            }
+            out.push(gGlobalRe.lastIndex);
+
+            for (let i = 0; i < 6; i++) {
+                gStickyRe.exec(gData[i]);
+            }
+            out.push(gStickyRe.lastIndex);
+
+            // Literal /.../g must start at lastIndex 0 each iteration
+            for (var i = 0; i < 6; i++) {
+                /ab/g.exec(gData[i]);
+            }
+
+            // Inclusive <= bound and non-zero start
+            gGlobalRe.lastIndex = 0;
+            for (let i = 2; i <= 5; i++) {
+                gGlobalRe.exec(gData[i]);
+            }
+            out.push(gGlobalRe.lastIndex);
+
+            // Replace with global regex and literal regex, plus live local array
+            var localArr = ["  a  ", "  b  ", "  c  ", "  d  "];
+            gTrimRe.lastIndex = 5;
+            for (var i = 0; i < 4; i++) {
+                localArr[i].replace(gTrimRe, "");
+            }
+            out.push(gTrimRe.lastIndex, localArr.length, localArr[0]);
+
+            for (let i = 0; i < 4; i++) {
+                localArr[i].replace(/^\s*|\s*$/g, "x");
+            }
+
+            // Multi-op loop with aliased global regexes
+            gGlobalRe.lastIndex = 0;
+            var gAlias = gGlobalRe;
+            var a2 = ["abab", "ab", "abab", "xx"];
+            for (var i = 0; i < 4; i++) {
+                gGlobalRe.exec(a2[i]);
+                gAlias.exec(a2[i]);
+                a2[i].replace(gTrimRe, "");
+                /ab/g.exec(a2[i]);
+            }
+            out.push(gGlobalRe.lastIndex, gTrimRe.lastIndex);
+
+            // Empty loop must not touch lastIndex
+            gGlobalRe.lastIndex = 9;
+            for (var i = 4; i < 4; i++) {
+                gGlobalRe.exec(a2[i]);
+            }
+            out.push(gGlobalRe.lastIndex);
+
+            return out.join(",");
+        }
+
+        [runVarAndLet(), runVarAndLet(), runVarAndLet()].join("|");
+    "#;
+
+    let mut interpreter = Context::default();
+    let reference = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpret");
+
+    let mut jit = Context::builder().jit(true).build().expect("JIT context");
+    crate::jit::configure_for_tests(&mut jit, false);
+    let compiled = jit
+        .eval(Source::from_bytes(source))
+        .expect("compile and run");
+    assert_eq!(compiled, reference);
+    let stats = jit.jit_stats().expect("active JIT");
+    assert!(stats.native_compilations > 0, "{stats:?}");
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_regexp_loop_deopt_and_edge_cases_match_interpreter() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        function runSingleExec(re, arr, n) {
+            for (var i = 0; i < n; i++) {
+                re.exec(arr[i]);
+            }
+            return re.lastIndex;
+        }
+
+        function runMultiOp(reA, reB, arrA, arrB, n) {
+            for (var i = 0; i < n; i++) {
+                reA.exec(arrA[i]);
+                reB.exec(arrB[i]);
+                arrA[i].replace(reA, "");
+            }
+            return reA.lastIndex + ":" + reB.lastIndex;
+        }
+
+        function runReplace(re, arr, n) {
+            for (var i = 0; i < n; i++) {
+                arr[i].replace(re, "$&");
+            }
+            return re.lastIndex;
+        }
+
+        var log = [];
+
+        // Warm up JIT on dense string arrays
+        var reG = /a/g;
+        var reS = /a/y;
+        var strs = ["aa", "aa", "aa", "aa"];
+        for (var w = 0; w < 3; w++) {
+            log.push(runSingleExec(reG, strs, 4));
+            log.push(runMultiOp(reG, reS, strs, strs, 4));
+            log.push(runReplace(reG, strs, 4));
+        }
+
+        // 1. Non-string element mid-array in single-op and multi-op loops
+        var trickyReA = /a/g;
+        var trickyReB = /a/g;
+        var mixedA = ["aa", "aa", "aa"];
+        var mixedB = [
+            "aa",
+            { toString() { log.push("toStr:" + trickyReA.lastIndex + ":" + trickyReB.lastIndex); return "aa"; } },
+            "aa",
+        ];
+        log.push(runMultiOp(trickyReA, trickyReB, mixedA, mixedB, 3));
+
+        // 2. OOB array (arr.length < limit) -> undefined coerced to "undefined"
+        var reUndef = /und/g;
+        log.push(runSingleExec(reUndef, ["und"], 3));
+
+        // 3. Sparse array with getter
+        var sparse = ["a", , "a"];
+        Object.defineProperty(sparse, 1, {
+            get() { log.push("getter"); return "a"; },
+            configurable: true,
+        });
+        var reSparse = /a/g;
+        log.push(runSingleExec(reSparse, sparse, 3));
+
+        // 4. Custom lastIndex object with valueOf side effect
+        var reObjLi = /a/;
+        reObjLi.lastIndex = { valueOf() { log.push("li_val"); return 0; } };
+        log.push(typeof runSingleExec(reObjLi, ["a", "a"], 2));
+
+        // 5. Sticky replace
+        var reStickyRep = /a/y;
+        reStickyRep.lastIndex = 0;
+        log.push(runReplace(reStickyRep, ["aa", "aa"], 2));
+
+        // 6. Own shadowing exec
+        var reOwn = /a/g;
+        reOwn.exec = function(s) { log.push("own:" + s); return null; };
+        runSingleExec(reOwn, ["x", "y"], 2);
+
+        // 7. Monkey-patched RegExp.prototype.exec
+        var origExec = RegExp.prototype.exec;
+        RegExp.prototype.exec = function(s) { log.push("protoExec:" + s); return null; };
+        runSingleExec(/a/g, ["p", "q"], 2);
+        RegExp.prototype.exec = origExec;
+
+        // 8. Monkey-patched String.prototype.replace
+        var origReplace = String.prototype.replace;
+        String.prototype.replace = function(r, v) { log.push("protoRep:" + this + ":" + v); return ""; };
+        runReplace(/a/g, ["r"], 1);
+        String.prototype.replace = origReplace;
+
+        log.join(",");
+    "#;
+
+    let mut interpreter = Context::default();
+    let reference = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpret");
+
+    let mut jit = Context::builder().jit(true).build().expect("JIT context");
+    crate::jit::configure_for_tests(&mut jit, false);
+    let compiled = jit
+        .eval(Source::from_bytes(source))
+        .expect("compile and run");
+    assert_eq!(compiled, reference);
+    let stats = jit.jit_stats().expect("active JIT");
+    assert!(stats.native_compilations > 0, "{stats:?}");
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_regexp_loop_respects_loop_iteration_limit() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        function run(re, arr, n) {
+            for (var i = 0; i < n; i++) {
+                re.exec(arr[i]);
+            }
+            return re.lastIndex;
+        }
+        var re = /a/g;
+        var arr = [];
+        for (var i = 0; i < 40; i++) arr.push("aa");
+        run(re, arr, 2);
+        run(re, arr, 2);
+        run(re, arr, 40);
+    "#;
+
+    let mut interpreter = Context::default();
+    interpreter
+        .runtime_limits_mut()
+        .set_loop_iteration_limit(10);
+    let interp_err = interpreter
+        .eval(Source::from_bytes(source))
+        .expect_err("interpreter should abort at loop limit");
+
+    let mut jit = Context::builder().jit(true).build().expect("JIT context");
+    crate::jit::configure_for_tests(&mut jit, false);
+    jit.runtime_limits_mut().set_loop_iteration_limit(10);
+    let jit_err = jit
+        .eval(Source::from_bytes(source))
+        .expect_err("JIT should abort fused regexp loop at loop limit");
+    assert_eq!(jit_err.to_string(), interp_err.to_string());
+}
