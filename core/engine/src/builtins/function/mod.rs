@@ -323,10 +323,10 @@ impl OrdinaryFunction {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) fn compiled_code_gc(&self) -> Option<Gc<CodeBlock>> {
-        if !self.code.is_lazy() {
-            Some(self.code.clone())
-        } else {
+        if self.code.is_lazy() {
             self.code.lazy_compiled.get().cloned()
+        } else {
+            Some(self.code.clone())
         }
     }
 
@@ -1412,6 +1412,35 @@ pub(crate) fn construct_receiver(
         .constructor_prototypes()
         .remember_instance_shape(&prototype, this.borrow().shape());
     Ok(this)
+}
+
+/// Fast-path `OrdinaryCreateFromConstructor` for ordinary base constructors
+/// whose own `prototype` data property holds an object. Returns `None` without
+/// invoking getters or mutating state if the constructor requires the slow path.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) fn try_construct_ordinary_receiver(
+    constructor: &JsObject,
+    context: &mut Context,
+) -> Option<JsObject> {
+    let prototype = template_function_prototype(constructor, context)
+        .or_else(|| context.constructor_prototypes().own_prototype(constructor))?;
+    if let Some(shape) = context.constructor_prototypes().instance_shape(&prototype) {
+        return Some(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast());
+    }
+    let this = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        prototype.clone(),
+        OrdinaryObject,
+    )
+    .upcast();
+    context
+        .constructor_prototypes()
+        .remember_instance_shape(&prototype, this.borrow().shape());
+    Some(this)
 }
 
 /// Construct an instance of this object with the specified arguments.
