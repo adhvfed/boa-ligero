@@ -2219,3 +2219,191 @@ fn object_and_array_literals_and_string_concat_run_natively_including_recursion(
     assert!(stats.exits <= 2, "{stats:?}");
 }
 
+#[test]
+fn fast_apply_forward_class_create_construct_and_edge_cases() {
+    const SOURCE: &str = r#"
+        const Class = {
+            create() {
+                return function () {
+                    this.initialize.apply(this, arguments);
+                };
+            },
+            createReturning() {
+                return function () {
+                    return this.initialize.apply(this, arguments);
+                };
+            },
+        };
+
+        const Vector = Class.create();
+        Vector.prototype = {
+            x: 0,
+            y: 0,
+            z: 0,
+            initialize(x, y, z) {
+                this.x = x ? x : 0;
+                this.y = y ? y : 0;
+                this.z = z ? z : 0;
+            },
+        };
+
+        const Color = Class.create();
+        Color.prototype = {
+            r: 0,
+            g: 0,
+            b: 0,
+            initialize(r, g, b) {
+                if (!r) r = 0;
+                if (!g) g = 0;
+                if (!b) b = 0;
+                this.r = r;
+                this.g = g;
+                this.b = b;
+            },
+        };
+
+        // Non-returning wrapper MUST ignore an object returned by initialize.
+        const IgnoreReturn = Class.create();
+        IgnoreReturn.prototype = {
+            initialize(v, override) {
+                this.v = v;
+                return override;
+            },
+        };
+
+        // Returning wrapper MUST return an object returned by initialize, or `this` for primitives.
+        const ForwardReturn = Class.createReturning();
+        ForwardReturn.prototype = {
+            initialize(v, override) {
+                this.v = v;
+                return override;
+            },
+        };
+
+        function makeVec(a, b, c) {
+            return new Vector(a, b, c);
+        }
+        function makeCol(a, b, c) {
+            return new Color(a, b, c);
+        }
+        function makeIgnored(v, o) {
+            return new IgnoreReturn(v, o);
+        }
+        function makeForwarded(v, o) {
+            return new ForwardReturn(v, o);
+        }
+
+        // Warm up Class.create() constructors (multiple classes sharing one wrapper CodeBlock).
+        let warm = 0;
+        for (let i = 0; i < 60; ++i) {
+            const v = makeVec(i, i + 1, i + 2);
+            const c = makeCol(i, 0, 2);
+            warm += v.x + v.y + v.z + c.r + c.g + c.b;
+        }
+
+        // Verify return-value semantics of non-returning vs returning ApplyForward wrappers.
+        const sentinel = { tag: 999 };
+        let ignOk = true;
+        let fwdObjOk = true;
+        let fwdPrimOk = true;
+        for (let i = 0; i < 30; ++i) {
+            const a = makeIgnored(i, sentinel);
+            if (a === sentinel || a.v !== i || !(a instanceof IgnoreReturn)) ignOk = false;
+            const b = makeForwarded(i, sentinel);
+            if (b !== sentinel) fwdObjOk = false;
+            const c = makeForwarded(i, 42);
+            if (c.v !== i || !(c instanceof ForwardReturn)) fwdPrimOk = false;
+        }
+        const returnRes = ignOk + ':' + fwdObjOk + ':' + fwdPrimOk;
+
+        // Mutated prototype object and non-object prototype fallback.
+        const savedProto = Vector.prototype;
+        Vector.prototype = {
+            initialize(x, y, z) {
+                this.x = x * 10;
+                this.y = y * 10;
+                this.z = z * 10;
+            },
+        };
+        const mutatedVec = makeVec(1, 2, 3);
+        const mutatedRes = (mutatedVec instanceof Vector) + ':' + mutatedVec.x + ':' + mutatedVec.y;
+        Vector.prototype = savedProto;
+
+        // Getter on initialize must be invoked rather than bypassed.
+        let getterHits = 0;
+        const getterProto = {};
+        Object.defineProperty(getterProto, 'initialize', {
+            get() {
+                getterHits++;
+                return function (x) { this.x = x + 100; };
+            },
+        });
+        Vector.prototype = getterProto;
+        const getterVec = makeVec(5, 0, 0);
+        const getterRes = getterHits + ':' + getterVec.x;
+        Vector.prototype = savedProto;
+
+        // Proxy prototype must trap property reads.
+        let proxyGets = 0;
+        Vector.prototype = new Proxy(savedProto, {
+            get(target, prop, receiver) {
+                if (prop === 'initialize') proxyGets++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        const proxyVec = makeVec(2, 3, 4);
+        const proxyRes = proxyGets + ':' + proxyVec.x + ':' + proxyVec.z;
+        Vector.prototype = savedProto;
+
+        // Overridden Function.prototype.apply must be respected.
+        const savedApply = Function.prototype.apply;
+        let customApplyHits = 0;
+        Function.prototype.apply = function (thisArg, args) {
+            customApplyHits++;
+            return savedApply.call(this, thisArg, [args[0] + 50, args[1], args[2]]);
+        };
+        const applyVec = makeVec(1, 2, 3);
+        Function.prototype.apply = savedApply;
+        const applyRes = customApplyHits + ':' + applyVec.x;
+
+        // `new.target` inside `initialize` (called via `.apply`) must be undefined.
+        const NewTargetClass = Class.create();
+        NewTargetClass.prototype = {
+            initialize(x) {
+                this.x = x;
+                this.nt = new.target === undefined;
+            },
+        };
+        function makeNT(x) { return new NewTargetClass(x); }
+        let ntOk = true;
+        for (let i = 0; i < 20; ++i) {
+            const inst = makeNT(i);
+            if (!inst.nt || inst.x !== i) ntOk = false;
+        }
+
+        // Runtime exception inside pure initialize (null deref) must unwind cleanly.
+        const ReadClass = Class.create();
+        ReadClass.prototype = {
+            initialize(obj) {
+                this.val = obj.val;
+            },
+        };
+        function makeRead(o) { return new ReadClass(o); }
+        let readSum = 0;
+        for (let i = 0; i < 20; ++i) readSum += makeRead({ val: i }).val;
+        let threwTypeErr = false;
+        try {
+            makeRead(null);
+        } catch (e) {
+            threwTypeErr = e instanceof TypeError;
+        }
+
+        [warm, returnRes, mutatedRes, getterRes, proxyRes, applyRes, ntOk, readSum, threwTypeErr].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "7380|true:true:true|true:10:20|1:105|1:2:4|1:51|true|190|true",
+    );
+    assert!(stats.constructor_calls >= 100, "{stats:?}");
+}
+
