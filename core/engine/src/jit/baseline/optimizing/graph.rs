@@ -17,7 +17,7 @@ use crate::{
     environments::{DeclarativeEnvironment, Environment},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        IndexedProperties, PROTOTYPE,
+        ErasedObject, IndexedProperties, PROTOTYPE,
         internal_methods::prototype::{has_fixed_builtin, ordinary_chain_contains},
         shape::{Shape, SharedShape, slot::SlotAttributes},
     },
@@ -729,15 +729,19 @@ pub(super) enum Intrinsic {
     Abs,
     Min,
     Max,
+    MathRandom,
+    MathPow,
+    ArrayPush,
+    ArrayPop,
 }
 
 impl Intrinsic {
     /// The built-in that a callee is, when it takes `arguments` arguments.
     pub(super) fn of(callee: &JsValue, arguments: usize) -> Option<Self> {
-        use crate::builtins::math::Math;
+        use crate::builtins::{array::Array, math::Math};
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
-        let candidates: [(NativeFunctionPointer, Self); 7] = [
+        let candidates: [(NativeFunctionPointer, Self); 11] = [
             (Math::sqrt, Self::Sqrt),
             (Math::floor, Self::Floor),
             (Math::ceil, Self::Ceil),
@@ -745,6 +749,10 @@ impl Intrinsic {
             (Math::abs, Self::Abs),
             (Math::min, Self::Min),
             (Math::max, Self::Max),
+            (Math::random, Self::MathRandom),
+            (Math::pow, Self::MathPow),
+            (Array::push, Self::ArrayPush),
+            (Array::pop, Self::ArrayPop),
         ];
         let (_, kind) = candidates
             .into_iter()
@@ -754,7 +762,8 @@ impl Intrinsic {
 
     const fn arguments(self) -> usize {
         match self {
-            Self::Min | Self::Max => 2,
+            Self::MathRandom | Self::ArrayPop => 0,
+            Self::Min | Self::Max | Self::MathPow => 2,
             _ => 1,
         }
     }
@@ -781,7 +790,9 @@ impl Selected {
                 .iter()
                 .filter(|op| match op.step {
                     Step::Construct(_) => true,
-                    Step::Call(_) => !self.calls.contains_key(&op.pc),
+                    Step::Call(_) => {
+                        !self.calls.contains_key(&op.pc) && !self.intrinsics.contains_key(&op.pc)
+                    }
                     _ => false,
                 })
                 .nth(1)
@@ -1549,4 +1560,150 @@ extern "C" fn equal(
         }
     }
     2
+}
+
+extern "C" fn math_random() -> f64 {
+    rand::random::<f64>()
+}
+
+extern "C" fn math_pow(base: f64, exponent: f64) -> f64 {
+    // Match ECMAScript Number::exponentiate edge cases where Rust's `f64::powf` differs.
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return f64::NAN;
+    }
+    base.powf(exponent)
+}
+
+fn chain_has_no_elements(array: &ErasedObject) -> bool {
+    let mut next = array.shape().prototype();
+    for _ in 0..4 {
+        let Some(prototype) = next else {
+            return true;
+        };
+        if !prototype.uses_ordinary_property_reads() {
+            return false;
+        }
+        let Ok(borrowed) = prototype.try_borrow() else {
+            return false;
+        };
+        if !borrowed.properties().indexed_properties.is_known_empty() {
+            return false;
+        }
+        next = borrowed.shape().prototype();
+    }
+    false
+}
+
+fn plain_dense_array_length(array: &ErasedObject, array_shape: usize) -> Option<usize> {
+    if array.properties().shape.to_addr_usize() != array_shape {
+        return None;
+    }
+    let length = usize::try_from(array.properties().storage[0].as_i32()?).ok()?;
+    (array.properties().indexed_properties.dense_len()? == length).then_some(length)
+}
+
+extern "C" fn array_push(
+    receiver_owner: *const JsValue,
+    bits: u64,
+    owner: *const JsValue,
+    array_shape: usize,
+) -> u64 {
+    // SAFETY: receiver_owner and non-null owner point to live rooted JsValues.
+    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return JsValue::null().jit_bits();
+    };
+    if !object.is_array() {
+        return JsValue::null().jit_bits();
+    }
+    let Ok(mut array) = object.try_borrow_mut() else {
+        return JsValue::null().jit_bits();
+    };
+    let Some(length) = plain_dense_array_length(&array, array_shape) else {
+        return JsValue::null().jit_bits();
+    };
+    let Some(new_length) = length
+        .checked_add(1)
+        .and_then(|len| i32::try_from(len).ok())
+    else {
+        return JsValue::null().jit_bits();
+    };
+    if !array.extensible || !chain_has_no_elements(&array) {
+        return JsValue::null().jit_bits();
+    }
+    let primitive;
+    // SAFETY: only non-owning primitives have a null owner.
+    let value = if let Some(owner) = unsafe { owner.as_ref() } {
+        owner
+    } else {
+        primitive = unsafe { JsValue::from_jit_primitive(bits) };
+        &primitive
+    };
+    let properties = array.properties_mut();
+    let pushed = properties.indexed_properties.push_dense(value);
+    debug_assert!(pushed, "dense storage always accepts a push");
+    properties.storage[0] = JsValue::new(new_length);
+    JsValue::new(new_length).jit_bits()
+}
+
+extern "C" fn array_pop(
+    activation: *mut Activation,
+    receiver_owner: *const JsValue,
+    array_shape: usize,
+    out: *mut Value,
+) -> u8 {
+    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
+    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    if !object.is_array() {
+        return 0;
+    }
+    let Ok(mut array) = object.try_borrow_mut() else {
+        return 0;
+    };
+    let Some(length) = plain_dense_array_length(&array, array_shape) else {
+        return 0;
+    };
+    if length == 0 {
+        // SAFETY: caller provides a valid writable Value slot.
+        unsafe {
+            out.write(Value {
+                bits: JsValue::undefined().jit_bits(),
+                owner: ptr::null(),
+            });
+        }
+        return 1;
+    }
+    // Check root capacity before mutating the array when the popped element may
+    // require a root slot (non-primitive heap value in DenseElement).
+    let needs_root = matches!(
+        array.properties().indexed_properties,
+        IndexedProperties::DenseElement(_)
+    );
+    if needs_root && unsafe { (*activation).roots.is_full() } {
+        return 0;
+    }
+    let properties = array.properties_mut();
+    let Some(element) = properties.indexed_properties.pop_dense() else {
+        return 0;
+    };
+    properties.storage[0] = JsValue::new(length as i32 - 1);
+    let bits = element.jit_bits();
+    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        // SAFETY: activation is live and checked to have root capacity above.
+        unsafe { (*activation).roots.push(element) }
+    } else {
+        ptr::null()
+    };
+    debug_assert!(
+        !needs_root
+            || owner.is_null() == (bits & JsValue::JIT_KIND_MASK < JsValue::JIT_FIRST_POINTER_TAG)
+    );
+    // SAFETY: caller provides a valid writable Value slot.
+    unsafe {
+        out.write(Value { bits, owner });
+    }
+    1
 }

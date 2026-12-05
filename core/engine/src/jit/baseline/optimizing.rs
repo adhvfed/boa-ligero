@@ -177,6 +177,10 @@ impl RootSlots {
         }
     }
 
+    fn is_full(&self) -> bool {
+        self.len.get() >= MAX_ROOTS
+    }
+
     fn push(&self, value: JsValue) -> *const JsValue {
         let index = self.len.get();
         let Some(slot) = self.slots.get(index) else {
@@ -655,9 +659,14 @@ impl Snapshot {
         let frame = ctx.vm.frame_mut();
         frame.pc = self.pc;
         frame.loop_iteration_count = self.loop_iterations;
-        frame.binding_stack.clear();
-        for binding in self.bindings {
-            frame.binding_stack.push(binding);
+        if let Some(cold) = frame.cold.as_deref_mut() {
+            cold.binding_stack.clear();
+        }
+        if !self.bindings.is_empty() {
+            let stack = &mut frame.cold_mut().binding_stack;
+            for binding in self.bindings {
+                stack.push(binding);
+            }
         }
         for (index, value) in self.registers.into_iter().enumerate() {
             ctx.vm.set_register(index, value);
@@ -727,9 +736,15 @@ impl SavedFrame {
             if function.plan.has_loop_count {
                 frame.loop_iteration_count = self.loop_iterations.assume_init();
             }
-            frame.binding_stack.clear();
-            for binding in binding_references(function, pc) {
-                frame.binding_stack.push(binding);
+            if let Some(cold) = frame.cold.as_deref_mut() {
+                cold.binding_stack.clear();
+            }
+            let bindings = binding_references(function, pc);
+            if !bindings.is_empty() {
+                let stack = &mut frame.cold_mut().binding_stack;
+                for binding in bindings {
+                    stack.push(binding);
+                }
             }
             let registers = function.code().register_count as usize;
             let end = registers + self.operands;
@@ -1188,7 +1203,9 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
                 .is_none_or(|caller| caller.extra_frames == 0)
         {
             let frame = ctx.vm.frames.last_mut().expect("materialized caller");
-            frame.binding_stack.clear();
+            if let Some(cold) = frame.cold.as_deref_mut() {
+                cold.binding_stack.clear();
+            }
             let frame = ctx.vm.frames.last().expect("materialized caller");
             ctx.vm.stack.truncate_to_operands(frame);
         } else {
@@ -1230,7 +1247,11 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
             let registers = function.code().register_count as usize;
             let vm_frame = ctx.vm.frame();
             let operands = ctx.vm.stack.frame_operands(vm_frame).to_vec();
-            let bindings = vm_frame.binding_stack.iter().cloned().collect();
+            let bindings = vm_frame
+                .cold
+                .as_deref()
+                .map(|cold| cold.binding_stack.iter().cloned().collect())
+                .unwrap_or_default();
             let pc = vm_frame.pc;
             let loop_iterations = vm_frame.loop_iteration_count;
             let accumulator = ctx.vm.take_return_value();
@@ -1506,15 +1527,35 @@ impl Tier {
     fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
         if let Some(kind) = graph::Intrinsic::of(&exit.callee, exit.arguments) {
             let site = (exit.code, exit.pc);
-            if self.intrinsics.len() < MAX_SITES && !self.intrinsics.contains_key(&site) {
-                self.intrinsics.insert(site, (exit.callee.clone(), kind));
+            let inserted =
+                if !self.intrinsics.contains_key(&site) && self.intrinsics.len() < MAX_SITES {
+                    self.intrinsics.insert(site, (exit.callee.clone(), kind));
+                    true
+                } else {
+                    false
+                };
+            if inserted
+                || (self.intrinsics.contains_key(&site)
+                    && !artifact.dependencies.has_intrinsic(exit.code, exit.pc))
+            {
                 // The caller and the entry both embedded the exit.
                 if let Some(Some(caller)) = self.functions.get(&exit.caller)
                     && let Some(previous) = &caller.artifact
+                    && !previous.dependencies.has_intrinsic(exit.code, exit.pc)
                 {
                     previous.refresh_call_targets();
                 }
-                artifact.refresh_call_targets();
+                if !artifact.dependencies.has_intrinsic(exit.code, exit.pc) {
+                    artifact.refresh_call_targets();
+                }
+                for key in [exit.caller, entry] {
+                    if let Some(Some(candidate)) = self.functions.get_mut(&key) {
+                        candidate.dependency_refresh = true;
+                        if from_loop {
+                            candidate.loop_refresh = true;
+                        }
+                    }
+                }
             }
             return;
         }
