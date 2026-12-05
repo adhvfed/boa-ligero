@@ -21,9 +21,8 @@ impl DefVar {
         let binding_locator = context.vm.frame().code_block.bindings[usize::from(index)].clone();
 
         {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame.environments.put_value_if_uninitialized(
+            let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+            environments.put_value_if_uninitialized(
                 binding_locator.scope(),
                 binding_locator.binding_index(),
                 JsValue::undefined(),
@@ -52,9 +51,8 @@ impl DefEvalVar {
         }
 
         {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame.environments.put_value_if_uninitialized(
+            let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+            environments.put_value_if_uninitialized(
                 binding_locator.scope(),
                 binding_locator.binding_index(),
                 JsValue::undefined(),
@@ -121,9 +119,8 @@ impl PutLexicalValue {
         let value = context.vm.get_register(value.into()).clone();
         let binding_locator = context.vm.frame().code_block.bindings[usize::from(index)].clone();
         {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame.environments.put_lexical_value(
+            let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+            environments.put_lexical_value(
                 binding_locator.scope(),
                 binding_locator.binding_index(),
                 value,

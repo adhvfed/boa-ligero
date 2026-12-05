@@ -66,9 +66,8 @@ pub(crate) struct GeneratorContext {
 impl GeneratorContext {
     /// Creates a new `GeneratorContext` from the current `Context` state.
     pub(crate) fn from_current(context: &mut Context, async_generator: Option<JsObject>) -> Self {
+        context.vm.frame_mut().materialize_borrowed();
         let mut frame = context.vm.frame().clone();
-        frame.environments = context.vm.frame().environments.clone();
-        frame.realm = context.realm().clone();
         // Creating or suspending a generator leaves its result on the caller's
         // stack. A resumed frame returns to the host.
         frame.result_place = ResultPlace::STACK;

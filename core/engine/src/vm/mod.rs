@@ -32,8 +32,11 @@ use crate::vm::opcode::OPCODE_HANDLERS;
 #[allow(unused_imports)]
 pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 
+#[cfg(not(feature = "trace"))]
+pub(crate) use call_frame::{CompactActiveRunnable, FrameHandle};
+
 pub(crate) use {
-    call_frame::{CallFrameFlags, ColdFrameState, CompactActiveRunnable},
+    call_frame::{CallFrameFlags, ColdFrameState},
     code_block::{
         CodeBlockFlags, Constant, Handler, compiled_function, create_function_object,
         create_function_object_fast,
@@ -1303,32 +1306,40 @@ impl Vm {
         if depth == self.frames.capacity() {
             self.frames.reserve(1);
         }
-        let active_runnable = if let Some(runnable) = &function.script_or_module {
-            CompactActiveRunnable::from_option_ref(Some(runnable))
-        } else {
-            self.frame().active_runnable.clone()
-        };
-        let environments = function.environments.clone();
-        let env_fp = environments.len() as u32;
-        // SAFETY: The capacity covers the new frame, which is initialized
-        // before the length includes it. The current frame pointer follows the
-        // storage, which the reservation can move.
+        let env_fp = function.environments.len() as u32;
+        // SAFETY:
+        // - The capacity covers the new frame, which is initialized before the length includes it.
+        // - Every caller of `push_direct_frame` keeps the callee `OrdinaryFunction` strongly rooted
+        //   on `vm.stack[frame.function_index()]` for the entire lifetime of this frame; `discard_frame`
+        //   pops this frame BEFORE `vm.stack` is truncated, and `exit_early` / `pop_frame` / `Clone`
+        //   materialize all borrowed handles first.
+        // - When `function.script_or_module` is `None`, the borrowed `active_runnable` comes from
+        //   an ancestor frame that remains on `vm.frames` for the entire lifetime of this frame.
+        // - `Vm::frames` is declared before `Vm::stack`, so `Vm::drop` drops frames while the stack
+        //   is still alive, and `CallFrame::drop` skips dropping borrowed handles.
         unsafe {
+            let active_runnable = if let Some(runnable) = &function.script_or_module {
+                CompactActiveRunnable::borrow_from_option_ref(Some(runnable))
+            } else {
+                self.frame().active_runnable.borrow_copy()
+            };
             let slot = self.frames.as_mut_ptr().add(depth);
             slot.write(CallFrame {
+                code_block: FrameHandle::borrow_copy(code),
                 pc: slots.pc,
                 fp: slots.fp,
-                rp: slots.rp,
                 argument_count: slots.argument_count,
-                this_offset: slots.this_offset,
                 env_fp,
-                flags,
-                ..CallFrame::with_compact_runnable(
-                    code.clone(),
-                    active_runnable,
-                    environments,
-                    function.realm().clone(),
-                )
+                rp: slots.rp,
+                this_offset: slots.this_offset,
+                result_place: ResultPlace::STACK,
+                cold: None,
+                loop_iteration_count: 0,
+                pure_loop_guard_misses: 0,
+                active_runnable: FrameHandle::new(active_runnable),
+                environments: FrameHandle::borrow_copy(&function.environments),
+                realm: FrameHandle::borrow_copy(function.realm()),
+                flags: flags | CallFrameFlags::BORROWED_ALL,
             });
             self.frames.set_len(depth + 1);
             self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot);
@@ -1340,7 +1351,7 @@ impl Vm {
         // yields.
         if frame.active_runnable.is_none() {
             let current = self.frame();
-            frame.active_runnable = current.active_runnable.clone();
+            frame.set_active_runnable((*current.active_runnable).clone());
         }
         self.start_frame();
         self.add_frame(frame);
@@ -1394,14 +1405,17 @@ impl Vm {
         if self.frames.len() <= 1 {
             return None;
         }
-        let popped = self.frames.pop();
+        let mut popped = self.frames.pop()?;
+        // Any frame leaving `Vm::frames` must own all of its GC handles, because
+        // the caller may truncate the stack or move the frame into GC-managed storage.
+        popped.materialize_borrowed();
         // After popping, the previous frame is the new tip. Re-derive
         // `current_frame_ptr` so subsequent `frame()` calls see it.
         // SAFETY: the length check above guarantees `frames` still has at
         // least the dummy frame, so `last_mut()` is `Some`.
         self.current_frame_ptr =
             std::ptr::NonNull::from(unsafe { self.frames.last_mut().unwrap_unchecked() });
-        popped
+        Some(popped)
     }
 
     /// Clears and saves a frame's cold state for reuse by a later frame.
@@ -1428,10 +1442,10 @@ impl Vm {
     /// Pop a frame that has run to its end, or was left by an error. The next frame that
     /// needs cold state can reuse its allocation.
     pub(crate) fn pop_finished_frame(&mut self) -> Option<()> {
-        let mut frame = self.pop_frame()?;
-        if let Some(cold) = frame.cold.take() {
-            self.recycle_cold(cold);
+        if self.frames.len() <= 1 {
+            return None;
         }
+        self.discard_frame();
         Some(())
     }
 
@@ -1459,13 +1473,22 @@ impl Vm {
         unsafe {
             let slot = self.current_frame_ptr.as_ptr();
             let frame = &mut *slot;
-            let cold = frame.cold.take();
             self.frames.set_len(depth - 1);
             self.current_frame_ptr = std::ptr::NonNull::new_unchecked(slot.sub(1));
-            std::ptr::drop_in_place(&raw mut frame.active_runnable);
-            std::ptr::drop_in_place(&raw mut frame.environments);
-            std::ptr::drop_in_place(&raw mut frame.realm);
-            std::ptr::drop_in_place(&raw mut frame.code_block);
+            if frame.flags.contains(CallFrameFlags::BORROWED_ALL) && frame.cold.is_none() {
+                return;
+            }
+            self.discard_frame_slow(slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn discard_frame_slow(&mut self, slot: *mut CallFrame) {
+        // SAFETY: `slot` points to the frame just excluded from `self.frames`.
+        unsafe {
+            let cold = (*slot).cold.take();
+            std::ptr::drop_in_place(slot);
             if let Some(cold) = cold {
                 self.recycle_cold(cold);
             }
@@ -1502,8 +1525,7 @@ impl Vm {
         frame.pc = u32::from(catch_address);
 
         self.frame_mut()
-            .environments
-            .truncate(environment_sp as usize);
+            .truncate_environments(environment_sp as usize);
 
         // The calls that the error left have not removed their values, and
         // neither have the expressions of this frame that it interrupted.
@@ -1555,7 +1577,7 @@ impl Context {
 
         // Only print a functions compiled output if it has not been printed already
         if !frame.code_block.traced.get() {
-            println!("{}", frame.code_block);
+            println!("{}", *frame.code_block);
             frame.code_block.traced.set(true);
         }
         println!(
@@ -2153,7 +2175,7 @@ impl Context {
                 };
                 frame = Some(f);
             }
-            self.vm.frame_mut().environments.truncate(env_fp);
+            self.vm.frame_mut().truncate_environments(env_fp);
             if let Some(frame) = frame {
                 self.vm.stack.truncate_to_frame(&frame);
             }
@@ -2198,20 +2220,23 @@ impl Context {
         let frame_pointer = frame.frame_pointer();
         let result_place = frame.result_place;
         if exit_early {
+            self.vm.frame_mut().materialize_borrowed();
             self.vm.stack.stack.truncate(frame_pointer);
             return ControlFlow::Break(CompletionRecord::Return(result));
         }
         if result_place != ResultPlace::STACK {
-            self.vm.stack.truncate(frame_pointer);
+            // Pop the frame before truncating the stack so borrowed handles
+            // never outlive the callee object rooted at `stack[function_index]`.
             self.vm.discard_frame();
+            self.vm.stack.truncate(frame_pointer);
             self.deliver_call_result(result_place, result);
             return ControlFlow::Continue(());
         }
 
         // The return value takes the place of the callee's frame.
+        self.vm.discard_frame();
         self.vm.stack.truncate(frame_pointer);
         self.vm.stack.push(result);
-        self.vm.discard_frame();
         ControlFlow::Continue(())
     }
 
@@ -2305,7 +2330,8 @@ impl Context {
 
         let mut env_fp = self.vm.frame().env_fp;
         if self.vm.frame().exit_early() {
-            self.vm.frame_mut().environments.truncate(env_fp as usize);
+            self.vm.frame_mut().materialize_borrowed();
+            self.vm.frame_mut().truncate_environments(env_fp as usize);
             let frame = self.vm.frames.last().expect("frame must exist");
             self.vm.stack.truncate_to_frame(frame);
             return ControlFlow::Break(CompletionRecord::Throw(
@@ -2341,7 +2367,7 @@ impl Context {
             };
             frame = f;
         }
-        self.vm.frame_mut().environments.truncate(env_fp as usize);
+        self.vm.frame_mut().truncate_environments(env_fp as usize);
         self.vm.stack.truncate_to_frame(&frame);
         ControlFlow::Continue(())
     }

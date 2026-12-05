@@ -18,11 +18,8 @@ impl PushScope {
     #[inline(always)]
     pub(crate) fn operation(index: IndexOperand, context: &mut Context) {
         let scope = context.vm.frame().code_block().constant_scope(index.into());
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        frame
-            .environments
-            .push_lexical(scope.num_bindings_non_local(), global);
+        let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+        environments.push_lexical(scope.num_bindings_non_local(), global);
     }
 }
 
@@ -44,7 +41,7 @@ impl PushObjectEnvironment {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let object = context.vm.get_register(value.into()).clone();
         let object = object.to_object(context)?;
-        context.vm.frame_mut().environments.push_object(object);
+        context.vm.frame_mut().environments_mut().push_object(object);
         Ok(())
     }
 }
@@ -89,7 +86,7 @@ impl PushPrivateEnvironment {
         context
             .vm
             .frame_mut()
-            .environments
+            .environments_mut()
             .push_private(environment);
         Ok(())
     }
@@ -111,7 +108,7 @@ pub(crate) struct PopPrivateEnvironment;
 impl PopPrivateEnvironment {
     #[inline(always)]
     pub(crate) fn operation((): (), context: &mut Context) {
-        context.vm.frame_mut().environments.pop_private();
+        context.vm.frame_mut().environments_mut().pop_private();
     }
 }
 
