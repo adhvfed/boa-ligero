@@ -1963,3 +1963,177 @@ fn fast_pure_constructor_handles_return_values_setters_and_prototype_changes() {
     let stats = differential(SOURCE, "6340|7:undefined|3:-1:22|true:4|true:88:true:12");
     assert!(stats.constructor_calls >= 100, "{stats:?}");
 }
+
+#[test]
+fn shape_transitioning_property_stores_and_ordinary_set_guards() {
+    const SOURCE: &str = r#"
+        function addTag(obj, v) {
+            obj.tag = v;
+            return obj.tag;
+        }
+        function addTagStrict(obj, v) {
+            'use strict';
+            obj.tag = v;
+            return obj.tag;
+        }
+
+        // Warm up addTag with polymorphic source shapes so transitions stay hot
+        // without retiring the compiled artifact.
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            const a = { a: i };
+            const b = { b: i, c: i + 1 };
+            const c = { d: i, e: i + 2, f: i + 3 };
+            sum += addTag(a, i) + addTag(b, i + 1) + addTag(c, i + 2);
+            // Overwrite already-added property on same shape.
+            sum += addTag(a, 1);
+            // Warm up strict variant too.
+            const s = { k: i };
+            sum += addTagStrict(s, 2);
+        }
+
+        // Cold transition: function warmed with already-having-prop objects,
+        // then sees fresh objects without `cold` (cold IC transition).
+        function setCold(obj, v) {
+            obj.cold = v;
+            return obj.cold;
+        }
+        const existing = { cold: 0 };
+        for (let i = 0; i < 40; ++i) setCold(existing, i);
+        let coldSum = 0;
+        for (let i = 0; i < 20; ++i) {
+            const fresh = { x: i };
+            coldSum += setCold(fresh, i + 5);
+        }
+
+        // Writable prototype data property is shadowed with an own property.
+        const writableProto = { tag: 99 };
+        const child = Object.create(writableProto);
+        addTag(child, 42);
+        const shadowRes = Object.prototype.hasOwnProperty.call(child, 'tag') + ':' + child.tag + ':' + writableProto.tag;
+
+        // Non-extensible object: sloppy ignores, strict throws TypeError.
+        const sealed = Object.preventExtensions({ a: 1 });
+        addTag(sealed, 7);
+        let nonExtStrictThrew = false;
+        try {
+            addTagStrict(sealed, 7);
+        } catch (e) {
+            nonExtStrictThrew = e instanceof TypeError;
+        }
+        const nonExtRes = ('tag' in sealed) + ':' + nonExtStrictThrew;
+
+        // Prototype setter must be invoked instead of adding an own property.
+        let setterCalls = 0;
+        let setterVal = 0;
+        const setterProto = {};
+        Object.defineProperty(setterProto, 'tag', {
+            set(v) { setterCalls++; setterVal = v; },
+            get() { return setterVal; },
+        });
+        const setterChild = Object.create(setterProto);
+        addTag(setterChild, 123);
+        const setterRes =
+            Object.prototype.hasOwnProperty.call(setterChild, 'tag') + ':' + setterCalls + ':' + setterVal;
+
+        // Read-only prototype data property: sloppy refuses to shadow, strict throws.
+        const roProto = {};
+        Object.defineProperty(roProto, 'tag', { value: 55, writable: false });
+        const roChild = Object.create(roProto);
+        addTag(roChild, 999);
+        let roStrictThrew = false;
+        try {
+            addTagStrict(roChild, 999);
+        } catch (e) {
+            roStrictThrew = e instanceof TypeError;
+        }
+        const roRes =
+            Object.prototype.hasOwnProperty.call(roChild, 'tag') + ':' + roChild.tag + ':' + roStrictThrew;
+
+        // Getter-only prototype property: sloppy ignores, strict throws.
+        const getOnlyProto = {};
+        Object.defineProperty(getOnlyProto, 'tag', { get() { return 77; } });
+        const getOnlyChild = Object.create(getOnlyProto);
+        addTag(getOnlyChild, 888);
+        let getOnlyStrictThrew = false;
+        try {
+            addTagStrict(getOnlyChild, 888);
+        } catch (e) {
+            getOnlyStrictThrew = e instanceof TypeError;
+        }
+        const getOnlyRes =
+            Object.prototype.hasOwnProperty.call(getOnlyChild, 'tag') + ':' + getOnlyChild.tag + ':' + getOnlyStrictThrew;
+
+        // Proxy in prototype chain must deopt to run its set trap.
+        let proxyTrapped = false;
+        const proxyProto = new Proxy({}, {
+            set(target, prop, value) {
+                proxyTrapped = (prop === 'tag' && value === 321);
+                return true;
+            },
+        });
+        const proxyChild = Object.create(proxyProto);
+        addTag(proxyChild, 321);
+        const proxyRes = Object.prototype.hasOwnProperty.call(proxyChild, 'tag') + ':' + proxyTrapped;
+
+        [sum, coldSum, shadowRes, nonExtRes, setterRes, roRes, getOnlyRes, proxyRes].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "5670|290|true:42:99|false:true|false:1:123|false:55:true|false:77:true|false:true",
+    );
+    assert!(stats.compiled >= 3, "{stats:?}");
+    assert!(stats.entries >= 150, "{stats:?}");
+    // Only the guarded edge cases (non-extensible, setter, read-only, getter-only, proxy proto) should exit.
+    assert!(stats.exits <= 12, "{stats:?}");
+}
+
+#[test]
+fn float_remainder_preserves_js_semantics_without_retiring() {
+    const SOURCE: &str = r#"
+        function rem(a, b) {
+            return a % b;
+        }
+        function wrapUp(t) {
+            t = t % 2.0;
+            if (t < -1) t += 2.0;
+            if (t >= 1) t -= 2.0;
+            return t;
+        }
+        let acc = 0;
+        for (let i = 0; i < 60; ++i) {
+            acc += wrapUp(i * 0.37 - 5.0);
+            acc += rem(i + 0.5, 2.0);
+        }
+        const edgeCases = [
+            Object.is(rem(-4, 2), -0),
+            Object.is(rem(-0, 2), -0),
+            Object.is(rem(-4.0, -2.0), -0),
+            Object.is(rem(4.0, -2.0), 0),
+            Object.is(rem(-2147483648, -1), -0),
+            rem(5, -2),
+            rem(-5, 2),
+            rem(5.5, 2.0),
+            rem(-5.5, 2.0),
+            Number.isNaN(rem(5, 0)),
+            Number.isNaN(rem(5.5, -0)),
+            Number.isNaN(rem(Infinity, 2)),
+            Number.isNaN(rem(-Infinity, 2)),
+            Number.isNaN(rem(NaN, 2)),
+            Number.isNaN(rem(2, NaN)),
+            rem(5.25, Infinity),
+            Object.is(rem(-0, Infinity), -0),
+            rem('5', 2),
+        ].join(',');
+        Math.round(acc * 1000) + '|' + edgeCases;
+    "#;
+    let stats = differential(
+        SOURCE,
+        "60900|true,true,true,true,true,1,-1,1.5,-1.5,true,true,true,true,true,true,5.25,true,1",
+    );
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 100, "{stats:?}");
+    // Only the final non-number `'5' % 2` call should exit.
+    assert!(stats.exits <= 2, "{stats:?}");
+}
+
