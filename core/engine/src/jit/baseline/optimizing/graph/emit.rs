@@ -337,6 +337,7 @@ struct Signatures {
     string_char_code_at: SigRef,
     string_char_at: SigRef,
     enter_loop: SigRef,
+    fast_loop: SigRef,
 }
 
 impl Signatures {
@@ -380,6 +381,7 @@ impl Signatures {
             string_char_code_at: signature(&[WORD; 3], Some(WORD)),
             string_char_at: signature(&[WORD; 4], Some(WORD)),
             enter_loop: signature(&[WORD; 8], Some(types::I32)),
+            fast_loop: signature(&[WORD; 6], Some(types::I32)),
         }
     }
 }
@@ -781,34 +783,48 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn emit_loop_site(&mut self, frame: &Frame<'_>, site: &runtime::loops::Site) {
+    fn emit_loop_site(
+        &mut self,
+        frame: &Frame<'_>,
+        site: &runtime::loops::Site,
+        callers: &[&Snapshot],
+    ) {
         let interpret = self.builder.create_block();
-        let attempt = self.builder.create_block();
-        let counter = self.word(site.countdown_ptr() as usize);
-        let remaining = self
+        let fast_call = self.builder.create_block();
+        let check_countdown = self.builder.create_block();
+        let slow_attempt = self.builder.create_block();
+        let slow_call = self.builder.create_block();
+        let reloaded = self.builder.create_block();
+        self.builder.append_block_param(reloaded, types::I32);
+        self.builder.append_block_param(slow_call, WORD);
+        self.builder.append_block_param(slow_call, WORD);
+
+        let fast_slot = self.word(site.fast_entry_ptr() as usize);
+        let fast_entry = self
             .builder
             .ins()
-            .load(types::I32, MemFlags::trusted(), counter, 0);
-        let remaining = self.builder.ins().iadd_imm(remaining, -1);
+            .load(WORD, MemFlags::trusted(), fast_slot, 0);
         self.builder
             .ins()
-            .store(MemFlags::trusted(), remaining, counter, 0);
-        self.builder
-            .ins()
-            .brif(remaining, interpret, &[], attempt, &[]);
+            .brif(fast_entry, fast_call, &[], check_countdown, &[]);
 
-        self.builder.switch_to_block(attempt);
         let regs_slot = frame
             .loop_regs
             .expect("loop_regs allocated whenever loop_sites is non-empty");
-        let regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
         let spill_mask = site.spill_registers();
+        let receiver = frame.inputs[0];
+        let callee = frame.inputs[1];
+
+        // Hot path: direct Cranelift fast-entry when a compiled kernel is active.
+        self.builder.switch_to_block(fast_call);
+        let fast_regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
         for (index, slot) in frame.registers.iter().enumerate() {
             if spill_mask & (1_u64 << index) != 0 {
-                slot.get(self.builder).store(self.builder, regs_ptr, index);
+                slot.get(self.builder)
+                    .store(self.builder, fast_regs_ptr, index);
             }
         }
-        let iters_ptr = if let Some(loop_iterations) = frame.loop_iterations {
+        let fast_iters_ptr = if let Some(loop_iterations) = frame.loop_iterations {
             let iters_slot = frame
                 .loop_iters_slot
                 .expect("loop_iters_slot allocated when loop_iterations exists");
@@ -821,11 +837,84 @@ impl Emitter<'_, '_> {
         } else {
             self.word(0)
         };
+        let fast_call_inst = self.builder.ins().call_indirect(
+            self.signatures.fast_loop,
+            fast_entry,
+            &[
+                self.activation,
+                fast_regs_ptr,
+                receiver.bits,
+                receiver.owner,
+                callee.owner,
+                fast_iters_ptr,
+            ],
+        );
+        let fast_resume = self.builder.inst_results(fast_call_inst)[0];
+        let fast_miss = self.builder.create_block();
+        self.builder.set_cold_block(fast_miss);
+        self.builder
+            .ins()
+            .brif(fast_resume, reloaded, &[fast_resume.into()], fast_miss, &[]);
+
+        // Fast-entry guard miss: clear countdown and fall through to
+        // `enter_optimized_loop` reusing the already-spilled `loop_regs`.
+        self.builder.switch_to_block(fast_miss);
+        let counter_miss = self.word(site.countdown_ptr() as usize);
+        let zero_i32 = self.builder.ins().iconst(types::I32, 0);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), zero_i32, counter_miss, 0);
+        self.builder
+            .ins()
+            .jump(slow_call, &[fast_regs_ptr.into(), fast_iters_ptr.into()]);
+
+        // Initial/delayed path: countdown before attempting compilation or entry.
+        self.builder.switch_to_block(check_countdown);
+        let counter = self.word(site.countdown_ptr() as usize);
+        let remaining = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), counter, 0);
+        let remaining = self.builder.ins().iadd_imm(remaining, -1);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), remaining, counter, 0);
+        self.builder
+            .ins()
+            .brif(remaining, interpret, &[], slow_attempt, &[]);
+
+        self.builder.switch_to_block(slow_attempt);
+        let slow_regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
+        for (index, slot) in frame.registers.iter().enumerate() {
+            if spill_mask & (1_u64 << index) != 0 {
+                slot.get(self.builder)
+                    .store(self.builder, slow_regs_ptr, index);
+            }
+        }
+        let slow_iters_ptr = if let Some(loop_iterations) = frame.loop_iterations {
+            let iters_slot = frame
+                .loop_iters_slot
+                .expect("loop_iters_slot allocated when loop_iterations exists");
+            let ptr = self.builder.ins().stack_addr(WORD, iters_slot, 0);
+            let current = self.builder.use_var(loop_iterations);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), current, ptr, 0);
+            ptr
+        } else {
+            self.word(0)
+        };
+        self.builder
+            .ins()
+            .jump(slow_call, &[slow_regs_ptr.into(), slow_iters_ptr.into()]);
+
+        self.builder.switch_to_block(slow_call);
+        let slow_params = self.builder.block_params(slow_call);
+        let regs_ptr = slow_params[0];
+        let iters_ptr = slow_params[1];
         let site_ptr = self.word(std::ptr::from_ref(site) as usize);
         let function_ptr = self.word(std::ptr::from_ref(frame.function.as_ref()) as usize);
-        let receiver = frame.inputs[0];
-        let callee = frame.inputs[1];
-        let resume = self.helper(
+        let slow_resume = self.helper(
             self.signatures.enter_loop,
             runtime::loops::enter_optimized_loop as *const () as usize,
             &[
@@ -839,17 +928,22 @@ impl Emitter<'_, '_> {
                 iters_ptr,
             ],
         );
-        let reloaded = self.builder.create_block();
         self.builder
             .ins()
-            .brif(resume, reloaded, &[], interpret, &[]);
+            .brif(slow_resume, reloaded, &[slow_resume.into()], interpret, &[]);
 
         self.builder.switch_to_block(reloaded);
+        let resume = self.builder.block_params(reloaded)[0];
+        let reload_regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
         if let Some(loop_iterations) = frame.loop_iterations {
+            let iters_slot = frame
+                .loop_iters_slot
+                .expect("loop_iters_slot allocated when loop_iterations exists");
+            let reload_iters_ptr = self.builder.ins().stack_addr(WORD, iters_slot, 0);
             let updated = self
                 .builder
                 .ins()
-                .load(WORD, MemFlags::trusted(), iters_ptr, 0);
+                .load(WORD, MemFlags::trusted(), reload_iters_ptr, 0);
             self.builder.def_var(loop_iterations, updated);
         }
         let written_mask = site.written_registers();
@@ -883,7 +977,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(fast_exit);
             for (index, slot) in frame.registers.iter().enumerate() {
                 if normal_mask & (1_u64 << index) != 0 {
-                    let value = Pair::load(self.builder, regs_ptr, index);
+                    let value = Pair::load(self.builder, reload_regs_ptr, index);
                     slot.set(self.builder, value);
                 }
             }
@@ -893,9 +987,59 @@ impl Emitter<'_, '_> {
         }
         for (index, slot) in frame.registers.iter().enumerate() {
             if written_mask & (1_u64 << index) != 0 {
-                let value = Pair::load(self.builder, regs_ptr, index);
+                let value = Pair::load(self.builder, reload_regs_ptr, index);
                 slot.set(self.builder, value);
             }
+        }
+        if site.has_calls() {
+            let deopt_block = self.builder.create_block();
+            let switch_block = self.builder.create_block();
+            self.builder.set_cold_block(deopt_block);
+            let is_deopt = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                resume,
+                i64::from(runtime::loops::DEOPT_RESUME_CODE.cast_signed()),
+            );
+            self.builder
+                .ins()
+                .brif(is_deopt, deopt_block, &[], switch_block, &[]);
+
+            self.builder.switch_to_block(deopt_block);
+            let mut state = Vec::with_capacity(frame.registers.len() + 1);
+            state.extend(
+                frame
+                    .registers
+                    .iter()
+                    .map(|slot| Some(slot.get(self.builder))),
+            );
+            state.push(Some(frame.accumulator.get(self.builder)));
+            let snapshot = Snapshot {
+                function: std::ptr::from_ref::<Function>(&**frame.function),
+                inputs: frame.input_ptr.map_or_else(
+                    || SnapshotInputs::Ssa(frame.inputs.to_vec()),
+                    SnapshotInputs::Stack,
+                ),
+                pc: site.header,
+                operands: 0,
+                loop_iterations: frame
+                    .loop_iterations
+                    .map(|count| self.builder.use_var(count)),
+                live_registers: u64::MAX,
+                state,
+                spill: frame.spill,
+            };
+            let record = self.spill_frame(&snapshot, true);
+            self.invoke(
+                self.signatures.capture,
+                runtime::capture_loop_deopt_frame as *const () as usize,
+                &[self.activation, record],
+            );
+            for caller in callers.iter().rev().copied() {
+                self.capture_frame(caller);
+            }
+            self.failed();
+
+            self.builder.switch_to_block(switch_block);
         }
         dispatch.emit(self.builder, resume, interpret);
 
@@ -920,7 +1064,7 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.emit_loop_site(frame, site);
+            self.emit_loop_site(frame, site, callers);
         }
         let reg =
             |operand: crate::vm::opcode::RegisterOperand| frame.registers[usize::from(operand)];

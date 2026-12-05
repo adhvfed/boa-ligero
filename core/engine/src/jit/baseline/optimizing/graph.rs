@@ -457,6 +457,17 @@ pub(super) struct Plan {
     methods: FxHashMap<u32, MethodLoad>,
 }
 
+impl Finalize for Plan {}
+
+// SAFETY: `Plan::loops` is the only field containing GC-managed references.
+unsafe impl Trace for Plan {
+    boa_gc::custom_trace!(this, mark, {
+        for site in &this.loops {
+            mark(site);
+        }
+    });
+}
+
 impl Plan {
     pub(super) const fn is_pure_constructor_candidate(&self) -> bool {
         self.pure_constructor || self.pure_constructor_with_construct
@@ -974,7 +985,7 @@ impl Plan {
         &self.operations[index].bindings
     }
 
-    fn live_registers(&self, pc: u32) -> u64 {
+    pub(super) fn live_registers(&self, pc: u32) -> u64 {
         let index = self
             .operations
             .binary_search_by_key(&pc, |op| op.pc)
@@ -1582,6 +1593,18 @@ fn choose(
         materializes: false,
         pure_constructor: false,
     };
+    if function
+        .plan
+        .loops
+        .iter()
+        .any(super::loops::Site::has_calls)
+    {
+        selected.depth = selected.depth.max(2);
+        selected.stack = selected
+            .stack
+            .max(registers + function.plan.stack + MAX_FRAME_STACK);
+        selected.frame_stack = selected.frame_stack.max(MAX_FRAME_STACK);
+    }
     let mut all_constructs_pure = true;
     for op in &function.plan.operations {
         match op.step {
@@ -2538,7 +2561,7 @@ pub(super) fn binding_env_unpoisoned_ref(
 
 static ALWAYS_POISONED: u8 = 1;
 
-extern "C" fn binding_env_poison_flag(
+pub(super) extern "C" fn binding_env_poison_flag(
     function: *const Function,
     callee: *const JsValue,
 ) -> *const u8 {
