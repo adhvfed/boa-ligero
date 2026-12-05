@@ -24,23 +24,22 @@ extern crate self as boa_gc;
 
 mod arena;
 mod cell;
+mod heap_cell;
 mod pointers;
 pub mod raw;
 mod roots;
 #[cfg(feature = "gc-stress")]
 mod stress;
 mod trace;
+mod trailing;
 
 pub(crate) mod internals;
 
 use arena::{Arena, ReleaseBatch};
-use internals::{EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
+use heap_cell::HeapCell;
+use internals::{DropStorage, EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
 use pointers::{NonTraceable, RawWeakMap};
-use std::{
-    cell::{Cell, RefCell},
-    mem,
-    ptr::NonNull,
-};
+use std::{cell::Cell, mem, ptr::NonNull};
 
 pub use crate::trace::{Finalize, Trace, Tracer};
 pub use boa_macros::{Finalize, Trace};
@@ -48,6 +47,7 @@ pub use cell::{GcRef, GcRefCell, GcRefMut};
 pub use internals::GcBox;
 pub use pointers::{Ephemeron, Gc, GcErased, WeakGc, WeakMap};
 pub use roots::with_roots;
+pub use trailing::TrailingStorage;
 
 type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
@@ -88,18 +88,15 @@ static ACTIVE_SWEEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
 mod fast_gc {
-    use super::BoaGc;
-    use std::{
-        cell::RefCell,
-        sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
-    };
+    use super::{BoaGc, HeapCell};
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
     // 0 = unclaimed, 1 = transitioning, even non-zero = owning thread's `apple_thread_token()`.
     static OWNER: AtomicUsize = AtomicUsize::new(0);
-    static PTR: AtomicPtr<RefCell<BoaGc>> = AtomicPtr::new(std::ptr::null_mut());
+    static PTR: AtomicPtr<HeapCell<BoaGc>> = AtomicPtr::new(std::ptr::null_mut());
 
     #[inline]
-    pub(super) fn with_gc<R>(f: impl FnOnce(&RefCell<BoaGc>) -> R) -> R {
+    pub(super) fn with_gc<R>(f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
         let token = crate::apple_thread_token();
         if OWNER.load(Ordering::Relaxed) == token {
             let ptr = PTR.load(Ordering::Relaxed);
@@ -112,7 +109,7 @@ mod fast_gc {
 
     #[cold]
     #[inline(never)]
-    fn with_gc_slow<R>(token: usize, f: impl FnOnce(&RefCell<BoaGc>) -> R) -> R {
+    fn with_gc_slow<R>(token: usize, f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
         super::BOA_GC.with(|gc| {
             if OWNER.load(Ordering::Relaxed) == 0
                 && OWNER
@@ -136,7 +133,7 @@ mod fast_gc {
 }
 
 #[inline]
-pub(crate) fn with_gc<R>(f: impl FnOnce(&RefCell<BoaGc>) -> R) -> R {
+pub(crate) fn with_gc<R>(f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
     {
         fast_gc::with_gc(f)
@@ -148,7 +145,7 @@ pub(crate) fn with_gc<R>(f: impl FnOnce(&RefCell<BoaGc>) -> R) -> R {
 }
 
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
-thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
+thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     config: GcConfig::default(),
     runtime: GcRuntimeData::default(),
     #[cfg(feature = "gc-stress")]
@@ -332,7 +329,7 @@ impl Drop for DropGuard {
 pub struct GcStats {
     /// Collections run on this thread since it started.
     pub collections: usize,
-    /// Bytes currently held by live GC allocations.
+    /// Bytes in live GC values and their headers, excluding raw and trailing storage.
     pub bytes_allocated: usize,
     /// Allocation high-water mark that triggers the next collection.
     pub threshold: usize,
@@ -411,16 +408,40 @@ impl Allocator {
     /// accounts for `element_size` bytes. Shared non-generic fast path across all arena-sized `T`.
     #[inline]
     fn alloc_arena_slot(class: usize, element_size: usize) -> NonNull<u8> {
-        with_gc(|st| {
-            let mut gc = st.borrow_mut();
-
-            Self::manage_state(&mut gc);
-            let slot = gc.arena.reserve_box_class(class);
-            gc.strongs.push(slot.cast());
-            gc.runtime.bytes_allocated += element_size;
-
-            slot
+        with_gc(|state| {
+            // SAFETY: This callback neither allocates nor invokes user code. Both the arena
+            // free-list pop and the Vec push use storage that has already been reserved.
+            let slot = unsafe {
+                state.try_with_unchecked(|gc| {
+                    #[cfg(feature = "gc-stress")]
+                    if gc.stress.is_some() {
+                        return None;
+                    }
+                    if gc.runtime.bytes_allocated > gc.config.threshold
+                        || gc.strongs.len() == gc.strongs.capacity()
+                    {
+                        return None;
+                    }
+                    let slot = gc.arena.try_reserve_box_class(class)?;
+                    gc.strongs.push(slot.cast());
+                    gc.runtime.bytes_allocated += element_size;
+                    Some(slot)
+                })
+            };
+            slot.flatten()
+                .unwrap_or_else(|| Self::alloc_arena_slot_slow(state, class, element_size))
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_arena_slot_slow(state: &HeapCell<BoaGc>, class: usize, size: usize) -> NonNull<u8> {
+        let mut gc = state.borrow_mut();
+        Self::manage_state(&mut gc);
+        let slot = gc.arena.reserve_box_class(class);
+        gc.strongs.push(slot.cast());
+        gc.runtime.bytes_allocated += size;
+        slot
     }
 
     #[cold]
@@ -1056,21 +1077,11 @@ impl Collector {
 
                         true
                     } else {
-                        // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                        let drop_fn = node_ref.drop_fn();
-                        let size = node_ref.size();
-                        let in_arena = node_ref.vtable.in_arena();
-                        freed_bytes += size;
-
-                        // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
-                        unsafe {
-                            drop_fn(*node);
-                        }
-                        if in_arena {
-                            // SAFETY: The value is dropped, the box leaves the heap vectors here,
-                            // and it was unmarked, so no live box refers to it (A4 in `arena`).
-                            unsafe { batch.release(arena, *node) };
-                        }
+                        freed_bytes += node_ref.size();
+                        // SAFETY: The algorithm ensures only unmarked/unreachable pointers are
+                        // dropped. The box leaves the heap vectors here, so no live box refers
+                        // to it (A4 in `arena`).
+                        unsafe { Self::drop_strong(arena, &mut batch, *node) };
 
                         false
                     }
@@ -1121,6 +1132,23 @@ impl Collector {
         raw::trim_after_collection(arena, tight_raw_trim);
     }
 
+    /// # Safety
+    /// The node is a live allocation from this collector, unreachable by any reader.
+    #[inline]
+    unsafe fn drop_strong(arena: &mut Arena, batch: &mut ReleaseBatch, node: GcErasedPointer) {
+        // SAFETY: The caller guarantees the node and its vtable are still live.
+        let drop_fn = unsafe { node.as_ref() }.drop_fn();
+        // SAFETY: The vtable function drops the type installed in this node.
+        match unsafe { drop_fn(node) } {
+            DropStorage::Boxed => {}
+            DropStorage::Release => {
+                // SAFETY: Both the GC box and any trailing storage are gone.
+                unsafe { batch.release(arena, node) };
+            }
+            DropStorage::Leased => arena.defer_box_release(),
+        }
+    }
+
     // Clean up the heap when BoaGc is dropped
     fn dump(gc: &mut BoaGc) {
         if Self::has_external_handles(gc) {
@@ -1157,20 +1185,8 @@ impl Collector {
             .into_iter()
             .chain(mem::take(&mut gc.strongs))
         {
-            // SAFETY: Both heap vectors contain valid collector allocations.
-            let node_ref = unsafe { node.as_ref() };
-            let drop_fn = node_ref.drop_fn();
-            let in_arena = node_ref.vtable.in_arena();
-
-            // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
-            unsafe {
-                drop_fn(node);
-            }
-            if in_arena {
-                // SAFETY: The value is dropped, and every box of the heap is dropped here, so
-                // no box will refer to it again. The arena then frees its pages.
-                unsafe { batch.release(&mut gc.arena, node) };
-            }
+            // SAFETY: Both heap vectors contain valid allocations, and the heap is shutting down.
+            unsafe { Self::drop_strong(&mut gc.arena, &mut batch, node) };
         }
         // SAFETY: All buffered slots belong to `gc.arena`.
         unsafe { batch.flush(&mut gc.arena) };

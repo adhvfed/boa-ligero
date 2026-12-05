@@ -6,6 +6,7 @@ mod erased;
 mod generations;
 mod raw;
 mod std_types;
+mod trailing;
 mod weak;
 mod weak_map;
 

@@ -1768,6 +1768,43 @@ mod tests {
     }
 
     #[test]
+    fn inline_storage_survives_moving_out_of_its_gc_box() {
+        use crate::{Context, JsObject, builtins::object::OrdinaryObject, js_string};
+
+        // An empty object literal comes from this template, which gives it inline slots.
+        let context = Context::default();
+        let object = context
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .create(OrdinaryObject, Vec::new())
+            .downcast::<OrdinaryObject>()
+            .expect("the template creates an ordinary object");
+        assert!(object.borrow().properties.storage.is_inline());
+        for index in 0..4 {
+            object
+                .borrow_mut()
+                .insert(js_string!(format!("slot{index}")), readonly(index));
+        }
+        let weak = object.downgrade();
+        let spare = JsObject::<OrdinaryObject>::new_unique(None, OrdinaryObject);
+        std::mem::swap(&mut *object.borrow_mut(), &mut *spare.borrow_mut());
+        drop(object);
+        boa_gc::force_collect();
+        assert!(weak.upgrade().is_none());
+
+        let mut moved = std::mem::take(&mut *spare.borrow_mut());
+        assert!(moved.properties.storage.is_inline());
+        for (index, value) in moved.properties.storage.iter().enumerate() {
+            assert_eq!(value.as_number(), Some(index as f64));
+        }
+        moved.insert(js_string!("fifth"), readonly(4));
+        assert!(!moved.properties.storage.is_inline());
+        boa_gc::force_collect();
+        assert_eq!(moved.properties.storage[4].as_number(), Some(4.0));
+    }
+
+    #[test]
     fn unique_shape_growth_keeps_slots_and_advances_the_layout_version() {
         let mut properties = PropertyMap::default();
         let first = crate::js_string!("first").into();

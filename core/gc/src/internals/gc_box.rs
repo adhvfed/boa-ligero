@@ -1,7 +1,8 @@
 use crate::Trace;
 
 use super::{
-    DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of, vtable_of,
+    DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
+    vtable::extended_vtable_of, vtable_of,
 };
 
 /// A garbage collected allocation.
@@ -28,6 +29,16 @@ impl<T: Trace> GcBox<T> {
         Self {
             header: GcHeader::new(),
             vtable,
+            value,
+        }
+    }
+
+    /// Returns the head of an arena box with separately leased trailing storage.
+    #[inline]
+    pub(crate) fn new_extended<S: 'static>(value: T) -> Self {
+        Self {
+            header: GcHeader::new(),
+            vtable: extended_vtable_of::<T, S>(),
             value,
         }
     }

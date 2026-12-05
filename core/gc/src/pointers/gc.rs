@@ -195,6 +195,33 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
+    /// Allocates a value and uninitialized trailing storage in a single arena slot.
+    ///
+    /// The trailing storage stays allocated until both the box and the lease are gone.
+    /// Its owner is responsible for tracing and dropping any initialized contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value back when the box and the storage together do not fit in an arena
+    /// slot.
+    #[inline]
+    pub fn try_new_with_trailing_storage<S: 'static>(
+        value: T,
+    ) -> Result<(Self, crate::TrailingStorage<S>), T>
+    where
+        T: Sized,
+    {
+        crate::trailing::ExtendedBox::allocate(value).map(|(inner_ptr, storage)| {
+            (
+                Self {
+                    inner_ptr,
+                    marker: PhantomData,
+                },
+                storage,
+            )
+        })
+    }
+
     /// Constructs a new `Gc<T>` while giving you a `WeakGc<T>` to the allocation, to allow
     /// constructing a T which holds a weak pointer to itself.
     ///
