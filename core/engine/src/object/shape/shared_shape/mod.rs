@@ -83,6 +83,8 @@ unsafe impl Trace for ShapeFlags {
 
 /// The internal representation of a [`SharedShape`].
 #[derive(Debug, Trace, Finalize)]
+// SAFETY: `Inner` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 struct Inner {
     /// See [`ForwardTransition`].
     forward_transitions: ForwardTransition,
@@ -123,6 +125,8 @@ struct Inner {
 
 /// Represents a shared object shape.
 #[derive(Debug, Trace, Finalize, Clone)]
+// SAFETY: `SharedShape` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 #[repr(transparent)]
 pub struct SharedShape {
     inner: Gc<Inner>,
@@ -198,7 +202,8 @@ impl SharedShape {
     /// Create a new [`SharedShape`].
     fn new(inner: Inner) -> Self {
         Self {
-            inner: Gc::new(inner),
+            // SAFETY: `Inner` contains only `Gc`/`WeakGc`/primitive fields with no custom `Finalize`.
+            inner: unsafe { Gc::new_non_resurrecting(inner) },
         }
     }
 

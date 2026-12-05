@@ -1,14 +1,41 @@
-use crate::{Ephemeron, Finalize, Gc, Trace};
+use crate::{Ephemeron, Finalize, Gc, Trace, Tracer};
 use std::hash::{Hash, Hasher};
 
 /// A weak reference to a [`Gc`].
 ///
 /// This type allows keeping references to [`Gc`] managed values without keeping them alive for
 /// garbage collections. However, this also means [`WeakGc::upgrade`] could return `None` at any moment.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug)]
 #[repr(transparent)]
 pub struct WeakGc<T: Trace + ?Sized + 'static> {
     inner: Ephemeron<T, ()>,
+}
+
+impl<T: Trace + ?Sized> Finalize for WeakGc<T> {}
+
+// SAFETY: Forwards all trace/finalization operations directly to `self.inner`.
+unsafe impl<T: Trace + ?Sized> Trace for WeakGc<T> {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: `self.inner` is a valid `Ephemeron`.
+        unsafe { Trace::trace(&self.inner, tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: `self.inner` is a valid `Ephemeron`.
+        unsafe { Trace::trace_non_roots(&self.inner) };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.inner);
+    }
 }
 
 impl<T: Trace + ?Sized> WeakGc<T> {

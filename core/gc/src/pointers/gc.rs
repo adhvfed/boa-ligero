@@ -138,6 +138,11 @@ impl Finalize for GcErased {
 //         so this is safe.
 unsafe impl Trace for GcErased {
     #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
+    #[inline]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         // SAFETY: `self.inner` is a valid `Gc<NonTraceable>`.
         unsafe {
@@ -195,6 +200,27 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
+    /// Constructs a new `Gc<T>` whose finalizer is known to never resurrect dead allocations.
+    ///
+    /// # Safety
+    ///
+    /// Running [`Trace::run_finalizer`] on `value` must only decrement `Gc`/`Ephemeron` reference
+    /// counts and must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_non_resurrecting(value: T) -> Self
+    where
+        T: Sized,
+    {
+        let inner_ptr = Allocator::alloc_gc_value_non_resurrecting(value);
+
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
     /// Allocates a value and uninitialized trailing storage in a single arena slot.
     ///
     /// The trailing storage stays allocated until both the box and the lease are gone.
@@ -220,6 +246,71 @@ impl<T: Trace + ?Sized> Gc<T> {
                 storage,
             )
         })
+    }
+
+    /// Allocates a value and `bytes` bytes of uninitialized 8-byte-aligned trailing storage
+    /// in a single arena slot.
+    ///
+    /// The trailing storage stays allocated until both the box and the lease are gone.
+    /// Its owner is responsible for tracing and dropping any initialized contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value back when the box and the requested trailing bytes together do not
+    /// fit in an arena slot.
+    #[inline]
+    pub fn try_new_with_trailing_bytes(
+        value: T,
+        bytes: usize,
+    ) -> Result<(Self, crate::RawTrailingStorage), T>
+    where
+        T: Sized,
+    {
+        crate::trailing::ExtendedBox::allocate_bytes(value, bytes, false).map(
+            |(inner_ptr, storage)| {
+                (
+                    Self {
+                        inner_ptr,
+                        marker: PhantomData,
+                    },
+                    storage,
+                )
+            },
+        )
+    }
+
+    /// Allocates a non-resurrecting value and `bytes` bytes of uninitialized 8-byte-aligned
+    /// trailing storage in a single arena slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value back when the box and the requested trailing bytes together do not
+    /// fit in an arena slot.
+    ///
+    /// # Safety
+    ///
+    /// Running [`Trace::run_finalizer`] on `value` must only decrement `Gc`/`Ephemeron` reference
+    /// counts and must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn try_new_with_trailing_bytes_non_resurrecting(
+        value: T,
+        bytes: usize,
+    ) -> Result<(Self, crate::RawTrailingStorage), T>
+    where
+        T: Sized,
+    {
+        crate::trailing::ExtendedBox::allocate_bytes(value, bytes, true).map(
+            |(inner_ptr, storage)| {
+                (
+                    Self {
+                        inner_ptr,
+                        marker: PhantomData,
+                    },
+                    storage,
+                )
+            },
+        )
     }
 
     /// Constructs a new `Gc<T>` while giving you a `WeakGc<T>` to the allocation, to allow
@@ -387,6 +478,11 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
 // SAFETY: `Gc` maintains it's own rootedness and implements all methods of
 // Trace. It is not possible to root an already rooted `Gc` and vice versa.
 unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
     #[inline]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         tracer.enqueue(self.as_erased_pointer());

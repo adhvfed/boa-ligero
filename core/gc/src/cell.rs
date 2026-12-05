@@ -139,6 +139,14 @@ fn panic_borrow_mut_error(e: BorrowMutError) -> ! {
 }
 
 impl<T: ?Sized> GcRefCell<T> {
+    /// Returns a mutable reference to the underlying data.
+    ///
+    /// Because this call borrows the `GcRefCell` mutably, no dynamic borrow check is needed.
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.cell.get_mut()
+    }
+
     /// Immutably borrows the wrapped value.
     ///
     /// The borrow lasts until the returned `GcCellRef` exits scope.

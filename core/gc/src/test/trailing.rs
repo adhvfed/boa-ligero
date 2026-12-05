@@ -161,3 +161,149 @@ fn many_leases_that_outlive_their_boxes_go_back_together() {
         assert_eq!(deferred_boxes(), 0);
     });
 }
+
+#[test]
+fn raw_trailing_bytes_and_non_resurrecting_fused_sweep() {
+    run_test(|| {
+        without_stress();
+        for slots in 1..=8usize {
+            let bytes = slots * size_of::<u64>();
+            let (gc, lease) =
+                // SAFETY: `u64` has an empty finalizer and cannot resurrect.
+                unsafe { Gc::try_new_with_trailing_bytes_non_resurrecting(slots as u64, bytes) }
+                    .expect("1..=8 trailing u64 slots fit in an arena slot");
+            let ptr = lease.into_raw().cast::<u64>();
+            for i in 0..slots {
+                // SAFETY: `lease` owns `slots` 8-byte-aligned `u64`s.
+                unsafe { ptr.as_ptr().add(i).write((slots * 100 + i) as u64) };
+            }
+            for i in 0..slots {
+                // SAFETY: Written immediately above.
+                assert_eq!(unsafe { *ptr.as_ptr().add(i) }, (slots * 100 + i) as u64);
+            }
+            assert_eq!(*gc, slots as u64);
+            // SAFETY: `ptr` came from `RawTrailingStorage::into_raw` on this thread once.
+            drop(unsafe { crate::RawTrailingStorage::from_raw(ptr.cast()) });
+            drop(gc);
+        }
+        force_collect();
+        Harness::assert_empty_gc();
+        assert_eq!(deferred_boxes(), 0);
+    });
+}
+
+#[test]
+fn resurrecting_finalizer_can_revive_non_resurrecting_object_and_its_children() {
+    use std::cell::RefCell;
+
+    #[derive(Finalize, Trace)]
+    struct NonResurrectingNode {
+        tag: u32,
+        child: Gc<u32>,
+    }
+
+    thread_local! {
+        static REVIVED: RefCell<Option<Gc<NonResurrectingNode>>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Trace)]
+    struct ReviveTrigger(crate::WeakGc<NonResurrectingNode>);
+
+    impl Finalize for ReviveTrigger {
+        fn finalize(&self) {
+            REVIVED.with(|slot| *slot.borrow_mut() = self.0.upgrade());
+        }
+    }
+
+    run_test(|| {
+        without_stress();
+        let child = Gc::new(99_u32);
+        // SAFETY: `NonResurrectingNode` has an empty `Finalize` and holds only `Gc<u32>`.
+        let parent = unsafe { Gc::new_non_resurrecting(NonResurrectingNode { tag: 7, child }) };
+        let trigger = Gc::new(ReviveTrigger(crate::WeakGc::new(&parent)));
+        // Also allocate another dead non-resurrecting object in the same cycle to exercise mixed
+        // sweep with partial resurrection.
+        let bystander = Gc::new(123_u32);
+        drop(parent);
+        drop(trigger);
+        drop(bystander);
+
+        force_collect();
+        let revived = REVIVED
+            .with(|slot| slot.borrow_mut().take())
+            .expect("custom finalizer must revive non-resurrecting parent");
+        assert_eq!(revived.tag, 7);
+        assert_eq!(*revived.child, 99);
+
+        // Surviving child must stay alive across another collection while `revived` is rooted.
+        force_collect();
+        assert_eq!(*revived.child, 99);
+
+        drop(revived);
+        force_collect();
+        Harness::assert_empty_gc();
+    });
+}
+
+#[test]
+fn mixed_resurrecting_and_non_resurrecting_boxes_sweep_cleanly() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FINALIZED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Trace)]
+    struct CustomFin {
+        keep: Gc<u64>,
+    }
+
+    impl Finalize for CustomFin {
+        fn finalize(&self) {
+            FINALIZED.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    #[derive(Finalize, Trace)]
+    struct LargeBox {
+        #[unsafe_ignore_trace]
+        _pad: [u64; 128],
+        keep: Gc<u64>,
+    }
+
+    run_test(|| {
+        without_stress();
+        FINALIZED.with(|c| c.set(0));
+
+        let survivor = Gc::new(42_u64);
+        let dead_resurrecting = Gc::new(CustomFin {
+            keep: survivor.clone(),
+        });
+        // SAFETY: `LargeBox` has an empty `Finalize` and holds only `Gc<u64>`.
+        let dead_large = unsafe {
+            Gc::new_non_resurrecting(LargeBox {
+                _pad: [0; 128],
+                keep: survivor.clone(),
+            })
+        };
+        let (dead_ext, ext_lease) =
+            // SAFETY: `Gc<u64>` has a non-resurrecting finalizer.
+            unsafe { Gc::try_new_with_trailing_bytes_non_resurrecting(survivor.clone(), 24) }
+                .unwrap();
+
+        drop(dead_resurrecting);
+        drop(dead_large);
+        drop(ext_lease);
+        drop(dead_ext);
+
+        force_collect();
+        assert_eq!(FINALIZED.with(Cell::get), 1);
+        assert_eq!(*survivor, 42);
+        assert_eq!(deferred_boxes(), 0);
+
+        drop(survivor);
+        force_collect();
+        Harness::assert_empty_gc();
+        assert_eq!(deferred_boxes(), 0);
+    });
+}

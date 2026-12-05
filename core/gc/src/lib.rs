@@ -37,7 +37,9 @@ pub(crate) mod internals;
 
 use arena::{Arena, ReleaseBatch};
 use heap_cell::HeapCell;
-use internals::{DropStorage, EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
+use internals::{
+    DropStorage, EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, ReleaseStrategy, WeakMapBox,
+};
 use pointers::{NonTraceable, RawWeakMap};
 use std::{cell::Cell, mem, ptr::NonNull};
 
@@ -47,7 +49,7 @@ pub use cell::{GcRef, GcRefCell, GcRefMut};
 pub use internals::GcBox;
 pub use pointers::{Ephemeron, Gc, GcErased, WeakGc, WeakMap};
 pub use roots::with_roots;
-pub use trailing::TrailingStorage;
+pub use trailing::{RawTrailingStorage, TrailingStorage};
 
 type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
@@ -161,7 +163,8 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     young_weak_maps: Vec::default(),
     weak_maps_to_clear: Vec::default(),
     mark_stack: Vec::default(),
-    strong_dead: Vec::default(),
+    non_resurrecting_dead: Vec::default(),
+    resurrecting_dead: Vec::default(),
     pending_ephemerons: Vec::default(),
     cleared_entries: Vec::default(),
 }));
@@ -228,8 +231,10 @@ struct BoaGc {
     weak_maps_to_clear: Vec<usize>,
     /// Scratch stack for `Tracer`, reused across collections.
     mark_stack: Vec<GcErasedPointer>,
-    /// Scratch buffer for unreachable strong boxes, reused across collections.
-    strong_dead: Vec<GcErasedPointer>,
+    /// Scratch buffer for unreachable strong boxes that cannot resurrect, reused across collections.
+    non_resurrecting_dead: Vec<GcErasedPointer>,
+    /// Scratch buffer for unreachable strong boxes whose finalizer may resurrect, reused across collections.
+    resurrecting_dead: Vec<GcErasedPointer>,
     /// Scratch buffer for unreachable ephemerons, reused across collections.
     pending_ephemerons: Vec<EphemeronPointer>,
     /// Scratch buffer for cleared weak-map entries, reused across collections.
@@ -476,6 +481,21 @@ impl Allocator {
         }
     }
 
+    /// Allocate a new non-resurrecting garbage collected value to the Garbage Collector's heap.
+    #[inline]
+    fn alloc_gc_value_non_resurrecting<T: Trace>(value: T) -> NonNull<GcBox<T>> {
+        if Arena::fits::<T>() {
+            let ptr: NonNull<GcBox<T>> =
+                Self::alloc_arena_slot(Arena::class_of::<T>(), size_of::<GcBox<T>>()).cast();
+            // SAFETY: `ptr` is an exclusive, properly aligned uninitialized arena slot of
+            // `size_of::<GcBox<T>>()`. No GC can run between `alloc_arena_slot` and this write.
+            unsafe { GcBox::write_in_arena_non_resurrecting(ptr, value) };
+            ptr
+        } else {
+            Self::alloc_boxed(GcBox::new_non_resurrecting(value))
+        }
+    }
+
     fn alloc_ephemeron<K: Trace + ?Sized, V: Trace>(
         value: EphemeronBox<K, V>,
     ) -> NonNull<EphemeronBox<K, V>> {
@@ -620,6 +640,7 @@ struct Collector;
 
 impl Collector {
     /// Collect the young generation or the full heap.
+    #[allow(clippy::too_many_lines)]
     fn collect(gc: &mut BoaGc, young_only: bool, tight_raw_trim: bool) {
         gc.runtime.collections += 1;
 
@@ -673,10 +694,12 @@ impl Collector {
         Self::trace_non_roots(gc, old, ephemerons);
 
         let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack));
-        let mut strong_dead = mem::take(&mut gc.strong_dead);
+        let mut non_resurrecting_dead = mem::take(&mut gc.non_resurrecting_dead);
+        let mut resurrecting_dead = mem::take(&mut gc.resurrecting_dead);
         let mut pending_ephemerons = mem::take(&mut gc.pending_ephemerons);
         let mut cleared = mem::take(&mut gc.cleared_entries);
-        strong_dead.clear();
+        non_resurrecting_dead.clear();
+        resurrecting_dead.clear();
         pending_ephemerons.clear();
         cleared.clear();
 
@@ -685,43 +708,57 @@ impl Collector {
             old,
             &gc.strongs,
             ephemerons,
-            &mut strong_dead,
+            &mut non_resurrecting_dead,
+            &mut resurrecting_dead,
             &mut pending_ephemerons,
         );
 
         debug_assert!(tracer.is_empty(), "The mark stack should be empty");
 
-        let has_strong_dead = !strong_dead.is_empty();
+        let ran_resurrecting_pass = !resurrecting_dead.is_empty() || !pending_ephemerons.is_empty();
+        if ran_resurrecting_pass {
+            // Finalize only allocations that may run custom finalizer code (plus pending
+            // ephemerons). Non-resurrecting dead allocations remain untouched until resurrection
+            // checks complete so any custom finalizer can safely inspect or revive them.
+            // SAFETY: All passed pointers are valid, since we won't drop or deallocate until
+            // `Self::fused_sweep`.
+            unsafe { Self::finalize(&resurrecting_dead, &pending_ephemerons, &mut cleared) };
 
-        // Only finalize if there are any unreachable nodes.
-        if has_strong_dead || !pending_ephemerons.is_empty() {
-            // Finalize all the unreachable nodes.
-            // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-            unsafe { Self::finalize(&strong_dead, &pending_ephemerons, &mut cleared) };
-
-            // Only previously unmarked objects need a root check after finalization.
-            Self::mark_heap_after_finalize(&mut tracer, &strong_dead, &pending_ephemerons);
+            Self::mark_heap_after_finalize(
+                &mut tracer,
+                &resurrecting_dead,
+                &non_resurrecting_dead,
+                &pending_ephemerons,
+            );
         }
 
-        strong_dead.clear();
-        pending_ephemerons.clear();
-        gc.mark_stack = tracer.into_vec();
-        gc.strong_dead = strong_dead;
-        gc.pending_ephemerons = pending_ephemerons;
+        let has_weak_dead = !pending_ephemerons.is_empty();
 
-        // SAFETY: The heap vectors contain only valid allocations.
+        // SAFETY: `non_resurrecting_dead` and `resurrecting_dead` together cover every unmarked
+        // strong box in `old` and `strongs`, and all heap vectors contain valid allocations.
         unsafe {
-            Self::sweep(
+            Self::fused_sweep(
+                &non_resurrecting_dead,
+                &resurrecting_dead,
+                ran_resurrecting_pass,
+                has_weak_dead,
                 &mut gc.strongs,
                 (!young_only).then_some(&mut gc.old_strongs),
                 &mut gc.weaks,
                 (!young_only).then_some(&mut gc.old_weaks),
                 &mut gc.runtime.bytes_allocated,
                 &mut gc.arena,
-                has_strong_dead,
                 tight_raw_trim,
             );
         }
+
+        non_resurrecting_dead.clear();
+        resurrecting_dead.clear();
+        pending_ephemerons.clear();
+        gc.mark_stack = tracer.into_vec();
+        gc.non_resurrecting_dead = non_resurrecting_dead;
+        gc.resurrecting_dead = resurrecting_dead;
+        gc.pending_ephemerons = pending_ephemerons;
 
         // Weak maps have to be cleared after the sweep, since the process dereferences GcBoxes.
         // I3: only a full collection can free an old map.
@@ -855,14 +892,16 @@ impl Collector {
         }
     }
 
-    /// Walk the heap and mark any nodes deemed reachable, collecting unreachable strong boxes
-    /// into `strong_dead` and unreachable/key-dead ephemerons into `pending_ephemerons`.
+    /// Walk the heap and mark any nodes deemed reachable, partitioning unreachable strong boxes
+    /// into `non_resurrecting_dead` and `resurrecting_dead` and unreachable/key-dead ephemerons
+    /// into `pending_ephemerons`.
     fn mark_heap(
         tracer: &mut Tracer,
         old: &[GcErasedPointer],
         strongs: &[GcErasedPointer],
         ephemerons: Ephemerons<'_>,
-        strong_dead: &mut Vec<GcErasedPointer>,
+        non_resurrecting_dead: &mut Vec<GcErasedPointer>,
+        resurrecting_dead: &mut Vec<GcErasedPointer>,
         pending_ephemerons: &mut Vec<EphemeronPointer>,
     ) {
         // === Preliminary mark phase ===
@@ -881,7 +920,7 @@ impl Collector {
                     continue;
                 }
                 if node_ref.is_rooted() {
-                    if !strong_dead.is_empty() {
+                    if !non_resurrecting_dead.is_empty() || !resurrecting_dead.is_empty() {
                         marked_after_dead = true;
                     }
                     tracer.enqueue(node);
@@ -890,8 +929,10 @@ impl Collector {
                     unsafe {
                         tracer.trace_until_empty();
                     }
+                } else if node_ref.vtable.can_resurrect() {
+                    resurrecting_dead.push(node);
                 } else {
-                    strong_dead.push(node);
+                    non_resurrecting_dead.push(node);
                 }
             }
         }
@@ -899,7 +940,11 @@ impl Collector {
         // 0.1. Early return if there are no ephemerons in the GC
         if ephemerons.is_empty() {
             if marked_after_dead {
-                strong_dead.retain(|node| {
+                non_resurrecting_dead.retain(|node| {
+                    // SAFETY: node must be valid as this phase cannot drop any node.
+                    unsafe { !node.as_ref().is_marked() }
+                });
+                resurrecting_dead.retain(|node| {
                     // SAFETY: node must be valid as this phase cannot drop any node.
                     unsafe { !node.as_ref().is_marked() }
                 });
@@ -964,7 +1009,11 @@ impl Collector {
         // 3. The remaining list should contain the ephemerons that are either unreachable or its key
         // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
         // pointers.
-        strong_dead.retain(|node| {
+        non_resurrecting_dead.retain(|node| {
+            // SAFETY: node must be valid as this phase cannot drop any node.
+            unsafe { !node.as_ref().is_marked() }
+        });
+        resurrecting_dead.retain(|node| {
             // SAFETY: node must be valid as this phase cannot drop any node.
             unsafe { !node.as_ref().is_marked() }
         });
@@ -974,24 +1023,28 @@ impl Collector {
     ///
     /// Live ephemerons were already traced in `mark_heap`, and every ephemeron in `weak_dead`
     /// already had its key/value cleared by `finalize_and_clear`, so only root checks on
-    /// `strong_dead` and `weak_dead` (plus active root areas) can mark additional nodes.
+    /// `resurrecting_dead`, `non_resurrecting_dead`, and `weak_dead` (plus active root areas) can
+    /// mark additional nodes.
     fn mark_heap_after_finalize(
         tracer: &mut Tracer,
-        strong_dead: &[GcErasedPointer],
+        resurrecting_dead: &[GcErasedPointer],
+        non_resurrecting_dead: &[GcErasedPointer],
         weak_dead: &[EphemeronPointer],
     ) {
         roots::enqueue(tracer);
         // SAFETY: the active root areas contain live handles.
         unsafe { tracer.trace_until_empty() };
 
-        for &node in strong_dead {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            let node_ref = unsafe { node.as_ref() };
-            if !node_ref.is_marked() && node_ref.is_rooted() {
-                tracer.enqueue(node);
-                // SAFETY: all nodes must be valid as this phase cannot drop any node.
-                unsafe {
-                    tracer.trace_until_empty();
+        for slice in [resurrecting_dead, non_resurrecting_dead] {
+            for &node in slice {
+                // SAFETY: node must be valid as this phase cannot drop any node.
+                let node_ref = unsafe { node.as_ref() };
+                if !node_ref.is_marked() && node_ref.is_rooted() {
+                    tracer.enqueue(node);
+                    // SAFETY: all nodes must be valid as this phase cannot drop any node.
+                    unsafe {
+                        tracer.trace_until_empty();
+                    }
                 }
             }
         }
@@ -1005,21 +1058,22 @@ impl Collector {
         }
     }
 
-    /// Runs the finalizers of the unreachable nodes, and clears the unreachable ephemerons and
-    /// the ephemerons whose keys died. Records each cleared ephemeron of a weak map in `cleared`.
+    /// Runs the finalizers of unreachable nodes that may resurrect, and clears the unreachable
+    /// ephemerons and ephemerons whose keys died. Records each cleared ephemeron of a weak map
+    /// in `cleared`.
     ///
     /// # Safety
     ///
-    /// Passing a `strong` or a `weak` slice with invalid pointers will result in Undefined Behaviour.
+    /// Passing a `resurrecting_dead` or `weak_dead` slice with invalid pointers will result in
+    /// Undefined Behaviour.
     unsafe fn finalize(
-        strong_dead: &[GcErasedPointer],
+        resurrecting_dead: &[GcErasedPointer],
         weak_dead: &[EphemeronPointer],
         cleared: &mut Vec<ClearedEntry>,
     ) {
-        for &node in strong_dead {
-            // SAFETY: The caller must ensure all pointers inside `strong_dead` are valid.
-            let node_ref = unsafe { node.as_ref() };
-            let run_finalizer_fn = node_ref.run_finalizer_fn();
+        for &node in resurrecting_dead {
+            // SAFETY: The caller must ensure all pointers inside `resurrecting_dead` are valid.
+            let run_finalizer_fn = unsafe { node.as_ref() }.vtable.run_finalizer_fn();
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
             unsafe {
@@ -1043,46 +1097,130 @@ impl Collector {
         }
     }
 
+    #[inline]
+    unsafe fn drop_dead_values(
+        non_resurrecting_dead: &[GcErasedPointer],
+        resurrecting_dead: &[GcErasedPointer],
+        ran_resurrecting_pass: bool,
+    ) {
+        // Pass 1a: finalize children's refcounts and drop non-GC resources of every dead
+        // non-resurrecting value in one call while keeping every `GcBox` header valid.
+        if !non_resurrecting_dead.is_empty() {
+            if ran_resurrecting_pass {
+                for &node in non_resurrecting_dead {
+                    // SAFETY: Every pointer is valid and no box memory is freed until Pass 2.
+                    let node_ref = unsafe { node.as_ref() };
+                    if !node_ref.is_marked() {
+                        let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                        // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                        unsafe { finalize_and_drop_fn(node) };
+                    }
+                }
+            } else {
+                for &node in non_resurrecting_dead {
+                    // SAFETY: Caller guarantees every pointer is an unmarked, initialized,
+                    // non-resurrecting allocation, and no box memory is freed until Pass 2.
+                    let node_ref = unsafe { node.as_ref() };
+                    debug_assert!(!node_ref.is_marked());
+                    let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                    // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                    unsafe { finalize_and_drop_fn(node) };
+                }
+            }
+        }
+
+        // Pass 1b: drop non-GC resources of every dead resurrecting value (already finalized in
+        // `Self::finalize`) while keeping `GcBox` headers valid until Pass 2.
+        for &node in resurrecting_dead {
+            // SAFETY: Every pointer is valid and no box memory is freed until Pass 2.
+            let node_ref = unsafe { node.as_ref() };
+            if !node_ref.is_marked() {
+                let drop_value_fn = node_ref.vtable.drop_value_fn();
+                // SAFETY: `node` was already finalized and `!finalizer_safe()`.
+                unsafe { drop_value_fn(node) };
+            }
+        }
+    }
+
+    /// Unified sweep phase.
+    ///
+    /// Pass 1 finalizes and drops every still-unmarked value in `non_resurrecting_dead` (in one
+    /// fused indirect call per object) and drops every still-unmarked value in `resurrecting_dead`
+    /// (already finalized in [`Self::finalize`]), while keeping all `GcBox` headers valid so
+    /// refcount decrements remain sound.
+    ///
+    /// Pass 2 compacts the survivor vectors and releases every unmarked box's storage inline via
+    /// [`ReleaseStrategy`] with zero indirect calls for arena and extended boxes.
+    ///
     /// # Safety
     ///
-    /// - Providing an invalid pointer in the `heap_start` or in any of the headers of each
-    ///   node will result in Undefined Behaviour.
-    /// - Every pointer must refer to an allocation made by the collector with
-    ///   a vtable matching its allocation strategy.
+    /// - `non_resurrecting_dead` and `resurrecting_dead` must contain only valid pointers
+    ///   belonging to `old` or `strong`, and together must include every unmarked strong box.
+    /// - Every box in `resurrecting_dead` must already have been finalized by [`Self::finalize`].
+    /// - If `!has_weak_dead`, every ephemeron in `weak` and `old_weak` must be marked.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep(
+    unsafe fn fused_sweep(
+        non_resurrecting_dead: &[GcErasedPointer],
+        resurrecting_dead: &[GcErasedPointer],
+        ran_resurrecting_pass: bool,
+        has_weak_dead: bool,
         strong: &mut Vec<GcErasedPointer>,
         old: Option<&mut Vec<GcErasedPointer>>,
         weak: &mut Vec<EphemeronPointer>,
         old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
         arena: &mut Arena,
-        has_strong_dead: bool,
         tight_raw_trim: bool,
     ) {
         let _guard = DropGuard::new();
-        let mut freed_bytes = 0usize;
 
+        // SAFETY: Forwarded to caller's contract, and `DropGuard` is active (`!finalizer_safe()`).
+        unsafe {
+            Self::drop_dead_values(
+                non_resurrecting_dead,
+                resurrecting_dead,
+                ran_resurrecting_pass,
+            );
+        }
+
+        // Pass 2: compact survivor vectors and release box storage with zero value destructors.
+        let has_strong_dead = !non_resurrecting_dead.is_empty() || !resurrecting_dead.is_empty();
+        let mut freed_bytes = 0usize;
         if has_strong_dead {
             let mut batch = ReleaseBatch::new();
 
             for strong in old.into_iter().chain([strong]) {
                 strong.retain(|node| {
-                    // SAFETY: The caller must ensure the validity of every node of `heap_start`.
+                    // SAFETY: Every box's header and vtable are still valid until released below.
                     let node_ref = unsafe { node.as_ref() };
                     if node_ref.is_marked() {
-                        // Strong survivors stay marked in the old generation, and marking
-                        // already cleared their non-root count.
                         debug_assert_eq!(node_ref.header.non_root_count(), 0);
-
                         true
                     } else {
-                        freed_bytes += node_ref.size();
-                        // SAFETY: The algorithm ensures only unmarked/unreachable pointers are
-                        // dropped. The box leaves the heap vectors here, so no live box refers
-                        // to it (A4 in `arena`).
-                        unsafe { Self::drop_strong(arena, &mut batch, *node) };
-
+                        let vtable = node_ref.vtable;
+                        freed_bytes += vtable.size();
+                        match vtable.release_strategy() {
+                            ReleaseStrategy::Arena => {
+                                // SAFETY: `node`'s value was dropped in Pass 1 and it sits in `arena`.
+                                unsafe { batch.release(arena, *node) };
+                            }
+                            ReleaseStrategy::Extended { owner_offset } => {
+                                // SAFETY: `node` is an extended arena box whose value was dropped in Pass 1.
+                                match unsafe { trailing::release_dropped_head(*node, owner_offset) }
+                                {
+                                    DropStorage::Release => {
+                                        // SAFETY: Both box head and trailing lease are gone.
+                                        unsafe { batch.release(arena, *node) };
+                                    }
+                                    DropStorage::Leased => arena.defer_box_release(),
+                                    DropStorage::Boxed => unreachable!(),
+                                }
+                            }
+                            ReleaseStrategy::Boxed(dealloc) => {
+                                // SAFETY: `node`'s value was dropped in Pass 1; free box memory only.
+                                unsafe { dealloc(*node) };
+                            }
+                        }
                         false
                     }
                 });
@@ -1093,7 +1231,7 @@ impl Collector {
             #[cfg(debug_assertions)]
             for strong in old.into_iter().chain([strong]) {
                 for &node in strong.iter() {
-                    // SAFETY: Every box in the heap vectors is live when `strong_dead` is empty.
+                    // SAFETY: Every box in the heap vectors is live when no strong boxes died.
                     let node_ref = unsafe { node.as_ref() };
                     debug_assert!(node_ref.is_marked());
                     debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -1101,34 +1239,47 @@ impl Collector {
             }
         }
 
-        for weak in old_weak.into_iter().chain([weak]) {
-            if weak.is_empty() {
-                continue;
-            }
-            weak.retain(|eph| {
-                // SAFETY: The caller must ensure the validity of every node of `heap_start`.
-                let eph_ref = unsafe { eph.as_ref() };
-                let header = eph_ref.header();
-                if header.is_marked() {
-                    // Survivors stay marked in the old generation (I1), and marking already
-                    // cleared their non-root count.
-                    debug_assert_eq!(header.non_root_count(), 0);
-
-                    true
-                } else {
-                    // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                    // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
-                    let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
-                    freed_bytes += size_of_val(&*unmarked_eph);
-
-                    false
+        // Pass 3: compact survivor ephemerons and free dead ephemeron boxes.
+        if has_weak_dead {
+            for weak in old_weak.into_iter().chain([weak]) {
+                if weak.is_empty() {
+                    continue;
                 }
-            });
+                weak.retain(|eph| {
+                    // SAFETY: The caller must ensure the validity of every node of `heap_start`.
+                    let eph_ref = unsafe { eph.as_ref() };
+                    let header = eph_ref.header();
+                    if header.is_marked() {
+                        // Survivors stay marked in the old generation (I1), and marking already
+                        // cleared their non-root count.
+                        debug_assert_eq!(header.non_root_count(), 0);
+
+                        true
+                    } else {
+                        // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
+                        // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
+                        let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
+                        freed_bytes += size_of_val(&*unmarked_eph);
+
+                        false
+                    }
+                });
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            for weak in old_weak.into_iter().chain([weak]) {
+                for &eph in weak.iter() {
+                    // SAFETY: Every ephemeron is live when `pending_ephemerons` is empty.
+                    let header = unsafe { eph.as_ref() }.header();
+                    debug_assert!(header.is_marked());
+                    debug_assert_eq!(header.non_root_count(), 0);
+                }
+            }
         }
+
         *total_allocated -= freed_bytes;
 
-        // A10: the owners dropped above gave their raw slots to the cache. Most go back to the
-        // arena here, so that their pages can be freed.
+        // A10: return trimmed raw slots from the cache to the arena so empty chunks can unmap.
         raw::trim_after_collection(arena, tight_raw_trim);
     }
 
@@ -1138,6 +1289,20 @@ impl Collector {
     unsafe fn drop_strong(arena: &mut Arena, batch: &mut ReleaseBatch, node: GcErasedPointer) {
         // SAFETY: The caller guarantees the node and its vtable are still live.
         let drop_fn = unsafe { node.as_ref() }.drop_fn();
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { Self::drop_strong_with_fn(arena, batch, node, drop_fn) };
+    }
+
+    /// # Safety
+    /// The node is a live allocation from this collector, unreachable by any reader, and
+    /// `drop_fn` matches its vtable.
+    #[inline]
+    unsafe fn drop_strong_with_fn(
+        arena: &mut Arena,
+        batch: &mut ReleaseBatch,
+        node: GcErasedPointer,
+        drop_fn: internals::DropFn,
+    ) {
         // SAFETY: The vtable function drops the type installed in this node.
         match unsafe { drop_fn(node) } {
             DropStorage::Boxed => {}
@@ -1292,7 +1457,8 @@ pub fn release_free_memory() -> ReleasedMemory {
         gc.old_strongs.shrink_to_fit();
         gc.old_weaks.shrink_to_fit();
         gc.mark_stack.shrink_to_fit();
-        gc.strong_dead.shrink_to_fit();
+        gc.non_resurrecting_dead.shrink_to_fit();
+        gc.resurrecting_dead.shrink_to_fit();
         gc.pending_ephemerons.shrink_to_fit();
         gc.cleared_entries.shrink_to_fit();
         raw::trim(&mut gc.arena, 0);

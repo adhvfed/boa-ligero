@@ -152,3 +152,104 @@ fn weak_js_object_upgrades_with_the_original_type() {
     boa_gc::force_collect();
     assert!(weak.upgrade().is_none());
 }
+
+#[test]
+fn from_shape_and_values_exact_inline_slots_growth_and_sweep() {
+    use crate::{
+        Context, JsString, JsSymbol, JsValue,
+        object::{
+            ObjectStorage,
+            shape::{Shape, shared_shape::TransitionKey, slot::SlotAttributes},
+        },
+        property::PropertyKey,
+    };
+
+    let context = &mut Context::default();
+    let proto = context.intrinsics().constructors().object().prototype();
+    let mut shape = Shape::from(
+        context
+            .root_shape()
+            .shape()
+            .change_prototype_transition(Some(proto)),
+    );
+
+    let make_key = |i: usize| PropertyKey::from(JsString::from(format!("p{i}")));
+    let mut shapes = vec![shape.clone()];
+    for i in 0..=ObjectStorage::MAX_INLINE_VALUES {
+        shape.insert_property_transition(TransitionKey {
+            property_key: make_key(i),
+            attributes: SlotAttributes::WRITABLE
+                | SlotAttributes::ENUMERABLE
+                | SlotAttributes::CONFIGURABLE,
+        });
+        shapes.push(shape.clone());
+    }
+
+    // 0 slots: empty storage, NOT inline (no wasted trailing bytes).
+    {
+        let obj =
+            JsObject::from_shape_and_values(shapes[0].clone(), std::iter::empty(), OrdinaryObject);
+        let borrowed = obj.borrow();
+        assert!(!borrowed.properties().storage.is_inline());
+        assert_eq!(borrowed.properties().storage.len(), 0);
+        assert_eq!(borrowed.properties().storage.capacity(), 0);
+    }
+
+    // 1..=MAX_INLINE_VALUES slots: exact inline capacity with zero wasted slots.
+    for (count, shape) in shapes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(ObjectStorage::MAX_INLINE_VALUES)
+    {
+        let child = JsObject::with_null_proto();
+        let sym = JsSymbol::new(Some(JsString::from(format!("s{count}")))).unwrap();
+        let values: Vec<JsValue> = (0..count)
+            .map(|i| match i % 4 {
+                0 => JsValue::from(i as i32),
+                1 => JsValue::from(JsString::from(format!("v{count}_{i}"))),
+                2 => JsValue::from(child.clone()),
+                _ => JsValue::from(sym.clone()),
+            })
+            .collect();
+
+        let obj =
+            JsObject::from_shape_and_values(shape.clone(), values.iter().cloned(), OrdinaryObject);
+        {
+            let borrowed = obj.borrow();
+            let storage = &borrowed.properties().storage;
+            assert!(storage.is_inline(), "count={count} should be inline");
+            assert_eq!(storage.len(), count);
+            assert_eq!(storage.capacity(), count);
+            for (i, expected) in values.iter().enumerate() {
+                assert_eq!(&storage[i], expected);
+            }
+        }
+
+        // Growing past exact inline capacity transitions cleanly to out-of-line storage.
+        let extra_key = make_key(count);
+        obj.set(extra_key.clone(), JsValue::from(999_i32), false, context)
+            .unwrap();
+        assert_eq!(obj.get(extra_key, context).unwrap(), JsValue::from(999_i32));
+        for (i, expected) in values.iter().enumerate() {
+            assert_eq!(&obj.get(make_key(i), context).unwrap(), expected);
+        }
+    }
+
+    // > MAX_INLINE_VALUES slots: falls back cleanly to out-of-line storage.
+    {
+        let count = ObjectStorage::MAX_INLINE_VALUES + 1;
+        let values: Vec<JsValue> = (0..count).map(|i| JsValue::from(i as i32)).collect();
+        let obj = JsObject::from_shape_and_values(
+            shapes[count].clone(),
+            values.iter().cloned(),
+            OrdinaryObject,
+        );
+        let borrowed = obj.borrow();
+        assert!(!borrowed.properties().storage.is_inline());
+        assert_eq!(borrowed.properties().storage.len(), count);
+    }
+
+    // Exercise fused GC sweep over all newly created inline & out-of-line objects.
+    boa_gc::force_collect();
+}

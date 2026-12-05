@@ -147,6 +147,148 @@ impl IndexedProperties {
             | Self::DenseReadOnlyElement(_) => unreachable!(),
         }
     }
+
+    /// Drops all non-GC-object resources owned by `self` during GC sweep
+    /// (`!boa_gc::finalizer_safe()`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
+    /// must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn drop_in_sweep(&mut self) {
+        if matches!(self, Self::DenseI32(vec) if vec.capacity() == 0) {
+            return;
+        }
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.drop_in_sweep_non_empty() };
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    unsafe fn drop_in_sweep_non_empty(&mut self) {
+        match self {
+            Self::DenseI32(vec) => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseF64(vec) => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                let len = vec.len();
+                if len > 0 {
+                    let data = vec.as_mut_ptr();
+                    // SAFETY: Setting length to 0 keeps the heap buffer owned by `vec` so
+                    // `ThinVec::drop` frees it without re-dropping elements. During GC sweep,
+                    // `Gc::drop` is a no-op, so only non-object heap pointers need dropping.
+                    unsafe { vec.set_len(0) };
+                    for i in 0..len {
+                        // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
+                        let slot = unsafe { data.add(i) };
+                        // SAFETY: Reading the value's tag bits only.
+                        let value = unsafe { &*slot };
+                        if value.has_pointer() && !value.is_object() {
+                            // SAFETY: Non-object heap pointer is dropped once before buffer free.
+                            unsafe { std::ptr::drop_in_place(slot) };
+                        }
+                    }
+                }
+                // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::HoleyElement(elements) => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(elements) };
+            }
+            Self::SparseElement(map) => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(map) };
+            }
+            Self::SparseProperty(map) => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(map) };
+            }
+        }
+    }
+
+    /// Finalizes GC references and drops non-GC resources in a single pass during fused
+    /// non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
+    /// must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self) {
+        if matches!(self, Self::DenseI32(vec) if vec.capacity() == 0) {
+            return;
+        }
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.finalize_and_drop_in_sweep_non_empty() };
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    unsafe fn finalize_and_drop_in_sweep_non_empty(&mut self) {
+        match self {
+            Self::DenseI32(vec) => {
+                // SAFETY: `DenseI32` holds no GC references; free buffer once.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseF64(vec) => {
+                // SAFETY: `DenseF64` holds no GC references; free buffer once.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                let len = vec.len();
+                if len > 0 {
+                    let data = vec.as_mut_ptr();
+                    // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
+                    // `ThinVec::drop` frees it without re-dropping elements.
+                    unsafe { vec.set_len(0) };
+                    for i in 0..len {
+                        // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
+                        let slot = unsafe { data.add(i) };
+                        // SAFETY: Reading the value's tag bits only.
+                        let value = unsafe { &*slot };
+                        if value.has_pointer() {
+                            if value.is_object() {
+                                Trace::run_finalizer(value);
+                            } else {
+                                // SAFETY: Non-object heap pointer is dropped once before buffer free.
+                                unsafe { std::ptr::drop_in_place(slot) };
+                            }
+                        }
+                    }
+                }
+                // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::HoleyElement(elements) => {
+                Trace::run_finalizer(&**elements);
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(elements) };
+            }
+            Self::SparseElement(map) => {
+                for value in map.values() {
+                    Trace::run_finalizer(value);
+                }
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(map) };
+            }
+            Self::SparseProperty(map) => {
+                for descriptor in map.values() {
+                    Trace::run_finalizer(descriptor);
+                }
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(map) };
+            }
+        }
+    }
 }
 
 #[cfg(not(feature = "trace"))]
@@ -181,6 +323,11 @@ impl Finalize for IndexedProperties {}
 // SAFETY: `DenseI32` and `DenseF64` hold only primitive numbers and no GC pointers. All other
 // variants trace and finalize every contained `JsValue` / `PropertyDescriptor` / `HoleyElements`.
 unsafe impl Trace for IndexedProperties {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
     #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
         match self {
@@ -1036,6 +1183,11 @@ impl Finalize for PropertyMap {}
 // SAFETY: Traces and finalizes `shape`, `storage`, and `indexed_properties`.
 unsafe impl Trace for PropertyMap {
     #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
         // SAFETY: Forwarding trace to all owned GC-containing fields.
         unsafe {
@@ -1072,6 +1224,21 @@ impl PropertyMap {
             indexed_properties,
             shape,
             storage: ObjectStorage::default(),
+        }
+    }
+
+    /// Create a new [`PropertyMap`] with pre-populated named property `storage`.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn with_storage(
+        shape: Shape,
+        storage: ObjectStorage,
+        indexed_properties: IndexedProperties,
+    ) -> Self {
+        Self {
+            indexed_properties,
+            shape,
+            storage,
         }
     }
 

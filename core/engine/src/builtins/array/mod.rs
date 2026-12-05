@@ -56,9 +56,19 @@ pub(crate) enum Direction {
 }
 
 /// JavaScript `Array` built-in implementation.
-#[derive(Debug, Clone, Copy, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Array;
+
+impl Finalize for Array {}
+
+// SAFETY: `Array` is a zero-sized marker with no GC-managed fields.
+unsafe impl Trace for Array {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+    boa_gc::empty_trace!();
+}
 
 /// Definitions of the internal object methods for array exotic objects.
 ///

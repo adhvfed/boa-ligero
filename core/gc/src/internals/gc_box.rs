@@ -1,8 +1,12 @@
 use crate::Trace;
 
 use super::{
-    DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
-    vtable::extended_vtable_of, vtable_of,
+    DropFn, GcHeader, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
+    vtable::{
+        arena_vtable_of_non_resurrecting, extended_vtable_of, extended_vtable_of_non_resurrecting,
+        vtable_of_non_resurrecting,
+    },
+    vtable_of,
 };
 
 /// A garbage collected allocation.
@@ -33,12 +37,32 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
-    /// Returns the head of an arena box with separately leased trailing storage.
+    /// Returns a new `GcBox` whose vtable marks the allocation as non-resurrecting.
     #[inline]
-    pub(crate) fn new_extended<S: 'static>(value: T) -> Self {
+    pub(crate) fn new_non_resurrecting(value: T) -> Self {
         Self {
             header: GcHeader::new(),
-            vtable: extended_vtable_of::<T, S>(),
+            vtable: vtable_of_non_resurrecting::<T>(),
+            value,
+        }
+    }
+
+    /// Returns the head of an arena box with separately leased trailing storage.
+    #[inline]
+    pub(crate) fn new_extended(value: T) -> Self {
+        Self {
+            header: GcHeader::new(),
+            vtable: extended_vtable_of::<T>(),
+            value,
+        }
+    }
+
+    /// Returns the head of a non-resurrecting arena box with separately leased trailing storage.
+    #[inline]
+    pub(crate) fn new_extended_non_resurrecting(value: T) -> Self {
+        Self {
+            header: GcHeader::new(),
+            vtable: extended_vtable_of_non_resurrecting::<T>(),
             value,
         }
     }
@@ -58,6 +82,22 @@ impl<T: Trace> GcBox<T> {
             std::ptr::addr_of_mut!((*raw).value).write(value);
         }
     }
+
+    /// Initializes an uninitialized arena slot with a non-resurrecting arena `GcBox<T>` in place.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_in_arena_non_resurrecting(slot: std::ptr::NonNull<Self>, value: T) {
+        let raw = slot.as_ptr();
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of_non_resurrecting::<T>());
+            std::ptr::addr_of_mut!((*raw).value).write(value);
+        }
+    }
 }
 
 impl<T: Trace + ?Sized> GcBox<T> {
@@ -65,6 +105,14 @@ impl<T: Trace + ?Sized> GcBox<T> {
     #[inline]
     pub(crate) const fn value(&self) -> &T {
         &self.value
+    }
+
+    /// Returns a mutable raw pointer to the `GcBox`'s value field without creating an
+    /// intermediate reference to the header or vtable.
+    #[inline]
+    pub(crate) unsafe fn value_mut_ptr(this: *mut Self) -> *mut T {
+        // SAFETY: Field projection within a valid `GcBox<T>`.
+        unsafe { &raw mut (*this).value }
     }
 
     /// Returns `true` if the header is marked.
@@ -110,17 +158,7 @@ impl<T: Trace + ?Sized> GcBox<T> {
     }
 
     #[inline]
-    pub(crate) fn run_finalizer_fn(&self) -> RunFinalizerFn {
-        self.vtable.run_finalizer_fn()
-    }
-
-    #[inline]
     pub(crate) fn drop_fn(&self) -> DropFn {
         self.vtable.drop_fn()
-    }
-
-    #[inline]
-    pub(crate) fn size(&self) -> usize {
-        self.vtable.size()
     }
 }
