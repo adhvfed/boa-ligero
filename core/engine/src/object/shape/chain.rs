@@ -65,6 +65,17 @@ impl ChainCell {
         self.valid.get()
     }
 
+    /// Raw pointer to the validity flag for JIT prototype-chain guards.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn valid_ptr(&self) -> *const bool {
+        self.valid.as_ptr()
+    }
+
     /// Whether the chain ends after the covered objects, and they all use ordinary reads.
     #[inline]
     pub(crate) fn is_complete(&self) -> bool {

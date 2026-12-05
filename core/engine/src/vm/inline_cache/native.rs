@@ -1,6 +1,6 @@
 //! The generated named-access fast path reads a single guarded slot.
 
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
@@ -9,21 +9,29 @@ use crate::{
     JsValue,
     object::shape::{
         Shape, SharedShape,
+        chain::ChainCell,
         slot::{Slot, SlotAttributes},
     },
 };
 
-use super::{InlineCache, PIC_CAPACITY};
+use super::{CacheEntry, ChainRead, InlineCache};
 
-/// A snapshot of an immediate-prototype data read. The two shape owners
-/// protect the numeric identities from reuse, and the immutable receiver
-/// shape owns the prototype itself.
+/// Maximum number of receiver shapes exposed to generated code per property site.
+pub(crate) const NATIVE_PIC_CAPACITY: usize = 8;
+
+/// A snapshot of an inherited data read (immediate prototype or multi-hop chain).
+/// The two shape owners protect the numeric identities from reuse; the immutable
+/// receiver shape owns the first prototype, and for multi-hop reads `chain_cell`
+/// proves every intermediate prototype stayed intact so `prototype` (the holder)
+/// remains live and reachable from the receiver while `chain_cell.is_valid()`.
 #[derive(Trace, Finalize)]
 pub(crate) struct NativeInheritedSlot {
     receiver: SharedShape,
     pub(crate) field: NativeNamedSlot,
     #[unsafe_ignore_trace]
     pub(crate) prototype: usize,
+    #[unsafe_ignore_trace]
+    pub(crate) chain_cell: Option<Rc<ChainCell>>,
     pub(crate) value: Box<JsValue>,
 }
 
@@ -37,13 +45,15 @@ impl NativeInheritedSlot {
     }
 }
 
-/// A snapshot of an own data read at one receiver layout. The shape owner
+/// A snapshot of an own data slot at one receiver layout. The shape owner
 /// protects the numeric identity from reuse.
 #[derive(Trace, Finalize)]
 pub(crate) struct NativeOwnSnapshot {
     owner: SharedShape,
     #[unsafe_ignore_trace]
     pub(crate) index: u32,
+    #[unsafe_ignore_trace]
+    pub(crate) writable: bool,
 }
 
 impl NativeOwnSnapshot {
@@ -127,60 +137,298 @@ impl NativeOwnCache {
     }
 }
 
-impl InlineCache {
-    pub(crate) fn native_inherited_slots(&self) -> ArrayVec<NativeInheritedSlot, PIC_CAPACITY> {
-        self.entries
-            .borrow()
-            .iter()
-            .filter_map(|entry| {
-                let expected = entry.prototype_shape.as_ref()?;
-                let receiver = entry.shape.upgrade()?.as_shared()?.clone();
-                let prototype = receiver.prototype()?;
-                if !prototype.uses_ordinary_named_reads() {
-                    return None;
-                }
-                let (field, value) = {
-                    let object = prototype.try_borrow().ok()?;
-                    let shape = object.shape();
-                    if !expected.points_to(shape) {
-                        return None;
-                    }
-                    let value = object.properties().storage.get(entry.slot.index as usize)?;
-                    (
-                        NativeNamedSlot::new(shape, entry.slot.index),
-                        Box::new(value.clone()),
-                    )
-                };
-                Some(NativeInheritedSlot {
-                    receiver,
-                    field,
-                    prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK)
-                        as usize,
-                    value,
-                })
-            })
-            .collect()
+/// Number of runtime-updated inherited cache entries per property site.
+pub(crate) const NATIVE_INHERITED_CACHE_WAYS: usize = 4;
+
+/// Numeric descriptor shared with generated code for a runtime-updated
+/// inherited (1-hop or multi-hop) data property read.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(crate) struct NativeInheritedCachedSlot {
+    pub(crate) receiver_shape: usize,
+    pub(crate) chain_valid_ptr: usize,
+    pub(crate) holder_object: usize,
+    pub(crate) holder_shape: usize,
+    pub(crate) holder_version_ptr: usize,
+    pub(crate) holder_version: u64,
+    pub(crate) index: u32,
+    pub(crate) holder_shape_tag: u8,
+}
+
+#[derive(Debug, Default, Trace, Finalize)]
+struct NativeInheritedEntryOwner {
+    receiver: Option<SharedShape>,
+    holder_shape: Option<Shape>,
+    #[unsafe_ignore_trace]
+    _chain_cell: Option<Rc<ChainCell>>,
+}
+
+/// Runtime-mutable 2-way cache for inherited data reads (both 1-hop and
+/// multi-hop prototype chains) seen after native compilation.
+#[derive(Debug, Default, Trace, Finalize)]
+pub(crate) struct NativeInheritedCache {
+    #[unsafe_ignore_trace]
+    slots: [Cell<NativeInheritedCachedSlot>; NATIVE_INHERITED_CACHE_WAYS],
+    #[unsafe_ignore_trace]
+    next: Cell<u8>,
+    owners: GcRefCell<[NativeInheritedEntryOwner; NATIVE_INHERITED_CACHE_WAYS]>,
+}
+
+impl NativeInheritedCache {
+    pub(crate) fn slot_ptr(&self, way: usize) -> *const NativeInheritedCachedSlot {
+        self.slots[way].as_ptr()
     }
 
-    /// The own data properties that the site read from each of its receiver
-    /// layouts, so that generated code can serve a site with several shapes.
-    pub(crate) fn native_own_snapshots(&self) -> ArrayVec<NativeOwnSnapshot, PIC_CAPACITY> {
-        self.entries
-            .borrow()
+    pub(super) fn observe(
+        &self,
+        receiver: &SharedShape,
+        holder: &crate::JsObject,
+        chain_cell: Option<&Rc<ChainCell>>,
+        index: u32,
+    ) -> bool {
+        if !holder.uses_ordinary_named_reads() {
+            return false;
+        }
+        let Ok(borrowed) = holder.try_borrow() else {
+            return false;
+        };
+        if (index as usize) >= borrowed.properties().storage.len() {
+            return false;
+        }
+        let holder_shape = borrowed.shape().clone();
+        let (tag, identity) = holder_shape.jit_identity();
+        let version_ptr = holder_shape
+            .jit_layout_version_ptr()
+            .map_or(0, |ptr| ptr as usize);
+        let version = holder_shape.layout_version();
+        drop(borrowed);
+
+        let receiver_shape = receiver.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        let new_slot = NativeInheritedCachedSlot {
+            receiver_shape,
+            chain_valid_ptr: chain_cell.map_or(0, |cell| cell.valid_ptr() as usize),
+            holder_object: (JsValue::from(holder.clone()).jit_bits() & JsValue::JIT_POINTER_MASK)
+                as usize,
+            holder_shape: identity,
+            holder_version_ptr: version_ptr,
+            holder_version: version,
+            index,
+            holder_shape_tag: tag as u8,
+        };
+
+        let way = if let Some(pos) = self
+            .slots
             .iter()
-            .filter_map(|entry| {
-                if entry.prototype_shape.is_some()
-                    || entry.slot.attributes.contains(SlotAttributes::PROTOTYPE)
-                    || entry.slot.attributes.is_accessor_descriptor()
-                {
-                    return None;
+            .position(|slot| slot.get().receiver_shape == receiver_shape)
+        {
+            pos
+        } else if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|slot| slot.get().receiver_shape == 0)
+        {
+            pos
+        } else {
+            let way = usize::from(self.next.get());
+            self.next
+                .set(((way + 1) % NATIVE_INHERITED_CACHE_WAYS) as u8);
+            way
+        };
+
+        {
+            let mut owners = self.owners.borrow_mut();
+            owners[way] = NativeInheritedEntryOwner {
+                receiver: Some(receiver.clone()),
+                holder_shape: Some(holder_shape),
+                _chain_cell: chain_cell.cloned(),
+            };
+        }
+        self.slots[way].set(new_slot);
+        true
+    }
+}
+
+fn snapshot_direct_inherited(entry: &CacheEntry) -> Option<NativeInheritedSlot> {
+    let expected = entry.prototype_shape.as_ref()?;
+    let receiver = entry.shape.upgrade()?.as_shared()?.clone();
+    let prototype = receiver.prototype()?;
+    if !prototype.uses_ordinary_named_reads() {
+        return None;
+    }
+    let (field, value) = {
+        let object = prototype.try_borrow().ok()?;
+        let shape = object.shape();
+        if !expected.points_to(shape) {
+            return None;
+        }
+        let value = object.properties().storage.get(entry.slot.index as usize)?;
+        (
+            NativeNamedSlot::new(shape, entry.slot.index),
+            Box::new(value.clone()),
+        )
+    };
+    Some(NativeInheritedSlot {
+        receiver,
+        field,
+        prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK) as usize,
+        chain_cell: None,
+        value,
+    })
+}
+
+fn snapshot_own(entry: &CacheEntry) -> Option<NativeOwnSnapshot> {
+    if entry.prototype_shape.is_some()
+        || entry.slot.attributes.contains(SlotAttributes::PROTOTYPE)
+        || entry.slot.attributes.is_accessor_descriptor()
+    {
+        return None;
+    }
+    Some(NativeOwnSnapshot {
+        owner: entry.shape.upgrade()?.as_shared()?.clone(),
+        index: entry.slot.index,
+        writable: entry.slot.attributes.contains(SlotAttributes::WRITABLE),
+    })
+}
+
+fn push_unique_inherited(
+    out: &mut ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY>,
+    slot: NativeInheritedSlot,
+) {
+    let receiver = slot.receiver_shape();
+    if !out.is_full()
+        && !out
+            .iter()
+            .any(|existing| existing.receiver_shape() == receiver)
+    {
+        out.push(slot);
+    }
+}
+
+fn push_unique_own(
+    out: &mut ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY>,
+    slot: NativeOwnSnapshot,
+) {
+    let shape = slot.shape();
+    if !out.is_full() && !out.iter().any(|existing| existing.shape() == shape) {
+        out.push(slot);
+    }
+}
+
+impl InlineCache {
+    pub(crate) fn native_inherited_slots(
+        &self,
+    ) -> ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY> {
+        let mut out: ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY> = ArrayVec::new();
+
+        for entry in self.entries.borrow().iter() {
+            if out.is_full() {
+                break;
+            }
+            if let Some(slot) = snapshot_direct_inherited(entry) {
+                push_unique_inherited(&mut out, slot);
+            }
+        }
+
+        if !out.is_full() && self.megamorphic.get() {
+            let table = self.megamorphic_entries.borrow();
+            if let Some(table) = table.as_ref() {
+                for entry in table.iter().flatten() {
+                    if out.is_full() {
+                        break;
+                    }
+                    if let Some(slot) = snapshot_direct_inherited(entry) {
+                        push_unique_inherited(&mut out, slot);
+                    }
                 }
-                Some(NativeOwnSnapshot {
-                    owner: entry.shape.upgrade()?.as_shared()?.clone(),
-                    index: entry.slot.index,
-                })
-            })
-            .collect()
+            }
+        }
+
+        if !out.is_full() && self.has_chain.get() {
+            let chain = self.chain.borrow();
+            if let Some(entries) = chain.as_ref() {
+                for entry in entries.iter() {
+                    if out.is_full() {
+                        break;
+                    }
+                    let ChainRead::Data { index, .. } = entry.read else {
+                        continue;
+                    };
+                    if !entry.cell.is_valid() {
+                        continue;
+                    }
+                    let Some(receiver) = entry.shape.upgrade().and_then(|s| s.as_shared().cloned())
+                    else {
+                        continue;
+                    };
+                    let Some(holder) = entry
+                        .holder
+                        .as_ref()
+                        .and_then(crate::object::WeakJsObject::upgrade)
+                    else {
+                        continue;
+                    };
+                    if !holder.uses_ordinary_named_reads() {
+                        continue;
+                    }
+                    let Some((field, value)) = (|| {
+                        let object = holder.try_borrow().ok()?;
+                        let value = object.properties().storage.get(index as usize)?;
+                        Some((
+                            NativeNamedSlot::new(object.shape(), index),
+                            Box::new(value.clone()),
+                        ))
+                    })() else {
+                        continue;
+                    };
+                    push_unique_inherited(
+                        &mut out,
+                        NativeInheritedSlot {
+                            receiver,
+                            field,
+                            prototype: (JsValue::from(holder).jit_bits()
+                                & JsValue::JIT_POINTER_MASK)
+                                as usize,
+                            chain_cell: Some(Rc::clone(&entry.cell)),
+                            value,
+                        },
+                    );
+                }
+            }
+        }
+
+        out
+    }
+
+    /// The own data properties that the site observed at each of its receiver
+    /// layouts, so that generated code can serve polymorphic and megamorphic
+    /// sites inline without falling back to C helpers.
+    pub(crate) fn native_own_snapshots(&self) -> ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY> {
+        let mut out: ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY> = ArrayVec::new();
+
+        for entry in self.entries.borrow().iter() {
+            if out.is_full() {
+                break;
+            }
+            if let Some(slot) = snapshot_own(entry) {
+                push_unique_own(&mut out, slot);
+            }
+        }
+
+        if !out.is_full() && self.megamorphic.get() {
+            let table = self.megamorphic_entries.borrow();
+            if let Some(table) = table.as_ref() {
+                for entry in table.iter().flatten() {
+                    if out.is_full() {
+                        break;
+                    }
+                    if let Some(slot) = snapshot_own(entry) {
+                        push_unique_own(&mut out, slot);
+                    }
+                }
+            }
+        }
+
+        out
     }
 
     pub(crate) fn native_own_slot(&self) -> Gc<NativeOwnCache> {
@@ -217,6 +465,175 @@ impl InlineCache {
         } else {
             *self.native_own.borrow_mut() = None;
             self.has_native_own.set(false);
+        }
+    }
+
+    pub(crate) fn native_inherited_cache(&self) -> Gc<NativeInheritedCache> {
+        let existing = self
+            .native_inherited
+            .borrow()
+            .as_ref()
+            .and_then(WeakGc::upgrade);
+        if let Some(cache) = existing {
+            return cache;
+        }
+        let cache = Gc::new(NativeInheritedCache::default());
+        let weak = WeakGc::new(&cache);
+        *self.native_inherited.borrow_mut() = Some(weak);
+        self.has_native_inherited.set(true);
+        cache
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn update_native_inherited_direct(&self, shape: &Shape, slot: Slot) {
+        if !slot.attributes.contains(SlotAttributes::PROTOTYPE)
+            || slot.attributes.is_accessor_descriptor()
+        {
+            return;
+        }
+        let native = self
+            .native_inherited
+            .borrow()
+            .as_ref()
+            .and_then(WeakGc::upgrade);
+        let Some(native) = native else {
+            *self.native_inherited.borrow_mut() = None;
+            self.has_native_inherited.set(false);
+            return;
+        };
+        let Some(receiver) = shape.as_shared() else {
+            return;
+        };
+        let Some(prototype) = receiver.prototype() else {
+            return;
+        };
+        native.observe(receiver, &prototype, None, slot.index);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn update_native_inherited_chain(
+        &self,
+        shape: &Shape,
+        holder: &crate::JsObject,
+        cell: &Rc<ChainCell>,
+        index: u32,
+    ) {
+        if !cell.is_valid() {
+            return;
+        }
+        let native = self
+            .native_inherited
+            .borrow()
+            .as_ref()
+            .and_then(WeakGc::upgrade);
+        let Some(native) = native else {
+            *self.native_inherited.borrow_mut() = None;
+            self.has_native_inherited.set(false);
+            return;
+        };
+        let Some(receiver) = shape.as_shared() else {
+            return;
+        };
+        native.observe(receiver, holder, Some(cell), index);
+    }
+
+    /// Returns `true` if this inline cache has observed inherited lookups or
+    /// already hosts a live native inherited cache.
+    pub(crate) fn has_observed_inherited(&self) -> bool {
+        self.has_native_inherited.get() || self.chain.borrow().is_some()
+    }
+
+    /// Populate the runtime native own or inherited cache from an already-cached
+    /// entry for `object` (called on JIT fallback `graph::read` hits).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_native_caches(&self, object: &crate::object::ErasedObject) {
+        let shape = object.shape();
+        let Some(receiver) = shape.as_shared() else {
+            return;
+        };
+        if self.has_native_own.get() && !self.megamorphic.get() {
+            let own_slot = self.entries.borrow().iter().find_map(|entry| {
+                (entry.shape.points_to(shape)
+                    && entry.prototype_shape.is_none()
+                    && !entry.slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                    && !entry.slot.attributes.is_accessor_descriptor())
+                .then_some(entry.slot)
+            });
+            if let Some(slot) = own_slot {
+                self.update_native_own(shape, slot);
+                return;
+            }
+        }
+        if !self.has_native_inherited.get() {
+            return;
+        }
+        let native = self
+            .native_inherited
+            .borrow()
+            .as_ref()
+            .and_then(WeakGc::upgrade);
+        let Some(native) = native else {
+            *self.native_inherited.borrow_mut() = None;
+            self.has_native_inherited.set(false);
+            return;
+        };
+
+        // Check 1-hop inherited entries first, validating that the prototype's
+        // current shape still matches the cached entry (a prototype converted
+        // to UniqueShape by ChainCell::of_chain will fall through to `chain`).
+        if let Some(prototype) = receiver.prototype()
+            && let Ok(proto_borrowed) = prototype.try_borrow()
+        {
+            let proto_shape = proto_borrowed.shape();
+            let direct_index = if self.megamorphic.get() {
+                self.with_megamorphic_entry(shape, |entry| {
+                    entry
+                        .prototype_shape
+                        .as_ref()
+                        .is_some_and(|expected| expected.points_to(proto_shape))
+                        .then_some(entry.slot.index)
+                })
+            } else {
+                self.entries.borrow().iter().find_map(|entry| {
+                    (entry.shape.points_to(shape)
+                        && entry
+                            .prototype_shape
+                            .as_ref()
+                            .is_some_and(|expected| expected.points_to(proto_shape)))
+                    .then_some(entry.slot.index)
+                })
+            };
+            drop(proto_borrowed);
+            if let Some(index) = direct_index {
+                native.observe(receiver, &prototype, None, index);
+                return;
+            }
+        }
+
+        // Check multi-hop chain entries.
+        if self.has_chain.get() {
+            let chain = self.chain.borrow();
+            if let Some(entries) = chain.as_ref() {
+                for entry in entries.iter() {
+                    if !entry.shape.points_to(shape) || !entry.cell.is_valid() {
+                        continue;
+                    }
+                    let ChainRead::Data { index, .. } = entry.read else {
+                        continue;
+                    };
+                    if let Some(holder) = entry
+                        .holder
+                        .as_ref()
+                        .and_then(crate::object::WeakJsObject::upgrade)
+                    {
+                        native.observe(receiver, &holder, Some(&entry.cell), index);
+                    }
+                    return;
+                }
+            }
         }
     }
 

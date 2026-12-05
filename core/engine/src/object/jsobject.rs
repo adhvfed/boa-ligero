@@ -91,6 +91,7 @@ pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
     not(feature = "jsvalue-enum")
 ))]
 impl JsObject {
+    pub(crate) const JIT_REF_COUNT_OFFSET: usize = GcBox::<ErasedVTableObject>::REF_COUNT_OFFSET;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
     pub(crate) const JIT_VTABLE_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
@@ -100,6 +101,10 @@ impl JsObject {
     pub(crate) const JIT_PROPERTIES_OFFSET: usize = Self::JIT_CELL_OFFSET
         + GcRefCell::<ErasedObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedObject, properties);
+
+    pub(crate) const fn jit_array_vtable() -> *const InternalObjectMethods {
+        &raw const ARRAY_EXOTIC_INTERNAL_METHODS
+    }
     const JIT_ORDINARY_DATA_OFFSET: usize = {
         use crate::builtins::function::OrdinaryFunction;
         assert!(

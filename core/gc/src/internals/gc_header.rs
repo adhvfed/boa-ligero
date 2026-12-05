@@ -12,12 +12,15 @@ const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 ///
 /// The next node is set by the `Allocator` during initialization and by the
 /// `Collector` during the sweep phase.
+#[repr(C)]
 pub(crate) struct GcHeader {
     ref_count: Cell<u32>,
     non_root_count: Cell<u32>,
 }
 
 impl GcHeader {
+    pub(crate) const REF_COUNT_OFFSET: usize = std::mem::offset_of!(Self, ref_count);
+
     /// Creates a new [`GcHeader`] with a root of 1 and next set to None.
     pub(crate) fn new() -> Self {
         Self {

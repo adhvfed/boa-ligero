@@ -34,6 +34,7 @@ mod native;
     not(feature = "jsvalue-enum")
 ))]
 pub(crate) use native::{
+    NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
 };
 
@@ -332,6 +333,13 @@ pub(crate) struct InlineCache {
     ))]
     native_own: GcRefCell<Option<boa_gc::WeakGc<NativeOwnCache>>>,
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    native_inherited: GcRefCell<Option<boa_gc::WeakGc<NativeInheritedCache>>>,
+
     /// The entries of a site that has seen more layouts than `entries` holds. A layout that
     /// lands on a used place replaces its entry. Only the interpreter's reads and writes look
     /// here. The compiled code and the feedback for it treat the site as uncached.
@@ -357,6 +365,15 @@ pub(crate) struct InlineCache {
     ))]
     #[unsafe_ignore_trace]
     pub(super) has_native_own: Cell<bool>,
+
+    /// Whether `native_inherited` has ever been populated by the JIT.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) has_native_inherited: Cell<bool>,
 }
 
 impl fmt::Display for InlineCache {
@@ -388,6 +405,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             native_own: GcRefCell::new(None),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            native_inherited: GcRefCell::new(None),
             megamorphic_entries: GcRefCell::new(None),
             megamorphic: Cell::new(false),
             megamorphic_next: Cell::new(0),
@@ -398,6 +421,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             has_native_own: Cell::new(false),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            has_native_inherited: Cell::new(false),
         }
     }
 
@@ -461,8 +490,13 @@ impl InlineCache {
             target_pointer_width = "64",
             not(feature = "jsvalue-enum")
         ))]
-        if self.has_native_own.get() {
-            self.update_native_own(shape, slot);
+        {
+            if self.has_native_own.get() {
+                self.update_native_own(shape, slot);
+            }
+            if inherited && self.has_native_inherited.get() {
+                self.update_native_inherited_direct(shape, slot);
+            }
         }
     }
 
@@ -501,6 +535,14 @@ impl InlineCache {
             slot,
         };
         self.insert_megamorphic(shape, entry);
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        if inherited && self.has_native_inherited.get() {
+            self.update_native_inherited_direct(shape, slot);
+        }
     }
 
     fn insert_megamorphic(&self, shape: &Shape, entry: CacheEntry) {
@@ -550,11 +592,10 @@ impl InlineCache {
     /// ordinary named reads for good, as far as the read went, and for a missing property every
     /// object must use ordinary reads for every key.
     fn set_chain(&self, receiver: &ErasedObject, holder: Option<&JsObject>, read: ChainRead) {
-        if self.megamorphic.get() {
-            return;
-        }
         let shape = receiver.shape();
-        {
+        let is_megamorphic = self.megamorphic.get();
+        let mut chain_full = is_megamorphic;
+        if !is_megamorphic {
             let mut entries = self.chain.borrow_mut();
             let entries = entries.get_or_insert_with(Box::default);
             entries.retain(|entry| {
@@ -562,9 +603,24 @@ impl InlineCache {
                     && entry.shape.is_upgradable()
                     && !entry.shape.points_to(shape)
             });
-            if entries.is_full() {
-                return;
-            }
+            chain_full = entries.is_full();
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let wants_native = self.has_native_inherited.get()
+            && matches!(read, ChainRead::Data { .. })
+            && holder.is_some();
+        #[cfg(not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )))]
+        let wants_native = false;
+        if chain_full && !wants_native {
+            return;
         }
         let cell = match shape.prototype() {
             Some(first) => {
@@ -582,6 +638,20 @@ impl InlineCache {
             ChainRead::Missing => cell.is_complete(),
         };
         if !covered {
+            return;
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        if wants_native
+            && let ChainRead::Data { index, .. } = read
+            && let Some(holder) = holder
+        {
+            self.update_native_inherited_chain(shape, holder, &cell, index);
+        }
+        if chain_full {
             return;
         }
         // Creating weak references can collect, so prepare them outside the cache borrow.
