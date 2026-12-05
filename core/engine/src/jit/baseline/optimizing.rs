@@ -21,7 +21,9 @@ use crate::{
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::{internal_methods::InternalMethodCallContext, shape::slot::SlotAttributes},
+    property::PropertyKey,
     realm::Realm,
+    string::StaticJsStrings,
     vm::{
         ActiveRunnable, BindingReference, CodeBlock, NativeNamedSlot,
         opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
@@ -412,6 +414,37 @@ impl Function {
             .attributes
             .intersects(SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET)
             || !slot.attributes.contains(SlotAttributes::WRITABLE)
+        {
+            return None;
+        }
+        object.properties().storage.get(slot.index as usize)?;
+        Some(GlobalSlot {
+            object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+            field: NativeNamedSlot::new(object.shape(), slot.index),
+        })
+    }
+
+    fn string_prototype_slot(&self, cache: usize) -> Option<GlobalSlot> {
+        let name = &self.code().ic[cache].name;
+        if *name == StaticJsStrings::LENGTH {
+            return None;
+        }
+        let key = PropertyKey::from(name.clone());
+        if !matches!(key, PropertyKey::String(_)) {
+            return None;
+        }
+        let object = self.realm.intrinsics().constructors().string().prototype();
+        // `String.prototype` is a String exotic object whose `[[GetOwnProperty]]`
+        // is identical to `OrdinaryGetOwnProperty` for non-index string keys.
+        if !object.is::<JsString>() && !object.uses_ordinary_named_reads() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let object = object.try_borrow().ok()?;
+        let slot = object.shape().lookup(&key)?;
+        if slot
+            .attributes
+            .intersects(SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET)
         {
             return None;
         }

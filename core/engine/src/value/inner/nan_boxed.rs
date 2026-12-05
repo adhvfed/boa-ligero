@@ -475,6 +475,8 @@ impl NanBoxedValue {
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = bits::MASK_OBJECT;
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_STRING_TAG: u64 = bits::MASK_STRING;
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) const JIT_POINTER_MASK: u64 = bits::MASK_POINTER_VALUE;
 
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]

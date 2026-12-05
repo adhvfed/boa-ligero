@@ -2229,3 +2229,143 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
     // Only the initial discovery exit + the post-monkey-patch exit should occur.
     assert!(stats.exits <= 4, "{stats:?}");
 }
+
+#[test]
+fn string_prototype_loads_and_char_intrinsics_handle_utf16_oob_and_mutations() {
+    const SOURCE: &str = r#"
+        const DIGITS = '0123456789abcdef';
+        function codeAt(s, i) {
+            return s.charCodeAt(i);
+        }
+        function charAtIndex(n) {
+            return DIGITS.charAt(n);
+        }
+        function charAtAny(s, i) {
+            return s.charAt(i);
+        }
+        function scanAscii(s) {
+            let sum = 0;
+            for (let i = 0; i < s.length; ++i) {
+                sum += codeAt(s, i);
+            }
+            return sum;
+        }
+        function buildHex(n) {
+            let acc = 0;
+            for (let i = 0; i < n; ++i) {
+                const ch = charAtIndex(i & 15);
+                acc += codeAt(ch, 0);
+            }
+            return acc;
+        }
+
+        // Warm both charCodeAt and charAt in loops longer than MAX_ROOTS.
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            warm += scanAscii('deadbeef01234567');
+        }
+        const hexSum = buildHex(320);
+
+        // Non-ASCII BMP and UTF-16 surrogate pairs.
+        const utf16 = 'Aé中😀Z';
+        const utf16Codes = [
+            codeAt(utf16, 0),
+            codeAt(utf16, 1),
+            codeAt(utf16, 2),
+            codeAt(utf16, 3),
+            codeAt(utf16, 4),
+            codeAt(utf16, 5),
+        ];
+        const utf16Chars = [
+            charAtAny(utf16, 0),
+            charAtAny(utf16, 1),
+            charAtAny(utf16, 2),
+            charAtAny(utf16, 3).charCodeAt(0),
+            charAtAny(utf16, 4).charCodeAt(0),
+            charAtAny(utf16, 5),
+        ];
+
+        // Out-of-bounds, negative, fractional, NaN, Infinity, undefined indices.
+        const edgeCodes = [
+            Object.is(codeAt('abc', -1), NaN),
+            Object.is(codeAt('abc', 3), NaN),
+            Object.is(codeAt('abc', Infinity), NaN),
+            Object.is(codeAt('abc', -Infinity), NaN),
+            codeAt('abc', NaN),
+            codeAt('abc', undefined),
+            codeAt('abc', 1.9),
+            codeAt('abc', -0.5),
+            codeAt('abc', '2'),
+            codeAt('abc', { valueOf() { return 1; } }),
+        ];
+        const edgeChars = [
+            charAtAny('abc', -1) === '',
+            charAtAny('abc', 3) === '',
+            charAtAny('abc', Infinity) === '',
+            charAtAny('abc', -Infinity) === '',
+            charAtAny('abc', NaN),
+            charAtAny('abc', undefined),
+            charAtAny('abc', 1.9),
+            charAtAny('abc', -0.5),
+            charAtAny('abc', '2'),
+        ];
+
+        // Boxed String object & custom object sharing the same load site.
+        const boxedCode = codeAt(new String('xy'), 1);
+        const boxedChar = charAtAny(new String('xy'), 0);
+        const objWithCustom = {
+            charCodeAt(i) { return 900 + i; },
+        };
+        const polyObj = codeAt(objWithCustom, 7);
+
+        // Replacing String.prototype.charCodeAt and charAt with custom functions
+        // and accessors must hit the callee/shape guards cleanly.
+        const savedCodeAt = String.prototype.charCodeAt;
+        const savedCharAt = String.prototype.charAt;
+        String.prototype.charCodeAt = function (i) { return 700 + i; };
+        const patchedCode = codeAt('abc', 5);
+        String.prototype.charAt = function (i) { return 'P' + i; };
+        const patchedChar = charAtIndex(4);
+
+        let getterCalls = 0;
+        Object.defineProperty(String.prototype, 'charCodeAt', {
+            configurable: true,
+            get() {
+                getterCalls += 1;
+                return function (i) { return 800 + i; };
+            },
+        });
+        const getterCode = codeAt('abc', 6);
+
+        Object.defineProperty(String.prototype, 'charCodeAt', {
+            configurable: true,
+            writable: true,
+            value: savedCodeAt,
+        });
+        String.prototype.charAt = savedCharAt;
+        const restoredCode = codeAt('abc', 0);
+
+        [
+            warm,
+            hexSum,
+            utf16Codes.join(','),
+            utf16Chars.join(','),
+            edgeCodes.join(','),
+            edgeChars.join(','),
+            boxedCode,
+            boxedChar,
+            polyObj,
+            patchedCode,
+            patchedChar,
+            getterCode,
+            getterCalls,
+            restoredCode,
+        ].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "48480|22440|65,233,20013,55357,56832,90|A,é,中,55357,56832,Z|true,true,true,true,97,97,98,97,99,98|true,true,true,true,a,a,b,a,c|121|x|907|705|P4|806|1|97",
+    );
+    assert!(stats.entries >= 60, "{stats:?}");
+    assert!(stats.inlined >= 300, "{stats:?}");
+}

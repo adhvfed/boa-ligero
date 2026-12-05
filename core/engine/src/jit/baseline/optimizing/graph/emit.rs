@@ -35,8 +35,9 @@ use super::{
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
     Step, array_pop, array_push, binding_env_poison_flag, captured_slot, equal, global,
-    instance_of, length, math_pow, math_random, read, read_indexed, truthy, type_of, write,
-    write_global, write_global_declarative, write_indexed, write_slot,
+    instance_of, length, math_pow, math_random, read, read_indexed, string_char_at,
+    string_char_code_at, truthy, type_of, write, write_global, write_global_declarative,
+    write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -277,6 +278,8 @@ struct Signatures {
     math_pow: SigRef,
     array_push: SigRef,
     array_pop: SigRef,
+    string_char_code_at: SigRef,
+    string_char_at: SigRef,
 }
 
 impl Signatures {
@@ -314,6 +317,8 @@ impl Signatures {
             math_pow: signature(&[types::F64, types::F64], Some(types::F64)),
             array_push: signature(&[WORD; 4], Some(WORD)),
             array_pop: signature(&[WORD; 4], Some(types::I8)),
+            string_char_code_at: signature(&[WORD; 3], Some(WORD)),
+            string_char_at: signature(&[WORD; 4], Some(WORD)),
         }
     }
 }
@@ -1388,6 +1393,41 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(ok, miss);
                 Pair::load(self.builder, out, 0)
             }
+            Intrinsic::StringCharCodeAt => {
+                let receiver = frame.operands[first].get(self.builder);
+                let argument = frame.operands[first + 2].get(self.builder);
+                let bits = self.helper(
+                    self.signatures.string_char_code_at,
+                    string_char_code_at as *const () as usize,
+                    &[receiver.owner, argument.bits, argument.owner],
+                );
+                let failed = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    bits,
+                    JsValue::null().jit_bits() as i64,
+                );
+                self.check(failed, miss);
+                Pair {
+                    bits,
+                    owner: self.word(0),
+                }
+            }
+            Intrinsic::StringCharAt => {
+                let receiver = frame.operands[first].get(self.builder);
+                let argument = frame.operands[first + 2].get(self.builder);
+                let owner = self.helper(
+                    self.signatures.string_char_at,
+                    string_char_at as *const () as usize,
+                    &[
+                        self.activation,
+                        receiver.owner,
+                        argument.bits,
+                        argument.owner,
+                    ],
+                );
+                self.require_nonzero(owner, miss);
+                self.root_value(owner)
+            }
             Intrinsic::Sqrt
             | Intrinsic::Floor
             | Intrinsic::Ceil
@@ -1807,9 +1847,28 @@ impl Emitter<'_, '_> {
         let ic = &function.code().ic[index];
         let cache = ic.native_own_slot();
         let inherited = ic.native_inherited_slots();
-        let prepared = ReadReceiver::emit(self.builder, fallback, receiver.bits);
         let slots = self.builder.create_block();
         self.builder.append_block_param(slots, WORD);
+        if let Some(proto_slot) = function.string_prototype_slot(index) {
+            let kind = self.kind(receiver.bits);
+            let is_string =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, kind, JsValue::JIT_STRING_TAG as i64);
+            let string_hit = self.builder.create_block();
+            let object_path = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_string, string_hit, &[], object_path, &[]);
+            self.builder.switch_to_block(string_hit);
+            let slot =
+                fixed_named_slot(self.builder, fallback, proto_slot.object, &proto_slot.field);
+            self.dependencies.global_slots.push(proto_slot.field);
+            self.event(6);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.switch_to_block(object_path);
+        }
+        let prepared = ReadReceiver::emit(self.builder, fallback, receiver.bits);
         for entry in &inherited {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();

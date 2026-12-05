@@ -138,6 +138,7 @@ impl JsValue {
     pub(crate) const JIT_KIND_MASK: u64 = inner::InnerValue::JIT_KIND_MASK;
     pub(crate) const JIT_INT32_TAG: u64 = inner::InnerValue::JIT_INT32_TAG;
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = inner::InnerValue::JIT_FIRST_POINTER_TAG;
+    pub(crate) const JIT_STRING_TAG: u64 = inner::InnerValue::JIT_STRING_TAG;
     pub(crate) const JIT_POINTER_MASK: u64 = inner::InnerValue::JIT_POINTER_MASK;
 
     pub(crate) fn jit_bits(&self) -> u64 {
