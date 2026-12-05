@@ -12,6 +12,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
 use rustc_hash::FxHashSet;
 
+use crate::Context;
+
 use super::{
     super::{super::primitive::checked_integer_arithmetic, MAX_CODE_BYTES},
     Activation, Binary, Entry, Exit, Failure, Kernel, Kind, LoopOperation, MAX_ARRAYS,
@@ -38,6 +40,16 @@ extern "C" fn remainder(lhs: f64, rhs: f64) -> f64 {
     (lhs % rhs).copysign(lhs)
 }
 
+extern "C" fn check_preemption(context: *mut Context) -> i32 {
+    // SAFETY: the loop activation holds an exclusively borrowed `Context`,
+    // and `check_jit_preemption` performs no JS or GC allocations.
+    let context = unsafe { &mut *context };
+    match context.check_jit_preemption() {
+        Ok(()) => context.preemption_countdown,
+        Err(_) => 0,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Operand(Kind, Value);
 
@@ -47,6 +59,7 @@ struct Emitter<'a, 'b> {
     layout: &'a Layout,
     activation: Value,
     remainder: SigRef,
+    check_preemption: SigRef,
     inputs: Vec<Option<Value>>,
     /// The data and the length of each borrowed array.
     views: ArrayVec<(Value, Value), MAX_ARRAYS>,
@@ -54,6 +67,7 @@ struct Emitter<'a, 'b> {
     registers: [[Option<Variable>; 3]; MAX_REGISTERS],
     dirty: Variable,
     iterations: Variable,
+    countdown: Variable,
     exits: Vec<Exit>,
     /// Array bounds that a check in this block already covers.
     checked: FxHashSet<(usize, Value)>,
@@ -176,6 +190,8 @@ impl Emitter<'_, '_> {
         self.store(dirty, offset_of!(Activation, dirty));
         let iterations = self.builder.use_var(self.iterations);
         self.store(iterations, offset_of!(Activation, iterations));
+        let countdown = self.builder.use_var(self.countdown);
+        self.store(countdown, offset_of!(Activation, countdown));
         let index = self
             .builder
             .ins()
@@ -435,6 +451,45 @@ impl Emitter<'_, '_> {
             }
             Step::Hoisted(_, source) => self.inputs[self.layout.find(source)],
             Step::Iteration => {
+                let countdown = self.builder.use_var(self.countdown);
+                let decremented = self.builder.ins().iadd_imm(countdown, -1);
+                self.builder.def_var(self.countdown, decremented);
+                let expired =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedLessThanOrEqual, decremented, 0);
+                let slow = self.builder.create_block();
+                let passed = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                self.builder.ins().brif(expired, slow, &[], passed, &[]);
+
+                self.builder.switch_to_block(slow);
+                let context = self.load(types::I64, offset_of!(Activation, context));
+                let helper = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, check_preemption as *const () as usize as i64);
+                let call =
+                    self.builder
+                        .ins()
+                        .call_indirect(self.check_preemption, helper, &[context]);
+                let refilled = self.builder.inst_results(call)[0];
+                self.builder.def_var(self.countdown, refilled);
+                let preempted =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedLessThanOrEqual, refilled, 0);
+                let exit_block = self.builder.create_block();
+                self.builder.set_cold_block(exit_block);
+                self.builder
+                    .ins()
+                    .brif(preempted, exit_block, &[], passed, &[]);
+
+                self.builder.switch_to_block(exit_block);
+                let live = self.site.operations[index].live;
+                self.exit(state, Target::Inside(index), live, Some(Failure::Preempt));
+
+                self.builder.switch_to_block(passed);
                 let iterations = self.builder.use_var(self.iterations);
                 let iterations = self.builder.ins().iadd_imm(iterations, 1);
                 self.builder.def_var(self.iterations, iterations);
@@ -503,6 +558,8 @@ impl Emitter<'_, '_> {
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.dirty, zero);
         self.builder.def_var(self.iterations, zero);
+        let countdown = self.load(types::I32, offset_of!(Activation, countdown));
+        self.builder.def_var(self.countdown, countdown);
         for index in 0..self.layout.arrays.len() {
             let view = offset_of!(Activation, views) + index * size_of::<View>();
             let data = self.load(types::I64, view + offset_of!(View, data));
@@ -602,6 +659,11 @@ pub(super) fn compile(tier: &mut Tier, site: &Site, layout: Layout) -> Option<Ke
     signature.returns.push(AbiParam::new(types::F64));
     let remainder = builder.import_signature(signature);
 
+    let mut preemption_sig = tier.module.make_signature();
+    preemption_sig.params.push(AbiParam::new(types::I64));
+    preemption_sig.returns.push(AbiParam::new(types::I32));
+    let check_preemption = builder.import_signature(preemption_sig);
+
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -627,18 +689,21 @@ pub(super) fn compile(tier: &mut Tier, site: &Site, layout: Layout) -> Option<Ke
 
     let dirty = builder.declare_var(types::I64);
     let iterations = builder.declare_var(types::I64);
+    let countdown = builder.declare_var(types::I32);
     let mut emitter = Emitter {
         builder: &mut builder,
         site,
         layout: &layout,
         activation,
         remainder,
+        check_preemption,
         inputs: Vec::new(),
         views: ArrayVec::new(),
         blocks,
         registers: [[None; 3]; MAX_REGISTERS],
         dirty,
         iterations,
+        countdown,
         exits: Vec::new(),
         checked: FxHashSet::default(),
     };

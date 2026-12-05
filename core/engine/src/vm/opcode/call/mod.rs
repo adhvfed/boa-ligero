@@ -530,7 +530,8 @@ impl Call {
                             // the callee runs as a frame and stops at its own
                             // instruction.
                             if let Some((result, executed)) = result
-                                && context.try_charge_callee_instructions(executed)
+                                && ((BOXED && !context.requires_exact_instruction_budget())
+                                    || context.try_charge_callee_instructions(executed))
                             {
                                 drop(function);
                                 #[cfg(test)]
@@ -559,7 +560,8 @@ impl Call {
                                     )
                                 });
                             if let Some(prepared) = prepared
-                                && context.try_charge_callee_instructions(skipped)
+                                && ((BOXED && !context.requires_exact_instruction_budget())
+                                    || context.try_charge_callee_instructions(skipped))
                             {
                                 // The prepared operands resume at the terminal bytecode.
                                 let callee = JsObject::clone(&object);

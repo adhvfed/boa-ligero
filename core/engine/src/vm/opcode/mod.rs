@@ -1081,12 +1081,17 @@ macro_rules! generate_opcodes {
                     if !CHECK_BUDGET && let Ok(next_pc) = u32::try_from(status) {
                         // An embedder callback can start an instruction budget
                         // while an unmetered native frame is running.
-                        if context.requires_execution_checkpoints() {
+                        if context.requires_exact_instruction_budget() {
                             return crate::jit::JitExit::encode_with_reason(
                                 crate::jit::JitExitKind::Deopt,
                                 crate::jit::JitExitReason::EntryGuard,
                                 next_pc,
                             );
+                        }
+                        if context.preemption_countdown <= 0
+                            && let Err(error) = context.check_jit_preemption()
+                        {
+                            return context.jit_handle_preemption(error, next_pc);
                         }
                         // SAFETY: an unmetered activation supplies a live,
                         // aligned register slot and is its sole reader.

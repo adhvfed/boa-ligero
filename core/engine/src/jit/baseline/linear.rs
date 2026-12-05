@@ -521,12 +521,17 @@ extern "C" fn call_optimizing(
         }
         if let Some(status) = status {
             if status == u64::from(*next) {
-                if context.requires_execution_checkpoints() {
+                if context.requires_exact_instruction_budget() {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
                         *next,
                     );
+                }
+                if context.preemption_countdown <= 0
+                    && let Err(error) = context.check_jit_preemption()
+                {
+                    return context.jit_handle_preemption(error, *next);
                 }
                 // SAFETY: the baseline activation owns this aligned address.
                 unsafe { register_slot.write(context.vm.jit_registers()) };
@@ -588,8 +593,13 @@ extern "C" fn call<const CONSTRUCT: bool>(
     if status != u64::from(next) {
         return status;
     }
-    if context.requires_execution_checkpoints() {
+    if context.requires_exact_instruction_budget() {
         return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
+    }
+    if context.preemption_countdown <= 0
+        && let Err(error) = context.check_jit_preemption()
+    {
+        return context.jit_handle_preemption(error, next);
     }
     // SAFETY: the unmetered activation supplies a live, aligned register slot.
     unsafe { register_slot.write(context.vm.jit_registers()) };

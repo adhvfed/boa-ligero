@@ -37,6 +37,8 @@ enum RunnerMode {
     /// as an embedder that bounds untrusted scripts runs it.
     InterpreterMetered,
     Jit,
+    /// JIT with an attached `InterruptHandle` (Ligero safe preemption mode).
+    JitInterrupt,
     OsrCold,
 }
 
@@ -46,9 +48,10 @@ impl RunnerMode {
             "interp" => Ok(Self::Interpreter),
             "interp-metered" => Ok(Self::InterpreterMetered),
             "jit" => Ok(Self::Jit),
+            "jit-interrupt" => Ok(Self::JitInterrupt),
             "osr-cold" => Ok(Self::OsrCold),
             other => Err(format!(
-                "unknown runner mode `{other}`; expected `interp`, `interp-metered`, `jit`, or `osr-cold`"
+                "unknown runner mode `{other}`; expected `interp`, `interp-metered`, `jit`, `jit-interrupt`, or `osr-cold`"
             )),
         }
     }
@@ -96,13 +99,14 @@ fn main() {
             eprintln!("--jit-diagnostics-out is only valid in a JIT mode");
             process::exit(2);
         }
-        RunnerMode::Jit => {
+        RunnerMode::Jit | RunnerMode::JitInterrupt => {
             #[cfg(feature = "jit")]
             run_jit(
                 script_path,
                 &code,
                 runs,
                 warmup,
+                mode == RunnerMode::JitInterrupt,
                 diagnostic_options.output.map(Path::new),
                 diagnostic_options.record_limit,
             );
@@ -133,7 +137,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "usage: runner-boa <script.js> [runs] [warmup] [interp|interp-metered|jit|osr-cold] \
+        "usage: runner-boa <script.js> [runs] [warmup] [interp|interp-metered|jit|jit-interrupt|osr-cold] \
          [--jit-diagnostics-out <path>] \
          [--jit-diagnostic-record-limit <count>]"
     );
@@ -477,6 +481,7 @@ fn run_jit(
     code: &str,
     runs: usize,
     warmup: usize,
+    interrupt_handle: bool,
     diagnostics_out: Option<&Path>,
     diagnostic_record_limit: Option<usize>,
 ) {
@@ -485,6 +490,7 @@ fn run_jit(
     // timer, matching the existing runner protocol; the reported duration
     // includes JIT compilation and the complete first call.
     let cold_context = &mut interpreter_context();
+    let _cold_interrupt = interrupt_handle.then(|| cold_context.interrupt_handle());
     cold_context.set_optimizer_options(OptimizerOptions::empty());
     register_runtime(cold_context);
     let cold_script = parse_script(code, cold_context);
@@ -518,6 +524,7 @@ fn run_jit(
     // The warm sample uses the production thresholds and a fresh context so
     // compilation is not accidentally amortized by the cold sample.
     let context = &mut interpreter_context();
+    let _interrupt = interrupt_handle.then(|| context.interrupt_handle());
     context.set_optimizer_options(OptimizerOptions::empty());
     register_runtime(context);
     let script = parse_script(code, context);
@@ -546,9 +553,14 @@ fn run_jit(
     let diagnostics =
         diagnostics_out.map(|_| context.jit_diagnostic_snapshot().expect("JIT diagnostics"));
 
+    let mode = if interrupt_handle {
+        "jit-interrupt"
+    } else {
+        "jit"
+    };
     println!(
         concat!(
-            "elapsed_ns={} runs={} ns_per_run={} acc={} mode=jit ",
+            "elapsed_ns={} runs={} ns_per_run={} acc={} mode={} ",
             "cold_elapsed_ns={} cold_ns_per_run={} cold_acc={} ",
             "cold_compile_time_ns={} cold_native_entries={} cold_native_leaf_entries={} ",
             "cold_deopts={} ",
@@ -577,6 +589,7 @@ fn run_jit(
         runs,
         elapsed_ns / runs as u128,
         acc,
+        mode,
         cold_elapsed_ns,
         cold_elapsed_ns,
         cold_acc,

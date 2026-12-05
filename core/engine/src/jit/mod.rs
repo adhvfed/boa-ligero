@@ -174,6 +174,61 @@ pub(crate) fn call_prepared_leaf(
     native::call_prepared_leaf(context, caller_depth, caller_code_id, continuation_pc)
 }
 
+/// Cold preemption helper called by generated JIT code when
+/// `Context::preemption_countdown <= 0`.
+///
+/// Returns `0` to continue execution (with `preemption_countdown` refilled and
+/// no JS/GC allocations performed) or `JIT_BREAK_BIT` after unwinding the VM
+/// stack for an uncatchable interrupt or execution deadline error.
+pub(super) extern "C" fn jit_check_preemption(context: *mut Context, pc: u32) -> u64 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    match context.check_jit_preemption() {
+        Ok(()) => 0,
+        Err(error) => context.jit_handle_preemption(error, pc),
+    }
+}
+
+/// Emit an inline countdown decrement and cold preemption check on `ctx`.
+///
+/// If preemption triggers, branches to `exit_block` with the non-zero status
+/// (`JIT_BREAK_BIT`). Otherwise continues in a fresh block.
+pub(super) fn emit_preemption_check(
+    builder: &mut FunctionBuilder<'_>,
+    ptr: cranelift_codegen::ir::Type,
+    signature: cranelift_codegen::ir::SigRef,
+    ctx: cranelift_codegen::ir::Value,
+    pc: cranelift_codegen::ir::Value,
+    exit_block: cranelift_codegen::ir::Block,
+) {
+    use cranelift_codegen::ir::{InstBuilder, MemFlags, condcodes::IntCC, types};
+
+    let offset = std::mem::offset_of!(Context, preemption_countdown) as i32;
+    let countdown = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ctx, offset);
+    let next = builder.ins().iadd_imm(countdown, -1);
+    builder.ins().store(MemFlags::trusted(), next, ctx, offset);
+    let due = builder
+        .ins()
+        .icmp_imm(IntCC::SignedLessThanOrEqual, next, 0);
+    let check = builder.create_block();
+    let cont = builder.create_block();
+    builder.set_cold_block(check);
+    builder.ins().brif(due, check, &[], cont, &[]);
+
+    builder.switch_to_block(check);
+    let helper = builder
+        .ins()
+        .iconst(ptr, jit_check_preemption as *const () as usize as i64);
+    let call = builder.ins().call_indirect(signature, helper, &[ctx, pc]);
+    let status = builder.inst_results(call)[0];
+    builder
+        .ins()
+        .brif(status, exit_block, &[status.into()], cont, &[]);
+    builder.switch_to_block(cont);
+}
+
 /// Kinds of exits from generated code.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2395,7 +2450,7 @@ impl JitBackend {
                 return JitLoopScheduleAction::Closed;
             }
         }
-        let budgeted = context.requires_execution_checkpoints();
+        let budgeted = context.requires_exact_instruction_budget();
         let diagnostic = self.diagnostics.is_some();
         let i32_key = JitCacheKey::loop_region(
             code.debug_id,
@@ -2862,7 +2917,7 @@ impl JitBackend {
         if !matches!(
             code.jit_admission(self.id),
             crate::vm::JitAdmissionState::DeniedLeaf | crate::vm::JitAdmissionState::DeniedSmall
-        ) || context.requires_execution_checkpoints()
+        ) || context.requires_exact_instruction_budget()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
             || self.diagnostics.is_some()
         {
@@ -3131,7 +3186,7 @@ impl JitBackend {
         });
 
         let target = if let Some(target_code_id) = ordinary_target {
-            let budgeted = context.requires_execution_checkpoints();
+            let budgeted = context.requires_exact_instruction_budget();
             let loop_metered = context.runtime_limits().loop_iteration_limit() != u64::MAX;
             let key = JitCacheKey::function_with_loop_mode(
                 target_code_id,
@@ -3444,7 +3499,7 @@ impl JitBackend {
                 _ => return None,
             }
         };
-        if context.requires_execution_checkpoints()
+        if context.requires_exact_instruction_budget()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
         {
             return None;
@@ -3470,7 +3525,7 @@ impl JitBackend {
             || (frame.pc != 0
                 && (frame.this_offset == 0 || frame.pc != frame.code_block.argument_prologue_end))
             || frame.jit_entry_attempted()
-            || context.requires_execution_checkpoints()
+            || context.requires_exact_instruction_budget()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
             || !self.enter_direct_native_call()
         {
@@ -3496,7 +3551,7 @@ impl JitBackend {
         pc: u32,
         osr: bool,
     ) -> Option<u64> {
-        let charge_execution_checkpoints = context.requires_execution_checkpoints();
+        let charge_execution_checkpoints = context.requires_exact_instruction_budget();
         let charge_loop_iterations = context.runtime_limits().loop_iteration_limit() != u64::MAX;
         let boxed =
             osr || code.jit_admission(self.id) == crate::vm::JitAdmissionState::AllowedBoxed;
@@ -3533,6 +3588,7 @@ impl JitBackend {
         pc: u32,
         osr: bool,
     ) -> u64 {
+        context.give_back_prepaid_instructions();
         if osr {
             self.record_loop_entry();
         } else if cached.native {
@@ -11030,3 +11086,11 @@ pub(crate) fn configure_for_tests(context: &mut Context, optimizing: bool) {
         loop_backedges: 1,
     });
 }
+
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+mod preemption_tests;

@@ -85,10 +85,12 @@ struct Activation {
     objects: ObjectRoots,
     exit_frames: ArrayVec<Snapshot, MAX_FRAMES>,
     call_exit: Option<CallExit>,
+    context: *mut Context,
     boundary: *mut Boundary,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
+    preempted: bool,
     #[cfg(test)]
     collect: bool,
 }
@@ -200,6 +202,20 @@ extern "C" fn clone_root(activation: *mut Activation, value: *const JsValue) -> 
     // SAFETY: the load's address is valid until the next heap operation. The
     // activation owns its storage for the entire generated call chain.
     unsafe { (&*activation).roots.push((&*value).clone()) }
+}
+
+extern "C" fn check_preemption(activation: *mut Activation) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed activation and
+    // context. `check_jit_preemption` performs no JS or GC allocations, so all
+    // unboxed registers and borrowed objects stay live when returning `0`.
+    let activation = unsafe { &mut *activation };
+    let ctx = unsafe { &mut *activation.context };
+    if ctx.check_jit_preemption().is_ok() {
+        0
+    } else {
+        activation.preempted = true;
+        1
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -410,7 +426,7 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     let activation = unsafe { &mut *activation };
     let frame = unsafe { &*frame };
     let snapshot = unsafe { Snapshot::capture(frame) };
-    if activation.exit_frames.is_empty() {
+    if !activation.preempted && activation.exit_frames.is_empty() {
         let function = unsafe { &*frame.function };
         if let Some(arguments) = function.plan.call_argument_count(snapshot.pc) {
             let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
@@ -561,6 +577,7 @@ impl SavedFrame {
 enum Outcome {
     Return(JsValue),
     Exit,
+    Preempted,
     Status(u64),
 }
 
@@ -580,6 +597,7 @@ struct PreparedEntry {
 enum Execution {
     Return(JsValue),
     GuardExit(Option<CallExit>),
+    Preempted,
     Boundary(Outcome),
 }
 
@@ -588,6 +606,7 @@ impl Execution {
         match self {
             Self::Return(value) => Outcome::Return(value),
             Self::GuardExit(_) => Outcome::Exit,
+            Self::Preempted => Outcome::Preempted,
             Self::Boundary(outcome) => outcome,
         }
     }
@@ -689,11 +708,12 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
             return BoundaryStatus::Unwound;
         }
         let current = ctx.runtime_limits();
-        if ctx.requires_execution_checkpoints()
+        if ctx.requires_exact_instruction_budget()
             || current.loop_iteration_limit() != u64::MAX
             || current.stack_size_limit() != limits.stack_size_limit()
             || current.recursion_limit() != limits.recursion_limit()
             || current.host_frame_cost() != limits.host_frame_cost()
+            || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
         {
             boundary.outcome = Some(Outcome::Exit);
             return BoundaryStatus::Resume;
@@ -911,6 +931,11 @@ impl Tier {
             stats.borrowed_objects = profile.borrowed_objects.get();
         }
         stats
+    }
+
+    #[cfg(test)]
+    pub(in crate::jit) const fn set_loop_threshold(&mut self, threshold: u32) {
+        self.loops.threshold = threshold;
     }
 
     fn observe(
@@ -1289,6 +1314,9 @@ impl Tier {
 
     fn record(&mut self, entry: &PreparedEntry, execution: &Execution, from_loop: bool) {
         self.stats.entries += 1;
+        if matches!(execution, Execution::Preempted) {
+            return;
+        }
         let artifact = &entry.artifact;
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
@@ -1355,10 +1383,12 @@ impl PreparedEntry {
             caller: None,
         });
         let mut activation = Activation {
+            context: ptr::from_mut(ctx),
             roots: RootSlots::new(),
             objects: ObjectRoots::new(),
             exit_frames: ArrayVec::new(),
             call_exit: None,
+            preempted: false,
             boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
             max_depth,
             stack_floor,
@@ -1434,7 +1464,11 @@ impl PreparedEntry {
                 }
             }
         });
-        Some(Execution::GuardExit(activation.call_exit))
+        if activation.preempted {
+            Some(Execution::Preempted)
+        } else {
+            Some(Execution::GuardExit(activation.call_exit))
+        }
     }
 }
 
@@ -1469,7 +1503,7 @@ pub(in crate::jit) fn try_prepared_call(
     ctx: &mut Context,
 ) -> Option<u64> {
     let tier = backend.optimizing.as_mut()?;
-    if ctx.requires_execution_checkpoints()
+    if ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
     {
         return None;
@@ -1480,6 +1514,13 @@ pub(in crate::jit) fn try_prepared_call(
             Some(ctx.jit_handle_return())
         }
         Execution::GuardExit(_) => Some(u64::from(ctx.vm.frame().pc)),
+        Execution::Preempted => {
+            let pc = ctx.vm.frame().pc;
+            match ctx.check_jit_preemption() {
+                Ok(()) => Some(u64::from(pc)),
+                Err(error) => Some(ctx.jit_handle_preemption(error, pc)),
+            }
+        }
         Execution::Boundary(_) => unreachable!("prepared entry has no runtime boundary"),
     }
 }
@@ -1517,7 +1558,7 @@ fn try_ordinary_call(
     next: u32,
     viable: &mut bool,
 ) -> Option<u64> {
-    if ctx.requires_execution_checkpoints()
+    if ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
     {
         return None;
@@ -1554,6 +1595,13 @@ fn try_ordinary_call(
         }
         Outcome::Exit => {
             let result = ctx.run_interpreter_until_frame_depth(depth);
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
+        Outcome::Preempted => {
+            let result = match ctx.check_jit_preemption() {
+                Ok(()) => ctx.run_interpreter_until_frame_depth(depth),
+                Err(error) => ctx.handle_error(error.into()),
+            };
             Some(ctx.jit_call_result(depth, code_id, pc, next, result))
         }
         Outcome::Status(status) => Some(status),
