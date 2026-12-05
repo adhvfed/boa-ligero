@@ -3537,6 +3537,140 @@ impl PreparedEntry {
 #[cfg(all(test, not(feature = "trace")))]
 mod tests;
 
+/// Object facts that generated code keeps between guards, and object
+/// literals that start in their final shape. Each program runs in the
+/// interpreter and in optimized code, which must agree.
+#[cfg(all(test, not(feature = "trace")))]
+mod fact_tests {
+    use crate::{Context, Source, jit::JitThresholds};
+
+    use super::{OptimizingStats, Tier};
+
+    fn differential(source: &str, expected: &str) -> OptimizingStats {
+        let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+        let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+        let mut tier = Tier::new(8, true).expect("host optimizer");
+        tier.collect = true;
+        optimized
+            .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+            .expect("baseline");
+        optimized.set_jit_thresholds(JitThresholds {
+            function_entries: 1,
+            loop_backedges: 1,
+        });
+        let reference = interpreter
+            .eval(Source::from_bytes(source))
+            .expect("interpreted program");
+        assert_eq!(
+            reference
+                .as_string()
+                .expect("string result")
+                .to_std_string_escaped(),
+            expected
+        );
+        let result = optimized
+            .eval(Source::from_bytes(source))
+            .expect("optimized program");
+        assert_eq!(result, reference);
+        optimized.jit_stats().expect("JIT counters").optimizing
+    }
+
+    #[test]
+    fn object_literals_keep_key_order_values_and_attributes() {
+        // The setter on `Object.prototype` must not run, since a literal
+        // defines its properties.
+        let stats = differential(
+            r#"
+            Object.defineProperty(Object.prototype, "b", { set(v) { throw new Error("setter"); }, configurable: true });
+            function pair(l, r) { return { left: l, right: r }; }
+            function payload(tag) { return { array: [0, 1, 2], string: "leaf " + tag, nested: pair(tag, tag + 1), b: tag }; }
+            const out = [];
+            for (let i = 0; i < 60; ++i) {
+                const p = payload(i);
+                if (i % 20 === 0) {
+                    out.push(Object.keys(p).join() + ":" + JSON.stringify(p) + ":" + JSON.stringify(Object.getOwnPropertyDescriptor(p, "b")));
+                }
+            }
+            function dup(x) { return { a: x, b: 2, a: x + 1 }; }
+            for (let i = 0; i < 40; ++i) dup(i);
+            out.push(Object.keys(dup(5)).join() + JSON.stringify(dup(5)));
+            delete Object.prototype.b;
+            out.join("|");
+            "#,
+            r#"array,string,nested,b:{"array":[0,1,2],"string":"leaf 0","nested":{"left":0,"right":1},"b":0}:{"value":0,"writable":true,"enumerable":true,"configurable":true}|array,string,nested,b:{"array":[0,1,2],"string":"leaf 20","nested":{"left":20,"right":21},"b":20}:{"value":20,"writable":true,"enumerable":true,"configurable":true}|array,string,nested,b:{"array":[0,1,2],"string":"leaf 40","nested":{"left":40,"right":41},"b":40}:{"value":40,"writable":true,"enumerable":true,"configurable":true}|a,b{"a":6,"b":2}"#,
+        );
+        assert!(stats.compiled >= 2, "{stats:?}");
+    }
+
+    #[test]
+    fn object_literal_exit_halfway_defines_the_remaining_properties() {
+        // After warming up with numbers, `x + 1` leaves generated code once
+        // the literal has its first property.
+        let stats = differential(
+            r#"
+            function make(x) { return { a: x, b: x + 1, c: x * 2, d: [x] }; }
+            for (let i = 0; i < 80; ++i) make(i);
+            const results = [make("s"), make(2.5), make(7), make(undefined)].map(
+                (o) => Object.keys(o).join() + "=" + JSON.stringify(o) + JSON.stringify(Object.getOwnPropertyDescriptor(o, "c")));
+            results.join("|");
+            "#,
+            r#"a,b,c,d={"a":"s","b":"s1","c":null,"d":["s"]}{"value":null,"writable":true,"enumerable":true,"configurable":true}|a,b,c,d={"a":2.5,"b":3.5,"c":5,"d":[2.5]}{"value":5,"writable":true,"enumerable":true,"configurable":true}|a,b,c,d={"a":7,"b":8,"c":14,"d":[7]}{"value":14,"writable":true,"enumerable":true,"configurable":true}|a,b,c,d={"b":null,"c":null,"d":[null]}{"value":null,"writable":true,"enumerable":true,"configurable":true}"#,
+        );
+        assert!(stats.compiled >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn repeated_reads_see_layout_changes_from_calls() {
+        let stats = differential(
+            r#"
+            function reshape(o, i) {
+                if (i % 7 === 3) { delete o.x; o.x = i; }
+                else if (i % 7 === 5) { Object.defineProperty(o, "x", { get() { return -i; }, configurable: true }); }
+            }
+            function read(o, i) { const a = o.x + o.y; reshape(o, i); const b = o.x + o.y; o.y = b % 1000; return a * 1000 + o.x; }
+            const objects = [{ x: 1, y: 2 }, { y: 2, x: 1 }, { x: 1, y: 2, z: 3 }];
+            let sum = 0;
+            for (let i = 0; i < 200; ++i) {
+                sum += read(objects[i % 3], i);
+                if (i % 7 === 6) objects[i % 3] = { x: i, y: 1 };
+            }
+            function loop(o, n, f) { let s = 0; for (let i = 0; i < n; ++i) { s += o.a; if (i === 5) f(o); s += o.b; } return s; }
+            function change(o) { delete o.a; o.c = 1; o.a = 10; o.b = 20; }
+            function keep(o) {}
+            let loops = 0;
+            for (let i = 0; i < 40; ++i) loops += loop({ a: 1, b: 2 }, 12, i % 2 ? change : keep);
+            sum + ":" + loops;
+            "#,
+            "-20384278:5040",
+        );
+        assert!(stats.compiled >= 2, "{stats:?}");
+    }
+
+    #[test]
+    fn globals_and_prototype_methods_see_changes_from_calls() {
+        let stats = differential(
+            r#"
+            var g = 1;
+            globalThis.h = 5;
+            function bump() { g = g + 1; }
+            function redefine() { delete globalThis.h; Object.defineProperty(globalThis, "h", { get() { return 100; }, configurable: true }); }
+            function restore() { delete globalThis.h; globalThis.h = 5; }
+            function P() {}
+            P.prototype.m = function () { return 1; };
+            function swap() { P.prototype.m = function () { return 2; }; }
+            function shadow(o) { o.m = function () { return 3; }; }
+            function use(o, f) { const a = g + h + o.m(); f(o); return a * 1000 + g + h + o.m(); }
+            let total = 0;
+            const steps = [bump, redefine, restore, swap, shadow, () => {}];
+            for (let i = 0; i < 120; ++i) total += use(new P(), steps[i % steps.length]);
+            String(total);
+            "#,
+            "4100137",
+        );
+        assert!(stats.compiled >= 2, "{stats:?}");
+    }
+}
+
 impl Value {
     fn undefined() -> Self {
         Self::borrowed(&JsValue::undefined())

@@ -29,21 +29,25 @@ use crate::{
 
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
-    property::{ReadReceiver, WriteReceiver, fixed_named_slot, inherited_slot, is_owning},
+    property::{
+        ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, inherited_slot_cached,
+        is_owning, verified_storage,
+    },
 };
 use super::{
     super::{
         self as runtime, Activation, ActiveFrame, Artifact, Entry, Function, NativeTarget,
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
-    BindingRef, Call, ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta,
-    Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, OrdinaryConstructSite,
-    Selected, Step, array_pop, array_push, binding_env_poison_flag, captured_slot, concat_strings,
+    BindingRef, Call, ClassOrigin, ConstructKind, ConstructSite, DirectConstructMeta,
+    DirectInitConstructMeta, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic,
+    ObjectLiteralMeta, Operation, OrdinaryConstructSite, Selected, Step, ValueClasses, array_pop,
+    array_push, binding_env_poison_flag, captured_slot, concat_strings,
     construct_initialized_direct, construct_ordinary_receiver, define_own_property, equal,
     float_rem, global, instance_of, length, math_pow, math_random, new_array, new_array_one,
-    new_empty_object, new_i32_array, push_array, read, read_indexed, string_char_at,
-    string_char_code_at, to_string_primitive, truthy, type_of, write, write_captured, write_global,
-    write_global_declarative, write_indexed, write_slot,
+    new_empty_object, new_i32_array, new_object_literal, push_array, read, read_indexed,
+    string_char_at, string_char_code_at, to_string_primitive, truthy, type_of, write,
+    write_captured, write_global, write_global_declarative, write_indexed, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -52,6 +56,8 @@ use super::{
 };
 
 const MAX_IR: usize = 24_576;
+/// Receiver classes with remembered facts, per frame.
+const MAX_RECEIVER_CLASSES: usize = 32;
 const WORD: Type = types::I64;
 
 #[derive(Default, Trace, Finalize)]
@@ -77,6 +83,11 @@ pub(in super::super) struct Dependencies {
         reason = "each metadata address is embedded in generated code before the vec finishes growing"
     )]
     direct_init_construct_caches: Vec<Box<DirectInitConstructMeta>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    object_literals: Vec<Box<ObjectLiteralMeta>>,
     #[cfg(not(feature = "trace"))]
     #[allow(
         clippy::vec_box,
@@ -220,6 +231,9 @@ pub(in super::super) fn compile(
         self_recursive: selected.recursive,
         self_materializes: selected.materializes,
         type_names,
+        facts: Vec::new(),
+        holders: FxHashMap::default(),
+        nonzero: Vec::new(),
     };
     let inputs = emitter.inputs(
         input_ptr,
@@ -237,9 +251,11 @@ pub(in super::super) fn compile(
             callers: &[],
             construct_miss: None,
             staged_init: None,
+            input_facts: &[],
         },
     );
     let dependencies = emitter.dependencies;
+    let nonzero = emitter.nonzero;
     builder.switch_to_block(returns);
     let value = Pair::block_params(&builder, returns);
     value.store(&mut builder, result, 0);
@@ -247,6 +263,7 @@ pub(in super::super) fn compile(
     builder.ins().return_(&[done]);
     builder.seal_all_blocks();
     builder.finalize();
+    fold_known_branches(&mut context.func, &nonzero);
 
     let work: usize = context
         .func
@@ -465,6 +482,41 @@ impl Slot {
     }
 }
 
+/// What a guard verified about the latest value of one value class, kept in
+/// variables so it survives the joins after cold paths.
+///
+/// A zero `shape` means nothing is known. A zero `write_shape` means writes
+/// were not verified. Every path that could change the object, and every new
+/// value of the class, sets both to zero.
+///
+/// The facts hold only shapes. A guard that reuses them loads the storage
+/// again, since two loads cost less than keeping more values alive.
+#[derive(Clone, Copy)]
+struct ReceiverFacts {
+    /// The shared shape of an object that allows cached reads of own slots.
+    shape: Variable,
+    /// The same shape when the object also uses the ordinary internal
+    /// methods, so cached writes of own slots are allowed. Only a class that
+    /// is written has it.
+    write_shape: Option<Variable>,
+}
+
+impl ReceiverFacts {
+    fn new(builder: &mut FunctionBuilder<'_>, writes: bool) -> Self {
+        Self {
+            shape: builder.declare_var(WORD),
+            write_shape: writes.then(|| builder.declare_var(WORD)),
+        }
+    }
+
+    fn variables(self) -> impl Iterator<Item = Variable> {
+        std::iter::once(self.shape).chain(self.write_shape)
+    }
+}
+
+/// A fixed holder object with the layout that one guard expects.
+type HolderKey = (usize, i64, usize, usize, u64);
+
 struct Frame<'a> {
     function: &'a Gc<Function>,
     selected: &'a Selected,
@@ -486,6 +538,15 @@ struct Frame<'a> {
     spill: StackSlot,
     loop_regs: Option<StackSlot>,
     loop_iters_slot: Option<StackSlot>,
+    classes: ValueClasses,
+    /// Facts for each value class that is a receiver often enough.
+    class_facts: FxHashMap<u32, ReceiverFacts>,
+    /// The receiver facts of each named load or store, by PC.
+    receivers: FxHashMap<u32, ReceiverFacts>,
+    /// Facts to forget when control enters the operation at a PC.
+    merge_resets: FxHashMap<u32, Vec<ReceiverFacts>>,
+    /// Facts to forget when the operation at a PC produces new results.
+    result_resets: FxHashMap<u32, Vec<ReceiverFacts>>,
 }
 
 #[derive(Clone, Copy)]
@@ -497,9 +558,19 @@ struct FrameEntry<'a> {
     callers: &'a [&'a Snapshot],
     construct_miss: Option<Block>,
     staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [Slot])>,
+    /// The caller's facts about each input, for an inlined call.
+    input_facts: &'a [Option<ReceiverFacts>],
 }
 
 impl Frame<'_> {
+    fn operation_index(&self, pc: u32) -> usize {
+        self.function
+            .plan
+            .operations
+            .binary_search_by_key(&pc, |op| op.pc)
+            .expect("planned operation")
+    }
+
     fn snapshot(&self, builder: &mut FunctionBuilder<'_>, pc: u32, operands: usize) -> Snapshot {
         let live = self.function.plan.live_registers(pc);
         let mut state = Vec::with_capacity(self.registers.len() + operands + 1);
@@ -569,9 +640,302 @@ struct Emitter<'a, 'b> {
     self_recursive: bool,
     self_materializes: bool,
     type_names: usize,
+    /// Every receiver fact variable of the frames being emitted.
+    facts: Vec<Variable>,
+    /// The storage address of each verified fixed holder, or zero.
+    holders: FxHashMap<HolderKey, Variable>,
+    /// Values that are never zero: verified shapes and storage addresses.
+    nonzero: Vec<Value>,
+}
+
+/// Turns each conditional branch on a value that is known on every path into
+/// a jump.
+///
+/// A call sets the fact variables to zero, and a guard sets them to a verified
+/// shape or storage address. The variables reach later guards through block
+/// parameters, and Cranelift keeps a branch on a block parameter. Without
+/// this pass, a guard right after a call tests a fact that cannot hold, and a
+/// second guard on the same object tests one that always holds.
+///
+/// `nonzero` lists values besides constants that are never zero.
+fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Value]) {
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Opcode, ValueDef};
+
+    const ZERO: usize = 0;
+    const NONZERO: usize = 1;
+
+    let roots = nonzero
+        .iter()
+        .map(|&value| func.dfg.resolve_aliases(value))
+        .collect::<FxHashSet<_>>();
+    // Which of zero and nonzero `value` can be, unless it is a block parameter.
+    let possible = |func: &cranelift_codegen::ir::Function, value: Value| {
+        let constant = match func.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => match func.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match constant {
+            Some(0) => [true, false],
+            Some(_) => [false, true],
+            None if roots.contains(&value) => [false, true],
+            None => [true, true],
+        }
+    };
+    // A block parameter can be neither until an edge passes it something,
+    // which holds for a block no edge reaches. A parameter that receives
+    // another parameter follows it.
+    let mut followers: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut can_be = [FxHashSet::default(), FxHashSet::default()];
+    let mut pending = Vec::new();
+    let mut allow = |can_be: &mut [FxHashSet<Value>; 2], kind: usize, param: Value| {
+        if can_be[kind].insert(param) {
+            pending.push((kind, param));
+        }
+    };
+    if let Some(entry) = func.layout.entry_block() {
+        for &param in func.dfg.block_params(entry) {
+            allow(&mut can_be, ZERO, param);
+            allow(&mut can_be, NONZERO, param);
+        }
+    }
+    for block in func.layout.blocks() {
+        let Some(inst) = func.layout.last_inst(block) else {
+            continue;
+        };
+        let destinations = func.dfg.insts[inst]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        for call in destinations {
+            let target = call.block(&func.dfg.value_lists);
+            let params = func.dfg.block_params(target);
+            for (arg, &param) in call.args(&func.dfg.value_lists).zip(params) {
+                let kinds = match arg {
+                    BlockArg::Value(value) => {
+                        let source = func.dfg.resolve_aliases(value);
+                        if matches!(func.dfg.value_def(source), ValueDef::Param(..)) {
+                            followers.entry(source).or_default().push(param);
+                            continue;
+                        }
+                        possible(func, source)
+                    }
+                    _ => [true, true],
+                };
+                for kind in [ZERO, NONZERO] {
+                    if kinds[kind] {
+                        allow(&mut can_be, kind, param);
+                    }
+                }
+            }
+        }
+    }
+    while let Some((kind, value)) = pending.pop() {
+        for &param in followers.get(&value).into_iter().flatten() {
+            if can_be[kind].insert(param) {
+                pending.push((kind, param));
+            }
+        }
+    }
+    let blocks = func.layout.blocks().collect::<Vec<_>>();
+    for block in blocks {
+        let Some(inst) = func.layout.last_inst(block) else {
+            continue;
+        };
+        let InstructionData::Brif {
+            arg,
+            blocks: [then, otherwise],
+            ..
+        } = func.dfg.insts[inst]
+        else {
+            continue;
+        };
+        let arg = func.dfg.resolve_aliases(arg);
+        let kinds = match func.dfg.value_def(arg) {
+            ValueDef::Param(..) => [can_be[ZERO].contains(&arg), can_be[NONZERO].contains(&arg)],
+            _ => possible(func, arg),
+        };
+        let destination = match kinds {
+            [_, false] => otherwise,
+            [false, true] => then,
+            [true, true] => continue,
+        };
+        func.dfg.insts[inst] = InstructionData::Jump {
+            opcode: Opcode::Jump,
+            destination,
+        };
+    }
+}
+
+/// Whether code after a call of `helper` must forget facts about objects.
+///
+/// Helpers that run no JavaScript and change no object keep them. So do the
+/// helpers that record a frame for the interpreter, since generated code
+/// leaves right after them.
+fn forgets_facts(helper: usize) -> bool {
+    ![
+        truthy as *const () as usize,
+        equal as *const () as usize,
+        type_of as *const () as usize,
+        float_rem as *const () as usize,
+        math_pow as *const () as usize,
+        math_random as *const () as usize,
+        length as *const () as usize,
+        string_char_code_at as *const () as usize,
+        string_char_at as *const () as usize,
+        concat_strings as *const () as usize,
+        to_string_primitive as *const () as usize,
+        write_slot as *const () as usize,
+        runtime::clone_root as *const () as usize,
+        runtime::profile_event as *const () as usize,
+        runtime::profile_boundary as *const () as usize,
+        runtime::capture_exit_frame as *const () as usize,
+        runtime::capture_loop_deopt_frame as *const () as usize,
+        runtime::restore_boundary_registers as *const () as usize,
+        runtime::rollback_pure_construct_exit as *const () as usize,
+    ]
+    .contains(&helper)
 }
 
 impl Emitter<'_, '_> {
+    /// Forgets every fact about objects. Called after any code that can run
+    /// JavaScript or change an object's layout.
+    fn clobber(&mut self) {
+        if self.facts.is_empty() && self.holders.is_empty() {
+            return;
+        }
+        let zero = self.builder.ins().iconst(WORD, 0);
+        for &variable in self.facts.iter().chain(self.holders.values()) {
+            self.builder.def_var(variable, zero);
+        }
+    }
+
+    fn forget(&mut self, facts: Option<&Vec<ReceiverFacts>>) {
+        let Some(facts) = facts else {
+            return;
+        };
+        let zero = self.builder.ins().iconst(WORD, 0);
+        for fact in facts {
+            for variable in fact.variables() {
+                self.builder.def_var(variable, zero);
+            }
+        }
+    }
+
+    /// The variable holding the verified storage of a fixed holder object.
+    fn holder(&mut self, object: usize, field: &NativeNamedSlot) -> Variable {
+        let (tag, identity) = field.shape.jit_identity();
+        let version = field
+            .shape
+            .jit_layout_version_ptr()
+            .map_or(0, |pointer| pointer as usize);
+        let key = (object, tag, identity, version, field.version);
+        *self
+            .holders
+            .entry(key)
+            .or_insert_with(|| self.builder.declare_var(WORD))
+    }
+
+    /// Verifies that `bits` is an object that allows cached own-slot reads,
+    /// or reuses the facts of an earlier guard.
+    fn read_receiver(
+        &mut self,
+        miss: Block,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+    ) -> ReadReceiver {
+        let Some(facts) = facts else {
+            return ReadReceiver::emit(self.builder, miss, bits);
+        };
+        let known = self.builder.use_var(facts.shape);
+        let ready = self.reuse_storage(known, bits);
+        let fresh = ReadReceiver::emit(self.builder, miss, bits);
+        self.define_read_facts(facts, fresh);
+        self.builder.ins().jump(
+            ready,
+            &[fresh.shape.into(), fresh.length.into(), fresh.data.into()],
+        );
+        self.builder.switch_to_block(ready);
+        let &[shape, length, data] = self.builder.block_params(ready) else {
+            unreachable!()
+        };
+        ReadReceiver::known(shape, length, data, shape)
+    }
+
+    fn define_read_facts(&mut self, facts: ReceiverFacts, fresh: ReadReceiver) {
+        if let Some(variable) = facts.write_shape {
+            let ordinary = fresh.ordinary_writes(self.builder);
+            let zero = self.word(0);
+            let write_shape = self.builder.ins().select(ordinary, fresh.shape, zero);
+            self.builder.def_var(variable, write_shape);
+        }
+        self.nonzero.push(fresh.shape);
+        self.builder.def_var(facts.shape, fresh.shape);
+    }
+
+    /// Branches on a remembered shape. A nonzero shape loads the storage of
+    /// `bits` and jumps to the returned block with the shape, the storage
+    /// length and the storage data. Otherwise code continues in a new block,
+    /// which must verify `bits` and jump there with the same values.
+    fn reuse_storage(&mut self, known: Value, bits: Value) -> Block {
+        let reuse = self.builder.create_block();
+        let verify = self.builder.create_block();
+        let ready = self.builder.create_block();
+        for _ in 0..3 {
+            self.builder.append_block_param(ready, WORD);
+        }
+        self.builder.ins().brif(known, reuse, &[], verify, &[]);
+        self.builder.switch_to_block(reuse);
+        let (length, data) = verified_storage(self.builder, bits);
+        self.builder
+            .ins()
+            .jump(ready, &[known.into(), length.into(), data.into()]);
+        self.builder.switch_to_block(verify);
+        ready
+    }
+
+    /// Verifies that `bits` is an object that allows cached own-slot writes,
+    /// or reuses the facts of an earlier guard.
+    fn write_receiver(
+        &mut self,
+        miss: Block,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+    ) -> WriteReceiver {
+        let Some((facts, write_shape)) = facts.and_then(|facts| Some((facts, facts.write_shape?)))
+        else {
+            return WriteReceiver::emit(self.builder, miss, bits);
+        };
+        let known = self.builder.use_var(write_shape);
+        let ready = self.reuse_storage(known, bits);
+        let fresh = WriteReceiver::emit(self.builder, miss, bits);
+        self.define_write_facts(facts, write_shape, fresh);
+        self.builder.ins().jump(
+            ready,
+            &[fresh.shape.into(), fresh.length.into(), fresh.data.into()],
+        );
+        self.builder.switch_to_block(ready);
+        let &[shape, length, data] = self.builder.block_params(ready) else {
+            unreachable!()
+        };
+        WriteReceiver::known(shape, length, data)
+    }
+
+    fn define_write_facts(
+        &mut self,
+        facts: ReceiverFacts,
+        write_shape: Variable,
+        fresh: WriteReceiver,
+    ) {
+        // The ordinary internal methods also allow cached reads.
+        self.nonzero.push(fresh.shape);
+        self.builder.def_var(facts.shape, fresh.shape);
+        self.builder.def_var(write_shape, fresh.shape);
+    }
+
     fn word(&mut self, value: usize) -> Value {
         self.builder.ins().iconst(WORD, value as i64)
     }
@@ -663,6 +1027,7 @@ impl Emitter<'_, '_> {
             callers,
             construct_miss,
             staged_init,
+            input_facts,
         } = entry;
         self.dependencies.functions.push(Gc::clone(function));
         let code = function.code();
@@ -739,6 +1104,57 @@ impl Emitter<'_, '_> {
                 ))
             })
             .collect();
+        // A loop kernel resumes inside its loop with registers this
+        // function's analysis does not see.
+        let opaque = loop_sites
+            .values()
+            .flat_map(|site| site.operation_pcs().chain(site.exit_pcs()))
+            .collect::<FxHashSet<u32>>();
+        let classes = function.plan.value_classes(inputs.len(), &opaque);
+        let class_facts = self.receiver_classes(function, &classes, staged_init.is_some());
+        let facts_base = self.facts.len();
+        let mut receivers = FxHashMap::default();
+        let mut merge_resets: FxHashMap<u32, Vec<ReceiverFacts>> = FxHashMap::default();
+        let mut result_resets: FxHashMap<u32, Vec<ReceiverFacts>> = FxHashMap::default();
+        let zero = (!class_facts.is_empty()).then(|| self.word(0));
+        for (&class, &facts) in &class_facts {
+            self.facts.extend(facts.variables());
+            let caller = match classes.origin(class) {
+                Some(ClassOrigin::Input(input)) => input_facts.get(input).copied().flatten(),
+                Some(ClassOrigin::Result(index)) => {
+                    let pc = function.plan.operations[index].pc;
+                    result_resets.entry(pc).or_default().push(facts);
+                    None
+                }
+                Some(ClassOrigin::Merge(index)) => {
+                    let pc = function.plan.operations[index].pc;
+                    merge_resets.entry(pc).or_default().push(facts);
+                    None
+                }
+                None => None,
+            };
+            // Every entry starts with the caller's facts about an input,
+            // and with nothing for any other class.
+            let zero = zero.expect("a frame with facts has a zero");
+            let shared = caller.map(|caller| {
+                std::iter::once((facts.shape, Some(caller.shape)))
+                    .chain(facts.write_shape.map(|own| (own, caller.write_shape)))
+                    .collect::<Vec<_>>()
+            });
+            let pairs =
+                shared.unwrap_or_else(|| facts.variables().map(|own| (own, None)).collect());
+            for (variable, source) in pairs {
+                let value = source.map_or(zero, |source| self.builder.use_var(source));
+                self.builder.def_var(variable, value);
+            }
+        }
+        for (index, op) in function.plan.operations.iter().enumerate() {
+            if let Some(class) = Self::receiver_class(&classes, index, op, staged_init.is_some())
+                && let Some(&facts) = class_facts.get(&class)
+            {
+                receivers.insert(op.pc, facts);
+            }
+        }
         let frame = Frame {
             function,
             selected,
@@ -760,6 +1176,11 @@ impl Emitter<'_, '_> {
             spill,
             loop_regs,
             loop_iters_slot,
+            classes,
+            class_facts,
+            receivers,
+            merge_resets,
+            result_resets,
         };
         let backward_targets: FxHashSet<u32> = function
             .plan
@@ -770,6 +1191,7 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(frame.blocks[&0], &[]);
         for operation in &function.plan.operations {
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
+            self.forget(frame.merge_resets.get(&operation.pc));
             let check_preemption =
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
                     || backward_targets.contains(&operation.pc);
@@ -781,6 +1203,62 @@ impl Emitter<'_, '_> {
                 self.emit_miss(&frame, operation, callers);
             }
         }
+        self.facts.truncate(facts_base);
+    }
+
+    /// The class of the object a named load or store uses, if facts about it
+    /// can come from an earlier guard.
+    fn receiver_class(
+        classes: &ValueClasses,
+        index: usize,
+        op: &Operation,
+        staged: bool,
+    ) -> Option<u32> {
+        let class = match op.step {
+            Step::Load(_, src, _) => classes.register(index, src),
+            Step::Store(target, _, _) if !staged => classes.register(index, target),
+            _ => return None,
+        };
+        // An operation's own result is a new value when it runs again.
+        (class != 0 && classes.origin(class) != Some(ClassOrigin::Result(index))).then_some(class)
+    }
+
+    /// Chooses the value classes whose facts are worth keeping: those used as
+    /// a receiver more than once, or inside a loop.
+    fn receiver_classes(
+        &mut self,
+        function: &Gc<Function>,
+        classes: &ValueClasses,
+        staged: bool,
+    ) -> FxHashMap<u32, ReceiverFacts> {
+        let operations = &function.plan.operations;
+        let loops = operations
+            .iter()
+            .filter_map(|op| {
+                op.target
+                    .filter(|&target| target <= op.pc)
+                    .map(|t| t..=op.pc)
+            })
+            .collect::<Vec<_>>();
+        let mut uses: FxHashMap<u32, (usize, bool, bool)> = FxHashMap::default();
+        for (index, op) in operations.iter().enumerate() {
+            if let Some(class) = Self::receiver_class(classes, index, op, staged) {
+                let entry = uses.entry(class).or_default();
+                entry.0 += 1;
+                entry.1 |= loops.iter().any(|range| range.contains(&op.pc));
+                entry.2 |= matches!(op.step, Step::Store(..));
+            }
+        }
+        let mut chosen = uses
+            .into_iter()
+            .filter(|&(_, (count, in_loop, _))| count >= 2 || in_loop)
+            .collect::<Vec<_>>();
+        chosen.sort_unstable_by_key(|&(class, (count, ..))| (std::cmp::Reverse(count), class));
+        chosen.truncate(MAX_RECEIVER_CLASSES);
+        chosen
+            .into_iter()
+            .map(|(class, (_, _, writes))| (class, ReceiverFacts::new(self.builder, writes)))
+            .collect()
     }
 
     fn emit_loop_site(
@@ -1064,6 +1542,8 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
+            // The kernel runs arbitrary code before it resumes here.
+            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let reg =
@@ -1111,7 +1591,8 @@ impl Emitter<'_, '_> {
             S::Load(dst, src, index) => {
                 let receiver = reg(src).get(self.builder);
                 let method = frame.methods.get(&op.pc).copied();
-                let value = self.load(frame.function, index, receiver, method, miss);
+                let facts = frame.receivers.get(&op.pc).copied();
+                let value = self.load(frame.function, index, receiver, method, facts, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Length(dst, src, index) => {
@@ -1126,16 +1607,28 @@ impl Emitter<'_, '_> {
                 } else {
                     let target = reg(target).get(self.builder);
                     let src = reg(src).get(self.builder);
-                    self.store(frame.function, index, target, src, miss);
+                    let facts = frame.receivers.get(&op.pc).copied();
+                    self.store(frame.function, index, target, src, facts, miss);
                 }
             }
             S::EmptyObject(dst) => {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let owner = self.helper(
-                    self.signatures.clone,
-                    new_empty_object as *const () as usize,
-                    &[self.activation, function],
-                );
+                let owner = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
+                    let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
+                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                    self.dependencies.object_literals.push(meta);
+                    self.helper(
+                        self.signatures.captured,
+                        new_object_literal as *const () as usize,
+                        &[self.activation, function, meta_ptr],
+                    )
+                } else {
+                    self.helper(
+                        self.signatures.clone,
+                        new_empty_object as *const () as usize,
+                        &[self.activation, function],
+                    )
+                };
                 self.require_nonzero(owner, miss);
                 let value = self.root_value(owner);
                 reg(dst).set(self.builder, value);
@@ -1143,21 +1636,35 @@ impl Emitter<'_, '_> {
             S::DefineOwnProperty(target, src, index) => {
                 let target = reg(target).get(self.builder);
                 let src = reg(src).get(self.builder);
-                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let index = self.word(index);
-                let defined = self.helper(
-                    self.signatures.write,
-                    define_own_property as *const () as usize,
-                    &[
-                        self.activation,
-                        function,
-                        index,
-                        target.owner,
-                        src.bits,
-                        src.owner,
-                    ],
-                );
-                self.require_nonzero(defined, miss);
+                if let Some(&slot) = frame.function.plan.literal_slots.get(&op.pc) {
+                    // The literal's object has its final shape and no other
+                    // code has seen it, so the slot exists and holds
+                    // `undefined`.
+                    let (_, data) = verified_storage(self.builder, target.bits);
+                    let slot = self
+                        .builder
+                        .ins()
+                        .iadd_imm(data, i64::from(slot) * size_of::<u64>() as i64);
+                    let done = self.builder.create_block();
+                    self.emit_write_slot(slot, src, done);
+                    self.builder.switch_to_block(done);
+                } else {
+                    let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                    let index = self.word(index);
+                    let defined = self.helper(
+                        self.signatures.write,
+                        define_own_property as *const () as usize,
+                        &[
+                            self.activation,
+                            function,
+                            index,
+                            target.owner,
+                            src.bits,
+                            src.owner,
+                        ],
+                    );
+                    self.require_nonzero(defined, miss);
+                }
             }
             S::NewArray(dst) => {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
@@ -1434,6 +1941,7 @@ impl Emitter<'_, '_> {
             S::Interpret => next = Some(miss),
         }
         if let Some(next) = next {
+            self.forget(frame.result_resets.get(&op.pc));
             self.builder.ins().jump(next, &[]);
         }
     }
@@ -1645,6 +2153,13 @@ impl Emitter<'_, '_> {
         let returned = self.builder.create_block();
         self.builder.append_block_param(returned, WORD);
         self.builder.append_block_param(returned, WORD);
+        let operation = frame.operation_index(op.pc);
+        let input_facts = (first..op.depth)
+            .map(|slot| {
+                let class = frame.classes.operand(operation, slot);
+                frame.class_facts.get(&class).copied()
+            })
+            .collect::<Vec<_>>();
         let entry = FrameEntry {
             input_ptr: None,
             inputs: &inputs,
@@ -1653,6 +2168,7 @@ impl Emitter<'_, '_> {
             callers,
             construct_miss: None,
             staged_init: None,
+            input_facts: &input_facts,
         };
         let arms = targets
             .iter()
@@ -2018,6 +2534,7 @@ impl Emitter<'_, '_> {
                     callers: &[],
                     construct_miss: Some(miss),
                     staged_init: Some((&init.pc_to_slot, &staged_slots)),
+                    input_facts: &[],
                 },
             );
             self.builder.switch_to_block(ctor_returned);
@@ -2192,6 +2709,7 @@ impl Emitter<'_, '_> {
                         callers: &[],
                         construct_miss: Some(miss),
                         staged_init: None,
+                        input_facts: &[],
                     },
                 );
             }
@@ -2217,6 +2735,7 @@ impl Emitter<'_, '_> {
                         depth,
                     ],
                 );
+                self.clobber();
                 let status = self.builder.inst_results(call)[0];
                 let failed = self.builder.create_block();
                 self.builder.set_cold_block(failed);
@@ -2658,6 +3177,7 @@ impl Emitter<'_, '_> {
             let func_ref = self.self_func.expect("predeclared self-recursive FuncRef");
             self.builder.ins().call(func_ref, &args)
         };
+        self.clobber();
         if let Some(prev) = prev_active {
             self.builder.ins().store(
                 MemFlags::trusted(),
@@ -2805,9 +3325,14 @@ impl Emitter<'_, '_> {
         arguments: &[Value],
     ) -> cranelift_codegen::ir::Inst {
         let address = self.word(helper);
-        self.builder
+        let call = self
+            .builder
             .ins()
-            .call_indirect(signature, address, arguments)
+            .call_indirect(signature, address, arguments);
+        if forgets_facts(helper) {
+            self.clobber();
+        }
+        call
     }
 
     fn helper(&mut self, signature: SigRef, helper: usize, arguments: &[Value]) -> Value {
@@ -2832,6 +3357,7 @@ impl Emitter<'_, '_> {
         index: usize,
         receiver: Pair,
         method: Option<MethodDispatch<'_>>,
+        facts: Option<ReceiverFacts>,
         miss: Block,
     ) -> Pair {
         if let Some(method) = method {
@@ -2859,8 +3385,17 @@ impl Emitter<'_, '_> {
                 .ins()
                 .brif(is_string, string_hit, &[], object_path, &[]);
             self.builder.switch_to_block(string_hit);
-            let slot =
-                fixed_named_slot(self.builder, fallback, proto_slot.object, &proto_slot.field);
+            let holder = self.holder(proto_slot.object, &proto_slot.field);
+            let slot = fixed_named_slot_cached(
+                self.builder,
+                fallback,
+                proto_slot.object,
+                &proto_slot.field,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            );
             self.dependencies.global_slots.push(proto_slot.field);
             self.event(6);
             self.builder.ins().jump(slots, &[slot.into()]);
@@ -2875,7 +3410,7 @@ impl Emitter<'_, '_> {
             block
         });
         let inherited_miss = try_inherited_cache.unwrap_or(fallback);
-        let prepared = ReadReceiver::emit(self.builder, fallback, receiver.bits);
+        let prepared = self.read_receiver(fallback, receiver.bits, facts);
         for entry in &inherited {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();
@@ -2886,7 +3421,16 @@ impl Emitter<'_, '_> {
             );
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let slot = inherited_slot(self.builder, inherited_miss, entry);
+            let holder = self.holder(entry.prototype, &entry.field);
+            let slot = inherited_slot_cached(
+                self.builder,
+                inherited_miss,
+                entry,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            );
             self.event(6);
             if let Some(method) = method
                 && let Some((index, _)) = method.targets.iter().enumerate().find(|(_, target)| {
@@ -3094,6 +3638,7 @@ impl Emitter<'_, '_> {
         index: usize,
         target: Pair,
         src: Pair,
+        facts: Option<ReceiverFacts>,
         miss: Block,
     ) {
         let fallback = self.builder.create_block();
@@ -3108,7 +3653,7 @@ impl Emitter<'_, '_> {
             .collect();
         let slots = self.builder.create_block();
         self.builder.append_block_param(slots, WORD);
-        let prepared = WriteReceiver::emit(self.builder, fallback, target.bits);
+        let prepared = self.write_receiver(fallback, target.bits, facts);
         for entry in &own {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();
@@ -3211,7 +3756,17 @@ impl Emitter<'_, '_> {
                 poison_flag.expect("cached global load requires poison flag"),
                 miss,
             );
-            let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
+            let holder = self.holder(access.object, &access.field);
+            let slot = fixed_named_slot_cached(
+                self.builder,
+                fallback,
+                access.object,
+                &access.field,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            );
             self.dependencies.global_slots.push(access.field);
             self.event(8);
             self.retain_slot(slot, joined, miss);
@@ -3244,7 +3799,17 @@ impl Emitter<'_, '_> {
                 let fallback = self.builder.create_block();
                 self.builder.set_cold_block(fallback);
                 let done = self.builder.create_block();
-                let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
+                let holder = self.holder(access.object, &access.field);
+                let slot = fixed_named_slot_cached(
+                    self.builder,
+                    fallback,
+                    access.object,
+                    &access.field,
+                    Some(StorageCache {
+                        variable: holder,
+                        nonzero: &mut self.nonzero,
+                    }),
+                );
                 self.dependencies.global_slots.push(access.field);
                 self.emit_write_slot(slot, src, done);
                 self.builder.switch_to_block(fallback);
@@ -3611,7 +4176,7 @@ impl Emitter<'_, '_> {
             &[bits.into(), no_owner.into()],
         );
         self.builder.switch_to_block(fallback);
-        let value = self.load(function, index, receiver, None, miss);
+        let value = self.load(function, index, receiver, None, None, miss);
         self.builder
             .ins()
             .jump(joined, &[value.bits.into(), value.owner.into()]);
