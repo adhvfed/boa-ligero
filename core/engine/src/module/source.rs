@@ -1902,9 +1902,9 @@ impl SourceTextModule {
                     // i. Let namespace be GetModuleNamespace(importedModule).
                     let namespace = module.namespace(context);
                     {
-                        let frame = context.vm.frame_mut();
-                        let global = frame.realm.environment();
-                        frame.environments.put_lexical_value(
+                        let (environments, global) =
+                            context.vm.frame_mut().environments_and_global_mut();
+                        environments.put_lexical_value(
                             locator.scope(),
                             locator.binding_index(),
                             namespace.into(),
@@ -1933,9 +1933,9 @@ impl SourceTextModule {
                     }
                     BindingName::Namespace => {
                         let namespace = export_locator.module.namespace(context);
-                        let frame = context.vm.frame_mut();
-                        let global = frame.realm.environment();
-                        frame.environments.put_lexical_value(
+                        let (environments, global) =
+                            context.vm.frame_mut().environments_and_global_mut();
+                        environments.put_lexical_value(
                             locator.scope(),
                             locator.binding_index(),
                             namespace.into(),
@@ -1953,9 +1953,8 @@ impl SourceTextModule {
             let function = create_function_object_fast(code, context);
 
             {
-                let frame = context.vm.frame_mut();
-                let global = frame.realm.environment();
-                frame.environments.put_lexical_value(
+                let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+                environments.put_lexical_value(
                     locator.scope(),
                     locator.binding_index(),
                     function.into(),

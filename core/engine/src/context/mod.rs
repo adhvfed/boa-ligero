@@ -982,7 +982,7 @@ impl Context {
     /// Replaces the currently active realm with `realm`, and returns the old realm.
     #[inline]
     pub fn enter_realm(&mut self, realm: Realm) -> Realm {
-        std::mem::replace(&mut self.vm.frame_mut().realm, realm)
+        self.vm.frame_mut().replace_realm(realm)
     }
 
     /// Create a new Realm with the default global bindings.
@@ -1106,7 +1106,7 @@ impl Context {
 
     /// Swaps the currently active realm with `realm`.
     pub(crate) fn swap_realm(&mut self, realm: &mut Realm) {
-        std::mem::swap(&mut self.vm.frame_mut().realm, realm);
+        self.vm.frame_mut().swap_realm(realm);
     }
 
     /// Increment and get the parser identifier.

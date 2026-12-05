@@ -872,12 +872,12 @@ impl BuiltInFunctionObject {
                 &context.interner(),
             );
 
-        let saved = context.vm.frame_mut().environments.pop_to_global();
+        let saved = context.vm.frame_mut().environments_mut().pop_to_global();
         let function_object = crate::vm::create_function_object(code, prototype, context);
         context
             .vm
             .frame_mut()
-            .environments
+            .environments_mut()
             .restore_from_saved(saved);
 
         Ok(function_object)
@@ -1290,10 +1290,9 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
     let has_function_scope = context.vm.frame().code_block().has_function_scope();
 
     if has_binding_identifier {
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
-        frame.environments.put_lexical_value(
+        let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+        let index = environments.push_lexical(1, global);
+        environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
             function_object.clone().into(),
@@ -1321,9 +1320,8 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
         let code_block = context.vm.frame().code_block();
         let scope = code_block.constant_scope(last_env);
         let declares_variables = code_block.has_sloppy_direct_eval();
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        frame.environments.push_function(
+        let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+        environments.push_function(
             scope,
             FunctionSlots::new(this, function_object.clone(), None),
             declares_variables,
@@ -1538,10 +1536,9 @@ fn function_construct(
     let has_function_scope = context.vm.frame().code_block().has_function_scope();
 
     if has_binding_identifier {
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
-        frame.environments.put_lexical_value(
+        let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+        let index = environments.push_lexical(1, global);
+        environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
             this_function_object.clone().into(),
@@ -1554,9 +1551,8 @@ fn function_construct(
         let code_block = context.vm.frame().code_block();
         let scope = code_block.constant_scope(last_env);
         let declares_variables = code_block.has_sloppy_direct_eval();
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        frame.environments.push_function(
+        let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+        environments.push_function(
             scope,
             FunctionSlots::new(
                 this.clone().map_or(ThisBindingStatus::Uninitialized, |o| {

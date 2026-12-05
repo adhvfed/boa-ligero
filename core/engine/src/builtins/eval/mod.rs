@@ -235,9 +235,8 @@ impl Eval {
             // Poison the last parent function environment, because it may contain new declarations after/during eval.
             if !strict {
                 {
-                    let frame = context.vm.frame_mut();
-                    let global = frame.realm.environment();
-                    frame.environments.poison_until_last_function(global);
+                    let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+                    environments.poison_until_last_function(global);
                 }
             }
 
@@ -250,17 +249,18 @@ impl Eval {
             // If the call to eval is indirect, the code is executed in the global environment.
 
             // Pop all environments before the eval execution.
-            let saved = context.vm.frame_mut().environments.pop_to_global();
+            let saved = context.vm.frame_mut().environments_mut().pop_to_global();
 
             // Restore all environments to the state from before the eval execution.
             EnvStackAction::Restore(saved)
         };
 
         let context = &mut context.guard(move |ctx| match action {
-            EnvStackAction::Truncate(len) => ctx.vm.frame_mut().environments.truncate(len),
+            EnvStackAction::Truncate(len) => ctx.vm.frame_mut().truncate_environments(len),
             EnvStackAction::Restore(saved) => {
-                ctx.vm.frame_mut().environments.truncate(0);
-                ctx.vm.frame_mut().environments.restore_from_saved(saved);
+                let envs = ctx.vm.frame_mut().environments_mut();
+                envs.truncate(0);
+                envs.restore_from_saved(saved);
             }
         });
 
@@ -380,11 +380,8 @@ impl Eval {
         // in `eval_declaration_instantiation` get their proper
         // environment stack.
         {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame
-                .environments
-                .push_lexical(lexical_scope.num_bindings_non_local(), global);
+            let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+            environments.push_lexical(lexical_scope.num_bindings_non_local(), global);
         }
 
         context

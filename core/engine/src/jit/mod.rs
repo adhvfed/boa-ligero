@@ -7552,13 +7552,13 @@ mod tests {
         );
 
         let original_code = context.vm.frame().code_block.clone();
-        context.vm.frame_mut().code_block = first_function_code(
+        context.vm.frame_mut().set_code_block(first_function_code(
             "function different(limit) { let total = 0.5; for (let i = 0; i < limit; i++) { total = total - i; } return total; }",
-        );
+        ));
         context.active_jit_backend_id = backend.id();
         let status = entry(&raw mut context);
         context.active_jit_backend_id = 0;
-        context.vm.frame_mut().code_block = original_code;
+        context.vm.frame_mut().set_code_block(original_code);
         assert_eq!(
             JitExit::decode(status),
             Some(JitExit {

@@ -2,6 +2,13 @@
 //!
 //! This module will provides everything needed to implement the `CallFrame`
 
+use std::{
+    fmt,
+    mem::ManuallyDrop,
+    ops::Deref,
+    ptr,
+};
+
 use super::ActiveRunnable;
 use crate::{
     JsValue,
@@ -22,38 +29,53 @@ use thin_vec::ThinVec;
 bitflags::bitflags! {
     /// Flags associated with a [`CallFrame`].
     #[derive(Debug, Default, Clone, Copy)]
-    pub(crate) struct CallFrameFlags: u8 {
+    pub(crate) struct CallFrameFlags: u16 {
         /// When we return from this [`CallFrame`] to stop execution and
         /// return from [`crate::Context::run()`], and leave the remaining [`CallFrame`]s unchanged.
-        const EXIT_EARLY = 0b0000_0001;
+        const EXIT_EARLY = 1 << 0;
 
         /// Was this [`CallFrame`] created from the `__construct__()` internal object method?
-        const CONSTRUCT = 0b0000_0010;
+        const CONSTRUCT = 1 << 1;
 
         /// Does this [`CallFrame`] need to push registers on [`Vm::push_frame()`].
-        const REGISTERS_ALREADY_PUSHED = 0b0000_0100;
+        const REGISTERS_ALREADY_PUSHED = 1 << 2;
 
         /// If the `this` value has been cached.
-        const THIS_VALUE_CACHED = 0b0000_1000;
+        const THIS_VALUE_CACHED = 1 << 3;
 
         /// The JIT tier has counted this frame's entry for hotness purposes.
         #[cfg(feature = "jit")]
-        const JIT_ENTRY_COUNTED = 0b0001_0000;
+        const JIT_ENTRY_COUNTED = 1 << 4;
 
         /// The JIT tier has attempted the native entry for this frame.
         #[cfg(feature = "jit")]
-        const JIT_ENTRY_ATTEMPTED = 0b0010_0000;
+        const JIT_ENTRY_ATTEMPTED = 1 << 5;
 
         /// This frame has observed that its code block is already hot, so
         /// later nonzero-PC backedges need only update aggregate counters.
         #[cfg(feature = "jit")]
-        const JIT_LOOP_HOTNESS_SATURATED = 0b0100_0000;
+        const JIT_LOOP_HOTNESS_SATURATED = 1 << 6;
 
         /// This frame has completed its one loop-OSR decision. The flag is
         /// independent of PC-zero entry admission and CodeBlock hotness so a
         /// rejected or completed OSR attempt cannot disturb either policy.
         #[cfg(feature = "jit")]
-        const JIT_OSR_CLOSED = 0b1000_0000;
+        const JIT_OSR_CLOSED = 1 << 7;
+
+        /// `code_block` and `active_runnable` are borrowed without owning a GC
+        /// reference count (rooted by the callee on `vm.stack` / ancestor frame).
+        const BORROWED_CODE_AND_RUNNABLE = 1 << 8;
+
+        /// `environments` is borrowed without owning a GC reference count.
+        const BORROWED_ENVIRONMENTS = 1 << 9;
+
+        /// `realm` is borrowed without owning a GC reference count.
+        const BORROWED_REALM = 1 << 10;
+
+        /// All GC handles in this frame are borrowed from the callee on the stack.
+        const BORROWED_ALL = Self::BORROWED_CODE_AND_RUNNABLE.bits()
+            | Self::BORROWED_ENVIRONMENTS.bits()
+            | Self::BORROWED_REALM.bits();
     }
 }
 
@@ -145,16 +167,32 @@ impl CompactActiveRunnable {
         }
     }
 
-    /// Clones from an `Option<&ActiveRunnable>` into a compact representation.
+    /// Borrows raw tagged bits from an `Option<&ActiveRunnable>` without touching refcounts.
+    ///
+    /// # Safety
+    ///
+    /// The returned `CompactActiveRunnable` MUST be wrapped in `ManuallyDrop` (via `FrameHandle`)
+    /// and must never be dropped unless materialized first. The underlying `Script`/`Module` must
+    /// stay rooted for the entire lifetime of the borrow.
+    #[cfg(not(feature = "trace"))]
     #[inline]
-    pub(crate) fn from_option_ref(runnable: Option<&ActiveRunnable>) -> Self {
+    pub(crate) unsafe fn borrow_from_option_ref(runnable: Option<&ActiveRunnable>) -> Self {
         match runnable {
             None => Self::NONE,
-            Some(ActiveRunnable::Script(script)) => Self(script.clone().into_raw_addr()),
-            Some(ActiveRunnable::Module(module)) => {
-                Self(module.clone().into_raw_addr() | Self::MODULE_TAG)
-            }
+            Some(ActiveRunnable::Script(script)) => Self(script.raw_addr()),
+            Some(ActiveRunnable::Module(module)) => Self(module.raw_addr() | Self::MODULE_TAG),
         }
+    }
+
+    /// Borrows raw tagged bits from an existing `CompactActiveRunnable` without touching refcounts.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::borrow_from_option_ref`].
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) const unsafe fn borrow_copy(&self) -> Self {
+        Self(self.0)
     }
 
     /// Returns `true` if no runnable is stored.
@@ -170,12 +208,12 @@ impl CompactActiveRunnable {
         if raw == 0 {
             None
         } else if raw & Self::MODULE_TAG == 0 {
-            // SAFETY: `raw` is a live `Script` `GcBox` address owned by `self`.
+            // SAFETY: `raw` is a live `Script` `GcBox` address.
             Some(ActiveRunnable::Script(unsafe {
                 Script::with_raw_ref(raw, Clone::clone)
             }))
         } else {
-            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `self`.
+            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address.
             Some(ActiveRunnable::Module(unsafe {
                 Module::with_raw_ref(raw & !Self::MODULE_TAG, Clone::clone)
             }))
@@ -206,13 +244,14 @@ impl Clone for CompactActiveRunnable {
         if raw == 0 {
             Self::NONE
         } else if raw & Self::MODULE_TAG == 0 {
-            // SAFETY: `raw` is a live `Script` `GcBox` address owned by `self`.
+            // SAFETY: `raw` is a live `Script` `GcBox` address.
             Self(unsafe { Script::with_raw_ref(raw, |s| s.clone().into_raw_addr()) })
         } else {
-            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `self`.
+            // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address.
             Self(
-                unsafe { Module::with_raw_ref(raw & !Self::MODULE_TAG, |m| m.clone().into_raw_addr()) }
-                    | Self::MODULE_TAG,
+                unsafe {
+                    Module::with_raw_ref(raw & !Self::MODULE_TAG, |m| m.clone().into_raw_addr())
+                } | Self::MODULE_TAG,
             )
         }
     }
@@ -234,8 +273,8 @@ impl Drop for CompactActiveRunnable {
     }
 }
 
-impl std::fmt::Debug for CompactActiveRunnable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CompactActiveRunnable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.to_option().fmt(f)
     }
 }
@@ -261,12 +300,122 @@ unsafe impl Trace for CompactActiveRunnable {
     });
 }
 
+/// A GC handle stored on [`CallFrame`] that may be either owned or borrowed
+/// without a refcount bump (tracked by [`CallFrameFlags::BORROWED_*`]).
+///
+/// Implements [`Deref`] for read-only access, intentionally omitting [`DerefMut`]
+/// so any mutation must go through [`CallFrame`] methods that materialize borrowed
+/// handles first.
+#[repr(transparent)]
+pub(crate) struct FrameHandle<T>(ManuallyDrop<T>);
+
+impl<T> FrameHandle<T> {
+    #[inline]
+    pub(crate) const fn new(value: T) -> Self {
+        Self(ManuallyDrop::new(value))
+    }
+
+    /// Creates a non-owning bitwise copy of `src`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `src`'s underlying GC allocation remains strongly rooted
+    /// until this handle is either discarded without dropping or materialized via
+    /// [`Self::materialize`].
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn borrow_copy(src: &T) -> Self {
+        // SAFETY: Caller guarantees `src` is a handle of raw/NonNull pointers + scalars
+        // whose targets stay rooted, and that this copy will not be dropped while borrowed.
+        Self(ManuallyDrop::new(unsafe { ptr::read(src) }))
+    }
+
+    #[inline]
+    pub(crate) const fn inner(&self) -> &T {
+        // SAFETY: `ManuallyDrop<T>` is `#[repr(transparent)]` over `T`, and `self` is live.
+        unsafe { &*ptr::from_ref(&self.0).cast::<T>() }
+    }
+
+    /// Replaces a borrowed handle with a newly cloned owned handle without dropping the borrowed copy.
+    ///
+    /// # Safety
+    ///
+    /// `self` must currently be borrowed (not owned) and its underlying target must be live.
+    #[inline]
+    unsafe fn materialize(&mut self)
+    where
+        T: Clone,
+    {
+        let owned = (**self).clone();
+        // SAFETY: Overwriting a borrowed `ManuallyDrop` value without dropping the old copy.
+        unsafe {
+            ptr::write(&raw mut *self.0, owned);
+        }
+    }
+
+    /// Overwrites a borrowed handle with an owned `value` without dropping the borrowed copy.
+    ///
+    /// # Safety
+    ///
+    /// `self` must currently be borrowed (not owned).
+    #[inline]
+    unsafe fn write_owned(&mut self, value: T) {
+        // SAFETY: Overwriting a borrowed `ManuallyDrop` value without dropping the old copy.
+        unsafe {
+            ptr::write(&raw mut *self.0, value);
+        }
+    }
+
+    /// Returns a mutable reference to an owned handle.
+    ///
+    /// # Safety
+    ///
+    /// `self` must currently be owned (not borrowed).
+    #[inline]
+    unsafe fn as_mut_owned(&mut self) -> &mut T {
+        &mut self.0
+    }
+
+    /// Drops an owned handle in place.
+    ///
+    /// # Safety
+    ///
+    /// `self` must currently be owned and must not be used or dropped again.
+    #[inline]
+    unsafe fn drop_owned(&mut self) {
+        // SAFETY: Caller guarantees `self` is owned and dropped at most once.
+        unsafe {
+            ManuallyDrop::drop(&mut self.0);
+        }
+    }
+}
+
+impl<T> Deref for FrameHandle<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for FrameHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl PartialEq<FrameHandle<Realm>> for Realm {
+    #[inline]
+    fn eq(&self, other: &FrameHandle<Realm>) -> bool {
+        self == &**other
+    }
+}
+
 /// A `CallFrame` holds the state of a function call.
-#[derive(Clone, Debug, Finalize, Trace)]
-// SAFETY: The frame has an empty finalizer and its fields manage their own drops.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug)]
 pub struct CallFrame {
-    pub(crate) code_block: Gc<CodeBlock>,
+    pub(crate) code_block: FrameHandle<Gc<CodeBlock>>,
     pub(crate) pc: u32,
     /// The start of this frame's data on the stack.
     pub(crate) fp: u32,
@@ -279,8 +428,6 @@ pub struct CallFrame {
     /// The receiver's offset from the frame pointer.
     pub(crate) this_offset: u32,
 
-    // SAFETY: `ResultPlace` holds no garbage-collected values.
-    #[unsafe_ignore_trace]
     pub(crate) result_place: ResultPlace,
 
     /// Cold per-frame containers (iterators, binding stack, disposable resources).
@@ -294,21 +441,85 @@ pub struct CallFrame {
     pub(crate) pure_loop_guard_misses: u8,
 
     /// `[[ScriptOrModule]]`
-    pub(crate) active_runnable: CompactActiveRunnable,
+    pub(crate) active_runnable: FrameHandle<CompactActiveRunnable>,
 
     /// \[\[Environment\]\]
-    pub(crate) environments: EnvironmentStack,
+    pub(crate) environments: FrameHandle<EnvironmentStack>,
 
     /// \[\[Realm\]\]
-    pub(crate) realm: Realm,
+    pub(crate) realm: FrameHandle<Realm>,
 
-    // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
-    #[unsafe_ignore_trace]
     pub(crate) flags: CallFrameFlags,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<CallFrame>() == 96);
+
+impl Clone for CallFrame {
+    fn clone(&self) -> Self {
+        Self {
+            code_block: FrameHandle::new((*self.code_block).clone()),
+            pc: self.pc,
+            fp: self.fp,
+            argument_count: self.argument_count,
+            env_fp: self.env_fp,
+            rp: self.rp,
+            this_offset: self.this_offset,
+            result_place: self.result_place,
+            cold: self.cold.clone(),
+            loop_iteration_count: self.loop_iteration_count,
+            pure_loop_guard_misses: self.pure_loop_guard_misses,
+            active_runnable: FrameHandle::new((*self.active_runnable).clone()),
+            environments: FrameHandle::new((*self.environments).clone()),
+            realm: FrameHandle::new((*self.realm).clone()),
+            // Cloned frames always own all of their GC handles.
+            flags: self.flags.difference(CallFrameFlags::BORROWED_ALL),
+        }
+    }
+}
+
+impl Drop for CallFrame {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+            // SAFETY: Owned when `BORROWED_CODE_AND_RUNNABLE` is clear.
+            unsafe {
+                self.code_block.drop_owned();
+                self.active_runnable.drop_owned();
+            }
+        }
+        if !self.flags.contains(CallFrameFlags::BORROWED_ENVIRONMENTS) {
+            // SAFETY: Owned when `BORROWED_ENVIRONMENTS` is clear.
+            unsafe {
+                self.environments.drop_owned();
+            }
+        }
+        if !self.flags.contains(CallFrameFlags::BORROWED_REALM) {
+            // SAFETY: Owned when `BORROWED_REALM` is clear.
+            unsafe {
+                self.realm.drop_owned();
+            }
+        }
+    }
+}
+
+impl Finalize for CallFrame {}
+
+// SAFETY: Only fully-owned frames may ever be stored inside GC-managed objects
+// (e.g. `GeneratorContext`), enforced by the assertion below and by `pop_frame` / `Clone`.
+unsafe impl Trace for CallFrame {
+    custom_trace!(this, mark, {
+        assert!(
+            !this.flags.intersects(CallFrameFlags::BORROWED_ALL),
+            "borrowed CallFrame must be materialized before entering GC-traced storage"
+        );
+        mark(&*this.code_block);
+        mark(&this.cold);
+        mark(&*this.active_runnable);
+        mark(&*this.environments);
+        mark(&*this.realm);
+    });
+}
 
 /// ---- `CallFrame` public API ----
 impl CallFrame {
@@ -316,7 +527,7 @@ impl CallFrame {
     #[inline]
     #[must_use]
     pub const fn code_block(&self) -> &Gc<CodeBlock> {
-        &self.code_block
+        self.code_block.inner()
     }
 
     /// Retrieves a tuple of `(`[`JsString`]`, `[`SourcePath`]`, `[`Position`]`)` to know the
@@ -394,12 +605,12 @@ impl CallFrame {
             this_offset: 0,
             result_place: ResultPlace::STACK,
             cold: None,
-            code_block,
+            code_block: FrameHandle::new(code_block),
             loop_iteration_count: 0,
             pure_loop_guard_misses: 0,
-            active_runnable,
-            environments,
-            realm,
+            active_runnable: FrameHandle::new(active_runnable),
+            environments: FrameHandle::new(environments),
+            realm: FrameHandle::new(realm),
             flags: CallFrameFlags::empty(),
         }
     }
@@ -418,8 +629,149 @@ impl CallFrame {
 
     /// Updates a `CallFrame`'s `flags` field with the value provided.
     pub(crate) fn with_flags(mut self, flags: CallFrameFlags) -> Self {
+        debug_assert!(!flags.intersects(CallFrameFlags::BORROWED_ALL));
         self.flags = flags;
         self
+    }
+
+    /// Ensures all borrowed GC handles in this frame are converted into owned handles.
+    #[inline]
+    pub(crate) fn materialize_borrowed(&mut self) {
+        if self.flags.intersects(CallFrameFlags::BORROWED_ALL) {
+            self.materialize_borrowed_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_borrowed_slow(&mut self) {
+        if self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+            // SAFETY: Borrowed handles are rooted while this frame is on `Vm::frames`.
+            unsafe {
+                self.code_block.materialize();
+                self.active_runnable.materialize();
+            }
+            self.flags
+                .remove(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE);
+        }
+        if self.flags.contains(CallFrameFlags::BORROWED_ENVIRONMENTS) {
+            // SAFETY: Borrowed handle is rooted while this frame is on `Vm::frames`.
+            unsafe {
+                self.environments.materialize();
+            }
+            self.flags.remove(CallFrameFlags::BORROWED_ENVIRONMENTS);
+        }
+        if self.flags.contains(CallFrameFlags::BORROWED_REALM) {
+            // SAFETY: Borrowed handle is rooted while this frame is on `Vm::frames`.
+            unsafe {
+                self.realm.materialize();
+            }
+            self.flags.remove(CallFrameFlags::BORROWED_REALM);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_environments(&mut self) {
+        // SAFETY: Borrowed handle is rooted while this frame is on `Vm::frames`.
+        unsafe {
+            self.environments.materialize();
+        }
+        self.flags.remove(CallFrameFlags::BORROWED_ENVIRONMENTS);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_realm(&mut self) {
+        // SAFETY: Borrowed handle is rooted while this frame is on `Vm::frames`.
+        unsafe {
+            self.realm.materialize();
+        }
+        self.flags.remove(CallFrameFlags::BORROWED_REALM);
+    }
+
+    /// Returns mutable access to this frame's `EnvironmentStack`, materializing it first if borrowed.
+    #[inline]
+    pub(crate) fn environments_mut(&mut self) -> &mut EnvironmentStack {
+        if self.flags.contains(CallFrameFlags::BORROWED_ENVIRONMENTS) {
+            self.materialize_environments();
+        }
+        // SAFETY: `BORROWED_ENVIRONMENTS` is clear, so `self.environments` is owned.
+        unsafe { self.environments.as_mut_owned() }
+    }
+
+    /// Returns mutable access to `environments` together with the realm's global environment.
+    #[inline]
+    pub(crate) fn environments_and_global_mut(
+        &mut self,
+    ) -> (&mut EnvironmentStack, &Gc<crate::environments::DeclarativeEnvironment>) {
+        if self.flags.contains(CallFrameFlags::BORROWED_ENVIRONMENTS) {
+            self.materialize_environments();
+        }
+        // SAFETY: `BORROWED_ENVIRONMENTS` is clear, so `self.environments` is owned.
+        (
+            unsafe { self.environments.as_mut_owned() },
+            self.realm.environment(),
+        )
+    }
+
+    /// Truncates this frame's environment stack to `len` without materializing if already `<= len`.
+    #[inline]
+    pub(crate) fn truncate_environments(&mut self, len: usize) {
+        if self.environments.len() > len {
+            self.environments_mut().truncate(len);
+        }
+    }
+
+    /// Replaces this frame's `Realm`, returning the previous owned `Realm`.
+    #[inline]
+    pub(crate) fn replace_realm(&mut self, realm: Realm) -> Realm {
+        if self.flags.contains(CallFrameFlags::BORROWED_REALM) {
+            let old = (*self.realm).clone();
+            // SAFETY: Overwriting borrowed slot without dropping the borrowed copy.
+            unsafe {
+                self.realm.write_owned(realm);
+            }
+            self.flags.remove(CallFrameFlags::BORROWED_REALM);
+            old
+        } else {
+            // SAFETY: `self.realm` is owned.
+            unsafe { std::mem::replace(self.realm.as_mut_owned(), realm) }
+        }
+    }
+
+    /// Swaps this frame's `Realm` with `realm`, materializing first if borrowed.
+    #[inline]
+    pub(crate) fn swap_realm(&mut self, realm: &mut Realm) {
+        if self.flags.contains(CallFrameFlags::BORROWED_REALM) {
+            self.materialize_realm();
+        }
+        // SAFETY: `self.realm` is owned.
+        unsafe {
+            std::mem::swap(self.realm.as_mut_owned(), realm);
+        }
+    }
+
+    /// Sets this frame's `active_runnable` (used only when installing a newly constructed owned frame).
+    #[inline]
+    pub(crate) fn set_active_runnable(&mut self, runnable: CompactActiveRunnable) {
+        debug_assert!(!self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE));
+        // SAFETY: `self.active_runnable` is owned.
+        unsafe {
+            *self.active_runnable.as_mut_owned() = runnable;
+        }
+    }
+
+    /// Sets this frame's `code_block` (test helper).
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn set_code_block(&mut self, code_block: Gc<CodeBlock>) {
+        if self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+            self.materialize_borrowed_slow();
+        }
+        // SAFETY: `self.code_block` is owned.
+        unsafe {
+            *self.code_block.as_mut_owned() = code_block;
+        }
     }
 
     /// Whether compiled binding locators are valid without a runtime lookup.
