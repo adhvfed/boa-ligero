@@ -17,6 +17,8 @@ use super::{
 
 /// The internal representation of [`UniqueShape`].
 #[derive(Default, Debug, Trace, Finalize)]
+// SAFETY: `Inner` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 struct Inner {
     /// The property table that maps a [`PropertyKey`] to a slot in the objects storage.
     //
@@ -44,10 +46,21 @@ struct Inner {
 /// the builtin object.
 ///
 /// Cloning this does a shallow clone.
-#[derive(Default, Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace, Finalize)]
+// SAFETY: `UniqueShape` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 #[repr(transparent)]
 pub(crate) struct UniqueShape {
     inner: Gc<Inner>,
+}
+
+impl Default for UniqueShape {
+    fn default() -> Self {
+        Self {
+            // SAFETY: `Inner` contains only `GcRefCell`/`JsPrototype`/non-GC fields with no custom `Finalize`.
+            inner: unsafe { Gc::new_non_resurrecting(Inner::default()) },
+        }
+    }
 }
 
 #[cfg(all(
@@ -67,12 +80,15 @@ impl UniqueShape {
     /// Create a new [`UniqueShape`].
     pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
         Self {
-            inner: Gc::new(Inner {
-                property_table: RefCell::new(property_table),
-                prototype: GcRefCell::new(prototype),
-                layout_version: Cell::new(0),
-                watchers: RefCell::default(),
-            }),
+            // SAFETY: `Inner` contains only `GcRefCell`/`JsPrototype`/non-GC fields with no custom `Finalize`.
+            inner: unsafe {
+                Gc::new_non_resurrecting(Inner {
+                    property_table: RefCell::new(property_table),
+                    prototype: GcRefCell::new(prototype),
+                    layout_version: Cell::new(0),
+                    watchers: RefCell::default(),
+                })
+            },
         }
     }
 

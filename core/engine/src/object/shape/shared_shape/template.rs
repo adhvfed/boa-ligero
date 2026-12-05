@@ -15,6 +15,8 @@ use super::{SharedShape, TransitionKey};
 /// Represent a template of an objects properties and prototype.
 /// This is used to construct as many objects  as needed from a predefined [`SharedShape`].
 #[derive(Debug, Clone, Trace, Finalize)]
+// SAFETY: `ObjectTemplate` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 pub(crate) struct ObjectTemplate {
     shape: SharedShape,
 }

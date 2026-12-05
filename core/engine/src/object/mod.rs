@@ -212,6 +212,8 @@ impl<T: Default> Default for Object<T> {
 /// one brand, as the specification's `[[PrivateMethods]]` implies, instead of copies of the
 /// methods. A brand has an undefined value.
 #[derive(Debug, Trace, Finalize)]
+// SAFETY: `PrivateSlot` does not implement `Drop`.
+#[boa_gc(unsafe_no_drop)]
 pub(crate) struct PrivateSlot {
     /// The key of the field, or the brand.
     #[unsafe_ignore_trace]
@@ -222,6 +224,80 @@ pub(crate) struct PrivateSlot {
 }
 
 impl<T: ?Sized> Object<T> {
+    /// Drops all non-GC-object resources owned by this object during GC sweep
+    /// (`!boa_gc::finalizer_safe()`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
+    /// must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn drop_in_sweep(&mut self) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_private_elements(elements: &mut ThinVec<PrivateSlot>) {
+            // SAFETY: Caller guarantees `elements` will not be dropped again.
+            unsafe { std::ptr::drop_in_place(elements) };
+        }
+
+        // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            self.properties.indexed_properties.drop_in_sweep();
+            self.properties.storage.drop_in_sweep();
+        }
+        if self.private_elements.capacity() != 0 {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { drop_private_elements(&mut self.private_elements) };
+        }
+        // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
+        // this compiles away completely.
+        unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+    }
+
+    /// Finalizes GC references and drops non-GC resources owned by this object in a single pass
+    /// during fused non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
+    /// must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self)
+    where
+        T: Trace,
+    {
+        #[cold]
+        #[inline(never)]
+        unsafe fn finalize_and_drop_private_elements(elements: &mut ThinVec<PrivateSlot>) {
+            for slot in elements.iter() {
+                Trace::run_finalizer(slot);
+            }
+            // SAFETY: Caller guarantees `elements` will not be dropped again.
+            unsafe { std::ptr::drop_in_place(elements) };
+        }
+
+        // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
+        Trace::run_finalizer(&self.properties.shape);
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            self.properties
+                .indexed_properties
+                .finalize_and_drop_in_sweep();
+            self.properties.storage.finalize_and_drop_in_sweep();
+        }
+        if self.private_elements.capacity() != 0 {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { finalize_and_drop_private_elements(&mut self.private_elements) };
+        }
+        Trace::run_finalizer(&self.data);
+        // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
+        // both finalization and drop compile away completely.
+        unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+    }
+
     /// Returns the shape of the object.
     #[must_use]
     pub const fn shape(&self) -> &Shape {

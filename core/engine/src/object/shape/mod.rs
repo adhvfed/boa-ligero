@@ -69,6 +69,11 @@ impl Finalize for Inner {}
 // SAFETY: Traces and finalizes the active shape variant.
 unsafe impl Trace for Inner {
     #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
+    #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
         match self {
             Self::Unique(shape) => unsafe { Trace::trace(shape, tracer) },
@@ -104,6 +109,11 @@ impl Finalize for Shape {}
 
 // SAFETY: Forwards trace and finalization to `inner`.
 unsafe impl Trace for Shape {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
     #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
         unsafe { Trace::trace(&self.inner, tracer) };
