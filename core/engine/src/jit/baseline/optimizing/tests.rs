@@ -2184,7 +2184,7 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
     );
     assert!(pow_stats.entries >= 30, "{pow_stats:?}");
 
-    const RANDOM_SOURCE: &str = r#"
+    let random_source = r#"
         function sample() {
             return Math.random();
         }
@@ -2215,7 +2215,7 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
         loop_backedges: 1,
     });
     let result = optimized
-        .eval(Source::from_bytes(RANDOM_SOURCE))
+        .eval(Source::from_bytes(random_source))
         .expect("random program");
     assert_eq!(
         result
@@ -2368,4 +2368,338 @@ fn string_prototype_loads_and_char_intrinsics_handle_utf16_oob_and_mutations() {
     );
     assert!(stats.entries >= 60, "{stats:?}");
     assert!(stats.inlined >= 300, "{stats:?}");
+}
+
+#[test]
+fn optimized_callers_enter_loop_kernels_directly_with_aliasing_and_hoisted_inputs() {
+    const SOURCE: &str = r#"
+        let globalScale = 3;
+
+        function mulAccum(src, i, x, dst, j, c, n) {
+            // Sized large enough to stay a direct native call rather than inlining,
+            // mirroring crypto's am3 pattern with a dense inner loop.
+            const xl = x & 0x3fff;
+            const xh = x >> 14;
+            let guard0 = xl + xh;
+            let guard1 = guard0 - xh;
+            if (guard1 !== xl) return -1;
+            while (--n >= 0) {
+                let l = src[i] & 0x3fff;
+                let h = src[i++] >> 14;
+                let m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + dst[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                dst[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+
+        function scaleWithHoisted(arr, count) {
+            let sum = 0;
+            let k = 0;
+            const len = arr.length;
+            while (k < count && k < len) {
+                sum += arr[k] * globalScale;
+                k++;
+            }
+            return sum;
+        }
+
+        function driver(a, b, rounds) {
+            let carrySum = 0;
+            for (let r = 0; r < rounds; ++r) {
+                carrySum += mulAccum(a, 0, (r & 0x7fff) + 17, b, 0, 0, 16);
+                // Aliased source and destination share the same dense array.
+                carrySum += mulAccum(b, 0, 5, b, 0, 1, 8);
+            }
+            let hoisted = 0;
+            for (let r = 0; r < rounds; ++r) {
+                hoisted += scaleWithHoisted(b, 16);
+            }
+            return carrySum + ':' + hoisted + ':' + b[0] + ',' + b[7] + ',' + b[15];
+        }
+
+        const src = new Array(16);
+        const dst = new Array(16);
+        for (let i = 0; i < 16; ++i) {
+            src[i] = (i + 1) * 131;
+            dst[i] = i * 7;
+        }
+
+        let warm = '';
+        for (let t = 0; t < 24; ++t) {
+            warm = driver(src, dst, 6);
+        }
+        warm;
+    "#;
+    let stats = differential(SOURCE, "13:15742373994:37470667,96964036,5885673");
+    assert!(stats.entries >= 20, "{stats:?}");
+    assert!(stats.direct >= 100, "{stats:?}");
+    assert!(stats.loop_entries >= 100, "{stats:?}");
+    assert!(stats.loop_iterations >= 1_000, "{stats:?}");
+}
+
+#[test]
+fn optimized_loop_kernel_handles_overflow_storage_transition_oob_and_preemption() {
+    const SOURCE: &str = r#"
+        function sumAndScale(arr, n, factor) {
+            let acc = 0;
+            let i = 0;
+            while (i < n) {
+                acc = acc + arr[i] * factor;
+                i++;
+            }
+            return acc;
+        }
+
+        function runAll(arr, n, factor) {
+            return sumAndScale(arr, n, factor);
+        }
+
+        const ints = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let warm = 0;
+        for (let t = 0; t < 64; ++t) {
+            warm += runAll(ints, 12, 2);
+        }
+
+        // Trigger int32 overflow inside the optimized loop kernel so it widens to f64.
+        const big = [1000000000, 1000000000, 1000000000, 1000000000];
+        let overflowed = 0;
+        for (let t = 0; t < 32; ++t) {
+            overflowed = runAll(big, 4, 3);
+        }
+
+        // Transition storage from DenseI32 -> DenseF64.
+        const floats = [1, 2, 3, 4, 5, 6];
+        floats[2] = 2.5;
+        let floatSum = 0;
+        for (let t = 0; t < 32; ++t) {
+            floatSum = runAll(floats, 6, 2);
+        }
+
+        // Out-of-bounds read produces undefined -> NaN arithmetic, exiting the kernel cleanly.
+        const oob = runAll(ints, 14, 1);
+
+        // Holey array exits the kernel and resumes in boxed execution.
+        const holey = [1, 2, , 4];
+        const holeResult = runAll(holey, 4, 1);
+
+        [warm, overflowed, floatSum, Number.isNaN(oob), Number.isNaN(holeResult)].join('|');
+    "#;
+    let stats = differential(SOURCE, "9984|12000000000|41|true|true");
+    assert!(stats.loop_entries >= 40, "{stats:?}");
+    assert!(stats.loop_iterations >= 500, "{stats:?}");
+
+    // Deterministic mid-kernel preemption via InterruptHandle from an optimizing caller.
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = Tier::new(8, true).expect("host optimizer");
+    tier.collect = true;
+    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let interrupt = optimized.interrupt_handle();
+    optimized
+        .eval(Source::from_bytes(
+            r#"
+            function spin(limit) {
+                let s = 0;
+                for (let i = 0; i < limit; ++i) {
+                    s += i & 7;
+                }
+                return s;
+            }
+            function callSpin(limit) {
+                return spin(limit);
+            }
+            let warm = 0;
+            for (let t = 0; t < 64; ++t) {
+                warm += callSpin(32);
+            }
+            warm;
+            "#,
+        ))
+        .expect("warm spin");
+    let before = optimized.jit_stats().expect("stats").optimizing;
+    assert!(before.loop_entries >= 10, "{before:?}");
+
+    // Leave a small positive countdown so the optimizing caller enters the loop kernel
+    // and hits Failure::Preempt mid-loop, then unwinds cleanly with an interrupt error.
+    interrupt.interrupt();
+    optimized.preemption_countdown = 16;
+    let err = optimized
+        .eval(Source::from_bytes("callSpin(100000)"))
+        .expect_err("preempted spin must fail");
+    assert!(err.to_string().contains("Interrupt"), "{err}");
+    let after = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        after.loop_entries > before.loop_entries,
+        "{before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn indexed_writes_handle_append_reverse_fill_and_descriptor_guards() {
+    const SOURCE: &str = r#"
+        function fillForward(arr, n) {
+            for (let i = 0; i < n; ++i) {
+                arr[i] = i * 3 + 1;
+            }
+            return arr.length;
+        }
+
+        function fillReverse(arr, n) {
+            let i = n;
+            while (--i >= 0) {
+                arr[i] = i + 10;
+            }
+            return arr[0] + arr[n - 1] + arr.length;
+        }
+
+        function writeAt(arr, idx, val) {
+            arr[idx] = val;
+            return arr[idx];
+        }
+
+        function strictWriteAt(arr, idx, val) {
+            'use strict';
+            arr[idx] = val;
+            return arr[idx];
+        }
+
+        function readAt(arr, idx) {
+            return arr[idx];
+        }
+
+        // Warm forward append, reverse hole-creating fill, and primitive/object indexed reads.
+        let forwardLen = 0;
+        let reverseSum = 0;
+        let readSum = 0;
+        const objs = [{ v: 1 }, { v: 2 }, { v: 3 }];
+        const floats = [1.5, 2.5, 3.5];
+        for (let t = 0; t < 48; ++t) {
+            const a = [];
+            forwardLen = fillForward(a, 12);
+            readSum += readAt(a, 5);
+            readSum += readAt(floats, 1);
+            readSum += readAt(objs, 2).v;
+            const b = [];
+            reverseSum = fillReverse(b, 10);
+        }
+
+        // Non-writable length must reject growing writes (throwing in strict mode).
+        const fixedLen = [1, 2];
+        Object.defineProperty(fixedLen, 'length', { writable: false });
+        let strictLenErr = false;
+        try {
+            strictWriteAt(fixedLen, 2, 99);
+        } catch (e) {
+            strictLenErr = e instanceof TypeError;
+        }
+        writeAt(fixedLen, 2, 99);
+        const fixedLenAfter = fixedLen.length + ':' + (2 in fixedLen);
+
+        // Non-extensible array must not grow.
+        const sealed = [10, 20];
+        Object.preventExtensions(sealed);
+        writeAt(sealed, 2, 30);
+        const sealedAfter = sealed.length + ':' + (2 in sealed);
+
+        // Inherited setter on Array.prototype must run when filling a hole.
+        let setterCalls = 0;
+        let setterVal = 0;
+        Object.defineProperty(Array.prototype, 3, {
+            configurable: true,
+            set(v) {
+                setterCalls += 1;
+                setterVal = v;
+            },
+        });
+        const protoArr = [];
+        writeAt(protoArr, 3, 777);
+        delete Array.prototype[3];
+
+        [
+            forwardLen,
+            reverseSum,
+            readSum,
+            strictLenErr,
+            fixedLenAfter,
+            sealedAfter,
+            setterCalls,
+            setterVal,
+            3 in protoArr,
+        ].join('|');
+    "#;
+    let stats = differential(SOURCE, "12|39|1032|true|2:false|2:false|1|777|false");
+    assert!(stats.entries >= 60, "{stats:?}");
+}
+
+#[test]
+fn wide_register_functions_and_looping_call_chains_reclaim_roots_cleanly() {
+    const SOURCE: &str = r#"
+        // Uses >32 local registers to verify MAX_REGISTERS = 64 eligibility and deopt state.
+        function wideLocals(x, triggerDeopt) {
+            let a0 = x + 1, a1 = x + 2, a2 = x + 3, a3 = x + 4;
+            let a4 = x + 5, a5 = x + 6, a6 = x + 7, a7 = x + 8;
+            let b0 = a0 + a1, b1 = a2 + a3, b2 = a4 + a5, b3 = a6 + a7;
+            let b4 = b0 + 1, b5 = b1 + 2, b6 = b2 + 3, b7 = b3 + 4;
+            let c0 = b4 + b5, c1 = b6 + b7, c2 = a0 + b0, c3 = a1 + b1;
+            let c4 = a2 + b2, c5 = a3 + b3, c6 = a4 + b4, c7 = a5 + b5;
+            let d0 = a6 + b6, d1 = a7 + b7, d2 = c0 + c1, d3 = c2 + c3;
+            let d4 = c4 + c5, d5 = c6 + c7, d6 = d0 + d1, d7 = d2 + d3;
+            let sum = 0;
+            for (let i = 0; i < 8; ++i) {
+                sum += (a0 + a7 + b0 + b7 + c0 + c7 + d0 + d7) & 0xff;
+            }
+            if (triggerDeopt) {
+                // Force an unoptimized path after the loop while all locals are still live.
+                sum += Number('' + x);
+            }
+            return sum + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+                + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+                + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+                + d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
+        }
+
+        // Chained looping native calls that borrow/root >256 objects per outer call,
+        // exercising call-boundary root reclamation without overflowing MAX_ROOTS.
+        function leafLoop(box, count) {
+            let acc = 0;
+            for (let i = 0; i < count; ++i) {
+                acc += box.nested.value + box.items[i & 3].tag;
+            }
+            return acc;
+        }
+
+        function outerLoop(box, outerCount) {
+            let total = 0;
+            for (let j = 0; j < outerCount; ++j) {
+                total += leafLoop(box, 6);
+            }
+            return total;
+        }
+
+        let wideWarm = 0;
+        for (let t = 0; t < 48; ++t) {
+            wideWarm += wideLocals(t, false);
+        }
+        const wideDeopt = wideLocals(11, true);
+
+        const box = {
+            nested: { value: 5 },
+            items: [{ tag: 1 }, { tag: 2 }, { tag: 3 }, { tag: 4 }],
+        };
+        let chainSum = 0;
+        for (let t = 0; t < 24; ++t) {
+            // 120 inner calls * multiple borrowed objects > MAX_ROOTS (256).
+            chainSum += outerLoop(box, 120);
+        }
+
+        [wideWarm, wideDeopt, chainSum].join('|');
+    "#;
+    let stats = differential(SOURCE, "188960|3342|123840");
+    assert!(stats.entries >= 60, "{stats:?}");
+    assert!(stats.direct >= 100, "{stats:?}");
 }

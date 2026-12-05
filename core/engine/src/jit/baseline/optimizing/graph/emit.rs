@@ -280,6 +280,7 @@ struct Signatures {
     array_pop: SigRef,
     string_char_code_at: SigRef,
     string_char_at: SigRef,
+    enter_loop: SigRef,
 }
 
 impl Signatures {
@@ -304,7 +305,7 @@ impl Signatures {
             captured: signature(&[WORD; 3], Some(WORD)),
             type_of: signature(&[WORD; 3], Some(WORD)),
             instance_of: signature(&[WORD; 3], Some(types::I8)),
-            read_indexed: signature(&[WORD, WORD, types::I32], Some(WORD)),
+            read_indexed: signature(&[WORD, WORD, types::I32, WORD], Some(types::I8)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
@@ -319,6 +320,7 @@ impl Signatures {
             array_pop: signature(&[WORD; 4], Some(types::I8)),
             string_char_code_at: signature(&[WORD; 3], Some(WORD)),
             string_char_at: signature(&[WORD; 4], Some(WORD)),
+            enter_loop: signature(&[WORD; 8], Some(types::I32)),
         }
     }
 }
@@ -416,8 +418,11 @@ struct Frame<'a> {
     depth: Value,
     returns: Block,
     blocks: FxHashMap<u32, Block>,
+    misses: FxHashMap<u32, Block>,
     methods: FxHashMap<u32, MethodDispatch<'a>>,
     spill: StackSlot,
+    loop_regs: Option<StackSlot>,
+    loop_iters_slot: Option<StackSlot>,
 }
 
 #[derive(Clone, Copy)]
@@ -437,7 +442,7 @@ impl Frame<'_> {
             self.registers
                 .iter()
                 .enumerate()
-                .map(|(index, slot)| (live & (1 << index) != 0).then(|| slot.get(builder))),
+                .map(|(index, slot)| (live & (1_u64 << index) != 0).then(|| slot.get(builder))),
         );
         state.extend(
             self.operands[..operands]
@@ -473,7 +478,7 @@ struct Snapshot {
     pc: u32,
     operands: usize,
     loop_iterations: Option<Value>,
-    live_registers: u32,
+    live_registers: u64,
     state: Vec<Option<Pair>>,
     spill: StackSlot,
 }
@@ -619,9 +624,30 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|op| (op.pc, self.builder.create_block()))
             .collect();
+        let misses: FxHashMap<_, _> = function
+            .plan
+            .operations
+            .iter()
+            .map(|op| {
+                let miss = self.builder.create_block();
+                self.builder.set_cold_block(miss);
+                (op.pc, miss)
+            })
+            .collect();
+        let loop_sites: FxHashMap<_, _> = function
+            .plan
+            .loops
+            .iter()
+            .filter(|site| site.all_pcs_in(&blocks))
+            .map(|site| (site.header, site))
+            .collect();
         let spill = self.stack(
             (code.register_count as usize + function.plan.stack + 1) * size_of::<NativeValue>(),
         );
+        let loop_regs = (!loop_sites.is_empty())
+            .then(|| self.stack(code.register_count as usize * size_of::<NativeValue>()));
+        let loop_iters_slot = (!loop_sites.is_empty() && loop_iterations.is_some())
+            .then(|| self.stack(size_of::<u64>()));
         let methods = selected
             .calls
             .values()
@@ -652,8 +678,11 @@ impl Emitter<'_, '_> {
             depth,
             returns,
             blocks,
+            misses,
             methods,
             spill,
+            loop_regs,
+            loop_iters_slot,
         };
         let backward_targets: FxHashSet<u32> = function
             .plan
@@ -666,8 +695,133 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
             let check_preemption = (callers.is_empty() && operation.pc == 0)
                 || backward_targets.contains(&operation.pc);
-            self.operation(&frame, operation, callers, check_preemption);
+            let loop_site = loop_sites.get(&operation.pc).copied();
+            self.operation(&frame, operation, callers, check_preemption, loop_site);
         }
+        for operation in &function.plan.operations {
+            self.emit_miss(&frame, operation, callers);
+        }
+    }
+
+    fn emit_loop_site(&mut self, frame: &Frame<'_>, site: &runtime::loops::Site) {
+        let interpret = self.builder.create_block();
+        let attempt = self.builder.create_block();
+        let counter = self.word(site.countdown_ptr() as usize);
+        let remaining = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), counter, 0);
+        let remaining = self.builder.ins().iadd_imm(remaining, -1);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), remaining, counter, 0);
+        self.builder
+            .ins()
+            .brif(remaining, interpret, &[], attempt, &[]);
+
+        self.builder.switch_to_block(attempt);
+        let regs_slot = frame
+            .loop_regs
+            .expect("loop_regs allocated whenever loop_sites is non-empty");
+        let regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
+        let spill_mask = site.spill_registers();
+        for (index, slot) in frame.registers.iter().enumerate() {
+            if spill_mask & (1_u64 << index) != 0 {
+                slot.get(self.builder).store(self.builder, regs_ptr, index);
+            }
+        }
+        let iters_ptr = if let Some(loop_iterations) = frame.loop_iterations {
+            let iters_slot = frame
+                .loop_iters_slot
+                .expect("loop_iters_slot allocated when loop_iterations exists");
+            let ptr = self.builder.ins().stack_addr(WORD, iters_slot, 0);
+            let current = self.builder.use_var(loop_iterations);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), current, ptr, 0);
+            ptr
+        } else {
+            self.word(0)
+        };
+        let site_ptr = self.word(std::ptr::from_ref(site) as usize);
+        let function_ptr = self.word(std::ptr::from_ref(frame.function.as_ref()) as usize);
+        let receiver = frame.inputs[0];
+        let callee = frame.inputs[1];
+        let resume = self.helper(
+            self.signatures.enter_loop,
+            runtime::loops::enter_optimized_loop as *const () as usize,
+            &[
+                self.activation,
+                site_ptr,
+                function_ptr,
+                regs_ptr,
+                receiver.bits,
+                receiver.owner,
+                callee.owner,
+                iters_ptr,
+            ],
+        );
+        let reloaded = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(resume, reloaded, &[], interpret, &[]);
+
+        self.builder.switch_to_block(reloaded);
+        if let Some(loop_iterations) = frame.loop_iterations {
+            let updated = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), iters_ptr, 0);
+            self.builder.def_var(loop_iterations, updated);
+        }
+        let written_mask = site.written_registers();
+        let op_count = site.operation_pcs().count();
+        let exit_count = site.exit_pcs().count();
+        let mut dispatch = Switch::new();
+        for (index, pc) in site.operation_pcs().enumerate().skip(1) {
+            dispatch.set_entry((index + 1) as u128, frame.blocks[&pc]);
+        }
+        for (index, pc) in site.exit_pcs().enumerate() {
+            dispatch.set_entry((op_count + index + 1) as u128, frame.blocks[&pc]);
+        }
+        let preempt_base = op_count + exit_count + 1;
+        for (index, pc) in site.operation_pcs().chain(site.exit_pcs()).enumerate() {
+            dispatch.set_entry((preempt_base + index) as u128, frame.misses[&pc]);
+        }
+        if let Some(first_exit) = site.exit_pcs().next()
+            && let Some(normal_mask) = site.normal_exit_written_registers()
+        {
+            let fast_exit = self.builder.create_block();
+            let slow_dispatch = self.builder.create_block();
+            self.builder.set_cold_block(slow_dispatch);
+            let normal_exit =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, resume, (op_count + 1) as i64);
+            self.builder
+                .ins()
+                .brif(normal_exit, fast_exit, &[], slow_dispatch, &[]);
+
+            self.builder.switch_to_block(fast_exit);
+            for (index, slot) in frame.registers.iter().enumerate() {
+                if normal_mask & (1_u64 << index) != 0 {
+                    let value = Pair::load(self.builder, regs_ptr, index);
+                    slot.set(self.builder, value);
+                }
+            }
+            self.builder.ins().jump(frame.blocks[&first_exit], &[]);
+
+            self.builder.switch_to_block(slow_dispatch);
+        }
+        for (index, slot) in frame.registers.iter().enumerate() {
+            if written_mask & (1_u64 << index) != 0 {
+                let value = Pair::load(self.builder, regs_ptr, index);
+                slot.set(self.builder, value);
+            }
+        }
+        dispatch.emit(self.builder, resume, interpret);
+
+        self.builder.switch_to_block(interpret);
     }
 
     fn operation(
@@ -676,14 +830,17 @@ impl Emitter<'_, '_> {
         op: &Operation,
         callers: &[&Snapshot],
         check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
     ) {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
-        let miss = self.builder.create_block();
-        self.builder.set_cold_block(miss);
+        let miss = frame.misses[&op.pc];
         if check_preemption {
             self.emit_preemption_check(miss);
+        }
+        if let Some(site) = loop_site {
+            self.emit_loop_site(frame, site);
         }
         let reg =
             |operand: crate::vm::opcode::RegisterOperand| frame.registers[usize::from(operand)];
@@ -747,13 +904,15 @@ impl Emitter<'_, '_> {
                 let object = reg(object).get(self.builder);
                 let index = reg(index).get(self.builder);
                 let index = self.integer(index, miss);
-                let owner = self.helper(
+                let slot = self.stack(size_of::<NativeValue>());
+                let out = self.builder.ins().stack_addr(WORD, slot, 0);
+                let ok = self.helper(
                     self.signatures.read_indexed,
                     read_indexed as *const () as usize,
-                    &[self.activation, object.owner, index],
+                    &[self.activation, object.owner, index, out],
                 );
-                self.require_nonzero(owner, miss);
-                let value = self.root_value(owner);
+                self.require_nonzero(ok, miss);
+                let value = Pair::load(self.builder, out, 0);
                 reg(dst).set(self.builder, value);
             }
             S::StoreIndexed(object, index, src) => {
@@ -962,7 +1121,11 @@ impl Emitter<'_, '_> {
         if let Some(next) = next {
             self.builder.ins().jump(next, &[]);
         }
+    }
 
+    fn emit_miss(&mut self, frame: &Frame<'_>, op: &Operation, callers: &[&Snapshot]) {
+        use Step as S;
+        let miss = frame.misses[&op.pc];
         self.builder.seal_block(miss);
         self.builder.switch_to_block(miss);
         if self.builder.is_unreachable() {
@@ -1094,12 +1257,12 @@ impl Emitter<'_, '_> {
                 .store(MemFlags::trusted(), value, record, offset as i32);
         }
         let live = self.builder.ins().iconst(
-            types::I32,
-            i64::from(if include_registers {
-                snapshot.live_registers
+            WORD,
+            if include_registers {
+                snapshot.live_registers as i64
             } else {
                 0
-            }),
+            },
         );
         self.builder.ins().store(
             MemFlags::trusted(),
@@ -1533,8 +1696,12 @@ impl Emitter<'_, '_> {
                         .ins()
                         .load(WORD, MemFlags::trusted(), entry_slot, 0);
                 self.require_nonzero(callee_entry, miss);
-                let reclaim_roots =
-                    self.self_recursive || target.recursive.get() || !target.is_active();
+                let reclaim_roots = self.self_recursive
+                    || self.reclaims_roots
+                    || target.recursive.get()
+                    || !target.is_active()
+                    || saved.loop_iterations.is_some()
+                    || function.plan.has_loop_count;
                 self.emit_native_call(
                     Some(callee_entry),
                     *callee_materializes,
@@ -2570,7 +2737,7 @@ impl Emitter<'_, '_> {
             .registers
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| (live & (1 << index) != 0).then_some(slot));
+            .filter_map(|(index, slot)| (live & (1_u64 << index) != 0).then_some(slot));
         let operands = frame.operands[..depth].iter();
         for slot in registers
             .chain(operands)

@@ -6,9 +6,15 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use crate::Context;
 
 use super::{
-    Array, Binary, Input, Kind, LoopOperation, MAX_ARRAYS, MAX_INPUTS, MAX_REGISTERS, Site, Source,
-    Step, Target, bit,
+    Array, Binary, Input, Kind, LoopOperation, MAX_ARRAYS, MAX_INPUTS, MAX_REGISTERS,
+    OptimizedLoopEnv, Site, Source, Step, Target, bit,
 };
+
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    Baseline(&'a Context),
+    Optimized(&'a OptimizedLoopEnv<'a>),
+}
 
 /// A register that the kernel holds in place of the VM frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +48,14 @@ pub(super) struct Layout {
 
 impl Layout {
     pub(super) fn new(site: &Site, context: &Context) -> Option<Self> {
+        Self::build(site, Reader::Baseline(context))
+    }
+
+    pub(super) fn new_optimized(site: &Site, env: &OptimizedLoopEnv<'_>) -> Option<Self> {
+        Self::build(site, Reader::Optimized(env))
+    }
+
+    fn build(site: &Site, reader: Reader<'_>) -> Option<Self> {
         let mut registers = ArrayVec::<u8, MAX_INPUTS>::new();
         loop {
             let mut layout = Self {
@@ -50,7 +64,7 @@ impl Layout {
                 states: vec![None; site.operations.len()],
                 values: ArrayVec::new(),
             };
-            match layout.infer(site, context, &registers) {
+            match layout.infer(site, reader, &registers) {
                 Ok(()) => return Some(layout),
                 Err(Rejection::Unsupported) => return None,
                 // Keep the registers in order, so that every attempt gives
@@ -60,10 +74,15 @@ impl Layout {
         }
     }
 
-    fn infer(&mut self, site: &Site, context: &Context, registers: &[u8]) -> Result<(), Rejection> {
+    fn infer(
+        &mut self,
+        site: &Site,
+        reader: Reader<'_>,
+        registers: &[u8],
+    ) -> Result<(), Rejection> {
         let mut entry = [None; MAX_REGISTERS];
         for &register in registers {
-            let kind = self.input(context, Source::Register(register))?;
+            let kind = self.input(reader, Source::Register(register))?;
             entry[usize::from(register)] = Some(Held {
                 kind,
                 partial: false,
@@ -75,7 +94,7 @@ impl Layout {
         while let Some(index) = pending.pop() {
             let op = &site.operations[index];
             let mut state = self.states[index].expect("reached bytecode");
-            self.transfer(context, op, &mut state)?;
+            self.transfer(reader, op, &mut state)?;
             for target in std::iter::once(op.next).chain(op.branch) {
                 if let Target::Inside(target) = target
                     && self.merge(site, target, &state)?
@@ -132,7 +151,7 @@ impl Layout {
 
     fn transfer(
         &mut self,
-        context: &Context,
+        reader: Reader<'_>,
         op: &LoopOperation,
         state: &mut State,
     ) -> Result<(), Rejection> {
@@ -141,10 +160,10 @@ impl Layout {
             let Kind::Object(object) = read(state, object)? else {
                 return Err(Rejection::Unsupported);
             };
-            self.input(context, Source::Named(object, ic, length))?;
+            self.input(reader, Source::Named(object, ic, length))?;
         }
         if let Step::Hoisted(_, source) = op.step {
-            self.input(context, source)?;
+            self.input(reader, source)?;
         }
         if let Step::Load(_, object, ..) | Step::Store(object, ..) = op.step {
             let Kind::Object(object) = read(state, object)? else {
@@ -284,13 +303,15 @@ impl Layout {
         self.inputs[input].kind
     }
 
-    fn input(&mut self, context: &Context, source: Source) -> Result<Kind, Rejection> {
+    fn input(&mut self, reader: Reader<'_>, source: Source) -> Result<Kind, Rejection> {
         if let Some(input) = self.inputs.iter().find(|input| input.source == source) {
             return Ok(input.kind);
         }
-        let value = source
-            .read(context, &self.values)
-            .ok_or(Rejection::Unsupported)?;
+        let value = match reader {
+            Reader::Baseline(context) => source.read(context, &self.values),
+            Reader::Optimized(env) => source.read_optimized_value(env, &self.values),
+        }
+        .ok_or(Rejection::Unsupported)?;
         let kind = if value.is_object() {
             Kind::Object(self.inputs.len() as u8)
         } else {
