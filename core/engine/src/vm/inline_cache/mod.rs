@@ -348,6 +348,15 @@ pub(crate) struct InlineCache {
     /// Whether `chain` has ever held an entry. Reads check it before they look at `chain`.
     #[unsafe_ignore_trace]
     has_chain: Cell<bool>,
+
+    /// Whether `native_own` has ever been populated by the JIT.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) has_native_own: Cell<bool>,
 }
 
 impl fmt::Display for InlineCache {
@@ -383,6 +392,12 @@ impl InlineCache {
             megamorphic: Cell::new(false),
             megamorphic_next: Cell::new(0),
             has_chain: Cell::new(false),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            has_native_own: Cell::new(false),
         }
     }
 
@@ -446,19 +461,8 @@ impl InlineCache {
             target_pointer_width = "64",
             not(feature = "jsvalue-enum")
         ))]
-        {
-            let native = self
-                .native_own
-                .borrow()
-                .as_ref()
-                .and_then(boa_gc::WeakGc::upgrade);
-            if let Some(native) = native {
-                if self.megamorphic.get() {
-                    native.clear();
-                } else {
-                    native.observe(shape, slot);
-                }
-            }
+        if self.has_native_own.get() {
+            self.update_native_own(shape, slot);
         }
     }
 

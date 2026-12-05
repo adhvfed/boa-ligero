@@ -582,9 +582,7 @@ impl Context {
         &self,
         f: impl FnOnce(&crate::jit::JitBackend) -> R,
     ) -> Option<R> {
-        if self.jit_config.is_none() {
-            return None;
-        }
+        self.jit_config.as_ref()?;
         let state = self.realm().jit_state().borrow();
         match &*state {
             crate::realm::RealmJitState::Active(backend) => Some(f(backend)),
@@ -597,9 +595,7 @@ impl Context {
         &mut self,
         f: impl FnOnce(&mut crate::jit::JitBackend) -> R,
     ) -> Option<R> {
-        if self.jit_config.is_none() {
-            return None;
-        }
+        self.jit_config.as_ref()?;
         let realm = self.realm().clone();
         let mut backend = self.checkout_realm_jit_backend(&realm)?;
         let stats_before = backend.stats();
