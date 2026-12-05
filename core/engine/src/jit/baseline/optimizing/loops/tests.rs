@@ -493,3 +493,437 @@ fn int32_kernels_keep_negative_zero_and_overflow() {
     );
     assert!(stats.loop_entries > 0, "{stats:?}");
 }
+
+fn differential_opt(source: &str, expected: &str) -> OptimizingStats {
+    differential_opt_with(source, expected, |_| {})
+}
+
+fn differential_opt_with(
+    source: &str,
+    expected: &str,
+    setup: impl Fn(&mut Context),
+) -> OptimizingStats {
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(4, true).expect("host optimizer");
+    tier.loops.threshold = 2;
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 2,
+        loop_backedges: 1,
+    });
+    let results = [&mut interpreter, &mut optimized].map(|context| {
+        setup(context);
+        context
+            .eval(Source::from_bytes(source))
+            .expect("program")
+            .as_string()
+            .expect("string result")
+            .to_std_string_escaped()
+    });
+    assert_eq!(results[0], expected);
+    assert_eq!(results[1], expected);
+    optimized.jit_stats().expect("JIT counters").optimizing
+}
+
+#[test]
+fn fast_entry_inlined_loop_call_and_aliased_views() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            var DM = 268435455;
+            function Limb(arr) {
+                this.d = arr;
+                this.t = arr.length;
+            }
+            Limb.prototype.am = function(i, x, w, j, c, n) {
+                var xl = x & 0x3fff, xh = x >> 14;
+                while (--n >= 0) {
+                    var l = this.d[i] & 0x3fff;
+                    var h = this.d[i++] >> 14;
+                    var m = xh * l + h * xl;
+                    l = xl * l + ((m & 0x3fff) << 14) + w.d[j] + c;
+                    c = (l >> 28) + (m >> 14) + xh * h;
+                    w.d[j++] = l & DM;
+                }
+                return c;
+            };
+            function mulKernel(x, y, r) {
+                var i = 0;
+                while (i < y.t) {
+                    r.d[i + x.t] = x.am(0, y.d[i], r, i, 0, x.t);
+                    ++i;
+                }
+                return r.d[r.d.length - 1];
+            }
+            function doubleCallAndAlias(x, r) {
+                var carry = 0;
+                for (var i = 0; i < x.t; ++i) {
+                    var c = x.am(0, x.d[i], r, i, 0, x.t);
+                    carry += r.am(i, 3, r, i, c, x.t - i);
+                }
+                return carry;
+            }
+            function makeLimb(n, seed) {
+                var a = [];
+                for (var i = 0; i < n; ++i) a[i] = ((i * 131 + seed) & 0x7fff) | 0;
+                return new Limb(a);
+            }
+            var x = makeLimb(12, 17);
+            var y = makeLimb(12, 29);
+            var out = [];
+            for (var round = 0; round < 12; ++round) {
+                var r = new Limb(ints(24));
+                var last = mulKernel(x, y, r);
+                var c2 = doubleCallAndAlias(x, r);
+                if (round === 11) {
+                    out.push(last, c2, r.d[0], r.d[11], r.d[23]);
+                }
+            }
+            out.join(',');
+            "#,
+        ),
+        "0,13,3128,23548268,0",
+    );
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn fast_dense_append_updates_aliased_views_and_respects_guards() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            function Box(a) { this.d = a; this.t = a.length; }
+            Box.prototype.bump = function(i, v, w, j, n) {
+                var s = 0;
+                while (--n >= 0) {
+                    var next = (this.d[i++] + v) | 0;
+                    w.d[j] = (w.d[j] + next) | 0;
+                    s = (s + w.d[j++]) | 0;
+                }
+                return s;
+            };
+            // Forces >64 dense appends on `r.d` while `r.d` is aliased in both outer & callee views.
+            function growAliased(x, y, r) {
+                var i = 0;
+                while (i < y.t) {
+                    r.d[i + x.t] = x.bump(0, y.d[i], r, i, x.t);
+                    ++i;
+                }
+                return r.d.length + ':' + r.d[r.d.length - 1];
+            }
+            function appendDirect(a, n) {
+                for (var i = 0; i < n; ++i) a[i] = (i * 3) | 0;
+                return a.length;
+            }
+            function appendStrict(a, n) {
+                'use strict';
+                for (var i = 0; i < n; ++i) a[i] = i | 0;
+                return a.length;
+            }
+            function appendReadingLength(a, n) {
+                var sum = 0;
+                for (var i = 0; i < n; ++i) {
+                    sum += a.length;
+                    a[i] = i | 0;
+                }
+                return sum + ':' + a.length;
+            }
+
+            var x = new Box(ints(8));
+            var y = new Box(ints(80));
+            var aliasedOut = '';
+            for (var round = 0; round < 10; ++round) {
+                var r = new Box(ints(8));
+                aliasedOut = growAliased(x, y, r);
+            }
+
+            // Warm up appendDirect & appendStrict
+            for (var round = 0; round < 10; ++round) {
+                appendDirect(ints(4), 60);
+                appendStrict(ints(4), 60);
+            }
+
+            // Non-extensible array: sloppy ignores append, strict throws TypeError
+            var nonExtSloppy = Object.preventExtensions(ints(10));
+            var sloppyLen = appendDirect(nonExtSloppy, 20);
+            var nonExtStrict = Object.preventExtensions(ints(10));
+            var strictNonExtCaught = '';
+            try { appendStrict(nonExtStrict, 20); } catch (e) { strictNonExtCaught = e.name; }
+
+            // Non-writable length: strict throws TypeError
+            var frozenLen = ints(10);
+            Object.defineProperty(frozenLen, 'length', { writable: false });
+            var frozenLenCaught = '';
+            try { appendStrict(frozenLen, 20); } catch (e) { frozenLenCaught = e.name; }
+
+            // Prototype indexed setter at index 25 must fire when appending
+            var protoHits = [];
+            Object.defineProperty(Array.prototype, '25', {
+                set(v) { protoHits.push(v); },
+                configurable: true,
+            });
+            var protoArr = ints(10);
+            var protoLen = appendDirect(protoArr, 30);
+            delete Array.prototype['25'];
+
+            // Reading arr.length inside an appending loop must see live growing length
+            var lenResults = [];
+            for (var round = 0; round < 10; ++round) {
+                lenResults.push(appendReadingLength(ints(4), 20));
+            }
+
+            [
+                aliasedOut,
+                sloppyLen,
+                nonExtSloppy.length,
+                strictNonExtCaught,
+                nonExtStrict.length,
+                frozenLenCaught,
+                frozenLen.length,
+                protoLen,
+                protoHits.join(),
+                lenResults[9],
+            ].join('|');
+            "#,
+        ),
+        "88:-2141529602|10|10|TypeError|10|TypeError|10|30|75|200:20",
+    );
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn mul_neg_zero_observability_preserves_negative_zero() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            function fmt(v) { return Object.is(v, -0) ? '-0' : String(v); }
+            function Callee() {}
+            Callee.prototype.directMul = function(a, b, n) {
+                var r = 1;
+                for (var i = 0; i < n; ++i) r = a[i] * b[i];
+                return r;
+            };
+            Callee.prototype.sumTwoNegZeros = function(a, b, n) {
+                var r = 1;
+                for (var i = 0; i < n; ++i) {
+                    var p1 = a[i] * b[i];
+                    var p2 = a[i] * b[i];
+                    r = p1 + p2;
+                }
+                return r;
+            };
+            Callee.prototype.sumIntAndNegZero = function(a, b, n) {
+                var r = 1;
+                for (var i = 0; i < n; ++i) {
+                    var shift = (a[i] >> 1);
+                    var prod = a[i] * b[i];
+                    r = shift + prod;
+                }
+                return r;
+            };
+            function runCallee(c, a, b, n) {
+                var r1 = 0, r2 = 0, r3 = 0;
+                for (var i = 0; i < 4; ++i) {
+                    r1 = c.directMul(a, b, n);
+                    r2 = c.sumTwoNegZeros(a, b, n);
+                    r3 = c.sumIntAndNegZero(a, b, n);
+                }
+                return [fmt(r1), fmt(r2), fmt(r3)].join(',');
+            }
+            function storeMul(a, b, out, n) {
+                for (var i = 0; i < n; ++i) out[i] = a[i] * b[i];
+                return fmt(out[n - 1]);
+            }
+            function escapeOnDeopt(a, b, guardArr, n) {
+                var last = 1;
+                try {
+                    for (var i = 0; i < n; ++i) {
+                        last = a[i] * b[i];
+                        var g = guardArr[i];
+                        if (g < 0) break;
+                    }
+                } catch (e) {
+                    return 'caught:' + fmt(last);
+                }
+                return 'ok:' + fmt(last);
+            }
+
+            var c = new Callee();
+            var pos = ints(16);
+            var neg = ints(16).map(x => (-x - 1) | 0);
+            var zeros = ints(16).map(() => 0 | 0);
+            var negOnes = ints(16).map(() => -1 | 0);
+
+            // Warm up with non-(-0) inputs so int32 kernels compile first
+            for (var round = 0; round < 10; ++round) {
+                var p1 = ints(16).map(x => (x + 1) | 0);
+                runCallee(c, p1, p1, 16);
+                storeMul(p1, p1, ints(16), 16);
+                escapeOnDeopt(p1, p1, p1, 16);
+            }
+
+            // Now feed inputs that produce -0 = (0 * -1)
+            var rCallee = runCallee(c, zeros, negOnes, 16);
+            var rStore = storeMul(zeros, negOnes, ints(16), 16);
+            // Trigger OOB getter throw mid-loop while `last` holds -0
+            Object.defineProperty(Array.prototype, '5', {
+                get() { throw new Error('boom'); },
+                configurable: true,
+            });
+            var shortGuard = ints(5);
+            var rDeopt = escapeOnDeopt(zeros, negOnes, shortGuard, 16);
+            delete Array.prototype['5'];
+
+            [rCallee, rStore, rDeopt, fmt(pos[0] * neg[0])].join('|');
+            "#,
+        ),
+        "-0,-0,0|-0|caught:-0|-0",
+    );
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn inlined_loop_call_deopts_widening_identity_and_globals() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            var MASK = 0x3fff;
+            function Worker(a) { this.d = a; this.t = a.length; }
+            Worker.prototype.step = function(i, x, out, n) {
+                var acc = 0;
+                while (--n >= 0) {
+                    var v = (this.d[i++] * x) + acc;
+                    acc = v & MASK;
+                    out[n] = v;
+                }
+                return acc;
+            };
+            function altStep(i, x, out, n) {
+                return (x + n) | 0;
+            }
+            function driver(w, xs, out, count) {
+                var total = 0;
+                for (var i = 0; i < count; ++i) {
+                    total += w.step(0, xs[i], out, w.t);
+                }
+                return total;
+            }
+
+            var w = new Worker(ints(12));
+            var xs = ints(12).map(k => (k + 1) | 0);
+            var out = ints(12);
+            for (var round = 0; round < 10; ++round) {
+                driver(w, xs, out, 12);
+            }
+            var baseline = driver(w, xs, out, 12);
+
+            // 1. Mid-callee integer overflow -> must widen & produce exact double sum
+            var bigW = new Worker(ints(12).map(k => (k + 100000) | 0));
+            var bigXs = ints(12).map(() => 50000 | 0);
+            var bigOut = ints(12);
+            var overflowed = driver(bigW, bigXs, bigOut, 4) + ':' + bigOut[0];
+
+            // 2. Global mutation between entries
+            MASK = 0xff;
+            var afterGlobal = driver(w, xs, out, 12);
+            MASK = 0x3fff;
+
+            // 3. Mid-callee OOB getter throw
+            Object.defineProperty(Array.prototype, '6', {
+                get() { throw new Error('callee-oob'); },
+                configurable: true,
+            });
+            var shortW = new Worker(ints(6));
+            shortW.t = 12;
+            var calleeCaught = '';
+            try { driver(shortW, xs, out, 4); } catch (e) { calleeCaught = e.message; }
+
+            // 4. Mid-argument OOB getter throw (`xs[i]` throws before calling `w.step`)
+            var shortXs = ints(6);
+            var argCaught = '';
+            try { driver(w, shortXs, out, 12); } catch (e) { argCaught = e.message; }
+            delete Array.prototype['6'];
+
+            // 5. Callee identity replacement between entries
+            w.step = altStep;
+            var afterSwap = driver(w, xs, out, 12);
+
+            [baseline, overflowed, afterGlobal, calleeCaught, argCaught, afterSwap].join('|');
+            "#,
+        ),
+        "5148|51840:5000557216|1308|callee-oob|callee-oob|222",
+    );
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn inlined_loop_call_preemption_unwinds_cleanly() {
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(4, true).expect("host optimizer");
+    tier.loops.threshold = 2;
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let interrupt = optimized.interrupt_handle();
+    optimized
+        .eval(Source::from_bytes(
+            r#"
+            function Box(a) { this.d = a; }
+            Box.prototype.spin = function(n) {
+                var s = 0;
+                while (--n >= 0) {
+                    s = (s + this.d[n & 7]) | 0;
+                }
+                return s;
+            };
+            function run(box, outer, inner) {
+                var total = 0;
+                for (var i = 0; i < outer; ++i) {
+                    total = (total + box.spin(inner)) | 0;
+                }
+                return total;
+            }
+            var box = new Box([1, 2, 3, 4, 5, 6, 7, 8]);
+            var warm = 0;
+            for (var r = 0; r < 16; ++r) warm += run(box, 12, 16);
+            warm;
+            "#,
+        ))
+        .expect("warm");
+    let before = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        before.loop_compiled > 0 && before.loop_entries > 0,
+        "{before:?}"
+    );
+
+    interrupt.interrupt();
+    optimized.preemption_countdown = 16;
+    let err = optimized
+        .eval(Source::from_bytes("run(box, 1000, 1000)"))
+        .expect_err("preempted inlined callee loop must fail");
+    assert!(err.to_string().contains("Interrupt"), "{err}");
+    let after = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        after.loop_entries > before.loop_entries,
+        "{before:?} -> {after:?}"
+    );
+}

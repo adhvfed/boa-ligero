@@ -87,6 +87,11 @@ impl Value {
     }
 }
 
+struct LoopDeopt {
+    pc: u32,
+    operands: Vec<JsValue>,
+}
+
 /// The native activation holds owned references and borrowed GC objects.
 /// Both backing arrays stay at fixed addresses throughout the call chain.
 struct Activation {
@@ -94,6 +99,7 @@ struct Activation {
     objects: ObjectRoots,
     exit_frames: Vec<Snapshot>,
     call_exit: Option<CallExit>,
+    loop_deopt: Option<LoopDeopt>,
     context: *mut Context,
     tier: *mut Tier,
     boundary: *mut Boundary,
@@ -438,7 +444,6 @@ struct Function {
     realm: Realm,
     realm_raw: usize,
     runnable: Option<ActiveRunnable>,
-    #[unsafe_ignore_trace]
     plan: graph::Plan,
     /// The string constants that the plan loads. Optimized code names them
     /// as owners, so their addresses stay fixed.
@@ -498,13 +503,17 @@ impl Function {
     }
 
     fn global_slot(&self, cache: usize) -> Option<GlobalSlot> {
+        self.global_slot_in(self.code(), cache)
+    }
+
+    fn global_slot_in(&self, code: &CodeBlock, cache: usize) -> Option<GlobalSlot> {
         let object = self.realm.global_object();
         if !object.uses_ordinary_property_reads() {
             return None;
         }
         let object_bits = JsValue::from(object.clone()).jit_bits();
         let object = object.try_borrow().ok()?;
-        let key = self.code().ic[cache].name.clone().into();
+        let key = code.ic[cache].name.clone().into();
         let slot = object.shape().lookup(&key)?;
         if slot.attributes.is_accessor_descriptor() {
             return None;
@@ -779,6 +788,50 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
         }
     }
     activation.exit_frames.push(snapshot);
+}
+
+extern "C" fn capture_loop_deopt_frame(activation: *mut Activation, frame: *const SavedFrame) {
+    // SAFETY: the loop kernel's deopt helper stored the exact outer `pc` and
+    // operand stack values in `activation.loop_deopt`, and `emit_loop_site`
+    // spilled every live outer register into `frame`.
+    unsafe {
+        let activation = &mut *activation;
+        let deopt = activation
+            .loop_deopt
+            .take()
+            .expect("loop deopt metadata set before DEOPT_RESUME_CODE");
+        let frame = &*frame;
+        let function = &*frame.function;
+        let live = function.plan.live_registers(deopt.pc);
+        let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 2)
+            .iter()
+            .map(|value| value.clone_value())
+            .collect();
+        let register_count = function.code().register_count as usize;
+        let registers = (0..register_count)
+            .map(|index| {
+                if live & (1_u64 << index) == 0 {
+                    JsValue::undefined()
+                } else {
+                    (*frame.state.add(index)).assume_init().clone_value()
+                }
+            })
+            .collect();
+        let loop_iterations = if function.plan.has_loop_count {
+            frame.loop_iterations.assume_init()
+        } else {
+            0
+        };
+        activation.exit_frames.push(Snapshot {
+            inputs,
+            registers,
+            operands: deopt.operands,
+            bindings: binding_references(function, deopt.pc),
+            accumulator: JsValue::undefined(),
+            loop_iterations,
+            pc: deopt.pc,
+        });
+    }
 }
 
 fn binding_references(
@@ -1833,6 +1886,7 @@ unsafe impl Trace for Tier {
         for value in &*this.type_names {
             mark(value);
         }
+        mark(&this.loops);
     });
 }
 
@@ -2916,6 +2970,7 @@ impl PreparedEntry {
             objects: ObjectRoots::new(),
             exit_frames: Vec::new(),
             call_exit: None,
+            loop_deopt: None,
             loop_entries: Cell::new(0),
             loop_iterations: Cell::new(0),
             loop_exits: Cell::new(0),

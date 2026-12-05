@@ -17,6 +17,7 @@ use std::{
 
 use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
+use boa_gc::{Finalize, Gc, Trace};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, JumpTableData, MemFlags, SigRef, Value, condcodes::IntCC, types,
 };
@@ -26,15 +27,21 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     Context, JsObject, JsValue,
-    builtins::function::OrdinaryFunction,
+    builtins::function::{OrdinaryFunction, ThisMode},
     environments::Environment,
     jit::{compile_clock::CompileClock, with_native_backend},
-    object::IndexedProperties,
+    object::{
+        IndexedProperties,
+        shape::{Shape, slot::SlotAttributes},
+    },
+    property::PropertyKey,
+    string::StaticJsStrings,
     vm::{
-        CodeBlock,
+        CodeBlock, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot,
         opcode::{
             GetName, GetNameGlobal, Instruction, RegisterOperand, This, try_read_by_name_or_chain,
         },
+        read_data_through_chain,
     },
 };
 
@@ -43,7 +50,7 @@ use super::{
         Operation,
         primitive::{Binary, Primitive},
     },
-    HOT_LOOP_ITERATIONS, Tier, Value as NativeValue,
+    HOT_LOOP_ITERATIONS, LoopDeopt, Snapshot as OptSnapshot, Tier, Value as NativeValue,
 };
 
 mod analysis;
@@ -59,12 +66,18 @@ const MAX_EXITS: usize = 8;
 const MAX_INPUTS: usize = 32;
 const MAX_ARRAYS: usize = 8;
 const MAX_SITES: usize = 128;
+const MAX_CALL_ARGS: usize = 8;
+const MAX_LOOP_OPERANDS: usize = 12;
+const MAX_CALLEE_OPERATIONS: usize = 128;
 /// Each distinct set of input types needs its own kernel.
 const MAX_KERNELS: usize = 4;
 /// Rejected layouts and replaced kernels also count as attempts.
 const MAX_ATTEMPTS: u8 = 8;
 /// Cranelift instructions generated for all kernels.
-const MAX_WORK: usize = 50_000;
+const MAX_WORK: usize = 100_000;
+/// Sentinel resume code signaling a full optimizing-tier deoptimization with
+/// outer/callee snapshot(s) already populated on `optimizing::Activation`.
+pub(super) const DEOPT_RESUME_CODE: u32 = u32::MAX;
 
 /// Iterations that repay one kernel entry.
 const ENTRY_COST: i32 = 2;
@@ -74,11 +87,32 @@ const MAX_BALANCE: i32 = 64;
 const RETRY_ITERATIONS: u32 = 512;
 
 type Entry = extern "C" fn(*mut Activation) -> u32;
+type FastEntry = extern "C" fn(
+    *mut super::Activation,
+    *mut NativeValue,
+    u64,
+    *const JsValue,
+    *const JsValue,
+    *mut u64,
+) -> u32;
 
 pub(in crate::jit::baseline) struct Loops {
     sites: Vec<Box<[Site]>>,
     pub(super) threshold: u32,
     work: usize,
+}
+
+impl Finalize for Loops {}
+
+// SAFETY: `Loops` traces every `Site` retained in `self.sites`.
+unsafe impl Trace for Loops {
+    boa_gc::custom_trace!(this, mark, {
+        for sites in &this.sites {
+            for site in sites {
+                mark(site);
+            }
+        }
+    });
 }
 
 impl Loops {
@@ -117,7 +151,9 @@ impl Loops {
         let capacity = MAX_SITES.saturating_sub(self.sites.iter().map(|sites| sites.len()).sum());
         let mut sites: Vec<_> = ranges
             .into_iter()
-            .filter_map(|(header, last)| Site::new(operations, &live, header, last, self.threshold))
+            .filter_map(|(header, last)| {
+                Site::new(operations, &live, header, last, self.threshold, false)
+            })
             .collect();
         sites.sort_unstable_by_key(|site| site.header);
         sites.truncate(capacity);
@@ -142,7 +178,7 @@ impl Loops {
         let range_count = ranges.len();
         let mut sites: Vec<_> = ranges
             .into_iter()
-            .filter_map(|(header, last)| Site::new(operations, &live, header, last, 1))
+            .filter_map(|(header, last)| Site::new(operations, &live, header, last, 1, true))
             .collect();
         if sites.len() < range_count {
             // Functions with outer non-kernel loops (e.g. inner carry loops) wait a
@@ -205,7 +241,7 @@ fn bit(register: impl Into<usize>) -> u64 {
 /// that this function does not recognize can read all of them.
 fn effects(instruction: &Instruction) -> (u64, u64) {
     use Instruction as I;
-    if let Some(step) = Step::decode(instruction) {
+    if let Some(step) = Step::decode(instruction, true) {
         return step.effects();
     }
     match *instruction {
@@ -245,12 +281,15 @@ enum Step {
     /// The flag marks a read of `length`.
     Named(u8, u8, u32, bool),
     Hoisted(u8, Source),
+    Push(u8),
+    Pop(Option<u8>),
+    Call(u8),
     Iteration,
     Jump,
 }
 
 impl Step {
-    fn decode(instruction: &Instruction) -> Option<Self> {
+    fn decode(instruction: &Instruction, allow_calls: bool) -> Option<Self> {
         use Instruction as I;
         let reg = |register: RegisterOperand| {
             u8::try_from(u32::from(register))
@@ -283,13 +322,25 @@ impl Step {
                 ic_index,
             } => Some(Self::Hoisted(
                 reg(dst)?,
-                Source::Global(binding_index.into(), ic_index.into()),
+                Source::Global {
+                    code: 0,
+                    binding: binding_index.into(),
+                    ic: ic_index.into(),
+                },
             )),
             I::GetPropertyByName {
                 dst,
                 value,
                 ic_index,
             } => Some(Self::Named(reg(dst)?, reg(value)?, ic_index.into(), false)),
+            I::GetPropertyByNameWithThis {
+                dst,
+                receiver,
+                value,
+                ic_index,
+            } if u32::from(receiver) == u32::from(value) => {
+                Some(Self::Named(reg(dst)?, reg(value)?, ic_index.into(), false))
+            }
             I::GetLengthProperty {
                 dst,
                 value,
@@ -322,6 +373,14 @@ impl Step {
             } if u32::from(receiver) == u32::from(object) => {
                 Some(Self::Store(reg(object)?, reg(key)?, reg(value)?))
             }
+            I::PushFromRegister { src } if allow_calls => Some(Self::Push(reg(src)?)),
+            I::PopIntoRegister { dst } if allow_calls => Some(Self::Pop(Some(reg(dst)?))),
+            I::Pop if allow_calls => Some(Self::Pop(None)),
+            I::Call { argument_count }
+                if allow_calls && usize::from(argument_count) <= MAX_CALL_ARGS =>
+            {
+                Some(Self::Call(u32::from(argument_count) as u8))
+            }
             I::IncrementLoopIteration => Some(Self::Iteration),
             I::Jump { .. } => Some(Self::Jump),
             // These bytecodes also leave their operand in place.
@@ -350,7 +409,7 @@ impl Step {
 
     fn effects(self) -> (u64, u64) {
         match self {
-            Self::Constant(dst, ..) | Self::Hoisted(dst, _) => (0, bit(dst)),
+            Self::Constant(dst, ..) | Self::Hoisted(dst, _) | Self::Pop(Some(dst)) => (0, bit(dst)),
             Self::Move(dst, src)
             | Self::Update(dst, src, _)
             | Self::Int32(dst, src)
@@ -360,10 +419,165 @@ impl Step {
             | Self::Load(dst, lhs, rhs, _) => (bit(lhs) | bit(rhs), bit(dst)),
             Self::Negate(value) | Self::Not(value) => (bit(value), bit(value)),
             Self::Compare(lhs, rhs, _) => (bit(lhs) | bit(rhs), 0),
-            Self::Test(src, _) => (bit(src), 0),
+            Self::Test(src, _) | Self::Push(src) => (bit(src), 0),
             Self::Store(object, key, value) => (bit(object) | bit(key) | bit(value), 0),
-            Self::Iteration | Self::Jump => (0, 0),
+            Self::Pop(None) | Self::Call(_) | Self::Iteration | Self::Jump => (0, 0),
         }
+    }
+
+    fn stack_effect(self, depth: usize) -> Option<usize> {
+        match self {
+            Self::Push(_) => Some(depth + 1),
+            Self::Pop(_) => depth.checked_sub(1),
+            Self::Call(argc) => depth.checked_sub(usize::from(argc) + 2).map(|d| d + 1),
+            _ => Some(depth),
+        }
+    }
+}
+
+/// A bytecode inside an inlined leaf callee of a loop kernel.
+#[derive(Clone, Copy)]
+enum CalleeStep {
+    Loop(Step),
+    GetArgument(u8, u8),
+    SetAccumulator(u8),
+    FromAccumulator(u8),
+    CheckReturn,
+    Return,
+}
+
+impl CalleeStep {
+    fn decode(instruction: &Instruction) -> Option<Self> {
+        use Instruction as I;
+        let reg = |register: RegisterOperand| {
+            u8::try_from(u32::from(register))
+                .ok()
+                .filter(|register| usize::from(*register) < MAX_REGISTERS)
+        };
+        match *instruction {
+            I::GetArgument { dst, index } => Some(Self::GetArgument(
+                reg(dst)?,
+                u8::try_from(u32::from(index)).ok()?,
+            )),
+            I::SetAccumulator { src } => Some(Self::SetAccumulator(reg(src)?)),
+            I::SetRegisterFromAccumulator { dst } => Some(Self::FromAccumulator(reg(dst)?)),
+            I::CheckReturn => Some(Self::CheckReturn),
+            I::Return => Some(Self::Return),
+            _ => {
+                let step = Step::decode(instruction, false)?;
+                if matches!(step, Step::Hoisted(_, Source::Binding(_))) {
+                    return None;
+                }
+                Some(Self::Loop(step))
+            }
+        }
+    }
+
+    fn effects(self) -> (u64, u64) {
+        match self {
+            Self::Loop(step) => step.effects(),
+            Self::GetArgument(dst, _) | Self::FromAccumulator(dst) => (0, bit(dst)),
+            Self::SetAccumulator(src) => (bit(src), 0),
+            Self::CheckReturn | Self::Return => (0, 0),
+        }
+    }
+}
+
+struct CalleeOperation {
+    pc: u32,
+    next: Option<usize>,
+    branch: Option<usize>,
+    step: CalleeStep,
+    live: u64,
+    wide: bool,
+}
+
+struct CalleePlan {
+    code: Gc<CodeBlock>,
+    register_count: u8,
+    operations: Box<[CalleeOperation]>,
+}
+
+impl CalleePlan {
+    fn new(code: &Gc<CodeBlock>, callee_wide: &FxHashMap<(u64, u32), bool>) -> Option<Self> {
+        if !code.is_ordinary()
+            || code.is_class_constructor()
+            || !code.handlers.is_empty()
+            || code.has_function_scope()
+            || code.has_binding_identifier()
+            || code.this_mode == ThisMode::Lexical
+            || code.register_count as usize > MAX_REGISTERS
+        {
+            return None;
+        }
+        let baseline = super::super::Plan::new(code).ok()?;
+        if baseline.operations.is_empty() || baseline.operations.len() > MAX_CALLEE_OPERATIONS {
+            return None;
+        }
+        let find = |pc: u32| {
+            baseline
+                .operations
+                .binary_search_by_key(&pc, |op| op.pc)
+                .ok()
+        };
+        let mut operations = Vec::with_capacity(baseline.operations.len());
+        let mut has_return = false;
+        for op in &baseline.operations {
+            let step = CalleeStep::decode(&op.instruction)?;
+            has_return |= matches!(step, CalleeStep::Return);
+            let branch = match op.targets.as_slice() {
+                [] => None,
+                [pc] => Some(find(*pc)?),
+                _ => return None,
+            };
+            let (next, branch) = match step {
+                CalleeStep::Loop(Step::Jump) => (Some(branch?), None),
+                CalleeStep::Return => (None, None),
+                _ => (find(op.next), branch),
+            };
+            let wide = callee_wide
+                .get(&(code.debug_id, op.pc))
+                .copied()
+                .unwrap_or(false);
+            operations.push(CalleeOperation {
+                pc: op.pc,
+                next,
+                branch,
+                step,
+                live: 0,
+                wide,
+            });
+        }
+        if !has_return {
+            return None;
+        }
+        loop {
+            let mut changed = false;
+            for index in (0..operations.len()).rev() {
+                let op = &operations[index];
+                let (reads, writes) = op.step.effects();
+                let mut after = 0_u64;
+                if let Some(next) = op.next {
+                    after |= operations[next].live;
+                }
+                if let Some(branch) = op.branch {
+                    after |= operations[branch].live;
+                }
+                let before = reads | (after & !writes);
+                if before != op.live {
+                    operations[index].live = before;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Some(Self {
+            code: Gc::clone(code),
+            register_count: code.register_count as u8,
+            operations: operations.into_boxed_slice(),
+        })
     }
 }
 
@@ -492,8 +706,8 @@ impl OptimizedLoopEnv<'_> {
     }
 }
 
-fn read_named_optimized(
-    function: &super::Function,
+fn read_named_in_code(
+    code: &CodeBlock,
     object: &JsObject,
     ic: u32,
     length: bool,
@@ -504,12 +718,13 @@ fn read_named_optimized(
     if !object.uses_ordinary_named_reads() {
         return None;
     }
-    let ic = &function.code().ic[ic as usize];
+    let cache = &code.ic[ic as usize];
     let own = {
         let borrowed = object.try_borrow().ok()?;
-        ic.read_data(&borrowed)
+        cache.read_data(&borrowed)
     };
-    own.or_else(|| ic.read_chain_value(object))
+    own.or_else(|| cache.read_chain_value(object))
+        .or_else(|| read_data_through_chain(object, cache))
 }
 
 fn read_binding_optimized(
@@ -546,23 +761,34 @@ fn read_binding_optimized(
     }
 }
 
-fn read_global_optimized(
+fn read_global_in_code(
     function: &super::Function,
     callee: *const JsValue,
+    code: &CodeBlock,
     index: u32,
     ic: u32,
+    is_callee_code: bool,
 ) -> Option<JsValue> {
-    if !function.code().bindings[index as usize].is_global()
-        || !super::graph::binding_env_unpoisoned_ref(callee, function.realm.environment())
-    {
+    if !code.bindings[index as usize].is_global() {
+        return None;
+    }
+    if is_callee_code {
+        if function.realm.environment().poisoned() {
+            return None;
+        }
+    } else if !super::graph::binding_env_unpoisoned_ref(callee, function.realm.environment()) {
         return None;
     }
     let global = function.realm.global_object();
     if !global.uses_ordinary_property_reads() {
         return None;
     }
-    let borrowed = global.try_borrow().ok()?;
-    function.code().ic[ic as usize].read_data(&borrowed)
+    let cache = &code.ic[ic as usize];
+    let cached = {
+        let borrowed = global.try_borrow().ok()?;
+        cache.read_data(&borrowed)
+    };
+    cached.or_else(|| read_data_through_chain(global, cache))
 }
 
 /// A value that stays the same for as long as a kernel runs.
@@ -571,9 +797,20 @@ enum Source {
     Register(u8),
     This,
     Binding(u32),
-    Global(u32, u32),
+    Global {
+        /// `0` for the outer function's `CodeBlock`; `1 + k` for `callee_codes[k]`.
+        code: u16,
+        binding: u32,
+        ic: u32,
+    },
     /// A named data property, or the `length`, of an earlier input.
-    Named(u8, u32, bool),
+    Named {
+        object: u8,
+        /// `0` for the outer function's `CodeBlock`; `1 + k` for `callee_codes[k]`.
+        code: u16,
+        ic: u32,
+        length: bool,
+    },
 }
 
 impl Source {
@@ -583,8 +820,17 @@ impl Source {
             Self::Register(register) => Some(context.vm.get_register(register.into()).clone()),
             Self::This => This::try_read(context),
             Self::Binding(index) => GetName::try_read(index.into(), context),
-            Self::Global(index, ic) => GetNameGlobal::try_read(index.into(), ic.into(), context),
-            Self::Named(object, ic, length) => {
+            Self::Global {
+                code: 0,
+                binding,
+                ic,
+            } => GetNameGlobal::try_read(binding.into(), ic.into(), context),
+            Self::Named {
+                object,
+                code: 0,
+                ic,
+                length,
+            } => {
                 let object = &inputs[usize::from(object)];
                 if length {
                     try_read_by_name_or_chain::<true>(object, context, ic.into())
@@ -592,6 +838,7 @@ impl Source {
                     try_read_by_name_or_chain::<false>(object, context, ic.into())
                 }
             }
+            Self::Global { .. } | Self::Named { .. } => None,
         }
     }
 
@@ -600,7 +847,15 @@ impl Source {
         self,
         env: &OptimizedLoopEnv<'_>,
         inputs: &[JsValue],
+        callee_codes: &[Gc<CodeBlock>],
     ) -> Option<JsValue> {
+        let resolve_code = |code: u16| -> (&CodeBlock, bool) {
+            if code == 0 {
+                (env.function.code(), false)
+            } else {
+                (&callee_codes[usize::from(code - 1)], true)
+            }
+        };
         match self {
             Self::Register(register) => {
                 // SAFETY: spilled register owners remain live for the activation.
@@ -616,10 +871,19 @@ impl Source {
                 Some(unsafe { env.receiver.clone_value() })
             }
             Self::Binding(index) => read_binding_optimized(env.function, env.callee, index),
-            Self::Global(index, ic) => read_global_optimized(env.function, env.callee, index, ic),
-            Self::Named(object, ic, length) => {
+            Self::Global { code, binding, ic } => {
+                let (block, is_callee) = resolve_code(code);
+                read_global_in_code(env.function, env.callee, block, binding, ic, is_callee)
+            }
+            Self::Named {
+                object,
+                code,
+                ic,
+                length,
+            } => {
                 let object = inputs[usize::from(object)].as_object_borrowed()?;
-                read_named_optimized(env.function, &object, ic, length)
+                let (block, _) = resolve_code(code);
+                read_named_in_code(block, &object, ic, length)
             }
         }
     }
@@ -644,15 +908,35 @@ impl Source {
             Self::Binding(index) => {
                 env.root_value(read_binding_optimized(env.function, env.callee, index)?)
             }
-            Self::Global(index, ic) => {
-                env.root_value(read_global_optimized(env.function, env.callee, index, ic)?)
-            }
-            Self::Named(object, ic, length) => {
+            Self::Global {
+                code: 0,
+                binding,
+                ic,
+            } => env.root_value(read_global_in_code(
+                env.function,
+                env.callee,
+                env.function.code(),
+                binding,
+                ic,
+                false,
+            )?),
+            Self::Named {
+                object,
+                code: 0,
+                ic,
+                length,
+            } => {
                 // SAFETY: earlier input owners stay live for the entire activation.
                 let object = (unsafe { inputs[usize::from(object)].owner.as_ref() })?
                     .as_object_borrowed()?;
-                env.root_value(read_named_optimized(env.function, &object, ic, length)?)
+                env.root_value(read_named_in_code(
+                    env.function.code(),
+                    &object,
+                    ic,
+                    length,
+                )?)
             }
+            Self::Global { .. } | Self::Named { .. } => None,
         }
     }
 }
@@ -684,11 +968,13 @@ impl Array {
 
 struct LoopOperation {
     pc: u32,
+    next_pc: u32,
     /// The index of the next bytecode, or a resume point outside the loop.
     next: Target,
     branch: Option<Target>,
     step: Step,
     live: u64,
+    depth: u8,
     /// An integer result left its range, so this bytecode uses doubles.
     wide: Cell<bool>,
     overflowed: Cell<bool>,
@@ -704,11 +990,17 @@ enum Target {
 pub(in crate::jit::baseline) struct Site {
     /// Header arrivals until the next attempt to enter a kernel.
     countdown: Cell<u32>,
+    /// Direct Cranelift fast-entry for the active kernel, or null.
+    fast_entry: Cell<*const u8>,
     pub(in crate::jit::baseline) header: u32,
+    has_calls: bool,
     operations: Box<[LoopOperation]>,
     /// Bytecodes outside the loop that its branches reach.
     exits: ArrayVec<(u32, u64), MAX_EXITS>,
     kernels: RefCell<ArrayVec<Kernel, MAX_KERNELS>>,
+    /// Overflow/widening state for inlined callee bytecodes `(code.debug_id, pc)`.
+    /// `false` = overflowed once; `true` = widened to `f64`.
+    callee_wide: RefCell<FxHashMap<(u64, u32), bool>>,
     attempts: Cell<u8>,
     balance: Cell<i32>,
     retry: Cell<u32>,
@@ -721,6 +1013,7 @@ impl Site {
         header: u32,
         last: usize,
         threshold: u32,
+        allow_calls: bool,
     ) -> Option<Self> {
         let find = |pc: u32| operations.binary_search_by_key(&pc, |op| op.pc).ok();
         let first = find(header)?;
@@ -774,10 +1067,12 @@ impl Site {
         };
 
         let mut iterates = false;
+        let mut has_calls = false;
         let mut loop_operations = Vec::with_capacity(count);
         for (op, _) in range.iter().zip(&member).filter(|(_, member)| **member) {
-            let step = Step::decode(&op.instruction)?;
+            let step = Step::decode(&op.instruction, allow_calls)?;
             iterates |= matches!(step, Step::Iteration);
+            has_calls |= matches!(step, Step::Call(_));
             let branch = match op.targets.as_slice() {
                 [] => None,
                 [pc] => Some(target(*pc)?),
@@ -790,6 +1085,7 @@ impl Site {
             };
             loop_operations.push(LoopOperation {
                 pc: op.pc,
+                next_pc: op.next,
                 next,
                 branch: if matches!(step, Step::Jump) {
                     None
@@ -798,20 +1094,67 @@ impl Site {
                 },
                 step,
                 live: live.at(op.pc),
+                depth: 0,
                 wide: Cell::new(false),
                 overflowed: Cell::new(false),
             });
         }
-        iterates.then(|| Self {
+        if !iterates {
+            return None;
+        }
+        if allow_calls {
+            let mut depths: Vec<Option<u8>> = vec![None; loop_operations.len()];
+            depths[0] = Some(0);
+            let mut work = vec![0_usize];
+            while let Some(index) = work.pop() {
+                let depth = usize::from(depths[index].expect("visited op"));
+                let op = &loop_operations[index];
+                let after = op.step.stack_effect(depth)?;
+                if after > MAX_LOOP_OPERANDS {
+                    return None;
+                }
+                let after_u8 = after as u8;
+                for succ in std::iter::once(op.next).chain(op.branch) {
+                    match succ {
+                        Target::Outside(_) => {
+                            if after_u8 != 0 {
+                                return None;
+                            }
+                        }
+                        Target::Inside(target_idx) => {
+                            if let Some(existing) = depths[target_idx] {
+                                if existing != after_u8 {
+                                    return None;
+                                }
+                            } else {
+                                depths[target_idx] = Some(after_u8);
+                                work.push(target_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            for (op, depth) in loop_operations.iter_mut().zip(depths) {
+                op.depth = depth?;
+            }
+        }
+        Some(Self {
             countdown: Cell::new(threshold),
+            fast_entry: Cell::new(ptr::null()),
             header,
+            has_calls,
             operations: loop_operations.into_boxed_slice(),
             exits,
             kernels: RefCell::default(),
+            callee_wide: RefCell::default(),
             attempts: Cell::new(0),
             balance: Cell::new(0),
             retry: Cell::new(RETRY_ITERATIONS),
         })
+    }
+
+    pub(super) const fn has_calls(&self) -> bool {
+        self.has_calls
     }
 
     pub(in crate::jit::baseline) fn signature(
@@ -891,6 +1234,10 @@ impl Site {
         self.countdown.as_ptr()
     }
 
+    pub(super) fn fast_entry_ptr(&self) -> *const *const u8 {
+        self.fast_entry.as_ptr()
+    }
+
     pub(super) fn read_registers(&self) -> u64 {
         self.operations
             .iter()
@@ -957,24 +1304,26 @@ impl Site {
     }
 
     fn enter(&self, context: &mut Context, tier: &mut Tier) -> Option<LoopEnterOutcome> {
-        let mut kernels = self.kernels.borrow_mut();
-        let exit = kernels.iter().find_map(|kernel| kernel.run(context));
+        let exit = {
+            let kernels = self.kernels.borrow();
+            kernels.iter().find_map(|kernel| kernel.run(context))
+        };
         let exit = if let Some(exit) = exit {
             exit
         } else {
-            if kernels.is_full() || self.attempts.get() >= MAX_ATTEMPTS {
+            if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
                 self.delay();
                 return None;
             }
             self.attempts.set(self.attempts.get() + 1);
             let clock = CompileClock::start();
-            let kernel =
-                Layout::new(self, context).and_then(|layout| emit::compile(tier, self, layout));
+            let kernel = Layout::new(self, context)
+                .and_then(|layout| emit::compile(tier, self, layout, None));
             Tier::record_compile_time(&mut tier.stats, clock);
             let Some(exit) = kernel.and_then(|kernel| {
                 tier.stats.loop_compiled += 1;
                 let exit = kernel.run(context);
-                kernels.push(kernel);
+                self.kernels.borrow_mut().push(kernel);
                 exit
             }) else {
                 self.delay();
@@ -986,7 +1335,6 @@ impl Site {
         tier.stats.loop_entries += 1;
         tier.stats.loop_iterations = tier.stats.loop_iterations.saturating_add(exit.iterations);
         if exit.failed == Some(Failure::Preempt) {
-            drop(kernels);
             self.countdown.set(1);
             return Some(LoopEnterOutcome::Preempt(exit.target));
         }
@@ -998,10 +1346,10 @@ impl Site {
             if op.overflowed.replace(true) {
                 // Another kernel can keep this result as a double.
                 op.wide.set(true);
-                kernels.clear();
+                self.kernels.borrow_mut().clear();
+                self.fast_entry.set(ptr::null());
             }
         }
-        drop(kernels);
 
         self.update_balance(&exit);
         Some(LoopEnterOutcome::Resume(self.resume_point(exit.target)))
@@ -1040,7 +1388,7 @@ impl Site {
         tier_ptr: *mut Tier,
         env: &mut OptimizedLoopEnv<'_>,
         loop_iterations: *mut u64,
-    ) -> Option<Completed> {
+    ) -> Option<(Completed, *const u8)> {
         if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
             self.delay();
             return None;
@@ -1049,13 +1397,14 @@ impl Site {
         let mut compile_with_tier = |tier: &mut Tier, context: &mut Context| {
             let clock = CompileClock::start();
             let kernel = Layout::new_optimized(self, env)
-                .and_then(|layout| emit::compile(tier, self, layout));
+                .and_then(|layout| emit::compile(tier, self, layout, Some(env.function)));
             Tier::record_compile_time(&mut tier.stats, clock);
             let kernel = kernel?;
             tier.stats.loop_compiled += 1;
+            let fast_entry = kernel.fast_entry.unwrap_or(ptr::null());
             let exit = kernel.run_optimized(context, env, loop_iterations);
             self.kernels.borrow_mut().push(kernel);
-            exit
+            exit.map(|completed| (completed, fast_entry))
         };
         if tier_ptr.is_null() {
             with_native_backend(context, |context, backend| {
@@ -1072,17 +1421,615 @@ impl Site {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compile_fast_only_optimized(
+        &self,
+        context: &mut Context,
+        tier_ptr: *mut Tier,
+        env: &OptimizedLoopEnv<'_>,
+    ) -> Option<*const u8> {
+        if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
+            self.delay();
+            return None;
+        }
+        self.attempts.set(self.attempts.get() + 1);
+        let compile_with_tier = |tier: &mut Tier| {
+            let clock = CompileClock::start();
+            let kernel = Layout::new_optimized(self, env)
+                .and_then(|layout| emit::compile(tier, self, layout, Some(env.function)));
+            Tier::record_compile_time(&mut tier.stats, clock);
+            let kernel = kernel?;
+            let fast_entry = kernel.fast_entry?;
+            tier.stats.loop_compiled += 1;
+            self.kernels.borrow_mut().push(kernel);
+            Some(fast_entry)
+        };
+        if tier_ptr.is_null() {
+            with_native_backend(context, |_, backend| {
+                let tier = backend.optimizing.as_deref_mut()?;
+                compile_with_tier(tier)
+            })
+            .flatten()
+        } else {
+            // SAFETY: see `compile_and_run_optimized`.
+            let tier = unsafe { &mut *tier_ptr };
+            compile_with_tier(tier)
+        }
+    }
+
     /// Run the boxed loop for a while. Each delay is longer than the last.
     fn delay(&self) {
         let retry = self.retry.get();
         self.countdown.set(retry);
         self.retry.set(retry.saturating_mul(2));
+        self.fast_entry.set(ptr::null());
     }
+}
+
+impl Finalize for Site {}
+
+// SAFETY: `Site` traces every GC-managed dependency held by its compiled kernels.
+unsafe impl Trace for Site {
+    boa_gc::custom_trace!(this, mark, {
+        for kernel in this.kernels.borrow().iter() {
+            mark(&kernel.deps);
+        }
+    });
 }
 
 enum LoopEnterOutcome {
     Resume(u32),
     Preempt(Target),
+}
+
+#[inline]
+fn extract_one_view(owner: *const JsValue, is_double: u8) -> Option<View> {
+    // SAFETY: fast-entry caller guarantees `owner` points to a live `JsValue`
+    // (either an activation-rooted slot or an own/inherited property slot of a
+    // rooted object that cannot be mutated or collected during extraction).
+    let object = (unsafe { owner.as_ref() })?.as_object_borrowed()?;
+    if !object.is_array() {
+        return None;
+    }
+    let mut borrowed = object.try_borrow_mut().ok()?;
+    let view = match (&mut borrowed.properties_mut().indexed_properties, is_double) {
+        (IndexedProperties::DenseI32(values), 0) => View {
+            data: values.as_mut_ptr().cast(),
+            len: values.len() as u64,
+        },
+        (IndexedProperties::DenseF64(values), 1) => View {
+            data: values.as_mut_ptr().cast(),
+            len: values.len() as u64,
+        },
+        _ => return None,
+    };
+    if view.len > i32::MAX as u64 {
+        return None;
+    }
+    Some(view)
+}
+
+extern "C" fn extract_fast_view_1(owner: *const JsValue, is_double: u8, out: *mut View) -> u8 {
+    let Some(view) = extract_one_view(owner, is_double) else {
+        return 0;
+    };
+    // SAFETY: caller provides a writable `View` stack slot.
+    unsafe { out.write(view) };
+    1
+}
+
+extern "C" fn extract_fast_view_2(
+    owner0: *const JsValue,
+    is_double0: u8,
+    owner1: *const JsValue,
+    is_double1: u8,
+    out: *mut View,
+) -> u8 {
+    let Some(v0) = extract_one_view(owner0, is_double0) else {
+        return 0;
+    };
+    let Some(v1) = extract_one_view(owner1, is_double1) else {
+        return 0;
+    };
+    // SAFETY: caller provides a writable 2-element `View` stack buffer.
+    unsafe {
+        out.write(v0);
+        out.add(1).write(v1);
+    }
+    1
+}
+
+extern "C" fn extract_fast_view_n(
+    owners: *const *const JsValue,
+    kinds_mask: u64,
+    count: usize,
+    out: *mut View,
+) -> u8 {
+    for index in 0..count {
+        // SAFETY: caller provides `count` valid owner pointers and `count` writable `View` slots.
+        let owner = unsafe { *owners.add(index) };
+        let is_double = ((kinds_mask >> index) & 1) as u8;
+        let Some(view) = extract_one_view(owner, is_double) else {
+            return 0;
+        };
+        unsafe { out.add(index).write(view) };
+    }
+    1
+}
+
+fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
+    shape.with_prototype(|prototype| {
+        let Some(prototype) = prototype else {
+            return true;
+        };
+        remaining != 0
+            && prototype.uses_ordinary_set_lookup()
+            && prototype.try_borrow().is_ok_and(|object| {
+                !object.properties().contains_key(key)
+                    && unshadowed_index(object.shape(), key, remaining - 1)
+            })
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold dense-append helper for fast loop kernels"
+)]
+extern "C" fn append_fast_dense(
+    owners: *const *const JsValue,
+    array_idx: usize,
+    array_count: usize,
+    index: i32,
+    value_bits: u64,
+    is_double: u8,
+    out_view: *mut View,
+) -> u64 {
+    if index < 0 || array_idx >= array_count || array_count > MAX_ARRAYS {
+        return 0;
+    }
+    // SAFETY: fast-entry prologue stores `array_count` live `*const JsValue` owners.
+    let owners = unsafe { core::slice::from_raw_parts(owners, array_count) };
+    let Some(object) =
+        (unsafe { owners[array_idx].as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    if !object.is_array() {
+        return 0;
+    }
+    // Record every active view pointing to the same `JsObject` so the caller
+    // refreshes all aliased `(data, len)` views after a potential reallocation.
+    let mut aliased_mask = 1_u64 << array_idx;
+    for (other_idx, &other_owner) in owners.iter().enumerate() {
+        if other_idx != array_idx {
+            let Some(other_obj) =
+                (unsafe { other_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+            else {
+                return 0;
+            };
+            if JsObject::equals(&object, &other_obj) {
+                aliased_mask |= 1_u64 << other_idx;
+            }
+        }
+    }
+    let Ok(mut array) = object.try_borrow_mut() else {
+        return 0;
+    };
+    if !array.extensible {
+        return 0;
+    }
+    let key = PropertyKey::from(index as u32);
+    let (length_slot_index, grows) = {
+        let properties = array.properties();
+        if properties.contains_key(&key) {
+            return 0;
+        }
+        let Some(length_slot) = properties.shape.lookup(&StaticJsStrings::LENGTH.into()) else {
+            return 0;
+        };
+        if length_slot.attributes.is_accessor_descriptor() {
+            return 0;
+        }
+        let Some(old_len) = properties.storage[length_slot.index as usize].as_number() else {
+            return 0;
+        };
+        let grows = f64::from(index as u32) >= old_len;
+        if grows && !length_slot.attributes.contains(SlotAttributes::WRITABLE) {
+            return 0;
+        }
+        if !unshadowed_index(&properties.shape, &key, 4) {
+            return 0;
+        }
+        (length_slot.index as usize, grows)
+    };
+    let properties = array.properties_mut();
+    let view = match (&mut properties.indexed_properties, is_double) {
+        (IndexedProperties::DenseI32(values), 0)
+            if values.len() == index as usize && values.len() < i32::MAX as usize =>
+        {
+            values.push(value_bits as i32);
+            View {
+                data: values.as_mut_ptr().cast(),
+                len: values.len() as u64,
+            }
+        }
+        (IndexedProperties::DenseF64(values), 1)
+            if values.len() == index as usize && values.len() < i32::MAX as usize =>
+        {
+            values.push(f64::from_bits(value_bits));
+            View {
+                data: values.as_mut_ptr().cast(),
+                len: values.len() as u64,
+            }
+        }
+        _ => return 0,
+    };
+    if grows {
+        properties.storage[length_slot_index] = JsValue::new(index + 1);
+    }
+    // SAFETY: caller provides a writable `View` stack slot.
+    unsafe { out_view.write(view) };
+    aliased_mask
+}
+
+extern "C" fn read_fast_array_length(owner: *const JsValue, out_bits: *mut u64) -> u8 {
+    // SAFETY: caller passes a live `JsValue` pointer and writable `u64` slot.
+    let Some(object) = (unsafe { owner.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return 0;
+    };
+    if !object.is_array() {
+        return 0;
+    }
+    let Ok(borrowed) = object.try_borrow() else {
+        return 0;
+    };
+    let bits = borrowed.properties().storage[0].jit_bits();
+    unsafe { out_bits.write(bits) };
+    1
+}
+
+extern "C" fn read_fast_binding(
+    activation_ptr: *mut super::Activation,
+    function: *const super::Function,
+    callee_owner: *const JsValue,
+    binding: u32,
+    out_bits: *mut u64,
+    out_owner: *mut *const JsValue,
+) -> u8 {
+    // SAFETY: activation, function, and callee_owner remain live for this call.
+    let (activation, function) = unsafe { (&*activation_ptr, &*function) };
+    let Some(value) = read_binding_optimized(function, callee_owner, binding) else {
+        return 0;
+    };
+    let bits = value.jit_bits();
+    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        let slot = activation.roots.push(value);
+        if slot.is_null() {
+            return 0;
+        }
+        slot
+    } else {
+        ptr::null()
+    };
+    unsafe {
+        out_bits.write(bits);
+        out_owner.write(owner);
+    }
+    1
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold global-read fallback for fast loop prologue"
+)]
+extern "C" fn read_fast_global_fallback(
+    activation_ptr: *mut super::Activation,
+    function: *const super::Function,
+    callee_owner: *const JsValue,
+    code: *const CodeBlock,
+    binding: u32,
+    ic: u32,
+    is_callee: u8,
+    out_bits: *mut u64,
+    out_owner: *mut *const JsValue,
+) -> u8 {
+    // SAFETY: activation, function, code, and callee_owner remain live for this call.
+    let (activation, function, code) = unsafe { (&*activation_ptr, &*function, &*code) };
+    let Some(value) =
+        read_global_in_code(function, callee_owner, code, binding, ic, is_callee != 0)
+    else {
+        return 0;
+    };
+    let bits = value.jit_bits();
+    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        let slot = activation.roots.push(value);
+        if slot.is_null() {
+            return 0;
+        }
+        slot
+    } else {
+        ptr::null()
+    };
+    unsafe {
+        out_bits.write(bits);
+        out_owner.write(owner);
+    }
+    1
+}
+
+#[cold]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold failure epilogue for fast-entry loop kernels"
+)]
+extern "C" fn finish_fast_failure(
+    activation_ptr: *mut super::Activation,
+    site: *const Site,
+    loop_iterations: *mut u64,
+    encoded_target: u32,
+    failure_code: u8,
+    outer_iters: u64,
+    unaccounted_iters: u64,
+) -> u32 {
+    // SAFETY: the optimizing caller has exclusive access to activation and context.
+    let site = unsafe { &*site };
+    let context = unsafe { &mut *(*activation_ptr).context };
+    let activation = unsafe { &*activation_ptr };
+    context.preemption_countdown = context
+        .preemption_countdown
+        .saturating_sub(i32::try_from(unaccounted_iters).unwrap_or(i32::MAX));
+    if !loop_iterations.is_null() {
+        // SAFETY: emitter passes a live stack slot when loop iterations are tracked.
+        unsafe {
+            *loop_iterations = (*loop_iterations).wrapping_add(outer_iters);
+        }
+    }
+    activation
+        .loop_entries
+        .set(activation.loop_entries.get() + 1);
+    activation.loop_iterations.set(
+        activation
+            .loop_iterations
+            .get()
+            .saturating_add(unaccounted_iters),
+    );
+    let target = if encoded_target & 0x8000_0000 != 0 {
+        Target::Outside((encoded_target & 0x7fff_ffff) as usize)
+    } else {
+        Target::Inside(encoded_target as usize)
+    };
+    let failure = match failure_code {
+        0 => Failure::Overflow,
+        1 => Failure::Preempt,
+        _ => Failure::Other,
+    };
+    if failure == Failure::Preempt {
+        site.countdown.set(1);
+        if context.check_jit_preemption().is_ok() {
+            return site.resume_point(target);
+        }
+        // SAFETY: shared `activation` reference is no longer used below.
+        unsafe { (*activation_ptr).preempted = true };
+        return site.preempt_resume_point_for(target);
+    }
+    activation.loop_exits.set(activation.loop_exits.get() + 1);
+    if failure == Failure::Overflow
+        && let Target::Inside(index) = target
+    {
+        let op = &site.operations[index];
+        if op.overflowed.replace(true) {
+            op.wide.set(true);
+            site.kernels.borrow_mut().clear();
+            site.fast_entry.set(ptr::null());
+        }
+    }
+    site.update_balance(&Completed {
+        target,
+        failed: Some(failure),
+        iterations: outer_iters,
+    });
+    site.resume_point(target)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold deopt epilogue for outer loop failure with active operand stack"
+)]
+extern "C" fn finish_fast_deopt_outer(
+    activation_ptr: *mut super::Activation,
+    site: *const Site,
+    loop_iterations: *mut u64,
+    op_index: u32,
+    failure_code: u8,
+    outer_iters: u64,
+    unaccounted_iters: u64,
+    operands_ptr: *const NativeValue,
+    depth: u32,
+) -> u32 {
+    // SAFETY: the optimizing caller has exclusive access to activation and context.
+    let site = unsafe { &*site };
+    let context = unsafe { &mut *(*activation_ptr).context };
+    let activation = unsafe { &mut *activation_ptr };
+    context.preemption_countdown = context
+        .preemption_countdown
+        .saturating_sub(i32::try_from(unaccounted_iters).unwrap_or(i32::MAX));
+    if !loop_iterations.is_null() {
+        unsafe {
+            *loop_iterations = (*loop_iterations).wrapping_add(outer_iters);
+        }
+    }
+    activation
+        .loop_entries
+        .set(activation.loop_entries.get() + 1);
+    activation.loop_iterations.set(
+        activation
+            .loop_iterations
+            .get()
+            .saturating_add(unaccounted_iters),
+    );
+    let operands = unsafe { std::slice::from_raw_parts(operands_ptr, depth as usize) }
+        .iter()
+        .map(|value| unsafe { value.clone_value() })
+        .collect();
+    let op = &site.operations[op_index as usize];
+    activation.loop_deopt = Some(LoopDeopt {
+        pc: op.pc,
+        operands,
+    });
+    let failure = match failure_code {
+        0 => Failure::Overflow,
+        1 => Failure::Preempt,
+        _ => Failure::Other,
+    };
+    if failure == Failure::Preempt {
+        site.countdown.set(1);
+        activation.preempted = true;
+        return DEOPT_RESUME_CODE;
+    }
+    activation.loop_exits.set(activation.loop_exits.get() + 1);
+    if failure == Failure::Overflow && op.overflowed.replace(true) {
+        op.wide.set(true);
+        site.kernels.borrow_mut().clear();
+        site.fast_entry.set(ptr::null());
+    }
+    site.update_balance(&Completed {
+        target: Target::Inside(op_index as usize),
+        failed: Some(failure),
+        iterations: outer_iters,
+    });
+    DEOPT_RESUME_CODE
+}
+
+#[repr(C)]
+struct CalleeDeoptFrame {
+    outer_op_index: u32,
+    callee_pc: u32,
+    callee_code_id: u64,
+    failure_code: u8,
+    callee_input_count: u8,
+    callee_reg_count: u8,
+    outer_depth: u8,
+    outer_iters: u64,
+    callee_iters: u64,
+    unaccounted_iters: u64,
+    callee_live_mask: u64,
+    outer_operands: *const NativeValue,
+    callee_inputs: *const NativeValue,
+    callee_regs: *const NativeValue,
+    callee_acc: NativeValue,
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn finish_fast_deopt_callee(
+    activation_ptr: *mut super::Activation,
+    site: *const Site,
+    loop_iterations: *mut u64,
+    frame_ptr: *const CalleeDeoptFrame,
+) -> u32 {
+    // SAFETY: the optimizing caller has exclusive access to activation and context,
+    // and the caller initialized all pointers and slices referenced by `frame`.
+    let site = unsafe { &*site };
+    let frame = unsafe { &*frame_ptr };
+    let context = unsafe { &mut *(*activation_ptr).context };
+    let activation = unsafe { &mut *activation_ptr };
+    context.preemption_countdown = context
+        .preemption_countdown
+        .saturating_sub(i32::try_from(frame.unaccounted_iters).unwrap_or(i32::MAX));
+    if !loop_iterations.is_null() {
+        unsafe {
+            *loop_iterations = (*loop_iterations).wrapping_add(frame.outer_iters);
+        }
+    }
+    activation
+        .loop_entries
+        .set(activation.loop_entries.get() + 1);
+    activation.loop_iterations.set(
+        activation
+            .loop_iterations
+            .get()
+            .saturating_add(frame.unaccounted_iters),
+    );
+    let callee_inputs = unsafe {
+        std::slice::from_raw_parts(frame.callee_inputs, usize::from(frame.callee_input_count))
+    }
+    .iter()
+    .map(|value| unsafe { value.clone_value() })
+    .collect();
+    let callee_regs_slice = unsafe {
+        std::slice::from_raw_parts(frame.callee_regs, usize::from(frame.callee_reg_count))
+    };
+    let callee_registers = callee_regs_slice
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            if frame.callee_live_mask & bit(index) == 0 {
+                JsValue::undefined()
+            } else {
+                unsafe { value.clone_value() }
+            }
+        })
+        .collect();
+    let callee_accumulator = unsafe { frame.callee_acc.clone_value() };
+    activation.exit_frames.push(OptSnapshot {
+        inputs: callee_inputs,
+        registers: callee_registers,
+        operands: Vec::new(),
+        bindings: ArrayVec::new(),
+        accumulator: callee_accumulator,
+        loop_iterations: frame.callee_iters,
+        pc: frame.callee_pc,
+    });
+
+    let outer_operands = if frame.outer_depth == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(frame.outer_operands, usize::from(frame.outer_depth)) }
+            .iter()
+            .map(|value| unsafe { value.clone_value() })
+            .collect()
+    };
+    let outer_op = &site.operations[frame.outer_op_index as usize];
+    activation.loop_deopt = Some(LoopDeopt {
+        pc: outer_op.next_pc,
+        operands: outer_operands,
+    });
+
+    let failure = match frame.failure_code {
+        0 => Failure::Overflow,
+        1 => Failure::Preempt,
+        _ => Failure::Other,
+    };
+    if failure == Failure::Preempt {
+        site.countdown.set(1);
+        activation.preempted = true;
+        return DEOPT_RESUME_CODE;
+    }
+    activation.loop_exits.set(activation.loop_exits.get() + 1);
+    if failure == Failure::Overflow {
+        let mut wide = site.callee_wide.borrow_mut();
+        if let Some(is_wide) = wide.get_mut(&(frame.callee_code_id, frame.callee_pc)) {
+            if !*is_wide {
+                *is_wide = true;
+                site.kernels.borrow_mut().clear();
+                site.fast_entry.set(ptr::null());
+            }
+        } else {
+            wide.insert((frame.callee_code_id, frame.callee_pc), false);
+        }
+    }
+    site.update_balance(&Completed {
+        target: Target::Inside(frame.outer_op_index as usize),
+        failed: Some(failure),
+        iterations: frame.outer_iters.max(frame.callee_iters),
+    });
+    DEOPT_RESUME_CODE
 }
 
 #[allow(
@@ -1117,6 +2064,64 @@ pub(super) extern "C" fn enter_optimized_loop(
         return site.preempt_resume_point_for(Target::Inside(0));
     }
 
+    if site.has_calls {
+        // Copy active fast-entry pointers and release `site.kernels` borrow before invoking
+        // any kernel, since a cold overflow exit may clear `site.kernels`.
+        let entries: ArrayVec<*const u8, MAX_KERNELS> = site
+            .kernels
+            .borrow()
+            .iter()
+            .filter_map(|kernel| kernel.fast_entry)
+            .collect();
+        for fast in entries {
+            site.fast_entry.set(fast);
+            // SAFETY: `fast` has the `FastEntry` ABI compiled into `Tier`'s module.
+            let entry: FastEntry = unsafe { std::mem::transmute(fast) };
+            let resume = entry(
+                activation_ptr,
+                registers,
+                receiver_bits,
+                receiver_owner,
+                callee_owner,
+                loop_iterations,
+            );
+            if resume != 0 {
+                return resume;
+            }
+        }
+        // SAFETY: emitter sized `registers` to `function.code().register_count`.
+        let registers_slice = unsafe {
+            std::slice::from_raw_parts_mut(registers, function.code().register_count as usize)
+        };
+        let env = OptimizedLoopEnv {
+            activation: unsafe { &*activation_ptr },
+            function,
+            registers: registers_slice,
+            receiver: NativeValue {
+                bits: receiver_bits,
+                owner: receiver_owner,
+            },
+            callee: callee_owner,
+        };
+        if let Some(fast) = site.compile_fast_only_optimized(context, tier_ptr, &env) {
+            site.fast_entry.set(fast);
+            let entry: FastEntry = unsafe { std::mem::transmute(fast) };
+            let resume = entry(
+                activation_ptr,
+                registers,
+                receiver_bits,
+                receiver_owner,
+                callee_owner,
+                loop_iterations,
+            );
+            if resume != 0 {
+                return resume;
+            }
+        }
+        site.delay();
+        return 0;
+    }
+
     // SAFETY: emitter sized `registers` to `function.code().register_count`.
     let registers = unsafe {
         std::slice::from_raw_parts_mut(registers, function.code().register_count as usize)
@@ -1133,16 +2138,19 @@ pub(super) extern "C" fn enter_optimized_loop(
         callee: callee_owner,
     };
 
-    let exit = {
+    let matched = {
         let kernels = site.kernels.borrow();
-        kernels
-            .iter()
-            .find_map(|kernel| kernel.run_optimized(context, &mut env, loop_iterations))
+        kernels.iter().find_map(|kernel| {
+            let fast = kernel.fast_entry.unwrap_or(ptr::null());
+            kernel
+                .run_optimized(context, &mut env, loop_iterations)
+                .map(|completed| (completed, fast))
+        })
     };
-    let exit = if let Some(exit) = exit {
-        exit
+    let (exit, mut fast_entry) = if let Some(matched) = matched {
+        matched
     } else {
-        let Some(exit) =
+        let Some(compiled) =
             site.compile_and_run_optimized(context, tier_ptr, &mut env, loop_iterations)
         else {
             if site.countdown.get() == 0 {
@@ -1150,7 +2158,7 @@ pub(super) extern "C" fn enter_optimized_loop(
             }
             return 0;
         };
-        exit
+        compiled
     };
 
     env.activation
@@ -1164,6 +2172,7 @@ pub(super) extern "C" fn enter_optimized_loop(
     );
     if exit.failed == Some(Failure::Preempt) {
         site.countdown.set(1);
+        site.fast_entry.set(fast_entry);
         if context.check_jit_preemption().is_ok() {
             return site.resume_point(exit.target);
         }
@@ -1182,10 +2191,16 @@ pub(super) extern "C" fn enter_optimized_loop(
             if op.overflowed.replace(true) {
                 op.wide.set(true);
                 site.kernels.borrow_mut().clear();
+                fast_entry = ptr::null();
             }
         }
     }
     site.update_balance(&exit);
+    if site.countdown.get() == 1 && !site.kernels.borrow().is_empty() {
+        site.fast_entry.set(fast_entry);
+    } else {
+        site.fast_entry.set(ptr::null());
+    }
     site.resume_point(exit.target)
 }
 
@@ -1265,8 +2280,20 @@ struct Activation {
     iterations: MaybeUninit<u64>,
 }
 
+#[derive(Default, Trace, Finalize)]
+struct KernelDeps {
+    caches: Vec<Gc<NativeOwnCache>>,
+    own_snapshots: Vec<NativeOwnSnapshot>,
+    inherited_slots: Vec<NativeInheritedSlot>,
+    global_slots: Vec<NativeNamedSlot>,
+    callees: Vec<JsObject>,
+    callee_codes: Vec<Gc<CodeBlock>>,
+}
+
 struct Kernel {
-    entry: Entry,
+    entry: Option<Entry>,
+    fast_entry: Option<*const u8>,
+    deps: KernelDeps,
     inputs: Box<[Input]>,
     register_inputs: Option<Box<[(u8, Kind)]>>,
     arrays: ArrayVec<Array, MAX_ARRAYS>,
@@ -1282,6 +2309,7 @@ struct Completed {
 impl Kernel {
     /// Run the kernel if the frame matches its input types.
     fn run(&self, context: &mut Context) -> Option<Completed> {
+        let entry = self.entry?;
         let limit = u64::from(context.preemption_countdown.max(1).cast_unsigned());
         let mut activation = Activation {
             limit,
@@ -1343,7 +2371,7 @@ impl Kernel {
                 activation.views[index].write(view);
                 borrows.push(object);
             }
-            (self.entry)(&raw mut activation)
+            entry(&raw mut activation)
         };
 
         // SAFETY: every exit initializes the dirty bits, the iteration count,
@@ -1390,6 +2418,7 @@ impl Kernel {
         env: &mut OptimizedLoopEnv<'_>,
         loop_iterations: *mut u64,
     ) -> Option<Completed> {
+        let entry = self.entry?;
         let limit = u64::from(context.preemption_countdown.max(1).cast_unsigned());
         let mut activation = Activation {
             limit,
@@ -1467,7 +2496,7 @@ impl Kernel {
                 activation.views[index].write(view);
                 borrows.push(borrowed);
             }
-            (self.entry)(&raw mut activation)
+            entry(&raw mut activation)
         };
 
         // SAFETY: every exit initializes the dirty bits, the iteration count,
