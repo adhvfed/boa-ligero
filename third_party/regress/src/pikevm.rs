@@ -189,7 +189,9 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             StateMatch::Continue
         }
 
-        &Insn::Alt { secondary } => {
+        &Insn::Alt { secondary }
+        | &Insn::AltIfChar { secondary, .. }
+        | &Insn::AltIfCharPair { secondary, .. } => {
             let mut left = s.clone();
             left.ip += 1;
             s.ip = secondary as usize;

@@ -165,6 +165,73 @@ impl AsciiBitmap {
         debug_assert!(val <= 127, "Value should be ASCII");
         self.0[(val >> 3) as usize] |= 1 << (val & 0x7);
     }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))]
+    #[inline]
+    pub fn find_in_slice(&self, bytes: &[u8]) -> Option<usize> {
+        use core::arch::aarch64::{
+            vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+        };
+
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        if !blocks.is_empty() {
+            const BIT_TABLE: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: NEON is enabled; all tables and chunks are 16 initialized bytes.
+            unsafe {
+                let table = vld1q_u8(self.0.as_ptr());
+                let bit_table = vld1q_u8(BIT_TABLE.as_ptr());
+                let mask7 = vdupq_n_u8(7);
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    let v = vld1q_u8(block.as_ptr());
+                    let row = vqtbl1q_u8(table, vshrq_n_u8::<3>(v));
+                    let bit = vqtbl1q_u8(bit_table, vandq_u8(v, mask7));
+                    let hits = vtstq_u8(row, bit);
+                    let packed = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(hits),
+                    )));
+                    if packed != 0 {
+                        return Some(block_idx * 16 + (packed.trailing_zeros() as usize >> 2));
+                    }
+                }
+            }
+        }
+        let base = blocks.len() * 16;
+        for (i, &b) in tail.iter().enumerate() {
+            if self.contains(b) {
+                return Some(base + i);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    )))]
+    #[inline]
+    pub fn find_in_slice(&self, bytes: &[u8]) -> Option<usize> {
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.contains(b) {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+impl ByteSearcher for AsciiBitmap {
+    #[inline(always)]
+    fn find_in(&self, rhs: &[u8]) -> Option<usize> {
+        self.find_in_slice(rhs)
+    }
 }
 
 impl fmt::Debug for AsciiBitmap {
@@ -266,6 +333,7 @@ impl ByteBitmap {
 
     /// \return the index of the first byte in the slice that is present in this
     /// bitmap, using some unsafe tricks.
+    #[allow(dead_code)]
     #[inline(always)]
     fn unsafe_find_in_slice(&self, bytes: &[u8]) -> Option<usize> {
         type Chunk = u32;
@@ -307,20 +375,82 @@ impl ByteBitmap {
         }
         None
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))]
+    #[inline]
+    fn find_in_neon(&self, bytes: &[u8]) -> Option<usize> {
+        use core::arch::aarch64::{
+            uint8x16x2_t, vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vqtbl2q_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+        };
+
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        if !blocks.is_empty() {
+            const BIT_TABLE: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: NEON is enabled; on little-endian `[u16; 16]` has identical bit layout
+            // to `[u8; 32]` indexed by `(byte >> 3, byte & 7)`.
+            unsafe {
+                let ptr = self.0.as_ptr().cast::<u8>();
+                let table = uint8x16x2_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)));
+                let bit_table = vld1q_u8(BIT_TABLE.as_ptr());
+                let mask7 = vdupq_n_u8(7);
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    let v = vld1q_u8(block.as_ptr());
+                    let row = vqtbl2q_u8(table, vshrq_n_u8::<3>(v));
+                    let bit = vqtbl1q_u8(bit_table, vandq_u8(v, mask7));
+                    let hits = vtstq_u8(row, bit);
+                    let packed = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(hits),
+                    )));
+                    if packed != 0 {
+                        return Some(block_idx * 16 + (packed.trailing_zeros() as usize >> 2));
+                    }
+                }
+            }
+        }
+        let base = blocks.len() * 16;
+        for (i, &b) in tail.iter().enumerate() {
+            if self.contains(b) {
+                return Some(base + i);
+            }
+        }
+        None
+    }
 }
 
 impl ByteSearcher for ByteBitmap {
     #[inline(always)]
     fn find_in(&self, bytes: &[u8]) -> Option<usize> {
-        if cfg!(feature = "prohibit-unsafe") {
-            for (idx, byte) in bytes.iter().enumerate() {
-                if self.contains(*byte) {
-                    return Some(idx);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(feature = "prohibit-unsafe")
+        ))]
+        {
+            return self.find_in_neon(bytes);
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(feature = "prohibit-unsafe")
+        )))]
+        {
+            if cfg!(feature = "prohibit-unsafe") {
+                for (idx, byte) in bytes.iter().enumerate() {
+                    if self.contains(*byte) {
+                        return Some(idx);
+                    }
                 }
+                None
+            } else {
+                self.unsafe_find_in_slice(bytes)
             }
-            None
-        } else {
-            self.unsafe_find_in_slice(bytes)
         }
     }
 }

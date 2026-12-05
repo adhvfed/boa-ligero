@@ -99,6 +99,20 @@ pub enum Insn {
         secondary: JumpTarget,
     },
 
+    /// Fused `Alt { secondary }` followed by `Char(ch)`.
+    /// Jumps straight to `secondary` on mismatch without touching the backtrack stack.
+    AltIfChar {
+        ch: u32,
+        secondary: JumpTarget,
+    },
+
+    /// Fused `Alt { secondary }` followed by `CharPair(pair)`.
+    /// Jumps straight to `secondary` on mismatch without touching the backtrack stack.
+    AltIfCharPair {
+        pair: [u32; 2],
+        secondary: JumpTarget,
+    },
+
     /// Enter a capture group.
     BeginCaptureGroup(CaptureGroupID),
 
@@ -208,11 +222,18 @@ pub enum StartPredicate {
 #[derive(Debug, Clone)]
 pub(crate) enum StartChar {
     Single(u32),
+    Pair([u32; 2]),
+    Triple([u32; 3]),
     Set([u32; MAX_CHAR_SET_LENGTH]),
     AsciiBracket(AsciiBitmap),
+    Bracket(Box<CompiledBracket>),
     Literal {
         literal: Box<PlainLiteral>,
         consumed: usize,
+    },
+    BoundedLiteral {
+        literal: Box<PlainLiteral>,
+        max_prefix: usize,
     },
     Anchors(Box<[StartAnchor]>),
 }
@@ -234,6 +255,7 @@ pub(crate) enum StartAnchor {
 pub struct PlainLiteral {
     pub(crate) anchored: bool,
     pub(crate) codepoints: Box<[u32]>,
+    pub(crate) latin1_bytes: Option<Box<[u8]>>,
     pub(crate) latin1: Option<memmem::Finder<'static>>,
     pub(crate) wide: Option<WideLiteral>,
 }
@@ -269,41 +291,174 @@ impl PlainLiteral {
     }
 
     pub(crate) fn new(codepoints: Box<[u32]>, anchored: bool) -> Self {
-        let latin1 = (codepoints.len() > 1)
-            .then(|| {
-                codepoints
-                    .iter()
-                    .map(|&cp| u8::try_from(cp).ok())
-                    .collect::<Option<Vec<u8>>>()
-            })
-            .flatten()
-            .map(|bytes| memmem::Finder::new(&bytes).into_owned());
-        let wide = (codepoints.len() > 1)
-            .then(|| {
-                let units = codepoints
-                    .iter()
-                    .map(|&cp| u16::try_from(cp).ok())
-                    .collect::<Option<Box<[u16]>>>()?;
+        let latin1_bytes = codepoints
+            .iter()
+            .map(|&cp| u8::try_from(cp).ok())
+            .collect::<Option<Box<[u8]>>>();
+        let latin1 = latin1_bytes
+            .as_deref()
+            .filter(|bytes| bytes.len() > 1)
+            .map(|bytes| memmem::Finder::new(bytes).into_owned());
+        let wide = codepoints
+            .iter()
+            .map(|&cp| u16::try_from(cp).ok())
+            .collect::<Option<Box<[u16]>>>()
+            .map(|units| {
                 let unicode_safe = units.iter().all(|unit| !(0xd800..=0xdfff).contains(unit));
-                Some(WideLiteral {
+                WideLiteral {
                     units,
                     unicode_safe,
-                })
-            })
-            .flatten();
+                }
+            });
         Self {
             anchored,
             codepoints,
+            latin1_bytes,
             latin1,
             wide,
         }
+    }
+
+    #[inline]
+    pub(crate) fn match_latin1_at(&self, text: &[u8], start: usize) -> Option<usize> {
+        if self.anchored && start != 0 {
+            return None;
+        }
+        let bytes = self.latin1_bytes.as_deref()?;
+        text.get(start..)
+            .is_some_and(|tail| tail.starts_with(bytes))
+            .then_some(start + bytes.len())
+    }
+
+    #[inline]
+    pub(crate) fn find_latin1_from(&self, text: &[u8], start: usize) -> Option<api::Range> {
+        if start > text.len() {
+            return None;
+        }
+        if self.anchored {
+            let end = self.match_latin1_at(text, start)?;
+            return Some(start..end);
+        }
+        let bytes = self.latin1_bytes.as_deref()?;
+        let tail = &text[start..];
+        let offset = match bytes {
+            &[b0] => memchr::memchr(b0, tail)?,
+            &[b0, b1] => {
+                if tail.len() < 2 {
+                    return None;
+                }
+                let mut pos = 0;
+                loop {
+                    let off = memchr::memchr(b0, &tail[pos..tail.len() - 1])?;
+                    let idx = pos + off;
+                    if tail[idx + 1] == b1 {
+                        break idx;
+                    }
+                    pos = idx + 1;
+                    if pos + 2 > tail.len() {
+                        return None;
+                    }
+                }
+            }
+            _ => self.latin1.as_ref()?.find(tail)?,
+        };
+        let pos = start + offset;
+        Some(pos..pos + bytes.len())
+    }
+
+    #[inline]
+    pub(crate) fn match_ucs2_at(&self, text: &[u16], start: usize) -> Option<usize> {
+        if self.anchored && start != 0 {
+            return None;
+        }
+        let wide = self.wide.as_ref()?;
+        text.get(start..)
+            .is_some_and(|tail| tail.starts_with(&wide.units))
+            .then_some(start + wide.units.len())
+    }
+
+    #[inline]
+    pub(crate) fn find_ucs2_from(&self, text: &[u16], start: usize) -> Option<api::Range> {
+        if start > text.len() {
+            return None;
+        }
+        if self.anchored {
+            let end = self.match_ucs2_at(text, start)?;
+            return Some(start..end);
+        }
+        let wide = self.wide.as_ref()?;
+        let tail = &text[start..];
+        let offset = if wide.units.len() == 1 {
+            crate::indexing::find_u16(tail, wide.units[0])?
+        } else {
+            crate::indexing::find_u16_literal(tail, &wide.units)?
+        };
+        let pos = start + offset;
+        Some(pos..pos + wide.units.len())
+    }
+
+    #[inline]
+    pub(crate) fn match_utf16_at(&self, text: &[u16], start: usize) -> Option<usize> {
+        if self.anchored && start != 0 {
+            return None;
+        }
+        if let Some(wide) = self.wide.as_ref()
+            && wide.unicode_safe
+        {
+            return text
+                .get(start..)
+                .is_some_and(|tail| tail.starts_with(&wide.units))
+                .then_some(start + wide.units.len());
+        }
+        let input = crate::indexing::Utf16Input::new(text, true);
+        let pos = crate::indexing::InputIndexer::try_move_right(
+            &input,
+            crate::indexing::InputIndexer::left_end(&input),
+            start,
+        )?;
+        let end = crate::indexing::InputIndexer::match_literal(&input, pos, &self.codepoints)?;
+        Some(crate::indexing::InputIndexer::pos_to_offset(&input, end))
+    }
+
+    #[inline]
+    pub(crate) fn find_utf16_from(&self, text: &[u16], start: usize) -> Option<api::Range> {
+        if start > text.len() {
+            return None;
+        }
+        if self.anchored {
+            let end = self.match_utf16_at(text, start)?;
+            return Some(start..end);
+        }
+        if let Some(wide) = self.wide.as_ref()
+            && wide.unicode_safe
+        {
+            let tail = &text[start..];
+            let offset = if wide.units.len() == 1 {
+                crate::indexing::find_u16(tail, wide.units[0])?
+            } else {
+                crate::indexing::find_u16_literal(tail, &wide.units)?
+            };
+            let pos = start + offset;
+            return Some(pos..pos + wide.units.len());
+        }
+        let input = crate::indexing::Utf16Input::new(text, true);
+        let pos = crate::indexing::InputIndexer::try_move_right(
+            &input,
+            crate::indexing::InputIndexer::left_end(&input),
+            start,
+        )?;
+        let range = crate::indexing::InputIndexer::find_literal(&input, pos, self)?;
+        Some(
+            crate::indexing::InputIndexer::pos_to_offset(&input, range.start)
+                ..crate::indexing::InputIndexer::pos_to_offset(&input, range.end),
+        )
     }
 }
 
 #[cfg(feature = "utf16")]
 impl StartChar {
     /// Find a literal prefix or required first character after any zero-width instructions.
-    pub(crate) fn from_insns(insns: &[Insn]) -> Option<Self> {
+    pub(crate) fn from_insns(insns: &[Insn], brackets: &[CompiledBracket]) -> Option<Self> {
         let mut ip = 0;
         while let Some(insn) = insns.get(ip) {
             match insn {
@@ -331,7 +486,7 @@ impl StartChar {
                 | Insn::WordBoundaryUnicodeICase { .. } => ip += 1,
                 Insn::Loop1CharBody { min_iters: 1.., .. } => {
                     // Only the loop body's character is guaranteed at the start.
-                    return Self::from_single_insn(insns.get(ip + 1)?);
+                    return Self::from_single_insn(insns.get(ip + 1)?, brackets);
                 }
                 Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
                     ip = *continuation as usize;
@@ -339,7 +494,7 @@ impl StartChar {
                 Insn::Alt { .. } | Insn::EndAnchoredCharLoop { .. } => {
                     return Self::from_anchored_branches(insns, ip);
                 }
-                _ => return Self::from_single_insn(insn),
+                _ => return Self::from_single_insn(insn, brackets),
             }
         }
         None
@@ -385,13 +540,42 @@ impl StartChar {
             .then(|| Self::Anchors(anchors.into_boxed_slice()))
     }
 
-    fn from_single_insn(insn: &Insn) -> Option<Self> {
+    pub(crate) fn from_charset(set: [u32; MAX_CHAR_SET_LENGTH]) -> Self {
+        let mut unique = [0u32; MAX_CHAR_SET_LENGTH];
+        let mut len = 0usize;
+        for &c in &set {
+            if !unique[..len].contains(&c) {
+                unique[len] = c;
+                len += 1;
+            }
+        }
+        match len {
+            1 => Self::Single(unique[0]),
+            2 => Self::Pair([unique[0], unique[1]]),
+            3 => Self::Triple([unique[0], unique[1], unique[2]]),
+            _ => Self::Set(set),
+        }
+    }
+
+    fn from_single_insn(insn: &Insn, brackets: &[CompiledBracket]) -> Option<Self> {
         match insn {
             Insn::Char(ch) => Some(Self::Single(*ch)),
-            Insn::CharSet(set) => Some(Self::Set(*set)),
+            Insn::CharSet(set) => Some(Self::from_charset(*set)),
             Insn::AsciiBracket(bitmap) => Some(Self::AsciiBracket(*bitmap)),
+            &Insn::Bracket(idx) => Some(Self::Bracket(Box::new(brackets[idx].clone()))),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_fast_simd(&self) -> bool {
+        matches!(
+            self,
+            Self::Single(_)
+                | Self::Pair(_)
+                | Self::Triple(_)
+                | Self::Literal { .. }
+                | Self::Anchors(_)
+        )
     }
 }
 
@@ -399,6 +583,14 @@ impl StartChar {
 pub struct CompiledRegex {
     // Sequence of instructions.
     pub insns: Vec<Insn>,
+
+    // Capture-stripped instruction stream for range-only execution when no backrefs exist.
+    #[cfg(feature = "utf16")]
+    pub(crate) insns_no_captures: Option<Box<[Insn]>>,
+
+    // Number of remaining EnterLoop instructions in `insns_no_captures`.
+    #[cfg(feature = "utf16")]
+    pub(crate) loops_no_captures: u32,
 
     // The bracket contents, indexed by the value of the `Bracket` instruction.
     pub brackets: Vec<CompiledBracket>,

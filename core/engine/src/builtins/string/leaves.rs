@@ -8,7 +8,7 @@ use std::cmp::{max, min};
 
 use super::String;
 use crate::{
-    Context, JsString, JsValue,
+    Context, JsStr, JsString, JsValue,
     native_function::{NativeFunctionPointer, leaf::LeafFunction},
     value::IntegerOrInfinity,
 };
@@ -142,12 +142,63 @@ fn substring(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
 }
 
 fn from_char_code(_: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
-    let mut units = Vec::with_capacity(args.len());
+    if args.is_empty() {
+        return Some(crate::js_string!().into());
+    }
+    if args.len() == 1 {
+        let unit = args[0].as_i32()? as u16;
+        if unit <= 0xFF {
+            let byte = unit as u8;
+            return Some(JsString::from(JsStr::latin1(&[byte])).into());
+        }
+        return Some(crate::js_string!(&[unit][..]).into());
+    }
+    if args.len() <= 16 {
+        let mut stack = [0u8; 16];
+        let mut len = 0;
+        let mut wide: Option<Vec<u16>> = None;
+        for arg in args {
+            // `ToUint16` of an integer keeps its 16 low bits.
+            let unit = arg.as_i32()? as u16;
+            if let Some(units) = &mut wide {
+                units.push(unit);
+            } else if unit <= 0xFF {
+                stack[len] = unit as u8;
+                len += 1;
+            } else {
+                let mut units = Vec::with_capacity(args.len());
+                units.extend(stack[..len].iter().copied().map(u16::from));
+                units.push(unit);
+                wide = Some(units);
+            }
+        }
+        return Some(if let Some(units) = wide {
+            crate::js_string!(&units[..]).into()
+        } else {
+            JsString::from(JsStr::latin1(&stack[..len])).into()
+        });
+    }
+    let mut latin1 = Vec::with_capacity(args.len());
+    let mut wide: Option<Vec<u16>> = None;
     for arg in args {
         // `ToUint16` of an integer keeps its 16 low bits.
-        units.push(arg.as_i32()? as u16);
+        let unit = arg.as_i32()? as u16;
+        if let Some(units) = &mut wide {
+            units.push(unit);
+        } else if unit <= 0xFF {
+            latin1.push(unit as u8);
+        } else {
+            let mut units = Vec::with_capacity(args.len());
+            units.extend(latin1.iter().copied().map(u16::from));
+            units.push(unit);
+            wide = Some(units);
+        }
     }
-    Some(crate::js_string!(&units[..]).into())
+    Some(if let Some(units) = wide {
+        crate::js_string!(&units[..]).into()
+    } else {
+        JsString::from(JsStr::latin1(&latin1)).into()
+    })
 }
 
 /// Each leaf with its built-in.

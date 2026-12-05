@@ -43,10 +43,23 @@ impl BracketContents {
     }
 }
 
+/// Complement of a bracket's Latin-1 byte set when at most three bytes are excluded.
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Latin1Excluded {
+    None,
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+    Other,
+}
+
 /// Membership data for an emitted character class.
 #[derive(Debug, Clone)]
 pub struct CompiledBracket {
     latin1: ByteBitmap,
+    #[cfg(feature = "utf16")]
+    latin1_excluded: Latin1Excluded,
     contents: BracketContents,
 }
 
@@ -61,8 +74,33 @@ impl CompiledBracket {
         if contents.invert {
             latin1.bitnot();
         }
+        #[cfg(feature = "utf16")]
+        let latin1_excluded = {
+            let mut excluded = [0u8; 3];
+            let mut count = 0usize;
+            for b in 0u8..=u8::MAX {
+                if !latin1.contains(b) {
+                    if count < 3 {
+                        excluded[count] = b;
+                    }
+                    count += 1;
+                    if count > 3 {
+                        break;
+                    }
+                }
+            }
+            match count {
+                0 => Latin1Excluded::None,
+                1 => Latin1Excluded::One(excluded[0]),
+                2 => Latin1Excluded::Two(excluded[0], excluded[1]),
+                3 => Latin1Excluded::Three(excluded[0], excluded[1], excluded[2]),
+                _ => Latin1Excluded::Other,
+            }
+        };
         Self {
             latin1,
+            #[cfg(feature = "utf16")]
+            latin1_excluded,
             contents: contents.clone(),
         }
     }
@@ -73,6 +111,18 @@ impl CompiledBracket {
             return self.latin1.contains(cp as u8);
         }
         self.contents.cps.contains(cp) != self.contents.invert
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    pub(crate) fn latin1(&self) -> &ByteBitmap {
+        &self.latin1
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    pub(crate) fn latin1_excluded(&self) -> Latin1Excluded {
+        self.latin1_excluded
     }
 }
 

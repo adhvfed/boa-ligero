@@ -2,8 +2,6 @@
 
 use crate::api::Match;
 use crate::bytesearch;
-#[cfg(feature = "utf16")]
-use crate::bytesearch::ByteSet;
 use crate::cursor;
 use crate::cursor::{Backward, Direction, Forward};
 use crate::exec;
@@ -27,7 +25,7 @@ use crate::util::DebugCheckIndex;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 enum BacktrackInsn<Position: PositionType> {
     /// Restore the IP and position.
     SetPosition { ip: IP, pos: Position },
@@ -95,6 +93,19 @@ thread_local! {
 }
 
 #[cfg(all(feature = "utf16", feature = "std"))]
+#[cold]
+fn take_unit_bts() -> Vec<BacktrackInsn<IndexPosition<'static>>> {
+    UNIT_SCRATCH
+        .try_with(|slot| {
+            let mut scratch = slot.take();
+            let bts = core::mem::take(&mut scratch.bts);
+            slot.set(scratch);
+            bts
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(all(feature = "utf16", feature = "std"))]
 fn recycle_unit_scratch(mut scratch: MatchScratch<IndexPosition<'static>>) {
     // Bound the amount of storage retained after unusually large matches.
     let retained = scratch.bts.capacity() * size_of::<BacktrackInsn<IndexPosition<'static>>>()
@@ -104,17 +115,38 @@ fn recycle_unit_scratch(mut scratch: MatchScratch<IndexPosition<'static>>) {
         scratch.bts.clear();
         scratch.loops.clear();
         scratch.groups.clear();
-        let _ = UNIT_SCRATCH.try_with(|slot| slot.set(scratch));
+        let _ = UNIT_SCRATCH.try_with(|slot| {
+            let mut existing = slot.take();
+            if scratch.bts.capacity() > existing.bts.capacity() {
+                existing.bts = scratch.bts;
+            }
+            if scratch.loops.capacity() > existing.loops.capacity() {
+                existing.loops = scratch.loops;
+            }
+            if scratch.groups.capacity() > existing.groups.capacity() {
+                existing.groups = scratch.groups;
+            }
+            slot.set(existing);
+        });
     }
 }
 
 // The last checked loop instruction and its inclusive range of valid starts.
 type EndAnchoredLoopCache<Position> = (IP, Option<(Position, Position)>);
 
+enum LoopContinuation {
+    Goal,
+    #[cfg(feature = "utf16")]
+    Char(u32),
+    Other,
+}
+
 #[derive(Debug)]
 pub(crate) struct MatchAttempter<'a, Input: InputIndexer, Steps: StepCounter> {
     re: &'a CompiledRegex,
+    insns: &'a [Insn],
     scratch: MatchScratch<Input::Position>,
+    take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
     end_anchored_loop: EndAnchoredLoopCache<Input::Position>,
     /// Counts the steps of the match. See `steps`.
     steps: Steps,
@@ -126,6 +158,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         entry: Input::Position,
         track_captures: bool,
         mut scratch: MatchScratch<Input::Position>,
+        take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
         steps: Steps,
     ) -> Self {
         let groups = if track_captures {
@@ -133,15 +166,45 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         } else {
             0
         };
-        scratch
-            .loops
-            .resize(re.loops as usize, LoopData::new(entry));
-        scratch.groups.resize(groups, GroupData::new());
+        #[cfg(feature = "utf16")]
+        let (insns, loops): (&'a [Insn], usize) =
+            if !track_captures && let Some(stripped) = re.insns_no_captures.as_deref() {
+                (stripped, re.loops_no_captures as usize)
+            } else {
+                (&re.insns, re.loops as usize)
+            };
+        #[cfg(not(feature = "utf16"))]
+        let (insns, loops): (&'a [Insn], usize) = (&re.insns, re.loops as usize);
+        if loops != 0 {
+            scratch.loops.resize(loops, LoopData::new(entry));
+        }
+        if groups != 0 {
+            scratch.groups.resize(groups, GroupData::new());
+        }
         Self {
             re,
+            insns,
             scratch,
+            take_bts,
             end_anchored_loop: (IP::MAX, None),
             steps,
+        }
+    }
+
+    #[inline(always)]
+    fn continuation_hint(insns: &[Insn], mut ip: IP) -> LoopContinuation {
+        loop {
+            match insns.iat(ip) {
+                Insn::BeginCaptureGroup(_) | Insn::EndCaptureGroup(_) => {
+                    ip += 1;
+                }
+                Insn::Goal => return LoopContinuation::Goal,
+                #[cfg(feature = "utf16")]
+                &Insn::Char(c) => return LoopContinuation::Char(c),
+                #[cfg(feature = "utf16")]
+                &Insn::CharPair([c, _]) => return LoopContinuation::Char(c),
+                _ => return LoopContinuation::Other,
+            }
         }
     }
 
@@ -153,7 +216,12 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
 
     #[inline(always)]
     fn push_backtrack(&mut self, bt: BacktrackInsn<Input::Position>) {
-        self.scratch.bts.push(bt)
+        if self.scratch.bts.capacity() == 0
+            && let Some(take_bts) = self.take_bts.take()
+        {
+            self.scratch.bts = take_bts();
+        }
+        self.scratch.bts.push(bt);
     }
 
     #[inline(always)]
@@ -297,6 +365,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
     // with different matcher functions. This significantly reduces code duplication and compile times.
     fn with_scm_loop_impl<Dir: Direction>(
         re: &CompiledRegex,
+        insns: &[Insn],
         input: &Input,
         pos: Input::Position,
         min: usize,
@@ -304,8 +373,19 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         dir: Dir,
         ip: IP,
     ) -> Option<(Input::Position, Input::Position)> {
-        match re.insns.iat(ip + 1) {
+        match insns.iat(ip + 1) {
             &Insn::Char(c) => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_char(pos, max, c)
+                {
+                    return if max_pos - pos < min {
+                        None
+                    } else {
+                        Some((pos + min, max_pos))
+                    };
+                }
                 let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Char { c })
             }
@@ -315,27 +395,73 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
             }
             &Insn::Bracket(idx) => {
                 let bc = &re.brackets[idx];
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_bracket(pos, max, bc)
+                {
+                    return if max_pos - pos < min {
+                        None
+                    } else {
+                        Some((pos + min, max_pos))
+                    };
+                }
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Bracket { bc })
             }
-            Insn::AsciiBracket(bitmap) => Self::run_scm_loop_impl(
-                input,
-                pos,
-                min,
-                max,
-                dir,
-                scm::MatchByteSet { bytes: bitmap },
-            ),
+            Insn::AsciiBracket(bitmap) => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_ascii_bitmap(pos, max, bitmap)
+                {
+                    return if max_pos - pos < min {
+                        None
+                    } else {
+                        Some((pos + min, max_pos))
+                    };
+                }
+                Self::run_scm_loop_impl(
+                    input,
+                    pos,
+                    min,
+                    max,
+                    dir,
+                    scm::MatchByteSet { bytes: bitmap },
+                )
+            }
             Insn::MatchAny => {
+                if Dir::FORWARD && Input::FIXED_WIDTH {
+                    let avail = input.right_end() - pos;
+                    let matched = max.min(avail);
+                    return if matched < min {
+                        None
+                    } else {
+                        Some((pos + min, pos + matched))
+                    };
+                }
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::MatchAny::new())
             }
-            Insn::MatchAnyExceptLineTerminator => Self::run_scm_loop_impl(
-                input,
-                pos,
-                min,
-                max,
-                dir,
-                scm::MatchAnyExceptLineTerminator::new(),
-            ),
+            Insn::MatchAnyExceptLineTerminator => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_non_line_terminator(pos, max)
+                {
+                    return if max_pos - pos < min {
+                        None
+                    } else {
+                        Some((pos + min, max_pos))
+                    };
+                }
+                Self::run_scm_loop_impl(
+                    input,
+                    pos,
+                    min,
+                    max,
+                    dir,
+                    scm::MatchAnyExceptLineTerminator::new(),
+                )
+            }
             Insn::CharSet(chars) => {
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::CharSet { chars })
             }
@@ -367,7 +493,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::MatchByteSeq(bytes))
             }
             _ => {
-                unreachable!("Missing SCM: {:?}", re.insns.iat(ip + 1));
+                unreachable!("Missing SCM: {:?}", insns.iat(ip + 1));
             }
         }
     }
@@ -375,14 +501,22 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
     // Helper function for compute_max_pos to avoid duplication
     fn with_scm_compute_max<Dir: Direction>(
         re: &CompiledRegex,
+        insns: &[Insn],
         input: &Input,
         pos: Input::Position,
         limit: usize,
         dir: Dir,
         ip: IP,
     ) -> Option<Input::Position> {
-        let result = match re.insns.iat(ip + 1) {
+        let result = match insns.iat(ip + 1) {
             &Insn::Char(c) => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_char(pos, limit, c)
+                {
+                    return Some(max_pos);
+                }
                 let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
                 Self::compute_max_pos(input, pos, limit, dir, scm::Char { c })
             }
@@ -392,19 +526,47 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
             }
             &Insn::Bracket(idx) => {
                 let bc = &re.brackets[idx];
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_bracket(pos, limit, bc)
+                {
+                    return Some(max_pos);
+                }
                 Self::compute_max_pos(input, pos, limit, dir, scm::Bracket { bc })
             }
             Insn::AsciiBracket(bitmap) => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_ascii_bitmap(pos, limit, bitmap)
+                {
+                    return Some(max_pos);
+                }
                 Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSet { bytes: bitmap })
             }
-            Insn::MatchAny => Self::compute_max_pos(input, pos, limit, dir, scm::MatchAny::new()),
-            Insn::MatchAnyExceptLineTerminator => Self::compute_max_pos(
-                input,
-                pos,
-                limit,
-                dir,
-                scm::MatchAnyExceptLineTerminator::new(),
-            ),
+            Insn::MatchAny => {
+                if Dir::FORWARD && Input::FIXED_WIDTH {
+                    return Some(pos + limit.min(input.right_end() - pos));
+                }
+                Self::compute_max_pos(input, pos, limit, dir, scm::MatchAny::new())
+            }
+            Insn::MatchAnyExceptLineTerminator => {
+                #[cfg(feature = "utf16")]
+                if Dir::FORWARD
+                    && Input::FIXED_WIDTH
+                    && let Some(max_pos) = input.scan_non_line_terminator(pos, limit)
+                {
+                    return Some(max_pos);
+                }
+                Self::compute_max_pos(
+                    input,
+                    pos,
+                    limit,
+                    dir,
+                    scm::MatchAnyExceptLineTerminator::new(),
+                )
+            }
             Insn::CharSet(chars) => {
                 Self::compute_max_pos(input, pos, limit, dir, scm::CharSet { chars })
             }
@@ -436,7 +598,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                 Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
             }
             _ => {
-                unreachable!("Missing SCM: {:?}", re.insns.iat(ip + 1));
+                unreachable!("Missing SCM: {:?}", insns.iat(ip + 1));
             }
         };
         Some(result)
@@ -458,7 +620,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                 .is_some_and(|(earliest, latest)| earliest <= pos && pos <= latest);
         }
         let Some((minimum, maximum)) =
-            Self::with_scm_loop_impl(self.re, input, pos, min, max, dir, ip)
+            Self::with_scm_loop_impl(self.re, self.insns, input, pos, min, max, dir, ip)
         else {
             return false;
         };
@@ -478,6 +640,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         if self.end_anchored_loop.0 != ip {
             let starts = Self::with_scm_loop_impl(
                 self.re,
+                self.insns,
                 input,
                 input.right_end(),
                 min,
@@ -507,19 +670,41 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         ip: IP,
         greedy: bool,
     ) -> Option<IP> {
+        let continuation = ip + 2;
+        let hint = Self::continuation_hint(self.insns, continuation);
+
+        // If the continuation always succeeds immediately (e.g. Goal), we never need
+        // backtracking and non-greedy loops do not need max_pos at all.
+        if matches!(hint, LoopContinuation::Goal) {
+            let (min_pos, max_pos) = if greedy {
+                Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, max, dir, ip)?
+            } else {
+                Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, min, dir, ip)?
+            };
+            let target = if greedy { max_pos } else { min_pos };
+            self.steps.add(if Dir::FORWARD {
+                target - *pos
+            } else {
+                *pos - target
+            });
+            *pos = target;
+            return Some(continuation);
+        }
+
         // For non-greedy loops, we can avoid computing the maximum match eagerly.
         // We'll only compute it when we need to set up backtracking.
         let (min_pos, max_pos) = if greedy {
             // For greedy loops, compute both min and max positions
-            Self::with_scm_loop_impl(self.re, input, *pos, min, max, dir, ip)?
+            Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, max, dir, ip)?
         } else {
             // For non-greedy loops, initially only compute the minimum position
-            let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, *pos, min, min, dir, ip)?;
+            let (min_pos, _) =
+                Self::with_scm_loop_impl(self.re, self.insns, input, *pos, min, min, dir, ip)?;
 
             // For non-greedy loops, we only compute the max position if we need to set up backtracking
             let max_pos = if min < max {
                 // We need to compute the max for backtracking purposes
-                Self::with_scm_compute_max(self.re, input, min_pos, max - min, dir, ip)?
+                Self::with_scm_compute_max(self.re, self.insns, input, min_pos, max - min, dir, ip)?
             } else {
                 min_pos
             };
@@ -543,9 +728,38 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
             *pos - max_pos
         });
 
-        // Oh no where is the continuation? It's one past the loop body, which is one
-        // past the loop. Strap in!
-        let continuation = ip + 2;
+        #[cfg(feature = "utf16")]
+        if Dir::FORWARD
+            && Input::FIXED_WIDTH
+            && let LoopContinuation::Char(ch) = hint
+        {
+            if greedy {
+                if let Some(found) = input.rfind_codepoint_in(min_pos, max_pos, ch) {
+                    let target = found?;
+                    if min_pos != target {
+                        self.push_backtrack(BacktrackInsn::GreedyLoop1Char {
+                            continuation,
+                            min: min_pos,
+                            max: target,
+                        });
+                    }
+                    *pos = target;
+                    return Some(continuation);
+                }
+            } else if let Some(found) = input.find_codepoint_in(min_pos, max_pos, ch) {
+                let target = found?;
+                if target != max_pos {
+                    self.push_backtrack(BacktrackInsn::NonGreedyLoop1Char {
+                        continuation,
+                        min: target,
+                        max: max_pos,
+                    });
+                }
+                *pos = target;
+                return Some(continuation);
+            }
+        }
+
         if min_pos != max_pos {
             // Backtracking is possible.
             let bti = if greedy {
@@ -561,7 +775,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                     max: max_pos,
                 }
             };
-            self.scratch.bts.push(bti);
+            self.push_backtrack(bti);
         }
 
         // Start at the max (min) if greedy (nongreedy).
@@ -661,7 +875,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                 } => {
                     *ip = loop_ip + 1;
                     *pos = data.entry;
-                    let loop_fields = match &self.re.insns.iat(loop_ip) {
+                    let loop_fields = match &self.insns.iat(loop_ip) {
                         Insn::EnterLoop(loop_fields) => loop_fields,
                         _ => rs_unreachable!("EnterNonGreedyLoop must point at a loop instruction"),
                     };
@@ -701,6 +915,28 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         self.scratch.bts.pop();
                         continue;
                     }
+                    #[cfg(feature = "utf16")]
+                    if Dir::FORWARD
+                        && Input::FIXED_WIDTH
+                        && let LoopContinuation::Char(ch) =
+                            Self::continuation_hint(self.insns, *continuation)
+                    {
+                        let prev_max = input
+                            .next_left_pos(*max)
+                            .unwrap_or_else(|| rs_unreachable!("min != max"));
+                        if let Some(found) = input.rfind_codepoint_in(*min, prev_max, ch) {
+                            if let Some(target) = found {
+                                self.steps.add((*max - target).saturating_sub(1));
+                                *pos = target;
+                                *max = target;
+                                *ip = *continuation;
+                                return true;
+                            }
+                            self.steps.add(*max - *min);
+                            self.scratch.bts.pop();
+                            continue;
+                        }
+                    }
                     let newmax = if Dir::FORWARD {
                         input.next_left_pos(*max)
                     } else {
@@ -730,6 +966,28 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         // We have backtracked this loop as far as possible.
                         self.scratch.bts.pop();
                         continue;
+                    }
+                    #[cfg(feature = "utf16")]
+                    if Dir::FORWARD
+                        && Input::FIXED_WIDTH
+                        && let LoopContinuation::Char(ch) =
+                            Self::continuation_hint(self.insns, *continuation)
+                    {
+                        let next_min = input
+                            .next_right_pos(*min)
+                            .unwrap_or_else(|| rs_unreachable!("min != max"));
+                        if let Some(found) = input.find_codepoint_in(next_min, *max, ch) {
+                            if let Some(target) = found {
+                                self.steps.add((target - *min).saturating_sub(1));
+                                *pos = target;
+                                *min = target;
+                                *ip = *continuation;
+                                return true;
+                            }
+                            self.steps.add(*max - *min);
+                            self.scratch.bts.pop();
+                            continue;
+                        }
                     }
                     // Move in the direction of the cursor.
                     let newmin = if Dir::FORWARD {
@@ -766,6 +1024,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
         let re = self.re;
+        let insns = self.insns;
         // These are not really loops, they are just labels that we effectively 'goto'
         // to.
         #[allow(clippy::never_loop)]
@@ -783,7 +1042,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                     };
                 }
 
-                match re.insns.iat(ip) {
+                match insns.iat(ip) {
                     &Insn::Char(c) => {
                         let m = match <<Input as InputIndexer>::Element as ElementType>::try_from(c)
                         {
@@ -1103,6 +1362,41 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         next_or_bt!(true);
                     }
 
+                    &Insn::AltIfChar { ch, secondary } => {
+                        let saved = pos;
+                        let m =
+                            match <<Input as InputIndexer>::Element as ElementType>::try_from(ch) {
+                                Some(c) => scm::Char { c }.matches(input, dir, &mut pos),
+                                None => false,
+                            };
+                        if m {
+                            self.push_backtrack(BacktrackInsn::SetPosition {
+                                ip: secondary as IP,
+                                pos: saved,
+                            });
+                            ip += 2;
+                            continue 'nextinsn;
+                        }
+                        pos = saved;
+                        ip = secondary as IP;
+                        continue 'nextinsn;
+                    }
+
+                    &Insn::AltIfCharPair { pair, secondary } => {
+                        let saved = pos;
+                        if cursor::try_match_char_pair(input, dir, &mut pos, pair) {
+                            self.push_backtrack(BacktrackInsn::SetPosition {
+                                ip: secondary as IP,
+                                pos: saved,
+                            });
+                            ip += 3;
+                            continue 'nextinsn;
+                        }
+                        pos = saved;
+                        ip = secondary as IP;
+                        continue 'nextinsn;
+                    }
+
                     Insn::EnterLoop(fields) => {
                         // Entering a loop, not re-entering it.
                         self.scratch.loops.mat(fields.loop_id as usize).iters = 0;
@@ -1118,7 +1412,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                     }
 
                     &Insn::LoopAgain { begin } => {
-                        let act = match re.insns.iat(begin as IP) {
+                        let act = match insns.iat(begin as IP) {
                             Insn::EnterLoop(fields) => self.run_loop(fields, pos, begin as IP),
                             _ => rs_unreachable!("EnterLoop should always refer to loop field"),
                         };
@@ -1204,7 +1498,7 @@ pub struct BacktrackExecutor<'r, Input: InputIndexer, Steps: StepCounter = NoCou
 
 impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, Steps> {
     pub(crate) fn with_input(input: Input, re: &'r CompiledRegex, steps: Steps) -> Self {
-        Self::with_scratch(input, re, true, MatchScratch::new(), None, steps)
+        Self::with_scratch(input, re, true, MatchScratch::new(), None, None, steps)
     }
 
     fn with_scratch(
@@ -1212,6 +1506,7 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
         re: &'r CompiledRegex,
         capture_results: bool,
         scratch: MatchScratch<Input::Position>,
+        take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
         recycle: Option<fn(MatchScratch<Input::Position>)>,
         steps: Steps,
     ) -> Self {
@@ -1219,7 +1514,14 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
         let track_captures = capture_results || re.has_backreference;
         Self {
             input,
-            matcher: MatchAttempter::new(re, input.left_end(), track_captures, scratch, steps),
+            matcher: MatchAttempter::new(
+                re,
+                input.left_end(),
+                track_captures,
+                scratch,
+                take_bts,
+                steps,
+            ),
             capture_results,
             recycle,
         }
@@ -1236,6 +1538,19 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
         let end = self.matcher.try_at_pos(input, 0, start, Forward::new())?;
         Some(self.successful_match(start, end))
     }
+
+    #[cfg(feature = "utf16")]
+    pub(crate) fn find_first(&mut self, offset: usize) -> Option<Match> {
+        use crate::exec::MatchProducer;
+        let pos = self.initial_position(offset)?;
+        let mut next_start = None;
+        self.next_match(pos, &mut next_start)
+    }
+
+    #[cfg(feature = "utf16")]
+    pub(crate) fn find_first_range(&mut self, offset: usize) -> Option<Range<usize>> {
+        self.find_first(offset).map(|matched| matched.range)
+    }
 }
 
 #[cfg(feature = "utf16")]
@@ -1249,27 +1564,57 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>, Steps: StepCoun
         steps: Steps,
     ) -> Self {
         #[cfg(feature = "std")]
-        if re.plain_literal.is_none()
-            && let Ok(scratch) = UNIT_SCRATCH.try_with(core::cell::Cell::take)
-        {
-            return Self::with_scratch(
-                input,
-                re,
-                capture_results,
-                scratch,
-                Some(recycle_unit_scratch),
-                steps,
-            );
+        if re.plain_literal.is_none() {
+            let track_captures = capture_results || re.has_backreference;
+            let loops = if !track_captures && re.insns_no_captures.is_some() {
+                re.loops_no_captures
+            } else {
+                re.loops
+            };
+            let needs_upfront = loops != 0 || (track_captures && re.groups != 0);
+            if !needs_upfront {
+                return Self::with_scratch(
+                    input,
+                    re,
+                    capture_results,
+                    MatchScratch::new(),
+                    Some(take_unit_bts),
+                    Some(recycle_unit_scratch),
+                    steps,
+                );
+            }
+            if let Ok(scratch) = UNIT_SCRATCH.try_with(core::cell::Cell::take) {
+                return Self::with_scratch(
+                    input,
+                    re,
+                    capture_results,
+                    scratch,
+                    None,
+                    Some(recycle_unit_scratch),
+                    steps,
+                );
+            }
         }
 
-        Self::with_scratch(input, re, capture_results, MatchScratch::new(), None, steps)
+        Self::with_scratch(
+            input,
+            re,
+            capture_results,
+            MatchScratch::new(),
+            None,
+            None,
+            steps,
+        )
     }
 }
 
 impl<Input: InputIndexer, Steps: StepCounter> Drop for BacktrackExecutor<'_, Input, Steps> {
     fn drop(&mut self) {
         if let Some(recycle) = self.recycle {
-            recycle(core::mem::take(&mut self.matcher.scratch));
+            let s = &self.matcher.scratch;
+            if s.bts.capacity() != 0 || s.loops.capacity() != 0 || s.groups.capacity() != 0 {
+                recycle(core::mem::take(&mut self.matcher.scratch));
+            }
         }
     }
 }
@@ -1290,7 +1635,9 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
         let range = self.input.pos_to_offset(start)..self.input.pos_to_offset(end);
         if !self.capture_results {
-            self.matcher.scratch.groups.fill(GroupData::new());
+            if !self.matcher.scratch.groups.is_empty() {
+                self.matcher.scratch.groups.fill(GroupData::new());
+            }
             return Match {
                 range,
                 captures: Vec::new(),
@@ -1357,7 +1704,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         let input = self.input;
         // An initial set instruction has no state to restore after the scan.
         let at_start = matches!(
-            self.matcher.re.insns.first(),
+            self.matcher.insns.first(),
             Some(Insn::CharSet(_) | Insn::AsciiBracket(_))
         );
         loop {
@@ -1369,32 +1716,32 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
             {
                 return Some(matched);
             }
+            if self.matcher.steps.stopped() {
+                return None;
+            }
         }
     }
 
     #[cfg(feature = "utf16")]
-    fn next_match_with_literal_start(
+    fn next_match_with_finder(
         &mut self,
         mut pos: Input::Position,
         next_start: &mut Option<Input::Position>,
-        first: u32,
+        at_start: bool,
+        find: impl Fn(Input::Position) -> Option<Input::Position>,
     ) -> Option<Match> {
-        let at_start = matches!(self.matcher.re.insns.first(), Some(Insn::Char(_)));
+        let input = self.input;
         loop {
-            let start = self.input.find_codepoint(pos, first)?;
-            let (ip, entry) = if at_start {
-                (1, self.input.next_right_pos(start)?)
-            } else {
-                (0, start)
-            };
+            let start = find(pos)?;
+            let next = input.next_right_pos(start);
+            let (ip, entry) = if at_start { (1, next?) } else { (0, start) };
             if let Some(matched) = self.try_match_from(start, ip, entry, next_start) {
                 return Some(matched);
             }
-            pos = if at_start {
-                entry
-            } else {
-                self.input.next_right_pos(start)?
-            };
+            if self.matcher.steps.stopped() {
+                return None;
+            }
+            pos = next?;
         }
     }
 
@@ -1417,8 +1764,62 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
             if let Some(matched) = self.try_match_from(prefix.start, consumed, entry, next_start) {
                 return Some(matched);
             }
+            if self.matcher.steps.stopped() {
+                return None;
+            }
             // The next candidate can overlap the current one.
             pos = input.next_right_pos(prefix.start)?;
+        }
+    }
+
+    #[cfg(feature = "utf16")]
+    fn next_match_with_bounded_literal(
+        &mut self,
+        mut next_try: Input::Position,
+        next_start: &mut Option<Input::Position>,
+        literal: &PlainLiteral,
+        max_prefix: usize,
+    ) -> Option<Match> {
+        let input = self.input;
+        loop {
+            let lit = input.find_literal(next_try, literal)?;
+            let mut candidate = if Input::FIXED_WIDTH {
+                let lit_off = input.pos_to_offset(lit.start);
+                let min_off = input.pos_to_offset(next_try);
+                let back = max_prefix.min(lit_off - min_off);
+                input.try_move_left(lit.start, back).unwrap_or(next_try)
+            } else {
+                let mut start = lit.start;
+                for _ in 0..max_prefix {
+                    if start <= next_try {
+                        break;
+                    }
+                    let Some(prev) = input.next_left_pos(start) else {
+                        break;
+                    };
+                    if prev < next_try {
+                        start = next_try;
+                        break;
+                    }
+                    start = prev;
+                }
+                start
+            };
+
+            loop {
+                if let Some(matched) = self.try_match(candidate, next_start) {
+                    return Some(matched);
+                }
+                if self.matcher.steps.stopped() {
+                    return None;
+                }
+                if candidate == lit.start {
+                    break;
+                }
+                candidate = input.next_right_pos(candidate)?;
+            }
+
+            next_try = input.next_right_pos(lit.start)?;
         }
     }
 
@@ -1429,10 +1830,17 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         anchors: &[StartAnchor],
     ) -> Option<Input::Position> {
         let input = self.input;
+        if pos == input.left_end()
+            && anchors
+                .iter()
+                .any(|anchor| matches!(anchor, StartAnchor::AbsoluteStart))
+        {
+            return Some(pos);
+        }
         anchors
             .iter()
             .filter_map(|anchor| match *anchor {
-                StartAnchor::AbsoluteStart => (pos == input.left_end()).then_some(pos),
+                StartAnchor::AbsoluteStart => None,
                 StartAnchor::EndLoop {
                     ip,
                     min_iters,
@@ -1475,6 +1883,9 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
             if let Some(matched) = self.try_match(pos, next_start) {
                 return Some(matched);
             }
+            if self.matcher.steps.stopped() {
+                return None;
+            }
             // Didn't find it at this position, try the next one.
             pos = inp.next_right_pos(pos)?;
         }
@@ -1513,9 +1924,29 @@ impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
                 return self.try_match(pos, next_start);
             }
             let re = self.matcher.re;
+            let insns = self.matcher.insns;
+            let input = self.input;
             return match &re.start_char {
                 Some(StartChar::Single(ch)) => {
-                    self.next_match_with_literal_start(pos, next_start, *ch)
+                    let ch = *ch;
+                    let at_start = matches!(insns.first(), Some(Insn::Char(_)));
+                    self.next_match_with_finder(pos, next_start, at_start, |p| {
+                        input.find_codepoint(p, ch)
+                    })
+                }
+                Some(StartChar::Pair(pair)) => {
+                    let pair = *pair;
+                    let at_start = matches!(insns.first(), Some(Insn::CharSet(_)));
+                    self.next_match_with_finder(pos, next_start, at_start, |p| {
+                        input.find_codepoint_pair(p, pair)
+                    })
+                }
+                Some(StartChar::Triple(triple)) => {
+                    let triple = *triple;
+                    let at_start = matches!(insns.first(), Some(Insn::CharSet(_)));
+                    self.next_match_with_finder(pos, next_start, at_start, |p| {
+                        input.find_codepoint_triple(p, triple)
+                    })
                 }
                 Some(StartChar::Set(set)) => {
                     self.next_match_with_char_prefix(pos, next_start, |cp| {
@@ -1523,20 +1954,36 @@ impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
                     })
                 }
                 Some(StartChar::AsciiBracket(bitmap)) => {
-                    self.next_match_with_char_prefix(pos, next_start, |cp| {
-                        cp < 128 && bitmap.contains(cp as u8)
+                    let at_start = matches!(insns.first(), Some(Insn::AsciiBracket(_)));
+                    self.next_match_with_finder(pos, next_start, at_start, |p| {
+                        input.find_ascii_bitmap(p, bitmap)
+                    })
+                }
+                Some(StartChar::Bracket(bracket)) => {
+                    let at_start = matches!(insns.first(), Some(Insn::Bracket(_)));
+                    self.next_match_with_finder(pos, next_start, at_start, |p| {
+                        input.find_bracket(p, bracket)
                     })
                 }
                 Some(StartChar::Literal { literal, consumed }) => {
                     self.next_match_with_literal_prefix(pos, next_start, literal, *consumed)
                 }
+                Some(StartChar::BoundedLiteral {
+                    literal,
+                    max_prefix,
+                }) => self.next_match_with_bounded_literal(pos, next_start, literal, *max_prefix),
                 Some(StartChar::Anchors(anchors)) if Input::FIXED_WIDTH => {
-                    let first = self.first_anchored_start(pos, anchors)?;
-                    self.next_match_with_prefix_search(
-                        first,
-                        next_start,
-                        &bytesearch::EmptyString {},
-                    )
+                    let mut cand = self.first_anchored_start(pos, anchors)?;
+                    loop {
+                        if let Some(matched) = self.try_match(cand, next_start) {
+                            return Some(matched);
+                        }
+                        if self.matcher.steps.stopped() {
+                            return None;
+                        }
+                        let next = input.next_right_pos(cand)?;
+                        cand = self.first_anchored_start(next, anchors)?;
+                    }
                 }
                 Some(StartChar::Anchors(_)) | None => {
                     if self.contains_required_literal(pos) {

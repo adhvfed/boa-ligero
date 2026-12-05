@@ -482,19 +482,45 @@ impl String {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let result be the empty String.
-        let mut result = Vec::with_capacity(args.len());
+        match args {
+            [] => Ok(js_string!().into()),
+            [arg] => {
+                let cu = arg.to_uint16(context)?;
+                if cu <= 0xFF {
+                    let byte = [cu as u8];
+                    Ok(JsString::from(StrSlice::latin1(&byte)).into())
+                } else {
+                    let unit = [cu];
+                    Ok(JsString::from(StrSlice::utf16(&unit)).into())
+                }
+            }
+            _ => {
+                let mut result = Vec::with_capacity(args.len());
+                let mut all_latin1 = true;
 
-        // 2. For each element next of codeUnits, do
-        for next in args {
-            // a. Let nextCU be the code unit whose numeric value is ℝ(? ToUint16(next)).
-            let next_cu = next.to_uint16(context)?;
+                // 2. For each element next of codeUnits, do
+                for next in args {
+                    // a. Let nextCU be the code unit whose numeric value is ℝ(? ToUint16(next)).
+                    let next_cu = next.to_uint16(context)?;
+                    all_latin1 &= next_cu <= 0xFF;
 
-            // b. Set result to the string-concatenation of result and nextCU.
-            result.push(next_cu);
+                    // b. Set result to the string-concatenation of result and nextCU.
+                    result.push(next_cu);
+                }
+
+                // 3. Return result.
+                if all_latin1 {
+                    let mut latin1 = Latin1JsStringBuilder::with_capacity(result.len());
+                    for cu in result {
+                        latin1.push(cu as u8);
+                    }
+                    // SAFETY: Verified every code unit is <= 0xFF.
+                    Ok(unsafe { latin1.build_as_latin1() }.into())
+                } else {
+                    Ok(js_string!(&result[..]).into())
+                }
+            }
         }
-
-        // 3. Return result.
-        Ok(js_string!(&result[..]).into())
     }
 
     /// `String.prototype.toString ( )`
@@ -1583,6 +1609,12 @@ impl String {
 
         // 2. If regexp is an Object, then
         let regexp = args.get_or_undefined(0);
+        if let Some(regexp_obj) = regexp.as_object_borrowed()
+            && let Some(input) = o.as_string_borrowed()
+            && let Some(result) = RegExp::try_match_builtin(&regexp_obj, &input, true, context)
+        {
+            return result;
+        }
         if regexp.is_object() {
             // a. Let matcher be ? GetMethod(regexp, @@match).
             let matcher = regexp.get_method(JsSymbol::r#match(), context)?;

@@ -409,26 +409,46 @@ impl Call {
         if context.vm.trace || frame.code_block().traceable() {
             return Ok(false);
         }
-        let Some(input) = context
-            .vm
-            .stack
-            .calling_convention_get_argument(argument_count, 0)
-            .and_then(JsValue::as_string)
-        else {
+        if context.check_runtime_limits().is_err() {
             return Ok(false);
-        };
-        let Some(this) = context
-            .vm
-            .stack
-            .calling_convention_get_this(argument_count)
-            .as_object()
-        else {
-            return Ok(false);
-        };
-        if context.check_runtime_limits().is_err()
-            || !RegExp::try_discarded_exec(this, &input, context)?
-        {
-            return Ok(false);
+        }
+        if !context.requires_execution_checkpoints() {
+            let stack = &context.vm.stack;
+            let Some(input) = stack
+                .calling_convention_get_argument(argument_count, 0)
+                .and_then(JsValue::as_string_borrowed)
+            else {
+                return Ok(false);
+            };
+            let Some(this) = stack
+                .calling_convention_get_this(argument_count)
+                .as_object_borrowed()
+            else {
+                return Ok(false);
+            };
+            if !RegExp::try_discarded_exec_unchecked(&this, &input, context.intrinsics()) {
+                return Ok(false);
+            }
+        } else {
+            let Some(input) = context
+                .vm
+                .stack
+                .calling_convention_get_argument(argument_count, 0)
+                .and_then(JsValue::as_string)
+            else {
+                return Ok(false);
+            };
+            let Some(this) = context
+                .vm
+                .stack
+                .calling_convention_get_this(argument_count)
+                .as_object()
+            else {
+                return Ok(false);
+            };
+            if !RegExp::try_discarded_exec_borrowed(&this, &input, context)? {
+                return Ok(false);
+            }
         }
 
         // Keep the stack effect of Call. The following Pop consumes the placeholder.
@@ -440,19 +460,41 @@ impl Call {
     }
 
     fn try_literal_regexp_replace(argument_count: usize, context: &mut Context) -> JsResult<bool> {
-        let stack = &context.vm.stack;
-        let input = stack.calling_convention_get_this(argument_count);
-        let Some(pattern) = stack.calling_convention_get_argument(argument_count, 0) else {
-            return Ok(false);
+        let result = if !context.requires_execution_checkpoints()
+            && context.check_runtime_limits().is_ok()
+        {
+            let stack = &context.vm.stack;
+            let input = stack.calling_convention_get_this(argument_count);
+            let Some(pattern) = stack.calling_convention_get_argument(argument_count, 0) else {
+                return Ok(false);
+            };
+            let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
+                return Ok(false);
+            };
+            let Some(result) = RegExp::try_replace_literal_unchecked(
+                input,
+                pattern,
+                replacement,
+                context.intrinsics(),
+            ) else {
+                return Ok(false);
+            };
+            result
+        } else {
+            let stack = &context.vm.stack;
+            let input = stack.calling_convention_get_this(argument_count);
+            let Some(pattern) = stack.calling_convention_get_argument(argument_count, 0) else {
+                return Ok(false);
+            };
+            let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
+                return Ok(false);
+            };
+            let Some(replace) = RegExp::try_replace_literal(input, pattern, replacement, context)
+            else {
+                return Ok(false);
+            };
+            replace.run(context)?
         };
-        let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
-            return Ok(false);
-        };
-        let Some(replace) = RegExp::try_replace_literal(input, pattern, replacement, context)
-        else {
-            return Ok(false);
-        };
-        let result = replace.run(context)?;
         context
             .vm
             .stack
@@ -811,18 +853,26 @@ impl Call {
         // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
         // `Math.imul`, completes here without a native call. The leaf runs after the read of
         // the function object ends, because it can borrow any object, this one among them.
-        let (leaf, is_regexp_exec, is_string_replace) = {
+        enum NativeFastPath<L> {
+            None,
+            Leaf(L),
+            RegExpExec,
+            StringReplace,
+        }
+        let fast_path = {
             let read = |native: &NativeFunctionObject| {
-                let is_realm_builtin = |function| {
-                    native.f.is_pointer(function)
-                        && native.constructor.is_none()
-                        && native.realm.as_ref() == Some(context.realm())
-                };
-                (
-                    leaf_of(native),
-                    is_realm_builtin(RegExp::exec),
-                    is_realm_builtin(String::replace),
-                )
+                if let Some(leaf) = leaf_of(native) {
+                    return NativeFastPath::Leaf(leaf);
+                }
+                if native.constructor.is_none() && native.realm.as_ref() == Some(context.realm()) {
+                    if native.f.is_pointer(RegExp::exec) {
+                        return NativeFastPath::RegExpExec;
+                    }
+                    if native.f.is_pointer(String::replace) {
+                        return NativeFastPath::StringReplace;
+                    }
+                }
+                NativeFastPath::None
             };
             // SAFETY: The type was checked above. The stack slot of the function holds a
             // strong reference to it, and the read only copies fields, so nothing runs
@@ -842,18 +892,23 @@ impl Call {
             }
         };
 
-        if let Some(leaf) = leaf
-            && run_leaf(leaf, argument_count, context)
-        {
-            return Ok(CallOutcome::OnStack);
-        }
-
-        if is_regexp_exec && Self::try_discarded_regexp_exec(argument_count, context)? {
-            return Ok(CallOutcome::OnStack);
-        }
-
-        if is_string_replace && Self::try_literal_regexp_replace(argument_count, context)? {
-            return Ok(CallOutcome::OnStack);
+        match fast_path {
+            NativeFastPath::Leaf(leaf) => {
+                if run_leaf(leaf, argument_count, context) {
+                    return Ok(CallOutcome::OnStack);
+                }
+            }
+            NativeFastPath::RegExpExec => {
+                if Self::try_discarded_regexp_exec(argument_count, context)? {
+                    return Ok(CallOutcome::OnStack);
+                }
+            }
+            NativeFastPath::StringReplace => {
+                if Self::try_literal_regexp_replace(argument_count, context)? {
+                    return Ok(CallOutcome::OnStack);
+                }
+            }
+            NativeFastPath::None => {}
         }
 
         #[cfg(test)]
