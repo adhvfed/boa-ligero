@@ -71,6 +71,10 @@
 //!   empties the cache and marks the heap as gone, so a later cache miss panics. The arena
 //!   keeps all its chunks mapped while it still has reserved raw slots, so an owner that
 //!   outlives the heap reads mapped memory, and a slot it gives back stays in the cache.
+//!
+//! A box with trailing storage shares the slot with a separate lease. After the box drops,
+//! any surviving lease keeps the slot reserved. The last lease queues it for the next trim
+//! (A10), so it cannot be reused during the sweep.
 
 use std::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
@@ -443,6 +447,8 @@ pub(crate) struct Arena {
     raw_classes: [SizeClass; CLASSES],
     /// Raw slots that are reserved and not released.
     raw_live: usize,
+    /// Boxes already dropped whose trailing storage still leases the slot.
+    deferred_boxes: usize,
     /// The first of the chunks with free pages.
     chunks_with_free: Option<NonNull<Chunk>>,
     /// The free pages of all chunks.
@@ -459,6 +465,7 @@ impl Default for Arena {
             classes: [SizeClass::default(); CLASSES],
             raw_classes: [SizeClass::default(); CLASSES],
             raw_live: 0,
+            deferred_boxes: 0,
             chunks_with_free: None,
             free_pages: 0,
             chunks: 0,
@@ -476,6 +483,26 @@ impl Arena {
     #[inline]
     pub(crate) const fn class_of<T: Trace + 'static>() -> usize {
         size_of::<GcBox<T>>().div_ceil(BOX_ALIGNMENT)
+    }
+
+    /// Counts a box whose head dropped while a lease of its trailing storage lives.
+    pub(crate) fn defer_box_release(&mut self) {
+        self.deferred_boxes += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn deferred_boxes(&self) -> usize {
+        self.deferred_boxes
+    }
+
+    /// Takes a slot from the existing free list, without refilling or mapping pages.
+    #[inline]
+    pub(crate) fn try_reserve_box_class(&mut self, class: usize) -> Option<Slot> {
+        let free = &mut self.classes[class].free;
+        let slot = (*free)?;
+        // SAFETY: The slot is the first of the class's free list (A2).
+        *free = unsafe { next_free(slot) };
+        Some(slot)
     }
 
     /// Returns an uninitialized slot for a box of size class `class`.
@@ -945,10 +972,9 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        if self.raw_live > 0 {
-            // A10: a raw slot outlives the heap, for example in storage kept in a thread-local
-            // that is destroyed after `BOA_GC`. Its owner may still read it, so every chunk
-            // stays mapped.
+        if self.raw_live > 0 || self.deferred_boxes > 0 {
+            // A raw slot or a trailing-storage lease outlives the heap, for example in a
+            // thread-local destroyed after `BOA_GC`. Keep its backing chunks mapped.
             return;
         }
         // The collector drops and releases every box before it drops the arena, and every raw
@@ -1008,6 +1034,17 @@ impl ReleaseBatch {
         debug_assert!(!unsafe { Page::of(slot).as_ref() }.raw.get());
         // SAFETY: The caller ensures that no live box uses the slot.
         unsafe { self.push_slot(arena, slot) };
+    }
+
+    /// Gives back a box slot whose last trailing-storage lease has ended.
+    ///
+    /// # Safety
+    /// The box must have been dropped and accounted for by `Arena::defer_box_release`.
+    /// Neither its head nor its tail may be used again.
+    pub(crate) unsafe fn release_deferred_box(&mut self, arena: &mut Arena, slot: Slot) {
+        arena.deferred_boxes -= 1;
+        // SAFETY: The caller guarantees the whole box slot is unused.
+        unsafe { self.release(arena, slot.cast()) };
     }
 
     /// Gives back a raw slot.

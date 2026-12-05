@@ -9,8 +9,49 @@ pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;
 
 use crate::{JsResult, JsValue};
-use boa_gc::{Finalize, Trace};
-use std::cell::Cell;
+use boa_gc::{Finalize, Trace, custom_trace};
+use std::{
+    cell::Cell,
+    ops::{Deref, DerefMut},
+};
+
+/// Direct binding slots. Only object values own GC edges.
+#[derive(Debug, Default, Finalize)]
+pub(crate) struct BindingValues(Vec<Option<JsValue>>);
+
+impl BindingValues {
+    fn uninitialized(count: u32) -> Self {
+        Self(vec![None; count as usize])
+    }
+}
+
+impl Deref for BindingValues {
+    type Target = Vec<Option<JsValue>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for BindingValues {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// SAFETY: Each initialized object binding contributes exactly one GC edge. Other values
+// own no GC edges, and their normal destructors still run when the binding vector drops.
+unsafe impl Trace for BindingValues {
+    custom_trace!(this, mark, {
+        for value in this.0.iter().flatten() {
+            if let Some(object) = value.as_object_borrowed() {
+                mark(&*object);
+            }
+        }
+    });
+}
 
 /// A declarative environment holds binding values at runtime.
 ///

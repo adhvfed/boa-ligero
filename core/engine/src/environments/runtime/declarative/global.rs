@@ -1,16 +1,17 @@
+use super::BindingValues;
 use crate::JsValue;
 use boa_gc::{Finalize, GcRefCell, Trace};
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct GlobalEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
+    bindings: GcRefCell<BindingValues>,
 }
 
 impl GlobalEnvironment {
     /// Creates a new `GlobalEnvironment`.
     pub(crate) fn new() -> Self {
         Self {
-            bindings: GcRefCell::new(Vec::new()),
+            bindings: GcRefCell::new(BindingValues::default()),
         }
     }
 
@@ -66,7 +67,7 @@ impl GlobalEnvironment {
     }
 
     /// Gets the bindings of this poisonable environment.
-    pub(crate) const fn bindings(&self) -> &GcRefCell<Vec<Option<JsValue>>> {
+    pub(crate) const fn bindings(&self) -> &GcRefCell<BindingValues> {
         &self.bindings
     }
 }

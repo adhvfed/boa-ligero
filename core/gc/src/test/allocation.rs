@@ -9,6 +9,8 @@ mod miri {
     #[test]
     fn gc_basic_cell_allocation() {
         run_test(|| {
+            // The test counts collections, so stress must not add any.
+            super::super::without_stress();
             let gc_cell = Gc::new(GcRefCell::new(16_u16));
 
             force_collect();
@@ -21,6 +23,8 @@ mod miri {
     #[test]
     fn gc_basic_pointer_alloc() {
         run_test(|| {
+            // The test counts collections, so stress must not add any.
+            super::super::without_stress();
             let gc = Gc::new(16_u8);
 
             force_collect();
@@ -148,6 +152,10 @@ mod miri {
 
             const SIZE: usize = size_of::<GcBox<S>>();
             const COUNT: usize = 1_000_000;
+
+            // This test checks stack usage on a deep chain. Collecting the entire growing
+            // chain after each allocation would make setup quadratic under GC stress.
+            super::super::without_stress();
 
             let mut root = Gc::new(S { i: 0, next: None });
             for i in 1..COUNT {

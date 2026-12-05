@@ -1,17 +1,18 @@
+use super::BindingValues;
 use boa_gc::{Finalize, GcRefCell, Trace};
 
 use crate::JsValue;
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct LexicalEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
+    bindings: GcRefCell<BindingValues>,
 }
 
 impl LexicalEnvironment {
     /// Creates a new `LexicalEnvironment`.
     pub(crate) fn new(bindings: u32) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![None; bindings as usize]),
+            bindings: GcRefCell::new(BindingValues::uninitialized(bindings)),
         }
     }
 
@@ -68,7 +69,7 @@ impl LexicalEnvironment {
 
     /// Gets the bindings of this poisonable environment.
     #[expect(dead_code)]
-    pub(crate) const fn bindings(&self) -> &GcRefCell<Vec<Option<JsValue>>> {
+    pub(crate) const fn bindings(&self) -> &GcRefCell<BindingValues> {
         &self.bindings
     }
 }
