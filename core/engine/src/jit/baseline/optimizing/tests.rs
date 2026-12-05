@@ -2227,7 +2227,9 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = Tier::new(8, true).expect("host optimizer");
     tier.collect = true;
-    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
     optimized.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
@@ -2512,7 +2514,9 @@ fn optimized_loop_kernel_handles_overflow_storage_transition_oob_and_preemption(
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = Tier::new(8, true).expect("host optimizer");
     tier.collect = true;
-    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
     optimized.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
