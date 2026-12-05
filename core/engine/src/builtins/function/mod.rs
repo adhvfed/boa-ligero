@@ -1227,7 +1227,8 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
     if frame.code_block().argument_prologue_end != 0
         && !cfg!(feature = "trace")
         && (!context.collects_jit_feedback() || boxed_entry)
-        && !context.requires_execution_checkpoints()
+        && (!context.requires_execution_checkpoints()
+            || (boxed_entry && !context.requires_exact_instruction_budget()))
     {
         #[cfg(all(test, feature = "jit", not(feature = "trace")))]
         if boxed_entry {

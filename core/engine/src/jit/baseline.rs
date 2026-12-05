@@ -5,7 +5,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_module::{Linkage, Module};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::vm::opcode::{
     Instruction, InstructionIterator, JIT_BASELINE_OPS, JIT_BASELINE_UNMETERED_OPS,
@@ -250,6 +250,31 @@ impl Plan {
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let loop_signature = optimizing::loops::Site::signature(&mut builder, &*backend.module);
 
+        let preemption_signature = (!budgeted).then(|| {
+            let mut signature = backend.module.make_signature();
+            signature
+                .params
+                .extend([AbiParam::new(ptr), AbiParam::new(types::I32)]);
+            signature.returns.push(AbiParam::new(types::I64));
+            builder.import_signature(signature)
+        });
+        let backward_targets: FxHashSet<u32> = if preemption_signature.is_some() {
+            self.operations
+                .iter()
+                .flat_map(|op| {
+                    op.targets
+                        .iter()
+                        .copied()
+                        .filter(move |&target| target <= op.pc)
+                })
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
+        if let Some(signature) = preemption_signature {
+            super::emit_preemption_check(&mut builder, ptr, signature, ctx, start_pc, exit);
+        }
+
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
         if code.argument_prologue_end != 0
@@ -328,9 +353,15 @@ impl Plan {
                 None
             };
             builder.switch_to_block(blocks[&operation.pc]);
+            if let Some(signature) = preemption_signature
+                && backward_targets.contains(&operation.pc)
+            {
+                let pc = builder.ins().iconst(types::I32, i64::from(operation.pc));
+                super::emit_preemption_check(&mut builder, ptr, signature, ctx, pc, exit);
+            }
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             if let Some(site) = loops.iter().find(|site| site.header == operation.pc) {
-                site.emit(&mut builder, loop_signature, ctx, &blocks);
+                site.emit(&mut builder, loop_signature, ctx, &blocks, exit);
             }
             #[cfg(not(feature = "trace"))]
             if operation.pc == 0

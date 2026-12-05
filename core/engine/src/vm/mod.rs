@@ -119,6 +119,16 @@ pub(crate) const MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS: usize =
 // The documentation of `Context::replace_execution_deadline` states this limit.
 const _: () = assert!(MAX_INSTRUCTIONS_BETWEEN_CLOCK_READS == 191);
 
+/// Countdown refill for JIT preemption checks when neither an execution
+/// deadline nor an interrupt handle is active.
+#[cfg(feature = "jit")]
+pub(crate) const JIT_PREEMPTION_IDLE_COUNTDOWN: i32 = 1 << 20;
+
+/// Countdown refill for JIT preemption checks when an execution deadline or
+/// interrupt handle is active.
+#[cfg(feature = "jit")]
+pub(crate) const JIT_PREEMPTION_ACTIVE_COUNTDOWN: i32 = 4_096;
+
 #[cfg(test)]
 #[cfg_attr(
     feature = "trace",
@@ -2045,9 +2055,51 @@ impl Context {
                 Ok(())
             };
         }
-        if std::time::Instant::now() >= deadline {
+        if self.requested_deadline.is_some() && std::time::Instant::now() >= deadline {
             return Err(crate::error::EngineError::ExecutionDeadlineExceeded);
         }
+        Ok(())
+    }
+
+    /// Cold preemption check invoked by JIT code when `preemption_countdown <= 0`.
+    ///
+    /// Performs no JS execution or GC allocations so all unboxed JIT values and
+    /// borrowed `JsObject` handles remain valid across an `Ok(())` return.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    pub(crate) fn check_jit_preemption(&mut self) -> Result<(), crate::error::EngineError> {
+        if self.execution_deadline.is_none() {
+            self.preemption_countdown = JIT_PREEMPTION_IDLE_COUNTDOWN;
+            return Ok(());
+        }
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(crate::context::InterruptHandle::is_interrupted)
+        {
+            self.preemption_countdown = 0;
+            self.execution_deadline_check_countdown = 0;
+            return Err(crate::error::EngineError::Interrupted);
+        }
+        #[cfg(test)]
+        if let Some(expired) = clock_probe::read(self.instruction_budget_remaining) {
+            return if expired {
+                self.preemption_countdown = 0;
+                self.execution_deadline_check_countdown = 0;
+                Err(crate::error::EngineError::ExecutionDeadlineExceeded)
+            } else {
+                self.preemption_countdown = JIT_PREEMPTION_ACTIVE_COUNTDOWN;
+                Ok(())
+            };
+        }
+        if let Some(deadline) = self.requested_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            self.preemption_countdown = 0;
+            self.execution_deadline_check_countdown = 0;
+            return Err(crate::error::EngineError::ExecutionDeadlineExceeded);
+        }
+        self.preemption_countdown = JIT_PREEMPTION_ACTIVE_COUNTDOWN;
         Ok(())
     }
 
@@ -2117,7 +2169,7 @@ impl Context {
         }
     }
 
-    fn handle_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
+    pub(crate) fn handle_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
         // Capture the backtrace early, before any exception handler check,
         // so that errors caught by internal handlers (e.g. async module
         // evaluation) still carry source position information.
@@ -2263,6 +2315,33 @@ impl Context {
         }
     }
 
+    /// Unwind the VM for an uncatchable JIT preemption error (`Interrupted` or
+    /// `ExecutionDeadlineExceeded`) and return `JIT_BREAK_BIT`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_handle_preemption(
+        &mut self,
+        error: crate::error::EngineError,
+        pc: u32,
+    ) -> u64 {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
+        self.vm.frame_mut().pc = pc;
+        match self.handle_error(error.into()) {
+            ControlFlow::Break(record) => {
+                self.vm.jit_exit_pending = Some(JitExit {
+                    kind: JitExitKind::Budget,
+                    reason: JitExitReason::RuntimeLimit,
+                    pc,
+                });
+                self.vm.jit_pending = Some(record);
+                JIT_BREAK_BIT
+            }
+            ControlFlow::Continue(()) => {
+                unreachable!("preemption errors are uncatchable")
+            }
+        }
+    }
+
     fn handle_yield(&mut self) -> ControlFlow<CompletionRecord> {
         let result = self.vm.take_return_value();
         if self.vm.frame().exit_early() {
@@ -2404,10 +2483,6 @@ impl Context {
     fn uses_prepaid_instructions(&self) -> bool {
         #[cfg(test)]
         if clock_probe::canonical_dispatch() {
-            return false;
-        }
-        #[cfg(feature = "jit")]
-        if self.active_jit_backend_id != 0 {
             return false;
         }
         self.requires_execution_checkpoints()

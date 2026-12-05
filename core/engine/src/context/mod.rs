@@ -127,10 +127,16 @@ pub struct Context {
     /// The deadline that the embedder set. `execution_deadline` is this, or
     /// a time far ahead when there is an interrupt handle, so that the
     /// interrupt flag is checked where the clock is read.
-    requested_deadline: Option<Instant>,
+    pub(crate) requested_deadline: Option<Instant>,
     /// The flag of [`Context::interrupt_handle`], once there is one.
     pub(crate) interrupt: Option<InterruptHandle>,
     pub(crate) execution_deadline_check_countdown: u8,
+    /// Countdown for periodic JIT preemption checks (interrupt handle and
+    /// execution deadline). Decremented at JIT function entries and loop
+    /// backedges; when `<= 0`, a cold helper checks for preemption and refills
+    /// the countdown.
+    #[cfg(feature = "jit")]
+    pub(crate) preemption_countdown: i32,
     /// Instructions that the metered interpreter loop has charged to the
     /// budget and the deadline countdown before it runs them. Zero outside
     /// that loop. The budget that remains is this plus
@@ -723,6 +729,10 @@ impl Context {
         self.instruction_budget_remaining = None;
         self.prepaid_instructions = 0;
         self.execution_checkpoints_required = self.execution_deadline.is_some();
+        #[cfg(feature = "jit")]
+        if self.execution_deadline.is_some() {
+            self.preemption_countdown = 0;
+        }
     }
 
     /// Replaces the deadline checked during ECMAScript bytecode execution and
@@ -735,10 +745,9 @@ impl Context {
     /// value.
     ///
     /// This deadline is cooperative: it is checked at VM instruction
-    /// boundaries, and by the regular expression engine while it matches. It
+    /// boundaries, at periodic JIT preemption points (function entries and loop
+    /// backedges), and by the regular expression engine while it matches. It
     /// cannot interrupt other long-running native operations.
-    /// With the JIT enabled, deadline checks use the same per-instruction path
-    /// as instruction-budget accounting.
     #[inline]
     pub fn replace_execution_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
         let previous = std::mem::replace(&mut self.requested_deadline, deadline);
@@ -779,6 +788,14 @@ impl Context {
         self.execution_deadline_check_countdown = 0;
         self.execution_checkpoints_required =
             self.execution_deadline.is_some() || self.instruction_budget_remaining.is_some();
+        #[cfg(feature = "jit")]
+        {
+            self.preemption_countdown = if self.execution_deadline.is_some() {
+                0
+            } else {
+                crate::vm::JIT_PREEMPTION_IDLE_COUNTDOWN
+            };
+        }
     }
 
     /// Returns whether bytecode execution has an active deadline.
@@ -788,11 +805,23 @@ impl Context {
         self.execution_deadline.is_some()
     }
 
-    /// Whether VM/JIT code must retain per-instruction accounting hooks.
+    /// Whether VM code must retain per-instruction accounting hooks (exact
+    /// instruction budget or execution deadline / interrupt handle).
     #[inline]
     #[must_use]
     pub(crate) const fn requires_execution_checkpoints(&self) -> bool {
         self.execution_checkpoints_required
+    }
+
+    /// Whether JIT code must stay in exact per-instruction accounting mode.
+    ///
+    /// Execution deadlines and interrupt handles without an instruction budget
+    /// use lightweight countdown preemption inside fast JIT code instead of
+    /// disabling JIT optimizations.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn requires_exact_instruction_budget(&self) -> bool {
+        self.instruction_budget_remaining.is_some()
     }
 
     /// Returns the amount of remaining instructions to be executed.
@@ -1717,6 +1746,8 @@ impl ContextBuilder {
             requested_deadline: None,
             interrupt: None,
             execution_deadline_check_countdown: 0,
+            #[cfg(feature = "jit")]
+            preemption_countdown: crate::vm::JIT_PREEMPTION_IDLE_COUNTDOWN,
             prepaid_instructions: 0,
             native_work_carry: 0,
             regex_steps_left: regress::STEP_CHECK_INTERVAL as isize,

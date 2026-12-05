@@ -10,10 +10,10 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{Linkage, Module};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    JsValue,
+    Context, JsValue,
     vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot},
 };
 
@@ -95,6 +95,12 @@ pub(in super::super) fn compile(
     else {
         unreachable!()
     };
+    let context_ptr = builder.ins().load(
+        WORD,
+        MemFlags::trusted(),
+        activation,
+        offset_of!(Activation, context) as i32,
+    );
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
     builder.append_block_param(returns, WORD);
@@ -102,6 +108,7 @@ pub(in super::super) fn compile(
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
         activation,
+        context: context_ptr,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
         // A loop that runs longer than the root areas have room for would
@@ -201,6 +208,7 @@ struct Signatures {
     runtime_call: SigRef,
     event: SigRef,
     boundary: SigRef,
+    preemption: SigRef,
 }
 
 impl Signatures {
@@ -229,6 +237,7 @@ impl Signatures {
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
+            preemption: signature(&[WORD], Some(types::I8)),
         }
     }
 }
@@ -396,6 +405,7 @@ struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     signatures: Signatures,
     activation: Value,
+    context: Value,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
@@ -405,6 +415,41 @@ struct Emitter<'a, 'b> {
 impl Emitter<'_, '_> {
     fn word(&mut self, value: usize) -> Value {
         self.builder.ins().iconst(WORD, value as i64)
+    }
+
+    fn emit_preemption_check(&mut self, miss: Block) {
+        let countdown_offset = offset_of!(Context, preemption_countdown) as i32;
+        let remaining = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.context,
+            countdown_offset,
+        );
+        let decremented = self.builder.ins().iadd_imm(remaining, -1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            decremented,
+            self.context,
+            countdown_offset,
+        );
+        let expired = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThanOrEqual, decremented, 0);
+        let slow = self.builder.create_block();
+        let passed = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        self.builder.ins().brif(expired, slow, &[], passed, &[]);
+
+        self.builder.switch_to_block(slow);
+        let preempted = self.helper(
+            self.signatures.preemption,
+            runtime::check_preemption as *const () as usize,
+            &[self.activation],
+        );
+        self.builder.ins().brif(preempted, miss, &[], passed, &[]);
+
+        self.builder.switch_to_block(passed);
     }
 
     fn immediate(&mut self, value: u64) -> Pair {
@@ -513,18 +558,35 @@ impl Emitter<'_, '_> {
             methods,
             spill,
         };
+        let backward_targets: FxHashSet<u32> = function
+            .plan
+            .operations
+            .iter()
+            .filter_map(|op| op.target.filter(|&target| target <= op.pc))
+            .collect();
         self.builder.ins().jump(frame.blocks[&0], &[]);
         for operation in &function.plan.operations {
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
-            self.operation(&frame, operation, callers);
+            let check_preemption = (callers.is_empty() && operation.pc == 0)
+                || backward_targets.contains(&operation.pc);
+            self.operation(&frame, operation, callers, check_preemption);
         }
     }
 
-    fn operation(&mut self, frame: &Frame<'_>, op: &Operation, callers: &[&Snapshot]) {
+    fn operation(
+        &mut self,
+        frame: &Frame<'_>,
+        op: &Operation,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+    ) {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
         let miss = self.builder.create_block();
+        if check_preemption {
+            self.emit_preemption_check(miss);
+        }
         let reg =
             |operand: crate::vm::opcode::RegisterOperand| frame.registers[usize::from(operand)];
         let mut next = frame.blocks.get(&op.next).copied();

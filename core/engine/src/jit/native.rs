@@ -1551,6 +1551,7 @@ struct Helpers {
     handle_return: Helper,
     consume_instruction_budget: Helper,
     refund_instruction_budget: Helper,
+    check_preemption: cranelift_codegen::ir::SigRef,
 }
 
 #[derive(Clone, Copy)]
@@ -1726,6 +1727,18 @@ impl<'a> NativeCompiler<'a> {
         let break_status = bcx.block_params(break_block)[0];
         bcx.ins().return_(&[break_status]);
 
+        let backward_targets: BTreeSet<usize> = if self.options.accounting.execution_checkpoints {
+            BTreeSet::new()
+        } else {
+            self.instructions
+                .instructions
+                .iter()
+                .filter_map(|(pc, _, instruction)| {
+                    branch_target(instruction).filter(|&target| target <= *pc)
+                })
+                .collect()
+        };
+
         for index in 0..self.instructions.instructions.len() {
             let (pc, next_pc, instruction) = {
                 let (pc, next_pc, instruction) = &self.instructions.instructions[index];
@@ -1737,6 +1750,16 @@ impl<'a> NativeCompiler<'a> {
 
             if self.options.accounting.execution_checkpoints {
                 self.emit_execution_checkpoint(&mut bcx, ctx_val, &helpers, pc, break_block);
+            } else if index == 0 || backward_targets.contains(&pc) {
+                let pc_val = bcx.ins().iconst(types::I32, pc as i64);
+                super::emit_preemption_check(
+                    &mut bcx,
+                    ptr,
+                    helpers.check_preemption,
+                    ctx_val,
+                    pc_val,
+                    break_block,
+                );
             }
 
             if !self.emit_instruction(
@@ -2194,6 +2217,12 @@ impl<'a> NativeCompiler<'a> {
                 &[ptr],
                 types::I64,
             ),
+            check_preemption: make(
+                super::jit_check_preemption as *const () as usize,
+                &[ptr, types::I32],
+                types::I64,
+            )
+            .signature,
         }
     }
 
@@ -5275,6 +5304,7 @@ struct LoopHelpers {
     increment_loop: Helper,
     consume_instruction_budget: Helper,
     refund_instruction_budget: Helper,
+    check_preemption: cranelift_codegen::ir::SigRef,
 }
 
 struct LoopRegionCompiler<'a> {
@@ -5335,6 +5365,8 @@ impl<'a> LoopRegionCompiler<'a> {
         let frame_rejected = bcx.create_block();
         let representation_rejected = bcx.create_block();
         let loop_exit = bcx.create_block();
+        let preempt_exit = bcx.create_block();
+        bcx.append_block_param(preempt_exit, types::I64);
 
         bcx.append_block_params_for_function_params(entry);
         bcx.switch_to_block(entry);
@@ -5408,15 +5440,41 @@ impl<'a> LoopRegionCompiler<'a> {
         );
         bcx.ins().return_(&[status]);
 
+        bcx.switch_to_block(preempt_exit);
+        let preempt_status = bcx.block_params(preempt_exit)[0];
+        bcx.ins().return_(&[preempt_status]);
+
+        let backward_targets: BTreeSet<usize> = if self.plan.key.budgeted {
+            BTreeSet::new()
+        } else {
+            self.region
+                .iter()
+                .filter_map(|inst| {
+                    branch_target(&inst.instruction).filter(|&target| target <= inst.pc)
+                })
+                .collect()
+        };
+
         for index in 0..self.region.len() {
             let instruction = self.region[index].clone();
             bcx.switch_to_block(code_blocks[index]);
-            if self.plan.key.budgeted
-                && self
+            if self.plan.key.budgeted {
+                if self
                     .emit_budget_guard(&mut bcx, ctx, &helpers, instruction.pc, index)
                     .is_none()
-            {
-                return Ok(None);
+                {
+                    return Ok(None);
+                }
+            } else if index == 0 || backward_targets.contains(&instruction.pc) {
+                let pc_val = bcx.ins().iconst(types::I32, instruction.pc as i64);
+                super::emit_preemption_check(
+                    &mut bcx,
+                    ptr,
+                    helpers.check_preemption,
+                    ctx,
+                    pc_val,
+                    preempt_exit,
+                );
             }
             let Some(()) = self.emit_instruction(
                 &mut bcx,
@@ -5576,6 +5634,12 @@ impl<'a> LoopRegionCompiler<'a> {
                 &[ptr],
                 types::I64,
             ),
+            check_preemption: make(
+                super::jit_check_preemption as *const () as usize,
+                &[ptr, types::I32],
+                types::I64,
+            )
+            .signature,
         }
     }
 
@@ -6054,7 +6118,7 @@ extern "C" fn jit_guard(
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
     let accounting_mode_matches =
-        context.requires_execution_checkpoints() == (charge_execution_checkpoints != 0);
+        context.requires_exact_instruction_budget() == (charge_execution_checkpoints != 0);
     let loop_mode_matches = (context.vm.runtime_limits.loop_iteration_limit() != u64::MAX)
         == (charge_loop_iterations != 0);
     if context.vm.frame().construct() || !accounting_mode_matches || !loop_mode_matches {
@@ -6080,7 +6144,7 @@ extern "C" fn jit_loop_entry_guard(
     let context = unsafe { &mut *context };
     let frame = context.vm.frame();
     let accounting_mode_matches =
-        context.requires_execution_checkpoints() == (charge_execution_checkpoints != 0);
+        context.requires_exact_instruction_budget() == (charge_execution_checkpoints != 0);
     let register_range_exists = register_count == frame.code_block.register_count
         && (register_count == 0
             || context
@@ -7373,7 +7437,7 @@ pub(super) fn call_prepared_leaf(
     continuation_pc: u32,
 ) -> Option<u64> {
     if context.vm.frame().pc != 0
-        || context.requires_execution_checkpoints()
+        || context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.active_jit_observes_interpreted_sites
     {
@@ -7384,6 +7448,7 @@ pub(super) fn call_prepared_leaf(
         .frame()
         .code_block
         .jit_leaf_entry(context.active_jit_backend_id)?;
+    context.give_back_prepaid_instructions();
     let status = entry(std::ptr::from_mut(context));
     if status & JIT_BREAK_BIT != 0 {
         return Some(status);
@@ -7487,12 +7552,17 @@ extern "C" fn jit_call_optimized(context: *mut Context, argument_count: u32, pc:
             super::baseline::try_optimized_call(context, argument_count as usize, pc, next)
         {
             if status == u64::from(next) {
-                if context.requires_execution_checkpoints() {
+                if context.requires_exact_instruction_budget() {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
                         next,
                     );
+                }
+                if context.preemption_countdown <= 0
+                    && let Err(error) = context.check_jit_preemption()
+                {
+                    return context.jit_handle_preemption(error, next);
                 }
                 return 0;
             }
@@ -7515,13 +7585,18 @@ extern "C" fn jit_call_generic(context: *mut Context, pc: u32) -> u64 {
         OPCODE_HANDLERS[Opcode::Call as usize],
     );
     if status == u64::from(next) {
-        if context.requires_execution_checkpoints() {
+        if context.requires_exact_instruction_budget() {
             // A host callback can activate an instruction budget.
             return JitExit::encode_with_reason(
                 JitExitKind::Deopt,
                 JitExitReason::EntryGuard,
                 next,
             );
+        }
+        if context.preemption_countdown <= 0
+            && let Err(error) = context.check_jit_preemption()
+        {
+            return context.jit_handle_preemption(error, next);
         }
         return 0;
     }

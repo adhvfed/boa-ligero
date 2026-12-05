@@ -300,7 +300,7 @@ struct Prepared {
 /// Computes the operands of the forwarded call and charges the instructions
 /// before it. Returns `None` when the canonical instructions must run instead,
 /// or the error of an execution deadline that has passed.
-fn prepare(context: &mut Context) -> Result<Option<Prepared>, EngineError> {
+fn prepare<const METERED: bool>(context: &mut Context) -> Result<Option<Prepared>, EngineError> {
     if context.observes_interpreter_instructions() || context.check_runtime_limits().is_err() {
         return Ok(None);
     }
@@ -313,18 +313,20 @@ fn prepare(context: &mut Context) -> Result<Option<Prepared>, EngineError> {
     };
     let call_pc = plan.call_pc;
     let after_call_pc = plan.after_call_pc;
-    let entry_instructions = plan.entry_instructions;
-    // The operands are computed without side effects, so a miss here leaves the
-    // canonical instructions to run one at a time.
-    if !context.try_charge_callee_instructions(entry_instructions) {
-        return Ok(None);
-    }
-    // The call that follows can take long, so the clock is read before it.
-    if context.requires_execution_checkpoints()
-        && let Err(error) = context.read_clock_if_due()
-    {
-        context.vm.frame_mut().pc = call_pc;
-        return Err(error);
+    if METERED {
+        let entry_instructions = plan.entry_instructions;
+        // The operands are computed without side effects, so a miss here leaves the
+        // canonical instructions to run one at a time.
+        if !context.try_charge_callee_instructions(entry_instructions) {
+            return Ok(None);
+        }
+        // The call that follows can take long, so the clock is read before it.
+        if context.requires_execution_checkpoints()
+            && let Err(error) = context.read_clock_if_due()
+        {
+            context.vm.frame_mut().pc = call_pc;
+            return Err(error);
+        }
     }
     Ok(Some(Prepared {
         operands,
@@ -414,7 +416,7 @@ pub(super) unsafe fn enter(
     _operands: NonNull<[u8]>,
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
-    match prepare(context) {
+    match prepare::<true>(context) {
         Ok(Some(prepared)) => {
             #[cfg(not(feature = "trace"))]
             if let Some(flow) = call_target(context, &prepared) {
@@ -449,11 +451,11 @@ pub(crate) extern "C" fn enter_native(
     // SAFETY: the unmetered boxed entry supplies an exclusively borrowed VM
     // and its live register slot. The staged operands belong to this frame.
     unsafe {
-        // The unmetered entry cannot charge instructions.
-        if (*context).requires_execution_checkpoints() {
+        // The unmetered entry cannot charge exact instruction budgets.
+        if (*context).requires_exact_instruction_budget() {
             return 0;
         }
-        let Ok(Some(prepared)) = prepare(&mut *context) else {
+        let Ok(Some(prepared)) = prepare::<false>(&mut *context) else {
             return 0;
         };
         let call_pc = stage_canonical(&mut *context, prepared);

@@ -602,6 +602,7 @@ impl Site {
         signature: SigRef,
         context: Value,
         blocks: &FxHashMap<u32, Block>,
+        exit: Block,
     ) {
         let interpret = builder.create_block();
         let attempt = builder.create_block();
@@ -630,6 +631,8 @@ impl Site {
             .ins()
             .call_indirect(signature, entry, &[context, site]);
         let resume = builder.inst_results(call)[0];
+        let preempt = builder.create_block();
+        builder.set_cold_block(preempt);
         let resume_points: Vec<_> = std::iter::once(interpret)
             .chain(
                 self.operations
@@ -638,10 +641,18 @@ impl Site {
                     .chain(self.exits.iter().map(|(pc, _)| *pc))
                     .map(|pc| blocks[&pc]),
             )
+            .chain(std::iter::once(preempt))
             .map(|block| builder.func.dfg.block_call(block, &[]))
             .collect();
         let table = builder.create_jump_table(JumpTableData::new(resume_points[0], &resume_points));
         builder.ins().br_table(resume, table);
+
+        builder.switch_to_block(preempt);
+        let status = builder
+            .ins()
+            .iconst(types::I64, crate::jit::JIT_BREAK_BIT as i64);
+        builder.ins().jump(exit, &[status.into()]);
+
         builder.switch_to_block(interpret);
     }
 
@@ -655,7 +666,18 @@ impl Site {
         index as u32 + 1
     }
 
-    fn enter(&self, context: &mut Context, tier: &mut Tier) -> Option<u32> {
+    fn preempt_resume_point(&self) -> u32 {
+        (self.operations.len() + self.exits.len() + 1) as u32
+    }
+
+    fn target_pc(&self, target: Target) -> u32 {
+        match target {
+            Target::Inside(index) => self.operations[index].pc,
+            Target::Outside(index) => self.exits[index].0,
+        }
+    }
+
+    fn enter(&self, context: &mut Context, tier: &mut Tier) -> Option<LoopEnterOutcome> {
         let mut kernels = self.kernels.borrow_mut();
         let exit = kernels.iter().find_map(|kernel| kernel.run(context));
         let exit = if let Some(exit) = exit {
@@ -684,6 +706,11 @@ impl Site {
 
         tier.stats.loop_entries += 1;
         tier.stats.loop_iterations = tier.stats.loop_iterations.saturating_add(exit.iterations);
+        if exit.failed == Some(Failure::Preempt) {
+            drop(kernels);
+            self.countdown.set(1);
+            return Some(LoopEnterOutcome::Preempt(exit.target));
+        }
         tier.stats.loop_exits += u64::from(exit.failed.is_some());
         if let Some(Failure::Overflow) = exit.failed
             && let Target::Inside(index) = exit.target
@@ -719,7 +746,7 @@ impl Site {
         } else {
             self.countdown.set(1);
         }
-        Some(self.resume_point(exit.target))
+        Some(LoopEnterOutcome::Resume(self.resume_point(exit.target)))
     }
 
     /// Run the boxed loop for a while. Each delay is longer than the last.
@@ -730,32 +757,56 @@ impl Site {
     }
 }
 
+enum LoopEnterOutcome {
+    Resume(u32),
+    Preempt(Target),
+}
+
 extern "C" fn enter(context: *mut Context, site: *const Site) -> u32 {
     // SAFETY: the boxed caller has exclusive access to the context, and the
     // backend keeps the site at this address while its code exists.
     let (context, site) = unsafe { (&mut *context, &*site) };
-    let entered = if context.requires_execution_checkpoints()
+    if context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
     {
-        None
-    } else {
-        with_native_backend(context, |context, backend| {
-            site.enter(context, backend.optimizing.as_deref_mut()?)
-        })
-        .flatten()
-    };
-    entered.unwrap_or_else(|| {
         if site.countdown.get() == 0 {
             site.delay();
         }
-        0
+        return 0;
+    }
+    if context.preemption_countdown <= 0
+        && let Err(error) = context.check_jit_preemption()
+    {
+        let _ = context.jit_handle_preemption(error, site.header);
+        return site.preempt_resume_point();
+    }
+    let entered = with_native_backend(context, |context, backend| {
+        site.enter(context, backend.optimizing.as_deref_mut()?)
     })
+    .flatten();
+    match entered {
+        Some(LoopEnterOutcome::Resume(point)) => point,
+        Some(LoopEnterOutcome::Preempt(target)) => match context.check_jit_preemption() {
+            Ok(()) => site.resume_point(target),
+            Err(error) => {
+                let _ = context.jit_handle_preemption(error, site.target_pc(target));
+                site.preempt_resume_point()
+            }
+        },
+        None => {
+            if site.countdown.get() == 0 {
+                site.delay();
+            }
+            0
+        }
+    }
 }
 
 /// Why a kernel returned before the loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     Overflow,
+    Preempt,
     Other,
 }
 
@@ -779,6 +830,7 @@ struct View {
 /// registers that its exit writes.
 #[repr(C)]
 struct Activation {
+    limit: u64,
     inputs: [MaybeUninit<u64>; MAX_INPUTS],
     views: [MaybeUninit<View>; MAX_ARRAYS],
     registers: [MaybeUninit<u64>; MAX_REGISTERS],
@@ -802,7 +854,9 @@ struct Completed {
 impl Kernel {
     /// Run the kernel if the frame matches its input types.
     fn run(&self, context: &mut Context) -> Option<Completed> {
+        let limit = u64::from(context.preemption_countdown.max(1).cast_unsigned());
         let mut activation = Activation {
+            limit,
             inputs: [MaybeUninit::uninit(); MAX_INPUTS],
             views: [MaybeUninit::uninit(); MAX_ARRAYS],
             registers: [MaybeUninit::uninit(); MAX_REGISTERS],
@@ -872,6 +926,9 @@ impl Kernel {
                 activation.iterations.assume_init(),
             )
         };
+        context.preemption_countdown = context
+            .preemption_countdown
+            .saturating_sub(i32::try_from(iterations).unwrap_or(i32::MAX));
         let exit = &self.exits[exit as usize];
         for &(register, kind, conditional) in &exit.writes {
             if conditional && dirty & bit(register) == 0 {

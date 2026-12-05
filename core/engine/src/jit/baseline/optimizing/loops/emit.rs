@@ -53,7 +53,7 @@ struct Emitter<'a, 'b> {
     blocks: Vec<Option<Block>>,
     registers: [[Option<Variable>; 3]; MAX_REGISTERS],
     dirty: Variable,
-    iterations: Variable,
+    remaining: Variable,
     exits: Vec<Exit>,
     /// Array bounds that a check in this block already covers.
     checked: FxHashSet<(usize, Value)>,
@@ -174,7 +174,9 @@ impl Emitter<'_, '_> {
         }
         let dirty = self.builder.use_var(self.dirty);
         self.store(dirty, offset_of!(Activation, dirty));
-        let iterations = self.builder.use_var(self.iterations);
+        let limit = self.load(types::I64, offset_of!(Activation, limit));
+        let remaining = self.builder.use_var(self.remaining);
+        let iterations = self.builder.ins().isub(limit, remaining);
         self.store(iterations, offset_of!(Activation, iterations));
         let index = self
             .builder
@@ -435,9 +437,19 @@ impl Emitter<'_, '_> {
             }
             Step::Hoisted(_, source) => self.inputs[self.layout.find(source)],
             Step::Iteration => {
-                let iterations = self.builder.use_var(self.iterations);
-                let iterations = self.builder.ins().iadd_imm(iterations, 1);
-                self.builder.def_var(self.iterations, iterations);
+                let remaining = self.builder.use_var(self.remaining);
+                let next = self.builder.ins().iadd_imm(remaining, -1);
+                self.builder.def_var(self.remaining, next);
+                let exit_block = self.builder.create_block();
+                let passed = self.builder.create_block();
+                self.builder.set_cold_block(exit_block);
+                self.builder.ins().brif(next, passed, &[], exit_block, &[]);
+
+                self.builder.switch_to_block(exit_block);
+                let live = self.site.operations[index].live;
+                self.exit(state, Target::Inside(index), live, Some(Failure::Preempt));
+
+                self.builder.switch_to_block(passed);
                 return None;
             }
             Step::Jump => return None,
@@ -502,7 +514,8 @@ impl Emitter<'_, '_> {
     fn prologue(&mut self) {
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.dirty, zero);
-        self.builder.def_var(self.iterations, zero);
+        let limit = self.load(types::I64, offset_of!(Activation, limit));
+        self.builder.def_var(self.remaining, limit);
         for index in 0..self.layout.arrays.len() {
             let view = offset_of!(Activation, views) + index * size_of::<View>();
             let data = self.load(types::I64, view + offset_of!(View, data));
@@ -626,7 +639,7 @@ pub(super) fn compile(tier: &mut Tier, site: &Site, layout: Layout) -> Option<Ke
     }
 
     let dirty = builder.declare_var(types::I64);
-    let iterations = builder.declare_var(types::I64);
+    let remaining = builder.declare_var(types::I64);
     let mut emitter = Emitter {
         builder: &mut builder,
         site,
@@ -638,7 +651,7 @@ pub(super) fn compile(tier: &mut Tier, site: &Site, layout: Layout) -> Option<Ke
         blocks,
         registers: [[None; 3]; MAX_REGISTERS],
         dirty,
-        iterations,
+        remaining,
         exits: Vec::new(),
         checked: FxHashSet::default(),
     };
