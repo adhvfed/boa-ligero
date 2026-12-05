@@ -1746,3 +1746,220 @@ fn recursive_stack_overflow_throws_range_error_under_recursion_and_stack_limits(
         ctx.runtime_limits_mut().set_stack_size_limit(200);
     });
 }
+
+#[test]
+fn materializing_self_and_mutual_recursion_runs_natively_with_fast_constructors() {
+    const SOURCE: &str = r#"
+        var rewriteCount = 0;
+        function Pair(car, cdr) {
+            this.car = car;
+            this.cdr = cdr;
+        }
+        function makeList(n) {
+            let acc = null;
+            for (let i = n; i > 0; --i) {
+                acc = new Pair(i, acc);
+            }
+            return acc;
+        }
+        function rewriteTerm(term) {
+            ++rewriteCount;
+            if (!(term instanceof Pair)) {
+                return term + 1;
+            }
+            let a = term.car;
+            let b = term.cdr;
+            let c = a;
+            let d = b;
+            let e = c;
+            let f = d;
+            let g = e;
+            let h = f;
+            let k = g;
+            let m = h;
+            return new Pair(rewriteTerm(k), rewriteArgs(m));
+        }
+        function rewriteArgs(lst) {
+            if (lst === null) return null;
+            let a = lst.car;
+            let b = lst.cdr;
+            let c = a;
+            let d = b;
+            let e = c;
+            let f = d;
+            let g = e;
+            let h = f;
+            let k = g;
+            let m = h;
+            return new Pair(rewriteTerm(k), rewriteArgs(m));
+        }
+        function sumPairs(x) {
+            if (x === null) return 0;
+            if (!(x instanceof Pair)) return x;
+            return sumPairs(x.car) + sumPairs(x.cdr);
+        }
+
+        const tree = new Pair(makeList(4), makeList(4));
+        let total = 0;
+        for (let i = 0; i < 40; ++i) {
+            const out = rewriteTerm(tree);
+            total += sumPairs(out);
+        }
+        [total, rewriteCount].join('|');
+    "#;
+    let stats = differential(SOURCE, "1120|400");
+    assert!(stats.direct >= 500, "{stats:?}");
+    assert!(stats.constructor_calls >= 200, "{stats:?}");
+    assert!(stats.materialized_calls <= 40, "{stats:?}");
+}
+
+#[test]
+fn nested_materializing_boundary_preserves_exceptions_error_stack_and_limit_changes() {
+    const SOURCE: &str = r#"
+        function Box(v) {
+            this.v = v;
+        }
+        function innerWork(n, mode) {
+            const b = new Box(n);
+            const live = n * 10 + b.v;
+            if (n > 0) {
+                return live + innerWork(n - 1, mode);
+            }
+            if (mode === 1) {
+                throw new Error('boom-nested');
+            }
+            if (mode === 2) {
+                setLoopLimit();
+            }
+            return live + 1;
+        }
+        function outerWork(n, mode) {
+            // Two constructions make outerWork retain its boundary frame when
+            // running on its own, then call materializing innerWork natively.
+            const first = new Box(n);
+            const second = new Box(n + 1);
+            const sub = innerWork(n, mode);
+            return first.v + second.v + sub;
+        }
+
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            warm += outerWork(3, 0);
+        }
+
+        // Uncaught inside native chain, caught by caller: verify Error.stack frames.
+        let stackResult = '';
+        try {
+            outerWork(3, 1);
+        } catch (e) {
+            const hasInner = e.stack.indexOf('innerWork') >= 0;
+            const hasOuter = e.stack.indexOf('outerWork') >= 0;
+            stackResult = e.message + ':' + hasInner + ':' + hasOuter;
+        }
+
+        // Runtime limit change deep inside nested native chain must resume cleanly
+        // with every frame's live registers preserved.
+        const resumed = outerWork(3, 2);
+
+        [warm, stackResult, resumed].join('|');
+    "#;
+    let stats = differential_with_setup(SOURCE, "2960|boom-nested:true:true|74", |context| {
+        context
+            .register_global_builtin_callable(
+                js_string!("setLoopLimit"),
+                0,
+                NativeFunction::from_fn_ptr(|_, _, context| {
+                    context.runtime_limits_mut().set_loop_iteration_limit(256);
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .expect("register host function");
+    });
+    assert!(stats.direct >= 100, "{stats:?}");
+}
+
+#[test]
+fn fast_pure_constructor_handles_return_values_setters_and_prototype_changes() {
+    const SOURCE: &str = r#"
+        function Point(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+        const sharedObj = { tag: 99 };
+        function RetObj(x) {
+            this.x = x;
+            return sharedObj;
+        }
+        function RetPrim(x) {
+            this.x = x;
+            return 42;
+        }
+        function makePoint(a, b) {
+            return new Point(a, b);
+        }
+        function makePointOneArg(a) {
+            return new Point(a);
+        }
+        function makeRetObj(a) {
+            return new RetObj(a);
+        }
+        function makeRetPrim(a) {
+            return new RetPrim(a);
+        }
+
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            const p = makePoint(i, i + 1);
+            warm += p.x + p.y;
+            const o = makeRetObj(i);
+            warm += o.tag;
+            const pr = makeRetPrim(i);
+            warm += pr.x;
+        }
+        const oneArg = makePointOneArg(7);
+        const oneArgRes = oneArg.x + ':' + String(oneArg.y);
+
+        // Adding a setter on Point.prototype after warmup must deopt the pure
+        // constructor cleanly and invoke the setter without double effects.
+        let setterLog = 0;
+        Object.defineProperty(Point.prototype, 'y', {
+            set(v) { setterLog += v * 2; },
+            get() { return -1; },
+            configurable: true,
+        });
+        const withSetter = makePoint(3, 11);
+        const setterRes = withSetter.x + ':' + withSetter.y + ':' + setterLog;
+        delete Point.prototype.y;
+
+        // Non-object prototype falls back to Object.prototype.
+        const savedProto = Point.prototype;
+        Point.prototype = 123;
+        const nonObjProto = makePoint(4, 5);
+        const nonObjProtoRes =
+            (Object.getPrototypeOf(nonObjProto) === Object.prototype) + ':' + nonObjProto.x;
+
+        // Replacing constructor.prototype with a new object or null after warmup
+        // must immediately apply to subsequent constructions.
+        function CustomCtor(v) { this.v = v; }
+        function makeCustom(v) { return new CustomCtor(v); }
+        for (let i = 0; i < 40; ++i) makeCustom(i);
+        const customProto = { fromCustom: true };
+        CustomCtor.prototype = customProto;
+        const gotCustom = makeCustom(88);
+        CustomCtor.prototype = null;
+        const gotNullProto = makeCustom(12);
+        const customRes =
+            gotCustom.fromCustom +
+            ':' +
+            gotCustom.v +
+            ':' +
+            (Object.getPrototypeOf(gotNullProto) === Object.prototype) +
+            ':' +
+            gotNullProto.v;
+
+        Point.prototype = savedProto;
+        [warm, oneArgRes, setterRes, nonObjProtoRes, customRes].join('|');
+    "#;
+    let stats = differential(SOURCE, "6340|7:undefined|3:-1:22|true:4|true:88:true:12");
+    assert!(stats.constructor_calls >= 100, "{stats:?}");
+}

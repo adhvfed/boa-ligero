@@ -30,8 +30,8 @@ use super::super::super::{
 };
 use super::{
     super::{
-        self as runtime, Activation, Artifact, Entry, Function, NativeTarget, ObjectRoots,
-        RootSlots, SavedFrame, Tier, Value as NativeValue,
+        self as runtime, Activation, ActiveFrame, Artifact, Entry, Function, NativeTarget,
+        ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
     Step, binding_env_unpoisoned, captured_slot, equal, global, instance_of, length, read,
@@ -49,14 +49,23 @@ pub(in super::super) struct Dependencies {
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
     instanceof_caches: Vec<Box<InstanceOfCache>>,
     targets: Vec<Rc<NativeTarget>>,
+    pure_targets: Vec<Rc<NativeTarget>>,
     call_sites: Vec<(u64, u32, runtime::Key)>,
 }
 
 impl Dependencies {
     pub(in super::super) fn has_retired_callee(&self) -> bool {
         self.targets.iter().any(|target| !target.is_active())
+            || self
+                .pure_targets
+                .iter()
+                .any(|target| !target.is_pure_active())
     }
 
     pub(in super::super) fn calls_target(&self, target: &Rc<NativeTarget>) -> bool {
@@ -67,6 +76,12 @@ impl Dependencies {
 
     pub(in super::super) fn has_dynamic_target(&self) -> bool {
         !self.targets.is_empty()
+    }
+
+    pub(in super::super) fn has_materialized_pure_target(&self) -> bool {
+        self.pure_targets
+            .iter()
+            .any(|target| target.materializes.get())
     }
 
     pub(in super::super) fn has_call_target(&self, code: u64, pc: u32, key: runtime::Key) -> bool {
@@ -146,6 +161,7 @@ pub(in super::super) fn compile(
         // A loop that runs longer than the root areas have room for would
         // otherwise leave optimized code in its first call.
         reclaims_roots: true,
+        self_materializes: selected.materializes,
         type_names,
     };
     let inputs = emitter.inputs(
@@ -215,7 +231,7 @@ pub(in super::super) fn compile(
         stack: selected.stack,
         frame_stack: selected.frame_stack,
         recursive: selected.recursive,
-        materializes: function.plan.materializes,
+        materializes: selected.materializes,
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
@@ -456,6 +472,7 @@ struct Emitter<'a, 'b> {
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
+    self_materializes: bool,
     type_names: usize,
 }
 
@@ -678,7 +695,7 @@ impl Emitter<'_, '_> {
                 let value = frame.operands[op.depth - 1].get(self.builder);
                 reg(dst).set(self.builder, value);
             }
-            S::Pop(None) | S::CheckReturn => {}
+            S::Pop(None) | S::PopBinding | S::CheckReturn => {}
             S::Load(dst, src, index) => {
                 let receiver = reg(src).get(self.builder);
                 let method = frame.methods.get(&op.pc).copied();
@@ -761,7 +778,6 @@ impl Emitter<'_, '_> {
                     miss,
                 );
             }
-            S::PopBinding => {}
             S::Captured(dst, binding) => {
                 let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
                 reg(dst).set(self.builder, value);
@@ -1281,12 +1297,12 @@ impl Emitter<'_, '_> {
     fn one_call(&mut self, target: &Call, entry: FrameEntry<'_>, saved: &Snapshot, miss: Block) {
         let FrameEntry {
             inputs,
-            depth,
+            depth: caller_depth,
             returns,
             callers,
             ..
         } = entry;
-        let depth = self.builder.ins().iadd_imm(depth, 1);
+        let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         let max_depth = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -1322,10 +1338,15 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
-            Call::Native(function, target) => {
+            Call::Native(function, target, callee_materializes) => {
                 self.dependencies.functions.push(Rc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
-                let entry_slot = self.word(target.entry_ptr() as usize);
+                let entry_slot = if *callee_materializes {
+                    self.word(target.entry_ptr() as usize)
+                } else {
+                    self.dependencies.pure_targets.push(Rc::clone(target));
+                    self.word(target.pure_entry_ptr() as usize)
+                };
                 let callee_entry =
                     self.builder
                         .ins()
@@ -1333,7 +1354,9 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(callee_entry, miss);
                 self.emit_native_call(
                     Some(callee_entry),
+                    *callee_materializes,
                     inputs,
+                    caller_depth,
                     depth,
                     returns,
                     saved,
@@ -1343,7 +1366,17 @@ impl Emitter<'_, '_> {
             }
             Call::SelfRecursive(function) => {
                 self.dependencies.functions.push(Rc::clone(function));
-                self.emit_native_call(None, inputs, depth, returns, saved, callers, miss);
+                self.emit_native_call(
+                    None,
+                    self.self_materializes,
+                    inputs,
+                    caller_depth,
+                    depth,
+                    returns,
+                    saved,
+                    callers,
+                    miss,
+                );
             }
         }
     }
@@ -1352,7 +1385,9 @@ impl Emitter<'_, '_> {
     fn emit_native_call(
         &mut self,
         indirect_entry: Option<Value>,
+        push_active_frame: bool,
         inputs: &[Pair],
+        caller_depth: Value,
         depth: Value,
         returns: Block,
         saved: &Snapshot,
@@ -1371,6 +1406,64 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
         self.check(overflow, miss);
+        let prev_active = push_active_frame.then(|| {
+            let prev = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, active_frame) as i32,
+            );
+            let mut current = prev;
+            for (index, snapshot) in callers
+                .iter()
+                .copied()
+                .chain(std::iter::once(saved))
+                .enumerate()
+            {
+                let frame_inputs = match &snapshot.inputs {
+                    SnapshotInputs::Stack(address) => *address,
+                    SnapshotInputs::Ssa(values) => self.spill_values(values),
+                };
+                let slot = self.stack(size_of::<ActiveFrame>());
+                let record = self.builder.ins().stack_addr(WORD, slot, 0);
+                let function = self.word(snapshot.function as usize);
+                let pc = self.word(snapshot.pc as usize);
+                let frame_depth = if index == callers.len() {
+                    caller_depth
+                } else {
+                    self.builder
+                        .ins()
+                        .iadd_imm(caller_depth, -((callers.len() - index) as i64))
+                };
+                for (offset, value) in [
+                    (offset_of!(ActiveFrame, parent), current),
+                    (offset_of!(ActiveFrame, function), function),
+                    (offset_of!(ActiveFrame, inputs), frame_inputs),
+                    (offset_of!(ActiveFrame, pc), pc),
+                    (offset_of!(ActiveFrame, depth), frame_depth),
+                ] {
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), value, record, offset as i32);
+                }
+                if let Some(iterations) = snapshot.loop_iterations {
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        iterations,
+                        record,
+                        offset_of!(ActiveFrame, loop_iterations) as i32,
+                    );
+                }
+                current = record;
+            }
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                current,
+                self.activation,
+                offset_of!(Activation, active_frame) as i32,
+            );
+            prev
+        });
         let object_base = self.root_count::<true>();
         let owned_base = self.root_count::<false>();
         let undefined = self.word(JsValue::undefined().jit_bits() as usize);
@@ -1387,16 +1480,22 @@ impl Emitter<'_, '_> {
             result,
             depth,
         ];
-        let call = match indirect_entry {
-            Some(address) => self
-                .builder
+        let call = if let Some(address) = indirect_entry {
+            self.builder
                 .ins()
-                .call_indirect(self.signatures.call, address, &args),
-            None => {
-                let func_ref = self.self_func.expect("predeclared self-recursive FuncRef");
-                self.builder.ins().call(func_ref, &args)
-            }
+                .call_indirect(self.signatures.call, address, &args)
+        } else {
+            let func_ref = self.self_func.expect("predeclared self-recursive FuncRef");
+            self.builder.ins().call(func_ref, &args)
         };
+        if let Some(prev) = prev_active {
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                prev,
+                self.activation,
+                offset_of!(Activation, active_frame) as i32,
+            );
+        }
         let status = self.builder.inst_results(call)[0];
         let failed = self.builder.create_block();
         let complete = self.builder.create_block();

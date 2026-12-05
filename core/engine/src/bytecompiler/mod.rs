@@ -3457,6 +3457,12 @@ impl<'ctx> ByteCompiler<'ctx> {
             jit_leaf_entry: Cell::new(crate::vm::JitLeafEntryCache::default()),
             #[cfg(feature = "jit")]
             jit_ready_entry: Cell::new(None),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            pure_constructor_hint: Cell::new(0),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         };

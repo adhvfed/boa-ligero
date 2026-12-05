@@ -413,6 +413,16 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) jit_ready_entry: Cell<Option<(u64, crate::jit::CompiledEntry)>>,
 
+    /// Cached result of whether this code block is a pure optimizing constructor
+    /// (0 = unknown, 1 = pure, 2 = rejected).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(crate) pure_constructor_hint: Cell<u8>,
+
     #[cfg(feature = "trace")]
     #[unsafe_ignore_trace]
     pub(crate) traced: Cell<bool>,
@@ -465,6 +475,12 @@ impl CodeBlock {
             jit_leaf_entry: Cell::new(JitLeafEntryCache::default()),
             #[cfg(feature = "jit")]
             jit_ready_entry: Cell::new(None),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            pure_constructor_hint: Cell::new(0),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }

@@ -375,6 +375,7 @@ pub(super) struct Plan {
     bytecodes: usize,
     pub(super) has_loop_count: bool,
     pub(super) materializes: bool,
+    pub(super) pure_constructor: bool,
     methods: FxHashMap<u32, MethodLoad>,
 }
 
@@ -410,6 +411,7 @@ impl Plan {
             bytecodes: baseline.operations.len(),
             has_loop_count: false,
             materializes: false,
+            pure_constructor: false,
             methods: FxHashMap::default(),
         };
         while let Some((pc, depth, bindings)) = pending.pop() {
@@ -495,9 +497,72 @@ impl Plan {
         if plan.constructs_in_a_loop() {
             return None;
         }
+        plan.pure_constructor = plan.compute_pure_constructor();
         plan.compute_liveness();
         plan.find_method_loads();
         Some(plan)
+    }
+
+    /// Whether the function is a loop-free leaf that only mutates own
+    /// properties of its freshly constructed `this` receiver. A guard exit in
+    /// such a constructor leaves no external side effects, so fast-path `new`
+    /// can safely discard `this` and fall back to full `Opcode::New`.
+    fn compute_pure_constructor(&self) -> bool {
+        if self.has_loop_count || self.materializes || self.operations.is_empty() {
+            return false;
+        }
+        let mut this_in = vec![u32::MAX; self.operations.len()];
+        let mut visited = vec![false; self.operations.len()];
+        this_in[0] = 0;
+        visited[0] = true;
+        for (index, op) in self.operations.iter().enumerate() {
+            if !visited[index] {
+                continue;
+            }
+            if op.target.is_some_and(|target| target <= op.pc) {
+                return false;
+            }
+            let mut mask = this_in[index];
+            match op.step {
+                Step::Call(_)
+                | Step::Construct(_)
+                | Step::StoreGlobal(..)
+                | Step::CaptureGlobalLocator(..)
+                | Step::StoreCapturedGlobal(..)
+                | Step::PopBinding
+                | Step::StoreIndexed(..)
+                | Step::Interpret => return false,
+                Step::Store(target, _, _) => {
+                    if mask & (1_u32 << u32::from(target)) == 0 {
+                        return false;
+                    }
+                }
+                Step::This(dst) => {
+                    mask |= 1_u32 << u32::from(dst);
+                }
+                Step::Primitive(Primitive::Move(dst, src)) => {
+                    if mask & (1_u32 << u32::from(src)) != 0 {
+                        mask |= 1_u32 << u32::from(dst);
+                    } else {
+                        mask &= !(1_u32 << u32::from(dst));
+                    }
+                }
+                _ => {
+                    mask &= !op.writes;
+                }
+            }
+            if let Some(target) = op.target
+                && let Ok(target_idx) = self.operations.binary_search_by_key(&target, |o| o.pc)
+            {
+                this_in[target_idx] &= mask;
+                visited[target_idx] = true;
+            }
+            if op.step.falls_through() && index + 1 < self.operations.len() {
+                this_in[index + 1] &= mask;
+                visited[index + 1] = true;
+            }
+        }
+        true
     }
 
     /// Whether a loop of the function runs `new`. A construction leaves
@@ -618,7 +683,7 @@ impl Plan {
 
 enum Call {
     Inline(Rc<Function>, Box<Selected>),
-    Native(Rc<Function>, Rc<NativeTarget>),
+    Native(Rc<Function>, Rc<NativeTarget>, bool),
     SelfRecursive(Rc<Function>),
 }
 
@@ -626,7 +691,7 @@ impl Call {
     fn function(&self) -> &Rc<Function> {
         match self {
             Self::Inline(function, _)
-            | Self::Native(function, _)
+            | Self::Native(function, ..)
             | Self::SelfRecursive(function) => function,
         }
     }
@@ -694,6 +759,7 @@ pub(super) struct Selected {
     frame_stack: usize,
     recursive: bool,
     has_self_recursion: bool,
+    materializes: bool,
 }
 
 impl Selected {
@@ -739,8 +805,7 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
             }
             let callee = &candidate.function;
             if key.arguments == argc
-                && !callee.plan.materializes
-                && !callee.plan.inlineable()
+                && (callee.plan.materializes || !callee.plan.inlineable())
                 && callee.same_origin(&function.realm, function.runnable.as_ref())
                 && !dependencies
                     .iter()
@@ -784,6 +849,7 @@ fn choose(
         frame_stack: function.frame_stack(),
         recursive: false,
         has_self_recursion: false,
+        materializes: function.plan.materializes,
     };
     for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
@@ -808,9 +874,7 @@ fn choose(
                 continue;
             };
             let callee = &candidate.function;
-            if callee.plan.materializes
-                || !callee.same_origin(&function.realm, function.runnable.as_ref())
-            {
+            if !callee.same_origin(&function.realm, function.runnable.as_ref()) {
                 continue;
             }
             let is_ancestor = ancestors
@@ -819,6 +883,7 @@ fn choose(
             if key == root {
                 selected.recursive = true;
                 selected.has_self_recursion = true;
+                selected.materializes |= callee.plan.materializes;
                 selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
                 calls.push(Call::SelfRecursive(Rc::clone(callee)));
                 continue;
@@ -827,23 +892,33 @@ fn choose(
                 if let Some(artifact) = &candidate.artifact
                     && artifact.enabled.get() != 0
                 {
+                    let callee_materializes = artifact.may_materialize();
                     selected.recursive = true;
+                    selected.materializes |= callee_materializes;
                     selected.frame_stack = selected.frame_stack.max(artifact.frame_stack);
                     calls.push(Call::Native(
                         Rc::clone(callee),
                         Rc::clone(&candidate.target),
+                        callee_materializes,
                     ));
                 } else if compiling.contains(&key) {
+                    let callee_materializes =
+                        callee.plan.materializes || candidate.target.materializes.get();
                     selected.recursive = true;
+                    selected.materializes |= callee_materializes;
                     selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
                     calls.push(Call::Native(
                         Rc::clone(callee),
                         Rc::clone(&candidate.target),
+                        callee_materializes,
                     ));
                 }
                 continue;
             }
-            let inline = if ancestors.len() <= MAX_INLINE_DEPTH && callee.plan.inlineable() {
+            let inline = if ancestors.len() <= MAX_INLINE_DEPTH
+                && !callee.plan.materializes
+                && callee.plan.inlineable()
+            {
                 ancestors.push(key);
                 let mut inline_budget = *budget;
                 let result = choose(tier, root, callee, compiling, ancestors, &mut inline_budget);
@@ -852,14 +927,15 @@ fn choose(
             } else {
                 None
             };
-            let (call, depth, stack, frame_stack, recursive, has_self_recursion) =
+            let (call, depth, stack, frame_stack, recursive, has_self_recursion, materializes) =
                 if let Some(inline) = inline {
-                    let (depth, stack, frame_stack, recursive, has_self_recursion) = (
+                    let (depth, stack, frame_stack, recursive, has_self_recursion, materializes) = (
                         inline.depth,
                         inline.stack,
                         inline.frame_stack,
                         inline.recursive,
                         inline.has_self_recursion,
+                        inline.materializes,
                     );
                     (
                         Call::Inline(Rc::clone(callee), Box::new(inline)),
@@ -868,26 +944,40 @@ fn choose(
                         frame_stack,
                         recursive,
                         has_self_recursion,
+                        materializes,
                     )
                 } else if let Some(artifact) = &candidate.artifact
                     && artifact.enabled.get() != 0
                 {
+                    let callee_materializes = artifact.may_materialize();
                     (
-                        Call::Native(Rc::clone(callee), Rc::clone(&candidate.target)),
+                        Call::Native(
+                            Rc::clone(callee),
+                            Rc::clone(&candidate.target),
+                            callee_materializes,
+                        ),
                         artifact.depth,
                         artifact.stack,
                         artifact.frame_stack,
                         artifact.recursive,
                         false,
+                        callee_materializes,
                     )
                 } else if compiling.contains(&key) {
+                    let callee_materializes =
+                        callee.plan.materializes || candidate.target.materializes.get();
                     (
-                        Call::Native(Rc::clone(callee), Rc::clone(&candidate.target)),
+                        Call::Native(
+                            Rc::clone(callee),
+                            Rc::clone(&candidate.target),
+                            callee_materializes,
+                        ),
                         1,
                         callee.frame_stack(),
                         callee.frame_stack(),
                         true,
                         false,
+                        callee_materializes,
                     )
                 } else {
                     continue;
@@ -901,6 +991,7 @@ fn choose(
             selected.frame_stack = selected.frame_stack.max(frame_stack);
             selected.recursive |= recursive;
             selected.has_self_recursion |= has_self_recursion;
+            selected.materializes |= materializes;
             calls.push(call);
         }
         if !calls.is_empty() {

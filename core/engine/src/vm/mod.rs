@@ -529,6 +529,16 @@ impl Stack {
         self.truncate(registers_end.max(frame.function_index() + 1));
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn frame_operands(&self, frame: &CallFrame) -> &[JsValue] {
+        let registers_end = frame.rp as usize + frame.code_block().register_count as usize;
+        &self.stack[registers_end.max(frame.function_index() + 1)..]
+    }
+
     /// Split the stack at the given frame.
     pub(crate) fn split_off_frame(&mut self, frame: &CallFrame) -> Self {
         let frame_pointer = frame.frame_pointer();

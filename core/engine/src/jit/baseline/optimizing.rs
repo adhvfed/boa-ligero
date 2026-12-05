@@ -15,7 +15,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Context, JsObject, JsString, JsValue,
-    builtins::function::{OrdinaryFunction, prepare_function_call},
+    builtins::function::{
+        OrdinaryFunction, prepare_function_call, try_construct_ordinary_receiver,
+    },
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::{internal_methods::InternalMethodCallContext, shape::slot::SlotAttributes},
@@ -85,12 +87,25 @@ struct Activation {
     call_exit: Option<CallExit>,
     context: *mut Context,
     boundary: *mut Boundary,
+    active_frame: *const ActiveFrame,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
     preempted: bool,
     #[cfg(test)]
     collect: bool,
+}
+
+/// Stack-allocated link describing an active native caller frame above a
+/// callee that may materialize through `call_boundary`.
+#[repr(C)]
+struct ActiveFrame {
+    parent: *const Self,
+    function: *const Function,
+    inputs: *const Value,
+    pc: usize,
+    depth: usize,
+    loop_iterations: MaybeUninit<u64>,
 }
 
 /// Snapshots of object-valued slots. Generated code copies the object word
@@ -174,6 +189,14 @@ impl RootSlots {
         self.len.set(index + 1);
         address
     }
+
+    fn truncate(&self, base: usize) {
+        let previous = self.len.replace(base);
+        for slot in &self.slots[base..previous] {
+            // SAFETY: this range was initialized by push and has no live owners.
+            unsafe { (*slot.get()).assume_init_drop() };
+        }
+    }
 }
 
 impl Drop for RootSlots {
@@ -189,11 +212,7 @@ impl Drop for RootSlots {
 extern "C" fn release_owned_roots(activation: *mut Activation, base: usize) {
     // SAFETY: the loop latch proved that no live owner refers to the suffix.
     // The prefix contains inputs and values owned by suspended callers.
-    let roots = unsafe { &(*activation).roots };
-    let previous = roots.len.replace(base);
-    for slot in &roots.slots[base..previous] {
-        unsafe { (*slot.get()).assume_init_drop() };
-    }
+    unsafe { (*activation).roots.truncate(base) };
 }
 
 extern "C" fn release_call_roots(
@@ -213,9 +232,9 @@ extern "C" fn release_call_roots(
     let address = owner as usize;
     if address >= start && address < end {
         let keep = base + (address - start) / size_of::<JsValue>();
-        for index in base..previous {
-            if index != keep {
-                unsafe { (*roots.slots[index].get()).assume_init_drop() };
+        for (offset, slot) in roots.slots[base..previous].iter().enumerate() {
+            if base + offset != keep {
+                unsafe { (*slot.get()).assume_init_drop() };
             }
         }
         let dst = roots.slots[base].get().cast::<JsValue>();
@@ -411,14 +430,18 @@ struct GlobalSlot {
 /// cycles or needing caller recompilation when a callee installs a new version.
 struct NativeTarget {
     entry: Cell<usize>,
+    pure_entry: Cell<usize>,
     recursive: Cell<bool>,
+    materializes: Cell<bool>,
 }
 
 impl NativeTarget {
     fn new() -> Self {
         Self {
             entry: Cell::new(0),
+            pure_entry: Cell::new(0),
             recursive: Cell::new(false),
+            materializes: Cell::new(false),
         }
     }
 
@@ -426,11 +449,23 @@ impl NativeTarget {
         self.entry.as_ptr()
     }
 
+    fn pure_entry_ptr(&self) -> *const usize {
+        self.pure_entry.as_ptr()
+    }
+
     fn is_active(&self) -> bool {
         self.entry.get() != 0
     }
+
+    fn is_pure_active(&self) -> bool {
+        self.pure_entry.get() != 0
+    }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "artifact metadata flags are independent compilation properties"
+)]
 struct Artifact {
     entry: Entry,
     target: Rc<NativeTarget>,
@@ -451,10 +486,17 @@ struct Artifact {
 }
 
 impl Artifact {
+    fn may_materialize(&self) -> bool {
+        self.materializes
+    }
+
     fn disable(&self) {
         self.enabled.set(0);
         if self.target.entry.get() == self.entry as usize {
             self.target.entry.set(0);
+        }
+        if self.target.pure_entry.get() == self.entry as usize {
+            self.target.pure_entry.set(0);
         }
     }
 
@@ -500,6 +542,12 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     // SAFETY: the frame still has its native inputs and spill slots. Capture
     // owning copies before returning to the next enclosing machine caller.
     let activation = unsafe { &mut *activation };
+    if let Some(boundary) = unsafe { activation.boundary.as_ref() }
+        && boundary.outcome.is_some()
+        && !boundary.resumed_nested
+    {
+        return;
+    }
     let frame = unsafe { &*frame };
     let snapshot = unsafe { Snapshot::capture(frame) };
     if !activation.preempted && activation.exit_frames.is_empty() {
@@ -719,6 +767,7 @@ struct Boundary {
     continuation: u32,
     outcome: Option<Outcome>,
     retain_frame: bool,
+    resumed_nested: bool,
     caller: Option<BoundaryCaller>,
 }
 
@@ -726,6 +775,7 @@ struct BoundaryCaller {
     record: CallRecord,
     pc: u32,
     result: JsValue,
+    extra_frames: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -737,9 +787,66 @@ enum BoundaryStatus {
     Resume,
 }
 
+impl ActiveFrame {
+    unsafe fn install_boundary(&self, ctx: &mut Context, entry: bool) -> Option<CallRecord> {
+        // SAFETY: the suspended native caller frame owns its inputs slice.
+        unsafe {
+            let function = &*self.function;
+            let argc = function.key.arguments;
+            let inputs = std::slice::from_raw_parts(self.inputs, argc + 2);
+            let record = CallRecord {
+                inputs: inputs.iter().map(|input| input.clone_value()).collect(),
+            };
+            let object = record.inputs[1].as_object().expect("ordinary callee");
+            let object_this = record.inputs[0].is_object();
+            if entry {
+                prepare_frame(ctx, &object, argc, object_this);
+                let frame = ctx.vm.frame_mut();
+                frame.pc = self.pc as u32;
+                if function.plan.has_loop_count {
+                    frame.loop_iteration_count = self.loop_iterations.assume_init();
+                }
+                Some(record)
+            } else {
+                record.push(ctx);
+                prepare_frame(ctx, &object, argc, object_this);
+                let frame = ctx.vm.frame_mut();
+                frame.pc = self.pc as u32;
+                if function.plan.has_loop_count {
+                    frame.loop_iteration_count = self.loop_iterations.assume_init();
+                }
+                None
+            }
+        }
+    }
+}
+
+impl SavedFrame {
+    unsafe fn install_nested_boundary(&self, ctx: &mut Context) {
+        // SAFETY: the suspended native frame owns its live inputs and operands.
+        unsafe {
+            let function = &*self.function;
+            let argc = function.key.arguments;
+            let inputs = std::slice::from_raw_parts(self.inputs, argc + 2);
+            let record = CallRecord {
+                inputs: inputs.iter().map(|input| input.clone_value()).collect(),
+            };
+            let object = record.inputs[1].as_object().expect("ordinary callee");
+            let object_this = record.inputs[0].is_object();
+            record.push(ctx);
+            prepare_frame(ctx, &object, argc, object_this);
+            self.install_operands(ctx);
+        }
+    }
+}
+
 impl Boundary {
     fn remove_frame(&mut self, ctx: &mut Context) {
         if let Some(caller) = self.caller.take() {
+            for _ in 0..caller.extra_frames {
+                let frame = ctx.vm.pop_frame().expect("materialized nested caller");
+                ctx.vm.stack.truncate_to_frame(&frame);
+            }
             let frame = ctx.vm.pop_frame().expect("materialized caller");
             ctx.vm.stack.truncate_to_frame(&frame);
             caller.record.push(ctx);
@@ -747,6 +854,193 @@ impl Boundary {
             ctx.vm.set_return_value(caller.result);
         }
     }
+}
+
+fn try_fast_construct(
+    activation: *mut Activation,
+    ctx: &mut Context,
+    frame: &SavedFrame,
+    callee_val: &JsValue,
+    argc: usize,
+    result: *mut Value,
+) -> Option<BoundaryStatus> {
+    // SAFETY: `activation` stays live and pinned for this call. While
+    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
+    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
+    let (native_depth, max_depth, stack_floor) = unsafe {
+        let native_depth = (*activation)
+            .active_frame
+            .as_ref()
+            .map_or(1, |af| af.depth + 1);
+        (
+            native_depth,
+            (*activation).max_depth,
+            (*activation).stack_floor,
+        )
+    };
+    let marker = 0_u8;
+    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+        return None;
+    }
+    let callee_obj = callee_val.as_object_borrowed()?;
+    if callee_obj.try_borrow().is_err() {
+        return None;
+    }
+    let (key, uncached_code) = {
+        let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
+        let code = ordinary.compiled_codeblock()?;
+        let hint = code.pure_constructor_hint.get();
+        if hint == 2 {
+            return None;
+        }
+        if hint == 0
+            && (!code.is_ordinary()
+                || code.is_class_constructor()
+                || code.is_derived_constructor()
+                || !code.handlers.is_empty()
+                || code.has_function_scope()
+                || code.has_binding_identifier())
+        {
+            code.pure_constructor_hint.set(2);
+            return None;
+        }
+        let uncached = (hint == 0).then(|| ordinary.compiled_code_gc()).flatten();
+        (
+            Key {
+                code: code.debug_id,
+                realm: ordinary.realm().jit_identity(),
+                arguments: argc,
+            },
+            uncached,
+        )
+    };
+    let caller_fn = unsafe { &*frame.function };
+    let ctor_artifact = with_native_backend(ctx, |_, backend| {
+        let tier = backend.optimizing.as_mut()?;
+        let Some(candidate) = Tier::remember_function(
+            &mut tier.functions,
+            &mut tier.stats,
+            &mut tier.max_frame_stack,
+            tier.threshold,
+            key,
+            callee_val,
+        ) else {
+            if let Some(code) = &uncached_code
+                && matches!(tier.functions.get(&key), Some(None))
+            {
+                code.pure_constructor_hint.set(2);
+            }
+            return None;
+        };
+        if !candidate.function.plan.pure_constructor {
+            if let Some(code) = &uncached_code {
+                code.pure_constructor_hint.set(2);
+            }
+            return None;
+        }
+        if let Some(code) = &uncached_code {
+            code.pure_constructor_hint.set(1);
+        }
+        if !candidate
+            .function
+            .same_origin(&caller_fn.realm, caller_fn.runnable.as_ref())
+        {
+            return None;
+        }
+        if let Some(artifact) = &candidate.artifact {
+            if artifact.enabled.get() != 0 {
+                return Some(Rc::clone(artifact));
+            }
+            if !artifact.retry.get() {
+                return None;
+            }
+        }
+        if candidate.versions >= candidate.version_limit() {
+            return None;
+        }
+        candidate.calls = candidate.calls.saturating_add(1);
+        if candidate.calls != candidate.next_compile
+            || tier.work >= MAX_WORK
+            || tier.code_bytes >= MAX_CODE_BYTES
+        {
+            return None;
+        }
+        if candidate.calls == tier.threshold {
+            tier.stats.hot += 1;
+            tier.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+        }
+        candidate.next_compile = candidate.next_compile.saturating_mul(2);
+        let function = Rc::clone(&candidate.function);
+        tier.compile(&function, false)
+    })??;
+    let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
+    let this_val = JsValue::from(this_obj);
+    let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
+    inputs[0] = Value::borrowed(&this_val);
+    inputs[1] = Value::borrowed(callee_val);
+    let caller_registers = caller_fn.code().register_count as usize;
+    let arg_start = caller_registers + frame.operands - argc;
+    for (index, slot) in inputs.iter_mut().skip(2).take(argc).enumerate() {
+        // SAFETY: the caller spilled all live operands up to `frame.operands`.
+        *slot = unsafe { (*frame.state.add(arg_start + index)).assume_init() };
+    }
+    let object_base = unsafe { (*activation).objects.len.get() };
+    let root_base = unsafe { (*activation).roots.len.get() };
+    let exit_base = unsafe { (*activation).exit_frames.len() };
+    let saved_call_exit = unsafe { (*activation).call_exit.take() };
+    let mut ctor_result = Value::undefined();
+    let completed = (ctor_artifact.entry)(
+        activation,
+        inputs.as_ptr(),
+        inputs[0].bits,
+        inputs[2].bits,
+        inputs[3].bits,
+        &raw mut ctor_result,
+        native_depth + 1,
+    );
+    let samples = ctor_artifact.samples.get().saturating_add(1);
+    ctor_artifact.samples.set(samples);
+    if completed == 0 {
+        unsafe {
+            (*activation).objects.len.set(object_base);
+            (*activation).roots.truncate(root_base);
+            (*activation).exit_frames.truncate(exit_base);
+            (*activation).call_exit = saved_call_exit;
+        }
+        let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
+        ctor_artifact.sampled_exits.set(exits);
+        let misses = ctor_artifact.misses.get().saturating_add(1);
+        ctor_artifact.misses.set(misses);
+        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+            ctor_artifact.disable();
+        }
+        return None;
+    }
+    ctor_artifact.misses.set(0);
+    // SAFETY: `ctor_result` was initialized by the constructor artifact while
+    // `inputs` and the activation roots remain live.
+    let constructed = unsafe { ctor_result.clone_value() };
+    let constructed = if constructed.is_object() {
+        constructed
+    } else {
+        this_val
+    };
+    let owner = unsafe {
+        (*activation).objects.len.set(object_base);
+        (*activation).roots.truncate(root_base);
+        (*activation).call_exit = saved_call_exit;
+        (*activation).roots.push(constructed)
+    };
+    debug_assert!(!owner.is_null());
+    // SAFETY: the caller reserved the result slot and the activation keeps its
+    // owning value live across later allocations.
+    unsafe { result.write(Value::borrowed(&*owner)) };
+    if let Some(profile) = unsafe { (*activation).profile.as_ref() } {
+        profile
+            .constructor_calls
+            .set(profile.constructor_calls.get() + 1);
+    }
+    Some(BoundaryStatus::Returned)
 }
 
 extern "C" fn call_boundary<const CONSTRUCT: bool>(
@@ -757,8 +1051,9 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     result: *mut Value,
 ) -> BoundaryStatus {
     // SAFETY: the call's typed owner and spill record stay valid until the
-    // generated frame returns. The activation is exclusively borrowed here.
-    let activation = unsafe { &mut *activation };
+    // generated frame returns. Only disjoint fields are mutated via `activation`.
+    let activation_ptr = activation;
+    let activation = unsafe { &*activation_ptr };
     if activation.roots.len.get() == MAX_ROOTS
         || (CONSTRUCT
             && !unsafe { callee.as_ref() }
@@ -777,14 +1072,51 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     let pc = frame.pc as u32;
     let opcode = if CONSTRUCT { Opcode::New } else { Opcode::Call };
     with_roots(&activation.objects, || {
+        if CONSTRUCT
+            && let Some(callee_val) = unsafe { callee.as_ref() }
+            && let Some(status) =
+                try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
+        {
+            return status;
+        }
+        if boundary.caller.is_some() && !activation.active_frame.is_null() {
+            boundary.remove_frame(ctx);
+        }
         if boundary.caller.is_some() {
             unsafe { frame.install_operands(ctx) };
         } else {
-            let pc = ctx.vm.frame().pc;
-            let result = ctx.vm.take_return_value();
+            let caller_pc = ctx.vm.frame().pc;
+            let caller_result = ctx.vm.take_return_value();
             ctx.vm.frame_mut().pc = boundary.continuation;
-            let record = unsafe { frame.install_boundary(ctx) };
-            boundary.caller = Some(BoundaryCaller { record, pc, result });
+            if activation.active_frame.is_null() {
+                let record = unsafe { frame.install_boundary(ctx) };
+                boundary.caller = Some(BoundaryCaller {
+                    record,
+                    pc: caller_pc,
+                    result: caller_result,
+                    extra_frames: 0,
+                });
+            } else {
+                let mut ancestors = Vec::new();
+                let mut cursor = activation.active_frame;
+                while let Some(active) = unsafe { cursor.as_ref() } {
+                    ancestors.push(active);
+                    cursor = active.parent;
+                }
+                ancestors.reverse();
+                let record = unsafe { ancestors[0].install_boundary(ctx, true) }
+                    .expect("outermost native call record");
+                for active in &ancestors[1..] {
+                    unsafe { active.install_boundary(ctx, false) };
+                }
+                unsafe { frame.install_nested_boundary(ctx) };
+                boundary.caller = Some(BoundaryCaller {
+                    record,
+                    pc: caller_pc,
+                    result: caller_result,
+                    extra_frames: ancestors.len(),
+                });
+            }
         }
         if let Some(callee) = unsafe { callee.as_ref() } {
             debug_assert_eq!(
@@ -821,7 +1153,12 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
             return BoundaryStatus::Resume;
         }
         let value = ctx.vm.stack.pop();
-        if boundary.retain_frame {
+        if boundary.retain_frame
+            && boundary
+                .caller
+                .as_ref()
+                .is_none_or(|caller| caller.extra_frames == 0)
+        {
             let frame = ctx.vm.frames.last_mut().expect("materialized caller");
             frame.binding_stack.clear();
             let frame = ctx.vm.frames.last().expect("materialized caller");
@@ -850,12 +1187,40 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
     // SAFETY: the Resume status leaves the frame at the continuation of
     // the committed call. The emitted snapshot supplies its live registers.
     unsafe {
-        let boundary = (*activation)
-            .boundary
-            .as_ref()
-            .expect("materialized caller");
+        let activation = &mut *activation;
+        let boundary = activation.boundary.as_mut().expect("materialized caller");
         let ctx = &mut *boundary.context;
         let frame = &*frame;
+        if boundary
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.extra_frames > 0)
+        {
+            let function = &*frame.function;
+            let argc = function.key.arguments;
+            let inputs = std::slice::from_raw_parts(frame.inputs, argc + 2);
+            let registers = function.code().register_count as usize;
+            let vm_frame = ctx.vm.frame();
+            let operands = ctx.vm.stack.frame_operands(vm_frame).to_vec();
+            let bindings = vm_frame.binding_stack.iter().cloned().collect();
+            let pc = vm_frame.pc;
+            let loop_iterations = vm_frame.loop_iteration_count;
+            let accumulator = ctx.vm.take_return_value();
+            let snapshot = Snapshot {
+                inputs: inputs.iter().map(|value| value.clone_value()).collect(),
+                registers: (0..registers).map(|index| frame.register(index)).collect(),
+                operands,
+                bindings,
+                accumulator,
+                loop_iterations,
+                pc,
+            };
+            activation.exit_frames.push(snapshot);
+            boundary.remove_frame(ctx);
+            boundary.outcome = None;
+            boundary.resumed_nested = true;
+            return;
+        }
         let mut live = frame.live_registers;
         while live != 0 {
             let index = live.trailing_zeros() as usize;
@@ -1159,10 +1524,9 @@ impl Tier {
                         .dependencies
                         .has_call_target(exit.code, exit.pc, key)
                 });
-            let target_ready = !target.function.plan.materializes
-                && (key == exit.caller
-                    || target.target.is_active()
-                    || target.function.plan.inlineable());
+            let target_ready = key == exit.caller
+                || target.target.is_active()
+                || (!target.function.plan.materializes && target.function.plan.inlineable());
             if compiled || !target_ready {
                 return;
             }
@@ -1336,12 +1700,34 @@ impl Tier {
             serial,
             from_loop && ancestors.is_empty(),
         )?;
+        let may_materialize = artifact.may_materialize();
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
         candidate.artifact = Some(Rc::clone(&artifact));
         candidate.target.entry.set(artifact.entry as usize);
+        candidate.target.pure_entry.set(if may_materialize {
+            0
+        } else {
+            artifact.entry as usize
+        });
         candidate.target.recursive.set(artifact.recursive);
+        let became_materializing = may_materialize && !candidate.target.materializes.get();
+        if became_materializing {
+            candidate.target.materializes.set(true);
+        }
         self.stats.compiled += 1;
+        if became_materializing {
+            for other in self.functions.values_mut().flatten() {
+                if let Some(other_artifact) = &other.artifact
+                    && other_artifact.enabled.get() != 0
+                    && other_artifact.dependencies.has_materialized_pure_target()
+                {
+                    other_artifact.refresh_call_targets();
+                    other.dependency_refresh = true;
+                    other.next_compile = other.calls.saturating_add(1);
+                }
+            }
+        }
         Some(artifact)
     }
 
@@ -1362,7 +1748,7 @@ impl Tier {
             #[cfg(test)]
             collect: self.collect,
         };
-        if entry.artifact.materializes {
+        if entry.artifact.may_materialize() {
             return Some(Dispatch::Materialize(entry));
         }
         let execution = entry.run::<false, false>(ctx, argc, continuation)?;
@@ -1426,6 +1812,9 @@ impl Tier {
             return None;
         }
         let artifact = self.loop_artifact(key)?;
+        if artifact.may_materialize() {
+            return None;
+        }
         let entry = PreparedEntry {
             key,
             artifact,
@@ -1480,7 +1869,7 @@ impl PreparedEntry {
         continuation: u32,
     ) -> Option<Execution> {
         let artifact = &self.artifact;
-        debug_assert_eq!(MATERIALIZES, artifact.materializes);
+        debug_assert_eq!(MATERIALIZES, artifact.may_materialize());
         let limits = ctx.runtime_limits();
         let caller_depth = ctx.vm.frames.len() - 1 - usize::from(PREPARED);
         let depth = caller_depth.saturating_add(
@@ -1523,6 +1912,7 @@ impl PreparedEntry {
             continuation,
             outcome: None,
             retain_frame: artifact.retains_frame,
+            resumed_nested: false,
             caller: None,
         });
         let mut activation = Activation {
@@ -1533,6 +1923,7 @@ impl PreparedEntry {
             call_exit: None,
             preempted: false,
             boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
+            active_frame: ptr::null(),
             max_depth,
             stack_floor,
             profile: self.profile,
@@ -1579,10 +1970,12 @@ impl PreparedEntry {
             &raw mut result,
             1,
         );
+        let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
             if let Some(outcome) = boundary.outcome.take() {
                 return Some(Execution::Boundary(outcome));
             }
+            resumed_nested = boundary.resumed_nested;
             boundary.remove_frame(ctx);
         }
         if completed != 0 {
@@ -1610,10 +2003,12 @@ impl PreparedEntry {
             }
         });
         if activation.preempted {
-            Some(Execution::Preempted)
-        } else {
-            Some(Execution::GuardExit(activation.call_exit))
+            return Some(Execution::Preempted);
         }
+        if resumed_nested {
+            return Some(Execution::Boundary(Outcome::Exit));
+        }
+        Some(Execution::GuardExit(activation.call_exit))
     }
 }
 
