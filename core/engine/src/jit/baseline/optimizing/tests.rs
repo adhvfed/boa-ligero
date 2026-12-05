@@ -1087,7 +1087,7 @@ mod captured_bindings {
             .expect("the closure's function environment");
         environment.poison();
         for index in 0..4096 {
-            scope.create_mutable_binding(js_string!(format!("added{index}")), true);
+            drop(scope.create_mutable_binding(js_string!(format!("added{index}")), true));
         }
         environment.extend_from_compile();
 

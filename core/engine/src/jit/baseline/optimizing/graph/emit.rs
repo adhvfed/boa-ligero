@@ -34,7 +34,7 @@ use super::{
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
-    Step, binding_env_unpoisoned, captured_slot, equal, global, instance_of, length, read,
+    Step, binding_env_poison_flag, captured_slot, equal, global, instance_of, length, read,
     read_indexed, truthy, type_of, write, write_global, write_global_declarative, write_indexed,
     write_slot,
 };
@@ -161,6 +161,7 @@ pub(in super::super) fn compile(
         // A loop that runs longer than the root areas have room for would
         // otherwise leave optimized code in its first call.
         reclaims_roots: true,
+        self_recursive: selected.recursive,
         self_materializes: selected.materializes,
         type_names,
     };
@@ -253,7 +254,7 @@ struct Signatures {
     write: SigRef,
     write_slot: SigRef,
     write_global: SigRef,
-    env_check: SigRef,
+    env_poison_flag: SigRef,
     global: SigRef,
     captured: SigRef,
     type_of: SigRef,
@@ -286,7 +287,7 @@ impl Signatures {
             write: signature(&[WORD; 5], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
             write_global: signature(&[WORD; 4], Some(types::I8)),
-            env_check: signature(&[WORD; 2], Some(types::I8)),
+            env_poison_flag: signature(&[WORD; 2], Some(WORD)),
             global: signature(&[WORD; 5], Some(WORD)),
             captured: signature(&[WORD; 3], Some(WORD)),
             type_of: signature(&[WORD; 3], Some(WORD)),
@@ -393,6 +394,7 @@ struct Frame<'a> {
     accumulator: Slot,
     loop_iterations: Option<Variable>,
     root_bases: Option<(Value, Value)>,
+    poison_flag: Option<Value>,
     depth: Value,
     returns: Block,
     blocks: FxHashMap<u32, Block>,
@@ -463,6 +465,10 @@ enum SnapshotInputs {
     Ssa(Vec<Pair>),
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "emitter flags are independent compilation properties"
+)]
 struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     signatures: Signatures,
@@ -472,6 +478,7 @@ struct Emitter<'a, 'b> {
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
+    self_recursive: bool,
     self_materializes: bool,
     type_names: usize,
 }
@@ -584,6 +591,10 @@ impl Emitter<'_, '_> {
         });
         let root_bases = (self.reclaims_roots && function.plan.has_loop_count)
             .then(|| (self.root_count::<true>(), self.root_count::<false>()));
+        let poison_flag = function
+            .plan
+            .needs_binding_env_guard()
+            .then(|| self.resolve_binding_env_poison_flag(function, inputs[1]));
         let blocks: FxHashMap<_, _> = function
             .plan
             .operations
@@ -619,6 +630,7 @@ impl Emitter<'_, '_> {
             accumulator,
             loop_iterations,
             root_bases,
+            poison_flag,
             depth,
             returns,
             blocks,
@@ -651,6 +663,7 @@ impl Emitter<'_, '_> {
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
         let miss = self.builder.create_block();
+        self.builder.set_cold_block(miss);
         if check_preemption {
             self.emit_preemption_check(miss);
         }
@@ -738,28 +751,45 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(wrote, miss);
             }
             S::Global(dst, binding, cache) => {
-                let value = self.load_global(frame.function, frame.inputs[1], binding, cache, miss);
+                let value = self.load_global(
+                    frame.function,
+                    frame.inputs[1],
+                    frame.poison_flag,
+                    binding,
+                    cache,
+                    miss,
+                );
                 reg(dst).set(self.builder, value);
             }
             S::StoreGlobal(src, binding, cache) => {
                 let value = reg(src).get(self.builder);
                 self.store_global(
                     frame.function,
-                    frame.inputs[1],
+                    frame.poison_flag,
                     binding,
                     cache,
-                    true,
                     value,
                     miss,
                 );
             }
             S::CaptureGlobalLocator(dst, binding, cache) => {
                 if let Some(dst) = dst {
-                    let value =
-                        self.load_global(frame.function, frame.inputs[1], binding, cache, miss);
+                    let value = self.load_global(
+                        frame.function,
+                        frame.inputs[1],
+                        frame.poison_flag,
+                        binding,
+                        cache,
+                        miss,
+                    );
                     reg(dst).set(self.builder, value);
                 } else {
-                    self.guard_binding_env(frame.function, frame.inputs[1], miss);
+                    self.guard_binding_env(
+                        frame
+                            .poison_flag
+                            .expect("global locator requires poison flag"),
+                        miss,
+                    );
                 }
             }
             S::StoreCapturedGlobal(src, binding) => {
@@ -768,15 +798,7 @@ impl Emitter<'_, '_> {
                     BindingRef::Global { ic_index } => (0, Some(ic_index as usize)),
                     BindingRef::Declarative { binding_index } => (binding_index as usize, None),
                 };
-                self.store_global(
-                    frame.function,
-                    frame.inputs[1],
-                    binding_index,
-                    cache,
-                    false,
-                    value,
-                    miss,
-                );
+                self.store_global(frame.function, None, binding_index, cache, value, miss);
             }
             S::Captured(dst, binding) => {
                 let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
@@ -1132,6 +1154,27 @@ impl Emitter<'_, '_> {
             dispatch.emit(self.builder, selector, by_identity);
             self.builder.switch_to_block(by_identity);
         }
+        let primary_count = targets
+            .iter()
+            .filter(|target| target.function().primary_callee_bits.is_some())
+            .count();
+        let all_have_primary = primary_count == targets.len();
+        let mut seen_primary = 0usize;
+        for (&arm, target) in arms.iter().zip(targets) {
+            if let Some(primary_bits) = target.function().primary_callee_bits {
+                seen_primary += 1;
+                let other = self.builder.create_block();
+                if all_have_primary && seen_primary == primary_count {
+                    self.builder.set_cold_block(other);
+                }
+                let matches =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, function.bits, primary_bits as i64);
+                self.builder.ins().brif(matches, arm, &[], other, &[]);
+                self.builder.switch_to_block(other);
+            }
+        }
         let kind = self.kind(function.bits);
         let not_object = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
@@ -1352,9 +1395,12 @@ impl Emitter<'_, '_> {
                         .ins()
                         .load(WORD, MemFlags::trusted(), entry_slot, 0);
                 self.require_nonzero(callee_entry, miss);
+                let reclaim_roots =
+                    self.self_recursive || target.recursive.get() || !target.is_active();
                 self.emit_native_call(
                     Some(callee_entry),
                     *callee_materializes,
+                    reclaim_roots,
                     inputs,
                     caller_depth,
                     depth,
@@ -1369,6 +1415,7 @@ impl Emitter<'_, '_> {
                 self.emit_native_call(
                     None,
                     self.self_materializes,
+                    true,
                     inputs,
                     caller_depth,
                     depth,
@@ -1386,6 +1433,7 @@ impl Emitter<'_, '_> {
         &mut self,
         indirect_entry: Option<Value>,
         push_active_frame: bool,
+        reclaim_roots: bool,
         inputs: &[Pair],
         caller_depth: Value,
         depth: Value,
@@ -1464,8 +1512,8 @@ impl Emitter<'_, '_> {
             );
             prev
         });
-        let object_base = self.root_count::<true>();
-        let owned_base = self.root_count::<false>();
+        let root_bases =
+            reclaim_roots.then(|| (self.root_count::<true>(), self.root_count::<false>()));
         let undefined = self.word(JsValue::undefined().jit_bits() as usize);
         let first = inputs.get(2).map_or(undefined, |value| value.bits);
         let second = inputs.get(3).map_or(undefined, |value| value.bits);
@@ -1498,13 +1546,18 @@ impl Emitter<'_, '_> {
         }
         let status = self.builder.inst_results(call)[0];
         let failed = self.builder.create_block();
+        self.builder.set_cold_block(failed);
         let complete = self.builder.create_block();
         self.builder.ins().brif(status, complete, &[], failed, &[]);
         self.builder.switch_to_block(failed);
         self.capture_exit(saved, callers);
         self.builder.switch_to_block(complete);
         let value = Pair::load(self.builder, result, 0);
-        let value = self.release_call_roots(value, object_base, owned_base);
+        let value = if let Some((object_base, owned_base)) = root_bases {
+            self.release_call_roots(value, object_base, owned_base)
+        } else {
+            value
+        };
         self.builder
             .ins()
             .jump(returns, &[value.bits.into(), value.owner.into()]);
@@ -1520,6 +1573,7 @@ impl Emitter<'_, '_> {
         let after_objects = self.builder.create_block();
         self.builder.append_block_param(after_objects, WORD);
         let reclaim_objects = self.builder.create_block();
+        self.builder.set_cold_block(reclaim_objects);
         self.builder.ins().brif(
             objects_low,
             after_objects,
@@ -1539,6 +1593,8 @@ impl Emitter<'_, '_> {
             .icmp(IntCC::UnsignedLessThan, offset, bytes);
         let preserve_object = self.builder.create_block();
         let drop_objects = self.builder.create_block();
+        self.builder.set_cold_block(preserve_object);
+        self.builder.set_cold_block(drop_objects);
         self.builder
             .ins()
             .brif(keep_object, preserve_object, &[], drop_objects, &[]);
@@ -1569,6 +1625,7 @@ impl Emitter<'_, '_> {
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
         let reclaim_owned = self.builder.create_block();
+        self.builder.set_cold_block(reclaim_owned);
         self.builder
             .ins()
             .brif(owned_low, done, &[owner.into()], reclaim_owned, &[]);
@@ -1784,73 +1841,67 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(done);
     }
 
-    fn guard_binding_env(&mut self, function: &Rc<Function>, callee: Pair, miss: Block) {
-        let object = self
-            .builder
-            .ins()
-            .band_imm(callee.bits, JsValue::JIT_POINTER_MASK as i64);
-        let borrow = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            object,
-            JsObject::JIT_BORROW_OFFSET as i32,
-        );
-        let unborrowed = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-        );
-        let check_depth = self.builder.create_block();
-        let slow = self.builder.create_block();
-        let ok = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(unborrowed, check_depth, &[], slow, &[]);
-        self.builder.switch_to_block(check_depth);
-        let env_depth = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            object,
-            JsObject::JIT_ORDINARY_ENV_DEPTH_OFFSET as i32,
-        );
-        let top_level = self.builder.ins().icmp_imm(IntCC::Equal, env_depth, 0);
-        let check_global = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(top_level, check_global, &[], slow, &[]);
-        self.builder.switch_to_block(check_global);
-        let flag = self.word(function.realm.environment().jit_poison_flag() as usize);
+    fn resolve_binding_env_poison_flag(&mut self, function: &Rc<Function>, callee: Pair) -> Value {
+        if let Some(primary_bits) = function.primary_callee_bits {
+            let global_flag = self.word(function.realm.environment().jit_poison_flag() as usize);
+            let is_primary =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, callee.bits, primary_bits as i64);
+            let slow = self.builder.create_block();
+            let done = self.builder.create_block();
+            self.builder.set_cold_block(slow);
+            self.builder.append_block_param(done, WORD);
+            self.builder
+                .ins()
+                .brif(is_primary, done, &[global_flag.into()], slow, &[]);
+            self.builder.switch_to_block(slow);
+            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let flag = self.helper(
+                self.signatures.env_poison_flag,
+                binding_env_poison_flag as *const () as usize,
+                &[func_ptr, callee.owner],
+            );
+            self.builder.ins().jump(done, &[flag.into()]);
+            self.builder.switch_to_block(done);
+            self.builder.block_params(done)[0]
+        } else {
+            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            self.helper(
+                self.signatures.env_poison_flag,
+                binding_env_poison_flag as *const () as usize,
+                &[func_ptr, callee.owner],
+            )
+        }
+    }
+
+    fn guard_binding_env(&mut self, poison_flag: Value, miss: Block) {
         let poisoned = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::trusted(), flag, 0);
-        self.builder.ins().brif(poisoned, miss, &[], ok, &[]);
-        self.builder.switch_to_block(slow);
-        let func_ptr = self.word(Rc::as_ptr(function) as usize);
-        let clean = self.helper(
-            self.signatures.env_check,
-            binding_env_unpoisoned as *const () as usize,
-            &[func_ptr, callee.owner],
-        );
-        self.require_nonzero(clean, miss);
-        self.builder.ins().jump(ok, &[]);
-        self.builder.switch_to_block(ok);
+            .load(types::I8, MemFlags::trusted(), poison_flag, 0);
+        self.check(poisoned, miss);
     }
 
     fn load_global(
         &mut self,
         function: &Rc<Function>,
         callee: Pair,
+        poison_flag: Option<Value>,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
     ) -> Pair {
         if let Some(access) = cache.and_then(|index| function.global_slot(index)) {
             let fallback = self.builder.create_block();
+            self.builder.set_cold_block(fallback);
             let joined = self.builder.create_block();
             self.builder.append_block_param(joined, WORD);
             self.builder.append_block_param(joined, WORD);
-            self.guard_binding_env(function, callee, miss);
+            self.guard_binding_env(
+                poison_flag.expect("cached global load requires poison flag"),
+                miss,
+            );
             let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
             self.dependencies.global_slots.push(access.field);
             self.event(8);
@@ -1867,23 +1918,22 @@ impl Emitter<'_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn store_global(
         &mut self,
         function: &Rc<Function>,
-        callee: Pair,
+        poison_flag: Option<Value>,
         binding: usize,
         cache: Option<usize>,
-        check_env: bool,
         src: Pair,
         miss: Block,
     ) {
-        if check_env {
-            self.guard_binding_env(function, callee, miss);
+        if let Some(poison_flag) = poison_flag {
+            self.guard_binding_env(poison_flag, miss);
         }
         if let Some(cache) = cache {
             if let Some(access) = function.global_writable_slot(cache) {
                 let fallback = self.builder.create_block();
+                self.builder.set_cold_block(fallback);
                 let done = self.builder.create_block();
                 let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
                 self.dependencies.global_slots.push(access.field);

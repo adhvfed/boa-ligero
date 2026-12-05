@@ -123,9 +123,6 @@ impl JsObject {
     pub(crate) const JIT_ORDINARY_REALM_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
         + std::mem::offset_of!(crate::builtins::function::OrdinaryFunction, realm)
         + crate::realm::Realm::JIT_INNER_OFFSET;
-    pub(crate) const JIT_ORDINARY_ENV_DEPTH_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
-        + std::mem::offset_of!(crate::builtins::function::OrdinaryFunction, environments)
-        + crate::environments::EnvironmentStack::JIT_DEPTH_OFFSET;
 }
 
 impl JsObject {

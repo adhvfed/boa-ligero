@@ -384,6 +384,17 @@ impl Plan {
         self.bytecodes <= MAX_INLINE_BYTECODES
     }
 
+    pub(super) fn needs_binding_env_guard(&self) -> bool {
+        self.operations.iter().any(|op| {
+            matches!(
+                op.step,
+                Step::Global(_, _, Some(_))
+                    | Step::StoreGlobal(_, _, _)
+                    | Step::CaptureGlobalLocator(_, _, _)
+            )
+        })
+    }
+
     pub(super) fn new(code: &CodeBlock) -> Option<Self> {
         if !code.is_ordinary()
             || code.is_class_constructor()
@@ -1124,13 +1135,30 @@ fn binding_env_unpoisoned_ref(
         .is_some_and(|environment| !environment.with() && !environment.poisoned())
 }
 
-extern "C" fn binding_env_unpoisoned(function: *const Function, callee: *const JsValue) -> u8 {
+static ALWAYS_POISONED: u8 = 1;
+
+extern "C" fn binding_env_poison_flag(
+    function: *const Function,
+    callee: *const JsValue,
+) -> *const u8 {
     // SAFETY: metadata and callee owner remain live for the activation.
     let function = unsafe { &*function };
-    u8::from(binding_env_unpoisoned_ref(
-        callee,
-        function.realm.environment(),
-    ))
+    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return &raw const ALWAYS_POISONED;
+    };
+    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+        return &raw const ALWAYS_POISONED;
+    }
+    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+        return &raw const ALWAYS_POISONED;
+    };
+    match ordinary
+        .environments
+        .current_declarative_ref(function.realm.environment())
+    {
+        Some(environment) if !environment.with() => environment.jit_poison_flag().cast::<u8>(),
+        _ => &raw const ALWAYS_POISONED,
+    }
 }
 
 extern "C" fn global(

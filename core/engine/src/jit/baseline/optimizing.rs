@@ -281,11 +281,18 @@ struct Key {
 }
 
 impl Key {
+    #[inline]
     fn from_value(value: &JsValue, arguments: usize) -> Option<Self> {
         let object = value.as_object_borrowed()?;
-        if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+        if !OrdinaryFunction::is_function_object(&object) {
             return None;
         }
+        #[cfg(not(feature = "trace"))]
+        // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
+        // type, `value` keeps the object alive, and no JS runs while reading
+        // `code` and `realm`.
+        let ordinary = unsafe { object.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+        #[cfg(feature = "trace")]
         let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_codeblock()?;
         Some(Self {
@@ -302,6 +309,11 @@ struct Function {
     code_raw: usize,
     _lazy_code: Option<Gc<CodeBlock>>,
     lazy_code_raw: usize,
+    /// First observed top-level closure (`env_depth == 0`) for this `CodeBlock`.
+    /// Retaining a top-level closure captures no nested lexical environments
+    /// and keeps `primary_callee_bits` valid for a single-compare fast path.
+    _primary_object: Option<JsObject>,
+    primary_callee_bits: Option<u64>,
     vtable: usize,
     realm: Realm,
     realm_raw: usize,
@@ -335,6 +347,11 @@ impl Function {
         let lazy_code_raw = lazy_code
             .as_ref()
             .map_or(0, |lazy| Gc::as_raw(lazy).as_ptr() as usize);
+        let (primary_object, primary_callee_bits) = if ordinary.environments.len() == 0 {
+            (value.as_object(), Some(value.jit_bits()))
+        } else {
+            (None, None)
+        };
         let vtable = OrdinaryFunction::jit_vtable(code.has_prototype_property()) as usize;
         let realm = ordinary.realm().clone();
         let realm_raw = realm.jit_identity();
@@ -344,6 +361,8 @@ impl Function {
             code_raw,
             _lazy_code: lazy_code,
             lazy_code_raw,
+            _primary_object: primary_object,
+            primary_callee_bits,
             vtable,
             plan,
             literals,
@@ -864,29 +883,16 @@ fn try_fast_construct(
     argc: usize,
     result: *mut Value,
 ) -> Option<BoundaryStatus> {
-    // SAFETY: `activation` stays live and pinned for this call. While
-    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
-    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
-    let (native_depth, max_depth, stack_floor) = unsafe {
-        let native_depth = (*activation)
-            .active_frame
-            .as_ref()
-            .map_or(1, |af| af.depth + 1);
-        (
-            native_depth,
-            (*activation).max_depth,
-            (*activation).stack_floor,
-        )
-    };
-    let marker = 0_u8;
-    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
-        return None;
-    }
     let callee_obj = callee_val.as_object_borrowed()?;
-    if callee_obj.try_borrow().is_err() {
+    if !OrdinaryFunction::is_function_object(&callee_obj) {
         return None;
     }
     let (key, uncached_code) = {
+        #[cfg(not(feature = "trace"))]
+        // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
+        // type, `callee_val` keeps the object alive, and no JS runs here.
+        let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+        #[cfg(feature = "trace")]
         let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_codeblock()?;
         let hint = code.pure_constructor_hint.get();
@@ -914,6 +920,24 @@ fn try_fast_construct(
             uncached,
         )
     };
+    // SAFETY: `activation` stays live and pinned for this call. While
+    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
+    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
+    let (native_depth, max_depth, stack_floor) = unsafe {
+        let native_depth = (*activation)
+            .active_frame
+            .as_ref()
+            .map_or(1, |af| af.depth + 1);
+        (
+            native_depth,
+            (*activation).max_depth,
+            (*activation).stack_floor,
+        )
+    };
+    let marker = 0_u8;
+    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+        return None;
+    }
     let caller_fn = unsafe { &*frame.function };
     let ctor_artifact = with_native_backend(ctx, |_, backend| {
         let tier = backend.optimizing.as_mut()?;
@@ -1570,12 +1594,12 @@ impl Tier {
     fn entry(
         &mut self,
         ctx: &Context,
+        key: Key,
         argc: usize,
         pc: u32,
         viable: &mut bool,
     ) -> Option<(Key, Rc<Artifact>)> {
         let value = ctx.vm.stack.calling_convention_get_function(argc);
-        let key = Key::from_value(value, argc)?;
         let candidate = Self::remember_function(
             &mut self.functions,
             &mut self.stats,
@@ -1734,12 +1758,13 @@ impl Tier {
     fn invoke(
         &mut self,
         ctx: &mut Context,
+        key: Key,
         argc: usize,
         pc: u32,
         continuation: u32,
         viable: &mut bool,
     ) -> Option<Dispatch> {
-        let (key, artifact) = self.entry(ctx, argc, pc, viable)?;
+        let (key, artifact) = self.entry(ctx, key, argc, pc, viable)?;
         let entry = PreparedEntry {
             key,
             artifact,
@@ -2078,21 +2103,16 @@ pub(in crate::jit) fn try_call_with_viability(
     next: u32,
     viable: &mut bool,
 ) -> Option<u64> {
-    if argc > MAX_ARGUMENTS
-        || !ctx
-            .vm
-            .stack
-            .calling_convention_get_function(argc)
-            .as_object_borrowed()
-            .is_some_and(|object| object.is::<OrdinaryFunction>())
-    {
+    if argc > MAX_ARGUMENTS {
         return None;
     }
-    try_ordinary_call(ctx, argc, pc, next, viable)
+    let key = Key::from_value(ctx.vm.stack.calling_convention_get_function(argc), argc)?;
+    try_ordinary_call(ctx, key, argc, pc, next, viable)
 }
 
 fn try_ordinary_call(
     ctx: &mut Context,
+    key: Key,
     argc: usize,
     pc: u32,
     next: u32,
@@ -2109,7 +2129,7 @@ fn try_ordinary_call(
         backend
             .optimizing
             .as_mut()?
-            .invoke(ctx, argc, pc, next, viable)
+            .invoke(ctx, key, argc, pc, next, viable)
     })??;
     let outcome = match dispatch {
         Dispatch::Complete(outcome) => outcome,

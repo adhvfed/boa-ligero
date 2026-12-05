@@ -587,7 +587,7 @@ mod tests {
             ),
             36.into()
         );
-        let hits = context.vm.forwarded_apply_calls;
+        let hits = context.vm.forwarded_apply_calls + context.vm.direct_forwarded_apply_calls;
         assert_eq!(hits, 8);
         assert_eq!(
             eval(
@@ -607,7 +607,10 @@ mod tests {
             ),
             js_string!("4,5,2").into()
         );
-        assert_eq!(context.vm.forwarded_apply_calls, hits);
+        assert_eq!(
+            context.vm.forwarded_apply_calls + context.vm.direct_forwarded_apply_calls,
+            hits
+        );
     }
 
     #[test]
