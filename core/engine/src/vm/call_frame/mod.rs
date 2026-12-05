@@ -834,6 +834,43 @@ impl CallFrame {
         self.cold.as_deref_mut()?.iterators.pop()
     }
 
+    /// Returns the slice of captured binding references on this frame.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn binding_stack(&self) -> &[BindingReference] {
+        self.cold
+            .as_deref()
+            .map_or(&[], |c| c.binding_stack.as_slice())
+    }
+
+    /// Clears captured binding references on this frame without allocating cold state.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn clear_binding_stack(&mut self) {
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.binding_stack.clear();
+        }
+    }
+
+    /// Pushes a captured binding reference onto this frame.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn push_binding_reference(&mut self, binding: BindingReference) {
+        self.cold_mut().binding_stack.push(binding);
+    }
+
     /// Pops the top captured binding reference from this frame, if any.
     #[inline]
     pub(crate) fn pop_binding_reference(&mut self) -> Option<BindingReference> {

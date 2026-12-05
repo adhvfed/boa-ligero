@@ -655,9 +655,9 @@ impl Snapshot {
         let frame = ctx.vm.frame_mut();
         frame.pc = self.pc;
         frame.loop_iteration_count = self.loop_iterations;
-        frame.binding_stack.clear();
+        frame.clear_binding_stack();
         for binding in self.bindings {
-            frame.binding_stack.push(binding);
+            frame.push_binding_reference(binding);
         }
         for (index, value) in self.registers.into_iter().enumerate() {
             ctx.vm.set_register(index, value);
@@ -727,9 +727,9 @@ impl SavedFrame {
             if function.plan.has_loop_count {
                 frame.loop_iteration_count = self.loop_iterations.assume_init();
             }
-            frame.binding_stack.clear();
+            frame.clear_binding_stack();
             for binding in binding_references(function, pc) {
-                frame.binding_stack.push(binding);
+                frame.push_binding_reference(binding);
             }
             let registers = function.code().register_count as usize;
             let end = registers + self.operands;
@@ -1188,7 +1188,7 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
                 .is_none_or(|caller| caller.extra_frames == 0)
         {
             let frame = ctx.vm.frames.last_mut().expect("materialized caller");
-            frame.binding_stack.clear();
+            frame.clear_binding_stack();
             let frame = ctx.vm.frames.last().expect("materialized caller");
             ctx.vm.stack.truncate_to_operands(frame);
         } else {
@@ -1230,7 +1230,7 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
             let registers = function.code().register_count as usize;
             let vm_frame = ctx.vm.frame();
             let operands = ctx.vm.stack.frame_operands(vm_frame).to_vec();
-            let bindings = vm_frame.binding_stack.iter().cloned().collect();
+            let bindings = vm_frame.binding_stack().iter().cloned().collect();
             let pc = vm_frame.pc;
             let loop_iterations = vm_frame.loop_iteration_count;
             let accumulator = ctx.vm.take_return_value();

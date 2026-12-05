@@ -81,7 +81,14 @@ impl Script {
     }
 
     /// Returns the raw `GcBox` pointer address of this `Script` without consuming it.
-    #[cfg(not(feature = "trace"))]
+    #[cfg(any(
+        not(feature = "trace"),
+        all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )
+    ))]
     #[inline]
     pub(crate) fn raw_addr(&self) -> usize {
         // SAFETY: Both `Script` and `Gc<Inner>` are `#[repr(transparent)]` over `NonNull<GcBox<Inner>>`.
