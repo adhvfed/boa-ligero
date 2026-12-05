@@ -168,7 +168,7 @@ impl Region {
         module: &impl Module,
         boundary: Boundary<'_>,
         prototype: &Prototype,
-    ) -> ArrayVec<std::rc::Rc<NativeOwnCache>, MAX_BYTECODES> {
+    ) -> ArrayVec<boa_gc::Gc<NativeOwnCache>, MAX_BYTECODES> {
         let miss = if prototype.profile {
             builder.create_block()
         } else {
@@ -560,13 +560,13 @@ mod tests {
             loop_backedges: 1,
         });
         optimized
-            .jit_backend
-            .as_mut()
-            .expect("native backend")
-            .ssa_prototype = Some(Box::new(Prototype {
-            profile: true,
-            ..Prototype::default()
-        }));
+            .with_jit_backend_mut(|backend| {
+                backend.ssa_prototype = Some(Box::new(Prototype {
+                    profile: true,
+                    ..Prototype::default()
+                }));
+            })
+            .expect("native backend");
         run(&mut interpreter, source);
         run(&mut optimized, source);
 

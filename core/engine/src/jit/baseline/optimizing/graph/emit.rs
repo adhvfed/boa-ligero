@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, mem::offset_of, rc::Rc};
 
-use boa_gc::GcRefCell;
+use boa_gc::{Finalize, Gc, GcRefCell, Trace};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData,
     StackSlotKind, Type, Value,
@@ -42,10 +42,10 @@ use super::{
 const MAX_IR: usize = 24_576;
 const WORD: Type = types::I64;
 
-#[derive(Default)]
+#[derive(Default, Trace, Finalize)]
 pub(in super::super) struct Dependencies {
-    functions: Vec<Rc<Function>>,
-    caches: Vec<Rc<NativeOwnCache>>,
+    functions: Vec<Gc<Function>>,
+    caches: Vec<Gc<NativeOwnCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
@@ -54,8 +54,11 @@ pub(in super::super) struct Dependencies {
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     instanceof_caches: Vec<Box<InstanceOfCache>>,
+    #[unsafe_ignore_trace]
     targets: Vec<Rc<NativeTarget>>,
+    #[unsafe_ignore_trace]
     pure_targets: Vec<Rc<NativeTarget>>,
+    #[unsafe_ignore_trace]
     call_sites: Vec<(u64, u32, runtime::Key)>,
 }
 
@@ -91,12 +94,12 @@ impl Dependencies {
 
 pub(in super::super) fn compile(
     tier: &mut Tier,
-    function: &Rc<Function>,
+    function: &Gc<Function>,
     target: &Rc<NativeTarget>,
     selected: &Selected,
     serial: usize,
     reclaims_roots: bool,
-) -> Option<Rc<Artifact>> {
+) -> Option<Gc<Artifact>> {
     let type_names = tier.type_names.as_ptr() as usize;
     let module = &mut *tier.module;
     let mut context = module.make_context();
@@ -225,7 +228,7 @@ pub(in super::super) fn compile(
     // SAFETY: this address has the ABI declared above. Tier owns the module
     // and retains all referenced metadata and entries until it is dropped.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(address) };
-    Some(Rc::new(Artifact {
+    Some(Gc::new(Artifact {
         entry,
         target: Rc::clone(target),
         depth: selected.depth,
@@ -385,7 +388,7 @@ impl Slot {
 }
 
 struct Frame<'a> {
-    function: &'a Rc<Function>,
+    function: &'a Gc<Function>,
     selected: &'a Selected,
     inputs: &'a [Pair],
     input_ptr: Option<Value>,
@@ -428,7 +431,7 @@ impl Frame<'_> {
                 .map(|slot| Some(slot.get(builder))),
         );
         Snapshot {
-            function: Rc::as_ptr(self.function),
+            function: std::ptr::from_ref::<Function>(&**self.function),
             inputs: self.input_ptr.map_or_else(
                 || SnapshotInputs::Ssa(self.inputs.to_vec()),
                 SnapshotInputs::Stack,
@@ -566,7 +569,7 @@ impl Emitter<'_, '_> {
             .collect()
     }
 
-    fn function(&mut self, function: &Rc<Function>, selected: &Selected, entry: FrameEntry<'_>) {
+    fn function(&mut self, function: &Gc<Function>, selected: &Selected, entry: FrameEntry<'_>) {
         let FrameEntry {
             input_ptr,
             inputs,
@@ -574,7 +577,7 @@ impl Emitter<'_, '_> {
             returns,
             callers,
         } = entry;
-        self.dependencies.functions.push(Rc::clone(function));
+        self.dependencies.functions.push(Gc::clone(function));
         let code = function.code();
         let undefined = self.immediate(JsValue::undefined().jit_bits());
         let registers = (0..code.register_count)
@@ -1382,7 +1385,7 @@ impl Emitter<'_, '_> {
                 );
             }
             Call::Native(function, target, callee_materializes) => {
-                self.dependencies.functions.push(Rc::clone(function));
+                self.dependencies.functions.push(Gc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
                 let entry_slot = if *callee_materializes {
                     self.word(target.entry_ptr() as usize)
@@ -1411,7 +1414,7 @@ impl Emitter<'_, '_> {
                 );
             }
             Call::SelfRecursive(function) => {
-                self.dependencies.functions.push(Rc::clone(function));
+                self.dependencies.functions.push(Gc::clone(function));
                 self.emit_native_call(
                     None,
                     self.self_materializes,
@@ -1692,7 +1695,7 @@ impl Emitter<'_, '_> {
 
     fn load(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         receiver: Pair,
         method: Option<MethodDispatch<'_>>,
@@ -1776,7 +1779,7 @@ impl Emitter<'_, '_> {
         let slot = self.builder.block_params(slots)[0];
         self.retain_slot(slot, joined, miss);
         self.builder.switch_to_block(fallback);
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
         let owner = self.helper(
             self.signatures.read,
@@ -1794,7 +1797,7 @@ impl Emitter<'_, '_> {
 
     fn store(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         target: Pair,
         src: Pair,
@@ -1829,7 +1832,7 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(fallback);
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
         let wrote = self.helper(
             self.signatures.write,
@@ -1841,7 +1844,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(done);
     }
 
-    fn resolve_binding_env_poison_flag(&mut self, function: &Rc<Function>, callee: Pair) -> Value {
+    fn resolve_binding_env_poison_flag(&mut self, function: &Gc<Function>, callee: Pair) -> Value {
         if let Some(primary_bits) = function.primary_callee_bits {
             let global_flag = self.word(function.realm.environment().jit_poison_flag() as usize);
             let is_primary =
@@ -1856,7 +1859,7 @@ impl Emitter<'_, '_> {
                 .ins()
                 .brif(is_primary, done, &[global_flag.into()], slow, &[]);
             self.builder.switch_to_block(slow);
-            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let flag = self.helper(
                 self.signatures.env_poison_flag,
                 binding_env_poison_flag as *const () as usize,
@@ -1866,7 +1869,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(done);
             self.builder.block_params(done)[0]
         } else {
-            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             self.helper(
                 self.signatures.env_poison_flag,
                 binding_env_poison_flag as *const () as usize,
@@ -1885,7 +1888,7 @@ impl Emitter<'_, '_> {
 
     fn load_global(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         callee: Pair,
         poison_flag: Option<Value>,
         binding: usize,
@@ -1920,7 +1923,7 @@ impl Emitter<'_, '_> {
 
     fn store_global(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         poison_flag: Option<Value>,
         binding: usize,
         cache: Option<usize>,
@@ -1960,7 +1963,7 @@ impl Emitter<'_, '_> {
                 );
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(fallback);
-                let func_ptr = self.word(Rc::as_ptr(function) as usize);
+                let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
                 let index = self.word(cache);
                 let wrote = self.helper(
                     self.signatures.write_global,
@@ -1972,7 +1975,7 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(done);
                 return;
             }
-            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let index = self.word(cache);
             let wrote = self.helper(
                 self.signatures.write_global,
@@ -1981,7 +1984,7 @@ impl Emitter<'_, '_> {
             );
             self.require_nonzero(wrote, miss);
         } else {
-            let func_ptr = self.word(Rc::as_ptr(function) as usize);
+            let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let index = self.word(binding);
             let wrote = self.helper(
                 self.signatures.write_global,
@@ -2233,7 +2236,7 @@ impl Emitter<'_, '_> {
 
     fn load_length(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         receiver: Pair,
         miss: Block,
@@ -2270,7 +2273,7 @@ impl Emitter<'_, '_> {
 
     fn load_captured(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         callee: Pair,
         binding: usize,
         miss: Block,
@@ -2278,7 +2281,7 @@ impl Emitter<'_, '_> {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let binding = self.word(binding);
         let slot = self.helper(
             self.signatures.captured,
@@ -2294,13 +2297,13 @@ impl Emitter<'_, '_> {
 
     fn load_global_slow(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         callee: Pair,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
     ) -> Pair {
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let binding = self.word(binding);
         let cache = self.word(cache.unwrap_or(usize::MAX));
         let owner = self.helper(

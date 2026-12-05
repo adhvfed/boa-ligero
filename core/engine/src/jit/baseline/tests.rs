@@ -60,7 +60,9 @@ fn unmetered_boxed_context() -> Context {
         function_entries: 1,
         loop_backedges: 1,
     });
-    context.jit_backend.as_mut().expect("baseline").optimizing = None;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = None)
+        .expect("baseline");
     context
 }
 
@@ -565,7 +567,9 @@ fn specialized_call_uses_the_generic_handler_and_continues_in_native_code() {
             .eval(Source::from_bytes(source))
             .expect("interpreted result"),
     );
-    let backend_id = native.jit_backend.as_ref().expect("active JIT").id();
+    let backend_id = native
+        .with_jit_backend(crate::jit::JitBackend::id)
+        .expect("active JIT");
     assert_eq!(
         function.jit_admission(backend_id),
         crate::vm::JitAdmissionState::Allowed
@@ -845,9 +849,9 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
         let mut context = context(enabled, 1, 1);
         // The counts below are those of the boxed baseline. A forced
         // optimizing tier runs `update` itself and serves the layouts.
-        if let Some(backend) = context.jit_backend.as_mut() {
+        context.with_jit_backend_mut(|backend| {
             backend.optimizing = None;
-        }
+        });
         context
             .register_global_callable(
                 js_string!("collect"),
@@ -1003,9 +1007,12 @@ fn boxed_direct_calls_preserve_arguments_reentry_and_unwinding() {
             .expect("register reentrant host callback");
         let result = context.eval(Source::from_bytes(source)).expect("execute");
         if enabled {
-            let backend = context.jit_backend.as_ref().expect("active backend");
-            assert!(backend.direct_boxed_calls >= 3);
-            assert_eq!(backend.native_call_depth, 0);
+            context
+                .with_jit_backend(|backend| {
+                    assert!(backend.direct_boxed_calls >= 3);
+                    assert_eq!(backend.native_call_depth, 0);
+                })
+                .expect("active backend");
         }
         result
             .as_string()
@@ -1040,15 +1047,18 @@ fn boxed_direct_specialized_calls_resume_after_numeric_guards() {
     let run = |enabled| {
         let mut context = context(enabled, 1, 1);
         context.disable_jit_diagnostics();
-        if let Some(backend) = context.jit_backend.as_mut() {
+        context.with_jit_backend_mut(|backend| {
             backend.admission_min_straight_line_instructions = 0;
             backend.optimizing = None;
-        }
+        });
         let result = context.eval(Source::from_bytes(source)).expect("execute");
         if enabled {
-            let backend = context.jit_backend.as_ref().expect("active backend");
-            assert!(backend.direct_specialized_calls >= 4);
-            assert_eq!(backend.native_call_depth, 0);
+            context
+                .with_jit_backend(|backend| {
+                    assert!(backend.direct_specialized_calls >= 4);
+                    assert_eq!(backend.native_call_depth, 0);
+                })
+                .expect("active backend");
         }
         result
     };
@@ -1104,11 +1114,14 @@ fn boxed_direct_recursion_preserves_returns_and_unwinds() {
             .to_std_string_escaped(),
         "41,leaf,123"
     );
-    let backend = native.jit_backend.as_ref().expect("active backend");
-    if stacker::remaining_stack().is_some_and(|bytes| bytes >= 512 * 1024) {
-        assert!(backend.direct_boxed_calls > 40);
-    }
-    assert_eq!(backend.native_call_depth, 0);
+    native
+        .with_jit_backend(|backend| {
+            if stacker::remaining_stack().is_some_and(|bytes| bytes >= 512 * 1024) {
+                assert!(backend.direct_boxed_calls > 40);
+            }
+            assert_eq!(backend.native_call_depth, 0);
+        })
+        .expect("active backend");
 }
 
 #[cfg(all(

@@ -43,6 +43,7 @@ struct NativeRuntime {
     context: *const Context,
     backend: NonNull<JitBackend>,
     backend_id: u64,
+    realm_addr: *const (),
 }
 
 thread_local! {
@@ -81,6 +82,7 @@ pub(crate) fn with_native_backend<T>(
     NATIVE_RUNTIME.with(|slot| {
         let runtime = slot.get()?;
         if context.active_jit_backend_id != runtime.backend_id
+            || context.active_jit_realm_addr != runtime.realm_addr
             || !std::ptr::eq(runtime.context, context)
         {
             return None;
@@ -96,14 +98,18 @@ pub(crate) fn with_native_backend<T>(
 
 fn live_native_runtime(context: &Context) -> Option<NativeRuntime> {
     let runtime = NATIVE_RUNTIME.with(Cell::get)?;
-    (runtime.backend_id == context.active_jit_backend_id && std::ptr::eq(runtime.context, context))
-        .then_some(runtime)
+    (runtime.backend_id == context.active_jit_backend_id
+        && runtime.realm_addr == context.active_jit_realm_addr
+        && std::ptr::eq(runtime.context, context))
+    .then_some(runtime)
 }
 
 fn enter_direct_call(context: &mut Context) -> Option<CompiledEntry> {
-    let entry = context
-        .vm
-        .frame()
+    let frame = context.vm.frame();
+    if frame.realm.addr() != context.active_jit_realm_addr {
+        return None;
+    }
+    let entry = frame
         .code_block
         .jit_ready_entry(context.active_jit_backend_id)?;
     let mut runtime = live_native_runtime(context)?;
@@ -144,8 +150,14 @@ thread_local! {
 
 /// Snapshot of this thread's reclamation witnesses: `(bytes, modules)`.
 #[cfg(test)]
-fn released_code_totals() -> (usize, u64) {
+pub(crate) fn released_code_totals() -> (usize, u64) {
     RELEASED_CODE.with(Cell::get)
+}
+
+/// Number of currently mapped executable JIT code slabs on this thread.
+#[cfg(test)]
+pub(crate) fn live_executable_slabs() -> usize {
+    memory::live_executable_slabs()
 }
 
 /// High bit of a shim's `u64` return value: set means the op broke (a
@@ -642,6 +654,130 @@ pub struct JitOsrCounters {
     pub rejections: JitOsrRejectionCounters,
     /// Backend-wide suppression observations by fixed circuit breaker.
     pub suppressions: JitOsrSuppressionCounters,
+}
+
+impl JitStats {
+    pub(crate) fn add_delta(&mut self, before: &Self, after: &Self) {
+        macro_rules! add_fields {
+            ($dst:expr, $b:expr, $a:expr; $($field:ident),+ $(,)?) => {
+                $(
+                    $dst.$field = $dst.$field.saturating_add($a.$field.saturating_sub($b.$field));
+                )+
+            };
+        }
+
+        add_fields!(
+            self, before, after;
+            cache_requests,
+            cache_hits,
+            cache_misses,
+            compilations,
+            native_compilations,
+            shim_compilations,
+            compilation_failures,
+            function_entries,
+            loop_backedges,
+            hotness_threshold_crossings,
+            saturated_loop_backedges,
+            dormant_loop_frames,
+            native_entries,
+            native_leaf_entries,
+            deopts,
+            scheduler_call_exits,
+            admission_denials,
+            compile_time_ns,
+            ssa_regions,
+            ssa_region_hits,
+            ssa_region_misses,
+            ssa_bytecodes,
+            ssa_owned_commits,
+        );
+        add_fields!(
+            self.osr, before.osr, after.osr;
+            cache_requests,
+            cache_hits,
+            cache_misses,
+            hotness_crossings,
+            compile_attempts,
+            compilations,
+            entries,
+            entry_rejections,
+            continuations,
+            deopts,
+            compile_time_ns,
+            code_bytes,
+        );
+        add_fields!(
+            self.osr.rejections, before.osr.rejections, after.osr.rejections;
+            ineligible_code_block,
+            invalid_boundary,
+            region_too_large,
+            unsupported_region_opcode,
+            invalid_control_flow,
+            unsupported_continuation,
+            representation_mismatch,
+            unproven_value,
+            lowering,
+            compiler_failure,
+        );
+        add_fields!(
+            self.osr.suppressions, before.osr.suppressions, after.osr.suppressions;
+            region_capacity,
+            code_bytes,
+            compile_work,
+            compile_time,
+        );
+        add_fields!(
+            self.resources, before.resources, after.resources;
+            function_capacity,
+            oversized_functions,
+            terminal_failure_hits,
+            call_target_capacity,
+            code_bytes,
+            compile_work,
+            compile_time,
+            slow_attempt,
+            payload_overrun_retirements,
+            compilation_failure_retirements,
+            retained_code_bytes,
+            compile_work_units,
+            compile_time_ns,
+        );
+        add_fields!(
+            self.optimizing, before.optimizing, after.optimizing;
+            inspected,
+            eligible,
+            small,
+            hot,
+            hot_small,
+            compiled,
+            compile_time_ns,
+            compile_cpu_ns,
+            code_bytes,
+            entries,
+            exits,
+            inlined,
+            direct,
+            inline_exits,
+            boundaries,
+            native_boundaries,
+            polymorphic,
+            inherited_loads,
+            captured_loads,
+            own_layout_loads,
+            shape_dispatches,
+            global_loads,
+            own_writes,
+            constructor_calls,
+            materialized_calls,
+            prepared_entries,
+            borrowed_objects,
+            loop_compiled,
+            loop_entries,
+            loop_iterations,
+            loop_exits,
+        );
+    }
 }
 
 /// Schema version for [`JitDiagnosticSnapshot`].
@@ -1737,7 +1873,7 @@ pub struct JitBackend {
     /// Roots the named slots embedded in compiled artifacts until their
     /// executable allocations are released, including when code is cloned.
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-    property_caches: Vec<std::rc::Rc<crate::vm::NativeOwnCache>>,
+    property_caches: Vec<boa_gc::Gc<crate::vm::NativeOwnCache>>,
     /// Owns the probe counters embedded in boxed call sites.
     boxed_call_sites: Vec<Box<[baseline::BoxedCallSite]>>,
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -1758,6 +1894,7 @@ pub struct JitBackend {
     loop_code_bytes: usize,
     compilation_breakers: JitCompilationBreakers,
     thresholds: JitThresholds,
+    thresholds_generation: u64,
     admission_min_straight_line_instructions: u32,
     native_call_depth: u8,
     #[cfg(test)]
@@ -1766,8 +1903,26 @@ pub struct JitBackend {
     direct_specialized_calls: u64,
     stats: JitStats,
     diagnostics: Option<JitDiagnosticState>,
+    diagnostics_generation: u64,
     #[cfg(test)]
     compile_fault: Option<JitModuleFailureStage>,
+}
+
+impl boa_gc::Finalize for JitBackend {}
+
+// SAFETY: `JitBackend` traces every GC-managed handle it owns (`property_caches`
+// and `optimizing`). All other fields hold either raw Cranelift machine code,
+// numeric cache keys/counters, or non-GC metadata.
+unsafe impl boa_gc::Trace for JitBackend {
+    boa_gc::custom_trace!(this, mark, {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        {
+            mark(&this.property_caches);
+            mark(&this.optimizing);
+        }
+        #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
+        let _ = (this, mark);
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1790,15 +1945,15 @@ impl Drop for JitBackend {
     /// makes the resource governor's payload ceilings bound only how much code
     /// *one* generation emits, not how much a process retains across
     /// generations: every `RetireAndInterpret` retirement, every
-    /// [`Context::disable_jit`], and every context teardown would strand up to
-    /// `MAX_RETAINED_CODE_BYTES` of executable pages permanently. Reclaiming
-    /// them is what makes the governor a memory bound rather than a
-    /// per-generation emission bound.
+    /// [`Context::disable_jit`], every collected [`crate::realm::Realm`], and
+    /// every context teardown would strand up to `MAX_RETAINED_CODE_BYTES` of
+    /// executable pages permanently. Reclaiming them is what makes the governor
+    /// a memory bound rather than a per-generation emission bound.
     fn drop(&mut self) {
         #[cfg(test)]
         {
             let released = self.stats.resources.retained_code_bytes;
-            RELEASED_CODE.with(|cell| {
+            let _ = RELEASED_CODE.try_with(|cell| {
                 let (bytes, modules) = cell.get();
                 cell.set((bytes.saturating_add(released), modules.saturating_add(1)));
             });
@@ -1827,10 +1982,11 @@ impl Drop for JitBackend {
         // 3. Nothing can be executing. Root entries are called only from
         //    `invoke_at` and `invoke_loop_region`, whose borrows keep this
         //    value alive. While `Context::run` owns the backend in a stack
-        //    local, native helpers and host re-entry can only take a scoped
-        //    reborrow of it. Any backend retirement waits for the root
-        //    invocation to return. `Script::evaluate_jit` instead keeps its
-        //    caller-owned borrow throughout the invocation.
+        //    local (and roots the owning `Realm` on the Rust stack), native
+        //    helpers and host re-entry can only take a scoped reborrow of it.
+        //    Any backend retirement waits for the root invocation to return.
+        //    `Script::evaluate_jit` instead keeps its caller-owned borrow
+        //    throughout the invocation.
         //
         // 4. Deopts and OSR continuations do not resume into freed code. Every
         //    exit is an ordinary `return` of a `u64` status; the interpreter
@@ -1851,6 +2007,53 @@ impl JitBackend {
     /// bodies remain eligible because their work can stay native across loop
     /// iterations.
     const MIN_STRAIGHT_LINE_INSTRUCTIONS: u32 = 45;
+
+    /// Return whether Cranelift can target the current host ISA.
+    #[must_use]
+    pub(crate) fn is_supported() -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            cranelift_native::builder()
+                .ok()
+                .and_then(|builder| {
+                    let mut flags = settings::builder();
+                    flags.set("use_colocated_libcalls", "false").ok()?;
+                    flags.set("is_pic", "false").ok()?;
+                    flags.set("opt_level", "speed").ok()?;
+                    builder.finish(settings::Flags::new(flags)).ok()
+                })
+                .is_some()
+        })
+    }
+
+    /// Build an empty diagnostic snapshot for a realm whose JIT backend has not
+    /// been lazily materialized yet.
+    #[must_use]
+    pub(crate) fn empty_diagnostic_snapshot(limits: JitDiagnosticLimits) -> JitDiagnosticSnapshot {
+        JitDiagnosticState::new(limits).snapshot()
+    }
+
+    /// Synchronize context-wide threshold and diagnostic settings onto this
+    /// realm's backend whenever their generation changed.
+    pub(crate) fn sync_context_config(
+        &mut self,
+        thresholds: JitThresholds,
+        thresholds_generation: u64,
+        diagnostic_limits: Option<JitDiagnosticLimits>,
+        diagnostics_generation: u64,
+    ) {
+        if self.thresholds_generation != thresholds_generation {
+            self.thresholds = thresholds;
+            self.thresholds_generation = thresholds_generation;
+        }
+        if self.diagnostics_generation != diagnostics_generation {
+            match diagnostic_limits {
+                Some(limits) => self.enable_diagnostics(limits),
+                None => self.disable_diagnostics(),
+            }
+            self.diagnostics_generation = diagnostics_generation;
+        }
+    }
 
     /// Try to build a JIT backend configured for the host ISA.
     ///
@@ -1885,6 +2088,7 @@ impl JitBackend {
             loop_code_bytes: 0,
             compilation_breakers: JitCompilationBreakers::default(),
             thresholds: JitThresholds::default(),
+            thresholds_generation: 0,
             admission_min_straight_line_instructions: Self::MIN_STRAIGHT_LINE_INSTRUCTIONS,
             native_call_depth: 0,
             #[cfg(test)]
@@ -1893,6 +2097,7 @@ impl JitBackend {
             direct_specialized_calls: 0,
             stats: JitStats::default(),
             diagnostics: None,
+            diagnostics_generation: 0,
             #[cfg(test)]
             compile_fault: None,
         })
@@ -3609,6 +3814,7 @@ impl JitBackend {
             let runtime = (context.active_jit_backend_id == self.id).then(|| NativeRuntime {
                 context: std::ptr::from_ref(context),
                 backend_id: self.id,
+                realm_addr: context.active_jit_realm_addr,
                 backend: NonNull::from(&mut *self),
             });
             let _scope = NativeRuntimeScope::replace(slot, runtime);
@@ -4205,10 +4411,8 @@ mod tests {
     fn enable_jit_without_admission_floor(context: &mut Context) {
         context.enable_jit();
         context
-            .jit_backend
-            .as_mut()
-            .expect("JIT was enabled")
-            .allow_small_native_entries_for_tests();
+            .with_jit_backend_mut(JitBackend::allow_small_native_entries_for_tests)
+            .expect("JIT was enabled");
     }
 
     fn enable_jit_diagnostics_without_admission_floor(
@@ -4217,10 +4421,8 @@ mod tests {
     ) {
         context.enable_jit_diagnostics(limits);
         context
-            .jit_backend
-            .as_mut()
-            .expect("JIT was enabled")
-            .allow_small_native_entries_for_tests();
+            .with_jit_backend_mut(JitBackend::allow_small_native_entries_for_tests)
+            .expect("JIT was enabled");
     }
 
     #[test]
@@ -4682,12 +4884,15 @@ mod tests {
         .expect("define functions");
 
         context.enable_jit();
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        backend.set_thresholds(JitThresholds {
-            function_entries: 1,
-            loop_backedges: u32::MAX,
-        });
-        backend.admission_min_straight_line_instructions = 0;
+        context
+            .with_jit_backend_mut(|backend| {
+                backend.set_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: u32::MAX,
+                });
+                backend.admission_min_straight_line_instructions = 0;
+            })
+            .expect("JIT backend");
 
         let eval = |context: &mut Context, source: &str| {
             crate::Script::parse(crate::Source::from_bytes(source), None, context)
@@ -4700,13 +4905,16 @@ mod tests {
         // Prime a real compiled entry and execute it, so the module that is
         // about to be freed holds pages this thread has actually run from.
         assert_eq!(eval(&mut context, "add(20, 22)"), Some(42));
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        assert!(backend.stats().resources.retained_code_bytes > 0);
-        assert!(backend.stats().compilations > 0);
+        context
+            .with_jit_backend_mut(|backend| {
+                assert!(backend.stats().resources.retained_code_bytes > 0);
+                assert!(backend.stats().compilations > 0);
 
-        // Push the next compile over the payload ceiling. It retires the whole
-        // backend, which frees `add`'s entry along with the overrun artifact.
-        backend.stats.resources.retained_code_bytes = MAX_RETAINED_CODE_BYTES - 1;
+                // Push the next compile over the payload ceiling. It retires the whole
+                // backend, which frees `add`'s entry along with the overrun artifact.
+                backend.stats.resources.retained_code_bytes = MAX_RETAINED_CODE_BYTES - 1;
+            })
+            .expect("JIT backend");
         let (bytes_before, modules_before) = released_code_totals();
 
         assert_eq!(eval(&mut context, "mul(6, 7)"), Some(42));
@@ -4736,13 +4944,16 @@ mod tests {
         definition.evaluate(&mut context).expect("define function");
 
         context.enable_jit();
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        backend.set_thresholds(JitThresholds {
-            function_entries: 1,
-            loop_backedges: u32::MAX,
-        });
-        backend.admission_min_straight_line_instructions = 0;
-        backend.stats.resources.retained_code_bytes = MAX_RETAINED_CODE_BYTES - 1;
+        context
+            .with_jit_backend_mut(|backend| {
+                backend.set_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: u32::MAX,
+                });
+                backend.admission_min_straight_line_instructions = 0;
+                backend.stats.resources.retained_code_bytes = MAX_RETAINED_CODE_BYTES - 1;
+            })
+            .expect("JIT backend");
 
         let call =
             crate::Script::parse(crate::Source::from_bytes("add(20, 22)"), None, &mut context)
@@ -4890,13 +5101,16 @@ mod tests {
         .evaluate(&mut context)
         .expect("define function");
         context.enable_jit();
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        backend.set_thresholds(JitThresholds {
-            function_entries: 1,
-            loop_backedges: u32::MAX,
-        });
-        backend.admission_min_straight_line_instructions = 0;
-        backend.fail_next_module_stage_for_test(JitModuleFailureStage::NativeDefine);
+        context
+            .with_jit_backend_mut(|backend| {
+                backend.set_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: u32::MAX,
+                });
+                backend.admission_min_straight_line_instructions = 0;
+                backend.fail_next_module_stage_for_test(JitModuleFailureStage::NativeDefine);
+            })
+            .expect("JIT backend");
 
         let call =
             crate::Script::parse(crate::Source::from_bytes("add(20, 22)"), None, &mut context)
@@ -4932,12 +5146,15 @@ mod tests {
         .evaluate(&mut context)
         .expect("define function");
         context.enable_jit();
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        backend.set_thresholds(JitThresholds {
-            function_entries: u32::MAX,
-            loop_backedges: 1,
-        });
-        backend.fail_next_module_stage_for_test(JitModuleFailureStage::LoopDefine);
+        context
+            .with_jit_backend_mut(|backend| {
+                backend.set_thresholds(JitThresholds {
+                    function_entries: u32::MAX,
+                    loop_backedges: 1,
+                });
+                backend.fail_next_module_stage_for_test(JitModuleFailureStage::LoopDefine);
+            })
+            .expect("JIT backend");
 
         let call = crate::Script::parse(crate::Source::from_bytes("once(3)"), None, &mut context)
             .expect("parse call");
@@ -4958,9 +5175,12 @@ mod tests {
             function_entries: u32::MAX,
             loop_backedges: 1,
         });
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        backend.loop_code_bytes = MAX_LOOP_CODE_BYTES - 1;
-        backend.compilation_breakers.loop_code_bytes = false;
+        context
+            .with_jit_backend_mut(|backend| {
+                backend.loop_code_bytes = MAX_LOOP_CODE_BYTES - 1;
+                backend.compilation_breakers.loop_code_bytes = false;
+            })
+            .expect("JIT backend");
 
         let script = crate::Script::parse(
             crate::Source::from_bytes(
@@ -5218,9 +5438,9 @@ mod tests {
         context.enable_jit_diagnostics(JitDiagnosticLimits::default());
         // This test counts calls through the baseline diagnostics bridge.
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-        if let Some(backend) = context.jit_backend.as_mut() {
+        context.with_jit_backend_mut(|backend| {
             backend.optimizing = None;
-        }
+        });
         let script = crate::Script::parse(
             crate::Source::from_bytes(
                 "function hot(limit) { let total = 0; for (let index = 0; index < limit; index++) { total = total + index; } return total; } function subtract(value) { return value - 1; } function apply(callback, value) { return callback(value) & 255; } let answer = 0; for (let index = 0; index < 70; index++) { answer = hot(10); } for (let index = 0; index < 70; index++) { answer = apply(hot, 10); } answer = answer + apply(subtract, 5); answer = answer + apply(Math.max, 5); answer",
@@ -5677,9 +5897,9 @@ mod tests {
         let mut context = Context::default();
         context.enable_jit();
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-        if let Some(backend) = context.jit_backend.as_mut() {
+        context.with_jit_backend_mut(|backend| {
             backend.optimizing = None;
-        }
+        });
         // The leaf is deliberately outside the VM's affine proof. This keeps
         // the canonical call loop eligible for ordinary native lowering.
         let script = crate::Script::parse(
@@ -6141,9 +6361,10 @@ mod tests {
         let top_level = script.codeblock(&mut context).expect("top-level codeblock");
         let GlobalFunctionBinding { function_index, .. } = top_level.global_fns[0];
         let read_code = top_level.constant_function(function_index as usize);
-        let backend_id = context.jit_backend.as_ref().expect("JIT backend").id();
-
         let result = script.evaluate(&mut context).expect("evaluate");
+        let backend_id = context
+            .with_jit_backend(JitBackend::id)
+            .expect("JIT backend");
         assert_eq!(result.as_i32(), Some(45));
         assert_eq!(
             read_code.jit_admission(backend_id),
@@ -6174,9 +6395,11 @@ mod tests {
         let top_level = script.codeblock(&mut context).expect("top-level codeblock");
         let GlobalFunctionBinding { function_index, .. } = top_level.global_fns[0];
         let sum_code = top_level.constant_function(function_index as usize);
-        let backend_id = context.jit_backend.as_ref().expect("JIT backend").id();
 
         let result = script.evaluate(&mut context).expect("evaluate");
+        let backend_id = context
+            .with_jit_backend(JitBackend::id)
+            .expect("JIT backend");
         assert_eq!(result.as_i32(), Some(45));
         assert_eq!(
             sum_code.jit_admission(backend_id),
@@ -7126,15 +7349,18 @@ mod tests {
         assert_eq!(reused.osr.compilations, 2, "stats: {reused:?}");
         assert_eq!(reused.osr.entries, 3, "stats: {reused:?}");
 
-        let backend = context.jit_backend.as_ref().expect("JIT was enabled");
-        assert_eq!(backend.loop_cache.len(), 2);
-        let mut budget_modes = backend
-            .loop_cache
-            .keys()
-            .map(|key| key.budgeted)
-            .collect::<Vec<_>>();
-        budget_modes.sort_unstable();
-        assert_eq!(budget_modes, [false, true]);
+        context
+            .with_jit_backend(|backend| {
+                assert_eq!(backend.loop_cache.len(), 2);
+                let mut budget_modes = backend
+                    .loop_cache
+                    .keys()
+                    .map(|key| key.budgeted)
+                    .collect::<Vec<_>>();
+                budget_modes.sort_unstable();
+                assert_eq!(budget_modes, [false, true]);
+            })
+            .expect("JIT was enabled");
     }
 
     #[test]
@@ -7916,14 +8142,17 @@ mod tests {
                 .as_number(),
             Some(3.5)
         );
-        let backend = context.jit_backend.as_mut().expect("JIT backend");
-        assert_eq!(backend.loop_cache.len(), 1);
-        backend
-            .loop_cache
-            .values_mut()
-            .next()
-            .expect("cached loop artifact")
-            .resume_pc += 1;
+        context
+            .with_jit_backend_mut(|backend| {
+                assert_eq!(backend.loop_cache.len(), 1);
+                backend
+                    .loop_cache
+                    .values_mut()
+                    .next()
+                    .expect("cached loop artifact")
+                    .resume_pc += 1;
+            })
+            .expect("JIT backend");
 
         let error = evaluate_once(&mut context).expect_err("invalid metadata must abort JIT");
         assert!(matches!(
@@ -8005,15 +8234,18 @@ mod tests {
                 Some(3.5),
                 "{label}"
             );
-            let backend = context.jit_backend.as_mut().expect("JIT backend");
-            assert_eq!(backend.loop_cache.len(), 1, "{label}");
-            backend
-                .loop_cache
-                .values_mut()
-                .next()
-                .expect("cached loop artifact")
-                .compiled
-                .entry = fake_entry;
+            context
+                .with_jit_backend_mut(|backend| {
+                    assert_eq!(backend.loop_cache.len(), 1, "{label}");
+                    backend
+                        .loop_cache
+                        .values_mut()
+                        .next()
+                        .expect("cached loop artifact")
+                        .compiled
+                        .entry = fake_entry;
+                })
+                .expect("JIT backend");
 
             let error = match evaluate_once(&mut context) {
                 Ok(value) => {
@@ -8181,40 +8413,45 @@ mod tests {
         }
 
         let suppressed_code_id = function_codes[MAX_LOOP_REGION_STATES].debug_id;
-        let backend = context.jit_backend.as_ref().expect("JIT backend");
-        assert_eq!(backend.loop_regions.len(), MAX_LOOP_REGION_STATES);
-        assert_eq!(backend.loop_plans.len(), MAX_LOOP_REGION_STATES);
-        assert_eq!(backend.loop_cache.len(), MAX_LOOP_REGION_STATES);
-        assert!(backend.loop_regions.values().all(|state| matches!(
-            state,
-            LoopRegionState {
-                kind: LoopRegionStateKind::Ready,
-                ..
-            }
-        )));
-        assert!(
-            backend
-                .loop_regions
-                .keys()
-                .all(|key| key.code_id != suppressed_code_id)
-        );
-
-        let before_suppressed = backend.stats();
+        let before_suppressed = context
+            .with_jit_backend(|backend| {
+                assert_eq!(backend.loop_regions.len(), MAX_LOOP_REGION_STATES);
+                assert_eq!(backend.loop_plans.len(), MAX_LOOP_REGION_STATES);
+                assert_eq!(backend.loop_cache.len(), MAX_LOOP_REGION_STATES);
+                assert!(backend.loop_regions.values().all(|state| matches!(
+                    state,
+                    LoopRegionState {
+                        kind: LoopRegionStateKind::Ready,
+                        ..
+                    }
+                )));
+                assert!(
+                    backend
+                        .loop_regions
+                        .keys()
+                        .all(|key| key.code_id != suppressed_code_id)
+                );
+                backend.stats()
+            })
+            .expect("JIT backend");
         assert_eq!(
             evaluate(MAX_LOOP_REGION_STATES, &mut context).as_i32(),
             Some(3)
         );
-        let backend = context.jit_backend.as_ref().expect("JIT backend");
-        let after_suppressed = backend.stats();
-        assert_eq!(backend.loop_regions.len(), MAX_LOOP_REGION_STATES);
-        assert_eq!(backend.loop_plans.len(), MAX_LOOP_REGION_STATES);
-        assert_eq!(backend.loop_cache.len(), MAX_LOOP_REGION_STATES);
-        assert!(
-            backend
-                .loop_regions
-                .keys()
-                .all(|key| key.code_id != suppressed_code_id)
-        );
+        let after_suppressed = context
+            .with_jit_backend(|backend| {
+                assert_eq!(backend.loop_regions.len(), MAX_LOOP_REGION_STATES);
+                assert_eq!(backend.loop_plans.len(), MAX_LOOP_REGION_STATES);
+                assert_eq!(backend.loop_cache.len(), MAX_LOOP_REGION_STATES);
+                assert!(
+                    backend
+                        .loop_regions
+                        .keys()
+                        .all(|key| key.code_id != suppressed_code_id)
+                );
+                backend.stats()
+            })
+            .expect("JIT backend");
         assert_eq!(
             after_suppressed.osr.suppressions.region_capacity
                 - before_suppressed.osr.suppressions.region_capacity,
@@ -11074,16 +11311,25 @@ mod tests {
 /// Makes `context` compile every function and loop at once, with the optimizing tier on or off.
 #[cfg(all(test, target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 pub(crate) fn configure_for_tests(context: &mut Context, optimizing: bool) {
-    if let Some(backend) = &mut context.jit_backend {
+    context.with_jit_backend_mut(|backend| {
         backend.optimizing = if optimizing {
             baseline::OptimizingTier::new(8, true)
         } else {
             None
         };
-    }
+    });
     context.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
+    });
+}
+
+#[cfg(all(test, target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+pub(crate) fn set_optimizing_loop_threshold_for_tests(context: &mut Context, threshold: u32) {
+    context.with_jit_backend_mut(|backend| {
+        if let Some(tier) = backend.optimizing.as_mut() {
+            tier.set_loop_threshold(threshold);
+        }
     });
 }
 

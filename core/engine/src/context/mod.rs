@@ -154,22 +154,35 @@ pub struct Context {
 
     pub(crate) vm: Vm,
 
-    /// Optional per-context Cranelift runtime. It is absent by default so
-    /// enabling the `jit` feature does not add work to the normal interpreter.
+    /// Context-wide JIT configuration and cumulative stats. `None` when the
+    /// Cranelift tier is disabled. Kept out-of-line so `Context` preserves its
+    /// compact hot-path layout and cache locality.
     #[cfg(feature = "jit")]
-    pub(crate) jit_backend: Option<crate::jit::JitBackend>,
+    pub(crate) jit_config: Option<Box<ContextJitConfig>>,
 
-    /// Backend generation currently driving `Context::run`. The backend is
-    /// temporarily moved out of the context while the scheduler executes, so
-    /// opcode handlers use this token to reject stale admission decisions.
+    /// Backend generation currently driving `Context::run`. The realm's backend
+    /// is temporarily checked out on the Rust stack while the scheduler
+    /// executes, so opcode handlers use this token to reject stale admission
+    /// decisions.
     #[cfg(feature = "jit")]
     pub(crate) active_jit_backend_id: u64,
 
+    /// Raw address of the [`Realm`] owning [`Self::active_jit_backend_id`], or
+    /// null when no realm backend is checked out.
+    #[cfg(feature = "jit")]
+    pub(crate) active_jit_realm_addr: *const (),
+
     /// Whether the active scheduler must retain per-opcode interpreter
     /// observations. Kept beside the backend token because the backend itself
-    /// is temporarily moved out of the context while opcode handlers run.
+    /// is temporarily checked out while opcode handlers run.
     #[cfg(feature = "jit")]
     pub(crate) active_jit_observes_interpreted_sites: bool,
+
+    /// Whether opcode handlers should collect JIT feedback instead of taking
+    /// interpreter-only shortcuts. True while JIT is enabled and not in an
+    /// active-JIT-less interpreter fallback.
+    #[cfg(feature = "jit")]
+    pub(crate) collects_jit_feedback: bool,
 
     pub(crate) kept_alive: Vec<JsObject>,
 
@@ -245,6 +258,36 @@ impl Default for Context {
     }
 }
 
+#[cfg(feature = "jit")]
+pub(crate) struct ContextJitConfig {
+    pub(crate) thresholds: crate::jit::JitThresholds,
+    pub(crate) thresholds_generation: u64,
+    pub(crate) diagnostic_limits: Option<crate::jit::JitDiagnosticLimits>,
+    pub(crate) diagnostics_generation: u64,
+    pub(crate) stats: crate::jit::JitStats,
+}
+
+#[cfg(feature = "jit")]
+impl ContextJitConfig {
+    fn new() -> Self {
+        let generation = next_jit_config_generation();
+        Self {
+            thresholds: crate::jit::JitThresholds::default(),
+            thresholds_generation: generation,
+            diagnostic_limits: None,
+            diagnostics_generation: generation,
+            stats: crate::jit::JitStats::default(),
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+fn next_jit_config_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 // ==== Public API ====
 impl Context {
     pub(crate) fn constructor_prototypes(
@@ -257,12 +300,16 @@ impl Context {
     ///
     /// The tier is enabled when a context is created unless the embedder uses
     /// [`ContextBuilder::jit`] to opt out. Calling this after
-    /// [`Self::disable_jit`] attempts to create a fresh backend. The context
+    /// [`Self::disable_jit`] re-enables per-realm JIT backends. The context
     /// remains in interpreter mode when Cranelift does not support the host.
     #[cfg(feature = "jit")]
     pub fn enable_jit(&mut self) {
-        if self.jit_backend.is_none() {
-            self.jit_backend = crate::jit::JitBackend::try_new();
+        if crate::jit::JitBackend::is_supported() {
+            if self.jit_config.is_none() {
+                self.jit_config = Some(Box::new(ContextJitConfig::new()));
+            }
+            self.collects_jit_feedback = true;
+            self.realm().reset_jit_retired();
         }
     }
 
@@ -270,22 +317,47 @@ impl Context {
     /// tier. This has no effect while the tier is disabled.
     #[cfg(feature = "jit")]
     pub fn set_jit_thresholds(&mut self, thresholds: crate::jit::JitThresholds) {
-        if let Some(backend) = self.jit_backend.as_mut() {
-            backend.set_thresholds(thresholds);
+        let Some(config) = self.jit_config.as_deref_mut() else {
+            return;
+        };
+        config.thresholds = thresholds;
+        config.thresholds_generation = next_jit_config_generation();
+        let (thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+            config.thresholds,
+            config.thresholds_generation,
+            config.diagnostic_limits,
+            config.diagnostics_generation,
+        );
+        let mut state = self.realm().jit_state().borrow_mut();
+        if let crate::realm::RealmJitState::Active(backend) = &mut *state {
+            backend.sync_context_config(
+                thresholds,
+                thresholds_gen,
+                diagnostic_limits,
+                diagnostics_gen,
+            );
         }
     }
 
-    /// Disable the Cranelift tier for this context and release its backend.
+    /// Disable the Cranelift tier for this context and release the current
+    /// realm's backend.
     #[cfg(feature = "jit")]
     pub fn disable_jit(&mut self) {
-        self.jit_backend = None;
+        self.jit_config = None;
+        self.active_jit_backend_id = 0;
+        self.active_jit_realm_addr = std::ptr::null();
+        self.active_jit_observes_interpreted_sites = false;
+        self.collects_jit_feedback = false;
+        self.vm.reset_native_leaf_entries();
+        self.realm().clear_jit_backend();
     }
 
-    /// Check whether this context has the Cranelift tier enabled.
+    /// Check whether this context has the Cranelift tier enabled for the
+    /// current realm.
     #[cfg(feature = "jit")]
     #[must_use]
     pub fn jit_enabled(&self) -> bool {
-        self.jit_backend.is_some()
+        self.jit_config.is_some() && !self.realm().is_jit_retired()
     }
 
     /// Whether observations can feed an available or active native backend.
@@ -300,7 +372,7 @@ impl Context {
     pub(crate) const fn collects_jit_feedback(&self) -> bool {
         #[cfg(feature = "jit")]
         {
-            self.jit_backend.is_some() || self.active_jit_backend_id != 0
+            self.collects_jit_feedback
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -333,18 +405,18 @@ impl Context {
         crate::vm::clock_probe::canonical_dispatch()
     }
 
-    /// Return a snapshot of the optional context-owned JIT counters.
+    /// Return a snapshot of the cumulative context JIT counters.
     #[cfg(feature = "jit")]
     #[must_use]
     pub fn jit_stats(&self) -> Option<crate::jit::JitStats> {
-        self.jit_backend.as_ref().map(|backend| {
-            let mut stats = backend.stats();
-            stats.native_leaf_entries = self.vm.native_leaf_entries(backend.id());
-            stats.native_entries = stats
-                .native_entries
-                .saturating_add(stats.native_leaf_entries);
-            stats
-        })
+        if !self.jit_enabled() {
+            return None;
+        }
+        let mut stats = self.jit_config.as_deref()?.stats;
+        let leaf_entries = self.vm.native_leaf_entries();
+        stats.native_leaf_entries = stats.native_leaf_entries.saturating_add(leaf_entries);
+        stats.native_entries = stats.native_entries.saturating_add(leaf_entries);
+        Some(stats)
     }
 
     /// Enable bounded, detailed diagnostics for the experimental JIT tier.
@@ -355,26 +427,185 @@ impl Context {
     #[cfg(feature = "jit")]
     pub fn enable_jit_diagnostics(&mut self, limits: crate::jit::JitDiagnosticLimits) {
         self.enable_jit();
-        if let Some(backend) = self.jit_backend.as_mut() {
-            backend.enable_diagnostics(limits);
+        let Some(config) = self.jit_config.as_deref_mut() else {
+            return;
+        };
+        config.diagnostic_limits = Some(limits);
+        config.diagnostics_generation = next_jit_config_generation();
+        let (thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+            config.thresholds,
+            config.thresholds_generation,
+            config.diagnostic_limits,
+            config.diagnostics_generation,
+        );
+        let mut state = self.realm().jit_state().borrow_mut();
+        if let crate::realm::RealmJitState::Active(backend) = &mut *state {
+            backend.sync_context_config(
+                thresholds,
+                thresholds_gen,
+                diagnostic_limits,
+                diagnostics_gen,
+            );
         }
     }
 
     /// Disable detailed JIT diagnostics without disabling generated code.
     #[cfg(feature = "jit")]
     pub fn disable_jit_diagnostics(&mut self) {
-        if let Some(backend) = self.jit_backend.as_mut() {
-            backend.disable_diagnostics();
+        let Some(config) = self.jit_config.as_deref_mut() else {
+            return;
+        };
+        config.diagnostic_limits = None;
+        config.diagnostics_generation = next_jit_config_generation();
+        let (thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+            config.thresholds,
+            config.thresholds_generation,
+            config.diagnostic_limits,
+            config.diagnostics_generation,
+        );
+        let mut state = self.realm().jit_state().borrow_mut();
+        if let crate::realm::RealmJitState::Active(backend) = &mut *state {
+            backend.sync_context_config(
+                thresholds,
+                thresholds_gen,
+                diagnostic_limits,
+                diagnostics_gen,
+            );
         }
     }
 
-    /// Return a clone of the bounded detailed JIT diagnostic snapshot.
+    /// Return a clone of the bounded detailed JIT diagnostic snapshot for the
+    /// current realm.
     #[cfg(feature = "jit")]
     #[must_use]
     pub fn jit_diagnostic_snapshot(&self) -> Option<crate::jit::JitDiagnosticSnapshot> {
-        self.jit_backend
-            .as_ref()
-            .and_then(crate::jit::JitBackend::diagnostic_snapshot)
+        if !self.jit_enabled() {
+            return None;
+        }
+        let diagnostic_limits = self.jit_config.as_deref()?.diagnostic_limits;
+        let state = self.realm().jit_state().borrow();
+        match &*state {
+            crate::realm::RealmJitState::Active(backend) => backend.diagnostic_snapshot(),
+            crate::realm::RealmJitState::Uninitialized => {
+                diagnostic_limits.map(crate::jit::JitBackend::empty_diagnostic_snapshot)
+            }
+            crate::realm::RealmJitState::CheckedOut | crate::realm::RealmJitState::Retired => None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn checkout_realm_jit_backend(
+        &mut self,
+        realm: &Realm,
+    ) -> Option<Box<crate::jit::JitBackend>> {
+        let config = self.jit_config.as_deref()?;
+        let (thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+            config.thresholds,
+            config.thresholds_generation,
+            config.diagnostic_limits,
+            config.diagnostics_generation,
+        );
+        let mut state = realm.jit_state().borrow_mut();
+        match std::mem::take(&mut *state) {
+            crate::realm::RealmJitState::Uninitialized => {
+                drop(state);
+                let mut backend = Box::new(crate::jit::JitBackend::try_new()?);
+                backend.sync_context_config(
+                    thresholds,
+                    thresholds_gen,
+                    diagnostic_limits,
+                    diagnostics_gen,
+                );
+                *realm.jit_state().borrow_mut() = crate::realm::RealmJitState::CheckedOut;
+                Some(backend)
+            }
+            crate::realm::RealmJitState::Active(mut backend) => {
+                backend.sync_context_config(
+                    thresholds,
+                    thresholds_gen,
+                    diagnostic_limits,
+                    diagnostics_gen,
+                );
+                *state = crate::realm::RealmJitState::CheckedOut;
+                Some(backend)
+            }
+            other @ (crate::realm::RealmJitState::CheckedOut
+            | crate::realm::RealmJitState::Retired) => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn checkin_realm_jit_backend(
+        &mut self,
+        realm: &Realm,
+        backend: Option<Box<crate::jit::JitBackend>>,
+        stats_before: &crate::jit::JitStats,
+        retired_stats_after: Option<&crate::jit::JitStats>,
+    ) {
+        if let Some(backend) = backend {
+            let stats_after = backend.stats();
+            if let Some(config) = self.jit_config.as_deref_mut() {
+                config.stats.add_delta(stats_before, &stats_after);
+                let mut state = realm.jit_state().borrow_mut();
+                debug_assert!(matches!(*state, crate::realm::RealmJitState::CheckedOut));
+                *state = crate::realm::RealmJitState::Active(backend);
+            } else {
+                let mut state = realm.jit_state().borrow_mut();
+                if matches!(*state, crate::realm::RealmJitState::CheckedOut) {
+                    *state = crate::realm::RealmJitState::Uninitialized;
+                }
+                drop(state);
+                drop(backend);
+            }
+        } else {
+            if let (Some(config), Some(stats_after)) =
+                (self.jit_config.as_deref_mut(), retired_stats_after)
+            {
+                config.stats.add_delta(stats_before, stats_after);
+            }
+            let mut state = realm.jit_state().borrow_mut();
+            if matches!(*state, crate::realm::RealmJitState::CheckedOut) {
+                *state = if self.jit_config.is_some() {
+                    crate::realm::RealmJitState::Retired
+                } else {
+                    crate::realm::RealmJitState::Uninitialized
+                };
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn with_jit_backend<R>(
+        &self,
+        f: impl FnOnce(&crate::jit::JitBackend) -> R,
+    ) -> Option<R> {
+        if self.jit_config.is_none() {
+            return None;
+        }
+        let state = self.realm().jit_state().borrow();
+        match &*state {
+            crate::realm::RealmJitState::Active(backend) => Some(f(backend)),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn with_jit_backend_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::jit::JitBackend) -> R,
+    ) -> Option<R> {
+        if self.jit_config.is_none() {
+            return None;
+        }
+        let realm = self.realm().clone();
+        let mut backend = self.checkout_realm_jit_backend(&realm)?;
+        let stats_before = backend.stats();
+        let result = f(&mut backend);
+        self.checkin_realm_jit_backend(&realm, Some(backend), &stats_before, None);
+        Some(result)
     }
 
     /// Create a new [`ContextBuilder`] to specify the [`Interner`] and/or
@@ -1689,7 +1920,7 @@ impl ContextBuilder {
         }
 
         #[cfg(feature = "jit")]
-        let jit_enabled = self.jit.unwrap_or(true);
+        let jit_enabled = self.jit.unwrap_or(true) && crate::jit::JitBackend::is_supported();
 
         let root_shape = RootShape::default();
 
@@ -1714,11 +1945,15 @@ impl ContextBuilder {
             interner: Rc::new(RefCell::new(self.interner.unwrap_or_default())),
             vm,
             #[cfg(feature = "jit")]
-            jit_backend: jit_enabled.then(crate::jit::JitBackend::try_new).flatten(),
+            jit_config: jit_enabled.then(|| Box::new(ContextJitConfig::new())),
             #[cfg(feature = "jit")]
             active_jit_backend_id: 0,
             #[cfg(feature = "jit")]
+            active_jit_realm_addr: std::ptr::null(),
+            #[cfg(feature = "jit")]
             active_jit_observes_interpreted_sites: false,
+            #[cfg(feature = "jit")]
+            collects_jit_feedback: jit_enabled,
             strict: false,
             #[cfg(any(feature = "temporal", feature = "intl"))]
             timezone_provider: if let Some(provider) = self.timezone_provider {

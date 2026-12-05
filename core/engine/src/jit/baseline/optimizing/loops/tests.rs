@@ -14,7 +14,9 @@ fn differential_with(
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = super::Tier::new(u32::MAX, false).expect("host optimizer");
     tier.loops.threshold = 4;
-    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
     optimized.set_jit_thresholds(JitThresholds {
         function_entries: 2,
         loop_backedges: 1,

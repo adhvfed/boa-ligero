@@ -1,14 +1,10 @@
 //! Bytecode subset, control flow and guarded call targets for optimized code.
 
-use std::{
-    cell::{Cell, RefCell},
-    ptr,
-    rc::Rc,
-};
+use std::{cell::Cell, ptr, rc::Rc};
 
 use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
-use boa_gc::Gc;
+use boa_gc::{Finalize, Gc, GcRefCell, Trace};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -50,10 +46,11 @@ struct InstanceOfSlot {
     proto_index: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Trace, Finalize)]
 struct InstanceOfCache {
+    #[unsafe_ignore_trace]
     slot: Cell<InstanceOfSlot>,
-    owner: RefCell<Option<SharedShape>>,
+    owner: GcRefCell<Option<SharedShape>>,
 }
 
 impl InstanceOfCache {
@@ -693,13 +690,13 @@ impl Plan {
 }
 
 enum Call {
-    Inline(Rc<Function>, Box<Selected>),
-    Native(Rc<Function>, Rc<NativeTarget>, bool),
-    SelfRecursive(Rc<Function>),
+    Inline(Gc<Function>, Box<Selected>),
+    Native(Gc<Function>, Rc<NativeTarget>, bool),
+    SelfRecursive(Gc<Function>),
 }
 
 impl Call {
-    fn function(&self) -> &Rc<Function> {
+    fn function(&self) -> &Gc<Function> {
         match self {
             Self::Inline(function, _)
             | Self::Native(function, ..)
@@ -792,7 +789,7 @@ impl Selected {
 /// Select out-of-line dependencies to compile before a hot caller. A
 /// polymorphic site needs its alternatives available together. Inside those
 /// dependencies, both single- and multiple-target calls can need native code.
-pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Vec<Rc<Function>> {
+pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Vec<Gc<Function>> {
     let mut dependencies = Vec::new();
     for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
@@ -820,16 +817,16 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
                 && callee.same_origin(&function.realm, function.runnable.as_ref())
                 && !dependencies
                     .iter()
-                    .any(|existing| Rc::ptr_eq(existing, callee))
+                    .any(|existing| Gc::ptr_eq(existing, callee))
             {
-                dependencies.push(Rc::clone(callee));
+                dependencies.push(Gc::clone(callee));
             }
         }
     }
     dependencies
 }
 
-pub(super) fn select(tier: &Tier, function: &Rc<Function>, compiling: &[Key]) -> Option<Selected> {
+pub(super) fn select(tier: &Tier, function: &Gc<Function>, compiling: &[Key]) -> Option<Selected> {
     let mut ancestors = vec![function.key];
     let mut budget = MAX_EXPANDED_BYTECODES.max(function.plan.operations.len());
     choose(
@@ -896,7 +893,7 @@ fn choose(
                 selected.has_self_recursion = true;
                 selected.materializes |= callee.plan.materializes;
                 selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
-                calls.push(Call::SelfRecursive(Rc::clone(callee)));
+                calls.push(Call::SelfRecursive(Gc::clone(callee)));
                 continue;
             }
             if is_ancestor {
@@ -908,7 +905,7 @@ fn choose(
                     selected.materializes |= callee_materializes;
                     selected.frame_stack = selected.frame_stack.max(artifact.frame_stack);
                     calls.push(Call::Native(
-                        Rc::clone(callee),
+                        Gc::clone(callee),
                         Rc::clone(&candidate.target),
                         callee_materializes,
                     ));
@@ -919,7 +916,7 @@ fn choose(
                     selected.materializes |= callee_materializes;
                     selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
                     calls.push(Call::Native(
-                        Rc::clone(callee),
+                        Gc::clone(callee),
                         Rc::clone(&candidate.target),
                         callee_materializes,
                     ));
@@ -949,7 +946,7 @@ fn choose(
                         inline.materializes,
                     );
                     (
-                        Call::Inline(Rc::clone(callee), Box::new(inline)),
+                        Call::Inline(Gc::clone(callee), Box::new(inline)),
                         depth,
                         stack,
                         frame_stack,
@@ -963,7 +960,7 @@ fn choose(
                     let callee_materializes = artifact.may_materialize();
                     (
                         Call::Native(
-                            Rc::clone(callee),
+                            Gc::clone(callee),
                             Rc::clone(&candidate.target),
                             callee_materializes,
                         ),
@@ -979,7 +976,7 @@ fn choose(
                         callee.plan.materializes || candidate.target.materializes.get();
                     (
                         Call::Native(
-                            Rc::clone(callee),
+                            Gc::clone(callee),
                             Rc::clone(&candidate.target),
                             callee_materializes,
                         ),

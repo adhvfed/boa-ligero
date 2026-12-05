@@ -303,7 +303,9 @@ impl Key {
     }
 }
 
+#[derive(Trace, Finalize)]
 struct Function {
+    #[unsafe_ignore_trace]
     key: Key,
     code: Gc<CodeBlock>,
     code_raw: usize,
@@ -318,6 +320,7 @@ struct Function {
     realm: Realm,
     realm_raw: usize,
     runnable: Option<ActiveRunnable>,
+    #[unsafe_ignore_trace]
     plan: graph::Plan,
     /// The string constants that the plan loads. Optimized code names them
     /// as owners, so their addresses stay fixed.
@@ -448,9 +451,9 @@ struct GlobalSlot {
 
 /// Indirection cell for separately compiled native call targets.
 ///
-/// Storing the active entry pointer here instead of an `Rc<Artifact>` edge lets
-/// mutually recursive functions call each other without creating reference
-/// cycles or needing caller recompilation when a callee installs a new version.
+/// Storing the active entry pointer here instead of a `Gc<Artifact>` edge lets
+/// mutually recursive functions call each other without needing caller
+/// recompilation when a callee installs a new version.
 struct NativeTarget {
     entry: Cell<usize>,
     pure_entry: Cell<usize>,
@@ -489,8 +492,11 @@ impl NativeTarget {
     clippy::struct_excessive_bools,
     reason = "artifact metadata flags are independent compilation properties"
 )]
+#[derive(Trace, Finalize)]
 struct Artifact {
+    #[unsafe_ignore_trace]
     entry: Entry,
+    #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
     depth: usize,
     stack: usize,
@@ -499,11 +505,16 @@ struct Artifact {
     materializes: bool,
     reclaims_roots: bool,
     retains_frame: bool,
+    #[unsafe_ignore_trace]
     enabled: Cell<u8>,
+    #[unsafe_ignore_trace]
     retry: Cell<bool>,
     ir_work: usize,
+    #[unsafe_ignore_trace]
     misses: Cell<u8>,
+    #[unsafe_ignore_trace]
     samples: Cell<u64>,
+    #[unsafe_ignore_trace]
     sampled_exits: Cell<u64>,
     dependencies: graph::Dependencies,
 }
@@ -760,7 +771,7 @@ enum Dispatch {
 
 struct PreparedEntry {
     key: Key,
-    artifact: Rc<Artifact>,
+    artifact: Gc<Artifact>,
     max_frame_stack: usize,
     profile: *const Profile,
     #[cfg(test)]
@@ -950,6 +961,7 @@ fn try_fast_construct(
             &mut tier.stats,
             &mut tier.max_frame_stack,
             tier.threshold,
+            &caller_fn.realm,
             key,
             callee_val,
         ) else {
@@ -977,7 +989,7 @@ fn try_fast_construct(
         }
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
-                return Some(Rc::clone(artifact));
+                return Some(Gc::clone(artifact));
             }
             if !artifact.retry.get() {
                 return None;
@@ -998,7 +1010,7 @@ fn try_fast_construct(
             tier.stats.hot_small += u64::from(candidate.function.plan.inlineable());
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
-        let function = Rc::clone(&candidate.function);
+        let function = Gc::clone(&candidate.function);
         tier.compile(&function, false)
     })??;
     let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
@@ -1322,8 +1334,10 @@ extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
     }
 }
 
+#[derive(Trace, Finalize)]
 struct Candidate {
-    function: Rc<Function>,
+    function: Gc<Function>,
+    #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
     calls: u32,
     next_compile: u32,
@@ -1331,7 +1345,7 @@ struct Candidate {
     dependency_refresh: bool,
     loop_refresh: bool,
     loop_attempted: bool,
-    artifact: Option<Rc<Artifact>>,
+    artifact: Option<Gc<Artifact>>,
 }
 
 impl Candidate {
@@ -1365,6 +1379,25 @@ pub(in crate::jit) struct Tier {
     pub(super) loops: loops::Loops,
     #[cfg(test)]
     collect: bool,
+}
+
+impl Finalize for Tier {}
+
+// SAFETY: `Tier` traces every GC-managed handle it owns (`functions`,
+// `intrinsics`, `type_names`). All other fields hold either raw numeric
+// keys/metadata, Cranelift code memory, or non-GC profile/loop data.
+unsafe impl Trace for Tier {
+    boa_gc::custom_trace!(this, mark, {
+        for candidate in this.functions.values() {
+            mark(candidate);
+        }
+        for (callee, _) in this.intrinsics.values() {
+            mark(callee);
+        }
+        for value in &*this.type_names {
+            mark(value);
+        }
+    });
 }
 
 impl Drop for Tier {
@@ -1467,6 +1500,7 @@ impl Tier {
         stats: &mut OptimizingStats,
         max_frame_stack: &mut usize,
         threshold: u32,
+        realm: &Realm,
         key: Key,
         value: &JsValue,
     ) -> Option<&'a mut Candidate> {
@@ -1476,14 +1510,19 @@ impl Tier {
             HashEntry::Vacant(entry) if !full && key.arguments <= MAX_ARGUMENTS => entry,
             HashEntry::Vacant(_) => return None,
         };
-        let object = value.as_object_borrowed()?;
-        let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
-        ordinary.compiled_codeblock()?;
+        let same_realm_and_compiled = {
+            let object = value.as_object_borrowed()?;
+            let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
+            *ordinary.realm() == *realm && ordinary.compiled_codeblock().is_some()
+        };
+        if !same_realm_and_compiled {
+            return None;
+        }
         let clock = CompileClock::start();
         let candidate = Function::new(key, value).map(|function| {
             *max_frame_stack = (*max_frame_stack).max(function.frame_stack());
             Candidate {
-                function: Rc::new(function),
+                function: Gc::new(function),
                 target: Rc::new(NativeTarget::new()),
                 calls: 0,
                 next_compile: threshold,
@@ -1504,7 +1543,27 @@ impl Tier {
     }
 
     fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
+        let Some(caller_realm) = self
+            .functions
+            .get(&exit.caller)
+            .and_then(Option::as_ref)
+            .map(|caller| caller.function.realm.clone())
+        else {
+            return;
+        };
         if let Some(kind) = graph::Intrinsic::of(&exit.callee, exit.arguments) {
+            let same_realm = exit
+                .callee
+                .as_object_borrowed()
+                .and_then(|object| {
+                    object
+                        .downcast_ref::<NativeFunctionObject>()
+                        .map(|native| native.realm.as_ref() == Some(&caller_realm))
+                })
+                .unwrap_or(false);
+            if !same_realm {
+                return;
+            }
             let site = (exit.code, exit.pc);
             if self.intrinsics.len() < MAX_SITES && !self.intrinsics.contains_key(&site) {
                 self.intrinsics.insert(site, (exit.callee.clone(), kind));
@@ -1526,6 +1585,7 @@ impl Tier {
             &mut self.stats,
             &mut self.max_frame_stack,
             self.threshold,
+            &caller_realm,
             key,
             &exit.callee,
         )
@@ -1602,17 +1662,18 @@ impl Tier {
         argc: usize,
         pc: u32,
         viable: &mut bool,
-    ) -> Option<(Key, Rc<Artifact>)> {
+    ) -> Option<(Key, Gc<Artifact>)> {
         let value = ctx.vm.stack.calling_convention_get_function(argc);
+        let caller = ctx.vm.frame();
         let candidate = Self::remember_function(
             &mut self.functions,
             &mut self.stats,
             &mut self.max_frame_stack,
             self.threshold,
+            &caller.realm,
             key,
             value,
         )?;
-        let caller = ctx.vm.frame();
         if !candidate.function.same_frame_origin(caller) {
             return None;
         }
@@ -1628,7 +1689,7 @@ impl Tier {
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
                 *viable = true;
-                return Some((key, Rc::clone(artifact)));
+                return Some((key, Gc::clone(artifact)));
             }
             if !artifact.retry.get() {
                 return None;
@@ -1650,12 +1711,12 @@ impl Tier {
             self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
-        let function = Rc::clone(&candidate.function);
+        let function = Gc::clone(&candidate.function);
         let artifact = self.compile(&function, false)?;
         Some((key, artifact))
     }
 
-    fn compile(&mut self, function: &Rc<Function>, from_loop: bool) -> Option<Rc<Artifact>> {
+    fn compile(&mut self, function: &Gc<Function>, from_loop: bool) -> Option<Gc<Artifact>> {
         // Account for the whole attempt once, including recursive dependencies.
         let clock = CompileClock::start();
         let artifact = self.compile_candidate(function, &mut ArrayVec::new(), from_loop);
@@ -1671,10 +1732,10 @@ impl Tier {
 
     fn compile_candidate(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         ancestors: &mut ArrayVec<Key, MAX_DEPENDENCY_DEPTH>,
         from_loop: bool,
-    ) -> Option<Rc<Artifact>> {
+    ) -> Option<Gc<Artifact>> {
         let key = function.key;
         let candidate = self.functions.get(&key)?.as_ref()?;
         if let Some(artifact) = &candidate.artifact
@@ -1683,7 +1744,7 @@ impl Tier {
                 || ((!ancestors.is_empty() || artifact.reclaims_roots)
                     && !artifact.dependencies.has_retired_callee()))
         {
-            return Some(Rc::clone(artifact));
+            return Some(Gc::clone(artifact));
         }
         if candidate.versions >= candidate.version_limit() + u8::from(from_loop)
             || ancestors.contains(&key)
@@ -1728,7 +1789,7 @@ impl Tier {
         let may_materialize = artifact.may_materialize();
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
-        candidate.artifact = Some(Rc::clone(&artifact));
+        candidate.artifact = Some(Gc::clone(&artifact));
         candidate.target.entry.set(artifact.entry as usize);
         candidate.target.pure_entry.set(if may_materialize {
             0
@@ -1782,7 +1843,7 @@ impl Tier {
         Some(Dispatch::Complete(execution.into_outcome()))
     }
 
-    fn loop_artifact(&mut self, key: Key) -> Option<Rc<Artifact>> {
+    fn loop_artifact(&mut self, key: Key) -> Option<Gc<Artifact>> {
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         let retired_callee = candidate.artifact.as_ref().is_some_and(|artifact| {
             artifact.enabled.get() != 0 && artifact.dependencies.has_retired_callee()
@@ -1792,7 +1853,7 @@ impl Tier {
             && artifact.reclaims_roots
             && !retired_callee
         {
-            return Some(Rc::clone(artifact));
+            return Some(Gc::clone(artifact));
         }
         if candidate.versions > candidate.version_limit()
             || (candidate.loop_attempted && !candidate.loop_refresh && !retired_callee)
@@ -1806,7 +1867,7 @@ impl Tier {
         }
         candidate.loop_attempted = true;
         candidate.loop_refresh = false;
-        let function = Rc::clone(&candidate.function);
+        let function = Gc::clone(&candidate.function);
         self.compile(&function, true)
     }
 
@@ -1826,6 +1887,7 @@ impl Tier {
             &mut self.stats,
             &mut self.max_frame_stack,
             self.threshold,
+            &frame.realm,
             key,
             value,
         )?;
@@ -2047,7 +2109,8 @@ impl Value {
 
 pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
     let frame = ctx.vm.frame();
-    if frame.loop_iteration_count >= HOT_LOOP_ITERATIONS
+    if frame.realm.addr() == ctx.active_jit_realm_addr
+        && frame.loop_iteration_count >= HOT_LOOP_ITERATIONS
         && !frame.construct()
         && frame.code_block().is_ordinary()
     {
@@ -2066,6 +2129,9 @@ pub(in crate::jit) fn try_prepared_call(
     backend: &mut JitBackend,
     ctx: &mut Context,
 ) -> Option<u64> {
+    if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr {
+        return None;
+    }
     let tier = backend.optimizing.as_mut()?;
     if ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
@@ -2117,7 +2183,8 @@ fn try_ordinary_call(
     next: u32,
     viable: &mut bool,
 ) -> Option<u64> {
-    if ctx.requires_exact_instruction_budget()
+    if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr
+        || ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
     {
         return None;

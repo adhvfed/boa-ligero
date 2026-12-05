@@ -63,13 +63,37 @@ pub(super) fn new_jit_module(isa: OwnedTargetIsa) -> JitModule {
     }
 }
 
+#[cfg(test)]
+pub(super) fn live_executable_slabs() -> usize {
+    #[cfg(unix)]
+    {
+        unix::live_executable_slabs()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 #[cfg(unix)]
 mod unix {
+    #[cfg(test)]
+    use std::cell::Cell;
     use std::cell::RefCell;
     use std::ffi::CString;
     use std::io::{self, Write};
     use std::ptr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(test)]
+    thread_local! {
+        static LIVE_EXECUTABLE_SLABS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_executable_slabs() -> usize {
+        LIVE_EXECUTABLE_SLABS.with(Cell::get)
+    }
 
     use cranelift_codegen::binemit::Reloc;
     use cranelift_codegen::control::ControlPlane;
@@ -385,6 +409,11 @@ mod unix {
                 self.slabs.push(slab);
             }
 
+            #[cfg(test)]
+            if self.mode == MappingMode::Executable {
+                let _ = LIVE_EXECUTABLE_SLABS.try_with(|count| count.set(count.get() + 1));
+            }
+
             Ok(ptr)
         }
 
@@ -479,12 +508,19 @@ mod unix {
         }
 
         unsafe fn free_memory(&mut self) {
+            #[cfg(test)]
+            let freed = self.slabs.len();
             for slab in &mut self.slabs {
                 // SAFETY: caller guarantees no live code or data pointers into
                 // this pool remain.
                 unsafe { slab.unmap() };
             }
             self.slabs.clear();
+            #[cfg(test)]
+            if self.mode == MappingMode::Executable && freed > 0 {
+                let _ = LIVE_EXECUTABLE_SLABS
+                    .try_with(|count| count.set(count.get().saturating_sub(freed)));
+            }
         }
     }
 
