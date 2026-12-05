@@ -6,7 +6,7 @@ use boa_gc::{Gc, GcRefCell};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, Value, condcodes::IntCC, types,
 };
-use cranelift_frontend::FunctionBuilder;
+use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::Module;
 
 use crate::{
@@ -186,8 +186,10 @@ impl Access {
 #[derive(Clone, Copy)]
 pub(super) struct ReadReceiver {
     pub(super) shape: Value,
-    length: Value,
-    data: Value,
+    pub(super) length: Value,
+    pub(super) data: Value,
+    /// The internal methods of the object. Ordinary methods also allow a cached write.
+    pub(super) vtable: Value,
 }
 
 impl ReadReceiver {
@@ -201,7 +203,31 @@ impl ReadReceiver {
             shape,
             length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
             data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+            vtable,
         }
+    }
+
+    /// A receiver that an earlier guard verified to have `shape`.
+    ///
+    /// `vtable` is only read by the code that records facts, so it is any
+    /// value here.
+    pub(super) const fn known(shape: Value, length: Value, data: Value, vtable: Value) -> Self {
+        Self {
+            shape,
+            length,
+            data,
+            vtable,
+        }
+    }
+
+    /// Whether the object uses the ordinary internal methods, so a cached
+    /// write of an own data slot is also allowed.
+    pub(super) fn ordinary_writes(self, builder: &mut FunctionBuilder<'_>) -> Value {
+        builder.ins().icmp_imm(
+            IntCC::Equal,
+            self.vtable,
+            (&raw const ORDINARY_INTERNAL_METHODS) as i64,
+        )
     }
 
     /// The slot at a fixed index. The receiver's layout, which the caller
@@ -375,8 +401,8 @@ impl ReadReceiver {
 #[derive(Clone, Copy)]
 pub(super) struct WriteReceiver {
     pub(super) shape: Value,
-    length: Value,
-    data: Value,
+    pub(super) length: Value,
+    pub(super) data: Value,
 }
 
 impl WriteReceiver {
@@ -390,6 +416,15 @@ impl WriteReceiver {
             shape,
             length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
             data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
+    }
+
+    /// A receiver that an earlier guard verified for writes.
+    pub(super) const fn known(shape: Value, length: Value, data: Value) -> Self {
+        Self {
+            shape,
+            length,
+            data,
         }
     }
 
@@ -425,11 +460,51 @@ impl WriteReceiver {
     }
 }
 
+/// The storage length and data address of an object that an earlier guard
+/// verified.
+///
+/// Only code that changes the object's layout moves its storage. The caller
+/// verifies the object again after such code.
+pub(super) fn verified_storage(builder: &mut FunctionBuilder<'_>, boxed: Value) -> (Value, Value) {
+    let object = builder
+        .ins()
+        .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
+    let storage = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
+    let [length, data] = [ObjectStorage::LENGTH_OFFSET, ObjectStorage::DATA_OFFSET].map(|field| {
+        builder.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            object,
+            (storage + field) as i32,
+        )
+    });
+    (length, data)
+}
+
 /// Load the current storage only after checking the prototype chain and layout.
 pub(super) fn inherited_slot(
     builder: &mut FunctionBuilder<'_>,
     miss: Block,
     entry: &NativeInheritedSlot,
+) -> Value {
+    inherited_slot_cached(builder, miss, entry, None)
+}
+
+/// A variable that holds a holder's verified storage address, or zero.
+pub(super) struct StorageCache<'a> {
+    pub(super) variable: Variable,
+    /// Receives each address the generated code verifies. Such an address is
+    /// never zero, so a later branch on the variable can be resolved.
+    pub(super) nonzero: &'a mut Vec<Value>,
+}
+
+/// [`inherited_slot`] that can reuse the holder's verified storage address,
+/// as [`fixed_named_slot_cached`] describes.
+pub(super) fn inherited_slot_cached(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    entry: &NativeInheritedSlot,
+    known: Option<StorageCache<'_>>,
 ) -> Value {
     if let Some(cell) = &entry.chain_cell {
         let mut emitter = Emitter { builder, miss };
@@ -440,10 +515,58 @@ pub(super) fn inherited_slot(
         let valid = emitter.load(types::I8, valid_ptr, 0);
         emitter.guard(valid);
     }
-    fixed_named_slot(builder, miss, entry.prototype, &entry.field)
+    fixed_named_slot_cached(builder, miss, entry.prototype, &entry.field, known)
 }
 
+/// The address of a slot of a fixed holder object, such as the global object
+/// or a prototype.
 pub(super) fn fixed_named_slot(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    object: usize,
+    field: &NativeNamedSlot,
+) -> Value {
+    fixed_named_slot_cached(builder, miss, object, field, None)
+}
+
+/// [`fixed_named_slot`] that can skip the holder checks.
+///
+/// `known` holds the holder's storage address once this layout was verified,
+/// and zero otherwise. Code that can change the holder sets it to zero, so a
+/// nonzero value skips the checks.
+pub(super) fn fixed_named_slot_cached(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    object: usize,
+    field: &NativeNamedSlot,
+    known: Option<StorageCache<'_>>,
+) -> Value {
+    let data = if let Some(StorageCache { variable, nonzero }) = known {
+        let cached = builder.use_var(variable);
+        let verify = builder.create_block();
+        let ready = builder.create_block();
+        builder.append_block_param(ready, types::I64);
+        builder
+            .ins()
+            .brif(cached, ready, &[cached.into()], verify, &[]);
+        builder.switch_to_block(verify);
+        let data = verified_holder_storage(builder, miss, object, field);
+        nonzero.push(data);
+        builder.def_var(variable, data);
+        builder.ins().jump(ready, &[data.into()]);
+        builder.switch_to_block(ready);
+        builder.block_params(ready)[0]
+    } else {
+        verified_holder_storage(builder, miss, object, field)
+    };
+    // The guarded layout fixes this slot's index and guarantees that
+    // the current backing allocation contains it.
+    builder
+        .ins()
+        .iadd_imm(data, i64::from(field.index) * size_of::<JsValue>() as i64)
+}
+
+fn verified_holder_storage(
     builder: &mut FunctionBuilder<'_>,
     miss: Block,
     object: usize,
@@ -462,13 +585,7 @@ pub(super) fn fixed_named_slot(
         let actual = emitter.load(types::I64, version, 0);
         emitter.require(actual, field.version as i64);
     }
-    let data = emitter.storage(holder, ObjectStorage::DATA_OFFSET);
-    // The guarded layout fixes this slot's index and guarantees that
-    // the current backing allocation contains it.
-    emitter
-        .builder
-        .ins()
-        .iadd_imm(data, i64::from(field.index) * size_of::<JsValue>() as i64)
+    emitter.storage(holder, ObjectStorage::DATA_OFFSET)
 }
 
 pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {

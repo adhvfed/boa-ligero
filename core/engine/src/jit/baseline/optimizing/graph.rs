@@ -434,6 +434,7 @@ struct Operation {
 }
 
 const MAX_INITIALIZER_PROPERTIES: usize = 8;
+const MAX_LITERAL_PROPERTIES: usize = 16;
 
 pub(super) struct FinalShapeInit {
     pub(super) keys: Vec<PropertyKey>,
@@ -455,6 +456,12 @@ pub(super) struct Plan {
     pub(super) final_shape_init: Option<FinalShapeInit>,
     i32_arrays: Vec<Box<[i32]>>,
     methods: FxHashMap<u32, MethodLoad>,
+    /// The keys of each object literal that starts in its final shape, by
+    /// the pc of its `EmptyObject`.
+    pub(super) literals: FxHashMap<u32, Box<[PropertyKey]>>,
+    /// The slot that each property definition of such a literal fills, by
+    /// the pc of its `DefineOwnProperty`.
+    pub(super) literal_slots: FxHashMap<u32, u32>,
 }
 
 impl Finalize for Plan {}
@@ -521,6 +528,8 @@ impl Plan {
             final_shape_init: None,
             i32_arrays: Vec::new(),
             methods: FxHashMap::default(),
+            literals: FxHashMap::default(),
+            literal_slots: FxHashMap::default(),
         };
         while let Some((pc, depth, bindings)) = pending.pop() {
             let index = baseline
@@ -616,10 +625,67 @@ impl Plan {
         plan.pure_constructor_with_construct =
             plan.materializes && plan.compute_pure_constructor(true);
         plan.final_shape_init = plan.compute_final_shape_init(code);
+        plan.find_object_literals(code);
         plan.compute_liveness(code.register_count as usize);
         plan.find_method_loads();
         plan.loops = super::loops::Loops::collect_for_plan(code, &baseline.operations);
         Some(plan)
+    }
+
+    /// Finds object literals such as `{ left, right }` whose object can be
+    /// created in its final shape.
+    ///
+    /// A literal qualifies when the operations after its `EmptyObject` run
+    /// in a straight line and only its property definitions use the
+    /// object's register. Nothing else can then see the object before its
+    /// last definition. The object starts with every property set to
+    /// `undefined`, and each definition writes its slot. When generated code
+    /// leaves halfway, the interpreter redefines the remaining properties,
+    /// which keeps their order.
+    fn find_object_literals(&mut self, code: &CodeBlock) {
+        let targets = self
+            .operations
+            .iter()
+            .filter_map(|op| op.target)
+            .collect::<FxHashSet<u32>>();
+        for (index, op) in self.operations.iter().enumerate() {
+            let Step::EmptyObject(object) = op.step else {
+                continue;
+            };
+            let bit = 1_u64 << u32::from(object);
+            let mut keys = Vec::new();
+            let mut slots = Vec::new();
+            let mut previous = op;
+            for next in &self.operations[index + 1..] {
+                if next.pc != previous.next
+                    || !previous.step.falls_through()
+                    || targets.contains(&next.pc)
+                    || keys.len() == MAX_LITERAL_PROPERTIES
+                {
+                    break;
+                }
+                match next.step {
+                    Step::DefineOwnProperty(target, src, ic)
+                        if u32::from(target) == u32::from(object)
+                            && u32::from(src) != u32::from(object) =>
+                    {
+                        let key = PropertyKey::from(code.ic[ic].name.clone());
+                        if matches!(key, PropertyKey::Index(_)) || keys.contains(&key) {
+                            break;
+                        }
+                        slots.push((next.pc, keys.len() as u32));
+                        keys.push(key);
+                    }
+                    _ if (next.reads | next.writes) & bit != 0 || next.target.is_some() => break,
+                    _ => {}
+                }
+                previous = next;
+            }
+            if !keys.is_empty() {
+                self.literals.insert(op.pc, keys.into_boxed_slice());
+                self.literal_slots.extend(slots);
+            }
+        }
     }
 
     /// Fuses straight-line constant `i32` array literals (`NewArray`, then
@@ -1017,6 +1083,84 @@ impl Plan {
         }
     }
 
+    /// Names the value of every register, operand slot and the accumulator
+    /// when each operation starts. See [`ValueClasses`].
+    ///
+    /// `inputs` is the number of frame inputs. Control can also enter each
+    /// operation in `opaque` with values this analysis does not see.
+    pub(super) fn value_classes(&self, inputs: usize, opaque: &FxHashSet<u32>) -> ValueClasses {
+        const UNSEEN: u32 = u32::MAX;
+        let len = self.operations.len();
+        let mut classes = ValueClasses {
+            inputs,
+            operations: len,
+            entries: vec![[UNSEEN; VALUE_LOCATIONS]; len],
+        };
+        let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
+        let unknown = [0; VALUE_LOCATIONS];
+        let mut pending = Vec::with_capacity(len);
+        let mut queued = vec![false; len];
+        let enter = |classes: &mut ValueClasses,
+                     pending: &mut Vec<usize>,
+                     queued: &mut [bool],
+                     index: usize,
+                     incoming: &[u32; VALUE_LOCATIONS]| {
+            let mut changed = false;
+            for (location, &value) in incoming.iter().enumerate() {
+                // A value that this operation's merge named before belongs
+                // to an earlier entry. Re-entering starts a new one.
+                let value = if classes.merges_at(value, index) {
+                    0
+                } else {
+                    value
+                };
+                let merged = classes.merged(index, location);
+                let entry = &mut classes.entries[index][location];
+                let next = if *entry == UNSEEN || *entry == value {
+                    value
+                } else {
+                    merged
+                };
+                if next != *entry {
+                    *entry = next;
+                    changed = true;
+                }
+            }
+            if changed && !queued[index] {
+                queued[index] = true;
+                pending.push(index);
+            }
+        };
+        if len > 0 {
+            enter(&mut classes, &mut pending, &mut queued, 0, &unknown);
+        }
+        for (index, op) in self.operations.iter().enumerate() {
+            if opaque.contains(&op.pc) {
+                enter(&mut classes, &mut pending, &mut queued, index, &unknown);
+            }
+        }
+        while let Some(index) = pending.pop() {
+            queued[index] = false;
+            let op = &self.operations[index];
+            let mut state = classes.entries[index];
+            classes.transfer(index, op, &mut state);
+            let fallthrough = op.step.falls_through().then_some(op.next);
+            for successor in op.target.into_iter().chain(fallthrough) {
+                if let Some(successor) = index_of(successor) {
+                    enter(&mut classes, &mut pending, &mut queued, successor, &state);
+                }
+            }
+        }
+        for entry in &mut classes.entries {
+            for value in entry.iter_mut() {
+                if *value == UNSEEN {
+                    *value = 0;
+                }
+            }
+        }
+        classes
+    }
+
     fn find_method_loads(&mut self) {
         let targets = self
             .operations
@@ -1058,6 +1202,126 @@ impl Plan {
                         index,
                     },
                 );
+            }
+        }
+    }
+}
+
+/// Registers, then operand slots, then the accumulator.
+const VALUE_LOCATIONS: usize = MAX_REGISTERS + MAX_OPERANDS + 1;
+const ACCUMULATOR_LOCATION: usize = MAX_REGISTERS + MAX_OPERANDS;
+
+/// Where a value class starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ClassOrigin {
+    /// The input of the frame with this index, which keeps its value for the
+    /// whole frame.
+    Input(usize),
+    /// The result of the operation with this index. Running the operation
+    /// again starts a new value.
+    Result(usize),
+    /// The value of a location when control enters the operation with this
+    /// index. Entering the operation again starts a new value.
+    Merge(usize),
+}
+
+/// The value each register, operand slot and the accumulator holds when an
+/// operation starts, as a class number.
+///
+/// Two locations with the same class at one operation hold the same value.
+/// Class 0 names no value. A class only describes the latest value from its
+/// origin, so the analysis forgets every copy of an older value.
+pub(super) struct ValueClasses {
+    inputs: usize,
+    operations: usize,
+    entries: Vec<[u32; VALUE_LOCATIONS]>,
+}
+
+impl ValueClasses {
+    fn input(index: usize) -> u32 {
+        index as u32 + 1
+    }
+
+    fn result(&self, operation: usize, slot: usize) -> u32 {
+        (1 + self.inputs + operation * 2 + slot) as u32
+    }
+
+    fn merged(&self, operation: usize, location: usize) -> u32 {
+        (1 + self.inputs + self.operations * 2 + operation * VALUE_LOCATIONS + location) as u32
+    }
+
+    fn merges_at(&self, class: u32, operation: usize) -> bool {
+        self.origin(class) == Some(ClassOrigin::Merge(operation))
+    }
+
+    /// Where `class` starts, or `None` for class 0.
+    pub(super) fn origin(&self, class: u32) -> Option<ClassOrigin> {
+        let class = (class as usize).checked_sub(1)?;
+        if class < self.inputs {
+            return Some(ClassOrigin::Input(class));
+        }
+        let class = class - self.inputs;
+        if class < self.operations * 2 {
+            return Some(ClassOrigin::Result(class / 2));
+        }
+        let class = class - self.operations * 2;
+        (class < self.operations * VALUE_LOCATIONS)
+            .then_some(ClassOrigin::Merge(class / VALUE_LOCATIONS))
+    }
+
+    /// The class of a register when the operation with this index starts.
+    pub(super) fn register(&self, operation: usize, register: RegisterOperand) -> u32 {
+        self.entries[operation][u32::from(register) as usize]
+    }
+
+    /// The class of an operand slot when the operation with this index starts.
+    pub(super) fn operand(&self, operation: usize, slot: usize) -> u32 {
+        self.entries[operation][MAX_REGISTERS + slot]
+    }
+
+    fn transfer(&self, index: usize, op: &Operation, state: &mut [u32; VALUE_LOCATIONS]) {
+        let define = |state: &mut [u32; VALUE_LOCATIONS], location: usize, class: u32| {
+            for value in state.iter_mut() {
+                if *value == class {
+                    *value = 0;
+                }
+            }
+            state[location] = class;
+        };
+        let register = |register: RegisterOperand| u32::from(register) as usize;
+        match op.step {
+            Step::This(dst) => state[register(dst)] = Self::input(0),
+            Step::Argument(dst, argument) if argument + 2 < self.inputs => {
+                state[register(dst)] = Self::input(argument + 2);
+            }
+            Step::Accumulator(src) => state[ACCUMULATOR_LOCATION] = state[register(src)],
+            Step::FromAccumulator(dst) => state[register(dst)] = state[ACCUMULATOR_LOCATION],
+            Step::Push(src) => state[MAX_REGISTERS + op.depth] = state[register(src)],
+            Step::Pop(Some(dst)) => state[register(dst)] = state[MAX_REGISTERS + op.depth - 1],
+            Step::Primitive(Primitive::Move(dst, src)) => {
+                state[register(dst)] = state[register(src)];
+            }
+            Step::Call(argc) | Step::Construct(argc) => {
+                let first = op.depth - argc - 2;
+                for slot in first..MAX_OPERANDS {
+                    state[MAX_REGISTERS + slot] = 0;
+                }
+                define(state, MAX_REGISTERS + first, self.result(index, 0));
+                state[ACCUMULATOR_LOCATION] = 0;
+            }
+            _ => {
+                let mut slot = 0;
+                let mut writes = op.writes;
+                while writes != 0 {
+                    let location = writes.trailing_zeros() as usize;
+                    writes &= writes - 1;
+                    if slot < 2 {
+                        define(state, location, self.result(index, slot));
+                    } else {
+                        state[location] = 0;
+                    }
+                    slot += 1;
+                }
             }
         }
     }
@@ -2231,6 +2495,69 @@ extern "C" fn new_empty_object(
             .ordinary_object()
             .create(OrdinaryObject, Vec::default())
     });
+    unsafe { (&*activation).roots.push(JsValue::from(object)) }
+}
+
+/// The final shape of one object literal, built on first use.
+pub(super) struct ObjectLiteralMeta {
+    keys: Box<[PropertyKey]>,
+    shape: OnceCell<Shape>,
+}
+
+impl Finalize for ObjectLiteralMeta {}
+
+// SAFETY: `keys` contains no GC pointers; `shape` is traced if initialized.
+unsafe impl Trace for ObjectLiteralMeta {
+    boa_gc::custom_trace!(this, mark, {
+        if let Some(shape) = this.shape.get() {
+            mark(shape);
+        }
+    });
+}
+
+impl ObjectLiteralMeta {
+    pub(super) fn new(keys: Box<[PropertyKey]>) -> Self {
+        Self {
+            keys,
+            shape: OnceCell::new(),
+        }
+    }
+}
+
+/// Creates the object of a literal in its final shape, with every property
+/// set to `undefined`.
+extern "C" fn new_object_literal(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+) -> *const JsValue {
+    // SAFETY: activation, function metadata and the boxed literal metadata
+    // stay live for the native call.
+    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+        return ptr::null();
+    }
+    let meta = unsafe { &*meta };
+    let object = with_roots(unsafe { &(*activation).objects }, || {
+        let shape = if let Some(shape) = meta.shape.get() {
+            shape.clone()
+        } else {
+            let empty = unsafe { &*function }
+                .realm
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .create(OrdinaryObject, Vec::default());
+            let base = empty.try_borrow().ok()?.shape().clone();
+            let shape = build_final_shape(&base, &meta.keys)?;
+            drop(meta.shape.set(shape.clone()));
+            shape
+        };
+        let storage = ObjectStorage::from_values(meta.keys.iter().map(|_| JsValue::undefined()));
+        Some(JsObject::from_shape_storage_and_data(shape, storage, OrdinaryObject).upcast())
+    });
+    let Some(object) = object else {
+        return ptr::null();
+    };
     unsafe { (&*activation).roots.push(JsValue::from(object)) }
 }
 
