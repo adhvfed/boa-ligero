@@ -1273,7 +1273,14 @@ impl InlineCache {
 /// Read a named data property from an ordinary object or its ordinary
 /// prototype chain. Returns `None` for accessors, exotic objects and missing
 /// properties, which need the generic lookup.
-#[cfg(not(feature = "trace"))]
+#[cfg(any(
+    not(feature = "trace"),
+    all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    )
+))]
 pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
     if !object.uses_ordinary_named_reads() {
         return None;

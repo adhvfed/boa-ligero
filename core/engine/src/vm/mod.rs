@@ -68,7 +68,6 @@ mod inline_cache;
 pub(crate) use inline_cache::CACHED_FIELD_DEFINITIONS;
 #[cfg(all(
     feature = "jit",
-    not(feature = "trace"),
     target_pointer_width = "64",
     not(feature = "jsvalue-enum")
 ))]

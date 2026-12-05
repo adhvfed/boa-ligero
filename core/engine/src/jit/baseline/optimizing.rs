@@ -14,15 +14,14 @@ use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(not(feature = "trace"))]
-use crate::builtins::function::BuiltInFunctionObject;
-#[cfg(not(feature = "trace"))]
 use crate::object::PROTOTYPE;
 #[cfg(not(feature = "trace"))]
 use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{
-        OrdinaryFunction, prepare_function_call, try_construct_ordinary_receiver,
+        BuiltInFunctionObject, OrdinaryFunction, prepare_function_call,
+        try_construct_ordinary_receiver,
     },
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
