@@ -394,19 +394,23 @@ impl Call {
         Ok(true)
     }
 
-    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> JsResult<bool> {
+    /// Whether the instruction after the current call pops its result.
+    fn result_is_discarded(context: &Context) -> bool {
         let frame = context.vm.frame();
-        if frame
+        frame
             .code_block()
             .bytecode
             .canonical_bytes()
             .get(frame.pc as usize)
-            != Some(&(Opcode::Pop as u8))
-        {
+            == Some(&(Opcode::Pop as u8))
+    }
+
+    fn try_discarded_regexp_exec(argument_count: usize, context: &mut Context) -> JsResult<bool> {
+        if !Self::result_is_discarded(context) {
             return Ok(false);
         }
         #[cfg(feature = "trace")]
-        if context.vm.trace || frame.code_block().traceable() {
+        if context.vm.trace || context.vm.frame().code_block().traceable() {
             return Ok(false);
         }
         if context.check_runtime_limits().is_err() {
@@ -471,15 +475,28 @@ impl Call {
             let Some(replacement) = stack.calling_convention_get_argument(argument_count, 1) else {
                 return Ok(false);
             };
-            let Some(result) = RegExp::try_replace_literal_unchecked(
-                input,
-                pattern,
-                replacement,
-                context.intrinsics(),
-            ) else {
-                return Ok(false);
-            };
-            result
+            if Self::result_is_discarded(context) {
+                // The following `Pop` removes the placeholder result.
+                if !RegExp::try_discarded_replace_unchecked(
+                    input,
+                    pattern,
+                    replacement,
+                    context.intrinsics(),
+                ) {
+                    return Ok(false);
+                }
+                JsString::default()
+            } else {
+                let Some(result) = RegExp::try_replace_literal_unchecked(
+                    input,
+                    pattern,
+                    replacement,
+                    context.intrinsics(),
+                ) else {
+                    return Ok(false);
+                };
+                result
+            }
         } else {
             let stack = &context.vm.stack;
             let input = stack.calling_convention_get_this(argument_count);
@@ -500,6 +517,78 @@ impl Call {
             .stack
             .calling_convention_complete_fast_call(argument_count, result.into());
         Ok(true)
+    }
+
+    /// Completes a call to the original `RegExp.prototype.exec` or
+    /// `String.prototype.replace` whose result the caller discards, and removes
+    /// the call's record from the stack.
+    ///
+    /// Returns `false`, with the stack unchanged, when the call needs the
+    /// general path: another callee, a budget or a deadline, a full stack, or
+    /// operands that the built-in fast paths do not take.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    pub(crate) fn try_discarded_native(argument_count: usize, context: &mut Context) -> bool {
+        if context.requires_execution_checkpoints() || context.exceeds_runtime_limits() {
+            return false;
+        }
+        let handled = {
+            let stack = &context.vm.stack;
+            let Some(object) = stack
+                .calling_convention_get_function(argument_count)
+                .as_object_borrowed()
+            else {
+                return false;
+            };
+            if !is_native_function_object(&object) {
+                return false;
+            }
+            // SAFETY: The type was checked above. The stack slot holds a strong
+            // reference to the function, and only its fields are read.
+            let Some(native) = (unsafe { object.downcast_ref_unguarded::<NativeFunctionObject>() })
+            else {
+                return false;
+            };
+            if native.constructor.is_some() || native.realm.as_ref() != Some(context.realm()) {
+                return false;
+            }
+            let this = stack.calling_convention_get_this(argument_count);
+            let first = stack.calling_convention_get_argument(argument_count, 0);
+            if native.f.is_pointer(RegExp::exec) {
+                let (Some(this), Some(input)) = (
+                    this.as_object_borrowed(),
+                    first.and_then(JsValue::as_string_borrowed),
+                ) else {
+                    return false;
+                };
+                RegExp::try_discarded_exec_unchecked(&this, &input, context.intrinsics())
+            } else if native.f.is_pointer(String::replace) {
+                let (Some(pattern), Some(replacement)) = (
+                    first,
+                    stack.calling_convention_get_argument(argument_count, 1),
+                ) else {
+                    return false;
+                };
+                RegExp::try_discarded_replace_unchecked(
+                    this,
+                    pattern,
+                    replacement,
+                    context.intrinsics(),
+                )
+            } else {
+                false
+            }
+        };
+        if handled {
+            let stack = &mut context.vm.stack;
+            if argument_count <= 2 {
+                let mut arguments = arrayvec::ArrayVec::<JsValue, 2>::new();
+                drop(stack.calling_convention_take_call(argument_count, &mut arguments));
+            } else {
+                stack.calling_convention_complete_fast_call(argument_count, JsValue::undefined());
+                stack.pop();
+            }
+        }
+        handled
     }
 
     #[inline(always)]

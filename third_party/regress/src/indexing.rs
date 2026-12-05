@@ -646,6 +646,23 @@ pub trait FixedWidthUnit: Copy + core::fmt::Debug + Eq + Into<u32> {
     fn scan_char(slice: &[Self], ch: u32) -> usize;
 }
 
+/// Returns the offset of the first byte of `slice` that `stop` accepts, or the
+/// length of `slice`. A short slice is checked byte by byte, because the vector
+/// search costs more to set up than it saves there.
+#[cfg(feature = "utf16")]
+#[inline(always)]
+fn scan_until(
+    slice: &[u8],
+    stop: impl Fn(u8) -> bool,
+    search: impl FnOnce(&[u8]) -> Option<usize>,
+) -> usize {
+    if slice.len() < 16 {
+        slice.iter().position(|&b| stop(b)).unwrap_or(slice.len())
+    } else {
+        search(slice).unwrap_or(slice.len())
+    }
+}
+
 #[cfg(feature = "utf16")]
 impl FixedWidthUnit for u8 {
     fn find(haystack: &[Self], needle: u32) -> Option<usize> {
@@ -705,7 +722,11 @@ impl FixedWidthUnit for u8 {
 
     #[inline(always)]
     fn scan_non_line_terminator(slice: &[Self]) -> usize {
-        memchr::memchr2(b'\n', b'\r', slice).unwrap_or(slice.len())
+        scan_until(
+            slice,
+            |b| b == b'\n' || b == b'\r',
+            |s| memchr::memchr2(b'\n', b'\r', s),
+        )
     }
 
     #[inline(always)]
@@ -721,11 +742,15 @@ impl FixedWidthUnit for u8 {
     fn scan_bracket(slice: &[Self], bracket: &CompiledBracket) -> usize {
         match bracket.latin1_excluded() {
             Latin1Excluded::None => slice.len(),
-            Latin1Excluded::One(a) => memchr::memchr(a, slice).unwrap_or(slice.len()),
-            Latin1Excluded::Two(a, b) => memchr::memchr2(a, b, slice).unwrap_or(slice.len()),
-            Latin1Excluded::Three(a, b, c) => {
-                memchr::memchr3(a, b, c, slice).unwrap_or(slice.len())
+            Latin1Excluded::One(a) => scan_until(slice, |x| x == a, |s| memchr::memchr(a, s)),
+            Latin1Excluded::Two(a, b) => {
+                scan_until(slice, |x| x == a || x == b, |s| memchr::memchr2(a, b, s))
             }
+            Latin1Excluded::Three(a, b, c) => scan_until(
+                slice,
+                |x| x == a || x == b || x == c,
+                |s| memchr::memchr3(a, b, c, s),
+            ),
             Latin1Excluded::Other => {
                 let bm = bracket.latin1();
                 let mut i = 0;

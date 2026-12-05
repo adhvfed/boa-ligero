@@ -86,47 +86,66 @@ impl<Position: PositionType> Default for MatchScratch<Position> {
     }
 }
 
+/// The match buffers that a thread keeps between matches on byte or UCS-2 input.
+///
+/// Each buffer has its own cell, so a match takes and returns only the buffers
+/// it uses.
 #[cfg(all(feature = "utf16", feature = "std"))]
-thread_local! {
-    static UNIT_SCRATCH: core::cell::Cell<MatchScratch<IndexPosition<'static>>> =
-        const { core::cell::Cell::new(MatchScratch::new()) };
+struct UnitScratch {
+    bts: core::cell::Cell<Vec<BacktrackInsn<IndexPosition<'static>>>>,
+    loops: core::cell::Cell<Vec<LoopData<IndexPosition<'static>>>>,
+    groups: core::cell::Cell<Vec<GroupData<IndexPosition<'static>>>>,
 }
 
 #[cfg(all(feature = "utf16", feature = "std"))]
-#[cold]
+thread_local! {
+    static UNIT_SCRATCH: UnitScratch = const {
+        UnitScratch {
+            bts: core::cell::Cell::new(Vec::new()),
+            loops: core::cell::Cell::new(Vec::new()),
+            groups: core::cell::Cell::new(Vec::new()),
+        }
+    };
+}
+
+#[cfg(all(feature = "utf16", feature = "std"))]
 fn take_unit_bts() -> Vec<BacktrackInsn<IndexPosition<'static>>> {
     UNIT_SCRATCH
-        .try_with(|slot| {
-            let mut scratch = slot.take();
-            let bts = core::mem::take(&mut scratch.bts);
-            slot.set(scratch);
-            bts
-        })
+        .try_with(|scratch| scratch.bts.take())
         .unwrap_or_default()
 }
 
+/// Puts `buffer`, emptied, back into `cell` unless the cell holds a larger one.
 #[cfg(all(feature = "utf16", feature = "std"))]
-fn recycle_unit_scratch(mut scratch: MatchScratch<IndexPosition<'static>>) {
+#[inline(always)]
+fn return_buffer<T>(cell: &core::cell::Cell<Vec<T>>, mut buffer: Vec<T>) {
+    if buffer.capacity() == 0 {
+        return;
+    }
+    buffer.clear();
+    let kept = cell.replace(buffer);
+    if kept.capacity() > 0 {
+        // A match that ran while this one held its buffers returned them first.
+        let buffer = cell.replace(Vec::new());
+        cell.set(if kept.capacity() > buffer.capacity() {
+            kept
+        } else {
+            buffer
+        });
+    }
+}
+
+#[cfg(all(feature = "utf16", feature = "std"))]
+fn recycle_unit_scratch(scratch: MatchScratch<IndexPosition<'static>>) {
     // Bound the amount of storage retained after unusually large matches.
     let retained = scratch.bts.capacity() * size_of::<BacktrackInsn<IndexPosition<'static>>>()
         + scratch.loops.capacity() * size_of::<LoopData<IndexPosition<'static>>>()
         + scratch.groups.capacity() * size_of::<GroupData<IndexPosition<'static>>>();
     if retained <= 64 * 1024 {
-        scratch.bts.clear();
-        scratch.loops.clear();
-        scratch.groups.clear();
-        let _ = UNIT_SCRATCH.try_with(|slot| {
-            let mut existing = slot.take();
-            if scratch.bts.capacity() > existing.bts.capacity() {
-                existing.bts = scratch.bts;
-            }
-            if scratch.loops.capacity() > existing.loops.capacity() {
-                existing.loops = scratch.loops;
-            }
-            if scratch.groups.capacity() > existing.groups.capacity() {
-                existing.groups = scratch.groups;
-            }
-            slot.set(existing);
+        let _ = UNIT_SCRATCH.try_with(|cells| {
+            return_buffer(&cells.bts, scratch.bts);
+            return_buffer(&cells.loops, scratch.loops);
+            return_buffer(&cells.groups, scratch.groups);
         });
     }
 }
@@ -153,6 +172,7 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer, Steps: StepCounter> {
 }
 
 impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Steps> {
+    #[inline(always)]
     fn new(
         re: &'a CompiledRegex,
         entry: Input::Position,
@@ -1501,6 +1521,7 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
         Self::with_scratch(input, re, true, MatchScratch::new(), None, None, steps)
     }
 
+    #[inline(always)]
     fn with_scratch(
         input: Input,
         re: &'r CompiledRegex,
@@ -1571,29 +1592,35 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>, Steps: StepCoun
             } else {
                 re.loops
             };
-            let needs_upfront = loops != 0 || (track_captures && re.groups != 0);
-            if !needs_upfront {
-                return Self::with_scratch(
-                    input,
-                    re,
-                    capture_results,
-                    MatchScratch::new(),
-                    Some(take_unit_bts),
-                    Some(recycle_unit_scratch),
-                    steps,
-                );
+            let needs_groups = track_captures && re.groups != 0;
+            let needs_upfront = loops != 0 || needs_groups;
+            let mut scratch = MatchScratch::new();
+            if needs_upfront {
+                let _ = UNIT_SCRATCH.try_with(|cells| {
+                    // Loop and capture steps push to the backtrack stack directly.
+                    scratch.bts = cells.bts.take();
+                    if loops != 0 {
+                        scratch.loops = cells.loops.take();
+                    }
+                    if needs_groups {
+                        scratch.groups = cells.groups.take();
+                    }
+                });
             }
-            if let Ok(scratch) = UNIT_SCRATCH.try_with(core::cell::Cell::take) {
-                return Self::with_scratch(
-                    input,
-                    re,
-                    capture_results,
-                    scratch,
-                    None,
-                    Some(recycle_unit_scratch),
-                    steps,
-                );
-            }
+            let take_bts: Option<fn() -> _> = if needs_upfront {
+                None
+            } else {
+                Some(take_unit_bts)
+            };
+            return Self::with_scratch(
+                input,
+                re,
+                capture_results,
+                scratch,
+                take_bts,
+                Some(recycle_unit_scratch),
+                steps,
+            );
         }
 
         Self::with_scratch(

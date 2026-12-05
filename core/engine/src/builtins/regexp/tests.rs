@@ -608,3 +608,67 @@ fn discarded_exec_updates_last_index_and_preserves_coercions() {
         "#,
     )]);
 }
+
+/// The baseline JIT completes a call to the original `exec` or `replace` whose
+/// result is popped, and skips the `Pop`. `lastIndex` must end as the
+/// interpreter leaves it, and other callees must take the general path.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn discarded_exec_and_replace_under_the_jit_match_the_interpreter() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        function run() {
+            var global = /a/g;
+            var sticky = /a/y;
+            var plain = /b/;
+            var own = /a/g;
+            var log = [];
+            own.exec = function (input) { log.push("own:" + input); };
+            for (var i = 0; i < 6; i++) {
+                global.exec("aaa");
+                log.push(global.lastIndex);
+                sticky.exec("aab");
+                log.push(sticky.lastIndex);
+                plain.lastIndex = 7;
+                plain.exec("abc");
+                log.push(plain.lastIndex);
+                global.lastIndex = 2;
+                "xaax".replace(global, "");
+                log.push(global.lastIndex);
+                "NQ_VQ NQ_VQ".replace(/NQ_VQ/g, "");
+                "d1d1".replace(/d1/g, "");
+            }
+            own.exec("x");
+            return log.join();
+        }
+        run();
+        run();
+    "#;
+    let expected = "1,1,7,0,1,2,7,0,1,0,7,0,1,1,7,0,1,2,7,0,1,0,7,0,own:x";
+
+    let mut interpreter = Context::default();
+    let reference = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpret");
+    assert_eq!(
+        reference
+            .as_string()
+            .expect("the script returns a string")
+            .to_std_string_escaped(),
+        expected
+    );
+
+    let mut jit = Context::builder().jit(true).build().expect("JIT context");
+    crate::jit::configure_for_tests(&mut jit, false);
+    let compiled = jit
+        .eval(Source::from_bytes(source))
+        .expect("compile and run");
+    assert_eq!(compiled, reference);
+    let stats = jit.jit_stats().expect("active JIT");
+    assert!(stats.native_compilations > 0, "{stats:?}");
+}

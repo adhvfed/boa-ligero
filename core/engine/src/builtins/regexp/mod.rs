@@ -532,6 +532,79 @@ thread_local! {
         RefCell::new(rustc_hash::FxHashMap::default());
 }
 
+/// Slots of [`LITERAL_REGEXP_CACHE`].
+const LITERAL_REGEXP_CACHE_BITS: u32 = 8;
+const LITERAL_REGEXP_CACHE_LEN: usize = 1 << LITERAL_REGEXP_CACHE_BITS;
+
+/// A compiled pattern with the exact source and flags strings it came from.
+struct LiteralRegExp {
+    source: JsString,
+    flags_source: JsString,
+    flags: RegExpFlags,
+    matcher: Rc<Regex>,
+}
+
+thread_local! {
+    /// Compiled patterns keyed by the identity of their source and flags strings.
+    ///
+    /// A regex literal passes the same two strings from its code block's
+    /// constants every time it runs, so a hit needs two pointer comparisons
+    /// and no parse of the flags. Each slot keeps its strings alive, so their
+    /// addresses cannot be reused by other strings while the slot holds them.
+    static LITERAL_REGEXP_CACHE: RefCell<Box<[Option<LiteralRegExp>; LITERAL_REGEXP_CACHE_LEN]>> =
+        RefCell::new(Box::new([const { None }; LITERAL_REGEXP_CACHE_LEN]));
+}
+
+/// Hashes the length and four characters of `source`: the first two, the middle
+/// one and the last one. A script with a few hundred literals then spreads them
+/// over the slots.
+#[inline]
+fn literal_regexp_slot(source: &JsString) -> usize {
+    fn mix<T: Copy + Into<u64>>(units: &[T]) -> u64 {
+        let at = |index: usize| units.get(index).copied().map_or(0, Into::into);
+        let len = units.len();
+        (len as u64)
+            ^ (at(0) << 8)
+            ^ (at(1) << 24)
+            ^ (at(len / 2) << 40)
+            ^ (at(len.wrapping_sub(1)) << 52)
+    }
+    let key = match source.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => mix(bytes),
+        JsStrVariant::Utf16(units) => mix(units),
+    };
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - LITERAL_REGEXP_CACHE_BITS)) as usize
+}
+
+/// Returns the `RegExp` data for a source and flags seen before as the same strings.
+#[inline]
+fn cached_literal(source: &JsString, flags_source: &JsString) -> Option<RegExp> {
+    LITERAL_REGEXP_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache[literal_regexp_slot(source)].as_ref()?;
+        (JsString::ptr_eq(&entry.source, source)
+            && JsString::ptr_eq(&entry.flags_source, flags_source))
+        .then(|| RegExp {
+            matcher: Rc::clone(&entry.matcher),
+            flags: entry.flags,
+            original_source: entry.source.clone(),
+            original_flags: entry.flags_source.clone(),
+        })
+    })
+}
+
+fn cache_literal(regexp: &RegExp) {
+    let slot = literal_regexp_slot(&regexp.original_source);
+    LITERAL_REGEXP_CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = Some(LiteralRegExp {
+            source: regexp.original_source.clone(),
+            flags_source: regexp.original_flags.clone(),
+            flags: regexp.flags,
+            matcher: Rc::clone(&regexp.matcher),
+        });
+    });
+}
+
 fn cached_matcher(source: &JsString, flags: RegExpFlags) -> Option<Rc<Regex>> {
     let flags_bits = flags.bits();
     let slot = fast_regexp_slot(source, flags_bits);
@@ -859,6 +932,13 @@ impl RegExp {
         flags: &JsValue,
         context: &mut Context,
     ) -> JsResult<RegExp> {
+        if let (Some(source), Some(flags_source)) =
+            (pattern.as_string_borrowed(), flags.as_string_borrowed())
+            && let Some(regexp) = cached_literal(&source, &flags_source)
+        {
+            return Ok(regexp);
+        }
+
         // 1. If pattern is undefined, let P be the empty String.
         // 2. Else, let P be ? ToString(pattern).
         let p = if pattern.is_undefined() {
@@ -890,12 +970,14 @@ impl RegExp {
             flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
 
         if let Some(matcher) = cached_matcher(&p, flags) {
-            return Ok(RegExp {
+            let regexp = RegExp {
                 matcher,
                 flags,
                 original_source: p,
                 original_flags: f,
-            });
+            };
+            cache_literal(&regexp);
+            return Ok(regexp);
         }
 
         let matcher = if full_unicode {
@@ -938,12 +1020,14 @@ impl RegExp {
         // 21. Set obj.[[RegExpMatcher]] to CompilePattern of parseResult with argument rer.
         let matcher = Rc::new(matcher);
         cache_matcher(&p, flags, &matcher);
-        Ok(RegExp {
+        let regexp = RegExp {
             matcher,
             flags,
             original_source: p,
             original_flags: f,
-        })
+        };
+        cache_literal(&regexp);
+        Ok(regexp)
     }
 
     /// `RegExpInitialize ( obj, pattern, flags )`
@@ -2563,6 +2647,48 @@ impl RegExp {
         }
     }
 
+    /// Runs a `replace` of a primitive string whose result the caller discards,
+    /// with the same conditions as [`Self::try_replace_literal_unchecked`].
+    ///
+    /// The matches are still found, and a global pattern still ends with
+    /// `lastIndex` at 0. Only the new string, which nothing can read, is not built.
+    ///
+    /// Returns `false` when the fast path does not apply.
+    pub(crate) fn try_discarded_replace_unchecked(
+        input: &JsValue,
+        pattern: &JsValue,
+        replacement: &JsValue,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        Self::with_literal_replace_unchecked(
+            input,
+            pattern,
+            replacement,
+            intrinsics,
+            |matcher, flags, input, _| Self::scan_literal_matches(matcher, flags, input),
+        )
+        .is_some()
+    }
+
+    /// Finds the matches that a `replace` with a literal replacement replaces,
+    /// and builds nothing.
+    fn scan_literal_matches(matcher: &Regex, flags: RegExpFlags, input: &JsString) {
+        let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        let input_units = MatchInput::new(input, full_unicode);
+        let found = if !flags.contains(RegExpFlags::GLOBAL) {
+            usize::from(input_units.find_first_range(matcher, 0, None).is_some())
+        } else if let MatchInput::Latin1(bytes) = input_units
+            && matcher.is_plain_literal()
+        {
+            let mut found = 0usize;
+            matcher.for_each_plain_literal_latin1(bytes, |_| found += 1);
+            found
+        } else {
+            input_units.find_ranges_from(matcher, 0, None).count()
+        };
+        std::hint::black_box(found);
+    }
+
     /// Replace a primitive string using the original `RegExp` methods and a literal replacement
     /// when no execution checkpoints are active (zero-clone fast path).
     pub(crate) fn try_replace_literal_unchecked(
@@ -2571,6 +2697,27 @@ impl RegExp {
         replacement: &JsValue,
         intrinsics: &Intrinsics,
     ) -> Option<JsString> {
+        Self::with_literal_replace_unchecked(
+            input,
+            pattern,
+            replacement,
+            intrinsics,
+            |matcher, flags, input, replacement| {
+                Self::replace_literal_matches(matcher, flags, input, replacement, None)
+            },
+        )
+    }
+
+    /// Checks that a `replace` of a primitive string with a literal replacement
+    /// has no observable steps, and runs `replace` on the pattern's matcher.
+    /// A global pattern's `lastIndex` is set to 0, as the replace leaves it.
+    fn with_literal_replace_unchecked<R>(
+        input: &JsValue,
+        pattern: &JsValue,
+        replacement: &JsValue,
+        intrinsics: &Intrinsics,
+        replace: impl FnOnce(&Regex, RegExpFlags, &JsString, &JsString) -> R,
+    ) -> Option<R> {
         let object = pattern.as_object_borrowed()?;
         let input = input.as_string_borrowed()?;
         let replacement = replacement.as_string_borrowed()?;
@@ -2613,13 +2760,7 @@ impl RegExp {
                 }
                 false
             };
-            let result = Self::replace_literal_matches(
-                &borrowed.data().matcher,
-                flags,
-                &input,
-                &replacement,
-                None,
-            );
+            let result = replace(&borrowed.data().matcher, flags, &input, &replacement);
             if needs_reset {
                 let Ok(mut mut_obj) = object.try_borrow_mut() else {
                     return None;
@@ -2647,12 +2788,11 @@ impl RegExp {
             } else if borrowed.properties().storage[0].as_number().is_none() {
                 return None;
             }
-            Some(Self::replace_literal_matches(
+            Some(replace(
                 &borrowed.data().matcher,
                 flags,
                 &input,
                 &replacement,
-                None,
             ))
         }
     }
