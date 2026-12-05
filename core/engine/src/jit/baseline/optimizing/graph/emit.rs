@@ -34,7 +34,7 @@ use super::{
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
-    Step, array_pop, array_push, binding_env_poison_flag, captured_slot, equal, global,
+    Step, array_pop, array_push, binding_env_poison_flag, captured_slot, equal, float_rem, global,
     instance_of, length, math_pow, math_random, read, read_indexed, string_char_at,
     string_char_code_at, truthy, type_of, write, write_global, write_global_declarative,
     write_indexed, write_slot,
@@ -268,6 +268,7 @@ struct Signatures {
     captured: SigRef,
     type_of: SigRef,
     instance_of: SigRef,
+    float_rem: SigRef,
     read_indexed: SigRef,
     write_indexed: SigRef,
     truth: SigRef,
@@ -300,7 +301,7 @@ impl Signatures {
             release_call_roots: signature(&[WORD; 3], Some(WORD)),
             read: signature(&[WORD; 4], Some(WORD)),
             length: signature(&[WORD], Some(WORD)),
-            write: signature(&[WORD; 5], Some(types::I8)),
+            write: signature(&[WORD; 6], Some(types::I8)),
             write_slot: signature(&[WORD; 3], None),
             write_global: signature(&[WORD; 4], Some(types::I8)),
             env_poison_flag: signature(&[WORD; 2], Some(WORD)),
@@ -308,6 +309,7 @@ impl Signatures {
             captured: signature(&[WORD; 3], Some(WORD)),
             type_of: signature(&[WORD; 3], Some(WORD)),
             instance_of: signature(&[WORD; 3], Some(types::I8)),
+            float_rem: signature(&[types::F64, types::F64], Some(types::F64)),
             read_indexed: signature(&[WORD, WORD, types::I32, WORD], Some(types::I8)),
             write_indexed: signature(&[WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD; 2], Some(types::I8)),
@@ -1010,22 +1012,7 @@ impl Emitter<'_, '_> {
             S::Remainder(dst, left, right) => {
                 let left = reg(left).get(self.builder);
                 let right = reg(right).get(self.builder);
-                let left = self.integer(left, miss);
-                let right = self.integer(right, miss);
-                // A divisor of zero or below gives `NaN`, or can overflow the
-                // hardware division. A negative dividend with a zero
-                // remainder gives `-0`. Both leave for the interpreter.
-                let divisor = self
-                    .builder
-                    .ins()
-                    .icmp_imm(IntCC::SignedLessThanOrEqual, right, 0);
-                self.check(divisor, miss);
-                let result = self.builder.ins().srem(left, right);
-                let zero = self.builder.ins().icmp_imm(IntCC::Equal, result, 0);
-                let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, left, 0);
-                let negative_zero = self.builder.ins().band(zero, negative);
-                self.check(negative_zero, miss);
-                let value = self.integer_value(result);
+                let value = self.remainder(left, right, miss);
                 reg(dst).set(self.builder, value);
             }
             S::Equal(dst, left, right, mode, invert) => {
@@ -2161,7 +2148,14 @@ impl Emitter<'_, '_> {
         let wrote = self.helper(
             self.signatures.write,
             write as *const () as usize,
-            &[function, index, target.owner, src.bits, src.owner],
+            &[
+                self.activation,
+                function,
+                index,
+                target.owner,
+                src.bits,
+                src.owner,
+            ],
         );
         self.require_nonzero(wrote, miss);
         self.builder.ins().jump(done, &[]);
@@ -3206,6 +3200,43 @@ impl Emitter<'_, '_> {
         };
         let bits = self.float_bits(result);
         self.builder.ins().jump(joined, &[bits.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params_with_primitive(self.builder, joined)
+    }
+
+    fn remainder(&mut self, lhs: Pair, rhs: Pair, miss: Block) -> Pair {
+        let float = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        let left = self.integer(lhs, float);
+        let right = self.integer(rhs, float);
+        // A divisor of zero or below gives `NaN`, can trap on `i32::MIN % -1`,
+        // or is handled uniformly by the `f64` fallback. A negative dividend
+        // with a zero remainder produces `-0`.
+        let divisor = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThanOrEqual, right, 0);
+        self.check(divisor, float);
+        let result = self.builder.ins().srem(left, right);
+        let zero = self.builder.ins().icmp_imm(IntCC::Equal, result, 0);
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, left, 0);
+        let negative_zero = self.builder.ins().band(zero, negative);
+        self.check(negative_zero, float);
+        let bits = self.integer_value(result).bits;
+        self.builder.ins().jump(joined, &[bits.into()]);
+
+        self.builder.switch_to_block(float);
+        let left = self.number(lhs, miss);
+        let right = self.number(rhs, miss);
+        let result = self.helper(
+            self.signatures.float_rem,
+            float_rem as *const () as usize,
+            &[left, right],
+        );
+        let bits = self.number_value(result).bits;
+        self.builder.ins().jump(joined, &[bits.into()]);
+
         self.builder.switch_to_block(joined);
         Pair::block_params_with_primitive(self.builder, joined)
     }

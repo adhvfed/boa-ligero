@@ -4,7 +4,7 @@ use std::{cell::Cell, ptr, rc::Rc};
 
 use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, with_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     object::{
         ErasedObject, IndexedProperties, PROTOTYPE,
         internal_methods::prototype::{has_fixed_builtin, ordinary_chain_contains},
-        shape::{Shape, SharedShape, slot::SlotAttributes},
+        shape::{Shape, SharedShape, shared_shape::TransitionKey, slot::SlotAttributes},
     },
     property::{PropertyDescriptor, PropertyKey},
     string::StaticJsStrings,
@@ -1138,6 +1138,7 @@ extern "C" fn length(owner: *const JsValue) -> u64 {
 }
 
 extern "C" fn write(
+    activation: *mut Activation,
     function: *const Function,
     index: usize,
     receiver: *const JsValue,
@@ -1145,24 +1146,120 @@ extern "C" fn write(
     owner: *const JsValue,
 ) -> u8 {
     // SAFETY: both source owners, when present, belong to the native activation
-    // or its immutable entry record. Nothing can run JS or collect here.
-    unsafe {
+    // or its immutable entry record. The fast path runs no JS and does not allocate.
+    let (object_ref, value) = unsafe {
         let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
             return 0;
         };
         if !object.uses_ordinary_named_writes() {
             return 0;
         }
-        let Ok(mut object) = object.try_borrow_mut() else {
+        let result = {
+            let Ok(mut borrowed) = object.try_borrow_mut() else {
+                return 0;
+            };
+            let value = Value { bits, owner }.clone_value();
+            (&*function).code().ic[index].write_data(&mut borrowed, value)
+        };
+        match result {
+            Ok(()) => return 1,
+            Err(value) => (object, value),
+        }
+    };
+
+    // Slow path: ordinary property update or shape-transitioning addition.
+    // Allocating a new shape or IC weak ref can trigger GC, so root borrowed
+    // objects from the activation and never hold a mutable borrow across GC.
+    let ic = unsafe { &(&*function).code().ic[index] };
+    let key: PropertyKey = ic.name.clone().into();
+    if matches!(key, PropertyKey::Index(_)) {
+        return 0;
+    }
+
+    with_roots(unsafe { &(*activation).objects }, || {
+        let Ok(obj_ref) = object_ref.try_borrow() else {
             return 0;
         };
-        let value = Value { bits, owner }.clone_value();
-        u8::from(
-            (&*function).code().ic[index]
-                .write_data(&mut object, value)
-                .is_ok(),
-        )
-    }
+        if let Some(slot) = obj_ref.shape().lookup(&key) {
+            if slot.attributes.is_accessor_descriptor()
+                || !slot.attributes.contains(SlotAttributes::WRITABLE)
+            {
+                return 0;
+            }
+            let slot_index = slot.index as usize;
+            if slot_index >= obj_ref.properties().storage.len() {
+                return 0;
+            }
+            let shape = obj_ref.shape().clone();
+            drop(obj_ref);
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            obj_mut.properties_mut().storage[slot_index].overwrite(value);
+            drop(obj_mut);
+            ic.set(&shape, slot);
+            return 1;
+        }
+
+        if !obj_ref.extensible {
+            return 0;
+        }
+
+        let before = obj_ref.shape().clone();
+        let mut next = before.prototype();
+        drop(obj_ref);
+
+        // Verify full OrdinarySet prototype chain semantics: every prototype up
+        // to the first holder must use ordinary lookup, and the property must
+        // not be an accessor or a non-writable data property.
+        while let Some(proto) = next {
+            if !proto.uses_ordinary_set_lookup() {
+                return 0;
+            }
+            let Ok(proto_ref) = proto.try_borrow() else {
+                return 0;
+            };
+            if let Some(slot) = proto_ref.shape().lookup(&key) {
+                if slot.attributes.is_accessor_descriptor()
+                    || !slot.attributes.contains(SlotAttributes::WRITABLE)
+                {
+                    return 0;
+                }
+                break;
+            }
+            next = proto_ref.shape().prototype();
+        }
+
+        if before.is_shared() {
+            let mut after = before.clone();
+            after.insert_property_transition(TransitionKey {
+                property_key: key.clone(),
+                attributes: SlotAttributes::WRITABLE
+                    | SlotAttributes::ENUMERABLE
+                    | SlotAttributes::CONFIGURABLE,
+            });
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            let properties = obj_mut.properties_mut();
+            properties.shape = after;
+            properties.storage.push(value);
+            drop(obj_mut);
+            if let Ok(obj_ref) = object_ref.try_borrow() {
+                ic.cache_addition(&key, &before, &obj_ref);
+            }
+            1
+        } else {
+            let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
+                return 0;
+            };
+            u8::from(obj_mut.properties_mut().try_insert_default_named(&key, &value))
+        }
+    })
+}
+
+extern "C" fn float_rem(lhs: f64, rhs: f64) -> f64 {
+    (lhs % rhs).copysign(lhs)
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {
