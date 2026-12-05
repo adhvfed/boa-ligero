@@ -983,6 +983,42 @@ fn guarded_countdown_loop_keeps_the_final_decrement_and_checked_overflow() {
 }
 
 #[test]
+fn guarded_word_products_preserve_overlapping_arrays_and_out_of_range_inputs() {
+    let stats = differential_opt(
+        r#"
+        function accumulate(from, word, into, i, j, carry, n) {
+            const lo = word & 0x3fff, hi = word >> 14;
+            while (--n >= 0) {
+                const a = from[i] & 0x3fff;
+                const b = from[i++] >> 14;
+                const middle = hi * a + b * lo;
+                const sum = lo * a + ((middle & 0x3fff) << 14) + into[j] + carry;
+                carry = (sum >> 28) + (middle >> 14) + hi * b;
+                into[j++] = sum & 0xfffffff;
+            }
+            return carry;
+        }
+        for (let round = 0; round < 20; ++round) {
+            const a = [0xfffffff, 0xffffffe, 0xaffffff, 7, 11];
+            accumulate(a, 0x1ffffffe, a, 0, 1, 1, 4);
+        }
+        const same = [0xfffffff, 0xffffffe, 0xaffffff, 7, 11];
+        const result = [accumulate(same, 0x1ffffffe, same, 0, 1, 1, 4), ...same];
+        const from = [0xfffffff, -1, 0xfffffff], into = [0xfffffff, 0x20000000, 0xfffffff];
+        result.push(accumulate(from, 0x1ffffffe, into, 0, 0, 1, 3), ...into);
+        const large = [0x7fffffff, 0x7fffffff, 3];
+        result.push(accumulate(from, 0x7fffffff, large, 0, 0, -1, 3), ...large);
+        result.join(',');
+        "#,
+        concat!(
+            "335544366,268435455,1,184549370,167772183,33554383,",
+            "536870909,2,268435455,2,2147221494,268435455,268173294,268435451",
+        ),
+    );
+    assert!(stats.loop_entries > 0, "{stats:?}");
+}
+
+#[test]
 fn descending_fill_keeps_prototype_setters_and_read_only_length() {
     let stats = differential_opt(
         r#"

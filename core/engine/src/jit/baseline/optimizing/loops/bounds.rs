@@ -5,6 +5,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use super::{
     Binary, CalleeStep, Kind, MAX_REGISTERS, Site, Source, Step, Target,
     analysis::{InlinedCall, Layout, State},
+    bit,
 };
 
 /// The initial value of one affine expression.
@@ -15,7 +16,7 @@ pub(super) enum Base {
     Input(u8),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Affine {
     pub(super) base: Base,
     pub(super) offset: i64,
@@ -64,6 +65,36 @@ pub(super) struct Bounds {
     pub(super) spans: Vec<Span>,
     pub(super) proven: Vec<bool>,
     pub(super) fill: Option<Fill>,
+    pub(super) words: Option<Words>,
+    pub(super) word_loads: Vec<WordLoad>,
+}
+
+/// An in-bounds word load expressed relative to the start of the iteration.
+#[derive(Clone, Copy)]
+pub(super) struct WordLoad {
+    pub(super) index: usize,
+    pub(super) array: usize,
+    pub(super) key: Affine,
+}
+
+/// Speculative ranges for a loop that multiplies and packs fixed-width words.
+#[derive(Clone, Copy)]
+pub(super) struct Words {
+    pub(super) mask: i32,
+    pub(super) factors: u64,
+    pub(super) carries: u64,
+}
+
+impl Words {
+    pub(super) fn factor_max(&self) -> i32 {
+        // A factor can hold twice a half word, for example in squaring.
+        let width = i32::BITS - self.mask.leading_zeros();
+        (1 << (width.div_ceil(2) + 1)) - 1
+    }
+
+    pub(super) fn carry_max(&self) -> i32 {
+        (self.mask << 2) | 3
+    }
 }
 
 struct Candidate {
@@ -127,6 +158,9 @@ impl Bounds {
             && site.exits[0].1 & site.written_registers() == 0;
         let mut bounds = Self::analyze(layout, 0, registers, operations, can_fill)?;
         bounds.proven.rotate_right(rotation);
+        for load in &mut bounds.word_loads {
+            load.index = (load.index + rotation) % count;
+        }
         Some(bounds)
     }
 
@@ -204,6 +238,15 @@ impl Bounds {
         let mut iteration = None;
         let mut fill = None;
         let mut arithmetic = Vec::new();
+        let mut packed = [None; MAX_REGISTERS];
+        let mut packed_store = None;
+        let mut stores = 0;
+        let mut multiplies = 0;
+        let mut factors = 0;
+        let mut carries = 0;
+        let mut writes = 0;
+        let mut word_entry = None;
+        let mut word_loads = Vec::new();
         let count = operations.len();
         let mut candidates = Vec::with_capacity(count);
         for (index, op) in operations.enumerate() {
@@ -242,11 +285,69 @@ impl Bounds {
                 }
                 test = Some((read(lhs)?, read(rhs)?, condition));
             }
-            if matches!(step, Step::Iteration)
-                && (before_test || iteration.replace(index).is_some())
-            {
-                return None;
+            if matches!(step, Step::Iteration) {
+                if before_test || iteration.replace(index).is_some() {
+                    return None;
+                }
+                word_entry = Some(std::array::from_fn::<_, MAX_REGISTERS, _>(|reg| {
+                    state[reg].filter(|held| held.kind == Kind::Int && !held.partial)?;
+                    registers[reg]
+                }));
             }
+
+            let operands = |lhs, rhs| (bit(usize::from(lhs)) | bit(usize::from(rhs))) & !writes;
+            match step {
+                Step::Binary(_, lhs, rhs, Binary::Mul) => {
+                    multiplies += 1;
+                    factors |= operands(lhs, rhs);
+                }
+                Step::Binary(_, lhs, rhs, Binary::Add) => carries |= operands(lhs, rhs),
+                Step::Store(_, _, value) => {
+                    stores += 1;
+                    packed_store = packed[usize::from(value)];
+                }
+                Step::Load(_, object, key, _) if stores == 0 => {
+                    let (array, kind) = layout.element_of(&state, object);
+                    if kind == Kind::Int
+                        && let Some(key) = read(key)
+                        && let Some(entry) = &word_entry
+                    {
+                        let key = match key.base {
+                            Base::Register(_) => entry
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(reg, value)| {
+                                    let value = value.filter(|value| value.base == key.base)?;
+                                    Some(Affine {
+                                        base: Base::Register(reg as u8),
+                                        offset: key.offset - value.offset,
+                                    })
+                                })
+                                .min_by_key(|value| value.offset.abs()),
+                            Base::Input(_) | Base::Zero => Some(key),
+                        };
+                        if let Some(key) = key {
+                            word_loads.push(WordLoad { index, array, key });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mask = match step {
+                Step::Binary(_, lhs, rhs, Binary::And) => [lhs, rhs].into_iter().find_map(|reg| {
+                    let Affine {
+                        base: Base::Zero,
+                        offset,
+                    } = read(reg)?
+                    else {
+                        return None;
+                    };
+                    ((0xffff..=0x0fff_ffff).contains(&offset) && offset & (offset + 1) == 0)
+                        .then_some(offset as i32)
+                }),
+                Step::Move(_, src) => packed[usize::from(src)],
+                _ => None,
+            };
 
             let value = match (step, written) {
                 (Step::Constant(_, Kind::Int, bits), _) => {
@@ -348,6 +449,8 @@ impl Bounds {
             candidates.push(candidate);
             if let Some((dst, kind)) = written {
                 registers[usize::from(dst)] = (kind == Kind::Int).then_some(value).flatten();
+                packed[usize::from(dst)] = mask;
+                writes |= bit(usize::from(dst));
             }
         }
         iteration?;
@@ -430,6 +533,22 @@ impl Bounds {
                 },
             )
         });
+        let words = packed_store
+            .filter(|_| stores == 1 && multiplies >= 3)
+            .map(|mask| {
+                let mut affine = 0;
+                for reg in 0..MAX_REGISTERS {
+                    if stride(Base::Register(reg as u8)).is_some() {
+                        affine |= bit(reg);
+                    }
+                }
+                Words {
+                    mask,
+                    factors: factors & !writes,
+                    carries: carries & writes & !affine,
+                }
+            });
+        word_loads.retain(|load| words.is_some() && proven[load.index]);
         (access_count >= 2 || fill.is_some()).then_some(Self {
             upper,
             lower,
@@ -437,6 +556,8 @@ impl Bounds {
             spans,
             proven,
             fill,
+            words,
+            word_loads,
         })
     }
 }

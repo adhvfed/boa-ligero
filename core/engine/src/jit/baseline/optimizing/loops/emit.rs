@@ -31,11 +31,14 @@ use super::{
     MAX_WORK, Site, Source, Step, Target, Tier, View,
     analysis::{Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
-    bounds::{Affine, Base, Bounds},
+    bounds::{Affine, Base, Bounds, WordLoad, Words},
     extract_fast_view_1, extract_fast_view_2, extract_fast_view_n, fill_fast_dense,
     finish_fast_deopt_callee, finish_fast_deopt_outer, finish_fast_failure, read_fast_array_length,
     read_fast_binding, read_fast_global_fallback,
 };
+
+#[path = "product.rs"]
+mod product;
 
 const MAX_IR: usize = 16_384;
 
@@ -205,6 +208,11 @@ struct Emitter<'a, 'b> {
     proven_start: usize,
     /// The guarded loop fits strictly within the current preemption countdown.
     preemption_guarded: bool,
+    words: Option<Words>,
+    packed_products: FxHashMap<Value, (i32, Value)>,
+    checked_words: Option<Vec<Option<Block>>>,
+    word_loads: Vec<WordLoad>,
+    loaded_words: FxHashMap<usize, Value>,
 }
 
 impl Emitter<'_, '_> {
@@ -254,6 +262,7 @@ impl Emitter<'_, '_> {
     }
 
     fn clear_block_cache(&mut self) {
+        self.packed_products.clear();
         self.block_ranges.clear();
         self.checked_addr.clear();
         self.loaded_elems.clear();
@@ -568,6 +577,12 @@ impl Emitter<'_, '_> {
             && let Some(range) = callee.pre_loop_ranges[register]
         {
             self.ssa_ranges.insert(value, range);
+        }
+        if kind == Kind::Int
+            && let Some(words) = self.words
+            && words.factors & bit(register) != 0
+        {
+            self.refine_unsigned(value, words.factor_max());
         }
         Some(value)
     }
@@ -1387,6 +1402,16 @@ impl Emitter<'_, '_> {
         operands: &OperandState,
         failure: Failure,
     ) {
+        // The checked copy can replay this operation with the current locals.
+        // Keep the frame materialization out of the versioned arithmetic body.
+        if let Some(blocks) = &mut self.checked_words {
+            let exit = *blocks[index].get_or_insert_with(|| self.builder.create_block());
+            let passed = self.builder.create_block();
+            self.builder.ins().brif(failed, exit, &[], passed, &[]);
+            self.builder.seal_block(passed);
+            self.builder.switch_to_block(passed);
+            return;
+        }
         let exit = self.builder.create_block();
         let passed = self.builder.create_block();
         self.builder.set_cold_block(exit);
@@ -1428,6 +1453,33 @@ impl Emitter<'_, '_> {
         index
             .checked_sub(self.proven_start)
             .is_some_and(|index| self.proven.get(index) == Some(&true))
+    }
+
+    fn refine_unsigned(&mut self, value: Value, max: i32) {
+        let range = self.range_of(value).intersect(IntRange {
+            min: 0,
+            max: i64::from(max),
+        });
+        self.block_ranges.insert(value, range);
+    }
+
+    fn check_unsigned(
+        &mut self,
+        value: Value,
+        max: i32,
+        index: usize,
+        state: &State,
+        operands: &OperandState,
+    ) {
+        let range = self.range_of(value);
+        if range.min < 0 || range.max > i64::from(max) {
+            let outside =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedGreaterThan, value, i64::from(max));
+            self.check(outside, index, state, operands, Failure::Other);
+            self.refine_unsigned(value, max);
+        }
     }
 
     fn element(
@@ -1530,6 +1582,11 @@ impl Emitter<'_, '_> {
         match operation {
             Binary::Compare(condition) => return self.compare(lhs, rhs, condition, false),
             Binary::Add if result == Kind::Int => {
+                if let Some(words) = self.words
+                    && let Some(high) = self.join_word_product(lhs.1, rhs.1, words.mask)
+                {
+                    return high;
+                }
                 if self.proven(index) {
                     return self.builder.ins().iadd(lhs.1, rhs.1);
                 }
@@ -1614,6 +1671,19 @@ impl Emitter<'_, '_> {
         let b = self.range_of(rhs);
         match operation {
             Binary::And => {
+                for (low, mask) in [(lhs, b), (rhs, a)] {
+                    if let Some(&(expected_mask, product)) = self.packed_products.get(&low)
+                        && mask.exact_value() == Some(i64::from(expected_mask))
+                    {
+                        let low = self
+                            .builder
+                            .ins()
+                            .band_imm(product, i64::from(expected_mask));
+                        let value = self.builder.ins().ireduce(types::I32, low);
+                        self.refine_unsigned(value, expected_mask);
+                        return value;
+                    }
+                }
                 let value = self.builder.ins().band(lhs, rhs);
                 let range = if let Some(c) = b.exact_value()
                     && c >= 0
@@ -1703,7 +1773,60 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn load_words(&mut self, index: usize, state: &State, operands: &OperandState, words: Words) {
+        // All loads in this list have an entry bounds proof. Since the region
+        // has no earlier stores, reading them here also works for aliased views.
+        let mut values = Vec::<(WordLoad, Value)>::new();
+        let mut combined = None;
+        for position in 0..self.word_loads.len() {
+            let load = self.word_loads[position];
+            let value = if let Some(&(_, value)) = values
+                .iter()
+                .find(|(existing, _)| existing.array == load.array && existing.key == load.key)
+            {
+                value
+            } else {
+                let (data, _) = self.view(load.array);
+                let key = self.affine_value(load.key);
+                let bytes = self.builder.ins().ishl_imm(key, 2);
+                let address = self.builder.ins().iadd(data, bytes);
+                let value = self
+                    .builder
+                    .ins()
+                    .load(types::I32, MemFlags::trusted(), address, 0);
+                combined = Some(combined.map_or(value, |prev| self.builder.ins().bor(prev, value)));
+                values.push((load, value));
+                value
+            };
+            self.loaded_words
+                .insert(self.proven_start + load.index, value);
+        }
+        let mut carries = Vec::new();
+        for (register, held) in state.iter().enumerate() {
+            if words.carries & bit(register) != 0
+                && held.is_some_and(|held| held.kind == Kind::Int && !held.partial)
+            {
+                let value = self.get(register, Kind::Int).expect("integer carry");
+                let high = self.builder.ins().ushr_imm(value, 2);
+                combined = Some(combined.map_or(high, |prev| self.builder.ins().bor(prev, high)));
+                carries.push(value);
+            }
+        }
+        if let Some(combined) = combined {
+            self.check_unsigned(combined, words.mask, index, state, operands);
+            for (_, value) in values {
+                self.refine_unsigned(value, words.mask);
+            }
+            for value in carries {
+                self.refine_unsigned(value, words.carry_max());
+            }
+        }
+    }
+
     fn emit_iteration(&mut self, index: usize, state: &State, operands: &OperandState) {
+        if let Some(words) = self.words {
+            self.load_words(index, state, operands, words);
+        }
         if self.callee.is_none()
             && let Mode::Fast {
                 outer_iters: Some(outer_iters),
@@ -1785,6 +1908,20 @@ impl Emitter<'_, '_> {
             }
             Step::Binary(dst, lhs_reg, rhs_reg, operation) => {
                 let (lhs, rhs) = (self.operand(state, lhs_reg), self.operand(state, rhs_reg));
+                if let (Binary::Add, Some(words)) = (operation, self.words) {
+                    for (register, operand) in [(lhs_reg, lhs), (rhs_reg, rhs)] {
+                        if operand.0 == Kind::Int && words.carries & bit(usize::from(register)) != 0
+                        {
+                            self.check_unsigned(
+                                operand.1,
+                                words.carry_max(),
+                                index,
+                                state,
+                                operands,
+                            );
+                        }
+                    }
+                }
                 let val = self.binary(
                     index,
                     state,
@@ -1837,6 +1974,14 @@ impl Emitter<'_, '_> {
                 });
             }
             Step::Load(_, object, key, _) => {
+                if let Some(&value) = self.loaded_words.get(&index) {
+                    self.set(
+                        usize::from(written.expect("load output").0),
+                        Kind::Int,
+                        Some(value),
+                    );
+                    return None;
+                }
                 let (array, _) = self.layout.element_of(state, object);
                 let key_op = self.operand(state, key);
                 if key_op.0 == Kind::Int
@@ -1847,6 +1992,11 @@ impl Emitter<'_, '_> {
                     let (kind, address) = self.element(index, state, operands, object, key);
                     let ty = kind.lane().expect("numeric element").1;
                     let val = self.builder.ins().load(ty, MemFlags::trusted(), address, 0);
+                    if kind == Kind::Int
+                        && let Some(words) = self.words
+                    {
+                        self.check_unsigned(val, words.mask, index, state, operands);
+                    }
                     if key_op.0 == Kind::Int {
                         self.loaded_elems.insert((array, key_op.1), val);
                     }
@@ -2161,9 +2311,15 @@ impl Emitter<'_, '_> {
             let preheader = callee_blocks[header].expect("callee loop header");
             self.builder.switch_to_block(preheader);
             self.builder.seal_block(preheader);
+            self.clear_block_cache();
 
             let checked = self.builder.create_block();
             self.guard_loop_bounds(&bounds, checked, false);
+            self.guard_word_factors(
+                bounds.words,
+                &call.states[header].expect("loop header"),
+                checked,
+            );
             let mut guarded = callee_blocks.clone();
             for block in guarded[header..=last].iter_mut().flatten() {
                 *block = self.builder.create_block();
@@ -2179,7 +2335,17 @@ impl Emitter<'_, '_> {
                 .expect("active callee")
                 .callee_blocks
                 .clone_from(&guarded);
+            if self.words.is_some() {
+                callee_blocks[header] = Some(checked);
+                self.checked_words = Some(callee_blocks.clone());
+                self.word_loads = bounds.word_loads;
+            }
             self.callee_body(call, &guarded, header..last + 1, return_block);
+            self.words = None;
+            self.loaded_words.clear();
+            if let Some(blocks) = self.checked_words.take() {
+                callee_blocks = blocks;
+            }
             self.proven.clear();
             self.proven_start = 0;
             self.preemption_guarded = false;
@@ -3169,6 +3335,30 @@ impl Emitter<'_, '_> {
         self.builder.ins().sextend(types::I64, value)
     }
 
+    fn guard_word_factors(&mut self, words: Option<Words>, state: &State, checked: Block) {
+        let Some(mut words) = words else { return };
+        for (register, held) in state.iter().enumerate() {
+            if words.factors & bit(register) == 0 {
+                continue;
+            }
+            if !held.is_some_and(|held| held.kind == Kind::Int && !held.partial) {
+                words.factors &= !bit(register);
+                continue;
+            }
+            let value = self.get(register, Kind::Int).expect("integer factor");
+            let max = words.factor_max();
+            let range = self.range_of(value);
+            if range.min < 0 || range.max > i64::from(max) {
+                let outside =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedGreaterThan, value, i64::from(max));
+                self.guard_fast(outside, checked);
+            }
+        }
+        self.words = Some(words);
+    }
+
     fn affine_value(&mut self, affine: Affine) -> Value {
         let base = self.affine_base(affine.base);
         self.builder.ins().iadd_imm(base, affine.offset)
@@ -3187,14 +3377,12 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm(IntCC::SignedLessThanOrEqual, trips, 0);
         self.guard_fast(empty, checked);
-        if bulk_fill || true {
-            let remaining = self.builder.use_var(self.remaining);
-            let preempts =
-                self.builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, trips, remaining);
-            self.guard_fast(preempts, checked);
-        }
+        let remaining = self.builder.use_var(self.remaining);
+        let preempts = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, trips, remaining);
+        self.guard_fast(preempts, checked);
 
         for span in &bounds.spans {
             if bulk_fill && span.array.is_some() {
@@ -3334,8 +3522,14 @@ impl Emitter<'_, '_> {
             self.body(0..header);
             let preheader = self.blocks[entry].expect("loop entry");
             self.builder.switch_to_block(preheader);
+            self.clear_block_cache();
             let checked = self.builder.create_block();
             self.guard_loop_bounds(&bounds, checked, false);
+            self.guard_word_factors(
+                bounds.words,
+                &self.layout.states[entry].expect("loop entry"),
+                checked,
+            );
 
             let mut guarded = self.blocks.clone();
             for block in guarded[header..=last].iter_mut().flatten() {
@@ -3344,11 +3538,21 @@ impl Emitter<'_, '_> {
             self.builder
                 .ins()
                 .jump(guarded[entry].expect("guarded entry"), &[]);
-            let original = std::mem::replace(&mut self.blocks, guarded);
+            let mut original = std::mem::replace(&mut self.blocks, guarded);
             self.proven = bounds.proven;
             self.proven_start = header;
             self.preemption_guarded = true;
+            if self.words.is_some() {
+                original[entry] = Some(checked);
+                self.checked_words = Some(original.clone());
+                self.word_loads = bounds.word_loads;
+            }
             self.body(header..last + 1);
+            self.words = None;
+            self.loaded_words.clear();
+            if let Some(blocks) = self.checked_words.take() {
+                original = blocks;
+            }
             self.proven.clear();
             self.proven_start = 0;
             self.preemption_guarded = false;
@@ -3665,6 +3869,11 @@ fn compile_fast(
         proven: Vec::new(),
         proven_start: 0,
         preemption_guarded: false,
+        words: None,
+        packed_products: FxHashMap::default(),
+        checked_words: None,
+        word_loads: Vec::new(),
+        loaded_words: FxHashMap::default(),
     };
     emitter.prologue_fast(limit_init, miss);
 
@@ -3773,6 +3982,11 @@ pub(super) fn compile(
         proven: Vec::new(),
         proven_start: 0,
         preemption_guarded: false,
+        words: None,
+        packed_products: FxHashMap::default(),
+        checked_words: None,
+        word_loads: Vec::new(),
+        loaded_words: FxHashMap::default(),
     };
     emitter.prologue();
     let exits = emitter.exits.into_boxed_slice();
