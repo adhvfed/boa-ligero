@@ -1981,3 +1981,269 @@ fn fast_pure_constructor_handles_return_values_setters_and_prototype_changes() {
     let stats = differential(SOURCE, "6340|7:undefined|3:-1:22|true:4|true:88:true:12");
     assert!(stats.constructor_calls >= 100, "{stats:?}");
 }
+
+#[test]
+fn array_push_and_pop_intrinsics_handle_dense_arrays_roots_and_edge_cases() {
+    const SOURCE: &str = r#"
+        function pushOne(a, v) {
+            return a.push(v);
+        }
+        function popOne(a) {
+            return a.pop();
+        }
+        function pushPopRoundTrip(a, seed) {
+            let sum = 0;
+            for (let i = 0; i < 6; ++i) {
+                sum += pushOne(a, seed + i);
+            }
+            for (let i = 0; i < 7; ++i) {
+                const v = popOne(a);
+                if (v !== undefined) sum += v;
+            }
+            return sum + a.length;
+        }
+        function pushPopObjects(n) {
+            const a = [];
+            for (let i = 0; i < n; ++i) {
+                pushOne(a, { v: i * 3, s: 'k' + i });
+            }
+            let acc = 0;
+            for (let i = 0; i < n; ++i) {
+                const item = popOne(a);
+                acc += item.v + item.s.length;
+            }
+            const empty = popOne(a);
+            return acc + ':' + String(empty) + ':' + a.length;
+        }
+        function runCase(fn) {
+            try {
+                return String(fn());
+            } catch (e) {
+                return 'throws:' + e.name;
+            }
+        }
+
+        // Warm both intrinsics and multi-intrinsic callers.
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            warm += pushPopRoundTrip([], i);
+        }
+        let objRes = '';
+        for (let i = 0; i < 20; ++i) {
+            objRes = pushPopObjects(12);
+        }
+
+        // Mixed dense types: int -> float -> string -> object -> -0 -> self-push.
+        const mixed = [1];
+        const len1 = pushOne(mixed, 1.5);
+        const len2 = pushOne(mixed, 'hi');
+        const len3 = pushOne(mixed, -0);
+        const len4 = pushOne(mixed, mixed);
+        const poppedSelf = popOne(mixed) === mixed;
+        const poppedNegZero = Object.is(popOne(mixed), -0);
+        const poppedStr = popOne(mixed);
+        const poppedFloat = popOne(mixed);
+        const poppedInt = popOne(mixed);
+        const poppedEmpty = popOne(mixed);
+        const mixedRes = [
+            len1,
+            len2,
+            len3,
+            len4,
+            poppedSelf,
+            poppedNegZero,
+            poppedStr,
+            poppedFloat,
+            poppedInt,
+            String(poppedEmpty),
+        ].join(',');
+
+        // Holey array and length gap must deopt cleanly.
+        const holey = [1, , 3];
+        const holeyPushLen = pushOne(holey, 4);
+        const holeyPop1 = popOne(holey);
+        const holeyPop2 = popOne(holey);
+        const holeyPop3 = popOne(holey);
+        const holeyRes = [
+            holeyPushLen,
+            1 in holey,
+            holeyPop1,
+            holeyPop2,
+            String(holeyPop3),
+            holey.length,
+        ].join(',');
+
+        // Non-writable length must throw on both push and pop (including empty pop).
+        const roPush = runCase(function () {
+            const a = [1];
+            Object.defineProperty(a, 'length', { writable: false });
+            return pushOne(a, 2);
+        });
+        const roPop = runCase(function () {
+            const a = [1];
+            Object.defineProperty(a, 'length', { writable: false });
+            return popOne(a);
+        });
+        const roEmptyPop = runCase(function () {
+            const a = [];
+            Object.defineProperty(a, 'length', { writable: false });
+            return popOne(a);
+        });
+
+        // Frozen, sealed, and non-extensible arrays.
+        const frozenPush = runCase(function () {
+            return pushOne(Object.freeze([1]), 2);
+        });
+        const frozenPop = runCase(function () {
+            return popOne(Object.freeze([1]));
+        });
+        const sealedPush = runCase(function () {
+            return pushOne(Object.seal([1]), 2);
+        });
+        const sealedPop = runCase(function () {
+            return popOne(Object.seal([1]));
+        });
+        const nonExtPush = runCase(function () {
+            return pushOne(Object.preventExtensions([1]), 2);
+        });
+        const nonExtPop = runCase(function () {
+            const a = Object.preventExtensions([10, 20]);
+            return popOne(a) + ':' + a.length;
+        });
+
+        // Prototype setter on the pushed index must be invoked instead of bypassed.
+        let setterSeen = 0;
+        Object.defineProperty(Array.prototype, '2', {
+            configurable: true,
+            set(v) { setterSeen += v; },
+        });
+        const protoArr = [1, 2];
+        const protoPushLen = pushOne(protoArr, 77);
+        const protoIn = 2 in protoArr;
+        delete Array.prototype[2];
+        const protoRes = [protoPushLen, setterSeen, protoIn].join(',');
+
+        // Non-array array-like receiver must deopt to generic Array.prototype.push/pop.
+        const arrayLike = { length: 1, 0: 'a', push: Array.prototype.push, pop: Array.prototype.pop };
+        const likeLen = pushOne(arrayLike, 'b');
+        const likePop = popOne(arrayLike);
+        const likeRes = [likeLen, likePop, arrayLike.length].join(',');
+
+        // Monkey-patching Array.prototype.push after warmup must hit the callee guard.
+        const savedPush = Array.prototype.push;
+        Array.prototype.push = function (v) { return v * 100; };
+        const patched = pushOne([1], 9);
+        Array.prototype.push = savedPush;
+
+        [
+            warm,
+            objRes,
+            mixedRes,
+            holeyRes,
+            roPush,
+            roPop,
+            roEmptyPop,
+            frozenPush,
+            frozenPop,
+            sealedPush,
+            sealedPop,
+            nonExtPush,
+            nonExtPop,
+            protoRes,
+            likeRes,
+            patched,
+        ].join('|');
+    "#;
+    let stats = differential(
+        SOURCE,
+        "6120|224:undefined:0|2,3,4,5,true,true,hi,1.5,1,undefined|4,false,4,3,undefined,1|throws:TypeError|throws:TypeError|throws:TypeError|throws:TypeError|throws:TypeError|throws:TypeError|throws:TypeError|throws:TypeError|20:1|3,77,true|2,b,1|900",
+    );
+    assert!(stats.entries >= 60, "{stats:?}");
+    assert!(stats.inlined >= 200, "{stats:?}");
+}
+
+#[test]
+fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
+    const POW_SOURCE: &str = r#"
+        function pow2(a, b) {
+            return Math.pow(a, b);
+        }
+        let warm = 0;
+        for (let i = 0; i < 40; ++i) {
+            warm += pow2(2, i % 10);
+        }
+        const edges = [
+            pow2(2, 10),
+            pow2(-7, 2),
+            pow2(4, 0.5),
+            Object.is(pow2(1, NaN), NaN),
+            Object.is(pow2(1, Infinity), NaN),
+            Object.is(pow2(1, -Infinity), NaN),
+            Object.is(pow2(-1, Infinity), NaN),
+            Object.is(pow2(-1, -Infinity), NaN),
+            pow2(NaN, 0),
+            pow2(NaN, -0),
+            pow2(Infinity, 0),
+            Object.is(pow2(-0, -1), -Infinity),
+            Object.is(pow2(-0, -2), Infinity),
+            Object.is(pow2(-1, 0.5), NaN),
+            pow2('2', '5'),
+        ];
+        // Reassigning Math.pow must fail the callee guard and call the new function.
+        const savedPow = Math.pow;
+        Math.pow = function (a, b) { return a + b; };
+        const patched = pow2(10, 20);
+        Math.pow = savedPow;
+        warm + '|' + edges.join(',') + '|' + patched;
+    "#;
+    let pow_stats = differential(
+        POW_SOURCE,
+        "4092|1024,49,2,true,true,true,true,true,1,1,1,true,true,true,32|30",
+    );
+    assert!(pow_stats.entries >= 30, "{pow_stats:?}");
+
+    const RANDOM_SOURCE: &str = r#"
+        function sample() {
+            return Math.random();
+        }
+        let valid = true;
+        let seenDifferent = false;
+        const first = sample();
+        for (let i = 0; i < 64; ++i) {
+            const v = sample();
+            if (!(typeof v === 'number' && v >= 0 && v < 1)) {
+                valid = false;
+            }
+            if (v !== first) {
+                seenDifferent = true;
+            }
+        }
+        const savedRandom = Math.random;
+        Math.random = function () { return 0.25; };
+        const patched = sample();
+        Math.random = savedRandom;
+        valid + ':' + seenDifferent + ':' + patched;
+    "#;
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = Tier::new(8, true).expect("host optimizer");
+    tier.collect = true;
+    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let result = optimized
+        .eval(Source::from_bytes(RANDOM_SOURCE))
+        .expect("random program");
+    assert_eq!(
+        result
+            .as_string()
+            .expect("string result")
+            .to_std_string_escaped(),
+        "true:true:0.25"
+    );
+    let stats = optimized.jit_stats().expect("JIT counters").optimizing;
+    assert!(stats.entries >= 40, "{stats:?}");
+    // Only the initial discovery exit + the post-monkey-patch exit should occur.
+    assert!(stats.exits <= 4, "{stats:?}");
+}

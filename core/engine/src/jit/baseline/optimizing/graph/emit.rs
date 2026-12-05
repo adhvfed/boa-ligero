@@ -34,9 +34,9 @@ use super::{
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
     BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
-    Step, binding_env_poison_flag, captured_slot, equal, global, instance_of, length, read,
-    read_indexed, truthy, type_of, write, write_global, write_global_declarative, write_indexed,
-    write_slot,
+    Step, array_pop, array_push, binding_env_poison_flag, captured_slot, equal, global,
+    instance_of, length, math_pow, math_random, read, read_indexed, truthy, type_of, write,
+    write_global, write_global_declarative, write_indexed, write_slot,
 };
 
 const MAX_IR: usize = 24_576;
@@ -60,6 +60,7 @@ pub(in super::super) struct Dependencies {
     pure_targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
     call_sites: Vec<(u64, u32, runtime::Key)>,
+    intrinsic_sites: Vec<(u64, u32)>,
 }
 
 impl Dependencies {
@@ -89,6 +90,10 @@ impl Dependencies {
 
     pub(in super::super) fn has_call_target(&self, code: u64, pc: u32, key: runtime::Key) -> bool {
         self.call_sites.contains(&(code, pc, key))
+    }
+
+    pub(in super::super) fn has_intrinsic(&self, code: u64, pc: u32) -> bool {
+        self.intrinsic_sites.contains(&(code, pc))
     }
 }
 
@@ -271,6 +276,10 @@ struct Signatures {
     event: SigRef,
     boundary: SigRef,
     preemption: SigRef,
+    math_random: SigRef,
+    math_pow: SigRef,
+    array_push: SigRef,
+    array_pop: SigRef,
 }
 
 impl Signatures {
@@ -304,6 +313,10 @@ impl Signatures {
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
             preemption: signature(&[WORD], Some(types::I8)),
+            math_random: signature(&[], Some(types::F64)),
+            math_pow: signature(&[types::F64, types::F64], Some(types::F64)),
+            array_push: signature(&[WORD; 4], Some(WORD)),
+            array_pop: signature(&[WORD; 4], Some(types::I8)),
         }
     }
 }
@@ -1303,21 +1316,106 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm(IntCC::NotEqual, function.bits, callee as i64);
         self.check(other, miss);
-        let mut numbers = Vec::with_capacity(argc);
-        for index in 0..argc {
-            let argument = frame.operands[first + 2 + index].get(self.builder);
-            numbers.push(self.number(argument, miss));
-        }
+        self.dependencies
+            .intrinsic_sites
+            .push((frame.function.code().debug_id, op.pc));
         let result = match kind {
-            Intrinsic::Sqrt => self.builder.ins().sqrt(numbers[0]),
-            Intrinsic::Floor => self.builder.ins().floor(numbers[0]),
-            Intrinsic::Ceil => self.builder.ins().ceil(numbers[0]),
-            Intrinsic::Trunc => self.builder.ins().trunc(numbers[0]),
-            Intrinsic::Abs => self.builder.ins().fabs(numbers[0]),
-            Intrinsic::Min => self.builder.ins().fmin(numbers[0], numbers[1]),
-            Intrinsic::Max => self.builder.ins().fmax(numbers[0], numbers[1]),
+            Intrinsic::MathRandom => {
+                let value = self.helper(
+                    self.signatures.math_random,
+                    math_random as *const () as usize,
+                    &[],
+                );
+                self.number_value(value)
+            }
+            Intrinsic::MathPow => {
+                let base = frame.operands[first + 2].get(self.builder);
+                let exponent = frame.operands[first + 3].get(self.builder);
+                let base = self.number(base, miss);
+                let exponent = self.number(exponent, miss);
+                let value = self.helper(
+                    self.signatures.math_pow,
+                    math_pow as *const () as usize,
+                    &[base, exponent],
+                );
+                self.number_value(value)
+            }
+            Intrinsic::ArrayPush => {
+                let receiver = frame.operands[first].get(self.builder);
+                let argument = frame.operands[first + 2].get(self.builder);
+                let array_shape = self.word(
+                    frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .to_addr_usize(),
+                );
+                let bits = self.helper(
+                    self.signatures.array_push,
+                    array_push as *const () as usize,
+                    &[receiver.owner, argument.bits, argument.owner, array_shape],
+                );
+                let failed = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    bits,
+                    JsValue::null().jit_bits() as i64,
+                );
+                self.check(failed, miss);
+                Pair {
+                    bits,
+                    owner: self.word(0),
+                }
+            }
+            Intrinsic::ArrayPop => {
+                let receiver = frame.operands[first].get(self.builder);
+                let array_shape = self.word(
+                    frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .to_addr_usize(),
+                );
+                let slot = self.stack(size_of::<NativeValue>());
+                let out = self.builder.ins().stack_addr(WORD, slot, 0);
+                let ok = self.helper(
+                    self.signatures.array_pop,
+                    array_pop as *const () as usize,
+                    &[self.activation, receiver.owner, array_shape, out],
+                );
+                self.require_nonzero(ok, miss);
+                Pair::load(self.builder, out, 0)
+            }
+            Intrinsic::Sqrt
+            | Intrinsic::Floor
+            | Intrinsic::Ceil
+            | Intrinsic::Trunc
+            | Intrinsic::Abs
+            | Intrinsic::Min
+            | Intrinsic::Max => {
+                let mut numbers = Vec::with_capacity(argc);
+                for index in 0..argc {
+                    let argument = frame.operands[first + 2 + index].get(self.builder);
+                    numbers.push(self.number(argument, miss));
+                }
+                let value = match kind {
+                    Intrinsic::Sqrt => self.builder.ins().sqrt(numbers[0]),
+                    Intrinsic::Floor => self.builder.ins().floor(numbers[0]),
+                    Intrinsic::Ceil => self.builder.ins().ceil(numbers[0]),
+                    Intrinsic::Trunc => self.builder.ins().trunc(numbers[0]),
+                    Intrinsic::Abs => self.builder.ins().fabs(numbers[0]),
+                    Intrinsic::Min => self.builder.ins().fmin(numbers[0], numbers[1]),
+                    Intrinsic::Max => self.builder.ins().fmax(numbers[0], numbers[1]),
+                    _ => unreachable!(),
+                };
+                self.number_value(value)
+            }
         };
-        let result = self.number_value(result);
         frame.operands[first].set(self.builder, result);
     }
 

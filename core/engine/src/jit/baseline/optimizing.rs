@@ -177,6 +177,10 @@ impl RootSlots {
         }
     }
 
+    fn is_full(&self) -> bool {
+        self.len.get() >= MAX_ROOTS
+    }
+
     fn push(&self, value: JsValue) -> *const JsValue {
         let index = self.len.get();
         let Some(slot) = self.slots.get(index) else {
@@ -1565,15 +1569,35 @@ impl Tier {
                 return;
             }
             let site = (exit.code, exit.pc);
-            if self.intrinsics.len() < MAX_SITES && !self.intrinsics.contains_key(&site) {
-                self.intrinsics.insert(site, (exit.callee.clone(), kind));
+            let inserted =
+                if !self.intrinsics.contains_key(&site) && self.intrinsics.len() < MAX_SITES {
+                    self.intrinsics.insert(site, (exit.callee.clone(), kind));
+                    true
+                } else {
+                    false
+                };
+            if inserted
+                || (self.intrinsics.contains_key(&site)
+                    && !artifact.dependencies.has_intrinsic(exit.code, exit.pc))
+            {
                 // The caller and the entry both embedded the exit.
                 if let Some(Some(caller)) = self.functions.get(&exit.caller)
                     && let Some(previous) = &caller.artifact
+                    && !previous.dependencies.has_intrinsic(exit.code, exit.pc)
                 {
                     previous.refresh_call_targets();
                 }
-                artifact.refresh_call_targets();
+                if !artifact.dependencies.has_intrinsic(exit.code, exit.pc) {
+                    artifact.refresh_call_targets();
+                }
+                for key in [exit.caller, entry] {
+                    if let Some(Some(candidate)) = self.functions.get_mut(&key) {
+                        candidate.dependency_refresh = true;
+                        if from_loop {
+                            candidate.loop_refresh = true;
+                        }
+                    }
+                }
             }
             return;
         }
