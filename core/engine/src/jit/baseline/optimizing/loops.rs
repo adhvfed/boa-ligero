@@ -142,9 +142,19 @@ impl Loops {
             return false;
         }
         let live = Liveness::new(code, operations);
-        ranges
-            .into_iter()
-            .all(|(header, last)| Site::new(operations, &live, header, last, 0).is_some())
+        let mut all_covered = true;
+        let mut any_numeric_or_indexed = false;
+        for (header, last) in ranges {
+            if let Some(site) = Site::new(operations, &live, header, last, 0) {
+                if site.has_indexed_op() {
+                    return true;
+                }
+                any_numeric_or_indexed |= site.has_numeric_or_indexed_op();
+            } else {
+                all_covered = false;
+            }
+        }
+        all_covered && any_numeric_or_indexed
     }
 
     /// Keep sites at the addresses embedded in their function's code.
@@ -580,6 +590,25 @@ impl Site {
             attempts: Cell::new(0),
             balance: Cell::new(0),
             retry: Cell::new(RETRY_ITERATIONS),
+        })
+    }
+
+    fn has_indexed_op(&self) -> bool {
+        self.operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Load(..) | Step::Store(..)))
+    }
+
+    fn has_numeric_or_indexed_op(&self) -> bool {
+        self.operations.iter().any(|op| {
+            matches!(
+                op.step,
+                Step::Binary(..)
+                    | Step::Update(..)
+                    | Step::Remainder(..)
+                    | Step::Load(..)
+                    | Step::Store(..)
+            )
         })
     }
 

@@ -346,6 +346,33 @@ impl JsObject {
         JsObject { inner }
     }
 
+    /// Creates a new extensible object with pre-populated property `storage` and `shape`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn from_shape_storage_and_data<T: NativeObject>(
+        shape: Shape,
+        storage: super::ObjectStorage,
+        data: T,
+    ) -> JsObject<T> {
+        let internal_methods = data.internal_methods();
+        let mut properties = PropertyMap::new(shape, IndexedProperties::default());
+        properties.storage = storage;
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties,
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: Cell::new(internal_methods),
+        });
+
+        JsObject { inner }
+    }
+
     /// Downcasts the object's inner data if the object is of type `T`.
     ///
     /// # Panics

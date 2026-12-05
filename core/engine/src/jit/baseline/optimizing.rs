@@ -16,7 +16,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(not(feature = "trace"))]
 use crate::builtins::function::BuiltInFunctionObject;
 #[cfg(not(feature = "trace"))]
-use crate::vm::read_data_through_chain;
+use crate::object::PROTOTYPE;
+#[cfg(not(feature = "trace"))]
+use crate::property::PropertyKey;
+#[cfg(not(feature = "trace"))]
+use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{
@@ -37,16 +41,17 @@ pub(super) mod loops;
 
 const MAX_ARGUMENTS: usize = 8;
 const MAX_FRAMES: usize = 8;
-const MAX_ROOTS: usize = 256;
+const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
-const MAX_WORK: usize = 100_000;
+const MAX_WORK: usize = 160_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
+const MAX_FEEDBACK_REFRESHES: u8 = 6;
 /// Project this much IR work per completed entry when considering a retry.
 const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
-const MAX_CODE_BYTES: usize = 1024 * 1024;
+const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 
@@ -213,10 +218,111 @@ impl Drop for RootSlots {
     }
 }
 
-extern "C" fn release_owned_roots(activation: *mut Activation, base: usize) {
-    // SAFETY: the loop latch proved that no live owner refers to the suffix.
-    // The prefix contains inputs and values owned by suspended callers.
-    unsafe { (*activation).roots.truncate(base) };
+const _: () = assert!(size_of::<JsValue>() == size_of::<u64>());
+
+extern "C" fn compact_loop_roots(
+    activation: *mut Activation,
+    object_base: usize,
+    owned_base: usize,
+    owners: *mut *const JsValue,
+    count: usize,
+) {
+    // SAFETY: `owners[..count]` holds every live owner in the current frame;
+    // all caller frames and frame inputs only point below the respective bases.
+    let owners = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+    let threshold = MAX_ROOTS / 2;
+
+    let objects = unsafe { &(*activation).objects };
+    let obj_prev = objects.len.get();
+    if obj_prev >= threshold && obj_prev > object_base {
+        let start = objects.slots[object_base].get().cast::<JsValue>() as usize;
+        let end = start + (obj_prev - object_base) * size_of::<JsValue>();
+        let mut keep = [0usize; graph::MAX_LIVE_OWNERS];
+        let mut keep_len = 0usize;
+        for &owner in owners.iter() {
+            let addr = owner as usize;
+            if addr >= start && addr < end {
+                let idx = object_base + (addr - start) / size_of::<JsValue>();
+                if !keep[..keep_len].contains(&idx) {
+                    keep[keep_len] = idx;
+                    keep_len += 1;
+                }
+            }
+        }
+        keep[..keep_len].sort_unstable();
+        for (offset, &src_idx) in keep[..keep_len].iter().enumerate() {
+            let dst_idx = object_base + offset;
+            if dst_idx != src_idx {
+                // SAFETY: `ObjectRoots` slots hold raw non-dropping object words.
+                unsafe {
+                    let bits = objects.slots[src_idx].get().cast::<u64>().read();
+                    objects.slots[dst_idx].get().cast::<u64>().write(bits);
+                }
+            }
+        }
+        objects.len.set(object_base + keep_len);
+        for owner in owners.iter_mut() {
+            let addr = *owner as usize;
+            if addr >= start && addr < end {
+                let idx = object_base + (addr - start) / size_of::<JsValue>();
+                let offset = keep[..keep_len]
+                    .binary_search(&idx)
+                    .expect("live object root was recorded");
+                *owner = objects.slots[object_base + offset].get().cast::<JsValue>();
+            }
+        }
+    }
+
+    let roots = unsafe { &(*activation).roots };
+    let owned_prev = roots.len.get();
+    if owned_prev >= threshold && owned_prev > owned_base {
+        let start = roots.slots[owned_base].get().cast::<JsValue>() as usize;
+        let end = start + (owned_prev - owned_base) * size_of::<JsValue>();
+        let mut keep = [0usize; graph::MAX_LIVE_OWNERS];
+        let mut keep_len = 0usize;
+        for &owner in owners.iter() {
+            let addr = owner as usize;
+            if addr >= start && addr < end {
+                let idx = owned_base + (addr - start) / size_of::<JsValue>();
+                if !keep[..keep_len].contains(&idx) {
+                    keep[keep_len] = idx;
+                    keep_len += 1;
+                }
+            }
+        }
+        keep[..keep_len].sort_unstable();
+        let mut next_keep = 0usize;
+        let mut write_idx = owned_base;
+        for idx in owned_base..owned_prev {
+            if next_keep < keep_len && keep[next_keep] == idx {
+                if write_idx != idx {
+                    // SAFETY: `idx` is initialized and moved out; `write_idx < idx`
+                    // has already been dropped or moved out in an earlier iteration.
+                    unsafe {
+                        let value = (*roots.slots[idx].get()).assume_init_read();
+                        roots.slots[write_idx].get().cast::<JsValue>().write(value);
+                    }
+                }
+                write_idx += 1;
+                next_keep += 1;
+            } else {
+                // SAFETY: `idx` is initialized and has no live owner.
+                unsafe { (*roots.slots[idx].get()).assume_init_drop() };
+            }
+        }
+        debug_assert_eq!(write_idx, owned_base + keep_len);
+        roots.len.set(owned_base + keep_len);
+        for owner in owners.iter_mut() {
+            let addr = *owner as usize;
+            if addr >= start && addr < end {
+                let idx = owned_base + (addr - start) / size_of::<JsValue>();
+                let offset = keep[..keep_len]
+                    .binary_search(&idx)
+                    .expect("live owned root was recorded");
+                *owner = roots.slots[owned_base + offset].get().cast::<JsValue>();
+            }
+        }
+    }
 }
 
 extern "C" fn release_call_roots(
@@ -497,6 +603,7 @@ struct Artifact {
     frame_stack: usize,
     recursive: bool,
     materializes: bool,
+    pure_constructor: bool,
     reclaims_roots: bool,
     retains_frame: bool,
     enabled: Cell<u8>,
@@ -535,6 +642,7 @@ struct CallExit {
     pc: u32,
     callee: JsValue,
     arguments: usize,
+    is_construct: bool,
 }
 
 struct Snapshot {
@@ -561,6 +669,23 @@ impl CallRecord {
     }
 }
 
+extern "C" fn rollback_pure_construct_exit(
+    activation: *mut Activation,
+    object_base: usize,
+    owned_base: usize,
+) {
+    // SAFETY: a pure constructor exits without external side effects; discard
+    // its partial exit state and transient roots before the caller exits at
+    // its `Step::Construct` PC.
+    unsafe {
+        let activation = &mut *activation;
+        activation.objects.len.set(object_base);
+        activation.roots.truncate(owned_base);
+        activation.exit_frames.clear();
+        activation.call_exit = None;
+    }
+}
+
 extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const SavedFrame) {
     // SAFETY: the frame still has its native inputs and spill slots. Capture
     // owning copies before returning to the next enclosing machine caller.
@@ -575,7 +700,17 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     let snapshot = unsafe { Snapshot::capture(frame) };
     if !activation.preempted && activation.exit_frames.is_empty() {
         let function = unsafe { &*frame.function };
-        if let Some(arguments) = function.plan.call_argument_count(snapshot.pc) {
+        let site = function
+            .plan
+            .call_argument_count(snapshot.pc)
+            .map(|argc| (argc, false))
+            .or_else(|| {
+                function
+                    .plan
+                    .construct_argument_count(snapshot.pc)
+                    .map(|argc| (argc, true))
+            });
+        if let Some((arguments, is_construct)) = site {
             let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
             if callee.is_object() {
                 activation.call_exit = Some(CallExit {
@@ -584,6 +719,7 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
                     pc: snapshot.pc,
                     callee: callee.clone(),
                     arguments,
+                    is_construct,
                 });
             }
         }
@@ -602,7 +738,8 @@ fn binding_references(
         .iter()
         .map(|binding| match *binding {
             graph::BindingRef::Global { ic_index } => BindingReference::Global { ic_index },
-            graph::BindingRef::Declarative { binding_index } => {
+            graph::BindingRef::Declarative { binding_index }
+            | graph::BindingRef::Captured { binding_index } => {
                 BindingReference::Locator(code.bindings[binding_index as usize].clone())
             }
         })
@@ -939,13 +1076,15 @@ fn resolve_pure_constructor_artifact(
             }
             return None;
         };
-        if !candidate.function.plan.pure_constructor {
+        if !candidate.function.plan.is_pure_constructor_candidate() {
             if let Some(code) = &uncached_code {
                 code.pure_constructor_hint.set(2);
             }
             return None;
         }
-        if let Some(code) = &uncached_code {
+        if candidate.function.plan.pure_constructor
+            && let Some(code) = &uncached_code
+        {
             code.pure_constructor_hint.set(1);
         }
         if !candidate
@@ -956,7 +1095,7 @@ fn resolve_pure_constructor_artifact(
         }
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
-                return Some(Rc::clone(artifact));
+                return artifact.pure_constructor.then(|| Rc::clone(artifact));
             }
             if !artifact.retry.get() {
                 return None;
@@ -979,6 +1118,7 @@ fn resolve_pure_constructor_artifact(
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
         tier.compile(&function, false)
+            .filter(|artifact| artifact.pure_constructor)
     })?
 }
 
@@ -1013,6 +1153,7 @@ fn try_fast_construct(
         return None;
     }
     let caller_fn = unsafe { &*frame.function };
+    let pc = frame.pc as u32;
 
     #[cfg(not(feature = "trace"))]
     let apply_forward = {
@@ -1046,6 +1187,24 @@ fn try_fast_construct(
                 if !BuiltInFunctionObject::is_apply(&apply_obj) {
                     return None;
                 }
+                if let Some(target_key) = Key::from_value(&target_val, argc) {
+                    with_native_backend(ctx, |_, backend| {
+                        if let Some(tier) = backend.optimizing.as_mut() {
+                            tier.record_construct_feedback(
+                                caller_fn.key,
+                                caller_fn.code().debug_id,
+                                pc,
+                                ConstructTarget::ApplyForward {
+                                    wrapper: callee_obj.clone(),
+                                    wrapper_code: wrapper_code.clone(),
+                                    forward,
+                                    target_key,
+                                },
+                                &target_val,
+                            );
+                        }
+                    });
+                }
                 let artifact =
                     resolve_pure_constructor_artifact(ctx, caller_fn, &target_val, argc)?;
                 (
@@ -1061,6 +1220,19 @@ fn try_fast_construct(
                 unreachable!()
             }
         } else {
+            if let Some(target_key) = Key::from_value(callee_val, argc) {
+                with_native_backend(ctx, |_, backend| {
+                    if let Some(tier) = backend.optimizing.as_mut() {
+                        tier.record_construct_feedback(
+                            caller_fn.key,
+                            caller_fn.code().debug_id,
+                            pc,
+                            ConstructTarget::Direct { key: target_key },
+                            callee_val,
+                        );
+                    }
+                });
+            }
             let artifact = resolve_pure_constructor_artifact(ctx, caller_fn, callee_val, argc)?;
             let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
             (JsValue::from(this_obj), callee_val.clone(), artifact, true)
@@ -1153,7 +1325,9 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         || (CONSTRUCT
             && !unsafe { callee.as_ref() }
                 .and_then(JsValue::as_object_borrowed)
-                .is_some_and(|object| object.is_constructor() && object.is::<OrdinaryFunction>()))
+                .is_some_and(|object| {
+                    object.is_constructor() && !object.is::<crate::builtins::Proxy>()
+                }))
     {
         return BoundaryStatus::Miss;
     }
@@ -1267,12 +1441,14 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         // keeps its owning value live across later allocations.
         unsafe { result.write(Value::borrowed(&*owner)) };
         if let Some(profile) = unsafe { activation.profile.as_ref() } {
-            let count = if CONSTRUCT {
-                &profile.constructor_calls
-            } else {
-                &profile.materialized_calls
-            };
-            count.set(count.get() + 1);
+            profile
+                .materialized_calls
+                .set(profile.materialized_calls.get() + 1);
+            if CONSTRUCT {
+                profile
+                    .constructor_calls
+                    .set(profile.constructor_calls.get() + 1);
+            }
         }
         BoundaryStatus::Returned
     })
@@ -1359,6 +1535,7 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
         9 => &profile.own_writes,
         10 => &profile.own_layout_loads,
         11 => &profile.captured_loads,
+        12 => &profile.constructor_calls,
         _ => unreachable!("optimizer profiling event"),
     };
     counter.set(counter.get().saturating_add(1));
@@ -1396,6 +1573,7 @@ struct Candidate {
     next_compile: u32,
     versions: u8,
     dependency_refresh: bool,
+    feedback_refreshes: u8,
     loop_refresh: bool,
     loop_attempted: bool,
     artifact: Option<Rc<Artifact>>,
@@ -1403,7 +1581,18 @@ struct Candidate {
 
 impl Candidate {
     fn version_limit(&self) -> u8 {
-        MAX_VERSIONS + u8::from(self.dependency_refresh)
+        MAX_VERSIONS
+            + self
+                .feedback_refreshes
+                .max(u8::from(self.dependency_refresh))
+    }
+
+    fn allow_feedback_refresh(&mut self) {
+        let needed = self.versions.saturating_add(1).saturating_sub(MAX_VERSIONS);
+        self.feedback_refreshes = self
+            .feedback_refreshes
+            .max(needed)
+            .min(MAX_FEEDBACK_REFRESHES);
     }
 }
 
@@ -1412,13 +1601,133 @@ enum Feedback {
     Full,
 }
 
+#[derive(Clone)]
+enum ConstructTarget {
+    Direct {
+        key: Key,
+    },
+    #[cfg(not(feature = "trace"))]
+    ApplyForward {
+        wrapper: JsObject,
+        wrapper_code: Gc<CodeBlock>,
+        forward: ReceiverApplyForward,
+        target_key: Key,
+    },
+    Array {
+        callee: JsObject,
+        argc: usize,
+    },
+}
+
+impl ConstructTarget {
+    const fn target_key(&self) -> Option<Key> {
+        match self {
+            Self::Direct { key } => Some(*key),
+            #[cfg(not(feature = "trace"))]
+            Self::ApplyForward { target_key, .. } => Some(*target_key),
+            Self::Array { .. } => None,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct { key: a }, Self::Direct { key: b }) => a == b,
+            #[cfg(not(feature = "trace"))]
+            (
+                Self::ApplyForward {
+                    wrapper: wa,
+                    target_key: ka,
+                    ..
+                },
+                Self::ApplyForward {
+                    wrapper: wb,
+                    target_key: kb,
+                    ..
+                },
+            ) => JsObject::equals(wa, wb) && ka == kb,
+            (
+                Self::Array {
+                    callee: a,
+                    argc: argc_a,
+                },
+                Self::Array {
+                    callee: b,
+                    argc: argc_b,
+                },
+            ) => argc_a == argc_b && JsObject::equals(a, b),
+            _ => false,
+        }
+    }
+
+    fn matches_callee(&self, callee_val: &JsValue, argc: usize) -> bool {
+        match self {
+            Self::Direct { key } => Key::from_value(callee_val, argc) == Some(*key),
+            #[cfg(not(feature = "trace"))]
+            Self::ApplyForward {
+                wrapper,
+                target_key,
+                ..
+            } => {
+                target_key.arguments == argc
+                    && callee_val
+                        .as_object_borrowed()
+                        .is_some_and(|obj| JsObject::equals(wrapper, &obj))
+            }
+            Self::Array {
+                callee,
+                argc: target_argc,
+            } => {
+                *target_argc == argc
+                    && callee_val
+                        .as_object_borrowed()
+                        .is_some_and(|obj| JsObject::equals(callee, &obj))
+            }
+        }
+    }
+}
+
+enum ConstructFeedback {
+    Target(ConstructTarget),
+    Polymorphic,
+}
+
+#[cfg(not(feature = "trace"))]
+fn lookup_ordinary_data_property(object: &JsObject, name: &JsString) -> Option<JsValue> {
+    let key: PropertyKey = name.clone().into();
+    let mut cursor = Some(object.clone());
+    for _ in 0..16 {
+        let current = cursor?;
+        if !current.uses_ordinary_named_reads() {
+            return None;
+        }
+        let borrowed = current.try_borrow().ok()?;
+        if let Some(slot) = borrowed.shape().lookup(&key) {
+            if slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            return borrowed
+                .properties()
+                .storage
+                .get(slot.index as usize)
+                .cloned();
+        }
+        cursor = borrowed.shape().prototype();
+    }
+    None
+}
+
 pub(in crate::jit) struct Tier {
     module: ManuallyDrop<JitModule>,
     functions: FxHashMap<Key, Option<Candidate>>,
     sites: FxHashMap<(u64, u32), Feedback>,
+    construct_sites: FxHashMap<(u64, u32), ConstructFeedback>,
     /// The built-in function that a call site called when its optimized
     /// version left. The next version replaces the call.
     intrinsics: FxHashMap<(u64, u32), (JsValue, graph::Intrinsic)>,
+    /// Call sites that exited on a callee that cannot be compiled natively
+    /// (built-ins, ineligible JS functions, retired targets, or polymorphic
+    /// sites) and should fall back through `call_boundary` instead of deopting.
+    boundary_calls: FxHashSet<(u64, u32)>,
     hot_loops: FxHashSet<u64>,
     max_frame_stack: usize,
     work: usize,
@@ -1461,7 +1770,9 @@ impl Tier {
             module: ManuallyDrop::new(module),
             functions: FxHashMap::default(),
             sites: FxHashMap::default(),
+            construct_sites: FxHashMap::default(),
             intrinsics: FxHashMap::default(),
+            boundary_calls: FxHashSet::default(),
             hot_loops: FxHashSet::default(),
             max_frame_stack: 1,
             work: 0,
@@ -1556,6 +1867,7 @@ impl Tier {
                 next_compile: threshold,
                 versions: 0,
                 dependency_refresh: false,
+                feedback_refreshes: 0,
                 loop_refresh: false,
                 loop_attempted: false,
                 artifact: None,
@@ -1570,23 +1882,396 @@ impl Tier {
         entry.insert(candidate).as_mut()
     }
 
-    fn observe_exit(&mut self, exit: &CallExit, entry: Key, artifact: &Artifact, from_loop: bool) {
+    fn classify_construct_target(
+        &mut self,
+        caller_realm: &Realm,
+        caller_runnable: Option<&ActiveRunnable>,
+        callee_val: &JsValue,
+        argc: usize,
+    ) -> Option<ConstructTarget> {
+        let callee_obj = callee_val.as_object_borrowed()?;
+        if argc <= 1
+            && JsObject::equals(
+                &callee_obj,
+                &caller_realm
+                    .intrinsics()
+                    .constructors()
+                    .array()
+                    .constructor(),
+            )
+        {
+            return Some(ConstructTarget::Array {
+                callee: callee_obj.clone(),
+                argc,
+            });
+        }
+        if !OrdinaryFunction::is_function_object(&callee_obj) || !callee_obj.is_constructor() {
+            return None;
+        }
+        #[cfg(not(feature = "trace"))]
+        let apply_forward = {
+            // SAFETY: `OrdinaryFunction::is_function_object` verified the
+            // concrete type, `callee_val` keeps the object alive, and no JS runs.
+            let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+            let code = ordinary.compiled_code_gc()?;
+            (!code.is_derived_constructor())
+                .then(|| {
+                    code.bytecode
+                        .receiver_apply_forward()
+                        .map(|forward| (code, forward))
+                })
+                .flatten()
+        };
+        #[cfg(feature = "trace")]
+        let apply_forward: Option<(Gc<CodeBlock>, ())> = None;
+
+        if let Some((wrapper_code, forward)) = apply_forward {
+            #[cfg(not(feature = "trace"))]
+            {
+                let proto_obj = {
+                    let borrowed = callee_obj.try_borrow().ok()?;
+                    let slot = borrowed.shape().lookup(&PROTOTYPE.into())?;
+                    if slot.attributes.is_accessor_descriptor() {
+                        return None;
+                    }
+                    borrowed
+                        .properties()
+                        .storage
+                        .get(slot.index as usize)?
+                        .as_object()?
+                };
+                let target_val = lookup_ordinary_data_property(
+                    &proto_obj,
+                    &wrapper_code.ic[forward.target_ic].name,
+                )?;
+                let target_obj = target_val.as_object_borrowed()?;
+                let apply_val = lookup_ordinary_data_property(
+                    &target_obj,
+                    &wrapper_code.ic[forward.apply_ic].name,
+                )?;
+                let apply_obj = apply_val.as_object_borrowed()?;
+                if !BuiltInFunctionObject::is_apply(&apply_obj) {
+                    return None;
+                }
+                let target_key = Key::from_value(&target_val, argc)?;
+                let candidate = Self::remember_function(
+                    &mut self.functions,
+                    &mut self.stats,
+                    &mut self.max_frame_stack,
+                    self.threshold,
+                    target_key,
+                    &target_val,
+                )?;
+                if !candidate.function.plan.is_pure_constructor_candidate()
+                    || !candidate
+                        .function
+                        .same_origin(caller_realm, caller_runnable)
+                {
+                    return None;
+                }
+                return Some(ConstructTarget::ApplyForward {
+                    wrapper: callee_obj.clone(),
+                    wrapper_code,
+                    forward,
+                    target_key,
+                });
+            }
+            #[cfg(feature = "trace")]
+            {
+                let _ = (wrapper_code, forward);
+                unreachable!()
+            }
+        }
+
+        let is_derived = {
+            #[cfg(not(feature = "trace"))]
+            let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+            #[cfg(feature = "trace")]
+            let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
+            ordinary.compiled_codeblock()?.is_derived_constructor()
+        };
+        if is_derived {
+            return None;
+        }
+        let key = Key::from_value(callee_val, argc)?;
+        let candidate = Self::remember_function(
+            &mut self.functions,
+            &mut self.stats,
+            &mut self.max_frame_stack,
+            self.threshold,
+            key,
+            callee_val,
+        )?;
+        if !candidate.function.plan.is_pure_constructor_candidate()
+            || !candidate
+                .function
+                .same_origin(caller_realm, caller_runnable)
+        {
+            return None;
+        }
+        Some(ConstructTarget::Direct { key })
+    }
+
+    fn observe_construct_site(
+        construct_sites: &mut FxHashMap<(u64, u32), ConstructFeedback>,
+        caller_code: u64,
+        pc: u32,
+        target: ConstructTarget,
+    ) -> bool {
+        if let Some(existing) = construct_sites.get_mut(&(caller_code, pc)) {
+            if let ConstructFeedback::Target(current) = existing
+                && !current.matches(&target)
+            {
+                *existing = ConstructFeedback::Polymorphic;
+                return true;
+            }
+            return false;
+        }
+        if construct_sites.len() < MAX_SITES {
+            construct_sites.insert((caller_code, pc), ConstructFeedback::Target(target));
+            return true;
+        }
+        false
+    }
+
+    fn record_construct_feedback(
+        &mut self,
+        caller_key: Key,
+        caller_code: u64,
+        pc: u32,
+        target: ConstructTarget,
+        target_val: &JsValue,
+    ) {
+        if let Some(target_key) = target.target_key()
+            && Self::remember_function(
+                &mut self.functions,
+                &mut self.stats,
+                &mut self.max_frame_stack,
+                self.threshold,
+                target_key,
+                target_val,
+            )
+            .is_none()
+        {
+            return;
+        }
+        let changed =
+            Self::observe_construct_site(&mut self.construct_sites, caller_code, pc, target);
+        if !changed {
+            return;
+        }
+        if let Some(Some(caller)) = self.functions.get_mut(&caller_key)
+            && let Some(artifact) = &caller.artifact
+            && artifact.may_materialize()
+            && caller.versions < MAX_VERSIONS + MAX_FEEDBACK_REFRESHES
+        {
+            artifact.refresh_call_targets();
+            caller.allow_feedback_refresh();
+            caller.next_compile = caller.calls.saturating_add(1);
+        }
+    }
+
+    fn has_unresolved_construct(&self, function: &Function) -> bool {
+        if !function.plan.materializes {
+            return false;
+        }
+        let code_id = function.code().debug_id;
+        for (pc, argc) in function.plan.construct_sites() {
+            let Some(ConstructFeedback::Target(target)) = self.construct_sites.get(&(code_id, pc))
+            else {
+                return true;
+            };
+            let Some(target_key) = target.target_key() else {
+                if !matches!(target, ConstructTarget::Array { argc: a, .. } if *a == argc) {
+                    return true;
+                }
+                continue;
+            };
+            if target_key.arguments != argc {
+                return true;
+            }
+            let Some(Some(candidate)) = self.functions.get(&target_key) else {
+                return true;
+            };
+            if !candidate.function.plan.is_pure_constructor_candidate()
+                || !candidate
+                    .function
+                    .same_origin(&function.realm, function.runnable.as_ref())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn refresh_for_exit(
+        &mut self,
+        exit_caller: Key,
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        let in_entry = exit_caller == entry || artifact.dependencies.inlined_caller(exit_caller);
+        let Some(Some(caller)) = self.functions.get(&exit_caller) else {
+            return false;
+        };
+        if !in_entry && caller.artifact.is_none() {
+            return false;
+        }
+        let Some(Some(owner)) = self.functions.get(&entry) else {
+            return false;
+        };
+        let direct = !in_entry || artifact.dependencies.calls_target(&caller.target);
+        let max_versions = MAX_VERSIONS + MAX_FEEDBACK_REFRESHES + u8::from(from_loop);
+        if caller.versions >= max_versions {
+            return false;
+        }
+        if in_entry && owner.versions >= max_versions {
+            return false;
+        }
+        if let Some(previous) = &caller.artifact {
+            previous.refresh_call_targets();
+        }
+        if in_entry {
+            artifact.refresh_call_targets();
+            if from_loop && let Some(Some(owner)) = self.functions.get_mut(&entry) {
+                owner.loop_refresh = true;
+            }
+        }
+        let warmup_calls = if in_entry { 8 } else { 2 };
+        if let Some(Some(caller)) = self.functions.get_mut(&exit_caller) {
+            caller.next_compile = caller.calls.saturating_add(warmup_calls);
+            caller.allow_feedback_refresh();
+            if direct {
+                caller.dependency_refresh = true;
+            }
+        }
+        if in_entry
+            && exit_caller != entry
+            && let Some(Some(owner)) = self.functions.get_mut(&entry)
+        {
+            owner.next_compile = owner.calls.saturating_add(warmup_calls);
+            owner.allow_feedback_refresh();
+            if direct {
+                owner.dependency_refresh = true;
+            }
+        }
+        true
+    }
+
+    fn observe_construct_exit(
+        &mut self,
+        exit: &CallExit,
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        let Some((caller_realm, caller_runnable)) = self
+            .functions
+            .get(&exit.caller)
+            .and_then(Option::as_ref)
+            .map(|c| (c.function.realm.clone(), c.function.runnable.clone()))
+        else {
+            return false;
+        };
+        let site = (exit.code, exit.pc);
+        let changed = if let Some(target) = self.classify_construct_target(
+            &caller_realm,
+            caller_runnable.as_ref(),
+            &exit.callee,
+            exit.arguments,
+        ) {
+            Self::observe_construct_site(&mut self.construct_sites, exit.code, exit.pc, target)
+        } else {
+            if let Some(existing) = self.construct_sites.get_mut(&site)
+                && let ConstructFeedback::Target(current) = existing
+                && !current.matches_callee(&exit.callee, exit.arguments)
+            {
+                *existing = ConstructFeedback::Polymorphic;
+            }
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
+        };
+        if matches!(
+            self.construct_sites.get(&site),
+            Some(ConstructFeedback::Polymorphic)
+        ) {
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
+        }
+        let Some(Some(caller)) = self.functions.get(&exit.caller) else {
+            return false;
+        };
+        let target_key = match self.construct_sites.get(&site) {
+            Some(ConstructFeedback::Target(target)) => target.target_key(),
+            _ => None,
+        };
+        let target_ready = match self.construct_sites.get(&site) {
+            Some(ConstructFeedback::Target(target)) => match target.target_key() {
+                Some(key) => self
+                    .functions
+                    .get(&key)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|candidate| !self.has_unresolved_construct(&candidate.function)),
+                None => true,
+            },
+            _ => false,
+        };
+        if !changed {
+            let compiled = artifact.dependencies.has_construct_site(exit.code, exit.pc)
+                || caller.artifact.as_ref().is_some_and(|caller_artifact| {
+                    caller_artifact
+                        .dependencies
+                        .has_construct_site(exit.code, exit.pc)
+                });
+            if compiled || !target_ready {
+                return false;
+            }
+        }
+        if !self.refresh_for_exit(exit.caller, entry, artifact, from_loop) {
+            return false;
+        }
+        if let Some(key) = target_key
+            && let Some(Some(target)) = self.functions.get_mut(&key)
+            && target.versions == 0
+        {
+            target.dependency_refresh = true;
+        }
+        true
+    }
+
+    fn record_boundary_call(
+        &mut self,
+        exit: &CallExit,
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        let site = (exit.code, exit.pc);
+        if self.boundary_calls.len() >= MAX_SITES || !self.boundary_calls.insert(site) {
+            return false;
+        }
+        self.refresh_for_exit(exit.caller, entry, artifact, from_loop)
+    }
+
+    fn observe_exit(
+        &mut self,
+        exit: &CallExit,
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        if exit.is_construct {
+            return self.observe_construct_exit(exit, entry, artifact, from_loop);
+        }
         if let Some(kind) = graph::Intrinsic::of(&exit.callee, exit.arguments) {
             let site = (exit.code, exit.pc);
             if self.intrinsics.len() < MAX_SITES && !self.intrinsics.contains_key(&site) {
                 self.intrinsics.insert(site, (exit.callee.clone(), kind));
-                // The caller and the entry both embedded the exit.
-                if let Some(Some(caller)) = self.functions.get(&exit.caller)
-                    && let Some(previous) = &caller.artifact
-                {
-                    previous.refresh_call_targets();
-                }
-                artifact.refresh_call_targets();
+                return self.refresh_for_exit(exit.caller, entry, artifact, from_loop);
             }
-            return;
+            return false;
         }
         let Some(key) = Key::from_value(&exit.callee, exit.arguments) else {
-            return;
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
         };
         if Self::remember_function(
             &mut self.functions,
@@ -1598,18 +2283,29 @@ impl Tier {
         )
         .is_none()
         {
-            return;
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
         }
         let observed = Self::observe(&mut self.sites, exit.code, exit.pc, key);
+        if matches!(self.sites.get(&(exit.code, exit.pc)), Some(Feedback::Full)) {
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
+        }
         let Some(Some(target)) = self.functions.get(&key) else {
-            return;
+            return false;
         };
         let Some(Some(caller)) = self.functions.get(&exit.caller) else {
-            return;
+            return false;
         };
-        let Some(Some(owner)) = self.functions.get(&entry) else {
-            return;
-        };
+        if !target
+            .function
+            .same_origin(&caller.function.realm, caller.function.runnable.as_ref())
+        {
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
+        }
+        let target_ready = key == exit.caller
+            || target.target.is_active()
+            || (!self.has_unresolved_construct(&target.function)
+                && target.function.plan.inlineable());
+        let mut promote_target = false;
         if !observed {
             let compiled = artifact
                 .dependencies
@@ -1619,47 +2315,75 @@ impl Tier {
                         .dependencies
                         .has_call_target(exit.code, exit.pc, key)
                 });
-            let target_ready = key == exit.caller
-                || target.target.is_active()
-                || (!target.function.plan.materializes && target.function.plan.inlineable());
-            if compiled || !target_ready {
-                return;
-            }
-        }
-        let direct = artifact.dependencies.calls_target(&caller.target);
-        let limit = |candidate: &Candidate| {
-            if direct {
-                MAX_VERSIONS + 1
-            } else {
-                candidate.version_limit()
-            }
-        };
-        if caller.versions >= limit(caller) + u8::from(from_loop)
-            || owner.versions >= limit(owner) + u8::from(from_loop)
-            || !target
-                .function
-                .same_origin(&caller.function.realm, caller.function.runnable.as_ref())
-        {
-            return;
-        }
-        // Let a new ordinary target improve the next version. Both the
-        // immediate caller and the entry may have embedded the old choice.
-        if let Some(previous) = &caller.artifact {
-            previous.refresh_call_targets();
-        }
-        artifact.refresh_call_targets();
-        if from_loop && let Some(Some(owner)) = self.functions.get_mut(&entry) {
-            owner.loop_refresh = true;
-        }
-        if direct {
-            // A separately compiled callee can discover a call after its
-            // caller has already refreshed. Rebuild both sides of that edge.
-            for key in [exit.caller, entry] {
-                if let Some(Some(candidate)) = self.functions.get_mut(&key) {
-                    candidate.dependency_refresh = true;
+            if compiled {
+                if !target.target.is_active()
+                    && target.versions < target.version_limit()
+                    && self.work < MAX_WORK
+                    && self.code_bytes < MAX_CODE_BYTES
+                    && target
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|target_artifact| target_artifact.retry.get())
+                {
+                    let compile_target = {
+                        let Some(Some(target)) = self.functions.get_mut(&key) else {
+                            return false;
+                        };
+                        target.calls = target.calls.saturating_add(1);
+                        let cap = target.calls.saturating_add(8);
+                        target.next_compile = target.next_compile.min(cap);
+                        if target.calls >= target.next_compile {
+                            target.next_compile = target
+                                .calls
+                                .saturating_mul(2)
+                                .max(target.calls.saturating_add(1));
+                            Some(Rc::clone(&target.function))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(target_fn) = compile_target
+                        && self.compile(&target_fn, false).is_none()
+                        && let Some(Some(target)) = self.functions.get_mut(&key)
+                        && let Some(target_artifact) = &target.artifact
+                    {
+                        target_artifact.retry.set(false);
+                    }
+                    return true;
                 }
+                return false;
             }
+            let target_retired = !target.target.is_active()
+                && (target.versions >= target.version_limit()
+                    || target
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|target_artifact| !target_artifact.retry.get()));
+            if !target_ready {
+                if target_retired {
+                    return self.record_boundary_call(exit, entry, artifact, from_loop);
+                }
+                promote_target = true;
+            }
+        } else if !target_ready {
+            let target_retired = !target.target.is_active()
+                && (target.versions >= target.version_limit()
+                    || target
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|target_artifact| !target_artifact.retry.get()));
+            if target_retired {
+                return self.record_boundary_call(exit, entry, artifact, from_loop);
+            }
+            promote_target = true;
         }
+        if !self.refresh_for_exit(exit.caller, entry, artifact, from_loop) {
+            return false;
+        }
+        if promote_target && let Some(Some(target)) = self.functions.get_mut(&key) {
+            target.dependency_refresh = true;
+        }
+        true
     }
 
     fn entry(
@@ -1671,30 +2395,48 @@ impl Tier {
         viable: &mut bool,
     ) -> Option<(Key, Rc<Artifact>)> {
         let value = ctx.vm.stack.calling_convention_get_function(argc);
-        let candidate = Self::remember_function(
-            &mut self.functions,
-            &mut self.stats,
-            &mut self.max_frame_stack,
-            self.threshold,
-            key,
-            value,
-        )?;
         let caller = ctx.vm.frame();
-        if !candidate
-            .function
-            .same_origin(&caller.realm, caller.active_runnable.as_ref())
-        {
-            return None;
-        }
-        Self::observe(&mut self.sites, caller.code_block().debug_id, pc, key);
-        if candidate.function.plan.has_loop_count
-            && !candidate.function.plan.materializes
-            && self.hot_loops.contains(&candidate.function.code().debug_id)
+        let caller_code = caller.code_block().debug_id;
+        let function = {
+            let Some(candidate) = Self::remember_function(
+                &mut self.functions,
+                &mut self.stats,
+                &mut self.max_frame_stack,
+                self.threshold,
+                key,
+                value,
+            ) else {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            };
+            if !candidate
+                .function
+                .same_origin(&caller.realm, caller.active_runnable.as_ref())
+            {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            }
+            Self::observe(&mut self.sites, caller_code, pc, key);
+            if matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full))
+                && self.boundary_calls.len() < MAX_SITES
+            {
+                self.boundary_calls.insert((caller_code, pc));
+            }
+            Rc::clone(&candidate.function)
+        };
+        if function.plan.has_loop_count
+            && !self.has_unresolved_construct(&function)
+            && self.hot_loops.contains(&function.code().debug_id)
         {
             let artifact = self.loop_artifact(key)?;
             *viable = true;
             return Some((key, artifact));
         }
+        let candidate = self.functions.get_mut(&key)?.as_mut()?;
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
                 *viable = true;
@@ -1721,7 +2463,14 @@ impl Tier {
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Rc::clone(&candidate.function);
-        let artifact = self.compile(&function, false)?;
+        let Some(artifact) = self.compile(&function, false) else {
+            if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                && let Some(artifact) = &candidate.artifact
+            {
+                artifact.retry.set(false);
+            }
+            return None;
+        };
         Some((key, artifact))
     }
 
@@ -1819,6 +2568,7 @@ impl Tier {
                 {
                     other_artifact.refresh_call_targets();
                     other.dependency_refresh = true;
+                    other.allow_feedback_refresh();
                     other.next_compile = other.calls.saturating_add(1);
                 }
             }
@@ -1891,19 +2641,20 @@ impl Tier {
         let argc = frame.argument_count as usize;
         let value = ctx.vm.stack.frame_function(frame);
         let key = Key::from_value(value, argc)?;
-        let candidate = Self::remember_function(
-            &mut self.functions,
-            &mut self.stats,
-            &mut self.max_frame_stack,
-            self.threshold,
-            key,
-            value,
-        )?;
-        if !candidate.function.plan.has_loop_count
-            || candidate.function.plan.materializes
-            || !candidate
-                .function
-                .same_origin(&frame.realm, frame.active_runnable.as_ref())
+        let function = {
+            let candidate = Self::remember_function(
+                &mut self.functions,
+                &mut self.stats,
+                &mut self.max_frame_stack,
+                self.threshold,
+                key,
+                value,
+            )?;
+            Rc::clone(&candidate.function)
+        };
+        if !function.plan.has_loop_count
+            || self.has_unresolved_construct(&function)
+            || !function.same_origin(&frame.realm, frame.active_runnable.as_ref())
         {
             return None;
         }
@@ -1937,10 +2688,13 @@ impl Tier {
             artifact.misses.set(0);
             return;
         };
-        if let Some(call) = call_exit {
-            self.observe_exit(call, entry.key, artifact, from_loop);
-        }
+        let transient = call_exit
+            .as_ref()
+            .is_some_and(|call| self.observe_exit(call, entry.key, artifact, from_loop));
         self.stats.exits += 1;
+        if transient {
+            return;
+        }
         let exits = artifact.sampled_exits.get().saturating_add(1);
         artifact.sampled_exits.set(exits);
         let misses = artifact.misses.get().saturating_add(1);
@@ -2177,8 +2931,27 @@ pub(in crate::jit) fn try_call_with_viability(
     if argc > MAX_ARGUMENTS {
         return None;
     }
-    let key = Key::from_value(ctx.vm.stack.calling_convention_get_function(argc), argc)?;
-    try_ordinary_call(ctx, key, argc, pc, next, viable)
+    let callee = ctx.vm.stack.calling_convention_get_function(argc);
+    if let Some(key) = Key::from_value(callee, argc) {
+        return try_ordinary_call(ctx, key, argc, pc, next, viable);
+    }
+    if let Some(kind) = graph::Intrinsic::of(callee, argc) {
+        with_native_backend(ctx, |ctx, backend| {
+            let Some(tier) = backend.optimizing.as_mut() else {
+                return;
+            };
+            let site = (ctx.vm.frame().code_block().debug_id, pc);
+            if tier.intrinsics.len() < MAX_SITES {
+                tier.intrinsics.entry(site).or_insert_with(|| {
+                    (
+                        ctx.vm.stack.calling_convention_get_function(argc).clone(),
+                        kind,
+                    )
+                });
+            }
+        });
+    }
+    None
 }
 
 fn try_ordinary_call(
@@ -2237,4 +3010,41 @@ fn try_ordinary_call(
         }
         Outcome::Status(status) => Some(status),
     }
+}
+
+#[inline]
+pub(in crate::jit) fn observe_construct(ctx: &mut Context, argc: usize, pc: u32) {
+    if argc > MAX_ARGUMENTS {
+        return;
+    }
+    with_native_backend(ctx, |ctx, backend| {
+        let Some(tier) = backend.optimizing.as_mut() else {
+            return;
+        };
+        let frame = ctx.vm.frame();
+        let caller_code = frame.code_block().debug_id;
+        let callee_val = ctx.vm.stack.calling_convention_get_function(argc);
+        let site = (caller_code, pc);
+        if let Some(existing) = tier.construct_sites.get_mut(&site) {
+            if let ConstructFeedback::Target(current) = existing
+                && !current.matches_callee(callee_val, argc)
+            {
+                *existing = ConstructFeedback::Polymorphic;
+                if tier.boundary_calls.len() < MAX_SITES {
+                    tier.boundary_calls.insert(site);
+                }
+            }
+            return;
+        }
+        if let Some(target) = tier.classify_construct_target(
+            &frame.realm,
+            frame.active_runnable.as_ref(),
+            callee_val,
+            argc,
+        ) {
+            Tier::observe_construct_site(&mut tier.construct_sites, caller_code, pc, target);
+        } else if tier.boundary_calls.len() < MAX_SITES {
+            tier.boundary_calls.insert(site);
+        }
+    });
 }

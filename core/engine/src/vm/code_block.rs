@@ -423,6 +423,16 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) pure_constructor_hint: Cell<u8>,
 
+    /// Remaining baseline `New` executions that sample construct feedback for
+    /// the optimizing tier before skipping the observation call.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(crate) construct_observe_budget: Cell<u8>,
+
     #[cfg(feature = "trace")]
     #[unsafe_ignore_trace]
     pub(crate) traced: Cell<bool>,
@@ -481,6 +491,12 @@ impl CodeBlock {
                 not(feature = "jsvalue-enum")
             ))]
             pure_constructor_hint: Cell::new(0),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            construct_observe_budget: Cell::new(16),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }
