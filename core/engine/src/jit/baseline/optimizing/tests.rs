@@ -47,8 +47,11 @@ fn boxed_call_probes_resume_after_the_site_changes_target() {
     const WARM: &str = r#"
         function plusOne(value) { return value + 1; }
         function relay(callee, value) {
-            const result = [callee(value)];
-            return result[0];
+            try {
+                return callee(value);
+            } catch (error) {
+                throw error;
+            }
         }
         for (let i = 0; i < 48; ++i) relay(Math.abs, -i);
     "#;
@@ -1290,7 +1293,11 @@ String(hash) + ':' + out.length;
 fn a_loop_that_constructs_objects_stays_in_baseline_code() {
     const SOURCE: &str = r#"
         function make() {
-            function P(x) { this.x = x; }
+            function P(x) {
+                try {
+                    this.x = x;
+                } catch (e) {}
+            }
             function run(n) {
                 let s = 0;
                 for (let i = 0; i < n; ++i) s += new P(i).x;
@@ -1303,8 +1310,8 @@ fn a_loop_that_constructs_objects_stays_in_baseline_code() {
         for (let round = 0; round < 40; ++round) total += run(10);
         String(total);
     "#;
-    // Each `new` in optimized code rebuilds the caller's frame, which costs
-    // more than the baseline code does for the same construction.
+    // An unresolved/impure `new` in optimized code rebuilds the caller's frame,
+    // which costs more than the baseline code does for the same construction.
     let stats = differential(SOURCE, "1800");
     assert_eq!(stats.compiled, 0, "{stats:?}");
 }
@@ -3167,4 +3174,236 @@ fn fast_apply_forward_class_create_construct_and_edge_cases() {
         "7380|true:true:true|true:10:20|1:105|1:2:4|1:51|true|190|true",
     );
     assert!(stats.constructor_calls >= 100, "{stats:?}");
+}
+
+#[test]
+fn non_materializing_constructors_compile_in_loops_and_respect_invalidation() {
+    const SOURCE: &str = r#"
+        const Class = {
+            create() {
+                return function () {
+                    this.initialize.apply(this, arguments);
+                };
+            },
+        };
+
+        // Direct final-shape constructor with forward branches (like Color/Vector).
+        function Pair(a, b) {
+            if (!a) a = 1;
+            this.a = a;
+            this.b = b ? b : 2;
+        }
+
+        // ApplyForward final-shape constructor with nested construction.
+        const Vec = Class.create();
+        Vec.prototype = {
+            x: 0,
+            y: 0,
+            z: 0,
+            initialize(x, y, z) {
+                this.x = x ? x : 0;
+                this.y = y ? y : 0;
+                this.z = z ? z : 0;
+            },
+        };
+        const Box = Class.create();
+        Box.prototype = {
+            initialize(n) {
+                this.vec = new Vec(n, n + 1, n + 2);
+                this.tag = n;
+            },
+        };
+
+        function runDirect(n) {
+            let sum = 0;
+            for (let i = 0; i < n; ++i) {
+                const p = new Pair(i, i * 2);
+                sum += p.a + p.b;
+            }
+            return sum;
+        }
+
+        function runClassAndArray(n) {
+            let sum = 0;
+            for (let i = 0; i < n; ++i) {
+                const b = new Box(i);
+                const a0 = new Array();
+                const a1 = new Array(3);
+                const a2 = new Array("k");
+                sum += b.vec.x + b.vec.y + b.vec.z + a0.length + a1.length + a2.length;
+            }
+            return sum;
+        }
+
+        let directSum = 0;
+        let classSum = 0;
+        for (let r = 0; r < 24; ++r) {
+            directSum += runDirect(12);
+            classSum += runClassAndArray(12);
+        }
+
+        // Installing a setter on Pair.prototype must invalidate ChainCell.
+        let setterCalls = 0;
+        Object.defineProperty(Pair.prototype, "a", {
+            set(v) {
+                setterCalls += v;
+            },
+            configurable: true,
+        });
+        const afterSetter = runDirect(4);
+        delete Pair.prototype.a;
+
+        // Installing a non-writable property on Pair.prototype must block own write.
+        Object.defineProperty(Pair.prototype, "b", {
+            value: 99,
+            writable: false,
+            configurable: true,
+        });
+        const afterReadOnly = runDirect(4);
+        delete Pair.prototype.b;
+
+        // Overriding Vec.prototype.initialize must invalidate ApplyForward ChainCell.
+        const savedInit = Vec.prototype.initialize;
+        Vec.prototype.initialize = function (x, y, z) {
+            this.x = x + 100;
+            this.y = y;
+            this.z = z;
+        };
+        const afterMutatedInit = runClassAndArray(2);
+        Vec.prototype.initialize = savedInit;
+
+        // Overriding Function.prototype.apply must invalidate fn_proto_chain ChainCell.
+        const savedApply = Function.prototype.apply;
+        let applyIntercepts = 0;
+        Function.prototype.apply = function (thisArg, args) {
+            applyIntercepts++;
+            return savedApply.call(this, thisArg, args);
+        };
+        const afterApply = runClassAndArray(2);
+        Function.prototype.apply = savedApply;
+
+        [
+            directSum,
+            classSum,
+            setterCalls,
+            Number.isNaN(afterSetter),
+            afterReadOnly,
+            afterMutatedInit,
+            applyIntercepts,
+            afterApply,
+        ].join("|");
+    "#;
+    let stats = differential(SOURCE, "4824|6768|7|true|403|217|4|17");
+    assert!(stats.constructor_calls >= 300, "{stats:?}");
+    assert_eq!(stats.materialized_calls, 0, "{stats:?}");
+}
+
+#[test]
+fn fused_i32_array_literals_intrinsics_and_holey_writes_under_gc() {
+    const SOURCE: &str = r#"
+        function generateTree(depth, tag) {
+            if (depth === 0) {
+                return {
+                    array: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    string: "leaf-" + String(tag) + "-ok",
+                };
+            }
+            return {
+                left: generateTree(depth - 1, tag),
+                right: generateTree(depth - 1, tag),
+            };
+        }
+
+        function exerciseIntrinsics(n) {
+            const arr = [10, 20, 30];
+            const holey = new Array(4);
+            holey[2] = n;
+            arr.push(n);
+            const pow = Math.pow(2, 3);
+            const flt = arr[1.0] + (arr[1.5] === undefined ? 1 : 0);
+            const s = String(n) + ":" + String(-0) + ":" + String(null);
+            return arr.length + arr[3] + holey[2] + pow + flt + s.length;
+        }
+
+        let intrinsicSum = 0;
+        for (let i = 0; i < 32; ++i) {
+            intrinsicSum += exerciseIntrinsics(i);
+        }
+
+        let leafSum = 0;
+        let lastStr = "";
+        for (let i = 0; i < 16; ++i) {
+            const tree = generateTree(4, i);
+            let cur = tree;
+            while (cur.left) cur = cur.left;
+            leafSum += cur.array.length + cur.array[0] + cur.array[9];
+            lastStr = cur.string;
+        }
+        [intrinsicSum, leafSum, lastStr].join("|");
+    "#;
+    let stats = differential(SOURCE, "2326|304|leaf-15-ok");
+    assert!(stats.entries >= 20, "{stats:?}");
+    assert_eq!(stats.materialized_calls, 0, "{stats:?}");
+}
+
+#[test]
+fn captured_closure_writes_equality_and_multi_site_feedback_convergence() {
+    const SOURCE: &str = r#"
+        function makeCounter() {
+            let count = 0;
+            const fixed = 5;
+            return function step(delta, mode) {
+                count = count + delta;
+                const eqChecks =
+                    (NaN === NaN ? 1 : 0) +
+                    (-0 === 0 ? 2 : 0) +
+                    (null == undefined ? 4 : 0) +
+                    ("abc" === "ab" + "c" ? 8 : 0) +
+                    (mode !== "skip" ? 16 : 0);
+                return count + fixed + eqChecks;
+            };
+        }
+
+        function f1(x) { return x + 1; }
+        function f2(x) { return x + 2; }
+        function f3(x) { return x + 3; }
+        function f4(x) { return x + 4; }
+        function f5(x) { return x + 5; }
+        function f6(x) { return x + 6; }
+
+        // Six sequential cold call sites behind progressive gates, like Sphere.intersect.
+        function multiGate(k, x) {
+            let acc = x;
+            if (k >= 1) acc = f1(acc);
+            if (k >= 2) acc = f2(acc);
+            if (k >= 3) acc = f3(acc);
+            if (k >= 4) acc = f4(acc);
+            if (k >= 5) acc = f5(acc);
+            if (k >= 6) acc = f6(acc);
+            return acc;
+        }
+
+        const step = makeCounter();
+        let counterSum = 0;
+        for (let i = 0; i < 40; ++i) {
+            counterSum += step(1, i % 5 === 0 ? "skip" : "run");
+        }
+
+        // Warm multiGate with k=0 first, then progressively unlock all 6 cold sites.
+        let gateSum = 0;
+        for (let k = 0; k <= 6; ++k) {
+            for (let i = 0; i < 20; ++i) {
+                gateSum += multiGate(k, 1);
+            }
+        }
+        // After convergence, run many more calls to verify multiGate stays active.
+        for (let i = 0; i < 80; ++i) {
+            gateSum += multiGate(6, 1);
+        }
+
+        [counterSum, gateSum].join("|");
+    "#;
+    let stats = differential(SOURCE, "2092|3020");
+    assert!(stats.entries >= 100, "{stats:?}");
+    assert!(stats.direct + stats.inlined >= 200, "{stats:?}");
 }

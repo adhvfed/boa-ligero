@@ -564,6 +564,15 @@ extern "C" fn call<const CONSTRUCT: bool>(
 ) -> u64 {
     // SAFETY: generated code supplies its exclusively borrowed context.
     let context = unsafe { &mut *context };
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    if CONSTRUCT {
+        let budget = &context.vm.frame().code_block().construct_observe_budget;
+        let remaining = budget.get();
+        if remaining > 0 {
+            budget.set(remaining - 1);
+            super::optimizing::observe_construct(context, argument_count as usize, pc);
+        }
+    }
     let status = context.jit_execute_operation_with_call::<false>(
         pc,
         if CONSTRUCT { Opcode::New } else { Opcode::Call },

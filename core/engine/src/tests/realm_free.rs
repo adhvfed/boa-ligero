@@ -392,6 +392,97 @@ fn boa_frees_a_realm_that_ran_hot_code_in_the_optimizing_jit() {
     );
 }
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn boa_frees_a_realm_that_ran_hot_constructors_and_literals_in_the_optimizing_jit() {
+    const P2_SCRIPT: &str = r#"
+        var Class = {
+            create: function() {
+                return function() {
+                    this.initialize.apply(this, arguments);
+                };
+            }
+        };
+        function DirectStaged(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+        function DirectDynamic(x, flag) {
+            this.x = x;
+            if (flag) {
+                this.y = x + 1;
+            }
+        }
+        var ForwardStaged = Class.create();
+        ForwardStaged.prototype = {
+            initialize: function(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+        };
+        var ForwardDynamic = Class.create();
+        ForwardDynamic.prototype = {
+            initialize: function(x, flag) {
+                this.x = x;
+                if (flag) {
+                    this.y = x + 2;
+                }
+            }
+        };
+        function buildAll(i) {
+            var a = new DirectStaged(i, i + 1);
+            var b = new DirectDynamic(i, (i & 1) === 0);
+            var c = new ForwardStaged(i, i + 2);
+            var d = new ForwardDynamic(i, (i & 1) === 1);
+            var arr = new Array(3);
+            arr[0] = a.x;
+            arr[1] = c.y;
+            var lit = [1, 2, 3, 4];
+            var obj = { v: b.x + d.x, tag: String(i) + "!" };
+            return arr[0] + arr[1] + lit[2] + obj.v + obj.tag.length;
+        }
+        var total = 0;
+        for (var i = 0; i < 64; ++i) {
+            total += buildAll(i);
+        }
+        total;
+    "#;
+
+    REALMS.set((0, 0));
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(crate::jit::JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let slabs_before = crate::jit::live_executable_slabs();
+    let (_, modules_before) = crate::jit::released_code_totals();
+    for _ in 0..3 {
+        let realm = counted_realm(&mut context);
+        let previous = context.enter_realm(realm.clone());
+        crate::jit::configure_for_tests(&mut context, true);
+        context.enter_realm(previous);
+        let result = run_in(&mut context, &realm, P2_SCRIPT).expect("run P2 optimizing script");
+        assert!(result.as_number().is_some_and(|n| n > 0.0));
+    }
+    let stats = context.jit_stats().expect("JIT counters");
+    assert!(
+        stats.optimizing.compiled > 0 && stats.optimizing.entries > 0,
+        "expected optimizing compilations and entries: {stats:?}"
+    );
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+    let (_, modules_after) = crate::jit::released_code_totals();
+    assert!(
+        modules_after >= modules_before + 3,
+        "expected at least 3 released modules: before={modules_before}, after={modules_after}"
+    );
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn boa_frees_cross_realm_jit_callers_and_callees_independently() {

@@ -50,6 +50,11 @@ enum Operands {
 
 /// Metadata for a receiver-forwarding wrapper of the shape
 /// `function() { [return] this.<method>.apply(this, arguments); }`.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReceiverApplyForward {
     pub(crate) target_ic: usize,
@@ -69,11 +74,20 @@ pub(super) struct ApplyForward {
     entry_instructions: u8,
     /// Whether the wrapper returns the forwarded call's result (`true`) or
     /// discards it and returns `undefined` (`false`).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     returns_result: bool,
 }
 
 impl ApplyForward {
-    #[cfg(feature = "jit")]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     pub(super) const fn receiver_method(&self) -> Option<ReceiverApplyForward> {
         match self.operands {
             Operands::ReceiverMethod { target, apply } => Some(ReceiverApplyForward {
@@ -187,6 +201,12 @@ impl ApplyForward {
                             operands: [target, method, receiver],
                         }
                     };
+                    #[cfg(not(all(
+                        feature = "jit",
+                        target_pointer_width = "64",
+                        not(feature = "jsvalue-enum")
+                    )))]
+                    let _ = returns_result;
                     return Some(Self {
                         operands,
                         call_pc: pc as u32,
@@ -194,6 +214,11 @@ impl ApplyForward {
                         // The first instruction is the entry, already charged
                         // by the interpreter loop. The call is dispatched next.
                         entry_instructions: u8::try_from(index).ok()?,
+                        #[cfg(all(
+                            feature = "jit",
+                            target_pointer_width = "64",
+                            not(feature = "jsvalue-enum")
+                        ))]
                         returns_result,
                     });
                 }

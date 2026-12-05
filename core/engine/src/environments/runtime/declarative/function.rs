@@ -66,6 +66,22 @@ impl FunctionEnvironment {
             .map(std::ptr::from_ref)
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
+        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
+            return false;
+        };
+        let Some(Some(slot)) = bindings.get_mut(index as usize) else {
+            return false;
+        };
+        slot.overwrite(value);
+        true
+    }
+
     /// Gets the binding value from the environment by it's index.
     ///
     /// # Panics

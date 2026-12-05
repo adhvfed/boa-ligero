@@ -3463,6 +3463,12 @@ impl<'ctx> ByteCompiler<'ctx> {
                 not(feature = "jsvalue-enum")
             ))]
             pure_constructor_hint: Cell::new(0),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            construct_observe_budget: Cell::new(16),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         };

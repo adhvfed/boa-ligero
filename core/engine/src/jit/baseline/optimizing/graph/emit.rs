@@ -33,12 +33,19 @@ use super::{
         self as runtime, Activation, ActiveFrame, Artifact, Entry, Function, NativeTarget,
         ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
     },
-    BindingRef, Call, Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, Selected,
-    Step, array_pop, array_push, binding_env_poison_flag, captured_slot, concat_strings,
-    define_own_property, equal, float_rem, global, instance_of, length, math_pow, math_random,
-    new_array, new_empty_object, push_array, read, read_indexed, string_char_at,
-    string_char_code_at, truthy, type_of, write, write_global, write_global_declarative,
-    write_indexed, write_slot,
+    BindingRef, Call, ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta,
+    Equality, InstanceOfCache, InstanceOfSlot, Intrinsic, Operation, OrdinaryConstructSite,
+    Selected, Step, array_pop, array_push, binding_env_poison_flag, captured_slot, concat_strings,
+    construct_initialized_direct, construct_ordinary_receiver, define_own_property, equal,
+    float_rem, global, instance_of, length, math_pow, math_random, new_array, new_array_one,
+    new_empty_object, new_i32_array, push_array, read, read_indexed, string_char_at,
+    string_char_code_at, to_string_primitive, truthy, type_of, write, write_captured, write_global,
+    write_global_declarative, write_indexed, write_slot,
+};
+#[cfg(not(feature = "trace"))]
+use super::{
+    ApplyForwardConstructMeta, ApplyForwardInitConstructMeta, construct_apply_forward_receiver,
+    construct_initialized_apply_forward,
 };
 
 const MAX_IR: usize = 24_576;
@@ -56,13 +63,40 @@ pub(in super::super) struct Dependencies {
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     instanceof_caches: Vec<Box<InstanceOfCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    direct_construct_caches: Vec<Box<DirectConstructMeta>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    direct_init_construct_caches: Vec<Box<DirectInitConstructMeta>>,
+    #[cfg(not(feature = "trace"))]
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    apply_forward_metas: Vec<Box<ApplyForwardConstructMeta>>,
+    #[cfg(not(feature = "trace"))]
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    apply_forward_init_metas: Vec<Box<ApplyForwardInitConstructMeta>>,
     #[unsafe_ignore_trace]
     targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
     pure_targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
+    inlined_callers: Vec<runtime::Key>,
+    #[unsafe_ignore_trace]
     call_sites: Vec<(u64, u32, runtime::Key)>,
+    #[unsafe_ignore_trace]
     intrinsic_sites: Vec<(u64, u32)>,
+    #[unsafe_ignore_trace]
+    construct_sites: Vec<(u64, u32)>,
 }
 
 impl Dependencies {
@@ -78,6 +112,10 @@ impl Dependencies {
         self.targets
             .iter()
             .any(|existing| Rc::ptr_eq(existing, target))
+    }
+
+    pub(in super::super) fn inlined_caller(&self, key: runtime::Key) -> bool {
+        self.inlined_callers.contains(&key)
     }
 
     pub(in super::super) fn has_dynamic_target(&self) -> bool {
@@ -96,6 +134,10 @@ impl Dependencies {
 
     pub(in super::super) fn has_intrinsic(&self, code: u64, pc: u32) -> bool {
         self.intrinsic_sites.contains(&(code, pc))
+    }
+
+    pub(in super::super) fn has_construct_site(&self, code: u64, pc: u32) -> bool {
+        self.construct_sites.contains(&(code, pc))
     }
 }
 
@@ -189,6 +231,8 @@ pub(in super::super) fn compile(
             depth,
             returns,
             callers: &[],
+            construct_miss: None,
+            staged_init: None,
         },
     );
     let dependencies = emitter.dependencies;
@@ -243,6 +287,7 @@ pub(in super::super) fn compile(
         frame_stack: selected.frame_stack,
         recursive: selected.recursive,
         materializes: selected.materializes,
+        pure_constructor: selected.pure_constructor,
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
@@ -259,6 +304,8 @@ struct Signatures {
     capture: SigRef,
     clone: SigRef,
     release_call_roots: SigRef,
+    compact_roots: SigRef,
+    rollback_construct: SigRef,
     read: SigRef,
     length: SigRef,
     write: SigRef,
@@ -300,6 +347,8 @@ impl Signatures {
             capture: signature(&[WORD, WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
             release_call_roots: signature(&[WORD; 3], Some(WORD)),
+            compact_roots: signature(&[WORD; 5], None),
+            rollback_construct: signature(&[WORD; 3], None),
             read: signature(&[WORD; 4], Some(WORD)),
             length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 6], Some(types::I8)),
@@ -423,6 +472,8 @@ struct Frame<'a> {
     poison_flag: Option<Value>,
     depth: Value,
     returns: Block,
+    construct_miss: Option<Block>,
+    staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [Slot])>,
     blocks: FxHashMap<u32, Block>,
     misses: FxHashMap<u32, Block>,
     methods: FxHashMap<u32, MethodDispatch<'a>>,
@@ -438,6 +489,8 @@ struct FrameEntry<'a> {
     depth: Value,
     returns: Block,
     callers: &'a [&'a Snapshot],
+    construct_miss: Option<Block>,
+    staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [Slot])>,
 }
 
 impl Frame<'_> {
@@ -602,6 +655,8 @@ impl Emitter<'_, '_> {
             depth,
             returns,
             callers,
+            construct_miss,
+            staged_init,
         } = entry;
         self.dependencies.functions.push(Gc::clone(function));
         let code = function.code();
@@ -630,23 +685,31 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|op| (op.pc, self.builder.create_block()))
             .collect();
-        let misses: FxHashMap<_, _> = function
-            .plan
-            .operations
-            .iter()
-            .map(|op| {
-                let miss = self.builder.create_block();
-                self.builder.set_cold_block(miss);
-                (op.pc, miss)
-            })
-            .collect();
-        let loop_sites: FxHashMap<_, _> = function
-            .plan
-            .loops
-            .iter()
-            .filter(|site| site.all_pcs_in(&blocks))
-            .map(|site| (site.header, site))
-            .collect();
+        let misses: FxHashMap<_, _> = if construct_miss.is_none() {
+            function
+                .plan
+                .operations
+                .iter()
+                .map(|op| {
+                    let miss = self.builder.create_block();
+                    self.builder.set_cold_block(miss);
+                    (op.pc, miss)
+                })
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
+        let loop_sites: FxHashMap<_, _> = if construct_miss.is_none() {
+            function
+                .plan
+                .loops
+                .iter()
+                .filter(|site| site.all_pcs_in(&blocks))
+                .map(|site| (site.header, site))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
         let spill = self.stack(
             (code.register_count as usize + function.plan.stack + 1) * size_of::<NativeValue>(),
         );
@@ -683,6 +746,8 @@ impl Emitter<'_, '_> {
             poison_flag,
             depth,
             returns,
+            construct_miss,
+            staged_init,
             blocks,
             misses,
             methods,
@@ -699,13 +764,16 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(frame.blocks[&0], &[]);
         for operation in &function.plan.operations {
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
-            let check_preemption = (callers.is_empty() && operation.pc == 0)
-                || backward_targets.contains(&operation.pc);
+            let check_preemption =
+                (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
+                    || backward_targets.contains(&operation.pc);
             let loop_site = loop_sites.get(&operation.pc).copied();
             self.operation(&frame, operation, callers, check_preemption, loop_site);
         }
-        for operation in &function.plan.operations {
-            self.emit_miss(&frame, operation, callers);
+        if construct_miss.is_none() {
+            for operation in &function.plan.operations {
+                self.emit_miss(&frame, operation, callers);
+            }
         }
     }
 
@@ -841,7 +909,9 @@ impl Emitter<'_, '_> {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
-        let miss = frame.misses[&op.pc];
+        // Inside an inlined pure constructor, any guard miss rewinds directly
+        // to the enclosing `Step::Construct` miss block.
+        let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
         if check_preemption {
             self.emit_preemption_check(miss);
         }
@@ -854,7 +924,7 @@ impl Emitter<'_, '_> {
         match op.step {
             S::This(dst) => {
                 let this = frame.inputs[0];
-                if !frame.function.code().strict() {
+                if frame.staged_init.is_none() && !frame.function.code().strict() {
                     let kind = self.kind(this.bits);
                     let invalid = self.builder.ins().icmp_imm(
                         IntCC::NotEqual,
@@ -902,9 +972,14 @@ impl Emitter<'_, '_> {
                 reg(dst).set(self.builder, value);
             }
             S::Store(target, src, index) => {
-                let target = reg(target).get(self.builder);
-                let src = reg(src).get(self.builder);
-                self.store(frame.function, index, target, src, miss);
+                if let Some((pc_to_slot, slots)) = frame.staged_init {
+                    let src = reg(src).get(self.builder);
+                    slots[pc_to_slot[&op.pc]].set(self.builder, src);
+                } else {
+                    let target = reg(target).get(self.builder);
+                    let src = reg(src).get(self.builder);
+                    self.store(frame.function, index, target, src, miss);
+                }
             }
             S::EmptyObject(dst) => {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
@@ -947,6 +1022,23 @@ impl Emitter<'_, '_> {
                 let value = self.root_value(owner);
                 reg(dst).set(self.builder, value);
             }
+            S::NewI32Array(dst, array_index, (tmp, last_val)) => {
+                let slice = &frame.function.plan.i32_arrays[array_index];
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let values_ptr = self.word(slice.as_ptr() as usize);
+                let len = self.word(slice.len());
+                let owner = self.helper(
+                    self.signatures.read,
+                    new_i32_array as *const () as usize,
+                    &[self.activation, function, values_ptr, len],
+                );
+                self.require_nonzero(owner, miss);
+                let value = self.root_value(owner);
+                reg(dst).set(self.builder, value);
+                let last_bits = JsValue::new(last_val).jit_bits();
+                let last = self.immediate(last_bits);
+                reg(tmp).set(self.builder, last);
+            }
             S::PushArray(src, array) => {
                 let array = reg(array).get(self.builder);
                 let src = reg(src).get(self.builder);
@@ -960,7 +1052,7 @@ impl Emitter<'_, '_> {
             S::LoadIndexed(dst, object, index) => {
                 let object = reg(object).get(self.builder);
                 let index = reg(index).get(self.builder);
-                let index = self.integer(index, miss);
+                let index = self.exact_index(index, miss);
                 let slot = self.stack(size_of::<NativeValue>());
                 let out = self.builder.ins().stack_addr(WORD, slot, 0);
                 let ok = self.helper(
@@ -975,7 +1067,7 @@ impl Emitter<'_, '_> {
             S::StoreIndexed(object, index, src) => {
                 let object = reg(object).get(self.builder);
                 let index = reg(index).get(self.builder);
-                let index = self.integer(index, miss);
+                let index = self.exact_index(index, miss);
                 let src = reg(src).get(self.builder);
                 let wrote = self.helper(
                     self.signatures.write_indexed,
@@ -1028,15 +1120,58 @@ impl Emitter<'_, '_> {
             }
             S::StoreCapturedGlobal(src, binding) => {
                 let value = reg(src).get(self.builder);
-                let (binding_index, cache) = match binding {
-                    BindingRef::Global { ic_index } => (0, Some(ic_index as usize)),
-                    BindingRef::Declarative { binding_index } => (binding_index as usize, None),
-                };
-                self.store_global(frame.function, None, binding_index, cache, value, miss);
+                match binding {
+                    BindingRef::Global { ic_index } => {
+                        self.store_global(
+                            frame.function,
+                            None,
+                            0,
+                            Some(ic_index as usize),
+                            value,
+                            miss,
+                        );
+                    }
+                    BindingRef::Declarative { binding_index } => {
+                        self.store_global(
+                            frame.function,
+                            None,
+                            binding_index as usize,
+                            None,
+                            value,
+                            miss,
+                        );
+                    }
+                    BindingRef::Captured { binding_index } => {
+                        self.store_captured(
+                            frame.function,
+                            frame.inputs[1],
+                            binding_index as usize,
+                            value,
+                            miss,
+                        );
+                    }
+                }
             }
             S::Captured(dst, binding) => {
                 let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
                 reg(dst).set(self.builder, value);
+            }
+            S::StoreCaptured(src, binding) => {
+                let value = reg(src).get(self.builder);
+                self.store_captured(frame.function, frame.inputs[1], binding, value, miss);
+            }
+            S::CaptureCapturedLocator(dst, binding) => {
+                if let Some(dst) = dst {
+                    let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
+                    reg(dst).set(self.builder, value);
+                } else {
+                    self.guard_binding_env(
+                        frame
+                            .poison_flag
+                            .expect("captured locator requires poison flag"),
+                        miss,
+                    );
+                }
             }
             S::Literal(dst, index) => {
                 let literal = &frame.function.literals[&index];
@@ -1120,8 +1255,7 @@ impl Emitter<'_, '_> {
                 if target < op.pc
                     && let Some((objects, owned)) = frame.root_bases
                 {
-                    self.release_loop_roots::<true>(frame, target, op.depth, objects);
-                    self.release_loop_roots::<false>(frame, target, op.depth, owned);
+                    self.release_loop_roots(frame, target, op.depth, objects, owned);
                 }
                 next = Some(frame.blocks[&target]);
             }
@@ -1129,7 +1263,7 @@ impl Emitter<'_, '_> {
                 if self.call(frame, op, argc, callers, miss) {
                     let undefined = self.immediate(JsValue::undefined().jit_bits());
                     frame.accumulator.set(self.builder, undefined);
-                } else if frame.function.plan.materializes && callers.is_empty() {
+                } else if frame.selected.boundary_calls.contains(&op.pc) && callers.is_empty() {
                     self.runtime_call(
                         frame,
                         op,
@@ -1142,14 +1276,20 @@ impl Emitter<'_, '_> {
                 }
             }
             S::Construct(argc) => {
-                debug_assert!(callers.is_empty());
-                self.runtime_call(
-                    frame,
-                    op,
-                    argc,
-                    runtime::call_boundary::<true> as *const () as usize,
-                    miss,
-                );
+                if self.construct(frame, op, argc, miss) {
+                    let undefined = self.immediate(JsValue::undefined().jit_bits());
+                    frame.accumulator.set(self.builder, undefined);
+                } else if frame.selected.boundary_calls.contains(&op.pc) && callers.is_empty() {
+                    self.runtime_call(
+                        frame,
+                        op,
+                        argc,
+                        runtime::call_boundary::<true> as *const () as usize,
+                        miss,
+                    );
+                } else {
+                    next = Some(miss);
+                }
             }
             S::Return => {
                 let value = frame.accumulator.get(self.builder);
@@ -1362,6 +1502,8 @@ impl Emitter<'_, '_> {
             depth: frame.depth,
             returns: returned,
             callers,
+            construct_miss: None,
+            staged_init: None,
         };
         let arms = targets
             .iter()
@@ -1398,13 +1540,20 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(other);
             }
         }
+        let fallback =
+            (site.boundary && frame.selected.materializes && callers.is_empty()).then(|| {
+                let block = self.builder.create_block();
+                self.builder.set_cold_block(block);
+                block
+            });
+        let dispatch_miss = fallback.unwrap_or(miss);
         let kind = self.kind(function.bits);
         let not_object = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
             kind,
             JsValue::JIT_FIRST_POINTER_TAG as i64,
         );
-        self.check(not_object, miss);
+        self.check(not_object, dispatch_miss);
         let object = self
             .builder
             .ins()
@@ -1420,7 +1569,7 @@ impl Emitter<'_, '_> {
             borrow,
             GcRefCell::<ErasedObject>::UNBORROWED as i64,
         );
-        self.check(borrowed, miss);
+        self.check(borrowed, dispatch_miss);
         let vtable = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -1436,7 +1585,7 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .icmp_imm(IntCC::NotEqual, vtable, first_vtable as i64);
-            self.check(wrong_vtable, miss);
+            self.check(wrong_vtable, dispatch_miss);
         } else {
             let [fn_vtable, ctor_vtable] = OrdinaryFunction::jit_vtables();
             let is_fn =
@@ -1448,7 +1597,7 @@ impl Emitter<'_, '_> {
                     .ins()
                     .icmp_imm(IntCC::Equal, vtable, ctor_vtable as usize as i64);
             let is_ordinary = self.builder.ins().bor(is_fn, is_ctor);
-            self.require_nonzero(is_ordinary, miss);
+            self.require_nonzero(is_ordinary, dispatch_miss);
         }
         let realm = self.builder.ins().load(
             WORD,
@@ -1466,7 +1615,7 @@ impl Emitter<'_, '_> {
             self.builder
                 .ins()
                 .icmp_imm(IntCC::NotEqual, realm, expected_realm as i64);
-        self.check(wrong_realm, miss);
+        self.check(wrong_realm, dispatch_miss);
         let code = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -1491,7 +1640,7 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(other);
             }
         }
-        self.builder.ins().jump(miss, &[]);
+        self.builder.ins().jump(dispatch_miss, &[]);
         for (arm, target) in arms.into_iter().zip(targets) {
             self.builder.switch_to_block(arm);
             if targets.len() > 1 {
@@ -1499,9 +1648,475 @@ impl Emitter<'_, '_> {
             }
             self.one_call(target, entry, &saved, miss);
         }
+        if let Some(fallback) = fallback {
+            self.builder.switch_to_block(fallback);
+            self.runtime_call(
+                frame,
+                op,
+                argc,
+                runtime::call_boundary::<false> as *const () as usize,
+                miss,
+            );
+            let result = frame.operands[first].get(self.builder);
+            self.builder
+                .ins()
+                .jump(returned, &[result.bits.into(), result.owner.into()]);
+        }
         self.builder.switch_to_block(returned);
         let result = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, result);
+        true
+    }
+
+    fn construct(&mut self, frame: &Frame<'_>, op: &Operation, argc: usize, miss: Block) -> bool {
+        let Some(site) = frame.selected.constructs.get(&op.pc) else {
+            return false;
+        };
+        let caller_code = frame.function.code().debug_id;
+        self.dependencies.construct_sites.push((caller_code, op.pc));
+        let first = op.depth - argc - 2;
+        let callee = frame.operands[first + 1].get(self.builder);
+        let (kind, target, returns_result) = match site {
+            ConstructSite::Array { callee_bits } => {
+                let wrong_callee =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, callee.bits, *callee_bits as i64);
+                self.check(wrong_callee, miss);
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let owner = if argc == 0 {
+                    self.helper(
+                        self.signatures.clone,
+                        new_array as *const () as usize,
+                        &[self.activation, function],
+                    )
+                } else {
+                    debug_assert_eq!(argc, 1);
+                    let first_arg = frame.operands[first + 2].get(self.builder);
+                    self.helper(
+                        self.signatures.read,
+                        new_array_one as *const () as usize,
+                        &[self.activation, function, first_arg.bits, first_arg.owner],
+                    )
+                };
+                self.require_nonzero(owner, miss);
+                self.event(12);
+                let value = self.root_value(owner);
+                frame.operands[first].set(self.builder, value);
+                return true;
+            }
+            ConstructSite::Ordinary(site) => {
+                let OrdinaryConstructSite {
+                    kind,
+                    target,
+                    returns_result,
+                } = &**site;
+                (kind, target, *returns_result)
+            }
+        };
+        let ctor_fn = target.function();
+
+        // Guard callee identity/metadata before any allocation or side effect.
+        match kind {
+            ConstructKind::Direct => {
+                let matched = self.builder.create_block();
+                if let Some(primary_bits) = ctor_fn.primary_callee_bits {
+                    let other = self.builder.create_block();
+                    self.builder.set_cold_block(other);
+                    let is_primary =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, callee.bits, primary_bits as i64);
+                    self.builder
+                        .ins()
+                        .brif(is_primary, matched, &[], other, &[]);
+                    self.builder.switch_to_block(other);
+                }
+                let kind = self.kind(callee.bits);
+                let not_object = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                self.check(not_object, miss);
+                let object = self
+                    .builder
+                    .ins()
+                    .band_imm(callee.bits, JsValue::JIT_POINTER_MASK as i64);
+                let borrow = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    object,
+                    JsObject::JIT_BORROW_OFFSET as i32,
+                );
+                let borrowed = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    borrow,
+                    GcRefCell::<ErasedObject>::UNBORROWED as i64,
+                );
+                self.check(borrowed, miss);
+                let vtable = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    object,
+                    JsObject::JIT_VTABLE_OFFSET as i32,
+                );
+                let wrong_vtable =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, vtable, ctor_fn.vtable as i64);
+                self.check(wrong_vtable, miss);
+                let realm = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    object,
+                    JsObject::JIT_ORDINARY_REALM_OFFSET as i32,
+                );
+                let wrong_realm =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, realm, ctor_fn.realm_raw as i64);
+                self.check(wrong_realm, miss);
+                let code = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    object,
+                    JsObject::JIT_ORDINARY_CODE_OFFSET as i32,
+                );
+                let matches_code =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, code, ctor_fn.code_raw as i64);
+                if ctor_fn.lazy_code_raw != 0 {
+                    let check_lazy = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(matches_code, matched, &[], check_lazy, &[]);
+                    self.builder.switch_to_block(check_lazy);
+                    let matches_lazy = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        code,
+                        ctor_fn.lazy_code_raw as i64,
+                    );
+                    self.builder
+                        .ins()
+                        .brif(matches_lazy, matched, &[], miss, &[]);
+                } else {
+                    self.builder
+                        .ins()
+                        .brif(matches_code, matched, &[], miss, &[]);
+                }
+                self.builder.switch_to_block(matched);
+            }
+            #[cfg(not(feature = "trace"))]
+            ConstructKind::ApplyForward { wrapper, .. } => {
+                let wrapper_bits = JsValue::from(wrapper.clone()).jit_bits();
+                let wrong_wrapper =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, callee.bits, wrapper_bits as i64);
+                self.check(wrong_wrapper, miss);
+            }
+        }
+
+        let depth = self.builder.ins().iadd_imm(frame.depth, 1);
+        let max_depth = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, max_depth) as i32,
+        );
+        let overflow = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+        self.check(overflow, miss);
+
+        // Single-call final-shape construction for pure property initializers:
+        // evaluate the staged property values inline in SSA registers first,
+        // then allocate the object directly in its final shape with exact-size
+        // storage in a single helper call.
+        if let Call::Inline(ctor_fn, ctor_selected) = target
+            && let Some(init) = ctor_fn
+                .plan
+                .final_shape_init
+                .as_ref()
+                .filter(|init| !returns_result || init.returns_non_object)
+        {
+            let undefined = self.immediate(JsValue::undefined().jit_bits());
+            let staged_slots: Vec<Slot> = (0..init.keys.len())
+                .map(|_| Slot::new(self.builder, undefined))
+                .collect();
+            let mut inputs = Vec::with_capacity(argc + 2);
+            inputs.push(undefined);
+            inputs.push(callee);
+            for index in 0..argc {
+                inputs.push(frame.operands[first + 2 + index].get(self.builder));
+            }
+            let ctor_returned = self.builder.create_block();
+            self.builder.append_block_param(ctor_returned, WORD);
+            self.builder.append_block_param(ctor_returned, WORD);
+            self.dependencies.inlined_callers.push(ctor_fn.key);
+            self.event(0);
+            self.function(
+                ctor_fn,
+                ctor_selected,
+                FrameEntry {
+                    input_ptr: None,
+                    inputs: &inputs,
+                    depth,
+                    returns: ctor_returned,
+                    callers: &[],
+                    construct_miss: Some(miss),
+                    staged_init: Some((&init.pc_to_slot, &staged_slots)),
+                },
+            );
+            self.builder.switch_to_block(ctor_returned);
+            let values_ptr = self.values(staged_slots.len());
+            for (index, slot) in staged_slots.iter().enumerate() {
+                let value = slot.get(self.builder);
+                value.store(self.builder, values_ptr, index);
+            }
+            let this_owner = match kind {
+                ConstructKind::Direct => {
+                    let meta = Box::new(DirectInitConstructMeta::new(
+                        init.keys.clone().into_boxed_slice(),
+                    ));
+                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                    self.dependencies.direct_init_construct_caches.push(meta);
+                    self.helper(
+                        self.signatures.read,
+                        construct_initialized_direct as *const () as usize,
+                        &[self.activation, meta_ptr, callee.owner, values_ptr],
+                    )
+                }
+                #[cfg(not(feature = "trace"))]
+                ConstructKind::ApplyForward {
+                    wrapper,
+                    wrapper_code,
+                    forward,
+                } => {
+                    let meta = Box::new(ApplyForwardInitConstructMeta::new(
+                        wrapper.clone(),
+                        wrapper_code.clone(),
+                        *forward,
+                        ctor_fn.key,
+                        ctor_fn.primary_callee_bits,
+                        init.keys.clone().into_boxed_slice(),
+                    ));
+                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                    self.dependencies.apply_forward_init_metas.push(meta);
+                    self.helper(
+                        self.signatures.release_call_roots,
+                        construct_initialized_apply_forward as *const () as usize,
+                        &[self.activation, meta_ptr, values_ptr],
+                    )
+                }
+            };
+            self.require_nonzero(this_owner, miss);
+            self.event(12);
+            #[cfg(test)]
+            {
+                let marker = self.builder.ins().iconst(types::I8, 0);
+                self.invoke(
+                    self.signatures.event,
+                    runtime::collect_at_call as *const () as usize,
+                    &[self.activation, marker],
+                );
+            }
+            let constructed = self.root_value(this_owner);
+            frame.operands[first].set(self.builder, constructed);
+            return true;
+        }
+
+        // For out-of-line native constructors, verify target availability and
+        // machine stack headroom before allocating the receiver object.
+        let native_dispatch = match target {
+            Call::Native(ctor_fn, ctor_target, _) => {
+                self.dependencies.functions.push(Gc::clone(ctor_fn));
+                self.dependencies.targets.push(Rc::clone(ctor_target));
+                self.dependencies.pure_targets.push(Rc::clone(ctor_target));
+                let entry_slot = self.word(ctor_target.pure_entry_ptr() as usize);
+                let callee_entry =
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), entry_slot, 0);
+                self.require_nonzero(callee_entry, miss);
+                let input_ptr = self.values(argc + 2);
+                let limit = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    self.activation,
+                    offset_of!(Activation, stack_floor) as i32,
+                );
+                let stack_overflow =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
+                self.check(stack_overflow, miss);
+                Some((callee_entry, input_ptr))
+            }
+            Call::Inline(..) => None,
+            Call::SelfRecursive(_) => unreachable!("pure constructors cannot self-recurse"),
+        };
+
+        let object_base = self.root_count::<true>();
+        let owned_base = self.root_count::<false>();
+        let (this_pair, target_pair) = match kind {
+            ConstructKind::Direct => {
+                let meta = Box::new(DirectConstructMeta::default());
+                let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                self.dependencies.direct_construct_caches.push(meta);
+                let this_owner = self.helper(
+                    self.signatures.release_call_roots,
+                    construct_ordinary_receiver as *const () as usize,
+                    &[self.activation, meta_ptr, callee.owner],
+                );
+                self.require_nonzero(this_owner, miss);
+                (self.root_value(this_owner), callee)
+            }
+            #[cfg(not(feature = "trace"))]
+            ConstructKind::ApplyForward {
+                wrapper,
+                wrapper_code,
+                forward,
+            } => {
+                let meta = Box::new(ApplyForwardConstructMeta::new(
+                    wrapper.clone(),
+                    wrapper_code.clone(),
+                    *forward,
+                    ctor_fn.key,
+                    ctor_fn.primary_callee_bits,
+                ));
+                let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                self.dependencies.apply_forward_metas.push(meta);
+                let target_slot = self.stack(size_of::<usize>());
+                let target_slot_addr = self.builder.ins().stack_addr(WORD, target_slot, 0);
+                let this_owner = self.helper(
+                    self.signatures.release_call_roots,
+                    construct_apply_forward_receiver as *const () as usize,
+                    &[self.activation, meta_ptr, target_slot_addr],
+                );
+                self.require_nonzero(this_owner, miss);
+                let this_pair = self.root_value(this_owner);
+                let target_owner =
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), target_slot_addr, 0);
+                (this_pair, self.root_value(target_owner))
+            }
+        };
+
+        self.event(12);
+        #[cfg(test)]
+        {
+            let marker = self.builder.ins().iconst(types::I8, 0);
+            self.invoke(
+                self.signatures.event,
+                runtime::collect_at_call as *const () as usize,
+                &[self.activation, marker],
+            );
+        }
+
+        let mut inputs = Vec::with_capacity(argc + 2);
+        inputs.push(this_pair);
+        inputs.push(target_pair);
+        for index in 0..argc {
+            inputs.push(frame.operands[first + 2 + index].get(self.builder));
+        }
+
+        let ctor_returned = self.builder.create_block();
+        self.builder.append_block_param(ctor_returned, WORD);
+        self.builder.append_block_param(ctor_returned, WORD);
+        match (target, native_dispatch) {
+            (Call::Inline(ctor_fn, ctor_selected), None) => {
+                self.dependencies.inlined_callers.push(ctor_fn.key);
+                self.event(0);
+                self.function(
+                    ctor_fn,
+                    ctor_selected,
+                    FrameEntry {
+                        input_ptr: None,
+                        inputs: &inputs,
+                        depth,
+                        returns: ctor_returned,
+                        callers: &[],
+                        construct_miss: Some(miss),
+                        staged_init: None,
+                    },
+                );
+            }
+            (Call::Native(..), Some((callee_entry, input_ptr))) => {
+                for (index, value) in inputs.iter().copied().enumerate() {
+                    value.store(self.builder, input_ptr, index);
+                }
+                let undefined = self.word(JsValue::undefined().jit_bits() as usize);
+                let first_arg = inputs.get(2).map_or(undefined, |value| value.bits);
+                let second_arg = inputs.get(3).map_or(undefined, |value| value.bits);
+                let result = self.values(1);
+                self.event(1);
+                let call = self.builder.ins().call_indirect(
+                    self.signatures.call,
+                    callee_entry,
+                    &[
+                        self.activation,
+                        input_ptr,
+                        inputs[0].bits,
+                        first_arg,
+                        second_arg,
+                        result,
+                        depth,
+                    ],
+                );
+                let status = self.builder.inst_results(call)[0];
+                let failed = self.builder.create_block();
+                self.builder.set_cold_block(failed);
+                let complete = self.builder.create_block();
+                self.builder.ins().brif(status, complete, &[], failed, &[]);
+                self.builder.switch_to_block(failed);
+                self.invoke(
+                    self.signatures.rollback_construct,
+                    runtime::rollback_pure_construct_exit as *const () as usize,
+                    &[self.activation, object_base, owned_base],
+                );
+                self.builder.ins().jump(miss, &[]);
+                self.builder.switch_to_block(complete);
+                let value = Pair::load(self.builder, result, 0);
+                self.builder
+                    .ins()
+                    .jump(ctor_returned, &[value.bits.into(), value.owner.into()]);
+            }
+            _ => unreachable!("mismatched construct dispatch"),
+        }
+
+        self.builder.switch_to_block(ctor_returned);
+        let returned = Pair::block_params(self.builder, ctor_returned);
+        let constructed = if returns_result {
+            let kind = self.kind(returned.bits);
+            let is_object = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                kind,
+                JsValue::JIT_FIRST_POINTER_TAG as i64,
+            );
+            Pair {
+                bits: self
+                    .builder
+                    .ins()
+                    .select(is_object, returned.bits, this_pair.bits),
+                owner: self
+                    .builder
+                    .ins()
+                    .select(is_object, returned.owner, this_pair.owner),
+            }
+        } else {
+            this_pair
+        };
+        let constructed = if native_dispatch.is_some() {
+            self.release_call_roots(constructed, object_base, owned_base)
+        } else {
+            constructed
+        };
+        frame.operands[first].set(self.builder, constructed);
         true
     }
 
@@ -1633,6 +2248,16 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(owner, miss);
                 self.root_value(owner)
             }
+            Intrinsic::String => {
+                let arg = frame.operands[first + 2].get(self.builder);
+                let owner = self.helper(
+                    self.signatures.type_of,
+                    to_string_primitive as *const () as usize,
+                    &[self.activation, arg.bits, arg.owner],
+                );
+                self.require_nonzero(owner, miss);
+                self.root_value(owner)
+            }
             Intrinsic::Sqrt
             | Intrinsic::Floor
             | Intrinsic::Ceil
@@ -1711,6 +2336,7 @@ impl Emitter<'_, '_> {
         }
         match target {
             Call::Inline(function, selected) => {
+                self.dependencies.inlined_callers.push(function.key);
                 self.event(0);
                 let mut callers = callers.to_vec();
                 callers.push(saved);
@@ -1915,7 +2541,7 @@ impl Emitter<'_, '_> {
         let objects_low = self.builder.ins().icmp_imm(
             IntCC::UnsignedLessThan,
             object_count,
-            (runtime::MAX_ROOTS * 3 / 4) as i64,
+            (runtime::MAX_ROOTS / 4) as i64,
         );
         let after_objects = self.builder.create_block();
         self.builder.append_block_param(after_objects, WORD);
@@ -1967,7 +2593,7 @@ impl Emitter<'_, '_> {
         let owned_low = self.builder.ins().icmp_imm(
             IntCC::UnsignedLessThan,
             owned_count,
-            (runtime::MAX_ROOTS * 3 / 4) as i64,
+            (runtime::MAX_ROOTS / 4) as i64,
         );
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
@@ -2665,6 +3291,24 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
+    fn store_captured(
+        &mut self,
+        function: &Gc<Function>,
+        callee: Pair,
+        binding: usize,
+        src: Pair,
+        miss: Block,
+    ) {
+        let function = self.word(std::ptr::from_ref(&**function) as usize);
+        let binding = self.word(binding);
+        let wrote = self.helper(
+            self.signatures.runtime_call,
+            write_captured as *const () as usize,
+            &[function, callee.owner, binding, src.bits, src.owner],
+        );
+        self.require_nonzero(wrote, miss);
+    }
+
     fn load_global_slow(
         &mut self,
         function: &Gc<Function>,
@@ -2760,54 +3404,70 @@ impl Emitter<'_, '_> {
         );
     }
 
-    fn release_loop_roots<const OBJECTS: bool>(
+    fn release_loop_roots(
         &mut self,
         frame: &Frame<'_>,
         target: u32,
         depth: usize,
-        base: Value,
+        object_base: Value,
+        owned_base: Value,
     ) {
-        let count = self.root_count::<OBJECTS>();
-        let enough = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            count,
-            (runtime::MAX_ROOTS * 3 / 4) as i64,
-        );
-        let done = self.builder.create_block();
-        self.check(enough, done);
-
-        // Callers and the frame's inputs own only slots below the watermark.
-        // Discard the suffix only when no live owner at the header refers to it.
-        let first = self.root_slot::<OBJECTS>(base);
-        let end = self.root_slot::<OBJECTS>(count);
-        let bytes = self.builder.ins().isub(end, first);
-        let live = frame.function.plan.live_registers(target);
-        let registers = frame
-            .registers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| (live & (1_u64 << index) != 0).then_some(slot));
-        let operands = frame.operands[..depth].iter();
-        for slot in registers
-            .chain(operands)
-            .chain(std::iter::once(&frame.accumulator))
-        {
-            let owner = self.builder.use_var(slot.1);
-            let offset = self.builder.ins().isub(owner, first);
-            let live_root = self
-                .builder
+        let threshold = (runtime::MAX_ROOTS / 2) as i64;
+        let obj_count = self.root_count::<true>();
+        let owned_count = self.root_count::<false>();
+        let obj_full =
+            self.builder
                 .ins()
-                .icmp(IntCC::UnsignedLessThan, offset, bytes);
-            self.check(live_root, done);
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, threshold);
+        let owned_full =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, threshold);
+        let needs_compact = self.builder.ins().bor(obj_full, owned_full);
+        let done = self.builder.create_block();
+        let compact = self.builder.create_block();
+        self.builder.set_cold_block(compact);
+        self.builder
+            .ins()
+            .brif(needs_compact, compact, &[], done, &[]);
+
+        // Callers and the frame's inputs own only slots below the bases. Compact
+        // any live owners in `[base..count)` down to `[base..base + k)` and
+        // update their owner variables in place.
+        self.builder.switch_to_block(compact);
+        let live = frame.function.plan.live_registers(target);
+        let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
+        for (index, slot) in frame.registers.iter().enumerate() {
+            if live & (1_u64 << index) != 0 {
+                slots.push(*slot);
+            }
         }
-        if OBJECTS {
-            self.set_object_count(base);
-        } else {
-            self.invoke(
-                self.signatures.boundary,
-                runtime::release_owned_roots as *const () as usize,
-                &[self.activation, base],
+        slots.extend_from_slice(&frame.operands[..depth]);
+        slots.push(frame.accumulator);
+        let buf = self.builder.ins().stack_addr(WORD, frame.spill, 0);
+        for (index, slot) in slots.iter().enumerate() {
+            let owner = self.builder.use_var(slot.1);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                owner,
+                buf,
+                (index * size_of::<*const JsValue>()) as i32,
             );
+        }
+        let len = self.word(slots.len());
+        self.invoke(
+            self.signatures.compact_roots,
+            runtime::compact_loop_roots as *const () as usize,
+            &[self.activation, object_base, owned_base, buf, len],
+        );
+        for (index, slot) in slots.iter().enumerate() {
+            let updated = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                buf,
+                (index * size_of::<*const JsValue>()) as i32,
+            );
+            self.builder.def_var(slot.1, updated);
         }
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(done);
@@ -2851,6 +3511,48 @@ impl Emitter<'_, '_> {
                 .icmp_imm(IntCC::NotEqual, kind, JsValue::JIT_INT32_TAG as i64);
         self.check(failed, miss);
         self.builder.ins().ireduce(types::I32, value.bits)
+    }
+
+    fn exact_index(&mut self, value: Pair, miss: Block) -> Value {
+        let kind = self.kind(value.bits);
+        let integer = self.builder.ins().ireduce(types::I32, value.bits);
+        let is_integer =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
+        let double = self.builder.create_block();
+        self.builder.set_cold_block(double);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I32);
+        self.builder
+            .ins()
+            .brif(is_integer, joined, &[integer.into()], double, &[]);
+
+        self.builder.switch_to_block(double);
+        let non_number = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        self.check(non_number, miss);
+        let number = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), value.bits);
+        let converted = self.builder.ins().fcvt_to_sint_sat(types::I32, number);
+        let negative = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThan, converted, 0);
+        self.check(negative, miss);
+        let back = self.builder.ins().fcvt_from_sint(types::F64, converted);
+        let exact = self.builder.ins().fcmp(FloatCC::Equal, back, number);
+        self.builder
+            .ins()
+            .brif(exact, joined, &[converted.into()], miss, &[]);
+
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
     }
 
     fn numeric_int32(&mut self, value: Pair, miss: Block) -> Value {
@@ -3044,6 +3746,13 @@ impl Emitter<'_, '_> {
             fast = self.builder.ins().bor(fast, nullish);
         }
         let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        let non_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let identical_non_float = self.builder.ins().band(same_word, non_float);
+        fast = self.builder.ins().bor(fast, identical_non_float);
         let result = self.builder.ins().bor(same_word, both_nullish);
         self.guarded_equality(left, right, mode, miss, fast, result)
     }
@@ -3069,6 +3778,13 @@ impl Emitter<'_, '_> {
         let both_int = self.builder.ins().band(left_int, right_int);
         let fast = self.builder.ins().bor(word, both_int);
         let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        let non_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let identical_non_float = self.builder.ins().band(result, non_float);
+        let fast = self.builder.ins().bor(fast, identical_non_float);
         self.guarded_equality(left, right, mode, miss, fast, result)
     }
 
@@ -3218,18 +3934,14 @@ impl Emitter<'_, '_> {
             checked_integer_arithmetic(self.builder, Binary::Add, left, right);
         self.check(needs_float, float);
         let bits = self.integer_value(result).bits;
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), zero.into()]);
+        self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
 
         self.builder.switch_to_block(float);
         let left = self.number(lhs, string);
         let right = self.number(rhs, string);
         let result = self.builder.ins().fadd(left, right);
         let bits = self.float_bits(result);
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), zero.into()]);
+        self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
 
         self.builder.switch_to_block(string);
         let owner = self.helper(

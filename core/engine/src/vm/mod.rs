@@ -68,19 +68,19 @@ mod inline_cache;
 pub(crate) use inline_cache::CACHED_FIELD_DEFINITIONS;
 #[cfg(all(
     feature = "jit",
+    not(feature = "trace"),
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) use inline_cache::read_data_through_chain;
+#[cfg(all(
+    feature = "jit",
     target_pointer_width = "64",
     not(feature = "jsvalue-enum")
 ))]
 pub(crate) use inline_cache::{
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
 };
-#[cfg(all(
-    feature = "jit",
-    not(feature = "trace"),
-    target_pointer_width = "64",
-    not(feature = "jsvalue-enum")
-))]
-pub(crate) use inline_cache::read_data_through_chain;
 mod native_work;
 pub(crate) use native_work::NATIVE_WORK_CHUNK;
 #[cfg(test)]

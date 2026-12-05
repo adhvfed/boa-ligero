@@ -152,6 +152,15 @@ impl DeclarativeEnvironment {
         self.kind.jit_slot(index)
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
+        self.kind.jit_write_slot(index, value)
+    }
+
     /// Returns `true` if this environment is inside a `with` environment.
     pub(crate) fn with(&self) -> bool {
         self.with
@@ -224,6 +233,23 @@ impl DeclarativeEnvironmentKind {
             Self::Global(inner) => inner.jit_slot(index),
             Self::Function(inner) => inner.jit_slot(index),
             Self::Module(_) => None,
+        }
+    }
+
+    /// Writes a value into an initialized declarative binding slot if it is
+    /// not currently borrowed. Returns `false` for uninitialized, borrowed,
+    /// out-of-range, or module bindings so the caller can deopt.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
+        match self {
+            Self::Lexical(inner) => inner.jit_write_slot(index, value),
+            Self::Global(inner) => inner.jit_write_slot(index, value),
+            Self::Function(inner) => inner.jit_write_slot(index, value),
+            Self::Module(_) => false,
         }
     }
 

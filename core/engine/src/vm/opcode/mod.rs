@@ -33,8 +33,15 @@ mod args;
 
 #[cfg(not(feature = "trace"))]
 mod apply_forward;
+#[cfg(all(
+    feature = "jit",
+    not(feature = "trace"),
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) use apply_forward::ReceiverApplyForward;
 #[cfg(all(feature = "jit", not(feature = "trace")))]
-pub(crate) use apply_forward::{ReceiverApplyForward, enter_native as enter_forwarded_apply};
+pub(crate) use apply_forward::enter_native as enter_forwarded_apply;
 
 #[cfg(not(feature = "trace"))]
 mod call_operands;
@@ -592,7 +599,11 @@ impl Bytecode {
         self.apply_forwarding().map(|plan| plan.call_pc)
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     pub(crate) fn receiver_apply_forward(&self) -> Option<ReceiverApplyForward> {
         self.apply_forwarding()
             .and_then(apply_forward::ApplyForward::receiver_method)
