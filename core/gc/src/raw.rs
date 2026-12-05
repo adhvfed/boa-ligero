@@ -33,8 +33,8 @@ struct Cache {
     lists: [Cell<Option<Slot>>; CLASSES],
     /// The length of each list.
     counts: [Cell<usize>; CLASSES],
-    /// The bytes of the slots that owners hold, for [`crate::stats`].
-    in_use: Cell<usize>,
+    /// The bytes reserved from the arena, including slots in the free lists.
+    reserved_bytes: Cell<usize>,
     /// Box slots that lost their last lease after the collector dropped their heads.
     deferred_boxes: Cell<Option<Slot>>,
     /// Set when the heap of the thread is gone (A10).
@@ -46,7 +46,7 @@ thread_local! {
         Cache {
             lists: [const { Cell::new(None) }; CLASSES],
             counts: [const { Cell::new(0) }; CLASSES],
-            in_use: Cell::new(0),
+            reserved_bytes: Cell::new(0),
             deferred_boxes: Cell::new(None),
             gone: Cell::new(false),
         }
@@ -152,9 +152,6 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
     );
     let class = Arena::raw_class(bytes);
     with_cache(|cache| {
-        cache
-            .in_use
-            .set(cache.in_use.get() + class * arena::BOX_ALIGNMENT);
         if let Some(slot) = cache.lists[class].get() {
             // SAFETY: A slot in the cache is free and holds its link.
             cache.lists[class].set(unsafe { arena::next_free(slot) });
@@ -188,6 +185,9 @@ fn refill(cache: &Cache, class: usize) -> Slot {
         }
         cache.lists[class].set(head);
         cache.counts[class].set(cache.counts[class].get() + (BATCH - 1));
+        cache
+            .reserved_bytes
+            .set(cache.reserved_bytes.get() + BATCH * class * arena::BOX_ALIGNMENT);
         slot
     })
 }
@@ -202,9 +202,6 @@ fn refill(cache: &Cache, class: usize) -> Slot {
 pub unsafe fn deallocate(slot: NonNull<u8>, bytes: usize) {
     let class = Arena::raw_class(bytes);
     with_cache(|cache| {
-        cache
-            .in_use
-            .set(cache.in_use.get() - class * arena::BOX_ALIGNMENT);
         // A10: after the heap is gone, the slot stays in the cache, in a chunk that stays mapped.
         push(cache, class, slot);
     });
@@ -249,6 +246,9 @@ pub(crate) fn trim(arena: &mut Arena, keep: usize) {
             if count <= max_keep {
                 continue;
             }
+            cache.reserved_bytes.set(
+                cache.reserved_bytes.get() - (count - max_keep) * class * arena::BOX_ALIGNMENT,
+            );
             let mut head = cache.lists[class].get();
             while count > max_keep {
                 let slot = head.expect("the count matches the list");
@@ -280,7 +280,15 @@ pub(crate) fn trim_after_collection(arena: &mut Arena, tight: bool) {
 
 /// The bytes of the slots that owners hold.
 pub(crate) fn bytes_in_use() -> usize {
-    with_cache(|cache| cache.in_use.get())
+    with_cache(|cache| {
+        let free = cache
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(class, count)| count.get() * class * arena::BOX_ALIGNMENT)
+            .sum::<usize>();
+        cache.reserved_bytes.get() - free
+    })
 }
 
 /// Marks the heap of the thread as gone (A10): a cache miss then panics.

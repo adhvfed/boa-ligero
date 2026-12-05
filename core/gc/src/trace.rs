@@ -87,6 +87,16 @@ pub trait Finalize {
 /// - Calling any of the functions marked as `unsafe` outside of the context of the garbage collector
 ///   can result in Undefined Behaviour.
 pub unsafe trait Trace: Finalize {
+    /// Whether running this type's finalizer can make an unreachable allocation reachable.
+    ///
+    /// Returning `false` is only sound if `run_finalizer`, including any finalizers it
+    /// calls, cannot publish GC handles or add GC edges. Decrementing reference counts
+    /// is allowed. The collector can omit its second marking pass on this guarantee.
+    #[must_use]
+    fn may_resurrect(&self) -> bool {
+        true
+    }
+
     /// Marks all contained `Gc`s.
     ///
     /// # Safety
@@ -182,7 +192,13 @@ macro_rules! simple_empty_finalize_trace {
 
             // SAFETY:
             // Primitive types and string types don't have inner nodes that need to be marked.
-            unsafe impl Trace for $T { empty_trace!(); }
+            unsafe impl Trace for $T {
+                empty_trace!();
+
+                fn may_resurrect(&self) -> bool {
+                    false
+                }
+            }
         )*
     }
 }

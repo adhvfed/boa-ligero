@@ -192,6 +192,22 @@ impl Default for GcConfig {
     }
 }
 
+impl GcConfig {
+    fn set_thresholds_after_collection(&mut self, live: usize, young_only: bool) {
+        if !young_only
+            && (live > self.major_threshold / 100 * self.used_space_percentage
+                || live < self.major_threshold / 4)
+        {
+            self.major_threshold = (live / self.used_space_percentage)
+                .saturating_mul(100)
+                .max(INITIAL_MAJOR_THRESHOLD);
+        }
+        self.threshold = self
+            .major_threshold
+            .min(live.saturating_add(NURSERY_CAPACITY));
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 struct GcRuntimeData {
     collections: usize,
@@ -594,10 +610,6 @@ impl<'a> Ephemerons<'a> {
     fn iter(self) -> impl Iterator<Item = &'a EphemeronPointer> {
         self.old.iter().chain(self.young)
     }
-
-    fn is_empty(self) -> bool {
-        self.old.is_empty() && self.young.is_empty()
-    }
 }
 
 fn address_of(ephemeron: EphemeronPointer) -> usize {
@@ -693,12 +705,8 @@ impl Collector {
 
         let has_strong_dead = !strong_dead.is_empty();
 
-        // Only finalize if there are any unreachable nodes.
-        if has_strong_dead || !pending_ephemerons.is_empty() {
-            // Finalize all the unreachable nodes.
-            // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-            unsafe { Self::finalize(&strong_dead, &pending_ephemerons, &mut cleared) };
-
+        // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
+        if unsafe { Self::finalize(&strong_dead, &pending_ephemerons, &mut cleared) } {
             // Only previously unmarked objects need a root check after finalization.
             Self::mark_heap_after_finalize(&mut tracer, &strong_dead, &pending_ephemerons);
         }
@@ -750,19 +758,9 @@ impl Collector {
             if gc.old_weaks.capacity() > gc.old_weaks.len().saturating_mul(2).max(256) {
                 gc.old_weaks.shrink_to_fit();
             }
-            let live = gc.runtime.bytes_allocated;
-            if live > gc.config.major_threshold / 100 * gc.config.used_space_percentage
-                || live < gc.config.major_threshold / 4
-            {
-                gc.config.major_threshold = (live / gc.config.used_space_percentage)
-                    .saturating_mul(100)
-                    .max(INITIAL_MAJOR_THRESHOLD);
-            }
         }
-        gc.config.threshold = gc
-            .config
-            .major_threshold
-            .min(gc.runtime.bytes_allocated.saturating_add(NURSERY_CAPACITY));
+        gc.config
+            .set_thresholds_after_collection(gc.runtime.bytes_allocated, young_only);
     }
 
     /// Frees the weak map with id `id` if its map died.
@@ -896,17 +894,6 @@ impl Collector {
             }
         }
 
-        // 0.1. Early return if there are no ephemerons in the GC
-        if ephemerons.is_empty() {
-            if marked_after_dead {
-                strong_dead.retain(|node| {
-                    // SAFETY: node must be valid as this phase cannot drop any node.
-                    unsafe { !node.as_ref().is_marked() }
-                });
-            }
-            return;
-        }
-
         // === Weak mark phase ===
         //
         //
@@ -928,6 +915,7 @@ impl Collector {
             if unsafe { !eph_ref.trace(tracer) } {
                 pending_ephemerons.push(*eph);
             }
+            marked_after_dead |= !tracer.is_empty();
 
             // SAFETY: all nodes must be valid as this phase cannot drop any node.
             unsafe {
@@ -945,6 +933,7 @@ impl Collector {
                 let eph_ref = unsafe { eph.as_ref() };
                 // SAFETY: the garbage collector ensures `eph_ref` always points to valid data.
                 let is_key_marked = unsafe { !eph_ref.trace(tracer) };
+                marked_after_dead |= !tracer.is_empty();
 
                 // SAFETY: all nodes must be valid as this phase cannot drop any node.
                 unsafe {
@@ -964,10 +953,12 @@ impl Collector {
         // 3. The remaining list should contain the ephemerons that are either unreachable or its key
         // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
         // pointers.
-        strong_dead.retain(|node| {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            unsafe { !node.as_ref().is_marked() }
-        });
+        if marked_after_dead {
+            strong_dead.retain(|node| {
+                // SAFETY: node must be valid as this phase cannot drop any node.
+                unsafe { !node.as_ref().is_marked() }
+            });
+        }
     }
 
     /// Re-mark any previously unreachable nodes that were resurrected by `Finalize::finalize`.
@@ -1007,6 +998,7 @@ impl Collector {
 
     /// Runs the finalizers of the unreachable nodes, and clears the unreachable ephemerons and
     /// the ephemerons whose keys died. Records each cleared ephemeron of a weak map in `cleared`.
+    /// Returns whether any finalization could have made a dead node reachable.
     ///
     /// # Safety
     ///
@@ -1015,16 +1007,15 @@ impl Collector {
         strong_dead: &[GcErasedPointer],
         weak_dead: &[EphemeronPointer],
         cleared: &mut Vec<ClearedEntry>,
-    ) {
+    ) -> bool {
+        let mut may_resurrect = false;
         for &node in strong_dead {
             // SAFETY: The caller must ensure all pointers inside `strong_dead` are valid.
             let node_ref = unsafe { node.as_ref() };
             let run_finalizer_fn = node_ref.run_finalizer_fn();
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
-            unsafe {
-                run_finalizer_fn(node);
-            }
+            may_resurrect |= unsafe { run_finalizer_fn(node) };
         }
         for &node in weak_dead {
             // SAFETY: The caller must ensure all pointers inside `weak_dead` are valid.
@@ -1039,8 +1030,9 @@ impl Collector {
                     key,
                 });
             }
-            node_ref.finalize_and_clear();
+            may_resurrect |= node_ref.finalize_and_clear();
         }
+        may_resurrect
     }
 
     /// # Safety

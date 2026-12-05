@@ -1771,21 +1771,17 @@ mod tests {
     fn inline_storage_survives_moving_out_of_its_gc_box() {
         use crate::{Context, JsObject, builtins::object::OrdinaryObject, js_string};
 
-        // An empty object literal comes from this template, which gives it inline slots.
         let context = Context::default();
-        let object = context
-            .intrinsics()
-            .templates()
-            .ordinary_object()
-            .create(OrdinaryObject, Vec::new())
+        let mut template = context.intrinsics().templates().ordinary_object().clone();
+        let attributes = crate::property::Attribute::all();
+        for index in 0..4 {
+            template.property(js_string!(format!("slot{index}")).into(), attributes);
+        }
+        let object = template
+            .create(OrdinaryObject, (0..4).map(JsValue::from))
             .downcast::<OrdinaryObject>()
             .expect("the template creates an ordinary object");
         assert!(object.borrow().properties.storage.is_inline());
-        for index in 0..4 {
-            object
-                .borrow_mut()
-                .insert(js_string!(format!("slot{index}")), readonly(index));
-        }
         let weak = object.downgrade();
         let spare = JsObject::<OrdinaryObject>::new_unique(None, OrdinaryObject);
         std::mem::swap(&mut *object.borrow_mut(), &mut *spare.borrow_mut());

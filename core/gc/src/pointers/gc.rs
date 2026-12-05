@@ -211,7 +211,27 @@ impl<T: Trace + ?Sized> Gc<T> {
     where
         T: Sized,
     {
-        crate::trailing::ExtendedBox::allocate(value).map(|(inner_ptr, storage)| {
+        Self::try_new_with_trailing_slots::<S>(value, 1)
+    }
+
+    /// Allocates a value and `count` uninitialized trailing slots of type `S` in one arena slot.
+    ///
+    /// The lease's raw pointer addresses the first slot. The caller is responsible for
+    /// tracing and dropping any initialized slots before releasing the lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value back if `count` is zero or the combined allocation does not fit in
+    /// an arena slot.
+    #[inline]
+    pub fn try_new_with_trailing_slots<S: 'static>(
+        value: T,
+        count: usize,
+    ) -> Result<(Self, crate::TrailingStorage<S>), T>
+    where
+        T: Sized,
+    {
+        crate::trailing::ExtendedBox::allocate(value, count).map(|(inner_ptr, storage)| {
             (
                 Self {
                     inner_ptr,
@@ -387,6 +407,10 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
 // SAFETY: `Gc` maintains it's own rootedness and implements all methods of
 // Trace. It is not possible to root an already rooted `Gc` and vice versa.
 unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
+    fn may_resurrect(&self) -> bool {
+        false
+    }
+
     #[inline]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         tracer.enqueue(self.as_erased_pointer());

@@ -120,7 +120,7 @@ impl ObjectTemplate {
         data: T,
         storage: impl IntoIterator<Item = JsValue>,
     ) -> JsObject {
-        self.create_with_indexed_properties(data, storage, IndexedProperties::default())
+        JsObject::from_shape_and_values(self.shape.clone().into(), storage, data)
     }
 
     /// Create an object from the [`ObjectTemplate`]

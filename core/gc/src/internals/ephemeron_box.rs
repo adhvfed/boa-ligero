@@ -161,9 +161,8 @@ pub(crate) trait ErasedEphemeronBox {
     /// the entry in its map's table.
     fn key_address(&self) -> Option<usize>;
 
-    /// Runs the finalization logic of the `EphemeronBox`'s held value, if the key is still live,
-    /// and clears its contents.
-    fn finalize_and_clear(&self);
+    /// Drops and clears the held value. Returns whether its destructor could have run.
+    fn finalize_and_clear(&self) -> bool;
 }
 
 impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
@@ -217,9 +216,10 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
         unsafe { self.key_ptr() }.map(|key| key.cast::<u8>().as_ptr().addr())
     }
 
-    fn finalize_and_clear(&self) {
+    fn finalize_and_clear(&self) -> bool {
         // SAFETY: the invariants of the garbage collector ensures this is only executed when
         // there are no remaining references to the inner data.
-        unsafe { (*self.data.get()).take() };
+        let data = unsafe { (*self.data.get()).take() };
+        std::mem::needs_drop::<V>() && data.is_some()
     }
 }

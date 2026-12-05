@@ -19,21 +19,25 @@ pub(crate) struct ExtendedBox<T: Trace + 'static, S> {
 
 #[repr(C)]
 struct Tail<S> {
-    value: MaybeUninit<S>,
     // Zero means the lease was dropped. Otherwise this is the offset back to the box,
     // with its low bit set once the box is dropped. Every arena box is 8-byte aligned.
     owner: Cell<usize>,
+    value: MaybeUninit<S>,
 }
 
 impl<T: Trace + 'static, S: 'static> ExtendedBox<T, S> {
     #[inline]
-    pub(crate) fn allocate(value: T) -> Result<(NonNull<GcBox<T>>, TrailingStorage<S>), T> {
-        let size = size_of::<Self>();
-        if size > raw::MAX_BYTES || align_of::<Self>() > crate::arena::BOX_ALIGNMENT {
+    pub(crate) fn allocate(
+        value: T,
+        count: usize,
+    ) -> Result<(NonNull<GcBox<T>>, TrailingStorage<S>), T> {
+        let offset = std::mem::offset_of!(Self, tail);
+        let storage_offset = offset + std::mem::offset_of!(Tail<S>, value);
+        let size = storage_offset.saturating_add(size_of::<S>().saturating_mul(count));
+        if count == 0 || size > raw::MAX_BYTES || align_of::<Self>() > crate::arena::BOX_ALIGNMENT {
             return Err(value);
         }
 
-        let offset = std::mem::offset_of!(Self, tail);
         // The owner word aligns the tail, so its offset leaves the low bit available.
         debug_assert!(offset > 0 && offset & 1 == 0);
         // Like raw property blocks, the trailing bytes do not spend the tracing budget.
@@ -48,8 +52,8 @@ impl<T: Trace + 'static, S: 'static> ExtendedBox<T, S> {
             ptr::addr_of_mut!((*allocation).head).write(GcBox::new_extended::<S>(value));
             let tail = NonNull::new_unchecked(ptr::addr_of_mut!((*allocation).tail));
             tail.as_ptr().write(Tail {
-                value: MaybeUninit::uninit(),
                 owner: Cell::new(offset),
+                value: MaybeUninit::uninit(),
             });
             Ok((
                 slot.cast(),
@@ -94,7 +98,8 @@ impl<S> TrailingStorage<S> {
     #[inline]
     #[must_use]
     pub fn into_raw(self) -> NonNull<MaybeUninit<S>> {
-        let ptr = self.tail.cast();
+        // SAFETY: The tail is allocated for the lifetime of the lease.
+        let ptr = unsafe { NonNull::new_unchecked(ptr::addr_of_mut!((*self.tail.as_ptr()).value)) };
         std::mem::forget(self);
         ptr
     }
@@ -109,7 +114,8 @@ impl<S> TrailingStorage<S> {
     #[must_use]
     pub unsafe fn from_raw(ptr: NonNull<MaybeUninit<S>>) -> Self {
         Self {
-            tail: ptr.cast(),
+            // SAFETY: The caller obtained this pointer from `into_raw` of a live lease.
+            tail: unsafe { ptr.cast::<u8>().sub(std::mem::offset_of!(Tail<S>, value)) }.cast(),
             marker: PhantomData,
         }
     }

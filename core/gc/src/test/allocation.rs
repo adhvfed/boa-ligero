@@ -40,6 +40,34 @@ mod miri {
     }
 
     #[test]
+    fn custom_finalizer_can_rescue_another_dead_box() {
+        thread_local! {
+            static RESCUED: RefCell<Option<[Gc<u8>; 2]>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Trace)]
+        struct Rescue(Gc<u8>);
+
+        impl crate::Finalize for Rescue {
+            fn finalize(&self) {
+                RESCUED.with(|slot| *slot.borrow_mut() = Some([self.0.clone(), self.0.clone()]));
+            }
+        }
+
+        run_test(|| {
+            drop(Gc::new(Rescue(Gc::new(42_u8))));
+            force_collect();
+
+            let revived = RESCUED.with(|slot| slot.borrow_mut().take()).unwrap();
+            Harness::assert_exact_bytes_allocated(size_of::<GcBox<u8>>());
+            assert_eq!(*revived[0], 42);
+            drop(revived);
+            force_collect();
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
     fn minor_collection_keeps_young_values_referenced_by_old_objects() {
         use crate::{BOA_GC, Collector};
 

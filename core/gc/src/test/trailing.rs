@@ -61,6 +61,33 @@ fn the_box_counts_only_its_head() {
 }
 
 #[test]
+fn counted_slots_remain_writable_after_the_head_drops() {
+    run_test(|| {
+        let (gc, lease) = Gc::try_new_with_trailing_slots::<u64>(3_u64, 8).unwrap();
+        let raw = lease.into_raw();
+        drop(gc);
+        force_collect();
+        assert_eq!(deferred_boxes(), 1);
+
+        for index in 0..8 {
+            // SAFETY: The lease still owns all eight slots, past the already dropped head.
+            unsafe { raw.add(index).write(MaybeUninit::new(index as u64)) };
+        }
+        for index in 0..8 {
+            // SAFETY: The preceding loop initialized this slot.
+            assert_eq!(
+                unsafe { raw.add(index).as_ref().assume_init() },
+                index as u64
+            );
+        }
+        // SAFETY: `raw` was transferred to this test and is reconstructed only once.
+        drop(unsafe { TrailingStorage::from_raw(raw) });
+        crate::release_free_memory();
+        assert_eq!(deferred_boxes(), 0);
+    });
+}
+
+#[test]
 fn the_slot_goes_back_with_the_box_when_the_lease_ends_first() {
     run_test(|| {
         without_stress();

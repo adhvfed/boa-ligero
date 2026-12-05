@@ -1005,8 +1005,9 @@ impl Drop for Arena {
 /// and page state list once per contiguous run instead of once per slot.
 pub(crate) struct ReleaseBatch {
     page: Option<NonNull<Page>>,
-    head: Option<Slot>,
-    tail: Option<Slot>,
+    // The run's head, tail, and count are valid when `page` is set.
+    head: Slot,
+    tail: Slot,
     count: u32,
 }
 
@@ -1015,8 +1016,8 @@ impl ReleaseBatch {
     pub(crate) const fn new() -> Self {
         Self {
             page: None,
-            head: None,
-            tail: None,
+            head: NonNull::dangling(),
+            tail: NonNull::dangling(),
             count: 0,
         }
     }
@@ -1070,17 +1071,15 @@ impl ReleaseBatch {
         let page = Page::of(slot);
         if self.page == Some(page) {
             // SAFETY: The caller ensures that no live box uses the slot.
-            unsafe { set_next_free(slot, self.head) };
-            self.head = Some(slot);
+            unsafe { set_next_free(slot, Some(self.head)) };
+            self.head = slot;
             self.count += 1;
         } else {
-            if self.page.is_some() {
-                // SAFETY: Buffered slots belong to `self.page` in `arena`.
-                unsafe { self.flush(arena) };
-            }
+            // SAFETY: Any buffered slots belong to `self.page` in `arena`.
+            unsafe { self.flush(arena) };
             self.page = Some(page);
-            self.head = Some(slot);
-            self.tail = Some(slot);
+            self.head = slot;
+            self.tail = slot;
             self.count = 1;
         }
     }
@@ -1092,13 +1091,9 @@ impl ReleaseBatch {
     /// All buffered slots must belong to `arena`.
     #[inline]
     pub(crate) unsafe fn flush(&mut self, arena: &mut Arena) {
-        if let (Some(page), Some(head), Some(tail)) =
-            (self.page.take(), self.head.take(), self.tail.take())
-        {
-            let count = self.count;
-            self.count = 0;
-            // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `page`.
-            unsafe { arena.release_batch(page, head, tail, count) };
+        if let Some(page) = self.page.take() {
+            // SAFETY: This page owns the buffered run from head to tail.
+            unsafe { arena.release_batch(page, self.head, self.tail, self.count) };
         }
     }
 }

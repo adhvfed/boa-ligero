@@ -6,12 +6,12 @@ use super::{
     IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PropertyMap, WeakJsObject,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
     shape::{RootShape, Shape},
-    storage::{InlineValues, ObjectStorage},
+    storage::ObjectStorage,
 };
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
-        array::ARRAY_EXOTIC_INTERNAL_METHODS,
+        array::{ARRAY_EXOTIC_INTERNAL_METHODS, Array},
         array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
         object::OrdinaryObject,
     },
@@ -23,7 +23,7 @@ use crate::{
 };
 use boa_gc::{self, Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
 use core::ptr::fn_addr_eq;
-use std::collections::HashSet;
+use std::{any::TypeId, collections::HashSet};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -77,39 +77,77 @@ impl<T: NativeObject> Clone for JsObject<T> {
 // implementation of `Debug` for `JsObject` could easily cause stack overflows,
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
-#[derive(Trace, Finalize)]
+#[derive(Finalize)]
 #[repr(C)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    #[unsafe_ignore_trace]
     /// The internal methods. An object whose type has a twin vtable can change between the two.
     vtable: Cell<&'static InternalObjectMethods>,
     object: GcRefCell<Object<T>>,
 }
 
-impl<T: NativeObject> VTableObject<T> {
-    /// Allocates the object with inline slots for its first property values. Without room in
-    /// an arena slot for them, the object gets an ordinary allocation.
+// SAFETY: The internal-methods table is static. All GC handles are in the object.
+unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
     #[inline]
-    fn allocate_with_inline_slots(
-        object: Object<T>,
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: The collector requires tracing the sole traceable field.
+        unsafe { self.object.trace(tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: The collector requires tracing the sole traceable field.
+        unsafe { self.object.trace_non_roots() };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        self.object.run_finalizer();
+    }
+
+    #[inline]
+    fn may_resurrect(&self) -> bool {
+        // The property map and private slots only finalize handles. The ordinary object
+        // and array payloads are empty, while other native payloads can run user finalizers.
+        let data = TypeId::of::<T>();
+        data != TypeId::of::<OrdinaryObject>() && data != TypeId::of::<Array>()
+    }
+}
+
+impl<T: NativeObject> VTableObject<T> {
+    /// Allocates the object with its initial named property values.
+    #[inline]
+    fn allocate_with_values(
+        mut object: Object<T>,
         vtable: &'static InternalObjectMethods,
+        values: impl Iterator<Item = JsValue>,
     ) -> Gc<Self> {
-        let value = Self {
+        let (len, upper) = values.size_hint();
+        if (1..=ObjectStorage::MAX_INLINE_VALUES).contains(&len) && upper == Some(len) {
+            let value = Self {
+                object: GcRefCell::new(object),
+                vtable: Cell::new(vtable),
+            };
+            match Gc::try_new_with_trailing_slots::<JsValue>(value, len) {
+                Ok((inner, slots)) => {
+                    {
+                        let mut object = inner.object.borrow_mut();
+                        let storage = &mut object.properties.storage;
+                        // SAFETY: We requested exactly `len` trailing slots.
+                        unsafe { storage.bind_inline(slots, len) };
+                        for value in values {
+                            storage.push(value);
+                        }
+                    }
+                    return inner;
+                }
+                Err(value) => object = value.object.into_inner(),
+            }
+        }
+        object.properties.storage = ObjectStorage::from_values(values);
+        Gc::new(Self {
             object: GcRefCell::new(object),
             vtable: Cell::new(vtable),
-        };
-        match Gc::try_new_with_trailing_storage::<InlineValues>(value) {
-            Ok((inner, slots)) => {
-                inner
-                    .object
-                    .borrow_mut()
-                    .properties
-                    .storage
-                    .bind_inline(slots);
-                inner
-            }
-            Err(value) => Gc::new(value),
-        }
+        })
     }
 }
 
@@ -211,32 +249,12 @@ impl JsObject {
     }
 
     /// Creates an object from a template with its named property values.
-    ///
-    /// An object literal starts empty and gets its properties right after, so an ordinary
-    /// object or array with few values gets inline slots. An object with other data seldom
-    /// gains properties, so its values stay in a separate block.
     pub(crate) fn from_template<T: NativeObject>(
-        mut object: Object<T>,
+        object: Object<T>,
         values: impl IntoIterator<Item = JsValue>,
     ) -> Self {
         let vtable = object.data.as_ref().internal_methods();
-        let values = values.into_iter();
-        let inline = size_of::<T>() == 0
-            && values
-                .size_hint()
-                .1
-                .is_some_and(|len| len <= ObjectStorage::INLINE_VALUES);
-        if !inline {
-            object.properties.storage = ObjectStorage::from_values(values);
-            return Self::from_object_and_vtable(object, vtable);
-        }
-        let inner = VTableObject::allocate_with_inline_slots(object, vtable);
-        {
-            let mut object = inner.object.borrow_mut();
-            for value in values {
-                object.properties.storage.push(value);
-            }
-        }
+        let inner = VTableObject::allocate_with_values(object, vtable, values.into_iter());
         JsObject { inner }.upcast()
     }
 
@@ -407,6 +425,23 @@ impl JsObject {
         });
 
         JsObject { inner }
+    }
+
+    /// Creates an extensible object with values in the slot order of `shape`.
+    pub(crate) fn from_shape_and_values<T: NativeObject>(
+        shape: Shape,
+        values: impl IntoIterator<Item = JsValue>,
+        data: T,
+    ) -> Self {
+        Self::from_template(
+            Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::new(shape, IndexedProperties::default()),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            },
+            values,
+        )
     }
 
     /// Creates a new extensible object with pre-populated property `storage` and `shape`.

@@ -48,11 +48,12 @@ trait HasVTable: Trace + Sized + 'static {
         }
     }
 
-    unsafe fn run_finalizer_fn(this: GcErasedPointer) {
+    unsafe fn run_finalizer_fn(this: GcErasedPointer) -> bool {
         // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
         let value = unsafe { this.cast::<GcBox<Self>>().as_ref().value() };
 
         Self::run_finalizer(value);
+        value.may_resurrect()
     }
 
     // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
@@ -95,7 +96,7 @@ impl<T: Trace + 'static> HasVTable for T {
 
 pub(crate) type TraceFn = unsafe fn(this: GcErasedPointer, tracer: &mut Tracer);
 pub(crate) type TraceNonRootsFn = unsafe fn(this: GcErasedPointer);
-pub(crate) type RunFinalizerFn = unsafe fn(this: GcErasedPointer);
+pub(crate) type RunFinalizerFn = unsafe fn(this: GcErasedPointer) -> bool;
 /// What remains of an allocation after its GC value is dropped.
 pub(crate) enum DropStorage {
     Boxed,
