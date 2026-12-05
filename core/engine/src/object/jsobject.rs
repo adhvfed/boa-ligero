@@ -540,9 +540,13 @@ impl JsObject {
     /// values are stored inline in the object's trailing storage with zero wasted slots. Empty
     /// objects (`values.len() == 0`) receive no inline slots, and larger objects fall back to
     /// out-of-line [`ObjectStorage`].
-    #[allow(
-        dead_code,
-        reason = "exact-slot inline allocation API for Wave 3 JIT constructors and literals"
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code)
     )]
     #[inline]
     pub(crate) fn from_shape_and_values<T: NativeObject>(
@@ -582,31 +586,6 @@ impl JsObject {
             private_elements: ThinVec::new(),
         };
         Self::from_object_and_vtable(object, vtable)
-    }
-
-    /// Creates a new extensible object with pre-populated property `storage` and `shape`.
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    pub(crate) fn from_shape_storage_and_data<T: NativeObject>(
-        shape: Shape,
-        storage: ObjectStorage,
-        data: T,
-    ) -> JsObject<T> {
-        let internal_methods = data.internal_methods();
-        let inner = VTableObject::alloc_gc(
-            Object {
-                data: ObjectData::new(data),
-                properties: PropertyMap::with_storage(shape, storage, IndexedProperties::default()),
-                extensible: true,
-                private_elements: ThinVec::new(),
-            },
-            internal_methods,
-        );
-
-        JsObject { inner }
     }
 
     /// Downcasts the object's inner data if the object is of type `T`.

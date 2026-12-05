@@ -3429,8 +3429,11 @@ extern "C" fn new_object_literal(
             drop(meta.shape.set(shape.clone()));
             shape
         };
-        let storage = ObjectStorage::from_values(meta.keys.iter().map(|_| JsValue::undefined()));
-        Some(JsObject::from_shape_storage_and_data(shape, storage, OrdinaryObject).upcast())
+        Some(JsObject::from_shape_and_values(
+            shape,
+            meta.keys.iter().map(|_| JsValue::undefined()),
+            OrdinaryObject,
+        ))
     });
     let Some(object) = object else {
         return ptr::null();
@@ -4929,16 +4932,12 @@ extern "C" fn construct_initialized_direct(
                     .is_some_and(|slot| slot.jit_bits() == cache.expected_proto_bits)
         });
         if hit {
-            let storage = ObjectStorage::from_values(
-                (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
-            );
             let this_obj = with_roots(unsafe { &(*activation).objects }, || {
-                JsObject::from_shape_storage_and_data(
+                JsObject::from_shape_and_values(
                     cache.final_shape.clone(),
-                    storage,
+                    (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
                     OrdinaryObject,
                 )
-                .upcast()
             });
             return unsafe { (&*activation).roots.push(JsValue::from(this_obj)) };
         }
@@ -5081,16 +5080,12 @@ extern "C" fn construct_initialized_apply_forward(
         })()
         .is_some();
         if hit {
-            let storage = ObjectStorage::from_values(
-                (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
-            );
             let this_obj = with_roots(unsafe { &(*activation).objects }, || {
-                JsObject::from_shape_storage_and_data(
+                JsObject::from_shape_and_values(
                     cache.final_shape.clone(),
-                    storage,
+                    (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
                     OrdinaryObject,
                 )
-                .upcast()
             });
             return unsafe { (&*activation).roots.push(JsValue::from(this_obj)) };
         }
@@ -5582,12 +5577,12 @@ pub(super) extern "C" fn materialize_virtual_object(
     // SAFETY: called only on cold deopt exit; activation, template, and
     // spilled field values stay live for the duration of the call.
     let template = unsafe { &*template };
-    let storage = ObjectStorage::from_values(
-        (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
-    );
     let obj = with_roots(unsafe { &(*activation).objects }, || {
-        JsObject::from_shape_storage_and_data(template.final_shape.clone(), storage, OrdinaryObject)
-            .upcast()
+        JsObject::from_shape_and_values(
+            template.final_shape.clone(),
+            (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
+            OrdinaryObject,
+        )
     });
     let boxed = Box::new(JsValue::from(obj));
     let ptr = ptr::from_ref(&*boxed);
