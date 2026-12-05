@@ -30,7 +30,9 @@ use super::{
     KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS, MAX_LOOP_OPERANDS, MAX_REGISTERS,
     MAX_WORK, Site, Source, Step, Target, Tier, View,
     analysis::{Held, InlinedCall, Layout, OperandState, State, write as write_state},
-    append_fast_dense, bit, extract_fast_view_1, extract_fast_view_2, extract_fast_view_n,
+    append_fast_dense, bit,
+    bounds::{Affine, Base, Bounds},
+    extract_fast_view_1, extract_fast_view_2, extract_fast_view_n, fill_fast_dense,
     finish_fast_deopt_callee, finish_fast_deopt_outer, finish_fast_failure, read_fast_array_length,
     read_fast_binding, read_fast_global_fallback,
 };
@@ -111,6 +113,7 @@ struct FastSigs {
     view2: SigRef,
     view_n: SigRef,
     append_dense: SigRef,
+    fill_dense: SigRef,
     array_len: SigRef,
     binding: SigRef,
     global_fallback: SigRef,
@@ -197,6 +200,11 @@ struct Emitter<'a, 'b> {
     loaded_elems: FxHashMap<(usize, Value), Value>,
     /// Per-op bitmask of outer registers whose `-0.0` vs `+0.0` distinction can be observed.
     outer_neg_zero_obs: Vec<u64>,
+    /// Array accesses and affine integer operations guarded at loop entry.
+    proven: Vec<bool>,
+    proven_start: usize,
+    /// The guarded loop fits strictly within the current preemption countdown.
+    preemption_guarded: bool,
 }
 
 impl Emitter<'_, '_> {
@@ -1416,6 +1424,12 @@ impl Emitter<'_, '_> {
     }
 
     /// The address of an existing element.
+    fn proven(&self, index: usize) -> bool {
+        index
+            .checked_sub(self.proven_start)
+            .is_some_and(|index| self.proven.get(index) == Some(&true))
+    }
+
     fn element(
         &mut self,
         index: usize,
@@ -1440,11 +1454,13 @@ impl Emitter<'_, '_> {
         }
         // A negative index becomes larger than the length of any borrowed array.
         let offset = self.builder.ins().uextend(types::I64, key);
-        let outside = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, offset, len);
-        self.check(outside, index, state, operands, Failure::Other);
+        if !self.proven(index) {
+            let outside = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, offset, len);
+            self.check(outside, index, state, operands, Failure::Other);
+        }
         // `len <= i32::MAX`, so passing `offset < len` guarantees `0 <= key <= i32::MAX - 1`.
         let refined = self.range_of(key).intersect(IntRange {
             min: 0,
@@ -1514,6 +1530,9 @@ impl Emitter<'_, '_> {
         match operation {
             Binary::Compare(condition) => return self.compare(lhs, rhs, condition, false),
             Binary::Add if result == Kind::Int => {
+                if self.proven(index) {
+                    return self.builder.ins().iadd(lhs.1, rhs.1);
+                }
                 let a = self.range_of(lhs.1);
                 let b = self.range_of(rhs.1);
                 let min = i128::from(a.min) + i128::from(b.min);
@@ -1529,6 +1548,9 @@ impl Emitter<'_, '_> {
                 return value;
             }
             Binary::Sub if result == Kind::Int => {
+                if self.proven(index) {
+                    return self.builder.ins().isub(lhs.1, rhs.1);
+                }
                 let a = self.range_of(lhs.1);
                 let b = self.range_of(rhs.1);
                 let min = i128::from(a.min) - i128::from(b.max);
@@ -1696,6 +1718,9 @@ impl Emitter<'_, '_> {
         let remaining = self.builder.use_var(self.remaining);
         let next = self.builder.ins().iadd_imm(remaining, -1);
         self.builder.def_var(self.remaining, next);
+        if self.preemption_guarded {
+            return;
+        }
         let exit_block = self.builder.create_block();
         let passed = self.builder.create_block();
         self.builder.set_cold_block(exit_block);
@@ -1831,6 +1856,7 @@ impl Emitter<'_, '_> {
             Step::Store(object, key, value) => {
                 let (array, kind) = self.layout.element_of(state, object);
                 if self.callee.is_none()
+                    && !self.proven(index)
                     && (self.appendable_arrays & (1_u64 << array)) != 0
                     && self.view_vars[array].is_some()
                 {
@@ -2128,8 +2154,77 @@ impl Emitter<'_, '_> {
             neg_zero_obs,
         });
 
+        let mut callee_blocks = callee_blocks;
+        if let Some((bounds, last)) = Bounds::for_callee(call, first_loop_header, self.layout) {
+            let header = first_loop_header;
+            self.callee_body(call, &callee_blocks, 0..header, return_block);
+            let preheader = callee_blocks[header].expect("callee loop header");
+            self.builder.switch_to_block(preheader);
+            self.builder.seal_block(preheader);
+
+            let checked = self.builder.create_block();
+            self.guard_loop_bounds(&bounds, checked, false);
+            let mut guarded = callee_blocks.clone();
+            for block in guarded[header..=last].iter_mut().flatten() {
+                *block = self.builder.create_block();
+            }
+            self.builder
+                .ins()
+                .jump(guarded[header].expect("guarded header"), &[]);
+            self.proven = bounds.proven;
+            self.proven_start = header;
+            self.preemption_guarded = true;
+            self.callee
+                .as_mut()
+                .expect("active callee")
+                .callee_blocks
+                .clone_from(&guarded);
+            self.callee_body(call, &guarded, header..last + 1, return_block);
+            self.proven.clear();
+            self.proven_start = 0;
+            self.preemption_guarded = false;
+            callee_blocks[header] = Some(checked);
+            self.callee
+                .as_mut()
+                .expect("active callee")
+                .callee_blocks
+                .clone_from(&callee_blocks);
+            self.callee_body(
+                call,
+                &callee_blocks,
+                header..call.plan.operations.len(),
+                return_block,
+            );
+        } else {
+            self.callee_body(
+                call,
+                &callee_blocks,
+                0..call.plan.operations.len(),
+                return_block,
+            );
+        }
+
+        self.callee = None;
+        self.builder.switch_to_block(return_block);
+        self.clear_block_cache();
+        let ret_val = call
+            .return_kind
+            .lane()
+            .map(|_| self.builder.block_params(return_block)[0]);
+        outer_operands.truncate(base);
+        outer_operands.push(call.return_kind);
+        self.set_operand_slot(base, call.return_kind, ret_val);
+    }
+
+    fn callee_body(
+        &mut self,
+        call: &InlinedCall,
+        callee_blocks: &[Option<Block>],
+        operations: std::ops::Range<usize>,
+        return_block: Block,
+    ) {
         let empty_ops = OperandState::new();
-        for ci in 0..call.plan.operations.len() {
+        for ci in operations {
             let Some(mut cstate) = call.states[ci] else {
                 continue;
             };
@@ -2199,7 +2294,7 @@ impl Emitter<'_, '_> {
                 let next = cop.next.expect("callee fallthrough");
                 let joined = next != ci + 1 || callee_blocks[next].is_some();
                 if joined {
-                    self.flow_callee(&callee_blocks, &cstate, cacc, next);
+                    self.flow_callee(callee_blocks, &cstate, cacc, next);
                 }
                 continue;
             };
@@ -2219,20 +2314,9 @@ impl Emitter<'_, '_> {
                 .brif(condition, taken, &[], fallthrough, &[]);
             for (edge, target) in edges {
                 self.builder.switch_to_block(edge);
-                self.flow_callee(&callee_blocks, &cstate, cacc, target);
+                self.flow_callee(callee_blocks, &cstate, cacc, target);
             }
         }
-
-        self.callee = None;
-        self.builder.switch_to_block(return_block);
-        self.clear_block_cache();
-        let ret_val = call
-            .return_kind
-            .lane()
-            .map(|_| self.builder.block_params(return_block)[0]);
-        outer_operands.truncate(base);
-        outer_operands.push(call.return_kind);
-        self.set_operand_slot(base, call.return_kind, ret_val);
     }
 
     /// Run one outer bytecode and return its branch condition. Register writes
@@ -2367,8 +2451,7 @@ impl Emitter<'_, '_> {
                 });
             }
         }
-        let empty = OperandState::new();
-        self.flow(&state, &empty, Target::Inside(0));
+        self.enter_loop(&state);
     }
 
     fn guard_fast(&mut self, failed: Value, miss: Block) {
@@ -3073,13 +3156,214 @@ impl Emitter<'_, '_> {
             }
         }
 
-        let empty = OperandState::new();
-        self.flow(&state, &empty, Target::Inside(0));
+        self.enter_loop(&state);
     }
 
-    fn body(&mut self) {
+    fn affine_base(&mut self, base: Base) -> Value {
+        let value = match base {
+            Base::Zero => return self.builder.ins().iconst(types::I64, 0),
+            Base::Register(register) => self.get(usize::from(register), Kind::Int),
+            Base::Input(index) => self.inputs[usize::from(index)],
+        }
+        .expect("integer base");
+        self.builder.ins().sextend(types::I64, value)
+    }
+
+    fn affine_value(&mut self, affine: Affine) -> Value {
+        let base = self.affine_base(affine.base);
+        self.builder.ins().iadd_imm(base, affine.offset)
+    }
+
+    fn guard_loop_bounds(&mut self, bounds: &Bounds, checked: Block, bulk_fill: bool) -> Value {
+        let upper = self.affine_value(bounds.upper);
+        let lower = self.affine_value(bounds.lower);
+        let trips = self.builder.ins().isub(upper, lower);
+        let trips = self
+            .builder
+            .ins()
+            .iadd_imm(trips, i64::from(bounds.inclusive));
+        let empty = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThanOrEqual, trips, 0);
+        self.guard_fast(empty, checked);
+        if bulk_fill || true {
+            let remaining = self.builder.use_var(self.remaining);
+            let preempts =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, trips, remaining);
+            self.guard_fast(preempts, checked);
+        }
+
+        for span in &bounds.spans {
+            if bulk_fill && span.array.is_some() {
+                continue;
+            }
+            let base = self.affine_base(span.base);
+            let first = self.builder.ins().iadd_imm(base, span.min_offset);
+            let last = self.builder.ins().iadd_imm(base, span.max_offset);
+            let extent = self
+                .builder
+                .ins()
+                .iadd_imm(trips, i64::from(span.before_test) - 1);
+            let min = if span.stride < 0 {
+                self.builder.ins().isub(first, extent)
+            } else {
+                first
+            };
+            let max = if span.stride > 0 {
+                self.builder.ins().iadd(last, extent)
+            } else {
+                last
+            };
+            let (low, high) = if let Some(array) = span.array {
+                let (_, len) = self.view(array);
+                (
+                    self.builder.ins().icmp_imm(IntCC::SignedLessThan, min, 0),
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, max, len),
+                )
+            } else {
+                (
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedLessThan, min, i64::from(i32::MIN)),
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedGreaterThan, max, i64::from(i32::MAX)),
+                )
+            };
+            let failed = self.builder.ins().bor(low, high);
+            self.guard_fast(failed, checked);
+        }
+        trips
+    }
+
+    fn emit_bulk_fill(&mut self, bounds: &Bounds, state: &State) {
+        let Mode::Fast {
+            array_owners_slot: Some(owners),
+            ref sigs,
+            ..
+        } = self.mode
+        else {
+            return;
+        };
+        let Some(fill) = &bounds.fill else {
+            return;
+        };
+        let sig_fill = sigs.fill_dense;
+        let checked = self.builder.create_block();
+        let trips = self.guard_loop_bounds(bounds, checked, true);
+        let first = self.affine_value(fill.key);
+        let start = if fill.stride < 0 {
+            let min = self.builder.ins().isub(first, trips);
+            self.builder.ins().iadd_imm(min, 1)
+        } else {
+            first
+        };
+        let end = self.builder.ins().iadd(start, trips);
+        let owner = self.builder.ins().stack_load(
+            types::I64,
+            owners,
+            (fill.array * size_of::<usize>()) as i32,
+        );
+        let value = self.builder.ins().iconst(types::I32, i64::from(fill.value));
+        let helper = self
+            .builder
+            .ins()
+            .iconst(types::I64, fill_fast_dense as *const () as usize as i64);
+        let call = self
+            .builder
+            .ins()
+            .call_indirect(sig_fill, helper, &[owner, start, end, value]);
+        let ok = self.builder.inst_results(call)[0];
+        let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+        self.guard_fast(failed, checked);
+
+        let remaining = self.builder.use_var(self.remaining);
+        let remaining = self.builder.ins().isub(remaining, trips);
+        self.builder.def_var(self.remaining, remaining);
+        // No register written by the loop is live at its sole exit.
+        self.exit(state, &OperandState::new(), Target::Outside(0), 0, None);
+        self.builder.switch_to_block(checked);
+    }
+
+    fn enter_loop(&mut self, state: &State) {
+        let count = self.site.operations.len();
+        let version = self
+            .site
+            .operations
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(last, op)| {
+                let Target::Inside(header) = op.next else {
+                    return None;
+                };
+                if header >= last {
+                    return None;
+                }
+                let entry = if header == 0 {
+                    0
+                } else {
+                    self.site.operations[..header]
+                        .iter()
+                        .rev()
+                        .flat_map(|op| std::iter::once(op.next).chain(op.branch))
+                        .find_map(|target| match target {
+                            Target::Inside(index) if (header..=last).contains(&index) => {
+                                Some(index)
+                            }
+                            _ => None,
+                        })?
+                };
+                Bounds::for_site(self.site, self.layout, header, entry, last)
+                    .map(|bounds| (header, entry, last, bounds))
+            });
+        if let Some((_, _, _, bounds)) = &version
+            && bounds.fill.is_some()
+        {
+            self.emit_bulk_fill(bounds, state);
+        }
+        self.flow(state, &OperandState::new(), Target::Inside(0));
+        if let Some((header, entry, last, bounds)) = version
+            && bounds.fill.is_none()
+        {
+            self.body(0..header);
+            let preheader = self.blocks[entry].expect("loop entry");
+            self.builder.switch_to_block(preheader);
+            let checked = self.builder.create_block();
+            self.guard_loop_bounds(&bounds, checked, false);
+
+            let mut guarded = self.blocks.clone();
+            for block in guarded[header..=last].iter_mut().flatten() {
+                *block = self.builder.create_block();
+            }
+            self.builder
+                .ins()
+                .jump(guarded[entry].expect("guarded entry"), &[]);
+            let original = std::mem::replace(&mut self.blocks, guarded);
+            self.proven = bounds.proven;
+            self.proven_start = header;
+            self.preemption_guarded = true;
+            self.body(header..last + 1);
+            self.proven.clear();
+            self.proven_start = 0;
+            self.preemption_guarded = false;
+            self.blocks = original;
+            self.blocks[entry] = Some(checked);
+            self.body(header..count);
+        } else {
+            self.body(0..count);
+        }
+    }
+
+    fn body(&mut self, operations: std::ops::Range<usize>) {
         let site = self.site;
-        for (index, op) in site.operations.iter().enumerate() {
+        for index in operations {
+            let op = &site.operations[index];
             let Some(mut state) = self.layout.states[index] else {
                 continue;
             };
@@ -3218,6 +3502,10 @@ fn compile_fast(
                 types::I64,
             ],
             Some(types::I64),
+        ),
+        fill_dense: make_sig(
+            &[types::I64, types::I64, types::I64, types::I32],
+            Some(types::I8),
         ),
         array_len: make_sig(&[types::I64, types::I64], Some(types::I8)),
         binding: make_sig(
@@ -3374,9 +3662,11 @@ fn compile_fast(
         checked_addr: FxHashMap::default(),
         loaded_elems: FxHashMap::default(),
         outer_neg_zero_obs: Emitter::compute_outer_neg_zero_obs(site),
+        proven: Vec::new(),
+        proven_start: 0,
+        preemption_guarded: false,
     };
     emitter.prologue_fast(limit_init, miss);
-    emitter.body();
 
     builder.switch_to_block(miss);
     let zero = builder.ins().iconst(types::I32, 0);
@@ -3401,6 +3691,7 @@ fn compile_fast(
         .declare_function(&name, Linkage::Local, &context.func.signature)
         .ok()?;
     tier.module.define_function(id, &mut context).ok()?;
+
     tier.code_bytes += context.compiled_code()?.code_buffer().len();
     tier.module.finalize_definitions().ok()?;
     let code = tier.module.get_finalized_function(id);
@@ -3479,9 +3770,11 @@ pub(super) fn compile(
         checked_addr: FxHashMap::default(),
         loaded_elems: FxHashMap::default(),
         outer_neg_zero_obs: Emitter::compute_outer_neg_zero_obs(site),
+        proven: Vec::new(),
+        proven_start: 0,
+        preemption_guarded: false,
     };
     emitter.prologue();
-    emitter.body();
     let exits = emitter.exits.into_boxed_slice();
     builder.seal_all_blocks();
     builder.finalize();
@@ -3507,6 +3800,7 @@ pub(super) fn compile(
     tier.code_bytes += context.compiled_code()?.code_buffer().len();
     tier.module.finalize_definitions().ok()?;
     let code = tier.module.get_finalized_function(id);
+
     // SAFETY: the function above has this signature, and the tier owns its
     // code until every activation has returned.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };

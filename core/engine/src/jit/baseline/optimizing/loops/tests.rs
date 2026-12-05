@@ -927,3 +927,121 @@ fn inlined_loop_call_preemption_unwinds_cleanly() {
         "{before:?} -> {after:?}"
     );
 }
+
+#[test]
+fn guarded_dense_loop_preserves_aliased_reads_and_short_array_fallback() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            function stencil(dst, src, first, n) {
+                for (let i = first; i < n; ++i) {
+                    dst[i] = src[i - 1] + src[i + 1];
+                }
+            }
+            const src = doubles(32), dst = doubles(32);
+            for (let j = 0; j < 12; ++j) stencil(dst, src, 1, 31);
+            const alias = [1, 2, 3, 4, 5];
+            stencil(alias, alias, 1, 4);
+            stencil(dst, src, 30, 32);
+            [dst[2], dst[30], Number.isNaN(dst[31]), alias.join(',')].join('|');
+            "#,
+        ),
+        "5|61|true|1,4,8,13,5",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn guarded_countdown_loop_keeps_the_final_decrement_and_checked_overflow() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            function copy(dst, src, n, bias) {
+                while (--n >= 0) {
+                    const at = n + bias;
+                    dst[n] = src[at] + src[n];
+                }
+                return n;
+            }
+            const src = ints(32), dst = ints(32);
+            for (let j = 0; j < 12; ++j) copy(dst, src, 32, 0);
+            src[-2147483648] = 9;
+            const overflow = copy(dst, src, 2, 2147483647);
+            const empty = copy(dst, src, 0, 0);
+            [overflow, empty, dst[1], Number.isNaN(dst[0]), dst[31]].join('|');
+            "#,
+        ),
+        "-1|-1|NaN|true|62",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn descending_fill_keeps_prototype_setters_and_read_only_length() {
+    let stats = differential_opt(
+        r#"
+        function fill(array, n) {
+            "use strict";
+            while (--n >= 0) array[n] = 7;
+        }
+        const normal = [];
+        for (let j = 0; j < 20; ++j) fill(normal, 24);
+        const fresh = [];
+        fill(fresh, 16);
+
+        const observed = [];
+        const prototype = Object.create(Array.prototype);
+        Object.defineProperty(prototype, "5", {
+            set(value) { observed.push(value, this[6], this[4], this.length); }
+        });
+        const intercepted = [];
+        Object.setPrototypeOf(intercepted, prototype);
+        fill(intercepted, 8);
+
+        const locked = [0];
+        Object.defineProperty(locked, "length", { writable: false });
+        let thrown = false;
+        try { fill(locked, 2); } catch (err) { thrown = err instanceof TypeError; }
+        [fresh.length, fresh[0], fresh[15], observed.join(','), 5 in intercepted,
+         intercepted[4], locked[0], thrown].join('|');
+        "#,
+        "16|7|7|7,7,,8|true|7|0|true",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn early_return_is_an_exit_from_the_loop_kernel() {
+    let stats = differential_opt(
+        &program(
+            r#"
+            function mismatch(a, b, n) {
+                while (--n >= 0) {
+                    const difference = a[n] - b[n];
+                    if (difference !== 0) return difference;
+                }
+                return 0;
+            }
+            const a = ints(48), b = ints(48);
+            let equal;
+            for (let j = 0; j < 12; ++j) equal = mismatch(a, b, 48);
+            b[17] = 123;
+            [equal, mismatch(a, b, 48)].join('|');
+            "#,
+        ),
+        "0|-106",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}

@@ -54,6 +54,7 @@ use super::{
 };
 
 mod analysis;
+mod bounds;
 mod emit;
 #[cfg(all(test, not(feature = "trace")))]
 mod tests;
@@ -256,7 +257,11 @@ fn effects(instruction: &Instruction) -> (u64, u64) {
 }
 
 fn successors(op: &Operation) -> impl Iterator<Item = u32> + '_ {
-    let next = (!matches!(op.instruction, Instruction::Jump { .. })).then_some(op.next);
+    let next = (!matches!(
+        op.instruction,
+        Instruction::Jump { .. } | Instruction::Return
+    ))
+    .then_some(op.next);
     next.into_iter().chain(op.targets.iter().copied())
 }
 
@@ -1558,7 +1563,79 @@ extern "C" fn extract_fast_view_n(
     1
 }
 
+/// Fill a contiguous interval in one operation. The kernel proves that the
+/// original stores visit every index exactly once and cannot be interrupted.
+extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value: i32) -> u8 {
+    if start < 0 || end <= start || end > i64::from(i32::MAX) {
+        return 0;
+    }
+    // SAFETY: the guarded fast-entry inputs keep the array owner live.
+    let Some(object) = (unsafe { owner.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        return 0;
+    };
+    if !object.is_array() {
+        return 0;
+    }
+    let Ok(mut array) = object.try_borrow_mut() else {
+        return 0;
+    };
+    let (start, end) = (start as usize, end as usize);
+    let properties = array.properties();
+    let len = match &properties.indexed_properties {
+        IndexedProperties::DenseI32(values) => values.len(),
+        IndexedProperties::DenseF64(values) => values.len(),
+        _ => return 0,
+    };
+    if start > len {
+        return 0;
+    }
+    let mut new_length = None;
+    if end > len {
+        if !array.extensible
+            || !ordinary_prototypes_without(&properties.shape, 4, &|map| {
+                map.index_property_keys().len() != 0
+            })
+        {
+            return 0;
+        }
+        let Some(slot) = properties.shape.lookup(&StaticJsStrings::LENGTH.into()) else {
+            return 0;
+        };
+        if slot.attributes.is_accessor_descriptor() {
+            return 0;
+        }
+        let Some(old_len) = properties.storage[slot.index as usize].as_number() else {
+            return 0;
+        };
+        if end as f64 > old_len {
+            if !slot.attributes.contains(SlotAttributes::WRITABLE) {
+                return 0;
+            }
+            new_length = Some(slot.index as usize);
+        }
+    }
+    let properties = array.properties_mut();
+    if !properties
+        .indexed_properties
+        .fill_dense_range(start, end, &JsValue::new(value))
+    {
+        return 0;
+    }
+    if let Some(slot) = new_length {
+        properties.storage[slot] = JsValue::new(end as i32);
+    }
+    1
+}
+
 fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
+    ordinary_prototypes_without(shape, remaining, &|map| map.contains_key(key))
+}
+
+fn ordinary_prototypes_without(
+    shape: &Shape,
+    remaining: u8,
+    contains: &impl Fn(&crate::object::PropertyMap) -> bool,
+) -> bool {
     shape.with_prototype(|prototype| {
         let Some(prototype) = prototype else {
             return true;
@@ -1566,8 +1643,8 @@ fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
         remaining != 0
             && prototype.uses_ordinary_set_lookup()
             && prototype.try_borrow().is_ok_and(|object| {
-                !object.properties().contains_key(key)
-                    && unshadowed_index(object.shape(), key, remaining - 1)
+                !contains(object.properties())
+                    && ordinary_prototypes_without(object.shape(), remaining - 1, contains)
             })
     })
 }

@@ -70,6 +70,7 @@ pub(super) struct Layout {
     /// Analyzed inlined call plans keyed by outer `LoopOperation` index.
     pub(super) inlined_calls: FxHashMap<usize, InlinedCall>,
     values: ArrayVec<crate::JsValue, MAX_INPUTS>,
+    equivalent_inputs: Vec<(Source, usize)>,
 }
 
 impl Layout {
@@ -93,6 +94,7 @@ impl Layout {
                 callee_checks: Vec::new(),
                 inlined_calls: FxHashMap::default(),
                 values: ArrayVec::new(),
+                equivalent_inputs: Vec::new(),
             };
             match layout.infer(site, reader, &registers) {
                 Ok(()) => return Some(layout),
@@ -672,11 +674,49 @@ impl Layout {
         Ok((position, self.arrays[position].element))
     }
 
-    pub(super) fn find(&self, source: Source) -> usize {
+    fn find_input(&self, source: Source) -> Option<usize> {
         self.inputs
             .iter()
             .position(|input| input.source == source)
-            .expect("analyzed input")
+            .or_else(|| {
+                self.equivalent_inputs
+                    .iter()
+                    .find_map(|&(alias, index)| (alias == source).then_some(index))
+            })
+    }
+
+    pub(super) fn find(&self, source: Source) -> usize {
+        self.find_input(source).expect("analyzed input")
+    }
+
+    /// Distinct inline caches can read the same invariant property. Reuse the
+    /// first guarded source so the prologue loads it once and the body shares
+    /// the resulting representation and array view.
+    fn equivalent_input(&self, reader: Reader<'_>, source: Source) -> Option<usize> {
+        let Reader::Optimized(env) = reader else {
+            return None;
+        };
+        let Source::Named {
+            object,
+            code,
+            ic,
+            length,
+        } = source
+        else {
+            return None;
+        };
+        let block = if code == 0 {
+            env.function.code()
+        } else {
+            &self.callee_codes[usize::from(code - 1)]
+        };
+        let name = &block.ic[ic as usize].name;
+        self.inputs.iter().position(|input| {
+            matches!(input.source, Source::Named {
+                object: other_object, code: other_code, ic: other_ic, length: other_length,
+            } if object == other_object && code == other_code && length == other_length
+                && *name == block.ic[other_ic as usize].name)
+        })
     }
 
     fn input_kind(&self, input: usize) -> Kind {
@@ -684,8 +724,12 @@ impl Layout {
     }
 
     fn input(&mut self, reader: Reader<'_>, source: Source) -> Result<Kind, Rejection> {
-        if let Some(input) = self.inputs.iter().find(|input| input.source == source) {
-            return Ok(input.kind);
+        if let Some(index) = self.find_input(source) {
+            return Ok(self.input_kind(index));
+        }
+        if let Some(index) = self.equivalent_input(reader, source) {
+            self.equivalent_inputs.push((source, index));
+            return Ok(self.input_kind(index));
         }
         let value = match reader {
             Reader::Baseline(context) => source.read(context, &self.values),
