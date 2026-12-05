@@ -1157,7 +1157,9 @@ impl Vm {
         } else {
             self.get_register(second).clone()
         };
-        self.stack.stack.extend([first, second]);
+        self.stack.stack.reserve(2);
+        self.stack.stack.push(first);
+        self.stack.stack.push(second);
     }
 
     /// Takes the value from a register, replacing it with `undefined`.
