@@ -17,7 +17,7 @@ use crate::{
         internal_methods::prototype::{has_fixed_builtin, ordinary_chain_contains},
         shape::{Shape, SharedShape, slot::SlotAttributes},
     },
-    property::PropertyKey,
+    property::{PropertyDescriptor, PropertyKey},
     string::StaticJsStrings,
     value::IntegerOrInfinity,
     vm::{CodeBlock, Constant, Instruction, opcode::RegisterOperand},
@@ -72,7 +72,7 @@ pub(super) const TYPE_NAMES: [&str; 8] = [
     "bigint",
 ];
 const MAX_BYTECODES: usize = 512;
-const MAX_REGISTERS: usize = 32;
+const MAX_REGISTERS: usize = 64;
 const MAX_OPERANDS: usize = 24;
 pub(super) const MAX_FRAME_STACK: usize = MAX_ARGUMENTS + 2 + MAX_REGISTERS + MAX_OPERANDS;
 const MAX_INLINE_BYTECODES: usize = 24;
@@ -292,8 +292,8 @@ impl Step {
         }
     }
 
-    fn register_effects(self, instruction: &Instruction) -> (u32, u32) {
-        let bit = |register: RegisterOperand| 1_u32 << u32::from(register);
+    fn register_effects(self, instruction: &Instruction) -> (u64, u64) {
+        let bit = |register: RegisterOperand| 1_u64 << u32::from(register);
         let (mut reads, writes) = match self {
             Self::This(dst)
             | Self::Argument(dst, _)
@@ -314,7 +314,7 @@ impl Step {
             Self::Not(value) | Self::Negate(value) | Self::TypeOf(value) => {
                 (bit(value), bit(value))
             }
-            Self::Interpret => (u32::MAX, 0),
+            Self::Interpret => (u64::MAX, 0),
             Self::Load(dst, src, _)
             | Self::Length(dst, src, _)
             | Self::Int32(dst, src)
@@ -362,13 +362,14 @@ struct Operation {
     depth: usize,
     bindings: ArrayVec<BindingRef, MAX_BINDINGS>,
     step: Step,
-    reads: u32,
-    writes: u32,
-    live: u32,
+    reads: u64,
+    writes: u64,
+    live: u64,
 }
 
 pub(super) struct Plan {
     operations: Vec<Operation>,
+    loops: Box<[super::loops::Site]>,
     pub(super) stack: usize,
     bytecodes: usize,
     pub(super) has_loop_count: bool,
@@ -406,9 +407,7 @@ impl Plan {
         }
 
         let baseline = super::super::Plan::new(code).ok()?;
-        if baseline.operations.len() > MAX_BYTECODES
-            || super::loops::Loops::covers_every_loop(code, &baseline.operations)
-        {
+        if baseline.operations.len() > MAX_BYTECODES {
             return None;
         }
         let mut pending = vec![(0, 0, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
@@ -416,6 +415,7 @@ impl Plan {
             (0..baseline.operations.len()).map(|_| None).collect();
         let mut plan = Self {
             operations: Vec::new(),
+            loops: Box::default(),
             stack: 0,
             bytecodes: baseline.operations.len(),
             has_loop_count: false,
@@ -507,8 +507,9 @@ impl Plan {
             return None;
         }
         plan.pure_constructor = plan.compute_pure_constructor();
-        plan.compute_liveness();
+        plan.compute_liveness(code.register_count as usize);
         plan.find_method_loads();
+        plan.loops = super::loops::Loops::collect_for_plan(code, &baseline.operations);
         Some(plan)
     }
 
@@ -520,7 +521,7 @@ impl Plan {
         if self.has_loop_count || self.materializes || self.operations.is_empty() {
             return false;
         }
-        let mut this_in = vec![u32::MAX; self.operations.len()];
+        let mut this_in = vec![u64::MAX; self.operations.len()];
         let mut visited = vec![false; self.operations.len()];
         this_in[0] = 0;
         visited[0] = true;
@@ -542,18 +543,18 @@ impl Plan {
                 | Step::StoreIndexed(..)
                 | Step::Interpret => return false,
                 Step::Store(target, _, _) => {
-                    if mask & (1_u32 << u32::from(target)) == 0 {
+                    if mask & (1_u64 << u32::from(target)) == 0 {
                         return false;
                     }
                 }
                 Step::This(dst) => {
-                    mask |= 1_u32 << u32::from(dst);
+                    mask |= 1_u64 << u32::from(dst);
                 }
                 Step::Primitive(Primitive::Move(dst, src)) => {
-                    if mask & (1_u32 << u32::from(src)) != 0 {
-                        mask |= 1_u32 << u32::from(dst);
+                    if mask & (1_u64 << u32::from(src)) != 0 {
+                        mask |= 1_u64 << u32::from(dst);
                     } else {
-                        mask &= !(1_u32 << u32::from(dst));
+                        mask &= !(1_u64 << u32::from(dst));
                     }
                 }
                 _ => {
@@ -617,7 +618,7 @@ impl Plan {
         &self.operations[index].bindings
     }
 
-    fn live_registers(&self, pc: u32) -> u32 {
+    fn live_registers(&self, pc: u32) -> u64 {
         let index = self
             .operations
             .binary_search_by_key(&pc, |op| op.pc)
@@ -625,7 +626,12 @@ impl Plan {
         self.operations[index].live
     }
 
-    fn compute_liveness(&mut self) {
+    fn compute_liveness(&mut self, register_count: usize) {
+        let register_mask = if register_count >= u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1_u64 << register_count) - 1
+        };
         loop {
             let mut changed = false;
             for index in (0..self.operations.len()).rev() {
@@ -634,7 +640,7 @@ impl Plan {
                 if op.step.falls_through() {
                     after |= self.live_registers(op.next);
                 }
-                let before = op.reads | (after & !op.writes);
+                let before = (op.reads | (after & !op.writes)) & register_mask;
                 changed |= before != op.live;
                 self.operations[index].live = before;
             }
@@ -1168,7 +1174,7 @@ extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {
     }
 }
 
-fn binding_env_unpoisoned_ref(
+pub(super) fn binding_env_unpoisoned_ref(
     callee: *const JsValue,
     global_env: &Gc<DeclarativeEnvironment>,
 ) -> bool {
@@ -1463,22 +1469,67 @@ extern "C" fn read_indexed(
     activation: *mut Activation,
     receiver: *const JsValue,
     index: i32,
-) -> *const JsValue {
+    out: *mut Value,
+) -> u8 {
     // SAFETY: any receiver points to a live native owner.
     let Some(array) = (unsafe { receiver.as_ref() }).and_then(JsValue::as_object_borrowed) else {
-        return ptr::null();
+        return 0;
     };
     if index < 0 || !array.is_array() {
-        return ptr::null();
+        return 0;
     }
     let Ok(array) = array.try_borrow() else {
-        return ptr::null();
+        return 0;
     };
-    let value = array.properties().get_indexed_data_property(index as u32);
-    // SAFETY: the activation is live and owns the next uninitialized slot.
-    value.map_or(ptr::null(), |value| unsafe {
-        (&*activation).roots.push(value)
-    })
+    let idx = index as usize;
+    match &array.properties().indexed_properties {
+        IndexedProperties::DenseI32(values) => {
+            let Some(&value) = values.get(idx) else {
+                return 0;
+            };
+            // SAFETY: caller provides a valid writable Value slot.
+            unsafe {
+                out.write(Value {
+                    bits: JsValue::new(value).jit_bits(),
+                    owner: ptr::null(),
+                });
+            }
+            return 1;
+        }
+        IndexedProperties::DenseF64(values) => {
+            let Some(&value) = values.get(idx) else {
+                return 0;
+            };
+            // SAFETY: caller provides a valid writable Value slot.
+            unsafe {
+                out.write(Value {
+                    bits: JsValue::new(value).jit_bits(),
+                    owner: ptr::null(),
+                });
+            }
+            return 1;
+        }
+        _ => {}
+    }
+    let Some(value) = array.properties().get_indexed_data_property(index as u32) else {
+        return 0;
+    };
+    let bits = value.jit_bits();
+    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        // SAFETY: the activation is live and owns the next uninitialized slot.
+        let owner = unsafe { (&*activation).roots.push(value) };
+        if owner.is_null() {
+            return 0;
+        }
+        owner
+    } else {
+        ptr::null()
+    };
+    // SAFETY: caller provides a valid writable Value slot.
+    unsafe {
+        out.write(Value { bits, owner });
+    }
+    1
 }
 
 extern "C" fn write_indexed(
@@ -1497,6 +1548,14 @@ extern "C" fn write_indexed(
     let Ok(mut array) = array.try_borrow_mut() else {
         return 0;
     };
+    if owner.is_null()
+        && bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG
+        && let IndexedProperties::DenseI32(values) = &mut array.properties_mut().indexed_properties
+        && let Some(slot) = values.get_mut(index as usize)
+    {
+        *slot = bits as i32;
+        return 1;
+    }
     let primitive;
     // SAFETY: the source is live throughout the store. Only non-owning
     // primitives are reconstructed from the unboxed word.
@@ -1511,28 +1570,54 @@ extern "C" fn write_indexed(
         return 1;
     }
 
-    let properties = array.properties();
-    let length = match &properties.indexed_properties {
-        IndexedProperties::DenseI32(values) => values.len(),
-        IndexedProperties::DenseF64(values) => values.len(),
-        IndexedProperties::DenseElement(values) => values.len(),
-        _ => return 0,
-    };
-    // A contiguous hole below the existing length can become an own data
-    // property without changing the length descriptor. Inherited properties
-    // and exotic prototype methods need the ordinary assignment path.
-    let key = PropertyKey::from(index);
-    if index as usize != length
-        || !array.extensible
-        || !properties
-            .get_own_named_data_property_value(&StaticJsStrings::LENGTH.into())
-            .and_then(JsValue::as_number)
-            .is_some_and(|length| f64::from(index) < length)
-        || !unshadowed_index(&properties.shape, &key, 4)
-    {
+    if !array.extensible {
         return 0;
     }
-    u8::from(array.properties_mut().indexed_properties.push_dense(value))
+    let key = PropertyKey::from(index);
+    let (length_slot_index, grows) = {
+        let properties = array.properties();
+        if properties.contains_key(&key) {
+            return 0;
+        }
+        let Some(length_slot) = properties.shape.lookup(&StaticJsStrings::LENGTH.into()) else {
+            return 0;
+        };
+        if length_slot.attributes.is_accessor_descriptor() {
+            return 0;
+        }
+        let Some(old_len) = properties.storage[length_slot.index as usize].as_number() else {
+            return 0;
+        };
+        let grows = f64::from(index) >= old_len;
+        if grows && !length_slot.attributes.contains(SlotAttributes::WRITABLE) {
+            return 0;
+        }
+        if !unshadowed_index(&properties.shape, &key, 4) {
+            return 0;
+        }
+        (length_slot.index as usize, grows)
+    };
+    let properties = array.properties_mut();
+    let pushed = properties
+        .indexed_properties
+        .dense_len()
+        .is_some_and(|len| len == index as usize)
+        && properties.indexed_properties.push_dense(value);
+    if !pushed {
+        properties.insert(
+            &key,
+            PropertyDescriptor::builder()
+                .value(value.clone())
+                .writable(true)
+                .enumerable(true)
+                .configurable(true)
+                .build(),
+        );
+    }
+    if grows {
+        properties.storage[length_slot_index] = JsValue::new(index + 1);
+    }
+    1
 }
 
 fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
@@ -1609,7 +1694,7 @@ extern "C" fn math_random() -> f64 {
 
 extern "C" fn math_pow(base: f64, exponent: f64) -> f64 {
     // Match ECMAScript Number::exponentiate edge cases where Rust's `f64::powf` differs.
-    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+    if exponent.is_nan() || (base.abs().to_bits() == 1.0_f64.to_bits() && exponent.is_infinite()) {
         return f64::NAN;
     }
     base.powf(exponent)

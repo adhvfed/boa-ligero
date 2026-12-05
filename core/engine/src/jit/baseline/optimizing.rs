@@ -88,11 +88,15 @@ struct Activation {
     exit_frames: Vec<Snapshot>,
     call_exit: Option<CallExit>,
     context: *mut Context,
+    tier: *mut Tier,
     boundary: *mut Boundary,
     active_frame: *const ActiveFrame,
     max_depth: usize,
     stack_floor: usize,
     profile: *const Profile,
+    loop_entries: Cell<u64>,
+    loop_iterations: Cell<u64>,
+    loop_exits: Cell<u64>,
     preempted: bool,
     #[cfg(test)]
     collect: bool,
@@ -158,7 +162,7 @@ struct SavedFrame {
     state: *const MaybeUninit<Value>,
     operands: usize,
     loop_iterations: MaybeUninit<u64>,
-    live_registers: u32,
+    live_registers: u64,
 }
 
 struct RootSlots {
@@ -739,7 +743,7 @@ fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this:
 
 impl SavedFrame {
     unsafe fn register(&self, index: usize) -> JsValue {
-        if self.live_registers & (1 << index) == 0 {
+        if self.live_registers & (1_u64 << index) == 0 {
             return JsValue::undefined();
         }
         // SAFETY: the emitter initialized each register listed in the mask.
@@ -820,6 +824,13 @@ enum Execution {
     GuardExit(Option<CallExit>),
     Preempted,
     Boundary(Outcome),
+}
+
+struct RunResult {
+    execution: Execution,
+    loop_entries: u64,
+    loop_iterations: u64,
+    loop_exits: u64,
 }
 
 impl Execution {
@@ -1895,9 +1906,10 @@ impl Tier {
         if entry.artifact.may_materialize() {
             return Some(Dispatch::Materialize(entry));
         }
-        let execution = entry.run::<false, false>(ctx, argc, continuation)?;
-        self.record(&entry, &execution, entry.artifact.reclaims_roots);
-        Some(Dispatch::Complete(execution.into_outcome()))
+        let tier_ptr = ptr::from_mut(self);
+        let run = entry.run::<false, false>(ctx, argc, continuation, tier_ptr)?;
+        self.record(&entry, &run, entry.artifact.reclaims_roots);
+        Some(Dispatch::Complete(run.execution.into_outcome()))
     }
 
     fn loop_artifact(&mut self, key: Key) -> Option<Gc<Artifact>> {
@@ -1966,21 +1978,28 @@ impl Tier {
             #[cfg(test)]
             collect: self.collect,
         };
-        let execution = entry.run::<false, true>(ctx, argc, 0)?;
+        let tier_ptr = ptr::from_mut(self);
+        let run = entry.run::<false, true>(ctx, argc, 0, tier_ptr)?;
         self.stats.prepared_entries += 1;
-        self.record(&entry, &execution, true);
-        Some(execution)
+        self.record(&entry, &run, true);
+        Some(run.execution)
     }
 
-    fn record(&mut self, entry: &PreparedEntry, execution: &Execution, from_loop: bool) {
+    fn record(&mut self, entry: &PreparedEntry, run: &RunResult, from_loop: bool) {
         self.stats.entries += 1;
-        if matches!(execution, Execution::Preempted) {
+        self.stats.loop_entries = self.stats.loop_entries.saturating_add(run.loop_entries);
+        self.stats.loop_iterations = self
+            .stats
+            .loop_iterations
+            .saturating_add(run.loop_iterations);
+        self.stats.loop_exits = self.stats.loop_exits.saturating_add(run.loop_exits);
+        if matches!(run.execution, Execution::Preempted) {
             return;
         }
         let artifact = &entry.artifact;
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
-        let Execution::GuardExit(call_exit) = execution else {
+        let Execution::GuardExit(call_exit) = &run.execution else {
             artifact.misses.set(0);
             return;
         };
@@ -2010,7 +2029,8 @@ impl PreparedEntry {
         ctx: &mut Context,
         argc: usize,
         continuation: u32,
-    ) -> Option<Execution> {
+        tier: *mut Tier,
+    ) -> Option<RunResult> {
         let artifact = &self.artifact;
         debug_assert_eq!(MATERIALIZES, artifact.may_materialize());
         let limits = ctx.runtime_limits();
@@ -2060,10 +2080,14 @@ impl PreparedEntry {
         });
         let mut activation = Activation {
             context: ptr::from_mut(ctx),
+            tier,
             roots: RootSlots::new(),
             objects: ObjectRoots::new(),
             exit_frames: Vec::new(),
             call_exit: None,
+            loop_entries: Cell::new(0),
+            loop_iterations: Cell::new(0),
+            loop_exits: Cell::new(0),
             preempted: false,
             boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
             active_frame: ptr::null(),
@@ -2113,17 +2137,26 @@ impl PreparedEntry {
             &raw mut result,
             1,
         );
+        let finish = |execution: Execution, activation: &Activation| RunResult {
+            execution,
+            loop_entries: activation.loop_entries.get(),
+            loop_iterations: activation.loop_iterations.get(),
+            loop_exits: activation.loop_exits.get(),
+        };
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
             if let Some(outcome) = boundary.outcome.take() {
-                return Some(Execution::Boundary(outcome));
+                return Some(finish(Execution::Boundary(outcome), &activation));
             }
             resumed_nested = boundary.resumed_nested;
             boundary.remove_frame(ctx);
         }
         if completed != 0 {
             // SAFETY: the VM inputs and activation roots are both still live.
-            return Some(Execution::Return(unsafe { result.clone_value() }));
+            return Some(finish(
+                Execution::Return(unsafe { result.clone_value() }),
+                &activation,
+            ));
         }
         let frames = std::mem::take(&mut activation.exit_frames);
         with_roots(&activation.objects, || {
@@ -2146,12 +2179,13 @@ impl PreparedEntry {
             }
         });
         if activation.preempted {
-            return Some(Execution::Preempted);
+            return Some(finish(Execution::Preempted, &activation));
         }
         if resumed_nested {
-            return Some(Execution::Boundary(Outcome::Exit));
+            return Some(finish(Execution::Boundary(Outcome::Exit), &activation));
         }
-        Some(Execution::GuardExit(activation.call_exit))
+        let call_exit = activation.call_exit.take();
+        Some(finish(Execution::GuardExit(call_exit), &activation))
     }
 }
 
@@ -2259,13 +2293,13 @@ fn try_ordinary_call(
         Dispatch::Materialize(entry) => {
             // The constructor runs through the live baseline scheduler, so
             // the backend must be accessible while generated code is paused.
-            let execution = entry.run::<true, false>(ctx, argc, next)?;
+            let run = entry.run::<true, false>(ctx, argc, next, ptr::null_mut())?;
             with_native_backend(ctx, |_, backend| {
                 if let Some(tier) = &mut backend.optimizing {
-                    tier.record(&entry, &execution, false);
+                    tier.record(&entry, &run, false);
                 }
             });
-            execution.into_outcome()
+            run.execution.into_outcome()
         }
     };
     match outcome {

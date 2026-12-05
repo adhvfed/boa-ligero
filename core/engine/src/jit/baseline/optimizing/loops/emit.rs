@@ -685,9 +685,19 @@ pub(super) fn compile(tier: &mut Tier, site: &Site, layout: Layout) -> Option<Ke
     // SAFETY: the function above has this signature, and the tier owns its
     // code until every activation has returned.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+    let register_inputs = layout
+        .inputs
+        .iter()
+        .map(|input| match input.source {
+            Source::Register(reg) => Some((reg, input.kind)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Vec::into_boxed_slice);
     Some(Kernel {
         entry,
         inputs: layout.inputs.into_iter().collect(),
+        register_inputs,
         arrays: layout.arrays,
         exits,
     })

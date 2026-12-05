@@ -16,6 +16,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use boa_ast::scope::BindingLocatorScope;
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, JumpTableData, MemFlags, SigRef, Value, condcodes::IntCC, types,
 };
@@ -25,6 +26,8 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     Context, JsObject, JsValue,
+    builtins::function::OrdinaryFunction,
+    environments::Environment,
     jit::{compile_clock::CompileClock, with_native_backend},
     object::IndexedProperties,
     vm::{
@@ -40,7 +43,7 @@ use super::{
         Operation,
         primitive::{Binary, Primitive},
     },
-    HOT_LOOP_ITERATIONS, Tier,
+    HOT_LOOP_ITERATIONS, Tier, Value as NativeValue,
 };
 
 mod analysis;
@@ -121,16 +124,10 @@ impl Loops {
         sites.into_boxed_slice()
     }
 
-    /// Whether a kernel can run every loop of a function. A kernel keeps
-    /// numbers unboxed across a whole loop. The call-based optimizing tier
-    /// reads each array element through a helper, so it runs such a loop
-    /// ten times slower.
-    pub(in crate::jit::baseline) fn covers_every_loop(
-        code: &CodeBlock,
-        operations: &[Operation],
-    ) -> bool {
+    /// Collect kernel-eligible loop sites for an optimizing-tier [`super::graph::Plan`].
+    pub(super) fn collect_for_plan(code: &CodeBlock, operations: &[Operation]) -> Box<[Site]> {
         if code.register_count as usize > MAX_REGISTERS {
-            return false;
+            return Box::default();
         }
         let mut ranges = FxHashMap::<u32, usize>::default();
         for (index, operation) in operations.iter().enumerate() {
@@ -139,12 +136,23 @@ impl Loops {
             }
         }
         if ranges.is_empty() {
-            return false;
+            return Box::default();
         }
         let live = Liveness::new(code, operations);
-        ranges
+        let range_count = ranges.len();
+        let mut sites: Vec<_> = ranges
             .into_iter()
-            .all(|(header, last)| Site::new(operations, &live, header, last, 0).is_some())
+            .filter_map(|(header, last)| Site::new(operations, &live, header, last, 1))
+            .collect();
+        if sites.len() < range_count {
+            // Functions with outer non-kernel loops (e.g. inner carry loops) wait a
+            // few arrivals so 0-iteration loops do not trigger kernel compilation.
+            for site in &sites {
+                site.countdown.set(8);
+            }
+        }
+        sites.sort_unstable_by_key(|site| site.header);
+        sites.into_boxed_slice()
     }
 
     /// Keep sites at the addresses embedded in their function's code.
@@ -393,6 +401,168 @@ impl Kind {
             Self::Object(_) => value.is_object().then_some(0),
         }
     }
+
+    /// Unbox a [`NativeValue`] directly without touching or cloning `JsValue`s.
+    #[inline]
+    fn encode_native(self, value: NativeValue) -> Option<u64> {
+        use std::cmp::Ordering;
+
+        let kind = value.bits & JsValue::JIT_KIND_MASK;
+        match self {
+            Self::Int => match kind.cmp(&JsValue::JIT_INT32_TAG) {
+                Ordering::Equal => Some(u64::from(value.bits as u32)),
+                Ordering::Less => {
+                    let float = f64::from_bits(value.bits);
+                    let int = float as i32;
+                    // Bit equality also rejects `-0.0`, whose sign bit differs from `+0.0`.
+                    (f64::from(int).to_bits() == value.bits).then_some(u64::from(int as u32))
+                }
+                Ordering::Greater => None,
+            },
+            Self::Double => match kind.cmp(&JsValue::JIT_INT32_TAG) {
+                Ordering::Less => Some(value.bits),
+                Ordering::Equal => Some(f64::from(value.bits as i32).to_bits()),
+                Ordering::Greater => None,
+            },
+            Self::Bool => {
+                if value.bits == JsValue::from(false).jit_bits() {
+                    Some(0)
+                } else if value.bits == JsValue::from(true).jit_bits() {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            Self::Undefined => (value.bits == JsValue::undefined().jit_bits()).then_some(0),
+            Self::Object(_) => {
+                (kind == JsValue::JIT_FIRST_POINTER_TAG && !value.owner.is_null()).then_some(0)
+            }
+        }
+    }
+
+    /// Re-box a kernel output register directly into a [`NativeValue`].
+    #[inline]
+    fn decode_native(self, raw: u64, inputs: &[NativeValue]) -> NativeValue {
+        match self {
+            Self::Int => NativeValue {
+                bits: JsValue::JIT_INT32_TAG | u64::from(raw as u32),
+                owner: ptr::null(),
+            },
+            Self::Double => NativeValue {
+                bits: JsValue::new(f64::from_bits(raw)).jit_bits(),
+                owner: ptr::null(),
+            },
+            Self::Bool => NativeValue {
+                bits: JsValue::from(raw != 0).jit_bits(),
+                owner: ptr::null(),
+            },
+            Self::Undefined => NativeValue {
+                bits: JsValue::undefined().jit_bits(),
+                owner: ptr::null(),
+            },
+            Self::Object(input) => inputs[usize::from(input)],
+        }
+    }
+}
+
+pub(super) struct OptimizedLoopEnv<'a> {
+    activation: &'a super::Activation,
+    function: &'a super::Function,
+    registers: &'a mut [NativeValue],
+    receiver: NativeValue,
+    callee: *const JsValue,
+}
+
+impl OptimizedLoopEnv<'_> {
+    #[inline]
+    fn root_value(&self, value: JsValue) -> Option<NativeValue> {
+        let bits = value.jit_bits();
+        if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+            let owner = self.activation.roots.push(value);
+            if owner.is_null() {
+                return None;
+            }
+            Some(NativeValue { bits, owner })
+        } else {
+            Some(NativeValue {
+                bits,
+                owner: ptr::null(),
+            })
+        }
+    }
+}
+
+fn read_named_optimized(
+    function: &super::Function,
+    object: &JsObject,
+    ic: u32,
+    length: bool,
+) -> Option<JsValue> {
+    if length && object.is_array() {
+        return Some(object.try_borrow().ok()?.properties().storage[0].clone());
+    }
+    if !object.uses_ordinary_named_reads() {
+        return None;
+    }
+    let ic = &function.code().ic[ic as usize];
+    let own = {
+        let borrowed = object.try_borrow().ok()?;
+        ic.read_data(&borrowed)
+    };
+    own.or_else(|| ic.read_chain_value(object))
+}
+
+fn read_binding_optimized(
+    function: &super::Function,
+    callee: *const JsValue,
+    index: u32,
+) -> Option<JsValue> {
+    if !super::graph::binding_env_unpoisoned_ref(callee, function.realm.environment()) {
+        return None;
+    }
+    let locator = &function.code().bindings[index as usize];
+    match locator.scope() {
+        BindingLocatorScope::GlobalDeclarative => {
+            function.realm.environment().get(locator.binding_index())
+        }
+        BindingLocatorScope::Stack(env_index) => {
+            // SAFETY: callee owner remains live for the activation.
+            let object = (unsafe { callee.as_ref() })?.as_object_borrowed()?;
+            if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
+                return None;
+            }
+            let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
+            let Environment::Declarative(environment) =
+                ordinary.environments.get(env_index as usize)?
+            else {
+                return None;
+            };
+            if environment.is_function() && environment.poisoned() {
+                return None;
+            }
+            environment.get(locator.binding_index())
+        }
+        BindingLocatorScope::GlobalObject => None,
+    }
+}
+
+fn read_global_optimized(
+    function: &super::Function,
+    callee: *const JsValue,
+    index: u32,
+    ic: u32,
+) -> Option<JsValue> {
+    if !function.code().bindings[index as usize].is_global()
+        || !super::graph::binding_env_unpoisoned_ref(callee, function.realm.environment())
+    {
+        return None;
+    }
+    let global = function.realm.global_object();
+    if !global.uses_ordinary_property_reads() {
+        return None;
+    }
+    let borrowed = global.try_borrow().ok()?;
+    function.code().ic[ic as usize].read_data(&borrowed)
 }
 
 /// A value that stays the same for as long as a kernel runs.
@@ -421,6 +591,67 @@ impl Source {
                 } else {
                     try_read_by_name_or_chain::<false>(object, context, ic.into())
                 }
+            }
+        }
+    }
+
+    /// Cold-path read for layout inference from an optimizing-tier frame.
+    fn read_optimized_value(
+        self,
+        env: &OptimizedLoopEnv<'_>,
+        inputs: &[JsValue],
+    ) -> Option<JsValue> {
+        match self {
+            Self::Register(register) => {
+                // SAFETY: spilled register owners remain live for the activation.
+                Some(unsafe { env.registers[usize::from(register)].clone_value() })
+            }
+            Self::This => {
+                if !env.function.code().strict()
+                    && !unsafe { env.receiver.owner.as_ref() }.is_some_and(JsValue::is_object)
+                {
+                    return None;
+                }
+                // SAFETY: receiver owner remains live for the activation.
+                Some(unsafe { env.receiver.clone_value() })
+            }
+            Self::Binding(index) => read_binding_optimized(env.function, env.callee, index),
+            Self::Global(index, ic) => read_global_optimized(env.function, env.callee, index, ic),
+            Self::Named(object, ic, length) => {
+                let object = inputs[usize::from(object)].as_object_borrowed()?;
+                read_named_optimized(env.function, &object, ic, length)
+            }
+        }
+    }
+
+    /// Hot-path read for executing a compiled kernel directly from an optimizing-tier frame.
+    #[inline]
+    fn read_optimized_native(
+        self,
+        env: &OptimizedLoopEnv<'_>,
+        inputs: &[NativeValue],
+    ) -> Option<NativeValue> {
+        match self {
+            Self::Register(register) => Some(env.registers[usize::from(register)]),
+            Self::This => {
+                if !env.function.code().strict()
+                    && !unsafe { env.receiver.owner.as_ref() }.is_some_and(JsValue::is_object)
+                {
+                    return None;
+                }
+                Some(env.receiver)
+            }
+            Self::Binding(index) => {
+                env.root_value(read_binding_optimized(env.function, env.callee, index)?)
+            }
+            Self::Global(index, ic) => {
+                env.root_value(read_global_optimized(env.function, env.callee, index, ic)?)
+            }
+            Self::Named(object, ic, length) => {
+                // SAFETY: earlier input owners stay live for the entire activation.
+                let object = (unsafe { inputs[usize::from(object)].owner.as_ref() })?
+                    .as_object_borrowed()?;
+                env.root_value(read_named_optimized(env.function, &object, ic, length)?)
             }
         }
     }
@@ -656,6 +887,46 @@ impl Site {
         builder.switch_to_block(interpret);
     }
 
+    pub(super) fn countdown_ptr(&self) -> *const u32 {
+        self.countdown.as_ptr()
+    }
+
+    pub(super) fn read_registers(&self) -> u64 {
+        self.operations
+            .iter()
+            .fold(0, |mask, op| mask | op.step.effects().0)
+    }
+
+    pub(super) fn written_registers(&self) -> u64 {
+        self.operations
+            .iter()
+            .fold(0, |mask, op| mask | op.step.effects().1)
+    }
+
+    pub(super) fn spill_registers(&self) -> u64 {
+        self.operations[0].live & (self.read_registers() | self.written_registers())
+    }
+
+    pub(super) fn normal_exit_written_registers(&self) -> Option<u64> {
+        self.exits
+            .first()
+            .map(|(_, live)| *live & self.written_registers())
+    }
+
+    pub(super) fn operation_pcs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.operations.iter().map(|op| op.pc)
+    }
+
+    pub(super) fn exit_pcs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.exits.iter().map(|(pc, _)| *pc)
+    }
+
+    pub(super) fn all_pcs_in(&self, blocks: &FxHashMap<u32, Block>) -> bool {
+        self.operation_pcs()
+            .chain(self.exit_pcs())
+            .all(|pc| blocks.contains_key(&pc))
+    }
+
     /// The operand of the jump table for a resume point. Zero means that no
     /// kernel ran.
     fn resume_point(&self, target: Target) -> u32 {
@@ -668,6 +939,14 @@ impl Site {
 
     fn preempt_resume_point(&self) -> u32 {
         (self.operations.len() + self.exits.len() + 1) as u32
+    }
+
+    fn preempt_resume_point_for(&self, target: Target) -> u32 {
+        let offset = match target {
+            Target::Inside(index) => index,
+            Target::Outside(index) => self.operations.len() + index,
+        };
+        (self.operations.len() + self.exits.len() + 1 + offset) as u32
     }
 
     fn target_pc(&self, target: Target) -> u32 {
@@ -724,6 +1003,11 @@ impl Site {
         }
         drop(kernels);
 
+        self.update_balance(&exit);
+        Some(LoopEnterOutcome::Resume(self.resume_point(exit.target)))
+    }
+
+    fn update_balance(&self, exit: &Completed) {
         let iterations = i32::try_from(exit.iterations).unwrap_or(i32::MAX);
         let cost = ENTRY_COST
             + if exit.failed.is_some() {
@@ -746,7 +1030,46 @@ impl Site {
         } else {
             self.countdown.set(1);
         }
-        Some(LoopEnterOutcome::Resume(self.resume_point(exit.target)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_and_run_optimized(
+        &self,
+        context: &mut Context,
+        tier_ptr: *mut Tier,
+        env: &mut OptimizedLoopEnv<'_>,
+        loop_iterations: *mut u64,
+    ) -> Option<Completed> {
+        if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
+            self.delay();
+            return None;
+        }
+        self.attempts.set(self.attempts.get() + 1);
+        let mut compile_with_tier = |tier: &mut Tier, context: &mut Context| {
+            let clock = CompileClock::start();
+            let kernel = Layout::new_optimized(self, env)
+                .and_then(|layout| emit::compile(tier, self, layout));
+            Tier::record_compile_time(&mut tier.stats, clock);
+            let kernel = kernel?;
+            tier.stats.loop_compiled += 1;
+            let exit = kernel.run_optimized(context, env, loop_iterations);
+            self.kernels.borrow_mut().push(kernel);
+            exit
+        };
+        if tier_ptr.is_null() {
+            with_native_backend(context, |context, backend| {
+                let tier = backend.optimizing.as_deref_mut()?;
+                compile_with_tier(tier, context)
+            })
+            .flatten()
+        } else {
+            // SAFETY: non-materializing optimized entries run while `Tier::invoke` /
+            // `Tier::invoke_prepared` holds exclusive access to `Tier` and never
+            // re-enters `Tier` except through this cold non-reentrant helper.
+            let tier = unsafe { &mut *tier_ptr };
+            compile_with_tier(tier, context)
+        }
     }
 
     /// Run the boxed loop for a while. Each delay is longer than the last.
@@ -760,6 +1083,110 @@ impl Site {
 enum LoopEnterOutcome {
     Resume(u32),
     Preempt(Target),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "direct optimizing-to-loop-kernel ABI passes register buffer and frame metadata in registers"
+)]
+pub(super) extern "C" fn enter_optimized_loop(
+    activation_ptr: *mut super::Activation,
+    site: *const Site,
+    function: *const super::Function,
+    registers: *mut NativeValue,
+    receiver_bits: u64,
+    receiver_owner: *const JsValue,
+    callee_owner: *const JsValue,
+    loop_iterations: *mut u64,
+) -> u32 {
+    // SAFETY: the optimizing caller has exclusive access to the context and activation,
+    // and keeps `site`, `function`, and `registers` alive across this call.
+    let (site, function) = unsafe { (&*site, &*function) };
+    let (context, tier_ptr) = unsafe { (&mut *(*activation_ptr).context, (*activation_ptr).tier) };
+    if context.requires_exact_instruction_budget()
+        || context.runtime_limits().loop_iteration_limit() != u64::MAX
+    {
+        if site.countdown.get() == 0 {
+            site.delay();
+        }
+        return 0;
+    }
+    if context.preemption_countdown <= 0 && context.check_jit_preemption().is_err() {
+        // SAFETY: no shared reference to `activation_ptr` exists yet.
+        unsafe { (*activation_ptr).preempted = true };
+        return site.preempt_resume_point_for(Target::Inside(0));
+    }
+
+    // SAFETY: emitter sized `registers` to `function.code().register_count`.
+    let registers = unsafe {
+        std::slice::from_raw_parts_mut(registers, function.code().register_count as usize)
+    };
+    let mut env = OptimizedLoopEnv {
+        // SAFETY: shared reference ends before any mutable write to `activation_ptr`.
+        activation: unsafe { &*activation_ptr },
+        function,
+        registers,
+        receiver: NativeValue {
+            bits: receiver_bits,
+            owner: receiver_owner,
+        },
+        callee: callee_owner,
+    };
+
+    let exit = {
+        let kernels = site.kernels.borrow();
+        kernels
+            .iter()
+            .find_map(|kernel| kernel.run_optimized(context, &mut env, loop_iterations))
+    };
+    let exit = if let Some(exit) = exit {
+        exit
+    } else {
+        let Some(exit) =
+            site.compile_and_run_optimized(context, tier_ptr, &mut env, loop_iterations)
+        else {
+            if site.countdown.get() == 0 {
+                site.delay();
+            }
+            return 0;
+        };
+        exit
+    };
+
+    env.activation
+        .loop_entries
+        .set(env.activation.loop_entries.get() + 1);
+    env.activation.loop_iterations.set(
+        env.activation
+            .loop_iterations
+            .get()
+            .saturating_add(exit.iterations),
+    );
+    if exit.failed == Some(Failure::Preempt) {
+        site.countdown.set(1);
+        if context.check_jit_preemption().is_ok() {
+            return site.resume_point(exit.target);
+        }
+        // SAFETY: `env` and all shared references to `activation_ptr` end here.
+        unsafe { (*activation_ptr).preempted = true };
+        return site.preempt_resume_point_for(exit.target);
+    }
+    if exit.failed.is_some() {
+        env.activation
+            .loop_exits
+            .set(env.activation.loop_exits.get() + 1);
+        if let Some(Failure::Overflow) = exit.failed
+            && let Target::Inside(index) = exit.target
+        {
+            let op = &site.operations[index];
+            if op.overflowed.replace(true) {
+                op.wide.set(true);
+                site.kernels.borrow_mut().clear();
+            }
+        }
+    }
+    site.update_balance(&exit);
+    site.resume_point(exit.target)
 }
 
 extern "C" fn enter(context: *mut Context, site: *const Site) -> u32 {
@@ -841,6 +1268,7 @@ struct Activation {
 struct Kernel {
     entry: Entry,
     inputs: Box<[Input]>,
+    register_inputs: Option<Box<[(u8, Kind)]>>,
     arrays: ArrayVec<Array, MAX_ARRAYS>,
     exits: Box<[Exit]>,
 }
@@ -947,6 +1375,131 @@ impl Kernel {
         }
         let frame = context.vm.frame_mut();
         frame.loop_iteration_count = frame.loop_iteration_count.wrapping_add(iterations);
+        Some(Completed {
+            target: exit.target,
+            failed: exit.failed,
+            iterations,
+        })
+    }
+
+    /// Run the kernel directly against an optimizing-tier frame's spilled register buffer.
+    #[inline]
+    fn run_optimized(
+        &self,
+        context: &mut Context,
+        env: &mut OptimizedLoopEnv<'_>,
+        loop_iterations: *mut u64,
+    ) -> Option<Completed> {
+        let limit = u64::from(context.preemption_countdown.max(1).cast_unsigned());
+        let mut activation = Activation {
+            limit,
+            inputs: [MaybeUninit::uninit(); MAX_INPUTS],
+            views: [MaybeUninit::uninit(); MAX_ARRAYS],
+            registers: [MaybeUninit::uninit(); MAX_REGISTERS],
+            dirty: MaybeUninit::uninit(),
+            iterations: MaybeUninit::uninit(),
+        };
+        let mut inputs = [MaybeUninit::<NativeValue>::uninit(); MAX_INPUTS];
+        if let Some(register_inputs) = &self.register_inputs {
+            for (index, &(reg, kind)) in register_inputs.iter().enumerate() {
+                let value = env.registers[usize::from(reg)];
+                activation.inputs[index].write(kind.encode_native(value)?);
+                inputs[index].write(value);
+            }
+        } else {
+            for (index, (input, slot)) in self.inputs.iter().zip(&mut activation.inputs).enumerate()
+            {
+                // SAFETY: `inputs[..index]` were initialized in previous iterations.
+                let prefix = unsafe {
+                    std::slice::from_raw_parts(inputs.as_ptr().cast::<NativeValue>(), index)
+                };
+                let value = input.source.read_optimized_native(env, prefix)?;
+                slot.write(input.kind.encode_native(value)?);
+                inputs[index].write(value);
+            }
+        }
+        // SAFETY: `inputs[..self.inputs.len()]` are initialized.
+        let inputs = unsafe {
+            std::slice::from_raw_parts(inputs.as_ptr().cast::<NativeValue>(), self.inputs.len())
+        };
+
+        let exit = {
+            let mut objects = ArrayVec::<_, MAX_ARRAYS>::new();
+            for array in &self.arrays {
+                let owner = inputs[usize::from(array.input)].owner;
+                // SAFETY: input owners stay live for the entire optimizing activation.
+                let object = (unsafe { owner.as_ref() })?.as_object_borrowed()?;
+                if !object.is_array() {
+                    return None;
+                }
+                objects.push(object);
+            }
+            let mut borrows = ArrayVec::<_, MAX_ARRAYS>::new();
+            for (index, array) in self.arrays.iter().enumerate() {
+                if let Some(same) = objects[..index]
+                    .iter()
+                    .position(|existing| JsObject::equals(existing, &objects[index]))
+                {
+                    if self.arrays[same].element != array.element {
+                        return None;
+                    }
+                    activation.views[index] = activation.views[same];
+                    continue;
+                }
+                let mut borrowed = objects[index].try_borrow_mut().ok()?;
+                let view = match (
+                    &mut borrowed.properties_mut().indexed_properties,
+                    array.element,
+                ) {
+                    (IndexedProperties::DenseI32(values), Kind::Int) => View {
+                        data: values.as_mut_ptr().cast(),
+                        len: values.len() as u64,
+                    },
+                    (IndexedProperties::DenseF64(values), Kind::Double) => View {
+                        data: values.as_mut_ptr().cast(),
+                        len: values.len() as u64,
+                    },
+                    _ => return None,
+                };
+                if view.len > i32::MAX as u64 {
+                    return None;
+                }
+                activation.views[index].write(view);
+                borrows.push(borrowed);
+            }
+            (self.entry)(&raw mut activation)
+        };
+
+        // SAFETY: every exit initializes the dirty bits, the iteration count,
+        // and the primitive registers that it writes.
+        let (dirty, iterations) = unsafe {
+            (
+                activation.dirty.assume_init(),
+                activation.iterations.assume_init(),
+            )
+        };
+        context.preemption_countdown = context
+            .preemption_countdown
+            .saturating_sub(i32::try_from(iterations).unwrap_or(i32::MAX));
+        let exit = &self.exits[exit as usize];
+        for &(register, kind, conditional) in &exit.writes {
+            if conditional && dirty & bit(register) == 0 {
+                continue;
+            }
+            let raw = if matches!(kind, Kind::Undefined | Kind::Object(_)) {
+                0
+            } else {
+                // SAFETY: as above.
+                unsafe { activation.registers[usize::from(register)].assume_init() }
+            };
+            env.registers[usize::from(register)] = kind.decode_native(raw, inputs);
+        }
+        if !loop_iterations.is_null() {
+            // SAFETY: emitter passes a live stack slot when loop iterations are tracked.
+            unsafe {
+                *loop_iterations = (*loop_iterations).wrapping_add(iterations);
+            }
+        }
         Some(Completed {
             target: exit.target,
             failed: exit.failed,
