@@ -19,6 +19,7 @@ use crate::{
     },
     property::PropertyKey,
     string::StaticJsStrings,
+    value::IntegerOrInfinity,
     vm::{CodeBlock, Constant, Instruction, opcode::RegisterOperand},
 };
 
@@ -730,15 +731,17 @@ pub(super) enum Intrinsic {
     MathPow,
     ArrayPush,
     ArrayPop,
+    StringCharCodeAt,
+    StringCharAt,
 }
 
 impl Intrinsic {
     /// The built-in that a callee is, when it takes `arguments` arguments.
     pub(super) fn of(callee: &JsValue, arguments: usize) -> Option<Self> {
-        use crate::builtins::{array::Array, math::Math};
+        use crate::builtins::{array::Array, math::Math, string::String as JsStringBuiltin};
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
-        let candidates: [(NativeFunctionPointer, Self); 11] = [
+        let candidates: [(NativeFunctionPointer, Self); 13] = [
             (Math::sqrt, Self::Sqrt),
             (Math::floor, Self::Floor),
             (Math::ceil, Self::Ceil),
@@ -750,6 +753,8 @@ impl Intrinsic {
             (Math::pow, Self::MathPow),
             (Array::push, Self::ArrayPush),
             (Array::pop, Self::ArrayPop),
+            (JsStringBuiltin::char_code_at, Self::StringCharCodeAt),
+            (JsStringBuiltin::char_at, Self::StringCharAt),
         ];
         let (_, kind) = candidates
             .into_iter()
@@ -1052,16 +1057,55 @@ extern "C" fn read(
 ) -> *const JsValue {
     // SAFETY: the generated guard provides a live owner and rooted metadata.
     let result = unsafe {
-        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+        let Some(value) = receiver.as_ref() else {
             return ptr::null();
         };
-        if !object.uses_ordinary_named_reads() {
+        if let Some(object) = value.as_object_borrowed() {
+            if !object.uses_ordinary_named_reads() {
+                return ptr::null();
+            }
+            let Ok(object) = object.try_borrow() else {
+                return ptr::null();
+            };
+            (&*function).code().ic[index].read_data_deep(&object)
+        } else if let Some(string) = value.as_string_borrowed() {
+            let ic = &(&*function).code().ic[index];
+            if ic.name == StaticJsStrings::LENGTH {
+                i32::try_from(string.len()).ok().map(JsValue::new)
+            } else {
+                let key = PropertyKey::from(ic.name.clone());
+                if !matches!(key, PropertyKey::String(_)) {
+                    return ptr::null();
+                }
+                let prototype = (&*function)
+                    .realm
+                    .intrinsics()
+                    .constructors()
+                    .string()
+                    .prototype();
+                if !prototype.is::<crate::JsString>() && !prototype.uses_ordinary_named_reads() {
+                    return ptr::null();
+                }
+                let Ok(prototype) = prototype.try_borrow() else {
+                    return ptr::null();
+                };
+                let Some(slot) = prototype.shape().lookup(&key) else {
+                    return ptr::null();
+                };
+                if slot.attributes.intersects(
+                    SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET,
+                ) {
+                    return ptr::null();
+                }
+                prototype
+                    .properties()
+                    .storage
+                    .get(slot.index as usize)
+                    .cloned()
+            }
+        } else {
             return ptr::null();
         }
-        let Ok(object) = object.try_borrow() else {
-            return ptr::null();
-        };
-        (&*function).code().ic[index].read_data_deep(&object)
     };
     // SAFETY: the activation is live and owns the next uninitialized slot.
     result.map_or(ptr::null(), |value| unsafe {
@@ -1703,4 +1747,71 @@ extern "C" fn array_pop(
         out.write(Value { bits, owner });
     }
     1
+}
+
+fn string_index(bits: u64, owner: *const JsValue) -> Option<IntegerOrInfinity> {
+    if !owner.is_null() {
+        return None;
+    }
+    // SAFETY: a null owner denotes a valid non-owning primitive.
+    let value = unsafe { JsValue::from_jit_primitive(bits) };
+    if value.is_undefined() {
+        Some(IntegerOrInfinity::Integer(0))
+    } else {
+        value.as_number().map(IntegerOrInfinity::from)
+    }
+}
+
+extern "C" fn string_char_code_at(
+    receiver_owner: *const JsValue,
+    arg_bits: u64,
+    arg_owner: *const JsValue,
+) -> u64 {
+    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
+    let Some(string) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_string_borrowed)
+    else {
+        return JsValue::null().jit_bits();
+    };
+    let Some(position) = string_index(arg_bits, arg_owner) else {
+        return JsValue::null().jit_bits();
+    };
+    match position {
+        IntegerOrInfinity::Integer(index) => {
+            if let Ok(index) = usize::try_from(index)
+                && let Some(unit) = string.code_unit_at(index)
+            {
+                JsValue::new(i32::from(unit)).jit_bits()
+            } else {
+                JsValue::nan().jit_bits()
+            }
+        }
+        IntegerOrInfinity::PositiveInfinity | IntegerOrInfinity::NegativeInfinity => {
+            JsValue::nan().jit_bits()
+        }
+    }
+}
+
+extern "C" fn string_char_at(
+    activation: *mut Activation,
+    receiver_owner: *const JsValue,
+    arg_bits: u64,
+    arg_owner: *const JsValue,
+) -> *const JsValue {
+    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
+    let Some(string) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_string_borrowed)
+    else {
+        return ptr::null();
+    };
+    let Some(position) = string_index(arg_bits, arg_owner) else {
+        return ptr::null();
+    };
+    let result: JsValue = match position {
+        IntegerOrInfinity::Integer(index) if index >= 0 && (index as usize) < string.len() => {
+            let index = index as usize;
+            crate::js_string!(string.get_expect(index..=index)).into()
+        }
+        _ => crate::js_string!().into(),
+    };
+    // SAFETY: activation is live and roots.push returns null when full.
+    unsafe { (*activation).roots.push(result) }
 }
