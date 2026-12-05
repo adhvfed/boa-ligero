@@ -1,6 +1,6 @@
 //! Interpreter handlers for compiler-proven final uses of temporaries.
 
-use std::{ops::ControlFlow, ptr::NonNull};
+use std::ptr::NonNull;
 
 use super::{Argument, Opcode, REGISTER_INSTRUCTION_WIDTH, RegisterOperand};
 use crate::{Context, JsValue, vm::CompletionRecord};
@@ -65,10 +65,44 @@ pub(super) unsafe fn pop_to_accumulator(
     false
 }
 
+#[cold]
+#[inline(never)]
+fn dispatch_canonical_cold(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    Opcode::dispatch_canonical(context, pc, completion)
+}
+
+#[cold]
+#[inline(never)]
+fn checked_return_construct_cold(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    if !context.vm.return_value.is_object() {
+        let index = context.vm.frame().this_index();
+        let receiver = &mut context.vm.stack.stack[index];
+        if !receiver.is_object() {
+            return Opcode::dispatch_canonical(context, pc, completion);
+        }
+        // The receiver's slot retires with the frame. Move it to the result.
+        context.vm.return_value = std::mem::take(receiver);
+    }
+    if !charge_extra(context, 1) {
+        return Opcode::dispatch_canonical(context, pc, completion);
+    }
+    let result = context.vm.take_return_value();
+    context.return_from_interpreter(result, pc + 2, completion)
+}
+
 /// Return the value of a register from a function that is not a constructor.
 /// The instructions that follow it are `CheckReturn` and `Return`, which have
-/// no operands, so the handler runs all three. With `TAKE`, the register's value
-/// moves out instead of being copied.
+/// no operands, so the handler runs all three. Because the frame's register
+/// file is discarded immediately upon return, both `RETURN_COPY` and
+/// `RETURN_TAKE` move the value out of the register without cloning it.
 pub(super) unsafe fn return_register<const TAKE: bool>(
     context: &mut Context,
     pc: u32,
@@ -77,10 +111,10 @@ pub(super) unsafe fn return_register<const TAKE: bool>(
 ) -> bool {
     #[cfg(test)]
     if context.vm.fused_register_returns_disabled {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical_cold(context, pc, completion);
     }
     if use_canonical(context) || context.vm.frame().construct() || !charge_extra(context, 2) {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical_cold(context, pc, completion);
     }
     // SAFETY: The interpreter owns the operand stream through decoding.
     let (src, width) = RegisterOperand::decode(unsafe { operands.as_ref() }, 0);
@@ -88,19 +122,10 @@ pub(super) unsafe fn return_register<const TAKE: bool>(
     {
         context.vm.fused_register_returns += 1;
     }
-    context.vm.frame_mut().pc = pc + 1 + width as u32 + 2;
-    let value = if TAKE {
-        context.vm.take_register(src.into())
-    } else {
-        context.vm.get_register(src.into()).clone()
-    };
+    let _ = TAKE;
+    let value = context.vm.take_register(src.into());
     context.vm.return_value.overwrite(JsValue::undefined());
-    if let ControlFlow::Break(record) = context.handle_return_value(value) {
-        *completion = Some(record);
-        true
-    } else {
-        false
-    }
+    context.return_from_interpreter(value, pc + 1 + width as u32 + 2, completion)
 }
 
 pub(super) unsafe fn checked_return(
@@ -110,29 +135,16 @@ pub(super) unsafe fn checked_return(
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     if use_canonical(context) {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical_cold(context, pc, completion);
     }
-    let frame = context.vm.frame();
-    if frame.construct() && !context.vm.return_value.is_object() {
-        let index = frame.this_index();
-        let receiver = &mut context.vm.stack.stack[index];
-        if !receiver.is_object() {
-            return Opcode::dispatch_canonical(context, pc, completion);
-        }
-        // The receiver's slot retires with the frame. Move it to the result.
-        context.vm.return_value = std::mem::take(receiver);
+    if context.vm.frame().construct() {
+        return checked_return_construct_cold(context, pc, completion);
     }
-
     if !charge_extra(context, 1) {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical_cold(context, pc, completion);
     }
-    context.vm.frame_mut().pc = pc + 2;
-    if let ControlFlow::Break(record) = context.handle_return() {
-        *completion = Some(record);
-        true
-    } else {
-        false
-    }
+    let result = context.vm.take_return_value();
+    context.return_from_interpreter(result, pc + 2, completion)
 }
 
 #[cfg(test)]

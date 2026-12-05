@@ -431,11 +431,25 @@ impl Stack {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn truncate_slow(&mut self, len: usize) {
+        self.truncate(len);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_slow(&mut self, additional: usize) {
+        self.stack.reserve(additional);
+    }
+
     /// Append `undefined` values until the stack has `len` values.
     #[inline]
     fn extend_to(&mut self, len: usize) {
         let start = self.stack.len();
-        self.stack.reserve(len.saturating_sub(start));
+        if len > self.stack.capacity() {
+            self.reserve_slow(len - start);
+        }
         let values = self.stack.as_mut_ptr();
         for index in start..len {
             // SAFETY: The reservation above covers every index up to `len`.
@@ -470,6 +484,7 @@ impl Stack {
         let argument_count = argument_count as usize;
         let parameter_length = code.parameter_length as usize;
         let register_count = code.register_count as usize;
+        let prologue_end = code.argument_prologue_end;
         let start = self.stack.len() - argument_count - header_size;
 
         // These calls have no arguments object or rest parameter. The compiler
@@ -477,12 +492,16 @@ impl Stack {
         // The compiler guarantees this. The unsafe code below depends on it, so the check
         // stays in release builds. It costs two instructions.
         assert!(register_count >= header_size + parameter_length);
-        if argument_count > parameter_length {
-            self.truncate(start + header_size + parameter_length);
-        }
-        let filled = argument_count.min(parameter_length);
+        let filled = if argument_count > parameter_length {
+            self.truncate_slow(start + header_size + parameter_length);
+            parameter_length
+        } else {
+            argument_count
+        };
         let end = start + register_count + header_size;
-        self.stack.reserve(end - self.stack.len());
+        if end > self.stack.capacity() {
+            self.reserve_slow(end - self.stack.len());
+        }
         // SAFETY: The reservation covers every slot up to `end`. The slots from
         // `start` to `start + header_size + filled` are initialized, and the fill
         // below initializes the rest up to `end`. The length covers a slot only
@@ -503,11 +522,11 @@ impl Stack {
         }
 
         FrameSlots {
-            pc: code.argument_prologue_end,
+            pc: prologue_end,
             fp: start as u32,
             rp: start as u32,
-            argument_count: (argument_count as u32).min(code.parameter_length),
-            this_offset: code.register_count,
+            argument_count: filled as u32,
+            this_offset: register_count as u32,
         }
     }
 
@@ -1299,14 +1318,22 @@ impl Vm {
         self.install_frame(frame);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn reserve_frames_slow(&mut self) {
+        self.frames.reserve(1);
+    }
+
     /// Enter a call to code that [enters directly](CodeBlock::enters_directly).
     #[cfg(not(feature = "trace"))]
+    #[inline]
     pub(crate) fn push_direct_frame(
         &mut self,
         function: &OrdinaryFunction,
         argument_count: usize,
         reuse_arguments: bool,
         flags: CallFrameFlags,
+        result_place: ResultPlace,
     ) {
         let code = &function.code;
         let argument_count = argument_count as u32;
@@ -1324,7 +1351,7 @@ impl Vm {
         // Reserving first lets the frame be built in its place, with no copy.
         let depth = self.frames.len();
         if depth == self.frames.capacity() {
-            self.frames.reserve(1);
+            self.reserve_frames_slow();
         }
         let env_fp = function.environments.len() as u32;
         // SAFETY:
@@ -1352,7 +1379,7 @@ impl Vm {
                 env_fp,
                 rp: slots.rp,
                 this_offset: slots.this_offset,
-                result_place: ResultPlace::STACK,
+                result_place,
                 cold: None,
                 loop_iteration_count: 0,
                 pure_loop_guard_misses: 0,
@@ -1394,7 +1421,7 @@ impl Vm {
         // Reserving first leaves no unwinding path that needs a copy of the frame.
         let depth = self.frames.len();
         if depth == self.frames.capacity() {
-            self.frames.reserve(1);
+            self.reserve_frames_slow();
         }
         // The current frame pointer follows the storage, which the reservation
         // can move.
@@ -2300,6 +2327,55 @@ impl Context {
         self.vm.stack.truncate(frame_pointer);
         self.vm.stack.push(result);
         ControlFlow::Continue(())
+    }
+
+    /// Fast return path for fused interpreter return handlers.
+    ///
+    /// Writes `exit_early_pc` only when exiting early, avoiding both the dead `pc` store
+    /// and the 40-byte `ControlFlow<CompletionRecord>` return buffer on ordinary JS returns.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn return_from_interpreter(
+        &mut self,
+        result: JsValue,
+        exit_early_pc: u32,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        let frame = self.vm.frame();
+        if frame.exit_early() {
+            return self.return_exit_early_cold(result, exit_early_pc, completion);
+        }
+        let frame_pointer = frame.frame_pointer();
+        let result_place = frame.result_place;
+        // Pop the frame before truncating the stack so borrowed handles
+        // never outlive the callee object rooted at `stack[function_index]`.
+        self.vm.discard_frame();
+        self.vm.stack.truncate(frame_pointer);
+        if result_place == ResultPlace::STACK {
+            self.vm.stack.push(result);
+        } else {
+            self.deliver_call_result(result_place, result);
+        }
+        false
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    fn return_exit_early_cold(
+        &mut self,
+        result: JsValue,
+        exit_early_pc: u32,
+        completion: &mut Option<CompletionRecord>,
+    ) -> bool {
+        let frame = self.vm.frame_mut();
+        frame.pc = exit_early_pc;
+        let frame_pointer = frame.frame_pointer();
+        frame.materialize_borrowed();
+        self.vm.stack.truncate(frame_pointer);
+        *completion = Some(CompletionRecord::Return(result));
+        true
     }
 
     /// Store a planned result when its collecting instructions can be skipped.
@@ -3387,20 +3463,26 @@ impl Context {
         result
     }
 
+    #[cold]
+    #[inline(never)]
+    fn host_recursion_depth(&self, frames: usize) -> usize {
+        frames.saturating_add(
+            self.vm
+                .host_call_depth
+                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
+        )
+    }
+
     /// Whether a new frame would exceed the call depth or the value stack limit.
     #[inline]
-    fn exceeds_runtime_limits(&self) -> bool {
+    pub(crate) fn exceeds_runtime_limits(&self) -> bool {
         // Subtract 1 to exclude the dummy frame at index 0.
         let frames = self.vm.frames.len() - 1;
         // Most calls run no host call, which charges nothing.
         let recursion_depth = if self.vm.host_call_depth == 0 {
             frames
         } else {
-            frames.saturating_add(
-                self.vm
-                    .host_call_depth
-                    .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
-            )
+            self.host_recursion_depth(frames)
         };
         self.vm.runtime_limits.recursion_limit() <= recursion_depth
             || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()

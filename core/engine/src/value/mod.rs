@@ -318,24 +318,18 @@ impl JsValue {
     /// Replaces a value, releasing any heap reference held by the old value.
     #[inline]
     pub(crate) fn overwrite(&mut self, value: Self) {
-        #[cfg(not(feature = "jsvalue-enum"))]
-        if !self.0.has_pointer() {
-            std::mem::forget(std::mem::replace(self, value));
-            return;
-        }
-
-        *self = value;
+        let old = std::mem::replace(self, value);
+        old.release();
     }
 
-    /// Releases this value. A value without a heap reference needs no drop glue.
+    /// Releases this value. Primitives and objects avoid an out-of-line drop glue call.
     #[inline]
     pub(crate) fn release(self) {
         #[cfg(not(feature = "jsvalue-enum"))]
-        if !self.0.has_pointer() {
-            std::mem::forget(self);
-            return;
+        {
+            self.0.release();
         }
-
+        #[cfg(feature = "jsvalue-enum")]
         drop(self);
     }
 

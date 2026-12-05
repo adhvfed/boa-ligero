@@ -110,6 +110,7 @@ impl New {
             argument_count,
             reuse_arguments,
             CallFrameFlags::CONSTRUCT | CallFrameFlags::THIS_VALUE_CACHED,
+            crate::vm::ResultPlace::STACK,
         );
         Ok(true)
     }

@@ -406,6 +406,7 @@ fn call_target(
         argument_count,
         reuse_arguments,
         CallFrameFlags::empty(),
+        ResultPlace::STACK,
     );
     Some(super::Call::enter_callee(ResultPlace::STACK, context))
 }

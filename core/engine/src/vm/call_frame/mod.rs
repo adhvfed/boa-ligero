@@ -2,12 +2,7 @@
 //!
 //! This module will provides everything needed to implement the `CallFrame`
 
-use std::{
-    fmt,
-    mem::ManuallyDrop,
-    ops::Deref,
-    ptr,
-};
+use std::{fmt, mem::ManuallyDrop, ops::Deref, ptr};
 
 use super::ActiveRunnable;
 use crate::{
@@ -161,9 +156,7 @@ impl CompactActiveRunnable {
         match runnable {
             None => Self::NONE,
             Some(ActiveRunnable::Script(script)) => Self(script.into_raw_addr()),
-            Some(ActiveRunnable::Module(module)) => {
-                Self(module.into_raw_addr() | Self::MODULE_TAG)
-            }
+            Some(ActiveRunnable::Module(module)) => Self(module.into_raw_addr() | Self::MODULE_TAG),
         }
     }
 
@@ -287,11 +280,19 @@ unsafe impl Trace for CompactActiveRunnable {
         if raw != 0 {
             if raw & Self::MODULE_TAG == 0 {
                 // SAFETY: `raw` is a live `Script` `GcBox` address owned by `this`.
+                #[allow(
+                    clippy::redundant_closure,
+                    reason = "unsizing coercion from &Script to &dyn Trace"
+                )]
                 unsafe {
                     Script::with_raw_ref(raw, |script| mark(script));
                 }
             } else {
                 // SAFETY: `raw & !MODULE_TAG` is a live `Module` `GcBox` address owned by `this`.
+                #[allow(
+                    clippy::redundant_closure,
+                    reason = "unsizing coercion from &Module to &dyn Trace"
+                )]
                 unsafe {
                     Module::with_raw_ref(raw & !Self::MODULE_TAG, |module| mark(module));
                 }
@@ -481,7 +482,10 @@ impl Clone for CallFrame {
 impl Drop for CallFrame {
     #[inline]
     fn drop(&mut self) {
-        if !self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+        if !self
+            .flags
+            .contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE)
+        {
             // SAFETY: Owned when `BORROWED_CODE_AND_RUNNABLE` is clear.
             unsafe {
                 self.code_block.drop_owned();
@@ -645,7 +649,10 @@ impl CallFrame {
     #[cold]
     #[inline(never)]
     fn materialize_borrowed_slow(&mut self) {
-        if self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+        if self
+            .flags
+            .contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE)
+        {
             // SAFETY: Borrowed handles are rooted while this frame is on `Vm::frames`.
             unsafe {
                 self.code_block.materialize();
@@ -704,7 +711,10 @@ impl CallFrame {
     #[inline]
     pub(crate) fn environments_and_global_mut(
         &mut self,
-    ) -> (&mut EnvironmentStack, &Gc<crate::environments::DeclarativeEnvironment>) {
+    ) -> (
+        &mut EnvironmentStack,
+        &Gc<crate::environments::DeclarativeEnvironment>,
+    ) {
         if self.flags.contains(CallFrameFlags::BORROWED_ENVIRONMENTS) {
             self.materialize_environments();
         }
@@ -755,7 +765,11 @@ impl CallFrame {
     /// Sets this frame's `active_runnable` (used only when installing a newly constructed owned frame).
     #[inline]
     pub(crate) fn set_active_runnable(&mut self, runnable: CompactActiveRunnable) {
-        debug_assert!(!self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE));
+        debug_assert!(
+            !self
+                .flags
+                .contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE)
+        );
         // SAFETY: `self.active_runnable` is owned.
         unsafe {
             *self.active_runnable.as_mut_owned() = runnable;
@@ -765,7 +779,10 @@ impl CallFrame {
     /// Sets this frame's `code_block` (test helper).
     #[cfg(all(test, feature = "jit"))]
     pub(crate) fn set_code_block(&mut self, code_block: Gc<CodeBlock>) {
-        if self.flags.contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE) {
+        if self
+            .flags
+            .contains(CallFrameFlags::BORROWED_CODE_AND_RUNNABLE)
+        {
             self.materialize_borrowed_slow();
         }
         // SAFETY: `self.code_block` is owned.

@@ -78,6 +78,16 @@ pub(super) const fn calls(opcode: Opcode) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
+fn dispatch_canonical_cold(
+    context: &mut Context,
+    pc: u32,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
+    Opcode::dispatch_canonical(context, pc, completion)
+}
+
 /// Interpret a planned call. A `PLACE` of zero stands for the register operand
 /// of the following `PopIntoRegister` instruction.
 unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
@@ -87,7 +97,7 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     if context.observes_interpreter_instructions() {
-        return Opcode::dispatch_canonical(context, pc, completion);
+        return dispatch_canonical_cold(context, pc, completion);
     }
     // SAFETY: The interpreter owns the operand stream through decoding.
     let operands = unsafe { operands.as_ref() };
@@ -101,6 +111,30 @@ unsafe fn interpret<const CONSTRUCT: bool, const PLACE: u32>(
     // The caller stays at the end of its call for exceptions and stack traces.
     // Delivering the result advances it.
     context.vm.frame_mut().pc = pc + REGISTER_INSTRUCTION_WIDTH;
+    if !CONSTRUCT {
+        let arg_count = usize::from(argument_count);
+        let func = std::ptr::from_ref(context.vm.stack.calling_convention_get_function(arg_count));
+        // SAFETY: The stack slot is live here; the borrow copies its object pointer.
+        let Some(object) = (unsafe { (*func).as_object_borrowed() }) else {
+            return Call::interpret_not_callable_cold(context, completion);
+        };
+        if !crate::builtins::function::OrdinaryFunction::is_function_object(&object) {
+            return Call::interpret_other_planned(arg_count, result, context, completion);
+        }
+        if Call::try_direct_ordinary(&object, arg_count, result, context) {
+            return false;
+        }
+    }
+    interpret_slow::<CONSTRUCT>(argument_count, result, context, completion)
+}
+
+#[inline(never)]
+fn interpret_slow<const CONSTRUCT: bool>(
+    argument_count: IndexOperand,
+    result: ResultPlace,
+    context: &mut Context,
+    completion: &mut Option<CompletionRecord>,
+) -> bool {
     let completed = if CONSTRUCT {
         New::try_construct(argument_count, context).map(|complete| {
             if complete {
