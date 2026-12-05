@@ -187,6 +187,7 @@ impl Module {
     }
 
     /// Returns the raw `GcBox` pointer address of this `Module` without consuming it.
+    #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) fn raw_addr(&self) -> usize {
         // SAFETY: Both `Module` and `Gc<ModuleRepr>` are `#[repr(transparent)]` over

@@ -436,6 +436,31 @@ impl NanBoxedValue {
         })
     }
 
+    /// Releases this value, handling primitives and `JsObject` inline and outlining
+    /// non-object heap types (`String`, `Symbol`, `BigInt`).
+    #[inline(always)]
+    pub(crate) fn release(self) {
+        let bits = self.value();
+        if bits & bits::MASK_OBJECT != bits::MASK_OBJECT {
+            mem::forget(self);
+            return;
+        }
+        if bits & bits::POINTER_SUBTYPE == bits::OBJECT_SUBTYPE {
+            // SAFETY: Tag confirmed this is a `JsObject`. Ownership moves out of `self`.
+            let object = unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+            mem::forget(self);
+            drop(object);
+            return;
+        }
+        Self::release_other(self);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_other(value: Self) {
+        drop(value);
+    }
+
     /// Returns whether this value owns a reference to heap storage.
     #[inline(always)]
     pub(crate) fn has_pointer(&self) -> bool {

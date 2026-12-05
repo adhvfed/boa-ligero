@@ -235,7 +235,8 @@ impl Eval {
             // Poison the last parent function environment, because it may contain new declarations after/during eval.
             if !strict {
                 {
-                    let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
+                    let (environments, global) =
+                        context.vm.frame_mut().environments_and_global_mut();
                     environments.poison_until_last_function(global);
                 }
             }

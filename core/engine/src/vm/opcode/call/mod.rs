@@ -197,6 +197,30 @@ pub(super) unsafe fn interpret_method_call(
     // SAFETY: The interpreter guarantees the current instruction bytes are live.
     let (argument_count, width) = IndexOperand::decode(unsafe { operands.as_ref() }, 0);
     context.vm.frame_mut().pc = pc + 1 + width as u32;
+    let arg_count = usize::from(argument_count);
+    let func = std::ptr::from_ref(context.vm.stack.calling_convention_get_function(arg_count));
+    // SAFETY: The stack slot is live here; the borrow copies its object pointer.
+    let Some(object) = (unsafe { (*func).as_object_borrowed() }) else {
+        return Call::interpret_not_callable_cold(context, completion);
+    };
+    if !OrdinaryFunction::is_function_object(&object) {
+        return Call::interpret_other_stack(arg_count, context, completion);
+    }
+    if !context.observes_interpreter_instructions()
+        && Call::try_direct_ordinary(&object, arg_count, ResultPlace::STACK, context)
+    {
+        return false;
+    }
+    interpret_method_call_slow(argument_count, context, completion)
+}
+
+#[cfg(not(feature = "trace"))]
+#[inline(never)]
+fn interpret_method_call_slow(
+    argument_count: IndexOperand,
+    context: &mut Context,
+    completion: &mut Option<crate::vm::CompletionRecord>,
+) -> bool {
     if let ControlFlow::Break(record) = Call::execute::<true, false>(argument_count, context) {
         *completion = Some(record);
         true
@@ -460,6 +484,43 @@ impl Call {
         }
     }
 
+    /// Fast inline direct call entry for an already-verified `OrdinaryFunction` object.
+    ///
+    /// The caller must already have verified `!context.observes_interpreter_instructions()`
+    /// and `OrdinaryFunction::is_function_object(object)`.
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(super) fn try_direct_ordinary(
+        object: &JsObject,
+        argument_count: usize,
+        result_place: ResultPlace,
+        context: &mut Context,
+    ) -> bool {
+        if context.collects_jit_feedback() {
+            return false;
+        }
+        // SAFETY: The caller checked `OrdinaryFunction::is_function_object(object)`.
+        // Entering the frame runs no JavaScript, so nothing borrows the function mutably
+        // while `function` is in use.
+        let Some(function) = (unsafe { object.downcast_ref_unguarded::<OrdinaryFunction>() })
+        else {
+            return false;
+        };
+        if !function.code.enters_directly() || context.exceeds_runtime_limits() {
+            return false;
+        }
+        let reuse_arguments = context.try_charge_argument_prologue(&function.code);
+        context.vm.push_direct_frame(
+            function,
+            argument_count,
+            reuse_arguments,
+            CallFrameFlags::empty(),
+            result_place,
+        );
+        true
+    }
+
     /// Call the prepared operands.
     #[inline(always)]
     pub(super) fn try_call<const SHORT_METHODS: bool, const BOXED: bool>(
@@ -501,6 +562,7 @@ impl Call {
                         argument_count,
                         reuse_arguments,
                         CallFrameFlags::empty(),
+                        ResultPlace::STACK,
                     );
                     return Ok(CallOutcome::Entered);
                 }
@@ -602,6 +664,7 @@ impl Call {
                     argument_count,
                     reuse_arguments,
                     CallFrameFlags::empty(),
+                    ResultPlace::STACK,
                 );
                 return Ok(CallOutcome::Entered);
             }
@@ -626,10 +689,107 @@ impl Call {
         Self::call_other(&object, argument_count, context)
     }
 
+    /// Handle a non-object callee from an interpreter call handler.
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn interpret_not_callable_cold(
+        context: &mut Context,
+        completion: &mut Option<crate::vm::CompletionRecord>,
+    ) -> bool {
+        if let ControlFlow::Break(record) = context.handle_error(Self::handle_not_callable()) {
+            *completion = Some(record);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Single-hop non-ordinary call path for planned call handlers (`result != ResultPlace::STACK`).
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    pub(super) fn interpret_other_planned(
+        argument_count: usize,
+        result: ResultPlace,
+        context: &mut Context,
+        completion: &mut Option<crate::vm::CompletionRecord>,
+    ) -> bool {
+        let func = std::ptr::from_ref(
+            context
+                .vm
+                .stack
+                .calling_convention_get_function(argument_count),
+        );
+        // SAFETY: The caller verified that this stack slot holds a non-ordinary JsObject.
+        let object = unsafe { (*func).as_object_borrowed().unwrap_unchecked() };
+        let control = match Self::call_other_impl(&object, argument_count, context) {
+            Ok(CallOutcome::Returned(value)) => {
+                context.deliver_call_result(result, value);
+                ControlFlow::Continue(())
+            }
+            Ok(CallOutcome::OnStack) => {
+                let value = context.vm.stack.pop();
+                context.deliver_call_result(result, value);
+                ControlFlow::Continue(())
+            }
+            Ok(CallOutcome::Entered) => Self::enter_callee(result, context),
+            Err(error) => context.handle_error(error),
+        };
+        if let ControlFlow::Break(record) = control {
+            *completion = Some(record);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Single-hop non-ordinary call path for `Opcode::Call` (`ResultPlace::STACK`).
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    pub(super) fn interpret_other_stack(
+        argument_count: usize,
+        context: &mut Context,
+        completion: &mut Option<crate::vm::CompletionRecord>,
+    ) -> bool {
+        let func = std::ptr::from_ref(
+            context
+                .vm
+                .stack
+                .calling_convention_get_function(argument_count),
+        );
+        // SAFETY: The caller verified that this stack slot holds a non-ordinary JsObject.
+        let object = unsafe { (*func).as_object_borrowed().unwrap_unchecked() };
+        let control = match Self::call_other_impl(&object, argument_count, context) {
+            Ok(CallOutcome::Returned(value)) => {
+                context.vm.stack.push(value);
+                ControlFlow::Continue(())
+            }
+            Ok(CallOutcome::OnStack) => ControlFlow::Continue(()),
+            Ok(CallOutcome::Entered) => Self::enter_callee(ResultPlace::STACK, context),
+            Err(error) => context.handle_error(error),
+        };
+        if let ControlFlow::Break(record) = control {
+            *completion = Some(record);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Call a function that is not interpreted, mostly a built-in. The interpreter loop does not
     /// need this code inline.
     #[inline(never)]
     fn call_other(
+        object: &JsObject,
+        argument_count: usize,
+        context: &mut Context,
+    ) -> JsResult<CallOutcome> {
+        Self::call_other_impl(object, argument_count, context)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn call_other_impl(
         object: &JsObject,
         argument_count: usize,
         context: &mut Context,

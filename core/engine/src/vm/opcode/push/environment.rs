@@ -41,7 +41,11 @@ impl PushObjectEnvironment {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let object = context.vm.get_register(value.into()).clone();
         let object = object.to_object(context)?;
-        context.vm.frame_mut().environments_mut().push_object(object);
+        context
+            .vm
+            .frame_mut()
+            .environments_mut()
+            .push_object(object);
         Ok(())
     }
 }

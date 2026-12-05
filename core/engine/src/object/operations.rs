@@ -587,6 +587,7 @@ impl JsObject {
             argument_count,
             reuse_arguments,
             crate::vm::CallFrameFlags::empty(),
+            crate::vm::ResultPlace::STACK,
         );
         true
     }
