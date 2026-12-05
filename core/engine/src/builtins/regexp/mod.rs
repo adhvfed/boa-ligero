@@ -22,8 +22,8 @@ use crate::{
     js_string,
     native_function::NativeFunctionObject,
     object::{
-        CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
-        shape::Shape,
+        CONSTRUCTOR, IndexedProperties, JsObject, Object,
+        internal_methods::get_prototype_from_constructor, shape::Shape,
     },
     property::{Attribute, PropertyKey},
     realm::Realm,
@@ -34,7 +34,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_gc::{Finalize, GcRefMut, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use itertools::Either;
@@ -158,6 +158,11 @@ impl RegExpPrototypeSlots {
     }
 
     fn getters_are_original(&self, check_methods: impl FnOnce(&[JsValue]) -> bool) -> bool {
+        #[cfg(not(feature = "trace"))]
+        let Some(prototype) = (unsafe { self.prototype.try_borrow_unguarded() }) else {
+            return false;
+        };
+        #[cfg(feature = "trace")]
         let Ok(prototype) = self.prototype.try_borrow() else {
             return false;
         };
@@ -169,6 +174,21 @@ impl RegExpPrototypeSlots {
 
         let storage = &prototype.properties().storage;
         check_methods(storage) && self.getters.iter().all(|slot| slot.is_original(storage))
+    }
+
+    fn exec_is_original(&self) -> bool {
+        #[cfg(not(feature = "trace"))]
+        let Some(prototype) = (unsafe { self.prototype.try_borrow_unguarded() }) else {
+            return false;
+        };
+        #[cfg(feature = "trace")]
+        let Ok(prototype) = self.prototype.try_borrow() else {
+            return false;
+        };
+        if prototype.shape().to_addr_usize() != self.shape.to_addr_usize() {
+            return false;
+        }
+        self.exec.is_original(&prototype.properties().storage)
     }
 
     fn splitter_is_builtin(&self, require_builtin_split: bool) -> bool {
@@ -246,6 +266,7 @@ impl<'a> MatchInput<'a> {
         }
     }
 
+    #[inline]
     fn find_first_range<'b, 'c: 'b>(
         &'b self,
         matcher: &'b Regex,
@@ -254,24 +275,19 @@ impl<'a> MatchInput<'a> {
     ) -> Option<Range> {
         let Some(check) = shorten(check) else {
             return match self {
-                Self::Latin1(bytes) => matcher.find_ranges_from_latin1(bytes, start).next(),
-                Self::Ucs2(units) => matcher.find_ranges_from_ucs2(units, start).next(),
-                Self::Utf16(units) => matcher.find_ranges_from_utf16(units, start).next(),
+                Self::Latin1(bytes) => matcher.find_first_range_latin1(bytes, start),
+                Self::Ucs2(units) => matcher.find_first_range_ucs2(units, start),
+                Self::Utf16(units) => matcher.find_first_range_utf16(units, start),
             };
         };
         match self {
-            Self::Latin1(bytes) => matcher
-                .find_ranges_from_latin1_checked(bytes, start, check)
-                .next(),
-            Self::Ucs2(units) => matcher
-                .find_ranges_from_ucs2_checked(units, start, check)
-                .next(),
-            Self::Utf16(units) => matcher
-                .find_ranges_from_utf16_checked(units, start, check)
-                .next(),
+            Self::Latin1(bytes) => matcher.find_first_range_latin1_checked(bytes, start, check),
+            Self::Ucs2(units) => matcher.find_first_range_ucs2_checked(units, start, check),
+            Self::Utf16(units) => matcher.find_first_range_utf16_checked(units, start, check),
         }
     }
 
+    #[inline]
     fn find_first<'b, 'c: 'b>(
         &'b self,
         matcher: &'b Regex,
@@ -280,15 +296,15 @@ impl<'a> MatchInput<'a> {
     ) -> Option<regress::Match> {
         let Some(check) = shorten(check) else {
             return match self {
-                Self::Latin1(bytes) => matcher.find_from_latin1(bytes, start).next(),
-                Self::Ucs2(units) => matcher.find_from_ucs2(units, start).next(),
-                Self::Utf16(units) => matcher.find_from_utf16(units, start).next(),
+                Self::Latin1(bytes) => matcher.find_first_latin1(bytes, start),
+                Self::Ucs2(units) => matcher.find_first_ucs2(units, start),
+                Self::Utf16(units) => matcher.find_first_utf16(units, start),
             };
         };
         match self {
-            Self::Latin1(bytes) => matcher.find_from_latin1_checked(bytes, start, check).next(),
-            Self::Ucs2(units) => matcher.find_from_ucs2_checked(units, start, check).next(),
-            Self::Utf16(units) => matcher.find_from_utf16_checked(units, start, check).next(),
+            Self::Latin1(bytes) => matcher.find_first_latin1_checked(bytes, start, check),
+            Self::Ucs2(units) => matcher.find_first_ucs2_checked(units, start, check),
+            Self::Utf16(units) => matcher.find_first_utf16_checked(units, start, check),
         }
     }
 
@@ -435,8 +451,71 @@ impl LiteralReplace {
 /// builds regexes from user input cannot grow this without limit; real code
 /// reuses a small set.
 const COMPILED_REGEXP_CACHE_CAP: usize = 256;
+const FAST_REGEXP_CACHE_LEN: usize = 128;
+
+#[inline]
+fn fast_regexp_slot(source: &JsString, flags_bits: u8) -> usize {
+    let (first, last, len) = match source.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => (
+            usize::from(bytes.first().copied().unwrap_or(0)),
+            usize::from(bytes.last().copied().unwrap_or(0)),
+            bytes.len(),
+        ),
+        JsStrVariant::Utf16(units) => (
+            usize::from(units.first().copied().unwrap_or(0)),
+            usize::from(units.last().copied().unwrap_or(0)),
+            units.len(),
+        ),
+    };
+    let h = len
+        .wrapping_mul(31)
+        .wrapping_add(first.wrapping_mul(17))
+        .wrapping_add(last.wrapping_mul(7))
+        ^ usize::from(flags_bits).wrapping_mul(13);
+    h & (FAST_REGEXP_CACHE_LEN - 1)
+}
+
+#[inline]
+fn parse_regexp_flags(f: &JsString) -> Result<RegExpFlags, String> {
+    match f.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => {
+            let mut flags = RegExpFlags::default();
+            for &c in bytes {
+                let new_flag = match c {
+                    b'g' => RegExpFlags::GLOBAL,
+                    b'i' => RegExpFlags::IGNORE_CASE,
+                    b'm' => RegExpFlags::MULTILINE,
+                    b's' => RegExpFlags::DOT_ALL,
+                    b'u' => RegExpFlags::UNICODE,
+                    b'y' => RegExpFlags::STICKY,
+                    b'd' => RegExpFlags::HAS_INDICES,
+                    b'v' => RegExpFlags::UNICODE_SETS,
+                    _ => {
+                        return Err(format!("invalid regular expression flag {}", char::from(c)));
+                    }
+                };
+                if flags.contains(new_flag) {
+                    return Err(format!(
+                        "repeated regular expression flag {}",
+                        char::from(c)
+                    ));
+                }
+                flags.insert(new_flag);
+            }
+            if flags.contains(RegExpFlags::UNICODE) && flags.contains(RegExpFlags::UNICODE_SETS) {
+                return Err("cannot use both 'u' and 'v' flags".into());
+            }
+            Ok(flags)
+        }
+        JsStrVariant::Utf16(_) => RegExpFlags::from_str(&f.to_std_string_escaped()),
+    }
+}
 
 thread_local! {
+    /// Small direct-mapped L1 cache to avoid `JsString::clone` and full hashing on hot hits.
+    static FAST_REGEXP_CACHE: RefCell<Box<[Option<(JsString, u8, Rc<Regex>)>; FAST_REGEXP_CACHE_LEN]>> =
+        RefCell::new(Box::new([const { None }; FAST_REGEXP_CACHE_LEN]));
+
     /// Compiled patterns keyed by source text and flag bits.
     ///
     /// A regex *literal* evaluates to a fresh object every time its expression
@@ -454,21 +533,46 @@ thread_local! {
 }
 
 fn cached_matcher(source: &JsString, flags: RegExpFlags) -> Option<Rc<Regex>> {
-    COMPILED_REGEXPS.with(|cache| {
+    let flags_bits = flags.bits();
+    let slot = fast_regexp_slot(source, flags_bits);
+    if let Some(hit) = FAST_REGEXP_CACHE.with(|fast| {
+        let fast = fast.borrow();
+        if let Some((cached_src, cached_flags, matcher)) = &fast[slot]
+            && *cached_flags == flags_bits
+            && cached_src == source
+        {
+            return Some(Rc::clone(matcher));
+        }
+        None
+    }) {
+        return Some(hit);
+    }
+    let found = COMPILED_REGEXPS.with(|cache| {
         cache
             .borrow()
-            .get(&(source.clone(), flags.bits()))
+            .get(&(source.clone(), flags_bits))
             .map(Rc::clone)
-    })
+    });
+    if let Some(matcher) = &found {
+        FAST_REGEXP_CACHE.with(|fast| {
+            fast.borrow_mut()[slot] = Some((source.clone(), flags_bits, Rc::clone(matcher)));
+        });
+    }
+    found
 }
 
 fn cache_matcher(source: &JsString, flags: RegExpFlags, matcher: &Rc<Regex>) {
+    let flags_bits = flags.bits();
+    let slot = fast_regexp_slot(source, flags_bits);
+    FAST_REGEXP_CACHE.with(|fast| {
+        fast.borrow_mut()[slot] = Some((source.clone(), flags_bits, Rc::clone(matcher)));
+    });
     COMPILED_REGEXPS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= COMPILED_REGEXP_CACHE_CAP {
             cache.clear();
         }
-        cache.insert((source.clone(), flags.bits()), Rc::clone(matcher));
+        cache.insert((source.clone(), flags_bits), Rc::clone(matcher));
     });
 }
 
@@ -773,8 +877,7 @@ impl RegExp {
 
         // 5. If F contains any code unit other than "g", "i", "m", "s", "u", "v", or "y"
         //    or if it contains the same code unit more than once, throw a SyntaxError exception.
-        // TODO: Should directly parse the JsString instead of converting to String
-        let flags = match RegExpFlags::from_str(&f.to_std_string_escaped()) {
+        let flags = match parse_regexp_flags(&f) {
             Err(msg) => return Err(JsNativeError::syntax().with_message(msg).into()),
             Ok(result) => result,
         };
@@ -1419,6 +1522,10 @@ impl RegExp {
             .unwrap_or_default()
             .to_string(context)?;
 
+        if let Some(matched) = Self::try_fast_test(&this, &arg_str, context)? {
+            return Ok(JsValue::new(matched));
+        }
+
         // 4. Let match be ? RegExpExec(R, string).
         let m = Self::abstract_exec(&this, arg_str, context)?;
 
@@ -1428,6 +1535,20 @@ impl RegExp {
         } else {
             Ok(JsValue::new(false))
         }
+    }
+
+    fn try_fast_test(
+        this: &JsObject,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<bool>> {
+        let Some(slots) = context.intrinsics().regexp_prototype_slots.get() else {
+            return Ok(None);
+        };
+        if !slots.exec_is_original() {
+            return Ok(None);
+        }
+        Self::try_range_exec_borrowed(this, input, context)
     }
 
     /// `RegExp.prototype.exec( string )`
@@ -1508,33 +1629,34 @@ impl RegExp {
         Self::abstract_builtin_exec(this, &input, context)
     }
 
-    /// Execute a standard `RegExp` with primitive input when the caller discards the result.
+    /// Execute a standard `RegExp` range match on a borrowed `JsObject` and `JsString`,
+    /// updating `lastIndex` if global or sticky.
     ///
-    /// Returns `Ok(false)` when the fast path does not apply.
-    pub(crate) fn try_discarded_exec(
-        this: JsObject,
+    /// Returns `Ok(None)` when the fast path does not apply, or `Ok(Some(matched))`.
+    fn try_range_exec_borrowed(
+        this: &JsObject,
         input: &JsString,
         context: &mut Context,
-    ) -> JsResult<bool> {
-        let Ok(this) = this.downcast::<Self>() else {
-            return Ok(false);
+    ) -> JsResult<Option<bool>> {
+        if !this.is::<Self>() {
+            return Ok(None);
+        }
+        let Ok(borrowed) = this.try_borrow_mut() else {
+            return Ok(None);
         };
-        let Ok(object) = this.try_borrow() else {
-            return Ok(false);
-        };
+        // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
+        let mut object = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
         let template = context.intrinsics().templates().regexp().shape();
         if object.shape().to_addr_usize() != template.to_addr_usize() {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(index) = object.properties().storage[0].as_number() else {
-            return Ok(false);
+            return Ok(None);
         };
 
-        let regexp = object.data();
-        let sticky = regexp.flags.contains(RegExpFlags::STICKY);
-        let update_last_index = regexp
-            .flags
-            .intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+        let flags = object.data().flags;
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
         let start = if update_last_index {
             (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
         } else {
@@ -1542,27 +1664,140 @@ impl RegExp {
         };
 
         let range = if start <= input.len() as u64 {
-            let unicode = regexp
-                .flags
-                .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
+            let matcher = &object.data().matcher;
             limit_match!(context, |check| if sticky {
-                haystack.find_range_at(&regexp.matcher, start as usize, check)
+                haystack.find_range_at(matcher, start as usize, check)
             } else {
-                haystack.find_first_range(&regexp.matcher, start as usize, check)
+                haystack.find_first_range(matcher, start as usize, check)
             })
         } else {
             None
         };
-        drop(object);
 
         if update_last_index {
-            let Ok(mut object) = this.try_borrow_mut() else {
-                return Ok(false);
-            };
-            object.properties_mut().storage[0] = JsValue::new(range.map_or(0, |range| range.end));
+            object.properties_mut().storage[0] =
+                JsValue::new(range.as_ref().map_or(0, |range| range.end));
         }
-        Ok(true)
+        Ok(Some(range.is_some()))
+    }
+
+    /// Execute a standard `RegExp` with primitive input when the caller discards the result
+    /// and no execution checkpoints are active (zero-clone fast path).
+    pub(crate) fn try_discarded_exec_unchecked(
+        this: &JsObject,
+        input: &JsString,
+        intrinsics: &Intrinsics,
+    ) -> bool {
+        if !this.is::<Self>() {
+            return false;
+        }
+        #[cfg(not(feature = "trace"))]
+        let (update_last_index, range) = {
+            // SAFETY: Caller holds a strong reference to `this` on the VM stack; only pure Rust
+            // matching runs while `erased` is borrowed, with no JS or mutable borrows of `this`.
+            let Some(erased) = (unsafe { this.try_borrow_unguarded() }) else {
+                return false;
+            };
+            // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
+            let object = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
+            let template = intrinsics.templates().regexp().shape();
+            if object.shape().to_addr_usize() != template.to_addr_usize() {
+                return false;
+            }
+            let Some(index) = object.properties().storage[0].as_number() else {
+                return false;
+            };
+
+            let flags = object.data().flags;
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+            let start = if update_last_index {
+                (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
+            } else {
+                0
+            };
+
+            let range = if start <= input.len() as u64 {
+                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+                let haystack = MatchInput::new(input, unicode);
+                let matcher = &object.data().matcher;
+                if sticky {
+                    haystack.find_range_at(matcher, start as usize, None)
+                } else {
+                    haystack.find_first_range(matcher, start as usize, None)
+                }
+            } else {
+                None
+            };
+            (update_last_index, range)
+        };
+        #[cfg(not(feature = "trace"))]
+        {
+            if update_last_index {
+                let Ok(mut object) = this.try_borrow_mut() else {
+                    return false;
+                };
+                object.properties_mut().storage[0] =
+                    JsValue::new(range.map_or(0, |range| range.end));
+            }
+            true
+        }
+        #[cfg(feature = "trace")]
+        {
+            let Ok(borrowed) = this.try_borrow_mut() else {
+                return false;
+            };
+            // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
+            let mut object = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
+            let template = intrinsics.templates().regexp().shape();
+            if object.shape().to_addr_usize() != template.to_addr_usize() {
+                return false;
+            }
+            let Some(index) = object.properties().storage[0].as_number() else {
+                return false;
+            };
+
+            let flags = object.data().flags;
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+            let start = if update_last_index {
+                (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
+            } else {
+                0
+            };
+
+            let range = if start <= input.len() as u64 {
+                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+                let haystack = MatchInput::new(input, unicode);
+                let matcher = &object.data().matcher;
+                if sticky {
+                    haystack.find_range_at(matcher, start as usize, None)
+                } else {
+                    haystack.find_first_range(matcher, start as usize, None)
+                }
+            } else {
+                None
+            };
+
+            if update_last_index {
+                object.properties_mut().storage[0] =
+                    JsValue::new(range.map_or(0, |range| range.end));
+            }
+            true
+        }
+    }
+
+    /// Execute a standard `RegExp` with primitive input when the caller discards the result.
+    ///
+    /// Returns `Ok(false)` when the fast path does not apply.
+    pub(crate) fn try_discarded_exec_borrowed(
+        this: &JsObject,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        Ok(Self::try_range_exec_borrowed(this, input, context)?.is_some())
     }
 
     /// `22.2.7.2 RegExpBuiltinExec ( R, S )`
@@ -1866,6 +2101,90 @@ impl RegExp {
         Ok(Some(a))
     }
 
+    /// Match with the intrinsic `RegExp` matcher when the observable properties are original.
+    pub(crate) fn try_match_builtin(
+        rx: &JsObject,
+        input: &JsString,
+        require_builtin_match: bool,
+        context: &mut Context,
+    ) -> Option<JsResult<JsValue>> {
+        let intrinsics = context.intrinsics();
+        let template = intrinsics.templates().regexp().shape();
+        let slots = intrinsics.regexp_prototype_slots.get()?;
+        if !slots.getters_are_original(|storage| {
+            (!require_builtin_match || slots.match_method.is_original(storage))
+                && slots.flags.is_original(storage)
+                && slots.exec.is_original(storage)
+        }) || context.check_runtime_limits().is_err()
+        {
+            return None;
+        }
+
+        if !rx.is::<Self>() {
+            return None;
+        }
+        let flags = {
+            let object = rx.try_borrow().ok()?;
+            if object.shape().to_addr_usize() != template.to_addr_usize() {
+                return None;
+            }
+            rx.downcast_ref::<Self>()?.flags
+        };
+
+        if !flags.contains(RegExpFlags::GLOBAL) {
+            let rx = rx.clone().downcast::<Self>().ok()?;
+            return Some(
+                Self::abstract_builtin_exec(rx, input, context)
+                    .map(|matched| matched.map_or_else(JsValue::null, Into::into)),
+            );
+        }
+
+        if flags.contains(RegExpFlags::STICKY) {
+            return None;
+        }
+
+        // Standard RegExp template has writable `lastIndex` in slot 0.
+        // Global `@@match` resets `lastIndex` to 0 at start and leaves it at 0 when done.
+        rx.try_borrow_mut().ok()?.properties_mut().storage[0] = JsValue::new(0);
+
+        let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        let matches = if context.requires_execution_checkpoints() {
+            let matcher = Rc::clone(&rx.downcast_ref::<Self>()?.matcher);
+            match limit_match_with_checkpoints(context, |check| {
+                let input_units = MatchInput::new(input, full_unicode);
+                let mut ranges = input_units.find_ranges_from(&matcher, 0, check);
+                let first = ranges.next()?;
+                let mut elems = ThinVec::new();
+                elems.push(input.get_expect(first).into());
+                for range in ranges {
+                    elems.push(input.get_expect(range).into());
+                }
+                Some(elems)
+            }) {
+                Ok(matches) => matches,
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            let regexp = rx.downcast_ref::<Self>()?;
+            let input_units = MatchInput::new(input, full_unicode);
+            let mut ranges = input_units.find_ranges_from(&regexp.matcher, 0, None);
+            if let Some(first) = ranges.next() {
+                let mut elems = ThinVec::new();
+                elems.push(input.get_expect(first).into());
+                for range in ranges {
+                    elems.push(input.get_expect(range).into());
+                }
+                Some(elems)
+            } else {
+                None
+            }
+        };
+
+        Some(Ok(matches.map_or_else(JsValue::null, |elems| {
+            Array::create_array_from_dense_elements(elems, context).into()
+        })))
+    }
+
     /// `RegExp.prototype[ @@match ]( string )`
     ///
     /// This method retrieves the matches when matching a string against a regular expression.
@@ -1891,6 +2210,10 @@ impl RegExp {
 
         // 3. Let S be ? ToString(string).
         let arg_str = args.get_or_undefined(0).to_string(context)?;
+
+        if let Some(result) = Self::try_match_builtin(&rx, &arg_str, false, context) {
+            return result;
+        }
 
         // 4. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
@@ -2084,32 +2407,106 @@ impl RegExp {
     ) -> JsString {
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let input_str = input.as_str();
+        let replacement_str = replacement.as_str();
+
+        if !global {
+            let Some(first) = input_units.find_first_range(matcher, 0, check) else {
+                return input.clone();
+            };
+            if replacement_str.is_empty() && first.start == first.end {
+                return input.clone();
+            }
+            if let (JsStrVariant::Latin1(in_bytes), JsStrVariant::Latin1(rep_bytes)) =
+                (input_str.variant(), replacement_str.variant())
+            {
+                let out_len = in_bytes.len() - (first.end - first.start) + rep_bytes.len();
+                let mut result = Latin1JsStringBuilder::with_capacity(out_len);
+                if first.start != 0 {
+                    result.extend_from_slice(&in_bytes[..first.start]);
+                }
+                if !rep_bytes.is_empty() {
+                    result.extend_from_slice(rep_bytes);
+                }
+                if first.end != in_bytes.len() {
+                    result.extend_from_slice(&in_bytes[first.end..]);
+                }
+                // SAFETY: The result consists entirely of slices of Latin-1 strings.
+                return unsafe { result.build_as_latin1() };
+            }
+            let out_len = input_str.len() - (first.end - first.start) + replacement_str.len();
+            let mut result = Utf16JsStringBuilder::with_capacity(out_len);
+            let append_u16 = |result: &mut Utf16JsStringBuilder, part: JsStr<'_>| {
+                if part.is_empty() {
+                    return;
+                }
+                match part.variant() {
+                    JsStrVariant::Latin1(bytes) => {
+                        result.extend(bytes.iter().copied().map(u16::from));
+                    }
+                    JsStrVariant::Utf16(units) => result.extend_from_slice(units),
+                }
+            };
+            append_u16(&mut result, input_str.get_expect(..first.start));
+            append_u16(&mut result, replacement_str);
+            append_u16(&mut result, input_str.get_expect(first.end..));
+            return result.build();
+        }
+
+        if check.is_none()
+            && matcher.is_plain_literal()
+            && let (JsStrVariant::Latin1(in_bytes), JsStrVariant::Latin1(rep_bytes)) =
+                (input_str.variant(), replacement_str.variant())
+        {
+            let mut result: Option<Latin1JsStringBuilder> = None;
+            let mut end = 0;
+            matcher.for_each_plain_literal_latin1(in_bytes, |range| {
+                let builder = result
+                    .get_or_insert_with(|| Latin1JsStringBuilder::with_capacity(in_bytes.len()));
+                if range.start != end {
+                    builder.extend_from_slice(&in_bytes[end..range.start]);
+                }
+                if !rep_bytes.is_empty() {
+                    builder.extend_from_slice(rep_bytes);
+                }
+                end = range.end;
+            });
+            return if let Some(mut builder) = result {
+                if end != in_bytes.len() {
+                    builder.extend_from_slice(&in_bytes[end..]);
+                }
+                // SAFETY: The result consists entirely of slices of Latin-1 strings.
+                unsafe { builder.build_as_latin1() }
+            } else {
+                input.clone()
+            };
+        }
+
         let mut ranges = input_units.find_ranges_from(matcher, 0, check);
-        let Some(first) = ranges.next() else {
-            return input.clone();
+        let first = if replacement.is_empty() {
+            let Some(first) = ranges.find(|range| range.start != range.end) else {
+                return input.clone();
+            };
+            first
+        } else {
+            let Some(first) = ranges.next() else {
+                return input.clone();
+            };
+            first
         };
 
-        let input = input.as_str();
-        let replacement = replacement.as_str();
         let mut end = 0;
-        let count = if flags.contains(RegExpFlags::GLOBAL) {
-            usize::MAX
-        } else {
-            1
-        };
-        let spans = std::iter::once(first)
-            .chain(ranges)
-            .take(count)
-            .map(|range| {
-                let span = end..range.start;
-                end = range.end;
-                span
-            });
+        let spans = std::iter::once(first).chain(ranges).map(|range| {
+            let span = end..range.start;
+            end = range.end;
+            span
+        });
 
         if let (JsStrVariant::Latin1(input), JsStrVariant::Latin1(replacement)) =
-            (input.variant(), replacement.variant())
+            (input_str.variant(), replacement_str.variant())
         {
-            let mut result = Latin1JsStringBuilder::new();
+            let mut result = Latin1JsStringBuilder::with_capacity(input.len());
             for span in spans {
                 if !span.is_empty() {
                     result.extend_from_slice(&input[span]);
@@ -2125,6 +2522,7 @@ impl RegExp {
             return unsafe { result.build_as_latin1() };
         }
 
+        let input_len = input_str.len();
         let mut narrow = Latin1JsStringBuilder::new();
         let mut wide: Option<Utf16JsStringBuilder> = None;
         let mut append = |part: JsStr<'_>| {
@@ -2142,8 +2540,8 @@ impl RegExp {
                 JsStrVariant::Utf16(units) => {
                     let result = wide.get_or_insert_with(|| {
                         let prefix = std::mem::take(&mut narrow);
-                        let mut result =
-                            Utf16JsStringBuilder::with_capacity(prefix.len() + units.len());
+                        let cap = input_len.max(prefix.len() + units.len());
+                        let mut result = Utf16JsStringBuilder::with_capacity(cap);
                         result.extend(prefix.as_slice().iter().copied().map(u16::from));
                         result
                     });
@@ -2152,16 +2550,110 @@ impl RegExp {
             }
         };
         for span in spans {
-            append(input.get_expect(span));
-            append(replacement);
+            append(input_str.get_expect(span));
+            append(replacement_str);
         }
-        append(input.get_expect(end..));
+        append(input_str.get_expect(end..));
 
         if let Some(result) = wide {
             result.build()
         } else {
             // SAFETY: The builder only received slices of Latin-1 strings.
             unsafe { narrow.build_as_latin1() }
+        }
+    }
+
+    /// Replace a primitive string using the original `RegExp` methods and a literal replacement
+    /// when no execution checkpoints are active (zero-clone fast path).
+    pub(crate) fn try_replace_literal_unchecked(
+        input: &JsValue,
+        pattern: &JsValue,
+        replacement: &JsValue,
+        intrinsics: &Intrinsics,
+    ) -> Option<JsString> {
+        let object = pattern.as_object_borrowed()?;
+        let input = input.as_string_borrowed()?;
+        let replacement = replacement.as_string_borrowed()?;
+        if replacement.contains(b'$') {
+            return None;
+        }
+
+        let template = intrinsics.templates().regexp().shape();
+        let slots = intrinsics.regexp_prototype_slots.get()?;
+        if !slots.getters_are_original(|storage| {
+            slots.replace.is_original(storage)
+                && slots.flags.is_original(storage)
+                && slots.exec.is_original(storage)
+        }) {
+            return None;
+        }
+
+        if !object.is::<Self>() {
+            return None;
+        }
+        #[cfg(not(feature = "trace"))]
+        {
+            // SAFETY: Caller holds a strong reference to `object` on the VM stack; only pure
+            // Rust matching and string building run while `erased` is borrowed.
+            let erased = unsafe { object.try_borrow_unguarded() }?;
+            // SAFETY: Verified `object.is::<Self>()` above, so the object has layout `Object<Self>`.
+            let borrowed = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
+            if borrowed.shape().to_addr_usize() != template.to_addr_usize() {
+                return None;
+            }
+            let flags = borrowed.data().flags;
+            if flags.contains(RegExpFlags::STICKY) {
+                return None;
+            }
+            let needs_reset = if flags.contains(RegExpFlags::GLOBAL) {
+                borrowed.properties().storage[0].as_i32() != Some(0)
+            } else {
+                if borrowed.properties().storage[0].as_number().is_none() {
+                    return None;
+                }
+                false
+            };
+            let result = Self::replace_literal_matches(
+                &borrowed.data().matcher,
+                flags,
+                &input,
+                &replacement,
+                None,
+            );
+            if needs_reset {
+                let Ok(mut mut_obj) = object.try_borrow_mut() else {
+                    return None;
+                };
+                mut_obj.properties_mut().storage[0] = JsValue::new(0);
+            }
+            Some(result)
+        }
+        #[cfg(feature = "trace")]
+        {
+            let borrowed = object.try_borrow_mut().ok()?;
+            // SAFETY: Verified `object.is::<Self>()` above, so the object has layout `Object<Self>`.
+            let mut borrowed = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
+            if borrowed.shape().to_addr_usize() != template.to_addr_usize() {
+                return None;
+            }
+            let flags = borrowed.data().flags;
+            if flags.contains(RegExpFlags::STICKY) {
+                return None;
+            }
+            if flags.contains(RegExpFlags::GLOBAL) {
+                if borrowed.properties().storage[0].as_i32() != Some(0) {
+                    borrowed.properties_mut().storage[0] = JsValue::new(0);
+                }
+            } else if borrowed.properties().storage[0].as_number().is_none() {
+                return None;
+            }
+            Some(Self::replace_literal_matches(
+                &borrowed.data().matcher,
+                flags,
+                &input,
+                &replacement,
+                None,
+            ))
         }
     }
 
@@ -2593,11 +3085,10 @@ impl RegExp {
             .flags
             .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let input_units = MatchInput::new(input, full_unicode);
-        let mut matches = input_units.find_from(&splitter.matcher, 0, check);
 
         if input.is_empty() {
-            return matches
-                .next()
+            return input_units
+                .find_first_range(&splitter.matcher, 0, check)
                 .is_none()
                 .then(|| input.clone().into())
                 .into_iter()
@@ -2607,26 +3098,45 @@ impl RegExp {
         let limit = limit as usize;
         let mut pieces = ThinVec::new();
         let mut previous_end = 0;
-        'matches: for matched in matches {
-            if matched.start() == input.len() {
-                break;
-            }
-            if matched.end() == previous_end {
-                continue;
-            }
+        if splitter.matcher.captures_count() == 0 {
+            for range in input_units.find_ranges_from(&splitter.matcher, 0, check) {
+                if range.start == input.len() {
+                    break;
+                }
+                if range.end == previous_end {
+                    continue;
+                }
 
-            pieces.push(input.get_expect(previous_end..matched.start()).into());
-            previous_end = matched.end();
-            if pieces.len() == limit {
-                break;
-            }
-
-            for capture in matched.captures {
-                pieces.push(
-                    capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into()),
-                );
+                pieces.push(input.get_expect(previous_end..range.start).into());
+                previous_end = range.end;
                 if pieces.len() == limit {
-                    break 'matches;
+                    break;
+                }
+            }
+        } else {
+            'matches: for matched in input_units.find_from(&splitter.matcher, 0, check) {
+                if matched.start() == input.len() {
+                    break;
+                }
+                if matched.end() == previous_end {
+                    continue;
+                }
+
+                pieces.push(input.get_expect(previous_end..matched.start()).into());
+                previous_end = matched.end();
+                if pieces.len() == limit {
+                    break;
+                }
+
+                for capture in matched.captures {
+                    pieces.push(
+                        capture.map_or_else(JsValue::undefined, |range| {
+                            input.get_expect(range).into()
+                        }),
+                    );
+                    if pieces.len() == limit {
+                        break 'matches;
+                    }
                 }
             }
         }

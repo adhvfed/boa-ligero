@@ -481,6 +481,69 @@ impl Regex {
         backends::find(self, text, start)
     }
 
+    /// Returns whether this regex is a plain literal with a direct fast-path matcher.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn is_plain_literal(&self) -> bool {
+        self.cr.plain_literal.is_some()
+    }
+
+    /// Invokes `f` for every non-overlapping match in Latin-1 `text` when this regex
+    /// is a plain literal, returning `true`. Returns `false` if not a plain literal.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn for_each_plain_literal_latin1(&self, text: &[u8], mut f: impl FnMut(Range)) -> bool {
+        let Some(lit) = &self.cr.plain_literal else {
+            return false;
+        };
+        if lit.anchored {
+            if let Some(end) = lit.match_latin1_at(text, 0) {
+                f(0..end);
+            }
+            return true;
+        }
+        let Some(bytes) = lit.latin1_bytes.as_deref() else {
+            return true;
+        };
+        match bytes {
+            &[b0] => {
+                for pos in memchr::memchr_iter(b0, text) {
+                    f(pos..pos + 1);
+                }
+            }
+            &[b0, b1] => {
+                let mut pos = 0;
+                while pos + 2 <= text.len() {
+                    let Some(off) = memchr::memchr(b0, &text[pos..text.len() - 1]) else {
+                        break;
+                    };
+                    let start = pos + off;
+                    if text[start + 1] == b1 {
+                        f(start..start + 2);
+                        pos = start + 2;
+                    } else {
+                        pos = start + 1;
+                    }
+                }
+            }
+            _ => {
+                if let Some(finder) = &lit.latin1 {
+                    let len = bytes.len();
+                    let mut pos = 0;
+                    while pos + len <= text.len() {
+                        let Some(off) = finder.find(&text[pos..]) else {
+                            break;
+                        };
+                        let start = pos + off;
+                        f(start..start + len);
+                        pos = start + len;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Returns an iterator for matches found in 'text' starting at index `start`.
     #[cfg(feature = "utf16")]
     pub fn find_from_utf16<'r, 't>(
@@ -661,21 +724,215 @@ impl Regex {
         .map(|matched| matched.range)
     }
 
+    /// Returns the number of capturing groups in this regex.
+    #[inline]
+    pub fn captures_count(&self) -> usize {
+        self.cr.groups as usize
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline]
+    fn plain_match(range: Range) -> Match {
+        Match {
+            range,
+            captures: Vec::new(),
+            group_names: Box::new([]),
+        }
+    }
+
+    /// Finds the first match in Latin-1 text starting at byte offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_latin1(&self, text: &[u8], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_latin1_from(text, start).map(Self::plain_match);
+        }
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
+    }
+
+    /// Like [`Self::find_first_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_latin1_checked<'r>(
+        &'r self,
+        text: &[u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_latin1_from(text, start).map(Self::plain_match);
+        }
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .find_first(start)
+    }
+
+    /// Finds the first match in UCS-2 text starting at code unit offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_ucs2(&self, text: &[u16], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_ucs2_from(text, start).map(Self::plain_match);
+        }
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
+    }
+
+    /// Like [`Self::find_first_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_ucs2_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_ucs2_from(text, start).map(Self::plain_match);
+        }
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .find_first(start)
+    }
+
+    /// Finds the first match in UTF-16 text starting at code unit offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_utf16(&self, text: &[u16], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_utf16_from(text, start).map(Self::plain_match);
+        }
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
+    }
+
+    /// Like [`Self::find_first_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_utf16_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_utf16_from(text, start).map(Self::plain_match);
+        }
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
+            .find_first(start)
+    }
+
+    /// Finds the first match range in Latin-1 text starting at byte offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_latin1(&self, text: &[u8], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_latin1_from(text, start);
+        }
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
+    }
+
+    /// Like [`Self::find_first_range_latin1`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_latin1_checked<'r>(
+        &'r self,
+        text: &[u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_latin1_from(text, start);
+        }
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .find_first_range(start)
+    }
+
+    /// Finds the first match range in UCS-2 text starting at code unit offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_ucs2(&self, text: &[u16], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_ucs2_from(text, start);
+        }
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
+    }
+
+    /// Like [`Self::find_first_range_ucs2`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_ucs2_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_ucs2_from(text, start);
+        }
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .find_first_range(start)
+    }
+
+    /// Finds the first match range in UTF-16 text starting at code unit offset `start`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_utf16(&self, text: &[u16], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_utf16_from(text, start);
+        }
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
+    }
+
+    /// Like [`Self::find_first_range_utf16`], and reports the steps of the match to `check`.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn find_first_range_utf16_checked<'r>(
+        &'r self,
+        text: &[u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            return literal.find_utf16_from(text, start);
+        }
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .find_first_range(start)
+    }
+
     /// Matches Latin-1 text at exactly the given byte offset.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_latin1(&self, text: &[u8], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_latin1_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
     /// Like [`Self::find_at_latin1`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_latin1_checked<'r>(
         &'r self,
         text: &[u8],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_latin1_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
@@ -683,19 +940,29 @@ impl Regex {
 
     /// Matches UTF-16 text at exactly the given code unit offset.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_utf16(&self, text: &[u16], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_utf16_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
     /// Like [`Self::find_at_utf16`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_utf16_checked<'r>(
         &'r self,
         text: &[u16],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_utf16_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
@@ -703,19 +970,29 @@ impl Regex {
 
     /// Matches UCS-2 text at exactly the given code unit offset.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_ucs2(&self, text: &[u16], start: usize) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_ucs2_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
     /// Like [`Self::find_at_ucs2`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_at_ucs2_checked<'r>(
         &'r self,
         text: &[u16],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Match> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_ucs2_at(text, start)?;
+            return Some(Self::plain_match(start..end));
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
@@ -723,7 +1000,12 @@ impl Regex {
 
     /// Matches Latin-1 text at the given byte offset and returns only the range.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_latin1(&self, text: &[u8], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_latin1_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
             .match_at(start)
@@ -732,12 +1014,17 @@ impl Regex {
 
     /// Like [`Self::find_range_at_latin1`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_latin1_checked<'r>(
         &'r self,
         text: &[u8],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_latin1_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)
@@ -746,7 +1033,12 @@ impl Regex {
 
     /// Matches UTF-16 text at the given code unit offset and returns only the range.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_utf16(&self, text: &[u16], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_utf16_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
             .match_at(start)
@@ -755,12 +1047,17 @@ impl Regex {
 
     /// Like [`Self::find_range_at_utf16`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_utf16_checked<'r>(
         &'r self,
         text: &[u16],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_utf16_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)
@@ -769,7 +1066,12 @@ impl Regex {
 
     /// Matches UCS-2 text at the given code unit offset and returns only the range.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_ucs2(&self, text: &[u16], start: usize) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_ucs2_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
             .match_at(start)
@@ -778,12 +1080,17 @@ impl Regex {
 
     /// Like [`Self::find_range_at_ucs2`], and reports the steps of the match to `check`.
     #[cfg(feature = "utf16")]
+    #[inline]
     pub fn find_range_at_ucs2_checked<'r>(
         &'r self,
         text: &[u16],
         start: usize,
         check: StepCheck<'r>,
     ) -> Option<Range> {
+        if let Some(literal) = &self.cr.plain_literal {
+            let end = literal.match_ucs2_at(text, start)?;
+            return Some(start..end);
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_at(start)

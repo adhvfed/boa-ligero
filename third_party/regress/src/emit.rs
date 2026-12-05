@@ -390,6 +390,10 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
         in_lookbehind: false,
         result: CompiledRegex {
             insns: Vec::new(),
+            #[cfg(feature = "utf16")]
+            insns_no_captures: None,
+            #[cfg(feature = "utf16")]
+            loops_no_captures: 0,
             brackets: Vec::new(),
             loops: 0,
             groups: 0,
@@ -419,11 +423,39 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
                 crate::insn::StartPredicate::StartAnchored
             )
         {
-            result.start_char = crate::insn::StartChar::from_insns(&result.insns);
-            if result.start_char.is_none() {
-                let literal = startpredicate::required_literal(&n.node);
-                if !literal.is_empty() {
-                    result.required_literal = Some(crate::insn::PlainLiteral::new(literal, false));
+            let insn_start = crate::insn::StartChar::from_insns(&result.insns, &result.brackets);
+            let ir_start = if insn_start
+                .as_ref()
+                .is_some_and(crate::insn::StartChar::is_fast_simd)
+            {
+                None
+            } else {
+                startpredicate::start_char_from_ir(&n.node)
+            };
+            let chosen_start = match (insn_start, ir_start) {
+                (Some(s), _) if s.is_fast_simd() => Some(s),
+                (_, Some(s)) if s.is_fast_simd() => Some(s),
+                (Some(s), _) => Some(s),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            };
+            if chosen_start
+                .as_ref()
+                .is_some_and(crate::insn::StartChar::is_fast_simd)
+            {
+                result.start_char = chosen_start;
+            } else {
+                let (bounded, unbounded) = startpredicate::required_literal_info(&n.node);
+                if let Some((lit, max_prefix)) = bounded {
+                    result.start_char = Some(crate::insn::StartChar::BoundedLiteral {
+                        literal: Box::new(crate::insn::PlainLiteral::new(lit, false)),
+                        max_prefix,
+                    });
+                } else {
+                    result.start_char = chosen_start;
+                    if let Some(lit) = unbounded {
+                        result.required_literal = Some(crate::insn::PlainLiteral::new(lit, false));
+                    }
                 }
             }
         }
@@ -436,13 +468,294 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     if emitter.group_names.iter().any(|s| !s.is_empty()) {
         result.group_names = emitter.group_names.into_boxed_slice();
     }
+    #[cfg(feature = "utf16")]
+    if !n.flags.no_opt
+        && (result.groups > 0 || result.loops > 0)
+        && !result.has_backreference
+        && result.plain_literal.is_none()
+        && !matches!(result.start_char, Some(crate::insn::StartChar::Anchors(_)))
+    {
+        let mut stripped = strip_captures(&result.insns);
+        let (stripped_loops, lowered_any) = lower_zero_one_loops(&mut stripped);
+        if result.groups > 0 || lowered_any {
+            fold_end_anchored_char_loops(&mut stripped);
+            fold_char_pairs(&mut stripped);
+            fold_alt_guards(&mut stripped);
+            result.insns_no_captures = Some(stripped.into_boxed_slice());
+            result.loops_no_captures = stripped_loops;
+        }
+    }
     if !n.flags.no_opt {
         fold_char_pairs(&mut result.insns);
+        fold_alt_guards(&mut result.insns);
     }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
     );
     result
+}
+
+#[cfg(feature = "utf16")]
+fn strip_captures(insns: &[Insn]) -> Vec<Insn> {
+    let mut old_to_new = Vec::with_capacity(insns.len() + 1);
+    let mut new_ip = 0u32;
+    for insn in insns {
+        old_to_new.push(new_ip);
+        if !matches!(
+            insn,
+            Insn::BeginCaptureGroup(_) | Insn::EndCaptureGroup(_) | Insn::ResetCaptureGroup(_)
+        ) {
+            new_ip += 1;
+        }
+    }
+    old_to_new.push(new_ip);
+
+    let mut out = Vec::with_capacity(new_ip as usize);
+    for insn in insns {
+        match insn {
+            Insn::BeginCaptureGroup(_) | Insn::EndCaptureGroup(_) | Insn::ResetCaptureGroup(_) => {
+                continue;
+            }
+            Insn::EnterLoop(fields) => {
+                let mut fields = fields.clone();
+                fields.exit = old_to_new[fields.exit as usize];
+                out.push(Insn::EnterLoop(fields));
+            }
+            &Insn::LoopAgain { begin } => {
+                out.push(Insn::LoopAgain {
+                    begin: old_to_new[begin as usize],
+                });
+            }
+            &Insn::Jump { target } => {
+                out.push(Insn::Jump {
+                    target: old_to_new[target as usize],
+                });
+            }
+            &Insn::Alt { secondary } => {
+                out.push(Insn::Alt {
+                    secondary: old_to_new[secondary as usize],
+                });
+            }
+            &Insn::Lookahead {
+                negate,
+                start_group,
+                end_group,
+                continuation,
+            } => {
+                out.push(Insn::Lookahead {
+                    negate,
+                    start_group,
+                    end_group,
+                    continuation: old_to_new[continuation as usize],
+                });
+            }
+            &Insn::Lookbehind {
+                negate,
+                start_group,
+                end_group,
+                continuation,
+            } => {
+                out.push(Insn::Lookbehind {
+                    negate,
+                    start_group,
+                    end_group,
+                    continuation: old_to_new[continuation as usize],
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+/// Returns true if every path through `insns[start..end]` that reaches `end`
+/// is guaranteed to consume at least one character.
+#[cfg(feature = "utf16")]
+fn min_consumes_one(insns: &[Insn], start: usize, end: usize, depth: u8) -> bool {
+    let mut p = start;
+    let mut steps = 0usize;
+    while p < end && steps < 64 {
+        steps += 1;
+        match &insns[p] {
+            Insn::Char(_)
+            | Insn::CharPair(_)
+            | Insn::CharICase(_)
+            | Insn::Bracket(_)
+            | Insn::AsciiBracket(_)
+            | Insn::CharSet(_)
+            | Insn::ByteSet2(_)
+            | Insn::ByteSet3(_)
+            | Insn::ByteSet4(_)
+            | Insn::MatchAny
+            | Insn::MatchAnyExceptLineTerminator => return true,
+            Insn::Loop1CharBody { min_iters, .. } | Insn::EndAnchoredCharLoop { min_iters, .. } => {
+                if *min_iters >= 1 {
+                    return true;
+                }
+                p += 2;
+            }
+            Insn::BeginCaptureGroup(_)
+            | Insn::EndCaptureGroup(_)
+            | Insn::ResetCaptureGroup(_)
+            | Insn::StartOfLine { .. }
+            | Insn::EndOfLine { .. }
+            | Insn::WordBoundary { .. }
+            | Insn::WordBoundaryUnicodeICase { .. } => {
+                p += 1;
+            }
+            Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
+                let next = *continuation as usize;
+                if next <= p {
+                    return false;
+                }
+                p = next;
+            }
+            Insn::Alt { secondary } => {
+                let sec = *secondary as usize;
+                if depth >= 4 || sec <= p || sec > end {
+                    return false;
+                }
+                return min_consumes_one(insns, p + 1, end, depth + 1)
+                    && min_consumes_one(insns, sec, end, depth + 1);
+            }
+            Insn::EnterLoop(lf) => {
+                let exit = lf.exit as usize;
+                if exit <= p + 1 || exit > end {
+                    return false;
+                }
+                if lf.min_iters >= 1
+                    && depth < 4
+                    && min_consumes_one(insns, p + 1, exit - 1, depth + 1)
+                {
+                    return true;
+                }
+                p = exit;
+            }
+            Insn::Jump { target } => {
+                let next = *target as usize;
+                if next <= p || next > end {
+                    return false;
+                }
+                p = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Lower greedy `0..=1` `EnterLoop` instructions whose body is guaranteed to consume at least
+/// one character into `Insn::Alt { secondary: exit }`, removing their matching `LoopAgain`.
+/// Returns `(remaining_loop_count, lowered_any)`.
+#[cfg(feature = "utf16")]
+fn lower_zero_one_loops(insns: &mut Vec<Insn>) -> (u32, bool) {
+    let len = insns.len();
+    let mut lowered = vec![false; len];
+    let mut removed = vec![false; len];
+    let mut lowered_any = false;
+    let mut total_loops = 0u32;
+
+    for (ip, insn) in insns.iter().enumerate() {
+        if let Insn::EnterLoop(lf) = insn {
+            total_loops += 1;
+            let exit = lf.exit as usize;
+            if lf.min_iters == 0
+                && lf.max_iters == 1
+                && lf.greedy
+                && exit >= ip + 2
+                && exit <= len
+                && matches!(insns[exit - 1], Insn::LoopAgain { begin } if begin as usize == ip)
+                && min_consumes_one(insns, ip + 1, exit - 1, 0)
+            {
+                lowered[ip] = true;
+                removed[exit - 1] = true;
+                lowered_any = true;
+            }
+        }
+    }
+
+    if !lowered_any {
+        return (total_loops, false);
+    }
+
+    let mut old_to_new = Vec::with_capacity(len + 1);
+    let mut new_ip = 0u32;
+    for &is_removed in &removed {
+        old_to_new.push(new_ip);
+        if !is_removed {
+            new_ip += 1;
+        }
+    }
+    old_to_new.push(new_ip);
+
+    let mut out = Vec::with_capacity(new_ip as usize);
+    let mut next_loop_id = 0u16;
+    for (ip, insn) in insns.iter().enumerate() {
+        if removed[ip] {
+            continue;
+        }
+        if lowered[ip] {
+            if let Insn::EnterLoop(lf) = insn {
+                out.push(Insn::Alt {
+                    secondary: old_to_new[lf.exit as usize],
+                });
+            }
+            continue;
+        }
+        match insn {
+            Insn::EnterLoop(fields) => {
+                let mut fields = fields.clone();
+                fields.loop_id = next_loop_id;
+                next_loop_id += 1;
+                fields.exit = old_to_new[fields.exit as usize];
+                out.push(Insn::EnterLoop(fields));
+            }
+            &Insn::LoopAgain { begin } => {
+                out.push(Insn::LoopAgain {
+                    begin: old_to_new[begin as usize],
+                });
+            }
+            &Insn::Jump { target } => {
+                out.push(Insn::Jump {
+                    target: old_to_new[target as usize],
+                });
+            }
+            &Insn::Alt { secondary } => {
+                out.push(Insn::Alt {
+                    secondary: old_to_new[secondary as usize],
+                });
+            }
+            &Insn::Lookahead {
+                negate,
+                start_group,
+                end_group,
+                continuation,
+            } => {
+                out.push(Insn::Lookahead {
+                    negate,
+                    start_group,
+                    end_group,
+                    continuation: old_to_new[continuation as usize],
+                });
+            }
+            &Insn::Lookbehind {
+                negate,
+                start_group,
+                end_group,
+                continuation,
+            } => {
+                out.push(Insn::Lookbehind {
+                    negate,
+                    start_group,
+                    end_group,
+                    continuation: old_to_new[continuation as usize],
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    *insns = out;
+    (u32::from(next_loop_id), true)
 }
 
 fn fold_char_pairs(insns: &mut [Insn]) {
@@ -454,6 +767,22 @@ fn fold_char_pairs(insns: &mut [Insn]) {
         if let (Insn::Char(first), Insn::Char(second)) = (&insns[index], &insns[index + 1]) {
             // Keep the second instruction for control flow that enters there.
             insns[index] = Insn::CharPair([*first, *second]);
+        }
+    }
+}
+
+fn fold_alt_guards(insns: &mut [Insn]) {
+    for index in 0..insns.len().saturating_sub(1) {
+        if let Insn::Alt { secondary } = insns[index] {
+            match insns[index + 1] {
+                Insn::Char(ch) => {
+                    insns[index] = Insn::AltIfChar { ch, secondary };
+                }
+                Insn::CharPair(pair) => {
+                    insns[index] = Insn::AltIfCharPair { pair, secondary };
+                }
+                _ => {}
+            }
         }
     }
 }

@@ -1,4 +1,6 @@
 use crate::bytesearch;
+#[cfg(feature = "utf16")]
+use crate::bytesearch::{AsciiBitmap, ByteSearcher, ByteSet};
 use crate::cursor::Direction;
 #[cfg(feature = "utf16")]
 use crate::insn::PlainLiteral;
@@ -6,6 +8,8 @@ use crate::matchers::{self, CharProperties};
 #[cfg(feature = "utf16")]
 use crate::position::IndexPosition;
 use crate::position::{DefPosition, PositionType};
+#[cfg(feature = "utf16")]
+use crate::types::{CompiledBracket, Latin1Excluded};
 use crate::util::{is_utf8_continuation, utf8_w2, utf8_w3, utf8_w4};
 use core::convert::TryInto;
 use core::ops::Range;
@@ -96,6 +100,42 @@ where
     }
 
     #[cfg(feature = "utf16")]
+    fn find_codepoint_pair(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 2],
+    ) -> Option<Self::Position> {
+        find_decoded_codepoint_pair(self, pos, needles)
+    }
+
+    #[cfg(feature = "utf16")]
+    fn find_codepoint_triple(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 3],
+    ) -> Option<Self::Position> {
+        find_decoded_codepoint_triple(self, pos, needles)
+    }
+
+    #[cfg(feature = "utf16")]
+    fn find_ascii_bitmap(
+        &self,
+        pos: Self::Position,
+        bitmap: &AsciiBitmap,
+    ) -> Option<Self::Position> {
+        find_decoded_ascii_bitmap(self, pos, bitmap)
+    }
+
+    #[cfg(feature = "utf16")]
+    fn find_bracket(
+        &self,
+        pos: Self::Position,
+        bracket: &CompiledBracket,
+    ) -> Option<Self::Position> {
+        find_decoded_bracket(self, pos, bracket)
+    }
+
+    #[cfg(feature = "utf16")]
     fn match_literal(&self, mut pos: Self::Position, codepoints: &[u32]) -> Option<Self::Position> {
         for &expected in codepoints {
             if self.next_right(&mut pos)?.as_u32() != expected {
@@ -112,6 +152,66 @@ where
         literal: &PlainLiteral,
     ) -> Option<Range<Self::Position>> {
         find_decoded_literal(self, pos, literal)
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn scan_non_line_terminator(
+        &self,
+        _pos: Self::Position,
+        _limit: usize,
+    ) -> Option<Self::Position> {
+        None
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn scan_ascii_bitmap(
+        &self,
+        _pos: Self::Position,
+        _limit: usize,
+        _bitmap: &AsciiBitmap,
+    ) -> Option<Self::Position> {
+        None
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn scan_bracket(
+        &self,
+        _pos: Self::Position,
+        _limit: usize,
+        _bracket: &CompiledBracket,
+    ) -> Option<Self::Position> {
+        None
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn scan_char(&self, _pos: Self::Position, _limit: usize, _ch: u32) -> Option<Self::Position> {
+        None
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn find_codepoint_in(
+        &self,
+        _start: Self::Position,
+        _end_inclusive: Self::Position,
+        _ch: u32,
+    ) -> Option<Option<Self::Position>> {
+        None
+    }
+
+    #[cfg(feature = "utf16")]
+    #[inline(always)]
+    fn rfind_codepoint_in(
+        &self,
+        _start: Self::Position,
+        _end_inclusive: Self::Position,
+        _ch: u32,
+    ) -> Option<Option<Self::Position>> {
+        None
     }
 
     /// \return the byte to the right (starting at) \p idx, or None if we are at
@@ -194,6 +294,67 @@ fn find_decoded_codepoint<Input: InputIndexer>(
 }
 
 #[cfg(feature = "utf16")]
+fn find_decoded_codepoint_pair<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    needles: [u32; 2],
+) -> Option<Input::Position> {
+    let [a, b] = needles;
+    loop {
+        let start = pos;
+        let cp = input.next_right(&mut pos)?.as_u32();
+        if cp == a || cp == b {
+            return Some(start);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+fn find_decoded_codepoint_triple<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    needles: [u32; 3],
+) -> Option<Input::Position> {
+    let [a, b, c] = needles;
+    loop {
+        let start = pos;
+        let cp = input.next_right(&mut pos)?.as_u32();
+        if cp == a || cp == b || cp == c {
+            return Some(start);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+fn find_decoded_ascii_bitmap<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    bitmap: &AsciiBitmap,
+) -> Option<Input::Position> {
+    loop {
+        let start = pos;
+        let cp = input.next_right(&mut pos)?.as_u32();
+        if cp < 128 && bitmap.contains(cp as u8) {
+            return Some(start);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+fn find_decoded_bracket<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+    bracket: &CompiledBracket,
+) -> Option<Input::Position> {
+    loop {
+        let start = pos;
+        if bracket.matches(input.next_right(&mut pos)?.as_u32()) {
+            return Some(start);
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
 fn find_decoded_literal<Input: InputIndexer>(
     input: &Input,
     mut pos: Input::Position,
@@ -210,7 +371,7 @@ fn find_decoded_literal<Input: InputIndexer>(
 }
 
 #[cfg(feature = "utf16")]
-fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
+pub(crate) fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
     let (blocks, tail) = haystack.as_chunks::<8>();
     for (index, block) in blocks.iter().enumerate() {
         if let Some(lane) = find_u16_lane(block, needle) {
@@ -219,6 +380,32 @@ fn find_u16(haystack: &[u16], needle: u16) -> Option<usize> {
     }
     tail.iter()
         .position(|&unit| unit == needle)
+        .map(|lane| blocks.len() * 8 + lane)
+}
+
+#[cfg(feature = "utf16")]
+pub(crate) fn find_u16_2(haystack: &[u16], a: u16, b: u16) -> Option<usize> {
+    let (blocks, tail) = haystack.as_chunks::<8>();
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(lane) = find_u16_2_lane(block, a, b) {
+            return Some(index * 8 + lane);
+        }
+    }
+    tail.iter()
+        .position(|&unit| unit == a || unit == b)
+        .map(|lane| blocks.len() * 8 + lane)
+}
+
+#[cfg(feature = "utf16")]
+pub(crate) fn find_u16_3(haystack: &[u16], a: u16, b: u16, c: u16) -> Option<usize> {
+    let (blocks, tail) = haystack.as_chunks::<8>();
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(lane) = find_u16_3_lane(block, a, b, c) {
+            return Some(index * 8 + lane);
+        }
+    }
+    tail.iter()
+        .position(|&unit| unit == a || unit == b || unit == c)
         .map(|lane| blocks.len() * 8 + lane)
 }
 
@@ -240,6 +427,67 @@ fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
         let units = vld1q_u16(block.as_ptr());
         let equal = vceqq_u16(units, vdupq_n_u16(needle));
         // Each matching lane contributes one low-to-high byte in the packed mask.
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(equal)))
+    };
+    if mask == 0 {
+        return None;
+    }
+    Some(mask.trailing_zeros() as usize / 8)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    not(feature = "prohibit-unsafe")
+))]
+#[inline]
+fn find_u16_2_lane(block: &[u16; 8], a: u16, b: u16) -> Option<usize> {
+    use core::arch::aarch64::{
+        vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vorrq_u16, vreinterpret_u64_u8,
+        vshrn_n_u16,
+    };
+
+    // SAFETY: This build enables NEON and the array contains eight initialized code units.
+    let mask = unsafe {
+        let units = vld1q_u16(block.as_ptr());
+        let equal = vorrq_u16(
+            vceqq_u16(units, vdupq_n_u16(a)),
+            vceqq_u16(units, vdupq_n_u16(b)),
+        );
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(equal)))
+    };
+    if mask == 0 {
+        return None;
+    }
+    Some(mask.trailing_zeros() as usize / 8)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    not(feature = "prohibit-unsafe")
+))]
+#[inline]
+fn find_u16_3_lane(block: &[u16; 8], a: u16, b: u16, c: u16) -> Option<usize> {
+    use core::arch::aarch64::{
+        vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vorrq_u16, vreinterpret_u64_u8,
+        vshrn_n_u16,
+    };
+
+    // SAFETY: This build enables NEON and the array contains eight initialized code units.
+    let mask = unsafe {
+        let units = vld1q_u16(block.as_ptr());
+        let equal = vorrq_u16(
+            vorrq_u16(
+                vceqq_u16(units, vdupq_n_u16(a)),
+                vceqq_u16(units, vdupq_n_u16(b)),
+            ),
+            vceqq_u16(units, vdupq_n_u16(c)),
+        );
         vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(equal)))
     };
     if mask == 0 {
@@ -272,12 +520,55 @@ fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
 
 #[cfg(all(
     feature = "utf16",
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))
+))]
+#[inline]
+fn find_u16_2_lane(block: &[u16; 8], a: u16, b: u16) -> Option<usize> {
+    if block
+        .iter()
+        .fold(false, |found, &unit| found | (unit == a) | (unit == b))
+    {
+        block.iter().position(|&unit| unit == a || unit == b)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(
+    feature = "utf16",
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(feature = "prohibit-unsafe")
+    ))
+))]
+#[inline]
+fn find_u16_3_lane(block: &[u16; 8], a: u16, b: u16, c: u16) -> Option<usize> {
+    if block.iter().fold(false, |found, &unit| {
+        found | (unit == a) | (unit == b) | (unit == c)
+    }) {
+        block
+            .iter()
+            .position(|&unit| unit == a || unit == b || unit == c)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(
+    feature = "utf16",
     target_arch = "aarch64",
     target_endian = "little",
     target_feature = "neon",
     not(feature = "prohibit-unsafe")
 ))]
-fn find_u16_literal(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+pub(crate) fn find_u16_literal(haystack: &[u16], needle: &[u16]) -> Option<usize> {
     use core::arch::aarch64::{
         vandq_u16, vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vreinterpret_u64_u8,
         vshrn_n_u16,
@@ -323,10 +614,10 @@ fn find_u16_literal(haystack: &[u16], needle: &[u16]) -> Option<usize> {
         not(feature = "prohibit-unsafe")
     ))
 ))]
-use find_u16_literal_scalar as find_u16_literal;
+pub(crate) use find_u16_literal_scalar as find_u16_literal;
 
 #[cfg(feature = "utf16")]
-fn find_u16_literal_scalar(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+pub(crate) fn find_u16_literal_scalar(haystack: &[u16], needle: &[u16]) -> Option<usize> {
     let (&first, rest) = needle.split_first()?;
     let candidates = haystack.len().checked_sub(rest.len())?;
     let mut offset = 0;
@@ -343,7 +634,16 @@ fn find_u16_literal_scalar(haystack: &[u16], needle: &[u16]) -> Option<usize> {
 #[cfg(feature = "utf16")]
 pub trait FixedWidthUnit: Copy + core::fmt::Debug + Eq + Into<u32> {
     fn find(haystack: &[Self], needle: u32) -> Option<usize>;
+    fn rfind(haystack: &[Self], needle: u32) -> Option<usize>;
+    fn find_pair(haystack: &[Self], needles: [u32; 2]) -> Option<usize>;
+    fn find_triple(haystack: &[Self], needles: [u32; 3]) -> Option<usize>;
+    fn find_ascii_bitmap(haystack: &[Self], bitmap: &AsciiBitmap) -> Option<usize>;
+    fn find_bracket(haystack: &[Self], bracket: &CompiledBracket) -> Option<usize>;
     fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize>;
+    fn scan_non_line_terminator(slice: &[Self]) -> usize;
+    fn scan_ascii_bitmap(slice: &[Self], bitmap: &AsciiBitmap) -> usize;
+    fn scan_bracket(slice: &[Self], bracket: &CompiledBracket) -> usize;
+    fn scan_char(slice: &[Self], ch: u32) -> usize;
 }
 
 #[cfg(feature = "utf16")]
@@ -352,14 +652,101 @@ impl FixedWidthUnit for u8 {
         memchr::memchr(<u8 as TryFrom<u32>>::try_from(needle).ok()?, haystack)
     }
 
+    fn rfind(haystack: &[Self], needle: u32) -> Option<usize> {
+        memchr::memrchr(<u8 as TryFrom<u32>>::try_from(needle).ok()?, haystack)
+    }
+
+    fn find_pair(haystack: &[Self], needles: [u32; 2]) -> Option<usize> {
+        match (
+            <u8 as TryFrom<u32>>::try_from(needles[0]),
+            <u8 as TryFrom<u32>>::try_from(needles[1]),
+        ) {
+            (Ok(a), Ok(b)) => memchr::memchr2(a, b, haystack),
+            (Ok(a), Err(_)) => memchr::memchr(a, haystack),
+            (Err(_), Ok(b)) => memchr::memchr(b, haystack),
+            (Err(_), Err(_)) => None,
+        }
+    }
+
+    fn find_triple(haystack: &[Self], needles: [u32; 3]) -> Option<usize> {
+        let mut bytes = [0u8; 3];
+        let mut len = 0usize;
+        for cp in needles {
+            if let Ok(b) = <u8 as TryFrom<u32>>::try_from(cp) {
+                bytes[len] = b;
+                len += 1;
+            }
+        }
+        match len {
+            0 => None,
+            1 => memchr::memchr(bytes[0], haystack),
+            2 => memchr::memchr2(bytes[0], bytes[1], haystack),
+            _ => memchr::memchr3(bytes[0], bytes[1], bytes[2], haystack),
+        }
+    }
+
+    fn find_ascii_bitmap(haystack: &[Self], bitmap: &AsciiBitmap) -> Option<usize> {
+        bitmap.find_in_slice(haystack)
+    }
+
+    fn find_bracket(haystack: &[Self], bracket: &CompiledBracket) -> Option<usize> {
+        bracket.latin1().find_in(haystack)
+    }
+
     fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
         if let Some(finder) = &literal.latin1 {
             finder.find(haystack)
-        } else if let &[cp] = literal.codepoints.as_ref() {
-            Self::find(haystack, cp)
+        } else if let Some(bytes) = literal.latin1_bytes.as_deref() {
+            memchr::memchr(bytes[0], haystack)
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    fn scan_non_line_terminator(slice: &[Self]) -> usize {
+        memchr::memchr2(b'\n', b'\r', slice).unwrap_or(slice.len())
+    }
+
+    #[inline(always)]
+    fn scan_ascii_bitmap(slice: &[Self], bitmap: &AsciiBitmap) -> usize {
+        let mut i = 0;
+        while i < slice.len() && bitmap.contains(slice[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    #[inline(always)]
+    fn scan_bracket(slice: &[Self], bracket: &CompiledBracket) -> usize {
+        match bracket.latin1_excluded() {
+            Latin1Excluded::None => slice.len(),
+            Latin1Excluded::One(a) => memchr::memchr(a, slice).unwrap_or(slice.len()),
+            Latin1Excluded::Two(a, b) => memchr::memchr2(a, b, slice).unwrap_or(slice.len()),
+            Latin1Excluded::Three(a, b, c) => {
+                memchr::memchr3(a, b, c, slice).unwrap_or(slice.len())
+            }
+            Latin1Excluded::Other => {
+                let bm = bracket.latin1();
+                let mut i = 0;
+                while i < slice.len() && bm.contains(slice[i]) {
+                    i += 1;
+                }
+                i
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn scan_char(slice: &[Self], ch: u32) -> usize {
+        let Ok(b) = <u8 as TryFrom<u32>>::try_from(ch) else {
+            return 0;
+        };
+        let mut i = 0;
+        while i < slice.len() && slice[i] == b {
+            i += 1;
+        }
+        i
     }
 }
 
@@ -369,14 +756,103 @@ impl FixedWidthUnit for u16 {
         find_u16(haystack, <u16 as TryFrom<u32>>::try_from(needle).ok()?)
     }
 
-    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
-        if let Some(wide) = &literal.wide {
-            find_u16_literal(haystack, &wide.units)
-        } else if let &[cp] = literal.codepoints.as_ref() {
-            Self::find(haystack, cp)
-        } else {
-            None
+    fn rfind(haystack: &[Self], needle: u32) -> Option<usize> {
+        let target = <u16 as TryFrom<u32>>::try_from(needle).ok()?;
+        haystack.iter().rposition(|&u| u == target)
+    }
+
+    fn find_pair(haystack: &[Self], needles: [u32; 2]) -> Option<usize> {
+        match (u16::try_from(needles[0]), u16::try_from(needles[1])) {
+            (Ok(a), Ok(b)) => find_u16_2(haystack, a, b),
+            (Ok(a), Err(_)) => find_u16(haystack, a),
+            (Err(_), Ok(b)) => find_u16(haystack, b),
+            (Err(_), Err(_)) => None,
         }
+    }
+
+    fn find_triple(haystack: &[Self], needles: [u32; 3]) -> Option<usize> {
+        let mut units = [0u16; 3];
+        let mut len = 0usize;
+        for cp in needles {
+            if let Ok(u) = u16::try_from(cp) {
+                units[len] = u;
+                len += 1;
+            }
+        }
+        match len {
+            0 => None,
+            1 => find_u16(haystack, units[0]),
+            2 => find_u16_2(haystack, units[0], units[1]),
+            _ => find_u16_3(haystack, units[0], units[1], units[2]),
+        }
+    }
+
+    fn find_ascii_bitmap(haystack: &[Self], bitmap: &AsciiBitmap) -> Option<usize> {
+        haystack
+            .iter()
+            .position(|&unit| unit < 128 && bitmap.contains(unit as u8))
+    }
+
+    fn find_bracket(haystack: &[Self], bracket: &CompiledBracket) -> Option<usize> {
+        haystack
+            .iter()
+            .position(|&unit| bracket.matches(u32::from(unit)))
+    }
+
+    fn find_literal(haystack: &[Self], literal: &PlainLiteral) -> Option<usize> {
+        let wide = literal.wide.as_ref()?;
+        if wide.units.len() == 1 {
+            find_u16(haystack, wide.units[0])
+        } else {
+            find_u16_literal(haystack, &wide.units)
+        }
+    }
+
+    #[inline(always)]
+    fn scan_non_line_terminator(slice: &[Self]) -> usize {
+        let mut i = 0;
+        while i < slice.len() {
+            let u = slice[i];
+            if u == 0x0A || u == 0x0D || u == 0x2028 || u == 0x2029 {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    #[inline(always)]
+    fn scan_ascii_bitmap(slice: &[Self], bitmap: &AsciiBitmap) -> usize {
+        let mut i = 0;
+        while i < slice.len() {
+            let u = slice[i];
+            if u >= 128 || !bitmap.contains(u as u8) {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    #[inline(always)]
+    fn scan_bracket(slice: &[Self], bracket: &CompiledBracket) -> usize {
+        let mut i = 0;
+        while i < slice.len() && bracket.matches(u32::from(slice[i])) {
+            i += 1;
+        }
+        i
+    }
+
+    #[inline(always)]
+    fn scan_char(slice: &[Self], ch: u32) -> usize {
+        let Ok(u) = u16::try_from(ch) else {
+            return 0;
+        };
+        let mut i = 0;
+        while i < slice.len() && slice[i] == u {
+            i += 1;
+        }
+        i
     }
 }
 
@@ -1139,6 +1615,56 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         find_decoded_codepoint(self, pos, needle)
     }
 
+    fn find_codepoint_pair(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 2],
+    ) -> Option<Self::Position> {
+        if let (Ok(a), Ok(b)) = (u16::try_from(needles[0]), u16::try_from(needles[1]))
+            && !Self::is_high_surrogate(a)
+            && !Self::is_low_surrogate(a)
+            && !Self::is_high_surrogate(b)
+            && !Self::is_low_surrogate(b)
+        {
+            let tail = &self.input[self.pos_to_offset(pos)..];
+            return find_u16_2(tail, a, b).map(|offset| pos + offset);
+        }
+        find_decoded_codepoint_pair(self, pos, needles)
+    }
+
+    fn find_codepoint_triple(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 3],
+    ) -> Option<Self::Position> {
+        if let (Ok(a), Ok(b), Ok(c)) = (
+            u16::try_from(needles[0]),
+            u16::try_from(needles[1]),
+            u16::try_from(needles[2]),
+        ) && !Self::is_high_surrogate(a)
+            && !Self::is_low_surrogate(a)
+            && !Self::is_high_surrogate(b)
+            && !Self::is_low_surrogate(b)
+            && !Self::is_high_surrogate(c)
+            && !Self::is_low_surrogate(c)
+        {
+            let tail = &self.input[self.pos_to_offset(pos)..];
+            return find_u16_3(tail, a, b, c).map(|offset| pos + offset);
+        }
+        find_decoded_codepoint_triple(self, pos, needles)
+    }
+
+    fn find_ascii_bitmap(
+        &self,
+        pos: Self::Position,
+        bitmap: &AsciiBitmap,
+    ) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        tail.iter()
+            .position(|&unit| unit < 128 && bitmap.contains(unit as u8))
+            .map(|offset| pos + offset)
+    }
+
     fn find_literal(
         &self,
         pos: Self::Position,
@@ -1148,7 +1674,12 @@ impl<'a> InputIndexer for Utf16Input<'a> {
             && wide.unicode_safe
         {
             let tail = &self.input[self.pos_to_offset(pos)..];
-            let start = pos + find_u16_literal(tail, &wide.units)?;
+            let offset = if wide.units.len() == 1 {
+                find_u16(tail, wide.units[0])?
+            } else {
+                find_u16_literal(tail, &wide.units)?
+            };
+            let start = pos + offset;
             return Some(start..start + wide.units.len());
         }
         find_decoded_literal(self, pos, literal)
@@ -1462,6 +1993,42 @@ impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
         Unit::find(tail, needle).map(|offset| pos + offset)
     }
 
+    fn find_codepoint_pair(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 2],
+    ) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        Unit::find_pair(tail, needles).map(|offset| pos + offset)
+    }
+
+    fn find_codepoint_triple(
+        &self,
+        pos: Self::Position,
+        needles: [u32; 3],
+    ) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        Unit::find_triple(tail, needles).map(|offset| pos + offset)
+    }
+
+    fn find_ascii_bitmap(
+        &self,
+        pos: Self::Position,
+        bitmap: &AsciiBitmap,
+    ) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        Unit::find_ascii_bitmap(tail, bitmap).map(|offset| pos + offset)
+    }
+
+    fn find_bracket(
+        &self,
+        pos: Self::Position,
+        bracket: &CompiledBracket,
+    ) -> Option<Self::Position> {
+        let tail = &self.input[self.pos_to_offset(pos)..];
+        Unit::find_bracket(tail, bracket).map(|offset| pos + offset)
+    }
+
     fn match_literal(&self, pos: Self::Position, codepoints: &[u32]) -> Option<Self::Position> {
         let end = self.try_move_right(pos, codepoints.len())?;
         self.input[self.pos_to_offset(pos)..self.pos_to_offset(end)]
@@ -1479,6 +2046,78 @@ impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
         let tail = &self.input[self.pos_to_offset(pos)..];
         let start = pos + Unit::find_literal(tail, literal)?;
         Some(start..start + literal.codepoints.len())
+    }
+
+    #[inline(always)]
+    fn scan_non_line_terminator(
+        &self,
+        pos: Self::Position,
+        limit: usize,
+    ) -> Option<Self::Position> {
+        let rem = &self.input[self.pos_to_offset(pos)..];
+        let slice = &rem[..limit.min(rem.len())];
+        Some(pos + Unit::scan_non_line_terminator(slice))
+    }
+
+    #[inline(always)]
+    fn scan_ascii_bitmap(
+        &self,
+        pos: Self::Position,
+        limit: usize,
+        bitmap: &AsciiBitmap,
+    ) -> Option<Self::Position> {
+        let rem = &self.input[self.pos_to_offset(pos)..];
+        let slice = &rem[..limit.min(rem.len())];
+        Some(pos + Unit::scan_ascii_bitmap(slice, bitmap))
+    }
+
+    #[inline(always)]
+    fn scan_bracket(
+        &self,
+        pos: Self::Position,
+        limit: usize,
+        bracket: &CompiledBracket,
+    ) -> Option<Self::Position> {
+        let rem = &self.input[self.pos_to_offset(pos)..];
+        let slice = &rem[..limit.min(rem.len())];
+        Some(pos + Unit::scan_bracket(slice, bracket))
+    }
+
+    #[inline(always)]
+    fn scan_char(&self, pos: Self::Position, limit: usize, ch: u32) -> Option<Self::Position> {
+        let rem = &self.input[self.pos_to_offset(pos)..];
+        let slice = &rem[..limit.min(rem.len())];
+        Some(pos + Unit::scan_char(slice, ch))
+    }
+
+    #[inline(always)]
+    fn find_codepoint_in(
+        &self,
+        start: Self::Position,
+        end_inclusive: Self::Position,
+        ch: u32,
+    ) -> Option<Option<Self::Position>> {
+        let lo = self.pos_to_offset(start);
+        let hi = (self.pos_to_offset(end_inclusive) + 1).min(self.input.len());
+        if lo >= hi {
+            return Some(None);
+        }
+        Some(Unit::find(&self.input[lo..hi], ch).map(|off| start + off))
+    }
+
+    #[inline(always)]
+    fn rfind_codepoint_in(
+        &self,
+        start: Self::Position,
+        end_inclusive: Self::Position,
+        ch: u32,
+    ) -> Option<Option<Self::Position>> {
+        let lo = self.pos_to_offset(start);
+        let hi = (self.pos_to_offset(end_inclusive) + 1).min(self.input.len());
+        if lo >= hi {
+            return Some(None);
+        }
+        Some(Unit::rfind(&self.input[lo..hi], ch).map(|off| start + off))
     }
 
     #[inline(always)]

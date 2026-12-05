@@ -222,40 +222,320 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
         .resolve_to_insn()
 }
 
-/// Finds a literal run that every successful match must consume.
+/// Compute a `StartChar` from IR nodes, supporting alternations, character classes,
+/// loops with `min > 0`, and optional prefixes before required atoms.
 #[cfg(feature = "utf16")]
-pub(crate) fn required_literal(node: &Node) -> Box<[u32]> {
-    fn visit(node: &Node, best: &mut Vec<u32>) {
+pub(crate) fn start_char_from_ir(node: &Node) -> Option<crate::insn::StartChar> {
+    use crate::bytesearch::AsciiBitmap;
+    use crate::codepointset::{CodePointSet, Interval};
+    use crate::insn::StartChar;
+    use crate::types::{BracketContents, CompiledBracket};
+
+    enum StartSet {
+        ZeroWidth,
+        Consuming(CodePointSet),
+        Optional(CodePointSet),
+        Any,
+    }
+
+    fn compute(node: &Node) -> StartSet {
         match node {
-            Node::Cat(children) => {
-                let mut run = Vec::new();
-                for child in children {
-                    if let Node::Char { c, icase: false } = child {
-                        run.push(*c);
-                    } else {
-                        if run.len() > best.len() {
-                            core::mem::swap(best, &mut run);
-                        }
-                        run.clear();
-                        visit(child, best);
-                    }
+            Node::Empty
+            | Node::Goal
+            | Node::Anchor { .. }
+            | Node::WordBoundary { .. }
+            | Node::LookaroundAssertion { .. } => StartSet::ZeroWidth,
+            Node::Char { c, icase: false } => {
+                let mut cps = CodePointSet::new();
+                cps.add_one(*c);
+                StartSet::Consuming(cps)
+            }
+            Node::Char { icase: true, .. }
+            | Node::MatchAny
+            | Node::MatchAnyExceptLineTerminator
+            | Node::BackRef(..)
+            | Node::DuplicateNamedBackRef(..) => StartSet::Any,
+            Node::CharSet(chars) => {
+                if chars.is_empty() {
+                    return StartSet::Any;
                 }
-                if run.len() > best.len() {
-                    *best = run;
+                let mut cps = CodePointSet::new();
+                for &c in chars {
+                    cps.add_one(c);
+                }
+                StartSet::Consuming(cps)
+            }
+            Node::ByteSequence(bytes) => {
+                let Some(&first) = bytes.first() else {
+                    return StartSet::ZeroWidth;
+                };
+                let mut cps = CodePointSet::new();
+                cps.add_one(u32::from(first));
+                StartSet::Consuming(cps)
+            }
+            Node::ByteSet(bytes) => {
+                if bytes.is_empty() {
+                    return StartSet::Any;
+                }
+                let mut cps = CodePointSet::new();
+                for &b in bytes {
+                    cps.add_one(u32::from(b));
+                }
+                StartSet::Consuming(cps)
+            }
+            Node::Bracket(bc) => {
+                if bc.invert {
+                    // Inverted brackets match almost every code point.
+                    StartSet::Any
+                } else {
+                    StartSet::Consuming(bc.cps.clone())
                 }
             }
-            Node::CaptureGroup { contents, .. } => visit(contents, best),
-            Node::Loop { loopee, quant, .. } if quant.min > 0 => visit(loopee, best),
+            Node::CaptureGroup { contents, .. } => compute(contents),
+            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => {
+                if quant.max == Some(0) {
+                    return StartSet::ZeroWidth;
+                }
+                let inner = compute(loopee);
+                if quant.min > 0 {
+                    inner
+                } else {
+                    match inner {
+                        StartSet::ZeroWidth => StartSet::ZeroWidth,
+                        StartSet::Consuming(cps) | StartSet::Optional(cps) => {
+                            StartSet::Optional(cps)
+                        }
+                        StartSet::Any => StartSet::Any,
+                    }
+                }
+            }
+            Node::Alt(left, right) => {
+                let l = compute(left);
+                if matches!(l, StartSet::Any) {
+                    return StartSet::Any;
+                }
+                let r = compute(right);
+                match (l, r) {
+                    (StartSet::Any, _) | (_, StartSet::Any) => StartSet::Any,
+                    (StartSet::ZeroWidth, StartSet::ZeroWidth) => StartSet::ZeroWidth,
+                    (StartSet::ZeroWidth, StartSet::Consuming(s) | StartSet::Optional(s))
+                    | (StartSet::Consuming(s) | StartSet::Optional(s), StartSet::ZeroWidth) => {
+                        StartSet::Optional(s)
+                    }
+                    (StartSet::Consuming(mut a), StartSet::Consuming(b)) => {
+                        a.add_set(b);
+                        StartSet::Consuming(a)
+                    }
+                    (
+                        StartSet::Consuming(mut a) | StartSet::Optional(mut a),
+                        StartSet::Optional(b),
+                    )
+                    | (StartSet::Optional(mut a), StartSet::Consuming(b)) => {
+                        a.add_set(b);
+                        StartSet::Optional(a)
+                    }
+                }
+            }
+            Node::Cat(children) => {
+                let mut acc = StartSet::ZeroWidth;
+                for child in children {
+                    let next = compute(child);
+                    acc = match (acc, next) {
+                        (StartSet::Consuming(s), _) => return StartSet::Consuming(s),
+                        (StartSet::Any, _) | (_, StartSet::Any) => return StartSet::Any,
+                        (StartSet::ZeroWidth, n) => n,
+                        (StartSet::Optional(a), StartSet::ZeroWidth) => StartSet::Optional(a),
+                        (StartSet::Optional(mut a), StartSet::Consuming(b)) => {
+                            a.add_set(b);
+                            return StartSet::Consuming(a);
+                        }
+                        (StartSet::Optional(mut a), StartSet::Optional(b)) => {
+                            a.add_set(b);
+                            StartSet::Optional(a)
+                        }
+                    };
+                }
+                acc
+            }
+        }
+    }
+
+    let StartSet::Consuming(cps) = compute(node) else {
+        return None;
+    };
+    if cps.is_empty() {
+        return None;
+    }
+
+    let mut small = [0u32; 4];
+    let mut count = 0usize;
+    let mut ascii_only = true;
+    for &Interval { first, last } in cps.intervals() {
+        if last >= 128 {
+            ascii_only = false;
+        }
+        if count <= 4 {
+            let span = (last - first + 1) as usize;
+            if count + span <= 4 {
+                for cp in first..=last {
+                    small[count] = cp;
+                    count += 1;
+                }
+            } else {
+                count = 5;
+            }
+        }
+    }
+
+    match count {
+        0 => None,
+        1 => Some(StartChar::Single(small[0])),
+        2 => Some(StartChar::Pair([small[0], small[1]])),
+        3 => Some(StartChar::Triple([small[0], small[1], small[2]])),
+        4 if !ascii_only => Some(StartChar::Set(small)),
+        _ if ascii_only => {
+            let mut bitmap = AsciiBitmap::default();
+            for iv in cps.intervals() {
+                for cp in iv.first..=iv.last {
+                    bitmap.set(cp as u8);
+                }
+            }
+            Some(StartChar::AsciiBracket(bitmap))
+        }
+        _ => {
+            let cb = CompiledBracket::new(&BracketContents { invert: false, cps });
+            // Avoid scanning with a class that matches over half of Latin-1 bytes.
+            if cb.latin1().count_bits() > 128 {
+                return None;
+            }
+            Some(StartChar::Bracket(Box::new(cb)))
+        }
+    }
+}
+
+/// Finds a literal run that every successful match must consume, returning:
+/// - `bounded`: best required literal (length >= 1) with bounded maximum prefix width (<= 16),
+/// - `unbounded`: best required literal (length >= 2) with unbounded prefix.
+#[cfg(feature = "utf16")]
+pub(crate) fn required_literal_info(
+    node: &Node,
+) -> (Option<(Box<[u32]>, usize)>, Option<Box<[u32]>>) {
+    const MAX_BOUNDED_PREFIX: usize = 16;
+
+    fn max_width(node: &Node) -> Option<usize> {
+        match node {
+            Node::Empty
+            | Node::Goal
+            | Node::Anchor { .. }
+            | Node::WordBoundary { .. }
+            | Node::LookaroundAssertion { .. } => Some(0),
+            Node::Char { .. }
+            | Node::CharSet(_)
+            | Node::Bracket(_)
+            | Node::MatchAny
+            | Node::MatchAnyExceptLineTerminator
+            | Node::ByteSet(_) => Some(1),
+            Node::ByteSequence(bytes) => Some(bytes.len()),
+            Node::CaptureGroup { contents, .. } => max_width(contents),
+            Node::Alt(left, right) => Some(max_width(left)?.max(max_width(right)?)),
+            Node::Cat(children) => {
+                let mut total = 0usize;
+                for child in children {
+                    total = total.checked_add(max_width(child)?)?;
+                    if total > MAX_BOUNDED_PREFIX {
+                        return None;
+                    }
+                }
+                Some(total)
+            }
+            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => {
+                let max_iters = quant.max?;
+                let w = max_width(loopee)?;
+                let total = w.checked_mul(max_iters)?;
+                (total <= MAX_BOUNDED_PREFIX).then_some(total)
+            }
+            Node::BackRef(..) | Node::DuplicateNamedBackRef(..) => None,
+        }
+    }
+
+    struct Best {
+        bounded: Option<(Vec<u32>, usize)>,
+        unbounded: Vec<u32>,
+    }
+
+    impl Best {
+        fn consider(&mut self, run: &[u32], prefix: Option<usize>) {
+            if run.is_empty() {
+                return;
+            }
+            if let Some(p) = prefix
+                && p <= MAX_BOUNDED_PREFIX
+            {
+                let replace = match &self.bounded {
+                    None => true,
+                    Some((cur, cur_p)) => {
+                        run.len() > cur.len() || (run.len() == cur.len() && p < *cur_p)
+                    }
+                };
+                if replace {
+                    self.bounded = Some((run[..run.len().min(16)].to_vec(), p));
+                }
+            }
+            if run.len() >= 2 && run.len() > self.unbounded.len() {
+                self.unbounded = run[..run.len().min(16)].to_vec();
+            }
+        }
+    }
+
+    fn visit(node: &Node, prefix: Option<usize>, best: &mut Best) {
+        match node {
+            Node::Char { c, icase: false } => {
+                best.consider(&[*c], prefix);
+            }
+            Node::Cat(children) => {
+                let mut cur_prefix = prefix;
+                let mut run = Vec::new();
+                let mut run_prefix = None;
+                for child in children {
+                    if let Node::Char { c, icase: false } = child {
+                        if run.is_empty() {
+                            run_prefix = cur_prefix;
+                        }
+                        run.push(*c);
+                        cur_prefix = cur_prefix
+                            .and_then(|p| p.checked_add(1))
+                            .filter(|&p| p <= MAX_BOUNDED_PREFIX);
+                    } else {
+                        if !run.is_empty() {
+                            best.consider(&run, run_prefix);
+                            run.clear();
+                        }
+                        visit(child, cur_prefix, best);
+                        cur_prefix = cur_prefix
+                            .and_then(|p| max_width(child).and_then(|w| p.checked_add(w)))
+                            .filter(|&p| p <= MAX_BOUNDED_PREFIX);
+                    }
+                }
+                if !run.is_empty() {
+                    best.consider(&run, run_prefix);
+                }
+            }
+            Node::CaptureGroup { contents, .. } => visit(contents, prefix, best),
+            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant }
+                if quant.min > 0 =>
+            {
+                visit(loopee, prefix, best);
+            }
             _ => {}
         }
     }
 
-    let mut best = Vec::new();
-    visit(node, &mut best);
-    if best.len() < 2 {
-        return Box::new([]);
-    }
-    // Bound the work per input position when prefixes repeat.
-    best.truncate(16);
-    best.into_boxed_slice()
+    let mut best = Best {
+        bounded: None,
+        unbounded: Vec::new(),
+    };
+    visit(node, Some(0), &mut best);
+    let bounded = best.bounded.map(|(v, p)| (v.into_boxed_slice(), p));
+    let unbounded = (!best.unbounded.is_empty()).then(|| best.unbounded.into_boxed_slice());
+    (bounded, unbounded)
 }
