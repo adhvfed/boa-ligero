@@ -556,20 +556,44 @@ impl Plan {
                 if let Instruction::Call { argument_count } | Instruction::New { argument_count } =
                     operation.instruction
                 {
+                    // A built-in call whose result is popped can skip the `Pop`.
+                    let discarded = self
+                        .operations
+                        .get(index + 1)
+                        .filter(|pop| {
+                            operation.opcode == Opcode::Call
+                                && pop.opcode == Opcode::Pop
+                                && pop.pc == operation.next
+                        })
+                        .and_then(|pop| Some((pop.next, *blocks.get(&pop.next)?)));
                     let status = linear.emit_call(
                         &mut builder,
                         ctx,
                         register_slot_addr,
                         (operation.opcode, argument_count.into()),
                         (operation.pc, operation.next, call_site),
+                        discarded.map(|(after_pop, _)| after_pop),
                     );
                     let completed =
                         builder
                             .ins()
                             .icmp_imm(IntCC::Equal, status, i64::from(operation.next));
-                    builder
-                        .ins()
-                        .brif(completed, next, &[], exit, &[status.into()]);
+                    if let Some((after_pop, after)) = discarded {
+                        let check_skip = builder.create_block();
+                        builder.ins().brif(completed, next, &[], check_skip, &[]);
+                        builder.switch_to_block(check_skip);
+                        let skipped =
+                            builder
+                                .ins()
+                                .icmp_imm(IntCC::Equal, status, i64::from(after_pop));
+                        builder
+                            .ins()
+                            .brif(skipped, after, &[], exit, &[status.into()]);
+                    } else {
+                        builder
+                            .ins()
+                            .brif(completed, next, &[], exit, &[status.into()]);
+                    }
                     continue;
                 }
                 if linear.emit(

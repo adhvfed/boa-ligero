@@ -2410,3 +2410,41 @@ fn overlapping_match_iterators_keep_independent_scratch() {
     assert_eq!(outer.next().unwrap().captures, [Some(5..6)]);
     assert!(outer.next().is_none());
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn plain_literal_scan_finds_the_same_matches_as_the_iterator() {
+    let texts: [&[u8]; 9] = [
+        b"",
+        b"a",
+        b"aaaaaaa",
+        b"abababa",
+        b"xNQ_VQ_NQ_VQNQ_V",
+        b"NQ_VQ",
+        b"__NQ__NQ_VQ__",
+        b"d1d1dd11d",
+        b"\xe9t\xe9\xe9t\xe9",
+    ];
+    let patterns = [
+        "a",
+        "aa",
+        "aaa",
+        "aba",
+        "NQ_VQ",
+        "Q_",
+        "_VQ",
+        "d1",
+        "1d",
+        "\u{e9}t\u{e9}",
+        "zz",
+    ];
+    for pattern in patterns {
+        let regex = regress::Regex::with_flags(pattern, "g").unwrap();
+        for text in texts {
+            let mut scanned = Vec::new();
+            assert!(regex.for_each_plain_literal_latin1(text, |range| scanned.push(range)));
+            let iterated = regex.find_ranges_from_latin1(text, 0).collect::<Vec<_>>();
+            assert_eq!(scanned, iterated, "pattern {pattern:?} in {text:?}");
+        }
+    }
+}

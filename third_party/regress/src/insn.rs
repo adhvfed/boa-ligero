@@ -257,6 +257,8 @@ pub struct PlainLiteral {
     pub(crate) codepoints: Box<[u32]>,
     pub(crate) latin1_bytes: Option<Box<[u8]>>,
     pub(crate) latin1: Option<memmem::Finder<'static>>,
+    /// The offset in `latin1_bytes` of the byte that is likely rarest in text.
+    pub(crate) latin1_rare: usize,
     pub(crate) wide: Option<WideLiteral>,
 }
 
@@ -265,6 +267,28 @@ pub struct PlainLiteral {
 pub(crate) struct WideLiteral {
     pub(crate) units: Box<[u16]>,
     pub(crate) unicode_safe: bool,
+}
+
+/// Compares two byte slices. A loop costs less than the call to `memcmp` for
+/// the short literals of typical patterns.
+#[cfg(feature = "utf16")]
+#[inline(always)]
+pub(crate) fn short_bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// Ranks how often a byte appears in typical text: lower is rarer. In prose and
+/// code, spaces and lowercase letters are the most common bytes, then digits and
+/// uppercase letters. Punctuation and other bytes are the rarest.
+#[cfg(feature = "utf16")]
+fn byte_frequency_rank(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'a' | b'e' | b'i' | b'n' | b'o' | b'r' | b's' | b't' => 4,
+        b'a'..=b'z' => 3,
+        b'0'..=b'9' => 2,
+        b'A'..=b'Z' => 1,
+        _ => 0,
+    }
 }
 
 #[cfg(feature = "utf16")]
@@ -299,6 +323,11 @@ impl PlainLiteral {
             .as_deref()
             .filter(|bytes| bytes.len() > 1)
             .map(|bytes| memmem::Finder::new(bytes).into_owned());
+        let latin1_rare = latin1_bytes.as_deref().map_or(0, |bytes| {
+            (0..bytes.len())
+                .min_by_key(|&index| byte_frequency_rank(bytes[index]))
+                .unwrap_or(0)
+        });
         let wide = codepoints
             .iter()
             .map(|&cp| u16::try_from(cp).ok())
@@ -315,6 +344,7 @@ impl PlainLiteral {
             codepoints,
             latin1_bytes,
             latin1,
+            latin1_rare,
             wide,
         }
     }
@@ -325,9 +355,10 @@ impl PlainLiteral {
             return None;
         }
         let bytes = self.latin1_bytes.as_deref()?;
-        text.get(start..)
-            .is_some_and(|tail| tail.starts_with(bytes))
-            .then_some(start + bytes.len())
+        let end = start.checked_add(bytes.len())?;
+        text.get(start..end)
+            .is_some_and(|candidate| short_bytes_equal(candidate, bytes))
+            .then_some(end)
     }
 
     #[inline]

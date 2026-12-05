@@ -44,6 +44,7 @@ pub(super) struct LinearHelpers {
     guarded: SigRef,
     return_: SigRef,
     call: SigRef,
+    discarded_call: SigRef,
     optimizing_call: Option<SigRef>,
 }
 
@@ -103,6 +104,9 @@ impl LinearHelpers {
             AbiParam::new(types::I32),
         ]);
         call.returns.push(AbiParam::new(types::I64));
+        let mut discarded_call = call.clone();
+        discarded_call.params.push(AbiParam::new(types::I32));
+        let discarded_call = builder.import_signature(discarded_call);
         let optimizing_call = optimizing.then(|| {
             let mut signature = module.make_signature();
             signature.params.extend([AbiParam::new(pointer_type); 3]);
@@ -119,6 +123,7 @@ impl LinearHelpers {
             guarded,
             return_,
             call,
+            discarded_call,
             optimizing_call,
         }
     }
@@ -387,6 +392,9 @@ impl LinearHelpers {
         builder.inst_results(call)[0]
     }
 
+    /// Emits a `Call` or `New`. When the next instruction pops the result,
+    /// `after_pop` is the PC after that `Pop`, and a built-in call that
+    /// completes without a frame returns it instead of the call's own next PC.
     pub(super) fn emit_call(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -394,6 +402,7 @@ impl LinearHelpers {
         register_slot: Value,
         (opcode, argument_count): (Opcode, u32),
         (pc, next_pc, site): (u32, u32, Option<&BoxedCallSite>),
+        after_pop: Option<u32>,
     ) -> Value {
         let join = site.map(|site| {
             // The backend keeps the site at a stable address. Generated code
@@ -443,19 +452,34 @@ impl LinearHelpers {
         let args = builder.ins().iconst(types::I32, i64::from(argument_count));
         let pc = builder.ins().iconst(types::I32, i64::from(pc));
         let continuation = builder.ins().iconst(types::I32, i64::from(next_pc));
-        let helper = match opcode {
-            Opcode::Call => call::<false>,
-            Opcode::New => call::<true>,
-            _ => unreachable!("linear call opcode"),
+        let call = if let Some(after_pop) = after_pop
+            && opcode == Opcode::Call
+        {
+            let helper = builder.ins().iconst(
+                self.pointer_type,
+                call_discarded as *const () as usize as i64,
+            );
+            let after_pop = builder.ins().iconst(types::I32, i64::from(after_pop));
+            builder.ins().call_indirect(
+                self.discarded_call,
+                helper,
+                &[context, register_slot, args, pc, continuation, after_pop],
+            )
+        } else {
+            let helper = match opcode {
+                Opcode::Call => call::<false>,
+                Opcode::New => call::<true>,
+                _ => unreachable!("linear call opcode"),
+            };
+            let helper = builder
+                .ins()
+                .iconst(self.pointer_type, helper as *const () as usize as i64);
+            builder.ins().call_indirect(
+                self.call,
+                helper,
+                &[context, register_slot, args, pc, continuation],
+            )
         };
-        let helper = builder
-            .ins()
-            .iconst(self.pointer_type, helper as *const () as usize as i64);
-        let call = builder.ins().call_indirect(
-            self.call,
-            helper,
-            &[context, register_slot, args, pc, continuation],
-        );
         let status = builder.inst_results(call)[0];
         if let Some(join) = join {
             builder.ins().jump(join, &[status.into()]);
@@ -613,6 +637,31 @@ extern "C" fn call<const CONSTRUCT: bool>(
     // SAFETY: the unmetered activation supplies a live, aligned register slot.
     unsafe { register_slot.write(context.vm.jit_registers()) };
     status
+}
+
+/// Runs a call whose result the next `Pop` discards. A built-in that completes
+/// without a frame skips that `Pop` and returns `after_pop`.
+extern "C" fn call_discarded(
+    context: *mut Context,
+    register_slot: *mut *mut JsValue,
+    argument_count: u32,
+    pc: u32,
+    next: u32,
+    after_pop: u32,
+) -> u64 {
+    #[cfg(not(feature = "trace"))]
+    {
+        // SAFETY: generated code supplies its exclusively borrowed context.
+        let context = unsafe { &mut *context };
+        if !context.active_jit_observes_interpreted_sites
+            && Call::try_discarded_native(argument_count as usize, context)
+        {
+            return u64::from(after_pop);
+        }
+    }
+    #[cfg(feature = "trace")]
+    let _ = after_pop;
+    call::<false>(context, register_slot, argument_count, pc, next)
 }
 
 extern "C" fn check_return(context: *mut Context, _: u32, _: u32, _: u32) -> u8 {

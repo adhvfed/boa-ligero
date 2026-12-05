@@ -506,6 +506,7 @@ impl Regex {
             return true;
         };
         match bytes {
+            [] => return false,
             &[b0] => {
                 for pos in memchr::memchr_iter(b0, text) {
                     f(pos..pos + 1);
@@ -526,17 +527,24 @@ impl Regex {
                     }
                 }
             }
+            _ if text.len() < bytes.len() => {}
             _ => {
-                if let Some(finder) = &lit.latin1 {
-                    let len = bytes.len();
-                    let mut pos = 0;
-                    while pos + len <= text.len() {
-                        let Some(off) = finder.find(&text[pos..]) else {
-                            break;
-                        };
-                        let start = pos + off;
+                // Find each occurrence of the rarest byte, then compare the
+                // whole literal around it. Matches do not overlap.
+                let len = bytes.len();
+                let rare = lit.latin1_rare;
+                let candidates = &text[rare..text.len() - (len - 1 - rare)];
+                let mut pos = 0;
+                while let Some(offset) = memchr::memchr(bytes[rare], &candidates[pos..]) {
+                    let start = pos + offset;
+                    if crate::insn::short_bytes_equal(&text[start..start + len], bytes) {
                         f(start..start + len);
                         pos = start + len;
+                    } else {
+                        pos = start + 1;
+                    }
+                    if pos >= candidates.len() {
+                        break;
                     }
                 }
             }
