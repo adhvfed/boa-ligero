@@ -140,6 +140,10 @@ mod miri {
     #[cfg_attr(miri, ignore)]
     fn gc_recursion() {
         run_test(|| {
+            // This test checks stack usage on a deep chain. Collecting the entire growing
+            // chain after each allocation would make setup quadratic under GC stress.
+            super::super::without_stress();
+
             #[derive(Debug, Finalize, Trace)]
             struct S {
                 i: usize,

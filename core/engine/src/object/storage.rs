@@ -1,23 +1,20 @@
 use std::{
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     slice,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_gc::{Finalize, Trace, TrailingStorage};
 
 use crate::JsValue;
 
 /// Storage for named property values. Generated code can address slots using
 /// the data pointer and length without depending on Rust's `Vec` layout.
 ///
-/// The values live in one block. A block of up to [`ObjectStorage::ARENA_VALUES`] values is a
-/// raw slot of the collector's arena (`boa_gc::raw`), and a larger one comes from the global
-/// allocator. `capacity` alone tells which: a raw slot when it is between 1 and
-/// `ARENA_VALUES`, an allocation of `Vec<JsValue>` when it is larger, and no block when it is 0.
-/// Small blocks are common, and a freed `malloc` block of that size stays in the allocator's
-/// zone, which the system does not take back. The arena's pages go back with their chunks.
+/// The values live in one block. Small objects can lease four slots from the tail of their
+/// own GC allocation. Other blocks come from the arena's raw slots or the global allocator.
+/// An inline lease moves with the storage if a caller swaps or takes the containing object.
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct ObjectStorage {
@@ -25,6 +22,8 @@ pub(crate) struct ObjectStorage {
     length: usize,
     capacity: usize,
 }
+
+pub(super) type InlineValues = [MaybeUninit<JsValue>; ObjectStorage::INLINE_VALUES];
 
 impl ObjectStorage {
     #[cfg(all(
@@ -43,8 +42,29 @@ impl ObjectStorage {
     /// The largest number of values in a block from the collector's arena.
     const ARENA_VALUES: usize = boa_gc::raw::MAX_BYTES / size_of::<JsValue>();
 
-    /// The capacity of the first block that `push` allocates.
-    const FIRST_CAPACITY: usize = 4;
+    /// Inline slots, also the capacity of the first raw block that `push` allocates.
+    pub(super) const INLINE_VALUES: usize = 4;
+    // Rust allocation sizes are bounded by isize::MAX, so external capacities never use this bit.
+    const INLINE_TAG: usize = 1 << (usize::BITS - 1);
+    const INLINE_CAPACITY: usize = Self::INLINE_TAG | Self::INLINE_VALUES;
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity & !Self::INLINE_TAG
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_inline(&self) -> bool {
+        self.capacity == Self::INLINE_CAPACITY
+    }
+
+    /// Leases the containing box's trailing slots for fresh storage.
+    #[inline]
+    pub(super) fn bind_inline(&mut self, inline: TrailingStorage<InlineValues>) {
+        assert_eq!(self.capacity, 0, "inline slots require fresh storage");
+        self.data = inline.into_raw().cast();
+        self.capacity = Self::INLINE_CAPACITY;
+    }
 
     /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
     /// capacity, which uses the whole raw slot.
@@ -68,11 +88,14 @@ impl ObjectStorage {
     ///
     /// # Safety
     ///
-    /// `data` and `capacity` must describe a block from `allocate` or `From<Vec>` that nothing
+    /// `data` and `capacity` must describe an inline lease or an allocated block that nothing
     /// uses afterwards.
     #[inline]
     unsafe fn deallocate(data: NonNull<JsValue>, capacity: usize) {
-        if capacity == 0 {
+        if capacity == Self::INLINE_CAPACITY {
+            // SAFETY: The inline capacity tag is only written by bind_inline, from a lease.
+            drop(unsafe { TrailingStorage::<InlineValues>::from_raw(data.cast()) });
+        } else if capacity == 0 {
         } else if capacity <= Self::ARENA_VALUES {
             // SAFETY: A block of this capacity is a raw slot (see the type's documentation), and
             // the caller gives it back once.
@@ -87,7 +110,7 @@ impl ObjectStorage {
     #[cold]
     #[inline(never)]
     fn grow(&mut self, capacity: usize) {
-        debug_assert!(capacity > self.capacity);
+        debug_assert!(capacity > self.capacity());
         let (data, capacity) = Self::allocate(capacity);
         // SAFETY: Both blocks hold at least `length` values and do not overlap. The values move,
         // so the old block is freed without dropping them.
@@ -102,8 +125,9 @@ impl ObjectStorage {
     /// Makes room for one more value.
     #[inline]
     fn reserve_one(&mut self) {
-        if self.length == self.capacity {
-            self.grow((self.capacity * 2).max(Self::FIRST_CAPACITY));
+        let capacity = self.capacity();
+        if self.length == capacity {
+            self.grow((capacity * 2).max(Self::INLINE_VALUES));
         }
     }
 

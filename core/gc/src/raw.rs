@@ -35,6 +35,8 @@ struct Cache {
     counts: [Cell<usize>; CLASSES],
     /// The bytes of the slots that owners hold, for [`crate::stats`].
     in_use: Cell<usize>,
+    /// Box slots that lost their last lease after the collector dropped their heads.
+    deferred_boxes: Cell<Option<Slot>>,
     /// Set when the heap of the thread is gone (A10).
     gone: Cell<bool>,
 }
@@ -45,6 +47,7 @@ thread_local! {
             lists: [const { Cell::new(None) }; CLASSES],
             counts: [const { Cell::new(0) }; CLASSES],
             in_use: Cell::new(0),
+            deferred_boxes: Cell::new(None),
             gone: Cell::new(false),
         }
     };
@@ -216,11 +219,30 @@ fn push(cache: &Cache, class: usize, slot: Slot) {
     cache.counts[class].set(cache.counts[class].get() + 1);
 }
 
+/// Queues a box slot for release, including when called during sweep.
+pub(crate) unsafe fn defer_box_release(slot: Slot) {
+    with_cache(|cache| {
+        if !cache.gone.get() {
+            // SAFETY: Both the box and its trailing storage are dead.
+            unsafe { arena::set_next_free(slot, cache.deferred_boxes.get()) };
+            cache.deferred_boxes.set(Some(slot));
+        }
+    });
+}
+
 /// Releases the cached slots beyond `keep` bytes of each class into the arena (A10). The collector
 /// calls it after each sweep with the arena it holds.
 pub(crate) fn trim(arena: &mut Arena, keep: usize) {
     with_cache(|cache| {
         let mut batch = ReleaseBatch::new();
+        let mut deferred = cache.deferred_boxes.take();
+        while let Some(slot) = deferred {
+            // SAFETY: The deferred queue contains unused box slots and owns their links.
+            unsafe {
+                deferred = arena::next_free(slot);
+                batch.release_deferred_box(arena, slot);
+            }
+        }
         for class in 1..CLASSES {
             let max_keep = keep / (class * arena::BOX_ALIGNMENT);
             let mut count = cache.counts[class].get();

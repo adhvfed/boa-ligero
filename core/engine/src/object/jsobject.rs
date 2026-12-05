@@ -6,6 +6,7 @@ use super::{
     IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PropertyMap, WeakJsObject,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
     shape::{RootShape, Shape},
+    storage::{InlineValues, ObjectStorage},
 };
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
@@ -83,6 +84,41 @@ pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
     /// The internal methods. An object whose type has a twin vtable can change between the two.
     vtable: Cell<&'static InternalObjectMethods>,
     object: GcRefCell<Object<T>>,
+}
+
+impl<T: NativeObject> VTableObject<T> {
+    #[inline]
+    fn new(object: Object<T>, vtable: &'static InternalObjectMethods) -> Self {
+        Self {
+            object: GcRefCell::new(object),
+            vtable: Cell::new(vtable),
+        }
+    }
+
+    #[inline]
+    fn allocate(
+        object: Object<T>,
+        vtable: &'static InternalObjectMethods,
+        inline: bool,
+    ) -> Gc<Self> {
+        let value = Self::new(object, vtable);
+        if inline {
+            match Gc::try_new_with_trailing_storage::<InlineValues>(value) {
+                Ok((inner, storage)) => {
+                    inner
+                        .object
+                        .borrow_mut()
+                        .properties
+                        .storage
+                        .bind_inline(storage);
+                    inner
+                }
+                Err(value) => Gc::new(value),
+            }
+        } else {
+            Gc::new(value)
+        }
+    }
 }
 
 #[cfg(all(
@@ -174,12 +210,48 @@ impl JsObject {
         object: Object<T>,
         vtable: &'static InternalObjectMethods,
     ) -> Self {
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(object),
-            vtable: Cell::new(vtable),
-        });
-
+        let inner = VTableObject::allocate(object, vtable, false);
         JsObject { inner }.upcast()
+    }
+
+    /// Creates an object with the named values from a template.
+    pub(crate) fn from_template<T: NativeObject>(
+        mut object: Object<T>,
+        values: impl IntoIterator<Item = JsValue>,
+    ) -> Self {
+        let vtable = object.data.as_ref().internal_methods();
+        let values = values.into_iter();
+        if size_of::<T>() == 0
+            && values
+                .size_hint()
+                .1
+                .is_some_and(|len| (1..=ObjectStorage::INLINE_VALUES).contains(&len))
+        {
+            match Gc::try_new_with_trailing_storage::<InlineValues>(VTableObject::new(
+                object, vtable,
+            )) {
+                Ok((inner, inline)) => {
+                    {
+                        let mut object = inner.object.borrow_mut();
+                        object.properties.storage.bind_inline(inline);
+                        for value in values {
+                            object.properties.storage.push(value);
+                        }
+                    }
+                    return JsObject { inner }.upcast();
+                }
+                Err(value) => {
+                    value.object.borrow_mut().properties.storage =
+                        ObjectStorage::from_values(values);
+                    return JsObject {
+                        inner: Gc::new(value),
+                    }
+                    .upcast();
+                }
+            }
+        }
+        object.properties.storage = ObjectStorage::from_values(values);
+        Self::from_object_and_vtable(object, vtable)
     }
 
     /// Creates a new ordinary object with its prototype set to the `Object` prototype.
@@ -266,15 +338,16 @@ impl JsObject {
         data: T,
     ) -> Self {
         let internal_methods = data.internal_methods();
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            size_of::<T>() == 0,
+        );
 
         JsObject { inner }.upcast()
     }
@@ -319,8 +392,8 @@ impl JsObject {
         data: T,
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_with_shared_shape(
                     root_shape,
@@ -328,9 +401,10 @@ impl JsObject {
                 ),
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            size_of::<T>() == 0,
+        );
 
         JsObject { inner }
     }
@@ -338,15 +412,16 @@ impl JsObject {
     /// Creates a new extensible object without properties that has `shape`.
     pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
         let internal_methods = data.internal_methods();
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::new(shape, IndexedProperties::default()),
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            false,
+        );
 
         JsObject { inner }
     }
@@ -359,21 +434,23 @@ impl JsObject {
     ))]
     pub(crate) fn from_shape_storage_and_data<T: NativeObject>(
         shape: Shape,
-        storage: super::ObjectStorage,
+        storage: ObjectStorage,
         data: T,
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let mut properties = PropertyMap::new(shape, IndexedProperties::default());
         properties.storage = storage;
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        // The caller already owns populated storage, so reuse that block.
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties,
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            false,
+        );
 
         JsObject { inner }
     }
@@ -1391,8 +1468,8 @@ impl<T: NativeObject> JsObject<T> {
     /// ```
     pub fn new<O: Into<Option<JsObject>>>(root_shape: &RootShape, prototype: O, data: T) -> Self {
         let internal_methods = data.internal_methods();
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_with_shared_shape(
                     root_shape,
@@ -1400,9 +1477,10 @@ impl<T: NativeObject> JsObject<T> {
                 ),
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            size_of::<T>() == 0,
+        );
 
         Self { inner }
     }
@@ -1426,15 +1504,16 @@ impl<T: NativeObject> JsObject<T> {
     /// ```
     pub fn new_unique<O: Into<Option<JsObject>>>(prototype: O, data: T) -> Self {
         let internal_methods = data.internal_methods();
-        let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(Object {
+        let inner = VTableObject::allocate(
+            Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
-            }),
-            vtable: Cell::new(internal_methods),
-        });
+            },
+            internal_methods,
+            size_of::<T>() == 0,
+        );
 
         Self { inner }
     }

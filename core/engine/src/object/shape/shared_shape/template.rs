@@ -4,7 +4,7 @@ use thin_vec::ThinVec;
 use crate::{
     JsValue,
     object::{
-        IndexedProperties, JsObject, NativeObject, Object, ObjectData, ObjectStorage, PropertyMap,
+        IndexedProperties, JsObject, NativeObject, Object, ObjectData, PropertyMap,
         shape::slot::SlotAttributes,
     },
     property::{Attribute, PropertyKey},
@@ -120,18 +120,7 @@ impl ObjectTemplate {
         data: T,
         storage: impl IntoIterator<Item = JsValue>,
     ) -> JsObject {
-        let internal_methods = data.internal_methods();
-
-        let mut object = Object {
-            data: ObjectData::new(data),
-            extensible: true,
-            properties: PropertyMap::new(self.shape.clone().into(), IndexedProperties::default()),
-            private_elements: ThinVec::new(),
-        };
-
-        object.properties.storage = ObjectStorage::from_values(storage);
-
-        JsObject::from_object_and_vtable(object, internal_methods)
+        self.create_with_indexed_properties(data, storage, IndexedProperties::default())
     }
 
     /// Create an object from the [`ObjectTemplate`]
@@ -144,16 +133,12 @@ impl ObjectTemplate {
         storage: impl IntoIterator<Item = JsValue>,
         indexed_properties: IndexedProperties,
     ) -> JsObject {
-        let internal_methods = data.internal_methods();
-        let mut object = Object {
+        let object = Object {
             data: ObjectData::new(data),
             extensible: true,
             properties: PropertyMap::new(self.shape.clone().into(), indexed_properties),
             private_elements: ThinVec::new(),
         };
-
-        object.properties.storage = ObjectStorage::from_values(storage);
-
-        JsObject::from_object_and_vtable(object, internal_methods)
+        JsObject::from_template(object, storage)
     }
 }

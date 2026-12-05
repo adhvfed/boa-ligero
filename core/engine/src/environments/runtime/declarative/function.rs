@@ -1,3 +1,4 @@
+use super::BindingValues;
 use boa_ast::scope::Scope;
 use boa_gc::{Finalize, GcRefCell, Trace, custom_trace};
 use std::cell::RefCell;
@@ -6,7 +7,7 @@ use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::Ordi
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct FunctionEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
+    bindings: GcRefCell<BindingValues>,
     #[unsafe_ignore_trace]
     binding_statuses: RefCell<Vec<BindingStatus>>,
     slots: FunctionSlots,
@@ -32,7 +33,7 @@ impl FunctionEnvironment {
     /// Creates a new `FunctionEnvironment`.
     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![None; bindings_count as usize]),
+            bindings: GcRefCell::new(BindingValues::uninitialized(bindings_count)),
             // Only bindings introduced by eval can be deleted. The flags are
             // allocated when extend_from_compile adds those bindings.
             binding_statuses: RefCell::new(Vec::new()),
