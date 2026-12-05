@@ -13,6 +13,10 @@ use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[cfg(not(feature = "trace"))]
+use crate::builtins::function::BuiltInFunctionObject;
+#[cfg(not(feature = "trace"))]
+use crate::vm::read_data_through_chain;
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{
@@ -938,25 +942,23 @@ impl Boundary {
     }
 }
 
-fn try_fast_construct(
-    activation: *mut Activation,
+fn resolve_pure_constructor_artifact(
     ctx: &mut Context,
-    frame: &SavedFrame,
-    callee_val: &JsValue,
+    caller_fn: &Function,
+    target_val: &JsValue,
     argc: usize,
-    result: *mut Value,
-) -> Option<BoundaryStatus> {
-    let callee_obj = callee_val.as_object_borrowed()?;
-    if !OrdinaryFunction::is_function_object(&callee_obj) {
+) -> Option<Gc<Artifact>> {
+    let target_obj = target_val.as_object_borrowed()?;
+    if !OrdinaryFunction::is_function_object(&target_obj) {
         return None;
     }
     let (key, uncached_code) = {
         #[cfg(not(feature = "trace"))]
         // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
-        // type, `callee_val` keeps the object alive, and no JS runs here.
-        let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+        // type, `target_val` keeps the object alive, and no JS runs here.
+        let ordinary = unsafe { target_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
         #[cfg(feature = "trace")]
-        let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
+        let ordinary = target_obj.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_codeblock()?;
         let hint = code.pure_constructor_hint.get();
         if hint == 2 {
@@ -983,26 +985,7 @@ fn try_fast_construct(
             uncached,
         )
     };
-    // SAFETY: `activation` stays live and pinned for this call. While
-    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
-    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
-    let (native_depth, max_depth, stack_floor) = unsafe {
-        let native_depth = (*activation)
-            .active_frame
-            .as_ref()
-            .map_or(1, |af| af.depth + 1);
-        (
-            native_depth,
-            (*activation).max_depth,
-            (*activation).stack_floor,
-        )
-    };
-    let marker = 0_u8;
-    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
-        return None;
-    }
-    let caller_fn = unsafe { &*frame.function };
-    let ctor_artifact = with_native_backend(ctx, |_, backend| {
+    with_native_backend(ctx, |_, backend| {
         let tier = backend.optimizing.as_mut()?;
         let Some(candidate) = Tier::remember_function(
             &mut tier.functions,
@@ -1011,7 +994,7 @@ fn try_fast_construct(
             tier.threshold,
             &caller_fn.realm,
             key,
-            callee_val,
+            target_val,
         ) else {
             if let Some(code) = &uncached_code
                 && matches!(tier.functions.get(&key), Some(None))
@@ -1060,12 +1043,96 @@ fn try_fast_construct(
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Gc::clone(&candidate.function);
         tier.compile(&function, false)
-    })??;
-    let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
-    let this_val = JsValue::from(this_obj);
+    })?
+}
+
+fn try_fast_construct(
+    activation: *mut Activation,
+    ctx: &mut Context,
+    frame: &SavedFrame,
+    callee_val: &JsValue,
+    argc: usize,
+    result: *mut Value,
+) -> Option<BoundaryStatus> {
+    let callee_obj = callee_val.as_object_borrowed()?;
+    if !OrdinaryFunction::is_function_object(&callee_obj) {
+        return None;
+    }
+    // SAFETY: `activation` stays live and pinned for this call. While
+    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
+    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
+    let (native_depth, max_depth, stack_floor) = unsafe {
+        let native_depth = (*activation)
+            .active_frame
+            .as_ref()
+            .map_or(1, |af| af.depth + 1);
+        (
+            native_depth,
+            (*activation).max_depth,
+            (*activation).stack_floor,
+        )
+    };
+    let marker = 0_u8;
+    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+        return None;
+    }
+    let caller_fn = unsafe { &*frame.function };
+
+    #[cfg(not(feature = "trace"))]
+    let apply_forward = {
+        // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
+        // type, `callee_val` keeps the object alive, and no JS runs here.
+        let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+        let code = ordinary.compiled_code_gc()?;
+        (!code.is_derived_constructor())
+            .then(|| {
+                code.bytecode
+                    .receiver_apply_forward()
+                    .map(|forward| (code, forward))
+            })
+            .flatten()
+    };
+
+    #[cfg(feature = "trace")]
+    let apply_forward: Option<(Gc<CodeBlock>, ())> = None;
+
+    let (this_val, target_val, ctor_artifact, returns_result) =
+        if let Some((wrapper_code, forward)) = apply_forward {
+            #[cfg(not(feature = "trace"))]
+            {
+                let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
+                let target_val =
+                    read_data_through_chain(&this_obj, &wrapper_code.ic[forward.target_ic])?;
+                let target_obj = target_val.as_object_borrowed()?;
+                let apply_val =
+                    read_data_through_chain(&target_obj, &wrapper_code.ic[forward.apply_ic])?;
+                let apply_obj = apply_val.as_object_borrowed()?;
+                if !BuiltInFunctionObject::is_apply(&apply_obj) {
+                    return None;
+                }
+                let artifact =
+                    resolve_pure_constructor_artifact(ctx, caller_fn, &target_val, argc)?;
+                (
+                    JsValue::from(this_obj),
+                    target_val,
+                    artifact,
+                    forward.returns_result,
+                )
+            }
+            #[cfg(feature = "trace")]
+            {
+                let _ = (wrapper_code, forward);
+                unreachable!()
+            }
+        } else {
+            let artifact = resolve_pure_constructor_artifact(ctx, caller_fn, callee_val, argc)?;
+            let this_obj = try_construct_ordinary_receiver(&callee_obj, ctx)?;
+            (JsValue::from(this_obj), callee_val.clone(), artifact, true)
+        };
+
     let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
     inputs[0] = Value::borrowed(&this_val);
-    inputs[1] = Value::borrowed(callee_val);
+    inputs[1] = Value::borrowed(&target_val);
     let caller_registers = caller_fn.code().register_count as usize;
     let arg_start = caller_registers + frame.operands - argc;
     for (index, slot) in inputs.iter_mut().skip(2).take(argc).enumerate() {
@@ -1107,9 +1174,13 @@ fn try_fast_construct(
     ctor_artifact.misses.set(0);
     // SAFETY: `ctor_result` was initialized by the constructor artifact while
     // `inputs` and the activation roots remain live.
-    let constructed = unsafe { ctor_result.clone_value() };
-    let constructed = if constructed.is_object() {
-        constructed
+    let constructed = if returns_result {
+        let returned = unsafe { ctor_result.clone_value() };
+        if returned.is_object() {
+            returned
+        } else {
+            this_val
+        }
     } else {
         this_val
     };

@@ -48,6 +48,15 @@ enum Operands {
     },
 }
 
+/// Metadata for a receiver-forwarding wrapper of the shape
+/// `function() { [return] this.<method>.apply(this, arguments); }`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReceiverApplyForward {
+    pub(crate) target_ic: usize,
+    pub(crate) apply_ic: usize,
+    pub(crate) returns_result: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ApplyForward {
     operands: Operands,
@@ -58,9 +67,24 @@ pub(super) struct ApplyForward {
     /// The canonical instructions the entry runs in place of the ones before
     /// the call, and the call itself.
     entry_instructions: u8,
+    /// Whether the wrapper returns the forwarded call's result (`true`) or
+    /// discards it and returns `undefined` (`false`).
+    returns_result: bool,
 }
 
 impl ApplyForward {
+    #[cfg(feature = "jit")]
+    pub(super) const fn receiver_method(&self) -> Option<ReceiverApplyForward> {
+        match self.operands {
+            Operands::ReceiverMethod { target, apply } => Some(ReceiverApplyForward {
+                target_ic: target,
+                apply_ic: apply,
+                returns_result: self.returns_result,
+            }),
+            Operands::Planned { .. } => None,
+        }
+    }
+
     fn compile(code: &CodeBlock) -> Option<Self> {
         if !code.is_ordinary()
             || code.is_class_constructor()
@@ -123,8 +147,8 @@ impl ApplyForward {
                     // The suffix may discard the result or return it directly.
                     // Neither form needs any register from the skipped prefix.
                     let (after_call_pc, _, suffix) = instructions.next()?;
-                    match suffix {
-                        Instruction::Pop => {}
+                    let returns_result = match suffix {
+                        Instruction::Pop => false,
                         Instruction::PopIntoRegister { dst } => {
                             let Instruction::SetAccumulator { src } = instructions.next()?.2 else {
                                 return None;
@@ -132,9 +156,10 @@ impl ApplyForward {
                             if usize::from(dst) != usize::from(src) {
                                 return None;
                             }
+                            true
                         }
                         _ => return None,
-                    }
+                    };
                     if !matches!(instructions.next()?.2, Instruction::CheckReturn)
                         || !matches!(instructions.next()?.2, Instruction::Return)
                     {
@@ -169,6 +194,7 @@ impl ApplyForward {
                         // The first instruction is the entry, already charged
                         // by the interpreter loop. The call is dispatched next.
                         entry_instructions: u8::try_from(index).ok()?,
+                        returns_result,
                     });
                 }
                 Instruction::This { dst } => (dst, Value::Receiver),

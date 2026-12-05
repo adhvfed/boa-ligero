@@ -34,7 +34,7 @@ mod args;
 #[cfg(not(feature = "trace"))]
 mod apply_forward;
 #[cfg(all(feature = "jit", not(feature = "trace")))]
-pub(crate) use apply_forward::enter_native as enter_forwarded_apply;
+pub(crate) use apply_forward::{ReceiverApplyForward, enter_native as enter_forwarded_apply};
 
 #[cfg(not(feature = "trace"))]
 mod call_operands;
@@ -590,6 +590,12 @@ impl Bytecode {
     #[cfg(feature = "jit")]
     pub(crate) fn apply_forward_call_pc(&self) -> Option<u32> {
         self.apply_forwarding().map(|plan| plan.call_pc)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn receiver_apply_forward(&self) -> Option<ReceiverApplyForward> {
+        self.apply_forwarding()
+            .and_then(apply_forward::ApplyForward::receiver_method)
     }
 
     pub(crate) fn warm_register_blocks(&self, argument_prologue_end: u32) {
