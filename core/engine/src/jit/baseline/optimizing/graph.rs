@@ -94,8 +94,8 @@ const MAX_OPERANDS: usize = 24;
 pub(super) const MAX_LIVE_OWNERS: usize = MAX_REGISTERS + MAX_OPERANDS + 1;
 pub(super) const MAX_FRAME_STACK: usize = MAX_ARGUMENTS + 2 + MAX_REGISTERS + MAX_OPERANDS;
 const MAX_INLINE_BYTECODES: usize = 24;
-const MAX_INLINE_DEPTH: usize = 2;
-const MAX_EXPANDED_BYTECODES: usize = 192;
+const MAX_INLINE_DEPTH: usize = 3;
+const MAX_EXPANDED_BYTECODES: usize = 320;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -1974,7 +1974,12 @@ extern "C" fn read(
                 let Ok(borrowed) = object.try_borrow() else {
                     return ptr::null();
                 };
-                (&*function).code().ic[index].read_data_deep(&borrowed)
+                let ic = &(&*function).code().ic[index];
+                let found = ic.read_data_deep(&borrowed);
+                if found.is_some() {
+                    ic.refresh_native_caches(&borrowed);
+                }
+                found
             };
             if let Some(value) = result {
                 return (&*activation).roots.push(value);

@@ -17,16 +17,19 @@ use crate::{
     Context, JsObject, JsValue,
     builtins::function::OrdinaryFunction,
     object::{
-        ErasedObject, ObjectStorage, PropertyMap,
+        ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{InternalObjectMethods, ordinary_get_prototype_of},
         shape::{Shape, SharedShape},
     },
-    vm::{NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot},
+    vm::{
+        NativeInheritedCache, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache,
+        NativeOwnSnapshot,
+    },
 };
 
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
-    property::{ReadReceiver, fixed_named_slot, inherited_slot, is_owning, writable_own_slot},
+    property::{ReadReceiver, WriteReceiver, fixed_named_slot, inherited_slot, is_owning},
 };
 use super::{
     super::{
@@ -55,6 +58,7 @@ const WORD: Type = types::I64;
 pub(in super::super) struct Dependencies {
     functions: Vec<Gc<Function>>,
     caches: Vec<Gc<NativeOwnCache>>,
+    inherited_caches: Vec<Gc<NativeInheritedCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
@@ -1052,29 +1056,14 @@ impl Emitter<'_, '_> {
             S::LoadIndexed(dst, object, index) => {
                 let object = reg(object).get(self.builder);
                 let index = reg(index).get(self.builder);
-                let index = self.exact_index(index, miss);
-                let slot = self.stack(size_of::<NativeValue>());
-                let out = self.builder.ins().stack_addr(WORD, slot, 0);
-                let ok = self.helper(
-                    self.signatures.read_indexed,
-                    read_indexed as *const () as usize,
-                    &[self.activation, object.owner, index, out],
-                );
-                self.require_nonzero(ok, miss);
-                let value = Pair::load(self.builder, out, 0);
+                let value = self.load_indexed(object, index, miss);
                 reg(dst).set(self.builder, value);
             }
             S::StoreIndexed(object, index, src) => {
                 let object = reg(object).get(self.builder);
                 let index = reg(index).get(self.builder);
-                let index = self.exact_index(index, miss);
                 let src = reg(src).get(self.builder);
-                let wrote = self.helper(
-                    self.signatures.write_indexed,
-                    write_indexed as *const () as usize,
-                    &[object.owner, index, src.bits, src.owner],
-                );
-                self.require_nonzero(wrote, miss);
+                self.store_indexed(object, index, src, miss);
             }
             S::Global(dst, binding, cache) => {
                 let value = self.load_global(
@@ -1355,6 +1344,7 @@ impl Emitter<'_, '_> {
         self.require_nonzero(status, miss);
         let returned = self.builder.create_block();
         let finished = self.builder.create_block();
+        self.builder.set_cold_block(finished);
         let success = self.builder.ins().icmp_imm(
             IntCC::Equal,
             status,
@@ -1364,6 +1354,21 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(success, returned, &[], finished, &[]);
         self.builder.switch_to_block(finished);
+        let callee_exit = self.builder.create_block();
+        let other_status = self.builder.create_block();
+        let is_callee_exit = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::CalleeExit as i64,
+        );
+        self.builder
+            .ins()
+            .brif(is_callee_exit, callee_exit, &[], other_status, &[]);
+        self.builder.switch_to_block(callee_exit);
+        let after = frame.snapshot(self.builder, op.next, first);
+        self.capture_frame(&after);
+        self.failed();
+        self.builder.switch_to_block(other_status);
         let restore = self.builder.create_block();
         let stop = self.builder.create_block();
         let changed_limits = self.builder.ins().icmp_imm(
@@ -2538,21 +2543,26 @@ impl Emitter<'_, '_> {
 
     fn release_call_roots(&mut self, value: Pair, object_base: Value, owned_base: Value) -> Pair {
         let object_count = self.root_count::<true>();
-        let objects_low = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
+        let objects_high = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
             object_count,
             (runtime::MAX_ROOTS / 4) as i64,
         );
+        let objects_grew =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, object_count, object_base);
+        let should_reclaim_objects = self.builder.ins().band(objects_high, objects_grew);
         let after_objects = self.builder.create_block();
         self.builder.append_block_param(after_objects, WORD);
         let reclaim_objects = self.builder.create_block();
         self.builder.set_cold_block(reclaim_objects);
         self.builder.ins().brif(
-            objects_low,
-            after_objects,
-            &[value.owner.into()],
+            should_reclaim_objects,
             reclaim_objects,
             &[],
+            after_objects,
+            &[value.owner.into()],
         );
 
         self.builder.switch_to_block(reclaim_objects);
@@ -2590,18 +2600,27 @@ impl Emitter<'_, '_> {
         let owner = self.builder.block_params(after_objects)[0];
 
         let owned_count = self.root_count::<false>();
-        let owned_low = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
+        let owned_high = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
             owned_count,
             (runtime::MAX_ROOTS / 4) as i64,
         );
+        let owned_grew =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
+        let should_reclaim_owned = self.builder.ins().band(owned_high, owned_grew);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
         let reclaim_owned = self.builder.create_block();
         self.builder.set_cold_block(reclaim_owned);
-        self.builder
-            .ins()
-            .brif(owned_low, done, &[owner.into()], reclaim_owned, &[]);
+        self.builder.ins().brif(
+            should_reclaim_owned,
+            reclaim_owned,
+            &[],
+            done,
+            &[owner.into()],
+        );
 
         self.builder.switch_to_block(reclaim_owned);
         let new_owner = self.helper(
@@ -2703,6 +2722,15 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(object_path);
         }
+        let own = ic.native_own_snapshots();
+        let use_inherited_cache =
+            !inherited.is_empty() || ic.has_observed_inherited() || method.is_some();
+        let try_inherited_cache = use_inherited_cache.then(|| {
+            let block = self.builder.create_block();
+            self.builder.set_cold_block(block);
+            block
+        });
+        let inherited_miss = try_inherited_cache.unwrap_or(fallback);
         let prepared = ReadReceiver::emit(self.builder, fallback, receiver.bits);
         for entry in &inherited {
             let hit = self.builder.create_block();
@@ -2714,7 +2742,7 @@ impl Emitter<'_, '_> {
             );
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let slot = inherited_slot(self.builder, fallback, entry);
+            let slot = inherited_slot(self.builder, inherited_miss, entry);
             self.event(6);
             if let Some(method) = method
                 && let Some((index, _)) = method.targets.iter().enumerate().find(|(_, target)| {
@@ -2744,7 +2772,6 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(other);
         }
         // A site that read from several layouts keeps one slot guard for each.
-        let own = ic.native_own_snapshots();
         for entry in &own {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();
@@ -2759,8 +2786,19 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
-        let slot = prepared.slot(self.builder, fallback, &cache);
-        self.builder.ins().jump(slots, &[slot.into()]);
+        if let Some(try_inherited_cache) = try_inherited_cache {
+            let slot = prepared.slot(self.builder, try_inherited_cache, &cache);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.switch_to_block(try_inherited_cache);
+            let inherited_cache = ic.native_inherited_cache();
+            let slot = prepared.inherited_cache_slot(self.builder, fallback, &inherited_cache);
+            self.event(6);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.dependencies.inherited_caches.push(inherited_cache);
+        } else {
+            let slot = prepared.slot(self.builder, fallback, &cache);
+            self.builder.ins().jump(slots, &[slot.into()]);
+        }
         self.dependencies.caches.push(cache);
         self.dependencies.own_snapshots.extend(own);
         self.dependencies.inherited_slots.extend(inherited);
@@ -2784,20 +2822,7 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
-    fn store(
-        &mut self,
-        function: &Gc<Function>,
-        index: usize,
-        target: Pair,
-        src: Pair,
-        miss: Block,
-    ) {
-        let fallback = self.builder.create_block();
-        let done = self.builder.create_block();
-        let cache = function.code().ic[index].native_own_slot();
-        let slot = writable_own_slot(self.builder, fallback, target.bits, &cache);
-        self.dependencies.caches.push(cache);
-        self.event(9);
+    fn emit_write_slot(&mut self, slot: Value, src: Pair, done: Block) {
         let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
         let replace = self.builder.create_block();
@@ -2814,12 +2839,153 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), src.bits, slot, 0);
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(owned);
+        let src_kind = self.kind(src.bits);
+        let prev_kind = self.kind(previous);
+        let src_fast = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            src_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        let prev_fast = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            prev_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        let both_fast = self.builder.ins().band(src_fast, prev_fast);
+        let fast_object = self.builder.create_block();
+        let slow_owned = self.builder.create_block();
+        self.builder.set_cold_block(slow_owned);
+        self.builder
+            .ins()
+            .brif(both_fast, fast_object, &[], slow_owned, &[]);
+
+        self.builder.switch_to_block(fast_object);
+        let src_is_obj = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            src_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        let inc_src = self.builder.create_block();
+        let do_store = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(src_is_obj, inc_src, &[], do_store, &[]);
+
+        self.builder.switch_to_block(inc_src);
+        let src_ptr = self
+            .builder
+            .ins()
+            .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
+        let rc = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            src_ptr,
+            JsObject::JIT_REF_COUNT_OFFSET as i32,
+        );
+        let new_rc = self.builder.ins().iadd_imm(rc, 1);
+        let overflow = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+        let store_rc = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(overflow, slow_owned, &[], store_rc, &[]);
+
+        self.builder.switch_to_block(store_rc);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_rc,
+            src_ptr,
+            JsObject::JIT_REF_COUNT_OFFSET as i32,
+        );
+        self.builder.ins().jump(do_store, &[]);
+
+        self.builder.switch_to_block(do_store);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
+        let prev_is_obj = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            prev_kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        let dec_prev = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(prev_is_obj, dec_prev, &[], done, &[]);
+
+        self.builder.switch_to_block(dec_prev);
+        let prev_ptr = self
+            .builder
+            .ins()
+            .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
+        let prev_rc = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            prev_ptr,
+            JsObject::JIT_REF_COUNT_OFFSET as i32,
+        );
+        let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            dec_rc,
+            prev_ptr,
+            JsObject::JIT_REF_COUNT_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(slow_owned);
         self.invoke(
             self.signatures.write_slot,
             write_slot as *const () as usize,
             &[slot, src.bits, src.owner],
         );
         self.builder.ins().jump(done, &[]);
+    }
+
+    fn store(
+        &mut self,
+        function: &Gc<Function>,
+        index: usize,
+        target: Pair,
+        src: Pair,
+        miss: Block,
+    ) {
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        let ic = &function.code().ic[index];
+        let cache = ic.native_own_slot();
+        let own: Vec<_> = ic
+            .native_own_snapshots()
+            .into_iter()
+            .filter(|entry| entry.writable)
+            .collect();
+        let slots = self.builder.create_block();
+        self.builder.append_block_param(slots, WORD);
+        let prepared = WriteReceiver::emit(self.builder, fallback, target.bits);
+        for entry in &own {
+            let hit = self.builder.create_block();
+            let other = self.builder.create_block();
+            let matches =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, prepared.shape, entry.shape() as i64);
+            self.builder.ins().brif(matches, hit, &[], other, &[]);
+            self.builder.switch_to_block(hit);
+            let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
+            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.switch_to_block(other);
+        }
+        let slot = prepared.slot(self.builder, fallback, &cache);
+        self.builder.ins().jump(slots, &[slot.into()]);
+        self.dependencies.caches.push(cache);
+        self.dependencies.own_snapshots.extend(own);
+        self.builder.switch_to_block(slots);
+        let slot = self.builder.block_params(slots)[0];
+        self.event(9);
+        self.emit_write_slot(slot, src, done);
         self.builder.switch_to_block(fallback);
         let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
@@ -2936,28 +3102,7 @@ impl Emitter<'_, '_> {
                 let done = self.builder.create_block();
                 let slot = fixed_named_slot(self.builder, fallback, access.object, &access.field);
                 self.dependencies.global_slots.push(access.field);
-                let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
-                let replace = self.builder.create_block();
-                self.builder.ins().brif(changed, replace, &[], done, &[]);
-                self.builder.switch_to_block(replace);
-                let combined = self.builder.ins().bor(src.bits, previous);
-                let may_own = is_owning(self.builder, combined);
-                let owned = self.builder.create_block();
-                let primitive = self.builder.create_block();
-                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
-                self.builder.switch_to_block(primitive);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
-                self.builder.ins().jump(done, &[]);
-                self.builder.switch_to_block(owned);
-                self.invoke(
-                    self.signatures.write_slot,
-                    write_slot as *const () as usize,
-                    &[slot, src.bits, src.owner],
-                );
-                self.builder.ins().jump(done, &[]);
+                self.emit_write_slot(slot, src, done);
                 self.builder.switch_to_block(fallback);
                 let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
                 let index = self.word(cache);
@@ -3237,15 +3382,78 @@ impl Emitter<'_, '_> {
         receiver: Pair,
         miss: Block,
     ) -> Pair {
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+
+        let kind = self.kind(receiver.bits);
+        let not_object = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(not_object, slow);
+        let object = self
+            .builder
+            .ins()
+            .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, slow);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let not_array = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        self.check(not_array, slow);
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
+        );
+        let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
+        self.check(empty, slow);
+        let data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
+        let no_owner = self.word(0);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(slow);
         let bits = self.helper(
             self.signatures.length,
             length as *const () as usize,
             &[receiver.owner],
         );
-        let fallback = self.builder.create_block();
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
         let missing =
             self.builder
                 .ins()
@@ -3265,6 +3473,309 @@ impl Emitter<'_, '_> {
             .jump(joined, &[value.bits.into(), value.owner.into()]);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
+    }
+
+    fn load_indexed(&mut self, object: Pair, index: Pair, miss: Block) -> Pair {
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+
+        let index = self.exact_index(index, miss);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
+        self.check(negative, fallback);
+        let kind = self.kind(object.bits);
+        let not_object = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(not_object, fallback);
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(object.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, fallback);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let not_array = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        self.check(not_array, fallback);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
+        );
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let idx64 = self.builder.ins().uextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, fallback);
+
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        let not_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let offset = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let value = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let boxed = self.integer_value(value);
+        self.builder
+            .ins()
+            .jump(joined, &[boxed.bits.into(), boxed.owner.into()]);
+
+        self.builder.switch_to_block(not_i32);
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let dense_f64 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], dense_f64, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let slot = self
+            .builder
+            .ins()
+            .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        self.retain_slot(slot, joined, miss);
+
+        self.builder.switch_to_block(dense_f64);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let value = self.builder.ins().load(
+            types::F64,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let bits = self.float_bits(value);
+        let no_owner = self.word(0);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let slot = self.stack(size_of::<NativeValue>());
+        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let ok = self.helper(
+            self.signatures.read_indexed,
+            read_indexed as *const () as usize,
+            &[self.activation, object.owner, index, out],
+        );
+        self.require_nonzero(ok, miss);
+        let value = Pair::load(self.builder, out, 0);
+        self.builder
+            .ins()
+            .jump(joined, &[value.bits.into(), value.owner.into()]);
+
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    fn store_indexed(&mut self, object: Pair, index: Pair, src: Pair, miss: Block) {
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+
+        let index = self.exact_index(index, miss);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
+        self.check(negative, fallback);
+        let kind = self.kind(object.bits);
+        let not_object = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            kind,
+            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        );
+        self.check(not_object, fallback);
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(object.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, fallback);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let not_array = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        self.check(not_array, fallback);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
+        );
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let idx64 = self.builder.ins().uextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, fallback);
+
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        let not_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let src_kind = self.kind(src.bits);
+        let not_src_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, src_kind, JsValue::JIT_INT32_TAG as i64);
+        self.check(not_src_i32, fallback);
+        let val = self.builder.ins().ireduce(types::I32, src.bits);
+        let offset = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(not_i32);
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let dense_f64 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], dense_f64, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let slot = self
+            .builder
+            .ins()
+            .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        self.emit_write_slot(slot, src, done);
+
+        self.builder.switch_to_block(dense_f64);
+        let val = self.number(src, fallback);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(fallback);
+        let wrote = self.helper(
+            self.signatures.write_indexed,
+            write_indexed as *const () as usize,
+            &[object.owner, index, src.bits, src.owner],
+        );
+        self.require_nonzero(wrote, miss);
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(done);
     }
 
     fn load_captured(
@@ -3419,11 +3930,21 @@ impl Emitter<'_, '_> {
             self.builder
                 .ins()
                 .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, threshold);
+        let obj_grew = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, obj_count, object_base);
+        let obj_need = self.builder.ins().band(obj_full, obj_grew);
         let owned_full =
             self.builder
                 .ins()
                 .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, threshold);
-        let needs_compact = self.builder.ins().bor(obj_full, owned_full);
+        let owned_grew =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
+        let owned_need = self.builder.ins().band(owned_full, owned_grew);
+        let needs_compact = self.builder.ins().bor(obj_need, owned_need);
         let done = self.builder.create_block();
         let compact = self.builder.create_block();
         self.builder.set_cold_block(compact);
@@ -3699,6 +4220,27 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(fast, joined, &[truth.into()], fallback, &[]);
         self.builder.switch_to_block(fallback);
+        let is_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let float_block = self.builder.create_block();
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        self.builder
+            .ins()
+            .brif(is_float, float_block, &[], slow, &[]);
+        self.builder.switch_to_block(float_block);
+        let number = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), value.bits);
+        let abs = self.builder.ins().fabs(number);
+        let zero = self.builder.ins().f64const(0.0);
+        let float_truth = self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero);
+        self.builder.ins().jump(joined, &[float_truth.into()]);
+        self.builder.switch_to_block(slow);
         let value = self.helper(
             self.signatures.truth,
             truthy as *const () as usize,

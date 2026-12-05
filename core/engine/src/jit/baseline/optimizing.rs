@@ -44,7 +44,7 @@ const MAX_FRAMES: usize = 8;
 const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
-const MAX_WORK: usize = 160_000;
+const MAX_WORK: usize = 320_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
@@ -1006,6 +1006,7 @@ enum BoundaryStatus {
     Returned,
     Unwound,
     Resume,
+    CalleeExit,
 }
 
 impl ActiveFrame {
@@ -1374,6 +1375,360 @@ fn try_fast_construct(
     Some(BoundaryStatus::Returned)
 }
 
+fn resolve_fast_call_artifact(
+    ctx: &mut Context,
+    caller_fn: &Function,
+    callee_val: &JsValue,
+    key: Key,
+    this_is_object_for_fn_call: Option<bool>,
+) -> Option<Gc<Artifact>> {
+    let callee_obj = callee_val.as_object_borrowed()?;
+    if !OrdinaryFunction::is_function_object(&callee_obj) {
+        return None;
+    }
+    {
+        #[cfg(not(feature = "trace"))]
+        // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
+        // type, `callee_val` keeps the object alive, and no JS runs here.
+        let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+        #[cfg(feature = "trace")]
+        let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
+        let code = ordinary.compiled_codeblock()?;
+        if !code.is_ordinary() || code.is_class_constructor() {
+            return None;
+        }
+        if let Some(this_is_object) = this_is_object_for_fn_call
+            && !code.strict()
+            && !this_is_object
+        {
+            return None;
+        }
+    }
+    with_native_backend(ctx, |_, backend| {
+        let tier = backend.optimizing.as_mut()?;
+        let candidate = Tier::remember_function(
+            &mut tier.functions,
+            &mut tier.stats,
+            &mut tier.max_frame_stack,
+            tier.threshold,
+            &caller_fn.realm,
+            key,
+            callee_val,
+        )?;
+        if !candidate
+            .function
+            .same_origin(&caller_fn.realm, caller_fn.runnable.as_ref())
+        {
+            return None;
+        }
+        if let Some(artifact) = &candidate.artifact {
+            if artifact.enabled.get() != 0 {
+                return Some(Gc::clone(artifact));
+            }
+            if !artifact.retry.get() {
+                return None;
+            }
+        }
+        if candidate.versions >= candidate.version_limit() {
+            return None;
+        }
+        candidate.calls = candidate.calls.saturating_add(1);
+        if candidate.calls != candidate.next_compile
+            || tier.work >= MAX_WORK
+            || tier.code_bytes >= MAX_CODE_BYTES
+        {
+            return None;
+        }
+        if candidate.calls == tier.threshold {
+            tier.stats.hot += 1;
+            tier.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+        }
+        candidate.next_compile = candidate.next_compile.saturating_mul(2);
+        let function = Gc::clone(&candidate.function);
+        tier.compile(&function, false)
+    })?
+}
+
+fn try_fast_call(
+    activation: *mut Activation,
+    ctx: &mut Context,
+    frame: &SavedFrame,
+    callee_val: &JsValue,
+    argc: usize,
+    result: *mut Value,
+) -> Option<BoundaryStatus> {
+    let caller_fn = unsafe { &*frame.function };
+    let caller_registers = caller_fn.code().register_count as usize;
+    let first = caller_registers + frame.operands - argc - 2;
+
+    let is_fn_call = callee_val
+        .as_object_borrowed()
+        .is_some_and(|obj| BuiltInFunctionObject::is_call(&obj));
+
+    let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
+    let (target_val, call_argc, this_is_object_for_fn_call) = if is_fn_call {
+        let call_argc = argc.saturating_sub(1);
+        if call_argc > MAX_ARGUMENTS {
+            return None;
+        }
+        // SAFETY: the caller spilled all live operands up to `frame.operands`.
+        let target_slot = unsafe { (*frame.state.add(first)).assume_init() };
+        let target_val = unsafe { target_slot.owner.as_ref() }?;
+        inputs[0] = if argc >= 1 {
+            unsafe { (*frame.state.add(first + 2)).assume_init() }
+        } else {
+            Value::undefined()
+        };
+        inputs[1] = target_slot;
+        for index in 0..call_argc {
+            inputs[2 + index] = unsafe { (*frame.state.add(first + 3 + index)).assume_init() };
+        }
+        let this_is_object =
+            (inputs[0].bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG;
+        (target_val, call_argc, Some(this_is_object))
+    } else {
+        if argc > MAX_ARGUMENTS {
+            return None;
+        }
+        for (index, slot) in inputs.iter_mut().take(argc + 2).enumerate() {
+            // SAFETY: the caller spilled all live operands up to `frame.operands`.
+            *slot = unsafe { (*frame.state.add(first + index)).assume_init() };
+        }
+        (callee_val, argc, None)
+    };
+
+    let key = Key::from_value(target_val, call_argc)?;
+    // SAFETY: `activation` stays live and pinned for this call. While
+    // `with_roots(&(*activation).objects, ...)` holds a shared reference to
+    // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
+    let (native_depth, max_depth, stack_floor) = unsafe {
+        let native_depth = (*activation)
+            .active_frame
+            .as_ref()
+            .map_or(1, |af| af.depth + 1);
+        (
+            native_depth,
+            (*activation).max_depth,
+            (*activation).stack_floor,
+        )
+    };
+    let marker = 0_u8;
+    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+        return None;
+    }
+    let callee_artifact =
+        resolve_fast_call_artifact(ctx, caller_fn, target_val, key, this_is_object_for_fn_call)?;
+    if native_depth.saturating_add(callee_artifact.depth) > max_depth {
+        return None;
+    }
+
+    let may_materialize = callee_artifact.may_materialize();
+    let prev_active = unsafe { (*activation).active_frame };
+    let (_, next_pc) = caller_fn.code().bytecode.next_instruction(frame.pc);
+    let active = ActiveFrame {
+        parent: prev_active,
+        function: frame.function,
+        inputs: frame.inputs,
+        pc: next_pc,
+        depth: native_depth,
+        loop_iterations: frame.loop_iterations,
+    };
+    if may_materialize {
+        let boundary = unsafe { (*activation).boundary.as_mut() }.expect("materializing entry");
+        if boundary.caller.is_some() {
+            boundary.remove_frame(ctx);
+        }
+        unsafe { (*activation).active_frame = &raw const active };
+    }
+
+    let object_base = unsafe { (*activation).objects.len.get() };
+    let root_base = unsafe { (*activation).roots.len.get() };
+    let mut callee_result = Value::undefined();
+    let completed = (callee_artifact.entry)(
+        activation,
+        inputs.as_ptr(),
+        inputs[0].bits,
+        inputs[2].bits,
+        inputs[3].bits,
+        &raw mut callee_result,
+        native_depth + 1,
+    );
+
+    if may_materialize {
+        unsafe { (*activation).active_frame = prev_active };
+    }
+
+    if completed == 0 {
+        let boundary = unsafe { (*activation).boundary.as_mut() }.expect("materializing entry");
+        if may_materialize {
+            if boundary.outcome.is_some() && !boundary.resumed_nested {
+                return Some(BoundaryStatus::Unwound);
+            }
+            if boundary.resumed_nested {
+                return Some(BoundaryStatus::CalleeExit);
+            }
+        }
+        if unsafe { (*activation).preempted } {
+            return Some(BoundaryStatus::CalleeExit);
+        }
+        // Callee hit a guard exit or CallExit: record feedback against the
+        // callee (never the caller!), finish the callee in the interpreter,
+        // and return its value so the caller continues running natively.
+        let call_exit = unsafe { (*activation).call_exit.take() };
+        let exit_frames = std::mem::take(unsafe { &mut (*activation).exit_frames });
+        with_native_backend(ctx, |_, backend| {
+            if let Some(tier) = &mut backend.optimizing {
+                tier.record_fast_exit(key, &callee_artifact, call_exit);
+            }
+        });
+        if exit_frames.is_empty() {
+            unsafe {
+                (*activation).objects.len.set(object_base);
+                (*activation).roots.truncate(root_base);
+            }
+            return None;
+        }
+        install_boundary_caller(ctx, unsafe { &*activation }, boundary, frame);
+        let limits = ctx.runtime_limits();
+        let depth = ctx.vm.frames.len();
+        let caller_code = caller_fn.code();
+        let caller_code_id = caller_code.debug_id;
+        let pc = frame.pc as u32;
+        let next = next_pc as u32;
+        for _ in 0..(argc + 2) {
+            drop(ctx.vm.stack.pop());
+        }
+        ctx.vm.frame_mut().pc = next;
+        for exit_frame in exit_frames.into_iter().rev() {
+            exit_frame.restore(ctx, false);
+        }
+        let exec_result = ctx.run_interpreter_until_frame_depth(depth);
+        let status = ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result);
+        if status > u64::from(u32::MAX) {
+            boundary.outcome = Some(Outcome::Status(status));
+            return Some(BoundaryStatus::Unwound);
+        }
+        let current = ctx.runtime_limits();
+        if ctx.requires_exact_instruction_budget()
+            || current.loop_iteration_limit() != u64::MAX
+            || current.stack_size_limit() != limits.stack_size_limit()
+            || current.recursion_limit() != limits.recursion_limit()
+            || current.host_frame_cost() != limits.host_frame_cost()
+            || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+        {
+            boundary.outcome = Some(Outcome::Exit);
+            return Some(BoundaryStatus::Resume);
+        }
+        let value = ctx.vm.stack.pop();
+        if boundary.retain_frame
+            && boundary
+                .caller
+                .as_ref()
+                .is_none_or(|caller| caller.extra_frames == 0)
+        {
+            let vm_frame = ctx.vm.frames.last_mut().expect("materialized caller");
+            vm_frame.clear_binding_stack();
+            let vm_frame = ctx.vm.frames.last().expect("materialized caller");
+            ctx.vm.stack.truncate_to_operands(vm_frame);
+        } else {
+            boundary.remove_frame(ctx);
+        }
+        unsafe {
+            (*activation).objects.len.set(object_base);
+            (*activation).roots.truncate(root_base);
+        }
+        let bits = value.jit_bits();
+        if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+            let owner = unsafe { (*activation).roots.push(value) };
+            debug_assert!(!owner.is_null());
+            unsafe { result.write(Value::borrowed(&*owner)) };
+        } else {
+            unsafe {
+                result.write(Value {
+                    bits,
+                    owner: ptr::null(),
+                });
+            }
+        }
+        return Some(BoundaryStatus::Returned);
+    }
+    callee_artifact
+        .samples
+        .set(callee_artifact.samples.get().saturating_add(1));
+    callee_artifact.misses.set(0);
+    // SAFETY: `callee_result` was initialized by the callee artifact while
+    // `inputs` and the activation roots remain live.
+    let returned = unsafe { callee_result.clone_value() };
+    unsafe {
+        (*activation).objects.len.set(object_base);
+        (*activation).roots.truncate(root_base);
+    }
+    let bits = returned.jit_bits();
+    if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        let owner = unsafe { (*activation).roots.push(returned) };
+        debug_assert!(!owner.is_null());
+        unsafe { result.write(Value::borrowed(&*owner)) };
+    } else {
+        unsafe {
+            result.write(Value {
+                bits,
+                owner: ptr::null(),
+            });
+        }
+    }
+    if let Some(profile) = unsafe { (*activation).profile.as_ref() } {
+        profile.direct.set(profile.direct.get() + 1);
+    }
+    Some(BoundaryStatus::Returned)
+}
+
+fn install_boundary_caller(
+    ctx: &mut Context,
+    activation: &Activation,
+    boundary: &mut Boundary,
+    frame: &SavedFrame,
+) {
+    if boundary.caller.is_some() && !activation.active_frame.is_null() {
+        boundary.remove_frame(ctx);
+    }
+    if boundary.caller.is_some() {
+        unsafe { frame.install_operands(ctx) };
+    } else {
+        let caller_pc = ctx.vm.frame().pc;
+        let caller_result = ctx.vm.take_return_value();
+        ctx.vm.frame_mut().pc = boundary.continuation;
+        if activation.active_frame.is_null() {
+            let record = unsafe { frame.install_boundary(ctx) };
+            boundary.caller = Some(BoundaryCaller {
+                record,
+                pc: caller_pc,
+                result: caller_result,
+                extra_frames: 0,
+            });
+        } else {
+            let mut ancestors = Vec::new();
+            let mut cursor = activation.active_frame;
+            while let Some(active) = unsafe { cursor.as_ref() } {
+                ancestors.push(active);
+                cursor = active.parent;
+            }
+            ancestors.reverse();
+            let record = unsafe { ancestors[0].install_boundary(ctx, true) }
+                .expect("outermost native call record");
+            for active in &ancestors[1..] {
+                unsafe { active.install_boundary(ctx, false) };
+            }
+            unsafe { frame.install_nested_boundary(ctx) };
+            boundary.caller = Some(BoundaryCaller {
+                record,
+                pc: caller_pc,
+                result: caller_result,
+                extra_frames: ancestors.len(),
+            });
+        }
+    }
+}
+
 extern "C" fn call_boundary<const CONSTRUCT: bool>(
     activation: *mut Activation,
     frame: *const SavedFrame,
@@ -1405,52 +1760,17 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     let pc = frame.pc as u32;
     let opcode = if CONSTRUCT { Opcode::New } else { Opcode::Call };
     with_roots(&activation.objects, || {
-        if CONSTRUCT
-            && let Some(callee_val) = unsafe { callee.as_ref() }
-            && let Some(status) =
+        if let Some(callee_val) = unsafe { callee.as_ref() } {
+            let fast = if CONSTRUCT {
                 try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
-        {
-            return status;
-        }
-        if boundary.caller.is_some() && !activation.active_frame.is_null() {
-            boundary.remove_frame(ctx);
-        }
-        if boundary.caller.is_some() {
-            unsafe { frame.install_operands(ctx) };
-        } else {
-            let caller_pc = ctx.vm.frame().pc;
-            let caller_result = ctx.vm.take_return_value();
-            ctx.vm.frame_mut().pc = boundary.continuation;
-            if activation.active_frame.is_null() {
-                let record = unsafe { frame.install_boundary(ctx) };
-                boundary.caller = Some(BoundaryCaller {
-                    record,
-                    pc: caller_pc,
-                    result: caller_result,
-                    extra_frames: 0,
-                });
             } else {
-                let mut ancestors = Vec::new();
-                let mut cursor = activation.active_frame;
-                while let Some(active) = unsafe { cursor.as_ref() } {
-                    ancestors.push(active);
-                    cursor = active.parent;
-                }
-                ancestors.reverse();
-                let record = unsafe { ancestors[0].install_boundary(ctx, true) }
-                    .expect("outermost native call record");
-                for active in &ancestors[1..] {
-                    unsafe { active.install_boundary(ctx, false) };
-                }
-                unsafe { frame.install_nested_boundary(ctx) };
-                boundary.caller = Some(BoundaryCaller {
-                    record,
-                    pc: caller_pc,
-                    result: caller_result,
-                    extra_frames: ancestors.len(),
-                });
+                try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
+            };
+            if let Some(status) = fast {
+                return status;
             }
         }
+        install_boundary_caller(ctx, activation, boundary, frame);
         if let Some(callee) = unsafe { callee.as_ref() } {
             debug_assert_eq!(
                 ctx.vm
@@ -1663,7 +1983,7 @@ impl Candidate {
 }
 
 enum Feedback {
-    Targets(ArrayVec<Key, 4>),
+    Targets(ArrayVec<Key, 8>),
     Full,
 }
 
@@ -2608,6 +2928,125 @@ impl Tier {
         Some((key, artifact))
     }
 
+    fn entry_for_function_call(
+        &mut self,
+        ctx: &Context,
+        key: Key,
+        raw_argc: usize,
+        pc: u32,
+        this_is_object: bool,
+        viable: &mut bool,
+    ) -> Option<PreparedEntry> {
+        let value = ctx.vm.stack.calling_convention_get_this(raw_argc);
+        let caller = ctx.vm.frame();
+        let caller_code = caller.code_block().debug_id;
+        if self.boundary_calls.len() < MAX_SITES {
+            self.boundary_calls.insert((caller_code, pc));
+        }
+        let function = {
+            let candidate = Self::remember_function(
+                &mut self.functions,
+                &mut self.stats,
+                &mut self.max_frame_stack,
+                self.threshold,
+                &caller.realm,
+                key,
+                value,
+            )?;
+            if !candidate.function.same_frame_origin(caller) {
+                return None;
+            }
+            if !candidate.function.code().strict() && !this_is_object {
+                return None;
+            }
+            Gc::clone(&candidate.function)
+        };
+        let artifact = if function.plan.has_loop_count
+            && !self.has_unresolved_construct(&function)
+            && self.hot_loops.contains(&function.code().debug_id)
+        {
+            let artifact = self.loop_artifact(key)?;
+            *viable = true;
+            artifact
+        } else {
+            let candidate = self.functions.get_mut(&key)?.as_mut()?;
+            if let Some(artifact) = &candidate.artifact {
+                if artifact.enabled.get() != 0 {
+                    *viable = true;
+                    Gc::clone(artifact)
+                } else if !artifact.retry.get() {
+                    return None;
+                } else {
+                    if candidate.versions >= candidate.version_limit() {
+                        return None;
+                    }
+                    *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
+                    candidate.calls = candidate.calls.saturating_add(1);
+                    if candidate.calls != candidate.next_compile
+                        || self.work >= MAX_WORK
+                        || self.code_bytes >= MAX_CODE_BYTES
+                    {
+                        return None;
+                    }
+                    if candidate.calls == self.threshold {
+                        self.stats.hot += 1;
+                        self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+                    }
+                    candidate.next_compile = candidate.next_compile.saturating_mul(2);
+                    let function = Gc::clone(&candidate.function);
+                    match self.compile(&function, false) {
+                        Some(artifact) => artifact,
+                        None => {
+                            if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                                && let Some(artifact) = &candidate.artifact
+                            {
+                                artifact.retry.set(false);
+                            }
+                            return None;
+                        }
+                    }
+                }
+            } else {
+                if candidate.versions >= candidate.version_limit() {
+                    return None;
+                }
+                *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
+                candidate.calls = candidate.calls.saturating_add(1);
+                if candidate.calls != candidate.next_compile
+                    || self.work >= MAX_WORK
+                    || self.code_bytes >= MAX_CODE_BYTES
+                {
+                    return None;
+                }
+                if candidate.calls == self.threshold {
+                    self.stats.hot += 1;
+                    self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+                }
+                candidate.next_compile = candidate.next_compile.saturating_mul(2);
+                let function = Gc::clone(&candidate.function);
+                match self.compile(&function, false) {
+                    Some(artifact) => artifact,
+                    None => {
+                        if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                            && let Some(artifact) = &candidate.artifact
+                        {
+                            artifact.retry.set(false);
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        Some(PreparedEntry {
+            key,
+            artifact,
+            max_frame_stack: self.max_frame_stack,
+            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            #[cfg(test)]
+            collect: self.collect,
+        })
+    }
+
     fn compile(&mut self, function: &Gc<Function>, from_loop: bool) -> Option<Gc<Artifact>> {
         // Account for the whole attempt once, including recursive dependencies.
         let clock = CompileClock::start();
@@ -2852,6 +3291,29 @@ impl Tier {
             artifact.disable();
         }
     }
+
+    fn record_fast_exit(&mut self, key: Key, artifact: &Gc<Artifact>, call_exit: Option<CallExit>) {
+        let samples = artifact.samples.get().saturating_add(1);
+        artifact.samples.set(samples);
+        let transient = call_exit
+            .as_ref()
+            .is_some_and(|call| self.observe_exit(call, key, artifact, false));
+        self.stats.exits += 1;
+        if transient {
+            return;
+        }
+        let exits = artifact.sampled_exits.get().saturating_add(1);
+        artifact.sampled_exits.set(exits);
+        let misses = artifact.misses.get().saturating_add(1);
+        artifact.misses.set(misses);
+        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+            let completed = samples.saturating_sub(exits);
+            if completed.saturating_mul(RETRY_IR_PER_COMPLETED_ENTRY) >= artifact.ir_work as u64 {
+                artifact.retry.set(true);
+            }
+            artifact.disable();
+        }
+    }
 }
 
 impl PreparedEntry {
@@ -2872,13 +3334,11 @@ impl PreparedEntry {
                 .saturating_mul(limits.host_frame_cost()),
         );
         let mut max_depth = limits.recursion_limit().saturating_sub(depth);
-        if artifact.recursive || artifact.dependencies.has_dynamic_target() {
-            let per_frame = if artifact.dependencies.has_dynamic_target() {
-                if MATERIALIZES {
-                    graph::MAX_FRAME_STACK
-                } else {
-                    self.max_frame_stack.max(artifact.frame_stack)
-                }
+        if MATERIALIZES || artifact.recursive || artifact.dependencies.has_dynamic_target() {
+            let per_frame = if MATERIALIZES {
+                graph::MAX_FRAME_STACK
+            } else if artifact.dependencies.has_dynamic_target() {
+                self.max_frame_stack.max(artifact.frame_stack)
             } else {
                 artifact.frame_stack
             };
@@ -3097,6 +3557,12 @@ pub(in crate::jit) fn try_call_with_viability(
     if let Some(key) = Key::from_value(callee, argc) {
         return try_ordinary_call(ctx, key, argc, pc, next, viable);
     }
+    if callee
+        .as_object_borrowed()
+        .is_some_and(|object| BuiltInFunctionObject::is_call(&object))
+    {
+        return try_function_prototype_call(ctx, argc, pc, next, viable);
+    }
     if let Some(kind) = graph::Intrinsic::of(callee, argc) {
         with_native_backend(ctx, |ctx, backend| {
             let Some(tier) = backend.optimizing.as_mut() else {
@@ -3114,6 +3580,104 @@ pub(in crate::jit) fn try_call_with_viability(
         });
     }
     None
+}
+
+fn try_function_prototype_call(
+    ctx: &mut Context,
+    argc: usize,
+    pc: u32,
+    next: u32,
+    viable: &mut bool,
+) -> Option<u64> {
+    if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr
+        || ctx.requires_exact_instruction_budget()
+        || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    let call_argc = argc.saturating_sub(1);
+    let target_key = Key::from_value(ctx.vm.stack.calling_convention_get_this(argc), call_argc)?;
+    let this_is_object = argc > 0
+        && ctx
+            .vm
+            .stack
+            .calling_convention_get_argument(argc, 0)
+            .is_some_and(JsValue::is_object);
+    let depth = ctx.vm.frames.len();
+    let code_id = ctx.vm.frame().code_block().debug_id;
+    let entry = with_native_backend(ctx, |ctx, backend| {
+        backend.optimizing.as_mut()?.entry_for_function_call(
+            ctx,
+            target_key,
+            argc,
+            pc,
+            this_is_object,
+            viable,
+        )
+    })??;
+    // Rewrite the top `argc + 2` stack slots `[target, fn_call, (this_arg?), arg1..]`
+    // into `[this_arg, target, arg1..]` (`call_argc + 2` slots) without cloning.
+    let mut args = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
+    let (target_val, fn_call_val) = ctx.vm.stack.calling_convention_take_call(argc, &mut args);
+    let mut args_iter = args.into_iter();
+    let this_arg_val = args_iter.next().unwrap_or_else(JsValue::undefined);
+    ctx.vm.stack.push(this_arg_val);
+    ctx.vm.stack.push(target_val);
+    for arg in args_iter {
+        ctx.vm.stack.push(arg);
+    }
+    let may_materialize = entry.artifact.may_materialize();
+    let run = if may_materialize {
+        entry.run::<true, false>(ctx, call_argc, next, ptr::null_mut())
+    } else {
+        entry.run::<false, false>(ctx, call_argc, next, ptr::null_mut())
+    };
+    let Some(run) = run else {
+        let mut call_args = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
+        let (this_arg_val, target_val) = ctx
+            .vm
+            .stack
+            .calling_convention_take_call(call_argc, &mut call_args);
+        ctx.vm.stack.push(target_val);
+        ctx.vm.stack.push(fn_call_val);
+        if argc > 0 {
+            ctx.vm.stack.push(this_arg_val);
+        }
+        for arg in call_args {
+            ctx.vm.stack.push(arg);
+        }
+        return None;
+    };
+    with_native_backend(ctx, |_, backend| {
+        if let Some(tier) = &mut backend.optimizing {
+            tier.record(
+                &entry,
+                &run,
+                !may_materialize && entry.artifact.reclaims_roots,
+            );
+        }
+    });
+    match run.execution.into_outcome() {
+        Outcome::Return(value) => {
+            ctx.vm.frame_mut().pc = next;
+            ctx.vm
+                .stack
+                .calling_convention_complete_fast_call(call_argc, value);
+            Some(u64::from(next))
+        }
+        Outcome::Exit => {
+            let result = ctx.run_interpreter_until_frame_depth(depth);
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
+        Outcome::Preempted => {
+            let result = match ctx.check_jit_preemption() {
+                Ok(()) => ctx.run_interpreter_until_frame_depth(depth),
+                Err(error) => ctx.handle_error(error.into()),
+            };
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
+        Outcome::Status(status) => Some(status),
+    }
 }
 
 fn try_ordinary_call(

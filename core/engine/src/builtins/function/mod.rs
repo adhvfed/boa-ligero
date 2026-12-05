@@ -556,6 +556,17 @@ impl BuiltInFunctionObject {
             .is_some_and(|method| method.f.is_pointer(Self::apply))
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn is_call(method: &JsObject) -> bool {
+        method
+            .downcast_ref::<NativeFunctionObject>()
+            .is_some_and(|method| method.f.is_pointer(Self::call))
+    }
+
     /// `CreateDynamicFunction ( constructor, newTarget, kind, args )`
     ///
     /// More information:

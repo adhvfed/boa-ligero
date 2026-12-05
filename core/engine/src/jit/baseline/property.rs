@@ -20,7 +20,8 @@ use crate::{
         shape::Shape,
     },
     vm::{
-        CodeBlock, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot,
+        CodeBlock, NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
+        NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot,
         opcode::{IndexOperand, Instruction, RegisterOperand},
     },
 };
@@ -233,35 +234,212 @@ impl ReadReceiver {
         let index = emitter.initialized_index(cached, self.length);
         emitter.data_slot(self.data, index)
     }
+
+    /// Emit a compact multi-way runtime-mutable inherited property lookup.
+    ///
+    /// Probes each way's `receiver_shape` first, then jumps to a single shared
+    /// validation block so IR size stays small even with 4 ways.
+    pub(super) fn inherited_cache_slot(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        cache: &NativeInheritedCache,
+    ) -> Value {
+        let base = builder.ins().iconst(types::I64, cache.slot_ptr(0) as i64);
+        let validate = builder.create_block();
+        builder.append_block_param(validate, types::I64);
+        for way in 0..NATIVE_INHERITED_CACHE_WAYS {
+            let offset = (way * size_of::<NativeInheritedCachedSlot>()) as i64;
+            let slot_ptr = if offset == 0 {
+                base
+            } else {
+                builder.ins().iadd_imm(base, offset)
+            };
+            let expected = builder.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                slot_ptr,
+                offset_of!(NativeInheritedCachedSlot, receiver_shape) as i32,
+            );
+            let matches = builder.ins().icmp(IntCC::Equal, self.shape, expected);
+            let next = if way + 1 == NATIVE_INHERITED_CACHE_WAYS {
+                miss
+            } else {
+                builder.create_block()
+            };
+            builder
+                .ins()
+                .brif(matches, validate, &[slot_ptr.into()], next, &[]);
+            if way + 1 < NATIVE_INHERITED_CACHE_WAYS {
+                builder.switch_to_block(next);
+            }
+        }
+
+        builder.switch_to_block(validate);
+        let slot_ptr = builder.block_params(validate)[0];
+        let mut emitter = Emitter { builder, miss };
+        let chain_valid_ptr = emitter.load(
+            types::I64,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, chain_valid_ptr),
+        );
+        let has_chain = emitter
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, chain_valid_ptr, 0);
+        let check_chain = emitter.builder.create_block();
+        let check_holder = emitter.builder.create_block();
+        emitter
+            .builder
+            .ins()
+            .brif(has_chain, check_chain, &[], check_holder, &[]);
+
+        emitter.builder.switch_to_block(check_chain);
+        let valid = emitter.load(types::I8, chain_valid_ptr, 0);
+        emitter.guard(valid);
+        emitter.builder.ins().jump(check_holder, &[]);
+
+        emitter.builder.switch_to_block(check_holder);
+        let holder = emitter.load(
+            types::I64,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, holder_object),
+        );
+        emitter.require_unborrowed(holder);
+        let expected_tag = emitter.load(
+            types::I8,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, holder_shape_tag),
+        );
+        let actual_tag = emitter.load(types::I8, holder, Emitter::SHAPE_OFFSET);
+        let tag_ok = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, actual_tag, expected_tag);
+        emitter.guard(tag_ok);
+        let expected_shape = emitter.load(
+            types::I64,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, holder_shape),
+        );
+        let actual_shape = emitter.shape_identity(holder);
+        let shape_ok = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, actual_shape, expected_shape);
+        emitter.guard(shape_ok);
+
+        let version_ptr = emitter.load(
+            types::I64,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, holder_version_ptr),
+        );
+        let has_version = emitter
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, version_ptr, 0);
+        let check_version = emitter.builder.create_block();
+        let load_slot = emitter.builder.create_block();
+        emitter
+            .builder
+            .ins()
+            .brif(has_version, check_version, &[], load_slot, &[]);
+
+        emitter.builder.switch_to_block(check_version);
+        let expected_version = emitter.load(
+            types::I64,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, holder_version),
+        );
+        let actual_version = emitter.load(types::I64, version_ptr, 0);
+        let version_ok = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, actual_version, expected_version);
+        emitter.guard(version_ok);
+        emitter.builder.ins().jump(load_slot, &[]);
+
+        emitter.builder.switch_to_block(load_slot);
+        let data = emitter.storage(holder, ObjectStorage::DATA_OFFSET);
+        let raw_index = emitter.load(
+            types::I32,
+            slot_ptr,
+            offset_of!(NativeInheritedCachedSlot, index),
+        );
+        let index = emitter.builder.ins().uextend(types::I64, raw_index);
+        emitter.data_slot(data, index)
+    }
 }
 
-pub(super) fn writable_own_slot(
-    builder: &mut FunctionBuilder<'_>,
-    miss: Block,
-    boxed: Value,
-    cache: &NativeOwnCache,
-) -> Value {
-    let mut emitter = Emitter { builder, miss };
-    let object = emitter.shared_object(boxed);
-    let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-    emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
-    let (cached, expected) = emitter.cached_shape(cache);
-    let actual = emitter.shape_identity(object);
-    emitter.require_shape(actual, expected);
-    let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
-    emitter.require(writable, 1);
-    let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
-    let index = emitter.initialized_index(cached, length);
-    let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
-    emitter.data_slot(data, index)
+/// Object facts shared by own-slot writes at a polymorphic site.
+#[derive(Clone, Copy)]
+pub(super) struct WriteReceiver {
+    pub(super) shape: Value,
+    length: Value,
+    data: Value,
 }
 
-/// Load the current storage only after checking the prototype layout.
+impl WriteReceiver {
+    pub(super) fn emit(builder: &mut FunctionBuilder<'_>, miss: Block, boxed: Value) -> Self {
+        let mut emitter = Emitter { builder, miss };
+        let object = emitter.shared_object(boxed);
+        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
+        let shape = emitter.shape_identity(object);
+        Self {
+            shape,
+            length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
+    }
+
+    pub(super) fn indexed_slot(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        index: u32,
+    ) -> Value {
+        let mut emitter = Emitter { builder, miss };
+        let index = emitter.builder.ins().iconst(types::I64, i64::from(index));
+        let initialized = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, self.length);
+        emitter.guard(initialized);
+        emitter.data_slot(self.data, index)
+    }
+
+    pub(super) fn slot(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        cache: &NativeOwnCache,
+    ) -> Value {
+        let mut emitter = Emitter { builder, miss };
+        let (cached, expected) = emitter.cached_shape(cache);
+        emitter.require_shape(self.shape, expected);
+        let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
+        emitter.require(writable, 1);
+        let index = emitter.initialized_index(cached, self.length);
+        emitter.data_slot(self.data, index)
+    }
+}
+
+/// Load the current storage only after checking the prototype chain and layout.
 pub(super) fn inherited_slot(
     builder: &mut FunctionBuilder<'_>,
     miss: Block,
     entry: &NativeInheritedSlot,
 ) -> Value {
+    if let Some(cell) = &entry.chain_cell {
+        let mut emitter = Emitter { builder, miss };
+        let valid_ptr = emitter
+            .builder
+            .ins()
+            .iconst(types::I64, cell.valid_ptr() as i64);
+        let valid = emitter.load(types::I8, valid_ptr, 0);
+        emitter.guard(valid);
+    }
     fixed_named_slot(builder, miss, entry.prototype, &entry.field)
 }
 

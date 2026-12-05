@@ -43,29 +43,30 @@ pub use holey::{HoleyElements, HoleyIter};
 /// This method uses more space, since we also have to store the property descriptors, not just the value.
 /// It is also slower because we need to do a hash lookup.
 #[derive(Debug)]
+#[repr(C, u8)]
 pub enum IndexedProperties {
     /// Dense [`i32`] storage.
-    DenseI32(ThinVec<i32>),
+    DenseI32(ThinVec<i32>) = 0,
 
     /// Dense [`f64`] storage.
-    DenseF64(ThinVec<f64>),
+    DenseF64(ThinVec<f64>) = 1,
 
     /// Dense [`JsValue`] storage.
-    DenseElement(ThinVec<JsValue>),
+    DenseElement(ThinVec<JsValue>) = 2,
 
     /// Dense [`JsValue`] storage for readonly, enumerable, configurable data
     /// properties. Web IDL snapshot collections commonly expose contiguous
     /// indexed properties with exactly these attributes.
-    DenseReadOnlyElement(ThinVec<JsValue>),
+    DenseReadOnlyElement(ThinVec<JsValue>) = 3,
 
     /// Contiguous storage with absent indices.
-    HoleyElement(Box<HoleyElements>),
+    HoleyElement(Box<HoleyElements>) = 4,
 
     /// Sparse storage that only keeps element values.
-    SparseElement(Box<FxHashMap<u32, JsValue>>),
+    SparseElement(Box<FxHashMap<u32, JsValue>>) = 5,
 
     /// Sparse storage that keeps full property descriptors.
-    SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>),
+    SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>) = 6,
 }
 
 impl IndexedProperties {
@@ -233,6 +234,27 @@ impl Default for IndexedProperties {
     fn default() -> Self {
         Self::DenseI32(ThinVec::new())
     }
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl IndexedProperties {
+    pub(crate) const JIT_DENSE_I32_TAG: i64 = 0;
+    #[allow(
+        dead_code,
+        reason = "used in layout assertions and DenseF64 tag documentation"
+    )]
+    pub(crate) const JIT_DENSE_F64_TAG: i64 = 1;
+    pub(crate) const JIT_DENSE_ELEMENT_TAG: i64 = 2;
+    /// Byte offset of the `ThinVec` header pointer inside `#[repr(C, u8)] IndexedProperties`.
+    pub(crate) const JIT_THIN_VEC_OFFSET: usize = align_of::<ThinVec<JsValue>>();
+    /// Byte offset of `_len: usize` inside `thin_vec::Header`.
+    pub(crate) const JIT_THIN_VEC_LEN_OFFSET: usize = 0;
+    /// Byte offset of the first element inside `thin_vec::Header` (`{ _len: usize, _cap: usize }`).
+    pub(crate) const JIT_THIN_VEC_DATA_OFFSET: usize = 2 * size_of::<usize>();
 }
 
 impl IndexedProperties {
@@ -1884,5 +1906,95 @@ mod tests {
         );
         assert_eq!(properties.wrapping_sum_contiguous_i32(2, 4, 10), Some(15));
         assert_eq!(properties.wrapping_sum_contiguous_i32(3, 5, 0), None);
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[test]
+    fn jit_indexed_properties_layout_matches_runtime() {
+        unsafe fn read_tag(props: &IndexedProperties) -> i64 {
+            i64::from(unsafe { *std::ptr::from_ref(props).cast::<u8>() })
+        }
+        unsafe fn read_hdr(props: &IndexedProperties) -> *const u8 {
+            unsafe {
+                *std::ptr::from_ref(props)
+                    .cast::<u8>()
+                    .add(IndexedProperties::JIT_THIN_VEC_OFFSET)
+                    .cast::<*const u8>()
+            }
+        }
+        unsafe fn read_len(hdr: *const u8) -> usize {
+            unsafe {
+                *hdr.add(IndexedProperties::JIT_THIN_VEC_LEN_OFFSET)
+                    .cast::<usize>()
+            }
+        }
+
+        // Empty DenseI32
+        let empty_i32 = IndexedProperties::DenseI32(super::ThinVec::new());
+        unsafe {
+            assert_eq!(read_tag(&empty_i32), IndexedProperties::JIT_DENSE_I32_TAG);
+            assert_eq!(read_len(read_hdr(&empty_i32)), 0);
+        }
+
+        // Non-empty DenseI32
+        let dense_i32 = IndexedProperties::DenseI32(thin_vec![11, -22, 33]);
+        unsafe {
+            assert_eq!(read_tag(&dense_i32), IndexedProperties::JIT_DENSE_I32_TAG);
+            let hdr = read_hdr(&dense_i32);
+            assert_eq!(read_len(hdr), 3);
+            let data = hdr
+                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .cast::<i32>();
+            assert_eq!(*data.add(0), 11);
+            assert_eq!(*data.add(1), -22);
+            assert_eq!(*data.add(2), 33);
+        }
+
+        // Empty & non-empty DenseF64
+        let empty_f64 = IndexedProperties::DenseF64(super::ThinVec::new());
+        unsafe {
+            assert_eq!(read_tag(&empty_f64), IndexedProperties::JIT_DENSE_F64_TAG);
+            assert_eq!(read_len(read_hdr(&empty_f64)), 0);
+        }
+        let dense_f64 = IndexedProperties::DenseF64(thin_vec![1.5, -2.25]);
+        unsafe {
+            assert_eq!(read_tag(&dense_f64), IndexedProperties::JIT_DENSE_F64_TAG);
+            let hdr = read_hdr(&dense_f64);
+            assert_eq!(read_len(hdr), 2);
+            let data = hdr
+                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .cast::<f64>();
+            assert_eq!((*data.add(0)).to_bits(), 1.5_f64.to_bits());
+            assert_eq!((*data.add(1)).to_bits(), (-2.25_f64).to_bits());
+        }
+
+        // Empty & non-empty DenseElement
+        let empty_el = IndexedProperties::DenseElement(super::ThinVec::new());
+        unsafe {
+            assert_eq!(
+                read_tag(&empty_el),
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG
+            );
+            assert_eq!(read_len(read_hdr(&empty_el)), 0);
+        }
+        let dense_el =
+            IndexedProperties::DenseElement(thin_vec![JsValue::new(7), JsValue::from(true)]);
+        unsafe {
+            assert_eq!(
+                read_tag(&dense_el),
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG
+            );
+            let hdr = read_hdr(&dense_el);
+            assert_eq!(read_len(hdr), 2);
+            let data = hdr
+                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .cast::<u64>();
+            assert_eq!(*data.add(0), JsValue::new(7).jit_bits());
+            assert_eq!(*data.add(1), JsValue::from(true).jit_bits());
+        }
     }
 }
