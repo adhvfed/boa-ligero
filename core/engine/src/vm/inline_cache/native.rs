@@ -197,7 +197,24 @@ impl InlineCache {
         // holds a weak reference so prototype or function cycles can collect.
         let weak = WeakGc::new(&cache);
         *self.native_own.borrow_mut() = Some(weak);
+        self.has_native_own.set(true);
         cache
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn update_native_own(&self, shape: &Shape, slot: Slot) {
+        let native = self.native_own.borrow().as_ref().and_then(WeakGc::upgrade);
+        if let Some(native) = native {
+            if self.megamorphic.get() {
+                native.clear();
+            } else {
+                native.observe(shape, slot);
+            }
+        } else {
+            *self.native_own.borrow_mut() = None;
+            self.has_native_own.set(false);
+        }
     }
 
     #[cfg(all(test, not(feature = "trace")))]

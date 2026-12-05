@@ -903,25 +903,40 @@ impl NanBoxedValue {
     }
 }
 
+impl NanBoxedValue {
+    // Passed by value intentionally so callers keep the 64-bit NaN-boxed word
+    // in a register instead of spilling to a stack slot for a reference.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn drop_pointer(value: ManuallyDrop<Self>) {
+        match value.value() & bits::POINTER_SUBTYPE {
+            bits::OBJECT_SUBTYPE => {
+                unsafe { ManuallyDrop::into_inner(value.as_object_unchecked()) };
+            }
+            bits::STRING_SUBTYPE => {
+                unsafe { ManuallyDrop::into_inner(value.as_string_unchecked()) };
+            }
+            bits::SYMBOL_SUBTYPE => {
+                unsafe { ManuallyDrop::into_inner(value.as_symbol_unchecked()) };
+            }
+            bits::BIGINT_SUBTYPE => {
+                unsafe { ManuallyDrop::into_inner(value.as_bigint_unchecked()) };
+            }
+            _ => unreachable!("pointer subtype uses two bits"),
+        }
+    }
+}
+
 impl Drop for NanBoxedValue {
     #[inline(always)]
     fn drop(&mut self) {
         if self.has_pointer() {
-            match self.value() & bits::POINTER_SUBTYPE {
-                bits::OBJECT_SUBTYPE => {
-                    unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
-                }
-                bits::STRING_SUBTYPE => {
-                    unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
-                }
-                bits::SYMBOL_SUBTYPE => {
-                    unsafe { ManuallyDrop::into_inner(self.as_symbol_unchecked()) };
-                }
-                bits::BIGINT_SUBTYPE => {
-                    unsafe { ManuallyDrop::into_inner(self.as_bigint_unchecked()) };
-                }
-                _ => unreachable!("pointer subtype uses two bits"),
-            }
+            Self::drop_pointer(ManuallyDrop::new(Self {
+                #[cfg(target_pointer_width = "32")]
+                half: self.half,
+                ptr: self.ptr,
+            }));
         }
     }
 }

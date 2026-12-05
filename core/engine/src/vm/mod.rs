@@ -3009,6 +3009,7 @@ impl Context {
     }
 
     #[cfg(feature = "jit")]
+    #[cold]
     #[inline(never)]
     fn run_cross_realm_until_depth(
         &mut self,

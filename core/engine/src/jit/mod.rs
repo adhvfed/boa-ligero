@@ -43,7 +43,6 @@ struct NativeRuntime {
     context: *const Context,
     backend: NonNull<JitBackend>,
     backend_id: u64,
-    realm_addr: *const (),
 }
 
 thread_local! {
@@ -82,7 +81,6 @@ pub(crate) fn with_native_backend<T>(
     NATIVE_RUNTIME.with(|slot| {
         let runtime = slot.get()?;
         if context.active_jit_backend_id != runtime.backend_id
-            || context.active_jit_realm_addr != runtime.realm_addr
             || !std::ptr::eq(runtime.context, context)
         {
             return None;
@@ -98,10 +96,8 @@ pub(crate) fn with_native_backend<T>(
 
 fn live_native_runtime(context: &Context) -> Option<NativeRuntime> {
     let runtime = NATIVE_RUNTIME.with(Cell::get)?;
-    (runtime.backend_id == context.active_jit_backend_id
-        && runtime.realm_addr == context.active_jit_realm_addr
-        && std::ptr::eq(runtime.context, context))
-    .then_some(runtime)
+    (runtime.backend_id == context.active_jit_backend_id && std::ptr::eq(runtime.context, context))
+        .then_some(runtime)
 }
 
 fn enter_direct_call(context: &mut Context) -> Option<CompiledEntry> {
@@ -1921,7 +1917,10 @@ unsafe impl boa_gc::Trace for JitBackend {
             mark(&this.optimizing);
         }
         #[cfg(not(all(target_pointer_width = "64", not(feature = "jsvalue-enum"))))]
-        let _ = (this, mark);
+        {
+            let _ = this;
+            mark(&());
+        }
     });
 }
 
@@ -3814,7 +3813,6 @@ impl JitBackend {
             let runtime = (context.active_jit_backend_id == self.id).then(|| NativeRuntime {
                 context: std::ptr::from_ref(context),
                 backend_id: self.id,
-                realm_addr: context.active_jit_realm_addr,
                 backend: NonNull::from(&mut *self),
             });
             let _scope = NativeRuntimeScope::replace(slot, runtime);
