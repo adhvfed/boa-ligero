@@ -30,7 +30,7 @@ use crate::{
     realm::Realm,
     string::StaticJsStrings,
     vm::{
-        ActiveRunnable, BindingReference, CodeBlock, NativeNamedSlot,
+        ActiveRunnable, BindingReference, CallFrameFlags, CodeBlock, NativeNamedSlot,
         opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
     },
 };
@@ -39,12 +39,13 @@ mod graph;
 pub(super) mod loops;
 
 const MAX_ARGUMENTS: usize = 8;
-const MAX_FRAMES: usize = 8;
+const MAX_FRAMES: usize = 24;
 const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
 const MAX_WORK: usize = 320_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
+const CUMULATIVE_LOOP_ITERATIONS: u64 = 1_024;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
 const MAX_FEEDBACK_REFRESHES: u8 = 6;
@@ -97,6 +98,12 @@ struct Activation {
     roots: RootSlots,
     objects: ObjectRoots,
     exit_frames: Vec<Snapshot>,
+    construct_exit_indices: Vec<usize>,
+    #[allow(
+        clippy::vec_box,
+        reason = "boxed JsValue pointers must remain stable across Vec growth during deopt materialization"
+    )]
+    exit_virtuals: Vec<Box<JsValue>>,
     call_exit: Option<CallExit>,
     loop_deopt: Option<LoopDeopt>,
     context: *mut Context,
@@ -437,7 +444,7 @@ struct Function {
     /// First observed top-level closure (`env_depth == 0`) for this `CodeBlock`.
     /// Retaining a top-level closure captures no nested lexical environments
     /// and keeps `primary_callee_bits` valid for a single-compare fast path.
-    _primary_object: Option<JsObject>,
+    primary_object: Option<JsObject>,
     primary_callee_bits: Option<u64>,
     vtable: usize,
     realm: Realm,
@@ -486,7 +493,7 @@ impl Function {
             code_raw,
             _lazy_code: lazy_code,
             lazy_code_raw,
-            _primary_object: primary_object,
+            primary_object,
             primary_callee_bits,
             vtable,
             plan,
@@ -702,6 +709,7 @@ struct CallExit {
     caller: Key,
     code: u64,
     pc: u32,
+    receiver: JsValue,
     callee: JsValue,
     arguments: usize,
     is_construct: bool,
@@ -744,6 +752,8 @@ extern "C" fn rollback_pure_construct_exit(
         activation.objects.len.set(object_base);
         activation.roots.truncate(owned_base);
         activation.exit_frames.clear();
+        activation.construct_exit_indices.clear();
+        activation.exit_virtuals.clear();
         activation.call_exit = None;
     }
 }
@@ -773,12 +783,14 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
                     .map(|argc| (argc, true))
             });
         if let Some((arguments, is_construct)) = site {
+            let receiver = &snapshot.operands[snapshot.operands.len() - arguments - 2];
             let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
             if callee.is_object() {
                 activation.call_exit = Some(CallExit {
                     caller: function.key,
                     code: function.code().debug_id,
                     pc: snapshot.pc,
+                    receiver: receiver.clone(),
                     callee: callee.clone(),
                     arguments,
                     is_construct,
@@ -787,6 +799,20 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
         }
     }
     activation.exit_frames.push(snapshot);
+}
+
+extern "C" fn capture_exit_frame_construct(activation: *mut Activation, frame: *const SavedFrame) {
+    capture_exit_frame(activation, frame);
+    mark_top_exit_frame_construct(activation);
+}
+
+extern "C" fn mark_top_exit_frame_construct(activation: *mut Activation) {
+    // SAFETY: called only on the cold failure path of a native general
+    // constructor call, before the enclosing caller frame is captured.
+    let activation = unsafe { &mut *activation };
+    if let Some(idx) = activation.exit_frames.len().checked_sub(1) {
+        activation.construct_exit_indices.push(idx);
+    }
 }
 
 extern "C" fn capture_loop_deopt_frame(activation: *mut Activation, frame: *const SavedFrame) {
@@ -831,6 +857,14 @@ extern "C" fn capture_loop_deopt_frame(activation: *mut Activation, frame: *cons
             pc: deopt.pc,
         });
     }
+}
+
+extern "C" fn capture_loop_deopt_frame_construct(
+    activation: *mut Activation,
+    frame: *const SavedFrame,
+) {
+    capture_loop_deopt_frame(activation, frame);
+    mark_top_exit_frame_construct(activation);
 }
 
 fn binding_references(
@@ -881,7 +915,7 @@ impl Snapshot {
         }
     }
 
-    fn restore(mut self, ctx: &mut Context, entry: bool) {
+    fn restore(mut self, ctx: &mut Context, entry: bool, is_construct: bool) {
         let argument_count = self.inputs.len() - 2;
         let object = self.inputs[1].as_object().expect("ordinary callee");
         let object_this = self.inputs[0].is_object();
@@ -890,7 +924,7 @@ impl Snapshot {
                 ctx.vm.stack.push(input);
             }
         }
-        prepare_frame(ctx, &object, argument_count, object_this);
+        prepare_frame(ctx, &object, argument_count, object_this, is_construct);
         self.restore_state(ctx);
     }
 
@@ -912,7 +946,13 @@ impl Snapshot {
     }
 }
 
-fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this: bool) {
+fn prepare_frame(
+    ctx: &mut Context,
+    object: &JsObject,
+    argc: usize,
+    object_this: bool,
+    is_construct: bool,
+) {
     let ordinary = object
         .downcast_ref::<OrdinaryFunction>()
         .expect("ordinary callee");
@@ -927,6 +967,9 @@ fn prepare_frame(ctx: &mut Context, object: &JsObject, argc: usize, object_this:
     let frame = ctx.vm.frame_mut();
     frame.mark_jit_entry_attempted();
     frame.mark_jit_osr_closed();
+    if is_construct {
+        frame.flags.set(CallFrameFlags::CONSTRUCT, true);
+    }
     if normalized {
         frame.mark_this_value_cached();
     }
@@ -953,7 +996,7 @@ impl SavedFrame {
                 inputs: inputs.iter().map(|input| input.clone_value()).collect(),
             };
             let object = record.inputs[1].as_object().expect("ordinary callee");
-            prepare_frame(ctx, &object, argc, record.inputs[0].is_object());
+            prepare_frame(ctx, &object, argc, record.inputs[0].is_object(), false);
             self.install_operands(ctx);
             record
         }
@@ -1074,7 +1117,7 @@ impl ActiveFrame {
             let object = record.inputs[1].as_object().expect("ordinary callee");
             let object_this = record.inputs[0].is_object();
             if entry {
-                prepare_frame(ctx, &object, argc, object_this);
+                prepare_frame(ctx, &object, argc, object_this, false);
                 let frame = ctx.vm.frame_mut();
                 frame.pc = self.pc as u32;
                 if function.plan.has_loop_count {
@@ -1083,7 +1126,7 @@ impl ActiveFrame {
                 Some(record)
             } else {
                 record.push(ctx);
-                prepare_frame(ctx, &object, argc, object_this);
+                prepare_frame(ctx, &object, argc, object_this, false);
                 let frame = ctx.vm.frame_mut();
                 frame.pc = self.pc as u32;
                 if function.plan.has_loop_count {
@@ -1108,7 +1151,7 @@ impl SavedFrame {
             let object = record.inputs[1].as_object().expect("ordinary callee");
             let object_this = record.inputs[0].is_object();
             record.push(ctx);
-            prepare_frame(ctx, &object, argc, object_this);
+            prepare_frame(ctx, &object, argc, object_this, false);
             self.install_operands(ctx);
         }
     }
@@ -1385,6 +1428,9 @@ fn try_fast_construct(
             (*activation).objects.len.set(object_base);
             (*activation).roots.truncate(root_base);
             (*activation).exit_frames.truncate(exit_base);
+            (*activation)
+                .construct_exit_indices
+                .retain(|&idx| idx < exit_base);
             (*activation).call_exit = saved_call_exit;
         }
         let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
@@ -1628,6 +1674,8 @@ fn try_fast_call(
         // and return its value so the caller continues running natively.
         let call_exit = unsafe { (*activation).call_exit.take() };
         let exit_frames = std::mem::take(unsafe { &mut (*activation).exit_frames });
+        let construct_indices =
+            std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
         with_native_backend(ctx, |_, backend| {
             if let Some(tier) = &mut backend.optimizing {
                 tier.record_fast_exit(key, &callee_artifact, call_exit);
@@ -1651,8 +1699,8 @@ fn try_fast_call(
             drop(ctx.vm.stack.pop());
         }
         ctx.vm.frame_mut().pc = next;
-        for exit_frame in exit_frames.into_iter().rev() {
-            exit_frame.restore(ctx, false);
+        for (orig_idx, exit_frame) in exit_frames.into_iter().enumerate().rev() {
+            exit_frame.restore(ctx, false, construct_indices.contains(&orig_idx));
         }
         let exec_result = ctx.run_interpreter_until_frame_depth(depth);
         let status = ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result);
@@ -2167,11 +2215,15 @@ pub(in crate::jit) struct Tier {
     /// The built-in function that a call site called when its optimized
     /// version left. The next version replaces the call.
     intrinsics: FxHashMap<(u64, u32), (JsValue, graph::Intrinsic)>,
+    /// `Function.prototype.call` sites with their observed built-in `.call`
+    /// function identity and target JS function feedback.
+    fn_call_sites: FxHashMap<(u64, u32), (JsValue, Feedback)>,
     /// Call sites that exited on a callee that cannot be compiled natively
     /// (built-ins, ineligible JS functions, retired targets, or polymorphic
     /// sites) and should fall back through `call_boundary` instead of deopting.
     boundary_calls: FxHashSet<(u64, u32)>,
     hot_loops: FxHashSet<u64>,
+    loop_heat: FxHashMap<u64, (u32, u64)>,
     max_frame_stack: usize,
     work: usize,
     code_bytes: usize,
@@ -2189,8 +2241,9 @@ pub(in crate::jit) struct Tier {
 impl Finalize for Tier {}
 
 // SAFETY: `Tier` traces every GC-managed handle it owns (`functions`,
-// `construct_sites`, `intrinsics`, `type_names`). All other fields hold either
-// raw numeric keys/metadata, Cranelift code memory, or non-GC profile/loop data.
+// `construct_sites`, `intrinsics`, `fn_call_sites`, `type_names`). All other
+// fields hold either raw numeric keys/metadata, Cranelift code memory, or
+// non-GC profile/loop data.
 unsafe impl Trace for Tier {
     boa_gc::custom_trace!(this, mark, {
         for candidate in this.functions.values() {
@@ -2201,6 +2254,9 @@ unsafe impl Trace for Tier {
         }
         for (callee, _) in this.intrinsics.values() {
             mark(callee);
+        }
+        for (fn_call, _) in this.fn_call_sites.values() {
+            mark(fn_call);
         }
         for value in &*this.type_names {
             mark(value);
@@ -2236,10 +2292,12 @@ impl Tier {
             module: ManuallyDrop::new(module),
             functions: FxHashMap::default(),
             sites: FxHashMap::default(),
+            fn_call_sites: FxHashMap::default(),
             construct_sites: FxHashMap::default(),
             intrinsics: FxHashMap::default(),
             boundary_calls: FxHashSet::default(),
             hot_loops: FxHashSet::default(),
+            loop_heat: FxHashMap::default(),
             max_frame_stack: 1,
             work: 0,
             code_bytes: 0,
@@ -2301,6 +2359,35 @@ impl Tier {
             let mut keys = ArrayVec::new();
             keys.push(key);
             sites.insert((caller, pc), Feedback::Targets(keys));
+            return true;
+        }
+        false
+    }
+
+    fn observe_fn_call_site(
+        sites: &mut FxHashMap<(u64, u32), (JsValue, Feedback)>,
+        caller: u64,
+        pc: u32,
+        fn_call: &JsValue,
+        key: Key,
+    ) -> bool {
+        if let Some((saved_fn_call, target)) = sites.get_mut(&(caller, pc)) {
+            if saved_fn_call.jit_bits() != fn_call.jit_bits() {
+                *target = Feedback::Full;
+                return false;
+            }
+            if let Feedback::Targets(keys) = target
+                && !keys.contains(&key)
+            {
+                if keys.try_push(key).is_ok() {
+                    return true;
+                }
+                *target = Feedback::Full;
+            }
+        } else if sites.len() < MAX_SITES {
+            let mut keys = ArrayVec::new();
+            keys.push(key);
+            sites.insert((caller, pc), (fn_call.clone(), Feedback::Targets(keys)));
             return true;
         }
         false
@@ -2459,14 +2546,15 @@ impl Tier {
             }
         }
 
-        let is_derived = {
+        let (is_derived, has_proto) = {
             #[cfg(not(feature = "trace"))]
             let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
             #[cfg(feature = "trace")]
             let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
-            ordinary.compiled_codeblock()?.is_derived_constructor()
+            let code = ordinary.compiled_codeblock()?;
+            (code.is_derived_constructor(), code.has_prototype_property())
         };
-        if is_derived {
+        if is_derived || !has_proto {
             return None;
         }
         let key = Key::from_value(callee_val, argc)?;
@@ -2479,10 +2567,9 @@ impl Tier {
             key,
             callee_val,
         )?;
-        if !candidate.function.plan.is_pure_constructor_candidate()
-            || !candidate
-                .function
-                .same_origin(caller_realm, caller_runnable)
+        if !candidate
+            .function
+            .same_origin(caller_realm, caller_runnable)
         {
             return None;
         }
@@ -2546,8 +2633,48 @@ impl Tier {
         {
             artifact.refresh_call_targets();
             caller.allow_feedback_refresh();
+            if caller.loop_attempted {
+                caller.loop_refresh = true;
+            }
             caller.next_compile = caller.calls.saturating_add(1);
         }
+    }
+
+    fn has_boundary_call(&self, function: &Function) -> bool {
+        let code_id = function.code().debug_id;
+        for pc in function.plan.call_sites() {
+            if self.boundary_calls.contains(&(code_id, pc))
+                || matches!(self.sites.get(&(code_id, pc)), Some(Feedback::Full))
+                || matches!(
+                    self.fn_call_sites.get(&(code_id, pc)),
+                    Some((_, Feedback::Full))
+                )
+            {
+                return true;
+            }
+        }
+        for (pc, _) in function.plan.construct_sites() {
+            if self.boundary_calls.contains(&(code_id, pc))
+                || matches!(
+                    self.construct_sites.get(&(code_id, pc)),
+                    Some(ConstructFeedback::Polymorphic)
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn can_inline_callee(&self, candidate: &Candidate) -> bool {
+        candidate.function.plan.inlineable()
+            && !self.has_unresolved_construct(&candidate.function)
+            && !self.has_boundary_call(&candidate.function)
+            && !candidate.target.materializes.get()
+            && !candidate
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.may_materialize())
     }
 
     fn has_unresolved_construct(&self, function: &Function) -> bool {
@@ -2572,12 +2699,35 @@ impl Tier {
             let Some(Some(candidate)) = self.functions.get(&target_key) else {
                 return true;
             };
-            if !candidate.function.plan.is_pure_constructor_candidate()
-                || !candidate
-                    .function
-                    .same_origin(&function.realm, function.runnable.as_ref())
+            if !candidate
+                .function
+                .same_origin(&function.realm, function.runnable.as_ref())
             {
                 return true;
+            }
+            match target {
+                ConstructTarget::Direct { .. } => {
+                    if !candidate.function.code().has_prototype_property() {
+                        return true;
+                    }
+                    if !candidate.function.plan.is_pure_constructor_candidate()
+                        && (self.has_boundary_call(&candidate.function)
+                            || candidate.target.materializes.get()
+                            || candidate
+                                .artifact
+                                .as_ref()
+                                .is_some_and(|artifact| artifact.may_materialize()))
+                    {
+                        return true;
+                    }
+                }
+                #[cfg(not(feature = "trace"))]
+                ConstructTarget::ApplyForward { .. } => {
+                    if !candidate.function.plan.is_pure_constructor_candidate() {
+                        return true;
+                    }
+                }
+                ConstructTarget::Array { .. } => unreachable!("handled above"),
             }
         }
         false
@@ -2683,6 +2833,25 @@ impl Tier {
             Some(ConstructFeedback::Target(target)) => target.target_key(),
             _ => None,
         };
+        if let Some(key) = target_key
+            && let Some(Some(candidate)) = self.functions.get(&key)
+        {
+            let target_materializes = self.has_boundary_call(&candidate.function)
+                || candidate.target.materializes.get()
+                || candidate
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|target_artifact| target_artifact.may_materialize());
+            let target_retired = !candidate.target.is_pure_active()
+                && (candidate.versions >= candidate.version_limit()
+                    || candidate
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|target_artifact| !target_artifact.retry.get()));
+            if target_materializes || target_retired {
+                return self.record_boundary_call(exit, entry, artifact, from_loop);
+            }
+        }
         let target_ready = match self.construct_sites.get(&site) {
             Some(ConstructFeedback::Target(target)) => match target.target_key() {
                 Some(key) => self
@@ -2710,7 +2879,7 @@ impl Tier {
         }
         if let Some(key) = target_key
             && let Some(Some(target)) = self.functions.get_mut(&key)
-            && target.versions == 0
+            && !target.target.is_pure_active()
         {
             target.dependency_refresh = true;
         }
@@ -2778,7 +2947,16 @@ impl Tier {
             }
             return false;
         }
-        let Some(key) = Key::from_value(&exit.callee, exit.arguments) else {
+        let is_fn_call = exit
+            .callee
+            .as_object_borrowed()
+            .is_some_and(|obj| BuiltInFunctionObject::is_call(&obj));
+        let (target_val, target_argc) = if is_fn_call {
+            (&exit.receiver, exit.arguments.saturating_sub(1))
+        } else {
+            (&exit.callee, exit.arguments)
+        };
+        let Some(key) = Key::from_value(target_val, target_argc) else {
             return self.record_boundary_call(exit, entry, artifact, from_loop);
         };
         if Self::remember_function(
@@ -2788,14 +2966,38 @@ impl Tier {
             self.threshold,
             &caller_realm,
             key,
-            &exit.callee,
+            target_val,
         )
         .is_none()
         {
             return self.record_boundary_call(exit, entry, artifact, from_loop);
         }
-        let observed = Self::observe(&mut self.sites, exit.code, exit.pc, key);
-        if matches!(self.sites.get(&(exit.code, exit.pc)), Some(Feedback::Full)) {
+        if is_fn_call
+            && exit.arguments == 0
+            && let Some(Some(target)) = self.functions.get(&key)
+            && !target.function.code().strict()
+        {
+            return self.record_boundary_call(exit, entry, artifact, from_loop);
+        }
+        let (observed, full) = if is_fn_call {
+            let observed = Self::observe_fn_call_site(
+                &mut self.fn_call_sites,
+                exit.code,
+                exit.pc,
+                &exit.callee,
+                key,
+            );
+            let full = matches!(
+                self.fn_call_sites.get(&(exit.code, exit.pc)),
+                Some((_, Feedback::Full))
+            );
+            (observed, full)
+        } else {
+            let observed = Self::observe(&mut self.sites, exit.code, exit.pc, key);
+            let full = matches!(self.sites.get(&(exit.code, exit.pc)), Some(Feedback::Full));
+            (observed, full)
+        };
+        if full {
             return self.record_boundary_call(exit, entry, artifact, from_loop);
         }
         let Some(Some(target)) = self.functions.get(&key) else {
@@ -2810,10 +3012,8 @@ impl Tier {
         {
             return self.record_boundary_call(exit, entry, artifact, from_loop);
         }
-        let target_ready = key == exit.caller
-            || target.target.is_active()
-            || (!self.has_unresolved_construct(&target.function)
-                && target.function.plan.inlineable());
+        let target_ready =
+            key == exit.caller || target.target.is_active() || self.can_inline_callee(target);
         let mut promote_target = false;
         if !observed {
             let compiled = artifact
@@ -2868,7 +3068,11 @@ impl Tier {
                         .artifact
                         .as_ref()
                         .is_some_and(|target_artifact| !target_artifact.retry.get()));
-            if !target_ready {
+            // The site was already observed for `key` yet the compiled artifact
+            // still omitted it (e.g. inline budget/depth or transitive
+            // materialization). Promote `key` to an out-of-line native target
+            // instead of spinning in recompilation loops.
+            if !target_ready || (key != exit.caller && !target.target.is_active()) {
                 if target_retired {
                     return self.record_boundary_call(exit, entry, artifact, from_loop);
                 }
@@ -2938,8 +3142,8 @@ impl Tier {
         if function.plan.has_loop_count
             && !self.has_unresolved_construct(&function)
             && self.hot_loops.contains(&function.code().debug_id)
+            && let Some(artifact) = self.loop_artifact(key)
         {
-            let artifact = self.loop_artifact(key)?;
             *viable = true;
             return Some((key, artifact));
         }
@@ -2990,14 +3194,12 @@ impl Tier {
         this_is_object: bool,
         viable: &mut bool,
     ) -> Option<PreparedEntry> {
+        let fn_call_val = ctx.vm.stack.calling_convention_get_function(raw_argc);
         let value = ctx.vm.stack.calling_convention_get_this(raw_argc);
         let caller = ctx.vm.frame();
         let caller_code = caller.code_block().debug_id;
-        if self.boundary_calls.len() < MAX_SITES {
-            self.boundary_calls.insert((caller_code, pc));
-        }
         let function = {
-            let candidate = Self::remember_function(
+            let Some(candidate) = Self::remember_function(
                 &mut self.functions,
                 &mut self.stats,
                 &mut self.max_frame_stack,
@@ -3005,20 +3207,35 @@ impl Tier {
                 &caller.realm,
                 key,
                 value,
-            )?;
-            if !candidate.function.same_frame_origin(caller) {
+            ) else {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            };
+            if !candidate.function.same_frame_origin(caller)
+                || (!candidate.function.code().strict() && !this_is_object)
+            {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
                 return None;
             }
-            if !candidate.function.code().strict() && !this_is_object {
-                return None;
+            Self::observe_fn_call_site(&mut self.fn_call_sites, caller_code, pc, fn_call_val, key);
+            if matches!(
+                self.fn_call_sites.get(&(caller_code, pc)),
+                Some((_, Feedback::Full))
+            ) && self.boundary_calls.len() < MAX_SITES
+            {
+                self.boundary_calls.insert((caller_code, pc));
             }
             Gc::clone(&candidate.function)
         };
         let artifact = if function.plan.has_loop_count
             && !self.has_unresolved_construct(&function)
             && self.hot_loops.contains(&function.code().debug_id)
+            && let Some(artifact) = self.loop_artifact(key)
         {
-            let artifact = self.loop_artifact(key)?;
             *viable = true;
             artifact
         } else {
@@ -3428,6 +3645,8 @@ impl PreparedEntry {
             roots: RootSlots::new(),
             objects: ObjectRoots::new(),
             exit_frames: Vec::new(),
+            construct_exit_indices: Vec::new(),
+            exit_virtuals: Vec::new(),
             call_exit: None,
             loop_deopt: None,
             loop_entries: Cell::new(0),
@@ -3504,12 +3723,15 @@ impl PreparedEntry {
             ));
         }
         let frames = std::mem::take(&mut activation.exit_frames);
+        let construct_indices = std::mem::take(&mut activation.construct_exit_indices);
         with_roots(&activation.objects, || {
             if !PREPARED {
                 ctx.vm.frame_mut().pc = continuation;
             }
-            for (index, frame) in frames.into_iter().rev().enumerate() {
-                if PREPARED && index == 0 {
+            let total = frames.len();
+            for (orig_idx, frame) in frames.into_iter().enumerate().rev() {
+                let is_entry = orig_idx + 1 == total;
+                if PREPARED && is_entry {
                     let current = ctx.vm.frame_mut();
                     current.mark_jit_entry_attempted();
                     // The fresh frame can resume through an existing baseline
@@ -3519,7 +3741,7 @@ impl PreparedEntry {
                     }
                     frame.restore_state(ctx);
                 } else {
-                    frame.restore(ctx, index == 0);
+                    frame.restore(ctx, is_entry, construct_indices.contains(&orig_idx));
                 }
             }
         });
@@ -3678,18 +3900,40 @@ impl Value {
 }
 
 pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
+    const MIN_CUMULATIVE_LOOP_CALL_ITERATIONS: u64 = 96;
     let frame = ctx.vm.frame();
-    if frame.realm.addr() == ctx.active_jit_realm_addr
-        && frame.loop_iteration_count >= HOT_LOOP_ITERATIONS
+    let count = frame.loop_iteration_count;
+    if count >= MIN_CUMULATIVE_LOOP_CALL_ITERATIONS
+        && frame.realm.addr() == ctx.active_jit_realm_addr
         && !frame.construct()
         && frame.code_block().is_ordinary()
     {
         let id = frame.code_block().debug_id;
+        let has_ic = !frame.code_block().ic.is_empty();
         with_native_backend(ctx, |_, backend| {
-            if let Some(tier) = &mut backend.optimizing
-                && tier.hot_loops.len() < MAX_FUNCTIONS
-            {
+            let Some(tier) = &mut backend.optimizing else {
+                return;
+            };
+            if tier.hot_loops.contains(&id) || tier.hot_loops.len() >= MAX_FUNCTIONS {
+                return;
+            }
+            if count >= HOT_LOOP_ITERATIONS {
+                tier.loop_heat.remove(&id);
                 tier.hot_loops.insert(id);
+                return;
+            }
+            if !has_ic {
+                return;
+            }
+            if let Some((calls, total)) = tier.loop_heat.get_mut(&id) {
+                *calls = calls.saturating_add(1);
+                *total = total.saturating_add(count);
+                if *calls >= 4 && *total >= CUMULATIVE_LOOP_ITERATIONS {
+                    tier.loop_heat.remove(&id);
+                    tier.hot_loops.insert(id);
+                }
+            } else if tier.loop_heat.len() < MAX_FUNCTIONS {
+                tier.loop_heat.insert(id, (1, count));
             }
         });
     }
@@ -3805,13 +4049,16 @@ fn try_function_prototype_call(
     })??;
     // Rewrite the top `argc + 2` stack slots `[target, fn_call, (this_arg?), arg1..]`
     // into `[this_arg, target, arg1..]` (`call_argc + 2` slots) without cloning.
-    let mut args = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
-    let (target_val, fn_call_val) = ctx.vm.stack.calling_convention_take_call(argc, &mut args);
-    let mut args_iter = args.into_iter();
-    let this_arg_val = args_iter.next().unwrap_or_else(JsValue::undefined);
+    let mut incoming_values = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
+    let (target_val, fn_call_val) = ctx
+        .vm
+        .stack
+        .calling_convention_take_call(argc, &mut incoming_values);
+    let mut values_iter = incoming_values.into_iter();
+    let this_arg_val = values_iter.next().unwrap_or_else(JsValue::undefined);
     ctx.vm.stack.push(this_arg_val);
     ctx.vm.stack.push(target_val);
-    for arg in args_iter {
+    for arg in values_iter {
         ctx.vm.stack.push(arg);
     }
     let may_materialize = entry.artifact.may_materialize();
@@ -3821,17 +4068,17 @@ fn try_function_prototype_call(
         entry.run::<false, false>(ctx, call_argc, next, ptr::null_mut())
     };
     let Some(run) = run else {
-        let mut call_args = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
+        let mut forwarded_values = ArrayVec::<JsValue, MAX_ARGUMENTS>::new();
         let (this_arg_val, target_val) = ctx
             .vm
             .stack
-            .calling_convention_take_call(call_argc, &mut call_args);
+            .calling_convention_take_call(call_argc, &mut forwarded_values);
         ctx.vm.stack.push(target_val);
         ctx.vm.stack.push(fn_call_val);
         if argc > 0 {
             ctx.vm.stack.push(this_arg_val);
         }
-        for arg in call_args {
+        for arg in forwarded_values {
             ctx.vm.stack.push(arg);
         }
         return None;

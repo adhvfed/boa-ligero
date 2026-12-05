@@ -224,7 +224,7 @@ fn a_prepared_loop_reclaims_roots_and_exits_after_a_committed_store() {
 fn reused_boundary_frame_resumes_with_the_live_registers_when_limits_change() {
     let stats = differential_with_setup(
         r#"
-        function Item(state, value) { ++state.count; this.value = value; }
+        function Item(state, value) { try { ++state.count; this.value = value; } finally {} }
         function build(state, value) {
             const first = new Item(state, value);
             const kept = state.payload;
@@ -269,7 +269,7 @@ fn reused_boundary_frame_resumes_with_the_live_registers_when_limits_change() {
 fn native_call_unwinds_a_reused_boundary_frame_after_a_store() {
     let stats = differential(
         r#"
-        function Item(state) { ++state.count; }
+        function Item(state) { try { ++state.count; } finally {} }
         function build(state) {
             const item = new Item(state);
             return Math.sqrt(state.value);
@@ -3406,4 +3406,223 @@ fn captured_closure_writes_equality_and_multi_site_feedback_convergence() {
     let stats = differential(SOURCE, "2092|3020");
     assert!(stats.entries >= 100, "{stats:?}");
     assert!(stats.direct + stats.inlined >= 200, "{stats:?}");
+}
+
+#[test]
+fn global_value_cse_and_invalidation_across_writes_and_calls() {
+    const SOURCE: &str = r#"
+        var G_BASE = 10;
+        let G_STEP = 3;
+
+        function bumpGlobals(delta) {
+            G_BASE = G_BASE + delta;
+            G_STEP = G_STEP + 1;
+            return G_BASE;
+        }
+
+        function useGlobals(n, mutate) {
+            let sum = 0;
+            let i = 0;
+            while (i < n) {
+                sum += G_BASE + G_BASE + G_STEP + G_STEP;
+                i += 1;
+            }
+            const beforeWrite = G_BASE + G_STEP;
+            if (mutate === 1) {
+                G_BASE = G_BASE + 5;
+            } else if (mutate === 2) {
+                bumpGlobals(2);
+            }
+            const afterWrite = G_BASE + G_STEP;
+            return sum + beforeWrite + afterWrite;
+        }
+
+        let acc = 0;
+        for (let i = 0; i < 40; ++i) {
+            acc += useGlobals(4, i % 10 === 0 ? 1 : (i % 10 === 5 ? 2 : 0));
+        }
+        [acc, G_BASE, G_STEP].join("|");
+    "#;
+    let stats = differential(SOURCE, "12312|38|7");
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn unboxed_ssa_arithmetic_overflow_neg_zero_nan_and_loop_phis() {
+    const SOURCE: &str = r#"
+        function compute(n, seed, deoptFlag) {
+            let iv = seed | 0;
+            let fv = 0.5;
+            let flag = (seed & 1) === 0;
+            let i = 0;
+            while (i < n) {
+                iv = (iv + i) | 0;
+                fv = fv + 1.25;
+                flag = !flag;
+                i += 1;
+            }
+            // Exercise i32 overflow -> f64, -0, NaN, and cold deopt out of unboxed regs.
+            const zero = seed - seed;
+            const big = 2147483647 + (seed & 3);
+            const negZero = -1 * zero;
+            const nanVal = zero / zero;
+            let extra = 0;
+            if (deoptFlag) {
+                // Force cold deopt while unboxed registers iv, fv, flag are live.
+                extra = Object.is(negZero, -0) ? 100 : 0;
+            }
+            const flags =
+                (flag ? 1 : 0) +
+                (1 / negZero < 0 ? 2 : 0) +
+                (nanVal === nanVal ? 4 : 0);
+            return iv + fv + (big - 2147483647) * 1000 + flags * 10000 + extra;
+        }
+
+        let acc = 0;
+        let last = 0;
+        for (let i = 0; i < 60; ++i) {
+            last = compute(8, i, i === 59);
+            acc += last;
+        }
+        acc + "|" + last;
+    "#;
+    let stats = differential(SOURCE, "1594180|23197.5");
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 30, "{stats:?}");
+}
+
+#[test]
+fn function_prototype_call_fast_dispatch_and_general_direct_construct_deopt() {
+    const SOURCE: &str = r#"
+        function Base(a, b) {
+            this.a = a;
+            this.b = b;
+            this.tag = "base";
+        }
+
+        function AltBase(a, b) {
+            this.a = a * 2;
+            this.b = b * 2;
+            this.tag = "alt";
+        }
+
+        function Sub(a, b, mode) {
+            if (mode === 0) {
+                Base.call(this, a, b);
+            } else {
+                AltBase.call(this, a, b);
+            }
+            this.sum = this.a + this.b;
+            if (mode === 2) {
+                // Cold deopt inside general Direct constructor returning primitive:
+                // CONSTRUCT semantics must still return `this`.
+                return Object.keys(this).length;
+            }
+            if (mode === 3) {
+                // Returning an object from a constructor must override `this`.
+                return { a: 99, b: 1, sum: 100, tag: "override" };
+            }
+        }
+
+        function make(a, b, mode) {
+            return new Sub(a, b, mode);
+        }
+
+        let total = 0;
+        for (let i = 0; i < 60; ++i) {
+            const mode = i < 40 ? 0 : (i < 55 ? 1 : 0);
+            const obj = make(i, 3, mode);
+            total += obj.sum;
+        }
+        const deoptPrim = make(4, 5, 2);
+        const deoptObj = make(4, 5, 3);
+        [
+            total,
+            deoptPrim instanceof Sub,
+            deoptPrim.sum,
+            deoptPrim.tag,
+            deoptObj instanceof Sub,
+            deoptObj.sum,
+            deoptObj.tag,
+        ].join("|");
+    "#;
+    let stats = differential(SOURCE, "2700|true|18|alt|false|100|override");
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 30, "{stats:?}");
+}
+
+#[test]
+fn scalar_replacement_virtual_objects_methods_returns_aliasing_and_cold_deopt_identity() {
+    const SOURCE: &str = r#"
+        // Direct FinalShapeInit constructor
+        function Vec(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+        Vec.prototype.dot = function (other) {
+            return this.x * other.x + this.y * other.y + this.z * other.z;
+        };
+        Vec.prototype.add = function (other) {
+            return new Vec(this.x + other.x, this.y + other.y, this.z + other.z);
+        };
+        Vec.prototype.scale = function (k) {
+            return new Vec(this.x * k, this.y * k, this.z * k);
+        };
+
+        // ApplyForward (Class.create-style) FinalShapeInit constructor
+        const Class = {
+            create() {
+                return function () {
+                    this.initialize.apply(this, arguments);
+                };
+            },
+        };
+        const Color = Class.create();
+        Color.prototype = {
+            initialize(r, g, b) {
+                this.r = r;
+                this.g = g;
+                this.b = b;
+            },
+            luma() {
+                return this.r * 2 + this.g * 3 + this.b;
+            },
+        };
+
+        function checkAliasedAndColdDeopt(v, other, triggerDeopt) {
+            // `v` and `other` alias the same virtual object in caller;
+            // on cold deopt, materialized identity must satisfy `v === other`.
+            if (triggerDeopt) {
+                const same = (v === other);
+                const keys = Object.keys(v).join(",");
+                return (same ? 1000 : 0) + (keys === "x,y,z" ? 100 : 0) + v.x + v.y + v.z;
+            }
+            return v.dot(other);
+        }
+
+        function computeRay(i, triggerDeopt) {
+            const a = new Vec(i, i + 1, i + 2);
+            const b = new Vec(2, 3, 4);
+            // Mutate virtual field in place, check truthiness/nullish folding,
+            // chain virtual-returning methods, and pass aliased virtual args.
+            a.x = a.x + 1;
+            const guard = (a && a != null && !a === false) ? 1 : 0;
+            const c = a.add(b).scale(2);
+            const selfDot = checkAliasedAndColdDeopt(c, c, triggerDeopt);
+            const col = new Color(i, i + 1, i + 2);
+            return guard + selfDot + col.luma();
+        }
+
+        let warm = 0;
+        for (let i = 0; i < 60; ++i) {
+            warm += computeRay(i, false);
+        }
+        const deoptResult = computeRay(5, true);
+        [warm, deoptResult].join("|");
+    "#;
+    let stats = differential(SOURCE, "1052220|1192");
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 30, "{stats:?}");
 }
