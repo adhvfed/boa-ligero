@@ -11,9 +11,9 @@ use crate::{
 
 fn build_jit_context(optimizing: Option<Box<OptimizingTier>>) -> Context {
     let mut context = Context::builder().jit(true).build().expect("JIT context");
-    if let Some(backend) = &mut context.jit_backend {
+    context.with_jit_backend_mut(|backend| {
         backend.optimizing = optimizing;
-    }
+    });
     context.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
@@ -24,13 +24,11 @@ fn build_jit_context(optimizing: Option<Box<OptimizingTier>>) -> Context {
 #[test]
 fn interrupt_handle_preserves_full_jit_tiers_enabled() {
     let mut context = build_jit_context(OptimizingTier::new(4, true));
-    if let Some(tier) = context
-        .jit_backend
-        .as_mut()
-        .and_then(|backend| backend.optimizing.as_mut())
-    {
-        tier.set_loop_threshold(4);
-    }
+    context.with_jit_backend_mut(|backend| {
+        if let Some(tier) = backend.optimizing.as_mut() {
+            tier.set_loop_threshold(4);
+        }
+    });
     let _handle = context.interrupt_handle();
 
     let result = context
@@ -324,13 +322,11 @@ fn interrupt_handle_attached_after_jit_compilation() {
     // Compile baseline, optimizing, and loop kernel code BEFORE attaching any
     // InterruptHandle or execution deadline.
     let mut context = build_jit_context(OptimizingTier::new(4, true));
-    if let Some(tier) = context
-        .jit_backend
-        .as_mut()
-        .and_then(|backend| backend.optimizing.as_mut())
-    {
-        tier.set_loop_threshold(4);
-    }
+    context.with_jit_backend_mut(|backend| {
+        if let Some(tier) = backend.optimizing.as_mut() {
+            tier.set_loop_threshold(4);
+        }
+    });
 
     context
         .eval(Source::from_bytes(
@@ -405,13 +401,11 @@ fn interrupt_handle_attached_after_jit_compilation() {
 #[test]
 fn execution_deadline_preempts_is_uncatchable_and_recovers_without_retiring() {
     let mut context = build_jit_context(OptimizingTier::new(4, true));
-    if let Some(tier) = context
-        .jit_backend
-        .as_mut()
-        .and_then(|backend| backend.optimizing.as_mut())
-    {
-        tier.set_loop_threshold(4);
-    }
+    context.with_jit_backend_mut(|backend| {
+        if let Some(tier) = backend.optimizing.as_mut() {
+            tier.set_loop_threshold(4);
+        }
+    });
 
     context
         .eval(Source::from_bytes(

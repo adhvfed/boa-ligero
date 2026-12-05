@@ -1,8 +1,8 @@
 //! Direct named data accesses guarded by the inline cache.
 
-use std::{mem::offset_of, rc::Rc};
+use std::mem::offset_of;
 
-use boa_gc::GcRefCell;
+use boa_gc::{Gc, GcRefCell};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, Value, condcodes::IntCC, types,
 };
@@ -84,7 +84,7 @@ impl Access {
         registers: Value,
         miss: Block,
         next: Block,
-    ) -> Rc<NativeOwnCache> {
+    ) -> Gc<NativeOwnCache> {
         let mut emitter = Emitter { builder, miss };
         let receiver = emitter.register(registers, self.object);
         let boxed = emitter.load(types::I64, receiver, 0);

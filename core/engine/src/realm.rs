@@ -52,6 +52,37 @@ impl std::fmt::Debug for Realm {
     }
 }
 
+#[cfg(feature = "jit")]
+#[derive(Default)]
+pub(crate) enum RealmJitState {
+    /// No JIT backend has been materialized for this realm yet.
+    #[default]
+    Uninitialized,
+    /// This realm owns a live JIT backend.
+    Active(Box<crate::jit::JitBackend>),
+    /// This realm's JIT backend is temporarily checked out on the Rust stack by
+    /// an active scheduler frame.
+    CheckedOut,
+    /// This realm's JIT backend was retired after a resource overrun, module
+    /// failure, or compromised metadata and stays on the interpreter path
+    /// unless explicitly re-enabled.
+    Retired,
+}
+
+#[cfg(feature = "jit")]
+impl Finalize for RealmJitState {}
+
+#[cfg(feature = "jit")]
+// SAFETY: Traces the owned `JitBackend` when `Active`; all other variants hold
+// no GC-managed references.
+unsafe impl Trace for RealmJitState {
+    boa_gc::custom_trace!(this, mark, {
+        if let Self::Active(backend) = this {
+            mark(backend);
+        }
+    });
+}
+
 #[derive(Trace, Finalize)]
 struct Inner {
     intrinsics: Intrinsics,
@@ -72,6 +103,11 @@ struct Inner {
     host_classes: GcRefCell<FxHashMap<TypeId, StandardConstructor>>,
 
     host_defined: GcRefCell<HostDefined>,
+
+    /// Per-realm JIT backend state, traced by the GC so executable code pages
+    /// and JIT-owned GC handles are reclaimed whenever this realm is collected.
+    #[cfg(feature = "jit")]
+    jit_backend: GcRefCell<RealmJitState>,
 }
 
 impl Realm {
@@ -100,6 +136,8 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 host_defined: GcRefCell::default(),
+                #[cfg(feature = "jit")]
+                jit_backend: GcRefCell::default(),
             }),
         };
 
@@ -253,5 +291,32 @@ impl Realm {
     pub(crate) fn addr(&self) -> *const () {
         let ptr: *const _ = &raw const *self.inner;
         ptr.cast()
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_state(&self) -> &GcRefCell<RealmJitState> {
+        &self.inner.jit_backend
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn is_jit_retired(&self) -> bool {
+        matches!(*self.inner.jit_backend.borrow(), RealmJitState::Retired)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn clear_jit_backend(&self) {
+        let old = std::mem::replace(
+            &mut *self.inner.jit_backend.borrow_mut(),
+            RealmJitState::Uninitialized,
+        );
+        drop(old);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn reset_jit_retired(&self) {
+        let mut state = self.inner.jit_backend.borrow_mut();
+        if matches!(*state, RealmJitState::Retired) {
+            *state = RealmJitState::Uninitialized;
+        }
     }
 }

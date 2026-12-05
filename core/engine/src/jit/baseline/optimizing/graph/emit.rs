@@ -1,7 +1,8 @@
 //! Cranelift lowering. VM registers and operand slots are SSA variables.
 
-use std::{cell::Cell, mem::offset_of, rc::Rc};
+use std::{cell::Cell, mem::offset_of};
 
+use boa_gc::{Finalize, Gc, Trace};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
     Value,
@@ -33,14 +34,14 @@ use super::{
 const MAX_IR: usize = 24_576;
 const WORD: Type = types::I64;
 
-#[derive(Default)]
+#[derive(Default, Trace, Finalize)]
 pub(in super::super) struct Dependencies {
-    functions: Vec<Rc<Function>>,
-    caches: Vec<Rc<NativeOwnCache>>,
+    functions: Vec<Gc<Function>>,
+    caches: Vec<Gc<NativeOwnCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     global_slots: Vec<NativeNamedSlot>,
-    callees: Vec<Rc<Artifact>>,
+    callees: Vec<Gc<Artifact>>,
 }
 
 impl Dependencies {
@@ -50,20 +51,20 @@ impl Dependencies {
         })
     }
 
-    pub(in super::super) fn calls_directly(&self, callee: &Rc<Artifact>) -> bool {
+    pub(in super::super) fn calls_directly(&self, callee: &Gc<Artifact>) -> bool {
         self.callees
             .iter()
-            .any(|artifact| Rc::ptr_eq(artifact, callee))
+            .any(|artifact| Gc::ptr_eq(artifact, callee))
     }
 }
 
 pub(in super::super) fn compile(
     tier: &mut Tier,
-    function: &Rc<Function>,
+    function: &Gc<Function>,
     selected: &Selected,
     serial: usize,
     reclaims_roots: bool,
-) -> Option<Rc<Artifact>> {
+) -> Option<Gc<Artifact>> {
     let type_names = tier.type_names.as_ptr() as usize;
     let module = &mut *tier.module;
     let mut context = module.make_context();
@@ -173,7 +174,7 @@ pub(in super::super) fn compile(
     // SAFETY: this address has the ABI declared above. Tier owns the module
     // and retains all referenced metadata and entries until it is dropped.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(address) };
-    Some(Rc::new(Artifact {
+    Some(Gc::new(Artifact {
         entry,
         depth: selected.depth,
         stack: selected.stack,
@@ -322,7 +323,7 @@ impl Slot {
 }
 
 struct Frame<'a> {
-    function: &'a Rc<Function>,
+    function: &'a Gc<Function>,
     selected: &'a Selected,
     inputs: &'a [Pair],
     input_ptr: Option<Value>,
@@ -364,7 +365,7 @@ impl Frame<'_> {
                 .map(|slot| Some(slot.get(builder))),
         );
         Snapshot {
-            function: Rc::as_ptr(self.function),
+            function: std::ptr::from_ref::<Function>(&**self.function),
             inputs: self.input_ptr.map_or_else(
                 || SnapshotInputs::Ssa(self.inputs.to_vec()),
                 SnapshotInputs::Stack,
@@ -492,7 +493,7 @@ impl Emitter<'_, '_> {
             .collect()
     }
 
-    fn function(&mut self, function: &Rc<Function>, selected: &Selected, entry: FrameEntry<'_>) {
+    fn function(&mut self, function: &Gc<Function>, selected: &Selected, entry: FrameEntry<'_>) {
         let FrameEntry {
             input_ptr,
             inputs,
@@ -500,7 +501,7 @@ impl Emitter<'_, '_> {
             returns,
             callers,
         } = entry;
-        self.dependencies.functions.push(Rc::clone(function));
+        self.dependencies.functions.push(Gc::clone(function));
         let code = function.code();
         let undefined = self.immediate(JsValue::undefined().jit_bits());
         let registers = (0..code.register_count)
@@ -1141,8 +1142,8 @@ impl Emitter<'_, '_> {
                 );
             }
             Call::Native(function, artifact) => {
-                self.dependencies.functions.push(Rc::clone(function));
-                self.dependencies.callees.push(Rc::clone(artifact));
+                self.dependencies.functions.push(Gc::clone(function));
+                self.dependencies.callees.push(Gc::clone(artifact));
                 let address = self.word(artifact.enabled.as_ptr() as usize);
                 let enabled = self
                     .builder
@@ -1239,7 +1240,7 @@ impl Emitter<'_, '_> {
 
     fn load(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         receiver: Pair,
         method: Option<MethodDispatch<'_>>,
@@ -1326,7 +1327,7 @@ impl Emitter<'_, '_> {
         let slot = self.builder.block_params(slots)[0];
         self.retain_slot(slot, joined, miss);
         self.builder.switch_to_block(fallback);
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
         let owner = self.helper(
             self.signatures.read,
@@ -1344,7 +1345,7 @@ impl Emitter<'_, '_> {
 
     fn store(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         target: Pair,
         src: Pair,
@@ -1379,7 +1380,7 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(fallback);
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
         let wrote = self.helper(
             self.signatures.write,
@@ -1393,7 +1394,7 @@ impl Emitter<'_, '_> {
 
     fn load_global(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
@@ -1427,7 +1428,7 @@ impl Emitter<'_, '_> {
 
     fn load_length(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         index: usize,
         receiver: Pair,
         miss: Block,
@@ -1462,7 +1463,7 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
-    fn load_captured(&mut self, function: &Rc<Function>, binding: usize, miss: Block) -> Pair {
+    fn load_captured(&mut self, function: &Gc<Function>, binding: usize, miss: Block) -> Pair {
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
@@ -1485,7 +1486,7 @@ impl Emitter<'_, '_> {
             self.event(11);
             self.word(captured.slot)
         } else {
-            let function = self.word(Rc::as_ptr(function) as usize);
+            let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let binding = self.word(binding);
             let slot = self.helper(
                 self.signatures.captured,
@@ -1502,12 +1503,12 @@ impl Emitter<'_, '_> {
 
     fn load_global_slow(
         &mut self,
-        function: &Rc<Function>,
+        function: &Gc<Function>,
         binding: usize,
         cache: Option<usize>,
         miss: Block,
     ) -> Pair {
-        let function = self.word(Rc::as_ptr(function) as usize);
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let binding = self.word(binding);
         let cache = self.word(cache.unwrap_or(usize::MAX));
         let owner = self.helper(

@@ -7436,7 +7436,9 @@ pub(super) fn call_prepared_leaf(
     caller_code_id: u64,
     continuation_pc: u32,
 ) -> Option<u64> {
-    if context.vm.frame().pc != 0
+    let frame = context.vm.frame();
+    if frame.pc != 0
+        || frame.realm.addr() != context.active_jit_realm_addr
         || context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.active_jit_observes_interpreted_sites

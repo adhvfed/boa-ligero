@@ -1,11 +1,9 @@
 //! The generated named-access fast path reads a single guarded slot.
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::cell::Cell;
 
 use arrayvec::ArrayVec;
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
 
 use crate::{
     JsValue,
@@ -20,10 +18,13 @@ use super::{InlineCache, PIC_CAPACITY};
 /// A snapshot of an immediate-prototype data read. The two shape owners
 /// protect the numeric identities from reuse, and the immutable receiver
 /// shape owns the prototype itself.
+#[derive(Trace, Finalize)]
 pub(crate) struct NativeInheritedSlot {
     receiver: SharedShape,
     pub(crate) field: NativeNamedSlot,
+    #[unsafe_ignore_trace]
     pub(crate) prototype: usize,
+    #[unsafe_ignore_trace]
     pub(crate) value_bits: u64,
 }
 
@@ -35,8 +36,10 @@ impl NativeInheritedSlot {
 
 /// A snapshot of an own data read at one receiver layout. The shape owner
 /// protects the numeric identity from reuse.
+#[derive(Trace, Finalize)]
 pub(crate) struct NativeOwnSnapshot {
     owner: SharedShape,
+    #[unsafe_ignore_trace]
     pub(crate) index: u32,
 }
 
@@ -48,9 +51,12 @@ impl NativeOwnSnapshot {
 
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
 /// revision because they can be edited in place.
+#[derive(Trace, Finalize)]
 pub(crate) struct NativeNamedSlot {
     pub(crate) shape: Shape,
+    #[unsafe_ignore_trace]
     pub(crate) index: u32,
+    #[unsafe_ignore_trace]
     pub(crate) version: u64,
 }
 
@@ -73,12 +79,14 @@ pub(crate) struct NativeOwnSlot {
     pub(crate) writable: u8,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Trace, Finalize)]
 pub(crate) struct NativeOwnCache {
+    #[unsafe_ignore_trace]
     slot: Cell<NativeOwnSlot>,
     // Keep the shared shape alive while its address can match the guard.
-    owner: RefCell<Option<SharedShape>>,
+    owner: GcRefCell<Option<SharedShape>>,
     #[cfg(test)]
+    #[unsafe_ignore_trace]
     hits: Cell<u64>,
 }
 
@@ -172,11 +180,12 @@ impl InlineCache {
             .collect()
     }
 
-    pub(crate) fn native_own_slot(&self) -> Rc<NativeOwnCache> {
-        if let Some(cache) = self.native_own.borrow().upgrade() {
+    pub(crate) fn native_own_slot(&self) -> Gc<NativeOwnCache> {
+        let existing = self.native_own.borrow().as_ref().and_then(WeakGc::upgrade);
+        if let Some(cache) = existing {
             return cache;
         }
-        let cache = Rc::<NativeOwnCache>::default();
+        let cache = Gc::new(NativeOwnCache::default());
         for entry in self.entries.borrow().iter().rev() {
             if let Some(shape) = entry.shape.upgrade()
                 && cache.observe(&shape, entry.slot)
@@ -186,7 +195,8 @@ impl InlineCache {
         }
         // Native artifacts own the snapshot and its root. The code block
         // holds a weak reference so prototype or function cycles can collect.
-        *self.native_own.borrow_mut() = Rc::downgrade(&cache);
+        let weak = WeakGc::new(&cache);
+        *self.native_own.borrow_mut() = Some(weak);
         cache
     }
 
@@ -194,7 +204,8 @@ impl InlineCache {
     pub(crate) fn native_own_hits(&self) -> u64 {
         self.native_own
             .borrow()
-            .upgrade()
+            .as_ref()
+            .and_then(WeakGc::upgrade)
             .map_or(0, |cache| cache.hits.get())
     }
 }

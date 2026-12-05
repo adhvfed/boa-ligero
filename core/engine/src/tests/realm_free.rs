@@ -283,9 +283,6 @@ fn boa_frees_a_realm_that_ran_hot_code_in_the_interpreter() {
 
 #[cfg(feature = "jit")]
 #[test]
-#[ignore = "compiled code frees no Realm before its backend: the backend owns each cache's \
-            shape in an untraced `Rc` (`property_caches` in jit/mod.rs) and the optimizing tier \
-            owns its functions and dependencies (`Tier::functions`)"]
 fn boa_frees_a_realm_that_ran_hot_code_in_the_baseline_jit() {
     REALMS.set((0, 0));
     let mut context = Context::builder().jit(true).build().expect("JIT context");
@@ -293,6 +290,8 @@ fn boa_frees_a_realm_that_ran_hot_code_in_the_baseline_jit() {
         function_entries: 1,
         loop_backedges: 1,
     });
+    let slabs_before = crate::jit::live_executable_slabs();
+    let (_, modules_before) = crate::jit::released_code_totals();
     for _ in 0..3 {
         let realm = counted_realm(&mut context);
         run_in(&mut context, &realm, HOT_SCRIPT).expect("run the script");
@@ -301,4 +300,297 @@ fn boa_frees_a_realm_that_ran_hot_code_in_the_baseline_jit() {
     assert!(stats.compilations > 0, "the script compiled no code");
     boa_gc::force_collect();
     assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+    let (_, modules_after) = crate::jit::released_code_totals();
+    assert!(
+        modules_after >= modules_before + 3,
+        "expected at least 3 released modules: before={modules_before}, after={modules_after}"
+    );
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn boa_frees_a_realm_that_ran_hot_code_in_the_optimizing_jit() {
+    const OPT_SCRIPT: &str = r#"
+        class Vec2 {
+            constructor(x, y) { this.x = x; this.y = y; }
+            scale() { return this.x * 2 + this.y; }
+        }
+        function hotLoop(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; ++i) {
+                arr[i] = i + 0.5;
+                acc += arr[i];
+            }
+            return acc;
+        }
+        function kernel(n) {
+            let acc = 0;
+            for (let i = 0; i < n; ++i) {
+                acc += Math.abs(i - 50) + Math.imul(i, 3);
+            }
+            return acc;
+        }
+        function combine(v, n) {
+            return v.scale() + kernel(n);
+        }
+        const buf = [];
+        for (let i = 0; i < 64; ++i) buf[i] = i + 0.5;
+        let loopSum = 0;
+        for (let c = 0; c < 4; ++c) {
+            loopSum += hotLoop(buf, 64);
+        }
+        const v = new Vec2(7, 11);
+        let sum = loopSum;
+        for (let i = 0; i < 64; ++i) {
+            sum += combine(v, 200);
+        }
+        sum;
+    "#;
+
+    REALMS.set((0, 0));
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(crate::jit::JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let slabs_before = crate::jit::live_executable_slabs();
+    let (_, modules_before) = crate::jit::released_code_totals();
+    for _ in 0..3 {
+        let realm = counted_realm(&mut context);
+        let previous = context.enter_realm(realm.clone());
+        crate::jit::configure_for_tests(&mut context, true);
+        crate::jit::set_optimizing_loop_threshold_for_tests(&mut context, 4);
+        context.enter_realm(previous);
+        let result = run_in(&mut context, &realm, OPT_SCRIPT).expect("run optimizing script");
+        assert!(result.as_number().is_some_and(|n| n > 0.0));
+    }
+    let stats = context.jit_stats().expect("JIT counters");
+    assert!(
+        stats.optimizing.compiled > 0,
+        "expected optimizing compilations: {stats:?}"
+    );
+    assert!(
+        stats.optimizing.entries > 0,
+        "expected optimizing entries: {stats:?}"
+    );
+    assert!(
+        stats.optimizing.loop_compiled > 0 && stats.optimizing.loop_entries > 0,
+        "expected optimizing loop kernel activity: {stats:?}"
+    );
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+    let (_, modules_after) = crate::jit::released_code_totals();
+    assert!(
+        modules_after >= modules_before + 3,
+        "expected at least 3 released modules: before={modules_before}, after={modules_after}"
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn boa_frees_cross_realm_jit_callers_and_callees_independently() {
+    const CALLEE_SOURCE: &str = r#"
+        function computeB(x) {
+            let acc = x;
+            for (let i = 0; i < 40; ++i) {
+                acc += Math.abs(i - 10);
+            }
+            return acc;
+        }
+        computeB;
+    "#;
+    const CALLER_SOURCE: &str = r#"
+        function localA(n) {
+            let s = 0;
+            for (let i = 0; i < n; ++i) {
+                s += i;
+            }
+            return s;
+        }
+        function driveA(n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) {
+                total += callB(i);
+            }
+            return total;
+        }
+        driveA(120);
+    "#;
+
+    REALMS.set((0, 0));
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(crate::jit::JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let slabs_before = crate::jit::live_executable_slabs();
+
+    // Order 1: Drop caller Realm A while callee Realm B remains live and runnable.
+    {
+        let realm_b = counted_realm(&mut context);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        {
+            let previous = context.enter_realm(realm_b.clone());
+            crate::jit::configure_for_tests(&mut context, true);
+            context.enter_realm(previous);
+        }
+        let fn_b = run_in(&mut context, &realm_b, CALLEE_SOURCE).expect("define computeB");
+
+        let expected = {
+            let realm_a = counted_realm(&mut context);
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            {
+                let previous = context.enter_realm(realm_a.clone());
+                crate::jit::configure_for_tests(&mut context, true);
+                context.enter_realm(previous);
+            }
+            realm_a
+                .global_object()
+                .set(crate::js_string!("callB"), fn_b, true, &mut context)
+                .expect("expose callB");
+            run_in(&mut context, &realm_a, CALLER_SOURCE).expect("run cross-realm call")
+        };
+        assert_eq!(expected.as_i32(), Some(65_940));
+
+        boa_gc::force_collect();
+        assert_eq!(
+            live_realms(),
+            1,
+            "caller Realm A must be freed while B lives"
+        );
+
+        let still_works =
+            run_in(&mut context, &realm_b, "computeB(5)").expect("run B after A freed");
+        assert_eq!(still_works.as_i32(), Some(495));
+    }
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+
+    // Order 2: Drop callee Realm B while caller Realm A remains live and runnable.
+    {
+        let realm_a = counted_realm(&mut context);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        {
+            let previous = context.enter_realm(realm_a.clone());
+            crate::jit::configure_for_tests(&mut context, true);
+            context.enter_realm(previous);
+        }
+        {
+            let realm_b = counted_realm(&mut context);
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            {
+                let previous = context.enter_realm(realm_b.clone());
+                crate::jit::configure_for_tests(&mut context, true);
+                context.enter_realm(previous);
+            }
+            let fn_b = run_in(&mut context, &realm_b, CALLEE_SOURCE).expect("define computeB");
+            realm_a
+                .global_object()
+                .set(crate::js_string!("callB"), fn_b, true, &mut context)
+                .expect("expose callB");
+            let result =
+                run_in(&mut context, &realm_a, CALLER_SOURCE).expect("run cross-realm call");
+            assert_eq!(result.as_i32(), Some(65_940));
+            run_in(&mut context, &realm_a, "delete globalThis.callB;").expect("detach B from A");
+        }
+        boa_gc::force_collect();
+        assert_eq!(
+            live_realms(),
+            1,
+            "callee Realm B must be freed while caller Realm A lives"
+        );
+
+        let still_works =
+            run_in(&mut context, &realm_a, "localA(100)").expect("run A after B freed");
+        assert_eq!(still_works.as_i32(), Some(4_950));
+    }
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+
+    // Order 3: Mutually referencing cross-realm JIT callers collect together.
+    {
+        let realm_a = counted_realm(&mut context);
+        let realm_b = counted_realm(&mut context);
+        let fn_a = run_in(
+            &mut context,
+            &realm_a,
+            "function ping(n) { return n <= 0 ? 1 : 1 + pong(n - 1); } ping;",
+        )
+        .expect("define ping");
+        let fn_b = run_in(
+            &mut context,
+            &realm_b,
+            "function pong(n) { return n <= 0 ? 1 : 1 + ping(n - 1); } pong;",
+        )
+        .expect("define pong");
+        realm_a
+            .global_object()
+            .set(crate::js_string!("pong"), fn_b, true, &mut context)
+            .expect("bind pong");
+        realm_b
+            .global_object()
+            .set(crate::js_string!("ping"), fn_a, true, &mut context)
+            .expect("bind ping");
+        let result = run_in(
+            &mut context,
+            &realm_a,
+            "let s = 0; for (let i = 0; i < 40; ++i) s += ping(6); s;",
+        )
+        .expect("mutual cross-realm calls");
+        assert_eq!(result.as_i32(), Some(280));
+    }
+    boa_gc::force_collect();
+    assert_eq!(live_realms(), 0);
+    assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn boa_reclaims_realms_and_executable_slabs_across_fifty_hot_jit_realms() {
+    REALMS.set((0, 0));
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(crate::jit::JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let slabs_before = crate::jit::live_executable_slabs();
+    let (_, modules_before) = crate::jit::released_code_totals();
+    let mut peak_slabs = slabs_before;
+
+    for _ in 0..50 {
+        let realm = counted_realm(&mut context);
+        run_in(&mut context, &realm, HOT_SCRIPT).expect("run hot script");
+        peak_slabs = peak_slabs.max(crate::jit::live_executable_slabs());
+        drop(realm);
+        boa_gc::force_collect();
+        assert_eq!(live_realms(), 0);
+        assert_eq!(crate::jit::live_executable_slabs(), slabs_before);
+    }
+
+    assert!(
+        peak_slabs > slabs_before,
+        "expected hot JIT realms to allocate executable slabs"
+    );
+    assert!(
+        peak_slabs - slabs_before <= 16,
+        "executable slab peak should stay bounded to a single realm: peak={peak_slabs}, before={slabs_before}"
+    );
+    let (_, modules_after) = crate::jit::released_code_totals();
+    assert!(
+        modules_after >= modules_before + 50,
+        "expected at least 50 released modules: before={modules_before}, after={modules_after}"
+    );
+    let stats = context.jit_stats().expect("JIT counters");
+    assert!(
+        stats.compilations >= 50,
+        "expected cumulative compilations across 50 realms: {stats:?}"
+    );
 }

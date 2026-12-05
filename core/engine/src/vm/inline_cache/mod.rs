@@ -330,8 +330,7 @@ pub(crate) struct InlineCache {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
-    #[unsafe_ignore_trace]
-    native_own: std::cell::RefCell<std::rc::Weak<NativeOwnCache>>,
+    native_own: GcRefCell<Option<boa_gc::WeakGc<NativeOwnCache>>>,
 
     /// The entries of a site that has seen more layouts than `entries` holds. A layout that
     /// lands on a used place replaces its entry. Only the interpreter's reads and writes look
@@ -379,7 +378,7 @@ impl InlineCache {
                 target_pointer_width = "64",
                 not(feature = "jsvalue-enum")
             ))]
-            native_own: std::cell::RefCell::default(),
+            native_own: GcRefCell::new(None),
             megamorphic_entries: GcRefCell::new(None),
             megamorphic: Cell::new(false),
             megamorphic_next: Cell::new(0),
@@ -447,11 +446,18 @@ impl InlineCache {
             target_pointer_width = "64",
             not(feature = "jsvalue-enum")
         ))]
-        if let Some(native) = self.native_own.borrow().upgrade() {
-            if self.megamorphic.get() {
-                native.clear();
-            } else {
-                native.observe(shape, slot);
+        {
+            let native = self
+                .native_own
+                .borrow()
+                .as_ref()
+                .and_then(boa_gc::WeakGc::upgrade);
+            if let Some(native) = native {
+                if self.megamorphic.get() {
+                    native.clear();
+                } else {
+                    native.observe(shape, slot);
+                }
             }
         }
     }

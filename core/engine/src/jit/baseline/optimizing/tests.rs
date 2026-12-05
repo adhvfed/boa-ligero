@@ -15,7 +15,9 @@ fn differential_with_setup(
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = Tier::new(8, true).expect("host optimizer");
     tier.collect = true;
-    optimized.jit_backend.as_mut().expect("baseline").optimizing = Some(tier);
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
     optimized.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
@@ -58,7 +60,9 @@ fn boxed_call_probes_resume_after_the_site_changes_target() {
 
     let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
     let mut optimized = Context::builder().jit(true).build().expect("JIT context");
-    optimized.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(8, true))
+        .expect("baseline");
     optimized.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
@@ -68,13 +72,16 @@ fn boxed_call_probes_resume_after_the_site_changes_target() {
             .eval(Source::from_bytes(WARM))
             .expect("warm the caller");
     }
-    let backend = optimized.jit_backend.as_ref().expect("baseline");
     assert!(
-        backend
-            .boxed_call_sites
-            .iter()
-            .flat_map(|sites| sites.iter())
-            .any(|site| site.probe.get() > 8)
+        optimized
+            .with_jit_backend(|backend| {
+                backend
+                    .boxed_call_sites
+                    .iter()
+                    .flat_map(|sites| sites.iter())
+                    .any(|site| site.probe.get() > 8)
+            })
+            .expect("baseline")
     );
     let previous_entries = optimized.jit_stats().expect("stats").optimizing.entries;
     let expected = interpreter
@@ -116,8 +123,12 @@ fn both_tiers_use_canonical_arguments_and_returns_after_marked_final_uses() {
 
     for (jit, optimizing) in [(false, false), (true, false), (true, true)] {
         let mut context = Context::builder().jit(jit).build().expect("context");
-        if let Some(backend) = &mut context.jit_backend {
-            backend.optimizing = optimizing.then(|| Tier::new(8, true).expect("optimizer"));
+        if context
+            .with_jit_backend_mut(|backend| {
+                backend.optimizing = optimizing.then(|| Tier::new(8, true).expect("optimizer"));
+            })
+            .is_some()
+        {
             context.set_jit_thresholds(JitThresholds {
                 function_entries: 1,
                 loop_backedges: 1,
@@ -907,20 +918,22 @@ fn optimized_direct_callee_adapts_to_three_execution_phases() {
 
 /// Entries of the optimizing tier do not keep a Realm alive once nothing references it.
 #[test]
-#[ignore = "compiled code frees no Realm before its backend: see \
-            `boa_frees_a_realm_that_ran_hot_code_in_the_baseline_jit`"]
 fn optimized_code_does_not_keep_a_realm_alive() {
     use crate::tests::realm_free::{HOT_SCRIPT, REALMS, counted_realm, live_realms, run_in};
 
     REALMS.set((0, 0));
     let mut context = Context::builder().jit(true).build().expect("JIT context");
-    context.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
     context.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
     });
     for _ in 0..3 {
         let realm = counted_realm(&mut context);
+        let previous = context.enter_realm(realm.clone());
+        context
+            .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(8, true))
+            .expect("baseline");
+        context.enter_realm(previous);
         run_in(&mut context, &realm, HOT_SCRIPT).expect("run the script");
     }
     let stats = context.jit_stats().expect("JIT counters").optimizing;
@@ -1040,7 +1053,9 @@ mod captured_bindings {
             function_entries: 1,
             loop_backedges: 1,
         });
-        context.jit_backend.as_mut().expect("baseline").optimizing = Tier::new(8, true);
+        context
+            .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(8, true))
+            .expect("baseline");
         context
             .eval(Source::from_bytes(
                 r#"
@@ -1341,8 +1356,11 @@ mod eval_scopes {
                 loop_backedges: 1,
             });
             if optimizing {
-                let backend = context.jit_backend.as_mut().expect("baseline");
-                backend.optimizing = Tier::new(2, false);
+                context
+                    .with_jit_backend_mut(|backend| {
+                        backend.optimizing = Tier::new(2, false);
+                    })
+                    .expect("baseline");
             }
             assert_eq!(run(&mut context, &program), expected, "{name}");
         }

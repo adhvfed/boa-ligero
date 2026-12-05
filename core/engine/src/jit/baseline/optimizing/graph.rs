@@ -1,8 +1,9 @@
 //! Bytecode subset, control flow and guarded call targets for optimized code.
 
-use std::{ptr, rc::Rc};
+use std::ptr;
 
 use boa_ast::scope::BindingLocatorScope;
+use boa_gc::Gc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -487,12 +488,12 @@ impl Plan {
 }
 
 enum Call {
-    Inline(Rc<Function>, Box<Selected>),
-    Native(Rc<Function>, Rc<Artifact>),
+    Inline(Gc<Function>, Box<Selected>),
+    Native(Gc<Function>, Gc<Artifact>),
 }
 
 impl Call {
-    fn function(&self) -> &Rc<Function> {
+    fn function(&self) -> &Gc<Function> {
         match self {
             Self::Inline(function, _) | Self::Native(function, _) => function,
         }
@@ -579,7 +580,7 @@ impl Selected {
 /// Select out-of-line dependencies to compile before a hot caller. A
 /// polymorphic site needs its alternatives available together. Inside those
 /// dependencies, both single- and multiple-target calls can need native code.
-pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Vec<Rc<Function>> {
+pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Vec<Gc<Function>> {
     let mut dependencies = Vec::new();
     for op in &function.plan.operations {
         let Step::Call(argc) = op.step else { continue };
@@ -601,16 +602,16 @@ pub(super) fn dependencies(tier: &Tier, function: &Function, nested: bool) -> Ve
                 && callee.same_origin(&function.realm, function.runnable.as_ref())
                 && !dependencies
                     .iter()
-                    .any(|existing| Rc::ptr_eq(existing, callee))
+                    .any(|existing| Gc::ptr_eq(existing, callee))
             {
-                dependencies.push(Rc::clone(callee));
+                dependencies.push(Gc::clone(callee));
             }
         }
     }
     dependencies
 }
 
-pub(super) fn select(tier: &Tier, function: &Rc<Function>) -> Option<Selected> {
+pub(super) fn select(tier: &Tier, function: &Gc<Function>) -> Option<Selected> {
     let mut ancestors = vec![function.key];
     let mut budget = MAX_EXPANDED_BYTECODES.max(function.plan.operations.len());
     choose(tier, function, &mut ancestors, &mut budget)
@@ -674,7 +675,7 @@ fn choose(
             let (call, depth, stack) = if let Some(inline) = inline {
                 let (depth, stack) = (inline.depth, inline.stack);
                 (
-                    Call::Inline(Rc::clone(callee), Box::new(inline)),
+                    Call::Inline(Gc::clone(callee), Box::new(inline)),
                     depth,
                     stack,
                 )
@@ -682,7 +683,7 @@ fn choose(
                 && artifact.enabled.get() != 0
             {
                 (
-                    Call::Native(Rc::clone(callee), Rc::clone(artifact)),
+                    Call::Native(Gc::clone(callee), Gc::clone(artifact)),
                     artifact.depth,
                     artifact.stack,
                 )
