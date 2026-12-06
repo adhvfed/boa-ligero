@@ -17,9 +17,9 @@ mod code_point;
 mod common;
 mod display;
 mod iter;
+mod storage;
 mod str;
 mod r#type;
-mod vtable;
 
 #[cfg(test)]
 mod tests;
@@ -27,9 +27,9 @@ mod tests;
 use self::iter::Windows;
 use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
 use crate::iter::CodePointsIter;
+pub use crate::storage::StaticString;
+use crate::storage::{HeapHeader, SequenceString, SliceString, StringHeader};
 use crate::r#type::{Latin1, Utf16};
-pub use crate::vtable::StaticString;
-use crate::vtable::{SequenceString, SliceString};
 #[doc(inline)]
 pub use crate::{
     builder::{CommonJsStringBuilder, Latin1JsStringBuilder, Utf16JsStringBuilder},
@@ -39,15 +39,19 @@ pub use crate::{
     str::{JsStr, JsStrVariant},
 };
 use std::marker::PhantomData;
-use std::{borrow::Cow, mem::ManuallyDrop};
+use std::process::abort;
+use std::{
+    borrow::Cow,
+    mem::{ManuallyDrop, MaybeUninit},
+};
 use std::{
     convert::Infallible,
     hash::{Hash, Hasher},
     ptr::{self, NonNull},
     str::FromStr,
 };
-use vtable::JsStringVTable;
 
+#[cold]
 fn alloc_overflow() -> ! {
     panic!("detected overflow during string allocation")
 }
@@ -129,20 +133,14 @@ pub(crate) enum JsStringKind {
 ///
 /// # Internal representation
 ///
-/// The `ptr` field always points to a structure whose first field is a `JsStringVTable`.
-/// This enables uniform vtable dispatch for all string operations without branching.
-///
-/// Because we ensure this invariant at every construction, we can directly point to this
-/// type to allow for better optimization (and simpler code).
+/// The pointer addresses an eight-byte-aligned header whose tag identifies the
+/// storage layout. The two sequence kinds and slices share a refcount prefix.
 #[allow(clippy::module_name_repetitions)]
 pub struct JsString {
-    /// Pointer to the string data. Always points to a struct whose first field is
-    /// `JsStringVTable`.
-    ptr: NonNull<JsStringVTable>,
+    ptr: NonNull<StringHeader>,
 }
 
-// `JsString` should always be thin-pointer sized.
-static_assertions::assert_eq_size!(JsString, *const ());
+static_assertions::assert_eq_size!(JsString, NonNull<RawJsString>);
 
 impl<'a> From<&'a JsString> for JsStr<'a> {
     #[inline]
@@ -256,7 +254,7 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn code_points(&self) -> CodePointsIter<'_> {
-        (self.vtable().code_points)(self.ptr)
+        CodePointsIter::new(self.as_str())
     }
 
     /// Get the variant of this string.
@@ -319,7 +317,7 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.vtable().len
+        self.header().len()
     }
 
     /// Return true if the [`JsString`] is empty.
@@ -515,18 +513,6 @@ impl JsString {
         Self { ptr: ptr.cast() }
     }
 
-    /// Constructs a `JsString` from a reference to a `VTable`.
-    ///
-    /// # Safety
-    ///
-    /// This function is unsafe because improper use may lead to memory unsafety,
-    /// even if the returned `JsString` is never accessed.
-    #[inline]
-    #[must_use]
-    pub(crate) const unsafe fn from_ptr(ptr: NonNull<JsStringVTable>) -> Self {
-        Self { ptr }
-    }
-
     /// Checks if both strings point to the same data.
     ///
     /// Strings that point to the same data are equal. Equal strings can point
@@ -547,16 +533,21 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn is_static(&self) -> bool {
-        // Check the vtable kind tag
-        self.vtable().kind == JsStringKind::Static
+        self.header().is_static()
     }
 
-    /// Get the vtable for this string.
     #[inline]
-    #[must_use]
-    const fn vtable(&self) -> &JsStringVTable {
-        // SAFETY: All JsString variants have vtable as the first field (embedded directly).
-        unsafe { self.ptr.as_ref() }
+    fn header(&self) -> StringHeader {
+        // SAFETY: Every live JsString points to a StringHeader at offset zero.
+        unsafe { *self.ptr.as_ref() }
+    }
+
+    /// # Safety
+    /// This string must be a sequence or slice, both of which start with `HeapHeader`.
+    #[inline]
+    unsafe fn refcount_cell(&self) -> &std::cell::Cell<usize> {
+        // SAFETY: The caller has checked that the string uses the heap prefix.
+        unsafe { &self.ptr.cast::<HeapHeader>().as_ref().refcount }
     }
 
     /// Create a [`JsString`] from a [`StaticString`] instance. This is assumed that the
@@ -609,7 +600,7 @@ impl JsString {
     #[inline]
     #[must_use]
     pub(crate) fn kind(&self) -> JsStringKind {
-        self.vtable().kind
+        self.header().kind()
     }
 
     /// Get the inner pointer as a reference of type T.
@@ -629,7 +620,25 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> JsStr<'_> {
-        (self.vtable().as_str)(self.ptr)
+        let header = self.header();
+        match header.kind() {
+            JsStringKind::Static => {
+                // SAFETY: The tag identifies a StaticString.
+                unsafe { self.as_inner::<StaticString>().str }
+            }
+            JsStringKind::Slice => {
+                // SAFETY: The tag identifies a SliceString.
+                unsafe { self.as_inner::<SliceString>().as_str() }
+            }
+            JsStringKind::Latin1Sequence | JsStringKind::Utf16Sequence => {
+                // SAFETY: Both sequences store their aligned code units directly
+                // after the heap header. They remain live for this borrow.
+                unsafe {
+                    let data = self.ptr.cast::<HeapHeader>().as_ptr().add(1).cast();
+                    header.view(data)
+                }
+            }
+        }
     }
 
     /// Creates a new [`JsString`] from the concatenation of `x` and `y`.
@@ -668,113 +677,114 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn concat_array(strings: &[JsStr<'_>]) -> Self {
-        let mut latin1_encoding = true;
-        let mut full_count = 0usize;
+        match strings {
+            [] => return StaticJsStrings::EMPTY_STRING,
+            [string] => return Self::from_js_str(*string),
+            _ => {}
+        }
+
+        let mut latin1 = true;
+        let mut len = 0usize;
         for string in strings {
-            let Some(sum) = full_count.checked_add(string.len()) else {
-                alloc_overflow()
+            let Some(sum) = len.checked_add(string.len()) else {
+                alloc_overflow();
             };
-            if !string.is_latin1() {
-                latin1_encoding = false;
-            }
-            full_count = sum;
+            len = sum;
+            latin1 &= string.is_latin1();
         }
 
-        let (ptr, data_offset) = if latin1_encoding {
-            let p = SequenceString::<Latin1>::allocate(full_count);
-            (p.cast::<u8>(), size_of::<SequenceString<Latin1>>())
-        } else {
-            let p = SequenceString::<Utf16>::allocate(full_count);
-            (p.cast::<u8>(), size_of::<SequenceString<Utf16>>())
-        };
+        if len == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        if len <= common::MAX_STATIC_LENGTH {
+            // SAFETY: The buffer can hold the total length, and latin1
+            // reflects the encodings of all inputs.
+            return unsafe { Self::concat_short(strings, len, latin1) };
+        }
 
-        let string = {
-            // SAFETY: `allocate_*_seq` guarantees that `ptr` is a valid pointer to a sequence string.
-            let mut data = unsafe {
-                let seq_ptr = ptr.as_ptr();
-                seq_ptr.add(data_offset)
-            };
-            for &string in strings {
-                // SAFETY:
-                // The sum of all `count` for each `string` equals `full_count`, and since we're
-                // iteratively writing each of them to `data`, `copy_non_overlapping` always stays
-                // in-bounds for `count` reads of each string and `full_count` writes to `data`.
-                //
-                // Each `string` must be properly aligned to be a valid slice, and `data` must be
-                // properly aligned by `allocate_seq`.
-                //
-                // `allocate_seq` must return a valid pointer to newly allocated memory, meaning
-                // `ptr` and all `string`s should never overlap.
-                unsafe {
-                    // NOTE: The alignment is checked when we allocate the array.
-                    #[allow(clippy::cast_ptr_alignment)]
-                    match (latin1_encoding, string.variant()) {
-                        (true, JsStrVariant::Latin1(s)) => {
-                            let count = s.len();
-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u8>(), count);
-                            data = data.cast::<u8>().add(count).cast::<u8>();
-                        }
-                        (false, JsStrVariant::Latin1(s)) => {
-                            let count = s.len();
-                            for (i, byte) in s.iter().enumerate() {
-                                *data.cast::<u16>().add(i) = u16::from(*byte);
-                            }
-                            data = data.cast::<u16>().add(count).cast::<u8>();
-                        }
-                        (false, JsStrVariant::Utf16(s)) => {
-                            let count = s.len();
-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u16>(), count);
-                            data = data.cast::<u16>().add(count).cast::<u8>();
-                        }
-                        (true, JsStrVariant::Utf16(_)) => {
-                            unreachable!("Already checked that it's latin1 encoding")
-                        }
-                    }
-                }
-            }
-
-            Self { ptr: ptr.cast() }
-        };
-
-        StaticJsStrings::get_string(&string.as_str()).unwrap_or(string)
-    }
-
-    /// Creates a new [`JsString`] from `data`, without checking if the string is in the interner.
-    fn from_slice_skip_interning(string: JsStr<'_>) -> Self {
-        let count = string.len();
-
-        // SAFETY:
-        // - We read `count = data.len()` elements from `data`, which is within the bounds of the slice.
-        // - `allocate_*_seq` must allocate at least `count` elements, which allows us to safely
-        //   write at least `count` elements.
-        // - `allocate_*_seq` should already take care of the alignment of `ptr`, and `data` must be
-        //   aligned to be a valid slice.
-        // - `allocate_*_seq` must return a valid pointer to newly allocated memory, meaning `ptr`
-        //   and `data` should never overlap.
+        // SAFETY: Each allocation has the total length and the corresponding
+        // code unit width. None of the inputs can overlap the new allocation.
         unsafe {
-            // NOTE: The alignment is checked when we allocate the array.
+            if latin1 {
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                Self::copy_concat(strings, SequenceString::data(ptr), true);
+                Self { ptr: ptr.cast() }
+            } else {
+                let ptr = SequenceString::<Utf16>::allocate(len);
+                Self::copy_concat(strings, SequenceString::data(ptr).cast(), false);
+                Self { ptr: ptr.cast() }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The total length must be `len <= MAX_STATIC_LENGTH`. If `latin1` is
+    /// true, every input must use Latin1.
+    #[inline(never)]
+    unsafe fn concat_short(strings: &[JsStr<'_>], len: usize, latin1: bool) -> Self {
+        let mut buffer = MaybeUninit::<[u16; common::MAX_STATIC_LENGTH]>::uninit();
+        let data = buffer.as_mut_ptr();
+        // SAFETY: The caller supplies the total length, bounded by the capacity
+        // of this aligned buffer. The copy initializes all units in the view.
+        let view = unsafe {
+            Self::copy_concat(strings, data.cast(), latin1);
+            if latin1 {
+                JsStr::latin1(std::slice::from_raw_parts(data.cast(), len))
+            } else {
+                JsStr::utf16(std::slice::from_raw_parts(data.cast(), len))
+            }
+        };
+        Self::from_js_str(view)
+    }
+
+    /// # Safety
+    /// The destination must be aligned, disjoint from all inputs, and large
+    /// enough to hold all the code units in the chosen encoding. If `latin1`
+    /// is true, every input must use Latin1.
+    #[inline]
+    unsafe fn copy_concat(strings: &[JsStr<'_>], mut data: *mut u8, latin1: bool) {
+        for &string in strings {
+            // SAFETY: The caller reserves space for every input. Each iteration
+            // initializes its disjoint range and advances by its code unit count.
             #[allow(clippy::cast_ptr_alignment)]
-            match string.variant() {
-                JsStrVariant::Latin1(s) => {
-                    let ptr = SequenceString::<Latin1>::allocate(count);
-                    let data = (&raw mut (*ptr.as_ptr()).data)
-                        .cast::<<Latin1 as r#type::StringType>::Byte>();
-                    ptr::copy_nonoverlapping(s.as_ptr(), data, count);
-                    Self { ptr: ptr.cast() }
-                }
-                JsStrVariant::Utf16(s) => {
-                    let ptr = SequenceString::<Utf16>::allocate(count);
-                    let data = (&raw mut (*ptr.as_ptr()).data)
-                        .cast::<<Utf16 as r#type::StringType>::Byte>();
-                    ptr::copy_nonoverlapping(s.as_ptr(), data, count);
-                    Self { ptr: ptr.cast() }
+            unsafe {
+                match (latin1, string.variant()) {
+                    (true, JsStrVariant::Latin1(bytes)) => {
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                        data = data.add(bytes.len());
+                    }
+                    (false, JsStrVariant::Latin1(bytes)) => {
+                        let dest = data.cast::<u16>();
+                        for (i, &byte) in bytes.iter().enumerate() {
+                            dest.add(i).write(u16::from(byte));
+                        }
+                        data = dest.add(bytes.len()).cast();
+                    }
+                    (false, JsStrVariant::Utf16(units)) => {
+                        let dest = data.cast::<u16>();
+                        ptr::copy_nonoverlapping(units.as_ptr(), dest, units.len());
+                        data = dest.add(units.len()).cast();
+                    }
+                    (true, JsStrVariant::Utf16(_)) => unreachable!("checked the encoding"),
                 }
             }
         }
     }
 
-    /// Creates a new [`JsString`] from `data`.
+    /// Creates a new `JsString` from the view without checking the static interner.
+    fn from_slice_skip_interning(string: JsStr<'_>) -> Self {
+        let ptr = match string.variant() {
+            JsStrVariant::Latin1(bytes) => SequenceString::<Latin1>::from_slice(bytes).cast(),
+            JsStrVariant::Utf16(units) => SequenceString::<Utf16>::from_slice(units).cast(),
+        };
+        Self { ptr }
+    }
+
+    #[inline]
     fn from_js_str(string: JsStr<'_>) -> Self {
+        if string.is_empty() {
+            return StaticJsStrings::EMPTY_STRING;
+        }
         if let Some(s) = StaticJsStrings::get_string(&string) {
             return s;
         }
@@ -785,14 +795,49 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn refcount(&self) -> Option<usize> {
-        (self.vtable().refcount)(self.ptr)
+        if self.is_static() {
+            None
+        } else {
+            // SAFETY: The string uses the heap prefix.
+            Some(unsafe { self.refcount_cell().get() })
+        }
+    }
+
+    /// # Safety
+    /// This handle must own the final reference to a heap string.
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_slow(&mut self) {
+        let header = self.header();
+        // SAFETY: The tag determines the allocation layout and the caller
+        // owns the final reference. Only slices have an owned field to drop.
+        unsafe {
+            match header.kind() {
+                JsStringKind::Latin1Sequence => {
+                    SequenceString::<Latin1>::deallocate(self.ptr.cast(), header.len());
+                }
+                JsStringKind::Utf16Sequence => {
+                    SequenceString::<Utf16>::deallocate(self.ptr.cast(), header.len());
+                }
+                JsStringKind::Slice => drop(Box::from_raw(self.ptr.cast::<SliceString>().as_ptr())),
+                JsStringKind::Static => unreachable!("a static string has no final reference"),
+            }
+        }
     }
 }
 
 impl Clone for JsString {
     #[inline]
     fn clone(&self) -> Self {
-        (self.vtable().clone)(self.ptr)
+        if !self.is_static() {
+            // SAFETY: The string uses the heap prefix.
+            let refcount = unsafe { self.refcount_cell() };
+            let Some(count) = refcount.get().checked_add(1) else {
+                abort();
+            };
+            refcount.set(count);
+        }
+        Self { ptr: self.ptr }
     }
 }
 
@@ -806,7 +851,18 @@ impl Default for JsString {
 impl Drop for JsString {
     #[inline]
     fn drop(&mut self) {
-        (self.vtable().drop)(self.ptr);
+        if !self.is_static() {
+            // SAFETY: The string uses the heap prefix.
+            let refcount = unsafe { self.refcount_cell() };
+            let count = refcount.get();
+            debug_assert_ne!(count, 0);
+            if count == 1 {
+                // SAFETY: This handle owns the final reference.
+                unsafe { self.drop_slow() };
+            } else {
+                refcount.set(count - 1);
+            }
+        }
     }
 }
 
@@ -854,16 +910,12 @@ impl From<&str> for JsString {
     #[inline]
     fn from(s: &str) -> Self {
         if s.is_ascii() {
-            let js_str = JsStr::latin1(s.as_bytes());
-            return StaticJsStrings::get_string(&js_str)
-                .unwrap_or_else(|| JsString::from_slice_skip_interning(js_str));
+            return Self::from_js_str(JsStr::latin1(s.as_bytes()));
         }
         // Non-ASCII but still Latin1-encodable (U+0080..=U+00FF): chars map 1-to-1 to u8.
         if s.chars().all(|c| c as u32 <= 0xFF) {
             let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
-            let js_str = JsStr::latin1(&bytes);
-            return StaticJsStrings::get_string(&js_str)
-                .unwrap_or_else(|| JsString::from_slice_skip_interning(js_str));
+            return Self::from_js_str(JsStr::latin1(&bytes));
         }
         let s = s.encode_utf16().collect::<Vec<_>>();
         JsString::from_slice_skip_interning(JsStr::utf16(&s[..]))
@@ -873,8 +925,7 @@ impl From<&str> for JsString {
 impl From<JsStr<'_>> for JsString {
     #[inline]
     fn from(value: JsStr<'_>) -> Self {
-        StaticJsStrings::get_string(&value)
-            .unwrap_or_else(|| JsString::from_slice_skip_interning(value))
+        Self::from_js_str(value)
     }
 }
 
@@ -888,7 +939,7 @@ impl From<&[JsString]> for JsString {
 impl<const N: usize> From<&[JsString; N]> for JsString {
     #[inline]
     fn from(value: &[JsString; N]) -> Self {
-        Self::concat_array(&value.iter().map(Self::as_str).collect::<Vec<_>>()[..])
+        Self::from(&value[..])
     }
 }
 
@@ -940,7 +991,7 @@ impl Ord for JsString {
 impl PartialEq for JsString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        Self::ptr_eq(self, other) || (self.len() == other.len() && self.as_str() == other.as_str())
     }
 }
 

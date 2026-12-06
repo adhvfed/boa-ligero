@@ -698,3 +698,70 @@ fn extend_from_within_copies_a_range() {
     builder.extend_from_within(2..2);
     assert_eq!(builder.as_slice(), b"abcbcabcbc");
 }
+
+#[test]
+fn aligned_raw_strings_round_trip() {
+    static UTF16_STATIC: StaticString = StaticString::new(JsStr::utf16(&[0x03b2, 0xd800]));
+
+    let latin1 = JsString::from("abc!");
+    let utf16 = JsString::from(&[0x03b2, 0xd800, 0x03bb]);
+    let slice = utf16.slice(0, 2);
+    let nested = slice.slice(1, 2);
+    let static_string = JsString::from_static(&UTF16_STATIC);
+
+    assert_eq!(utf16.refcount(), Some(2));
+    assert_eq!(slice.refcount(), Some(2));
+    drop(utf16);
+    drop(slice);
+    assert_eq!(nested, [0xd800]);
+
+    let utf16 = JsString::from(&[0x03b2, 0xd800]);
+    for string in [latin1, utf16, nested, static_string, JsString::default()] {
+        let copy = string.clone();
+        let raw = string.into_raw();
+        assert_eq!(raw.addr().get() % 8, 0);
+        // SAFETY: This is the single reconstruction of the handle just consumed.
+        let restored = unsafe { JsString::from_raw(raw) };
+        assert!(JsString::ptr_eq(&restored, &copy));
+        assert_eq!(
+            restored.refcount(),
+            if restored.is_static() { None } else { Some(2) }
+        );
+        drop(copy);
+        assert_eq!(
+            restored.refcount(),
+            if restored.is_static() { None } else { Some(1) }
+        );
+    }
+}
+
+#[test]
+fn concat_empty_single_and_mixed_encodings() {
+    assert!(JsString::ptr_eq(
+        &JsString::concat_array(&[]),
+        &StaticJsStrings::EMPTY_STRING
+    ));
+    assert!(JsString::ptr_eq(
+        &JsString::concat_array(&[JsStr::utf16(&[]), JsStr::EMPTY]),
+        &StaticJsStrings::EMPTY_STRING,
+    ));
+
+    let input = JsStr::utf16(&[0x03bb, 0xd800]);
+    let single = JsString::concat_array(&[input]);
+    assert_eq!(single.as_str(), input);
+    assert!(!single.as_str().is_latin1());
+
+    let mixed = JsString::concat(JsStr::latin1(b"len"), JsStr::utf16(&[]));
+    assert_eq!(mixed, "len");
+    assert!(!mixed.as_str().is_latin1());
+    let length = JsString::concat(JsStr::latin1(b"len"), JsStr::utf16(&[103, 116, 104]));
+    assert_eq!(length, StaticJsStrings::LENGTH);
+    assert!(length.is_static());
+    assert!(length.as_str().is_latin1());
+
+    let long = [b'X'; crate::common::MAX_STATIC_LENGTH + 1];
+    let joined = JsString::concat(JsStr::latin1(&long), input);
+    assert_eq!(joined.len(), long.len() + input.len());
+    assert!(joined.as_str().starts_with(JsStr::latin1(&long)));
+    assert!(joined.as_str().ends_with(input));
+}
