@@ -31,3 +31,6 @@ utf16 = []
 hashbrown = "0.16.0"
 stacker = { workspace = true, optional = true }
 memchr = { version = "2.4.0", default-features = false }
+
+# The vendored crate uses its own lint configuration.
+[lints]

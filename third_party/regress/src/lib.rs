@@ -137,6 +137,10 @@ The major interpreter is the "classical backtracking" which uses an explicit bac
 #[macro_use]
 extern crate alloc;
 
+// Cargo also checks dependencies when the no_std imports are disabled.
+#[cfg(feature = "std")]
+use hashbrown as _;
+
 pub use crate::api::*;
 pub use crate::steps::{
     BACKTRACK_STEPS, Counter, NoCount, STEP_CHECK_INTERVAL, StepCheck, StepCounter,
@@ -153,6 +157,8 @@ mod codepointset;
 mod cursor;
 mod emit;
 mod exec;
+#[cfg(feature = "utf16")]
+mod fixed_span;
 mod indexing;
 mod insn;
 mod ir;

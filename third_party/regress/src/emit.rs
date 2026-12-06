@@ -392,6 +392,10 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
         result: CompiledRegex {
             insns: Vec::new(),
             #[cfg(feature = "utf16")]
+            fixed_span: None,
+            #[cfg(feature = "utf16")]
+            unconditional_match: false,
+            #[cfg(feature = "utf16")]
             insns_no_captures: None,
             #[cfg(feature = "utf16")]
             loops_no_captures: 0,
@@ -482,7 +486,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             fold_end_anchored_char_loops(&mut stripped);
             fold_char_pairs(&mut stripped);
             fold_alt_guards(&mut stripped);
-            fold_possessive_loops(&mut stripped, &result.brackets);
+            result.unconditional_match = fold_possessive_loops(&mut stripped, &result.brackets);
             result.insns_no_captures = Some(stripped.into_boxed_slice());
             result.loops_no_captures = stripped_loops;
         }
@@ -490,7 +494,17 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     if !n.flags.no_opt {
         fold_char_pairs(&mut result.insns);
         fold_alt_guards(&mut result.insns);
-        fold_possessive_loops(&mut result.insns, &result.brackets);
+        let infallible = fold_possessive_loops(&mut result.insns, &result.brackets);
+        #[cfg(feature = "utf16")]
+        if result.insns_no_captures.is_none() {
+            result.unconditional_match = infallible;
+        }
+        #[cfg(not(feature = "utf16"))]
+        let _ = infallible;
+    }
+    #[cfg(feature = "utf16")]
+    if !n.flags.no_opt {
+        result.fixed_span = crate::fixed_span::FixedSpan::compile(&result);
     }
     debug_assert!(
         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
@@ -816,10 +830,10 @@ fn body_disjoint_from_char(body: &Insn, ch: u32, brackets: &[CompiledBracket]) -
 /// Annotate `Loop1CharBody` instructions that can never backtrack (`possessive = true`)
 /// and `AltIfChar`/`AltIfCharPair` instructions whose primary continuation always succeeds
 /// (`infallible = true`).
-fn fold_possessive_loops(insns: &mut [Insn], brackets: &[CompiledBracket]) {
+fn fold_possessive_loops(insns: &mut [Insn], brackets: &[CompiledBracket]) -> bool {
     let len = insns.len();
     if len == 0 {
-        return;
+        return false;
     }
     let mut infallible = Vec::new();
     infallible.resize(len, false);
@@ -922,6 +936,7 @@ fn fold_possessive_loops(insns: &mut [Insn], brackets: &[CompiledBracket]) {
             _ => {}
         }
     }
+    infallible[0]
 }
 
 fn fold_end_anchored_char_loops(insns: &mut [Insn]) {

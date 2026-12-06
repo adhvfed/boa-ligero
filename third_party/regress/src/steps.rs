@@ -85,6 +85,7 @@ pub struct Counter<'c> {
 
 impl<'c> Counter<'c> {
     /// A counter that counts in and reports to `step_check`.
+    #[cfg(feature = "utf16")]
     pub(crate) fn new(step_check: StepCheck<'c>) -> Self {
         Self {
             step_check,

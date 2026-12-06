@@ -413,13 +413,14 @@ pub(crate) fn start_char_from_ir(node: &Node) -> Option<crate::insn::StartChar> 
     }
 }
 
+#[cfg(feature = "utf16")]
+type RequiredLiterals = (Option<(Box<[u32]>, usize)>, Option<Box<[u32]>>);
+
 /// Finds a literal run that every successful match must consume, returning:
 /// - `bounded`: best required literal (length >= 1) with bounded maximum prefix width (<= 16),
 /// - `unbounded`: best required literal (length >= 2) with unbounded prefix.
 #[cfg(feature = "utf16")]
-pub(crate) fn required_literal_info(
-    node: &Node,
-) -> (Option<(Box<[u32]>, usize)>, Option<Box<[u32]>>) {
+pub(crate) fn required_literal_info(node: &Node) -> RequiredLiterals {
     const MAX_BOUNDED_PREFIX: usize = 16;
 
     fn max_width(node: &Node) -> Option<usize> {

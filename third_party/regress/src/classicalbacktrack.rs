@@ -63,6 +63,8 @@ enum BacktrackInsn<Position: PositionType> {
     },
 }
 
+type TakeBacktrackBuffer<Position> = Option<fn() -> Vec<BacktrackInsn<Position>>>;
+
 #[derive(Debug)]
 struct BacktrackStack<Position: PositionType> {
     inline: [Option<BacktrackInsn<Position>>; 2],
@@ -85,11 +87,7 @@ impl<Position: PositionType> BacktrackStack<Position> {
     }
 
     #[inline(always)]
-    fn push(
-        &mut self,
-        bt: BacktrackInsn<Position>,
-        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Position>>>,
-    ) {
+    fn push(&mut self, bt: BacktrackInsn<Position>, take_bts: &mut TakeBacktrackBuffer<Position>) {
         match self.inline_len {
             0 => {
                 self.inline[0] = Some(bt);
@@ -106,7 +104,7 @@ impl<Position: PositionType> BacktrackStack<Position> {
     fn push_overflow(
         &mut self,
         bt: BacktrackInsn<Position>,
-        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Position>>>,
+        take_bts: &mut TakeBacktrackBuffer<Position>,
     ) {
         if self.overflow.capacity() == 0
             && let Some(take_bts) = take_bts.take()
@@ -256,7 +254,7 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer, Steps: StepCounter> {
     re: &'a CompiledRegex,
     insns: &'a [Insn],
     scratch: MatchScratch<Input::Position>,
-    take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
+    take_bts: TakeBacktrackBuffer<Input::Position>,
     end_anchored_loop: EndAnchoredLoopCache<Input::Position>,
     /// Counts the steps of the match. See `steps`.
     steps: Steps,
@@ -269,7 +267,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         entry: Input::Position,
         track_captures: bool,
         mut scratch: MatchScratch<Input::Position>,
-        take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
+        take_bts: TakeBacktrackBuffer<Input::Position>,
         steps: Steps,
     ) -> Self {
         let groups = if track_captures {
@@ -338,7 +336,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
 
     fn prepare_to_enter_loop(
         bts: &mut BacktrackStack<Input::Position>,
-        take_bts: &mut Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
+        take_bts: &mut TakeBacktrackBuffer<Input::Position>,
         pos: Input::Position,
         loop_fields: &LoopFields,
         loop_data: &mut LoopData<Input::Position>,
@@ -487,6 +485,10 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
 
     // Helper function to extract the duplicated match blocks that handle different instruction types
     // with different matcher functions. This significantly reduces code duplication and compile times.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares explicit loop bounds and cursor state"
+    )]
     fn with_scm_loop_impl<Dir: Direction>(
         re: &CompiledRegex,
         insns: &[Insn],
@@ -1672,7 +1674,7 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
         re: &'r CompiledRegex,
         capture_results: bool,
         scratch: MatchScratch<Input::Position>,
-        take_bts: Option<fn() -> Vec<BacktrackInsn<Input::Position>>>,
+        take_bts: TakeBacktrackBuffer<Input::Position>,
         recycle: Option<fn(MatchScratch<Input::Position>)>,
         steps: Steps,
     ) -> Self {
@@ -1715,7 +1717,28 @@ impl<'r, Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'r, Input, S
 
     #[cfg(feature = "utf16")]
     pub(crate) fn find_first_range(&mut self, offset: usize) -> Option<Range<usize>> {
-        self.find_first(offset).map(|matched| matched.range)
+        let pos = self.input.try_move_right(self.input.left_end(), offset)?;
+        let span = self.next_span(pos, &mut None)?;
+        Some(self.input.pos_to_offset(span.start)..self.input.pos_to_offset(span.end))
+    }
+
+    #[cfg(feature = "utf16")]
+    pub(crate) fn match_range_at(&mut self, offset: usize) -> Option<Range<usize>> {
+        let start = self.input.try_move_right(self.input.left_end(), offset)?;
+        let span = self.try_match(start, &mut None)?;
+        Some(self.input.pos_to_offset(span.start)..self.input.pos_to_offset(span.end))
+    }
+
+    #[cfg(feature = "utf16")]
+    pub(crate) fn ranges(mut self, start: usize) -> impl Iterator<Item = Range<usize>> {
+        let mut position = self.input.try_move_right(self.input.left_end(), start);
+        core::iter::from_fn(move || {
+            let start = position.take()?;
+            let span = self.next_span(start, &mut position)?;
+            // For a backreference, the next match starts with fresh captures.
+            self.matcher.scratch.groups.fill(GroupData::new());
+            Some(self.input.pos_to_offset(span.start)..self.input.pos_to_offset(span.end))
+        })
     }
 }
 
@@ -1845,7 +1868,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         &mut self,
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         self.try_match_from(pos, 0, pos, next_start)
     }
 
@@ -1855,7 +1878,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         ip: IP,
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let inp = self.input;
         let end = self.matcher.try_at_pos(inp, ip, pos, Forward::new())?;
         *next_start = if end != start {
@@ -1863,7 +1886,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         } else {
             inp.next_right_pos(end)
         };
-        Some(self.successful_match(start, end))
+        Some(start..end)
     }
 
     #[cfg(feature = "utf16")]
@@ -1872,7 +1895,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         mut pos: Input::Position,
         next_start: &mut Option<Input::Position>,
         matches_prefix: impl Fn(u32) -> bool,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let input = self.input;
         // An initial set instruction has no state to restore after the scan.
         let at_start = matches!(
@@ -1901,7 +1924,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         next_start: &mut Option<Input::Position>,
         at_start: bool,
         find: impl Fn(Input::Position) -> Option<Input::Position>,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let input = self.input;
         loop {
             let start = find(pos)?;
@@ -1924,7 +1947,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         next_start: &mut Option<Input::Position>,
         literal: &PlainLiteral,
         consumed: IP,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let input = self.input;
         loop {
             let prefix = input.find_literal(pos, literal)?;
@@ -1951,7 +1974,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         next_start: &mut Option<Input::Position>,
         literal: &PlainLiteral,
         max_prefix: usize,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let input = self.input;
         loop {
             let lit = input.find_literal(next_try, literal)?;
@@ -2043,7 +2066,7 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
         mut pos: Input::Position,
         next_start: &mut Option<Input::Position>,
         prefix_search: &PrefixSearch,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         let inp = self.input;
         loop {
             // Find the next start location, or None if none.
@@ -2062,25 +2085,14 @@ impl<Input: InputIndexer, Steps: StepCounter> BacktrackExecutor<'_, Input, Steps
             pos = inp.next_right_pos(pos)?;
         }
     }
-}
-
-impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
-    for BacktrackExecutor<'_, Input, Steps>
-{
-    type Position = Input::Position;
-
-    fn initial_position(&self, offset: usize) -> Option<Self::Position> {
-        self.input.try_move_right(self.input.left_end(), offset)
-    }
-
     // The `utf16` block returns early, and without `utf16` the match below it is
     // the result, so the `return` is needed in one configuration only.
     #[allow(clippy::needless_return)]
-    fn next_match(
+    fn next_span(
         &mut self,
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
-    ) -> Option<Match> {
+    ) -> Option<Range<Input::Position>> {
         #[cfg(feature = "utf16")]
         {
             if let Some(literal) = &self.matcher.re.plain_literal {
@@ -2090,7 +2102,7 @@ impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
                     self.input.find_literal(pos, literal)?
                 };
                 *next_start = Some(range.end);
-                return Some(self.successful_match(range.start, range.end));
+                return Some(range);
             }
             if matches!(self.matcher.re.start_pred, StartPredicate::StartAnchored) {
                 return self.try_match(pos, next_start);
@@ -2193,6 +2205,25 @@ impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
                 self.next_match_with_prefix_search(pos, next_start, bitmap)
             }
         }
+    }
+}
+
+impl<Input: InputIndexer, Steps: StepCounter> exec::MatchProducer
+    for BacktrackExecutor<'_, Input, Steps>
+{
+    type Position = Input::Position;
+
+    fn initial_position(&self, offset: usize) -> Option<Self::Position> {
+        self.input.try_move_right(self.input.left_end(), offset)
+    }
+
+    fn next_match(
+        &mut self,
+        pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+    ) -> Option<Match> {
+        let span = self.next_span(pos, next_start)?;
+        Some(self.successful_match(span.start, span.end))
     }
 }
 

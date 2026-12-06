@@ -559,11 +559,10 @@ thread_local! {
         RefCell::new(rustc_hash::FxHashMap::default());
 }
 
-/// Slots of [`LITERAL_REGEXP_CACHE`].
+/// Sets of [`LITERAL_REGEXP_CACHE`]. Each set can retain two literals.
 const LITERAL_REGEXP_CACHE_BITS: u32 = 8;
 const LITERAL_REGEXP_CACHE_LEN: usize = 1 << LITERAL_REGEXP_CACHE_BITS;
 
-/// A compiled pattern with the exact source and flags strings it came from.
 struct LiteralRegExp {
     source: JsString,
     flags_source: JsString,
@@ -571,57 +570,53 @@ struct LiteralRegExp {
     matcher: Rc<Regex>,
 }
 
+type LiteralRegExpSet = [Option<LiteralRegExp>; 2];
+
 thread_local! {
-    /// Compiled patterns keyed by the identity of their source and flags strings.
-    ///
-    /// A regex literal passes the same two strings from its code block's
-    /// constants every time it runs, so a hit needs two pointer comparisons
-    /// and no parse of the flags. Each slot keeps its strings alive, so their
-    /// addresses cannot be reused by other strings while the slot holds them.
-    static LITERAL_REGEXP_CACHE: RefCell<Box<[Option<LiteralRegExp>; LITERAL_REGEXP_CACHE_LEN]>> =
-        RefCell::new(Box::new([const { None }; LITERAL_REGEXP_CACHE_LEN]));
+    /// A literal reuses the strings in its code block. Each entry keeps its
+    /// strings alive so another allocation cannot reuse their addresses.
+    static LITERAL_REGEXP_CACHE: RefCell<Box<[LiteralRegExpSet; LITERAL_REGEXP_CACHE_LEN]>> =
+        RefCell::new(Box::new([const { [None, None] }; LITERAL_REGEXP_CACHE_LEN]));
 }
 
-/// Hashes the length and four characters of `source`: the first two, the middle
-/// one and the last one. A script with a few hundred literals then spreads them
-/// over the slots.
 #[inline]
 fn literal_regexp_slot(source: &JsString) -> usize {
-    fn mix<T: Copy + Into<u64>>(units: &[T]) -> u64 {
-        let at = |index: usize| units.get(index).copied().map_or(0, Into::into);
-        let len = units.len();
-        (len as u64)
-            ^ (at(0) << 8)
-            ^ (at(1) << 24)
-            ^ (at(len / 2) << 40)
-            ^ (at(len.wrapping_sub(1)) << 52)
-    }
-    let key = match source.as_str().variant() {
-        JsStrVariant::Latin1(bytes) => mix(bytes),
-        JsStrVariant::Utf16(units) => mix(units),
+    let address = match source.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => bytes.as_ptr().addr(),
+        JsStrVariant::Utf16(units) => units.as_ptr().addr(),
     };
-    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - LITERAL_REGEXP_CACHE_BITS)) as usize
+    ((address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - LITERAL_REGEXP_CACHE_BITS))
+        as usize
 }
 
-/// Returns the `RegExp` data for a source and flags seen before as the same strings.
 #[inline]
-fn cached_literal(source: &JsString, flags_source: &JsString) -> Option<RegExp> {
-    LITERAL_REGEXP_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let entry = cache[literal_regexp_slot(source)].as_ref()?;
-        (JsString::ptr_eq(&entry.source, source)
-            && JsString::ptr_eq(&entry.flags_source, flags_source))
-        .then(|| RegExp {
-            matcher: Rc::clone(&entry.matcher),
-            flags: entry.flags,
-            original_source: entry.source.clone(),
-            original_flags: entry.flags_source.clone(),
-        })
+fn with_literal_entry<R>(
+    source: &JsString,
+    flags_source: &JsString,
+    f: impl FnOnce(&LiteralRegExp) -> R,
+) -> Option<R> {
+    LITERAL_REGEXP_CACHE.with_borrow(|cache| {
+        let entry = cache[literal_regexp_slot(source)]
+            .iter()
+            .flatten()
+            .find(|entry| {
+                JsString::ptr_eq(&entry.source, source)
+                    && JsString::ptr_eq(&entry.flags_source, flags_source)
+            })?;
+        Some(f(entry))
     })
 }
 
-/// Runs `f` with the cached compiled matcher and flags for a regex literal
-/// without cloning `Rc<Regex>`, source/flags strings, or allocating a `JsObject`.
+#[inline]
+fn cached_literal(source: &JsString, flags_source: &JsString) -> Option<RegExp> {
+    with_literal_entry(source, flags_source, |entry| RegExp {
+        matcher: Rc::clone(&entry.matcher),
+        flags: entry.flags,
+        original_source: entry.source.clone(),
+        original_flags: entry.flags_source.clone(),
+    })
+}
+
 #[cfg(all(feature = "jit", not(feature = "trace")))]
 #[inline]
 fn with_cached_literal<R>(
@@ -629,19 +624,14 @@ fn with_cached_literal<R>(
     flags_source: &JsString,
     f: impl FnOnce(&Regex, RegExpFlags) -> R,
 ) -> Option<R> {
-    LITERAL_REGEXP_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let entry = cache[literal_regexp_slot(source)].as_ref()?;
-        (JsString::ptr_eq(&entry.source, source)
-            && JsString::ptr_eq(&entry.flags_source, flags_source))
-        .then(|| f(&entry.matcher, entry.flags))
-    })
+    with_literal_entry(source, flags_source, |entry| f(&entry.matcher, entry.flags))
 }
 
 fn cache_literal(regexp: &RegExp) {
     let slot = literal_regexp_slot(&regexp.original_source);
-    LITERAL_REGEXP_CACHE.with(|cache| {
-        cache.borrow_mut()[slot] = Some(LiteralRegExp {
+    LITERAL_REGEXP_CACHE.with_borrow_mut(|cache| {
+        let [newest, previous] = &mut cache[slot];
+        *previous = newest.replace(LiteralRegExp {
             source: regexp.original_source.clone(),
             flags_source: regexp.original_flags.clone(),
             flags: regexp.flags,
@@ -1759,6 +1749,17 @@ impl RegExp {
         Self::abstract_builtin_exec(this, &input, context)
     }
 
+    #[inline]
+    fn matches_from_start_unchecked(matcher: &Regex, flags: RegExpFlags, input: &JsString) -> bool {
+        if matcher.has_unconditional_match() {
+            return true;
+        }
+        let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        MatchInput::new(input, unicode)
+            .find_first_range(matcher, 0, None)
+            .is_some()
+    }
+
     /// Execute a standard `RegExp` range match on a borrowed `JsObject` and `JsString`,
     /// updating `lastIndex` if global or sticky.
     ///
@@ -1787,6 +1788,13 @@ impl RegExp {
         let flags = object.data().flags;
         let sticky = flags.contains(RegExpFlags::STICKY);
         let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+        if !update_last_index && !context.requires_execution_checkpoints() {
+            return Ok(Some(Self::matches_from_start_unchecked(
+                &object.data().matcher,
+                flags,
+                input,
+            )));
+        }
         let start = if update_last_index {
             (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
         } else {
@@ -1843,11 +1851,15 @@ impl RegExp {
             let flags = object.data().flags;
             let sticky = flags.contains(RegExpFlags::STICKY);
             let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-            let start = if update_last_index {
-                (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
-            } else {
-                0
-            };
+            if !update_last_index {
+                std::hint::black_box(Self::matches_from_start_unchecked(
+                    &object.data().matcher,
+                    flags,
+                    input,
+                ));
+                return true;
+            }
+            let start = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
 
             let range = if start <= input.len() as u64 {
                 let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
@@ -1861,15 +1873,12 @@ impl RegExp {
             } else {
                 None
             };
-            let next_last_index = if update_last_index {
-                let next = range.map_or(0, |range| range.end);
-                (object.properties().storage[0].as_i32() != i32::try_from(next).ok())
-                    .then_some(next)
+            let next = range.map_or(0, |range| range.end);
+            if object.properties().storage[0].as_i32() != i32::try_from(next).ok() {
+                Some(next)
             } else {
-                std::hint::black_box(range);
                 None
-            };
-            next_last_index
+            }
         };
         #[cfg(not(feature = "trace"))]
         {
@@ -1899,11 +1908,15 @@ impl RegExp {
             let flags = object.data().flags;
             let sticky = flags.contains(RegExpFlags::STICKY);
             let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-            let start = if update_last_index {
-                (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
-            } else {
-                0
-            };
+            if !update_last_index {
+                std::hint::black_box(Self::matches_from_start_unchecked(
+                    &object.data().matcher,
+                    flags,
+                    input,
+                ));
+                return true;
+            }
+            let start = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
 
             let range = if start <= input.len() as u64 {
                 let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
@@ -1918,10 +1931,7 @@ impl RegExp {
                 None
             };
 
-            if update_last_index {
-                object.properties_mut().storage[0] =
-                    JsValue::new(range.map_or(0, |range| range.end));
-            }
+            object.properties_mut().storage[0] = JsValue::new(range.map_or(0, |range| range.end));
             true
         }
     }
@@ -2008,12 +2018,8 @@ impl RegExp {
         source: &JsString,
         flags_source: &JsString,
     ) -> Option<(Rc<Regex>, RegExpFlags)> {
-        LITERAL_REGEXP_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let entry = cache[literal_regexp_slot(source)].as_ref()?;
-            (JsString::ptr_eq(&entry.source, source)
-                && JsString::ptr_eq(&entry.flags_source, flags_source))
-            .then(|| (Rc::clone(&entry.matcher), entry.flags))
+        with_literal_entry(source, flags_source, |entry| {
+            (Rc::clone(&entry.matcher), entry.flags)
         })
     }
 
@@ -2064,23 +2070,20 @@ impl RegExp {
     ) {
         let sticky = flags.contains(RegExpFlags::STICKY);
         let update = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-        let start = if update { *last_index } else { 0 };
-        let range = if start <= input.len() as u64 {
+        if !update {
+            std::hint::black_box(Self::matches_from_start_unchecked(matcher, flags, input));
+            return;
+        }
+        let range = usize::try_from(*last_index).ok().and_then(|start| {
             let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
             if sticky {
-                haystack.find_range_at(matcher, start as usize, None)
+                haystack.find_range_at(matcher, start, None)
             } else {
-                haystack.find_first_range(matcher, start as usize, None)
+                haystack.find_first_range(matcher, start, None)
             }
-        } else {
-            None
-        };
-        if update {
-            *last_index = range.map_or(0, |r| r.end) as u64;
-        } else {
-            std::hint::black_box(range);
-        }
+        });
+        *last_index = range.map_or(0, |r| r.end) as u64;
     }
 
     /// Run a single discarded literal-replacement `replace` scan against a
@@ -2876,8 +2879,8 @@ impl RegExp {
     /// Runs a `replace` of a primitive string whose result the caller discards,
     /// with the same conditions as [`Self::try_replace_literal_unchecked`].
     ///
-    /// The matches are still found, and a global pattern still ends with
-    /// `lastIndex` at 0. Only the new string, which nothing can read, is not built.
+    /// A global pattern still scans every match and ends with `lastIndex` at 0.
+    /// A non-global pattern needs only a boolean match.
     ///
     /// Returns `false` when the fast path does not apply.
     pub(crate) fn try_discarded_replace_unchecked(
@@ -2989,21 +2992,17 @@ impl RegExp {
         .unwrap_or(false)
     }
 
-    /// Finds the matches that a `replace` with a literal replacement replaces,
-    /// and builds nothing.
+    /// Checks for a non-global match or counts the matches of a global replacement.
     fn scan_literal_matches(matcher: &Regex, flags: RegExpFlags, input: &JsString) {
+        if !flags.contains(RegExpFlags::GLOBAL) {
+            std::hint::black_box(Self::matches_from_start_unchecked(matcher, flags, input));
+            return;
+        }
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-        let input_units = MatchInput::new(input, full_unicode);
-        let found = if !flags.contains(RegExpFlags::GLOBAL) {
-            usize::from(input_units.find_first_range(matcher, 0, None).is_some())
-        } else if let MatchInput::Latin1(bytes) = input_units
-            && matcher.is_plain_literal()
-        {
-            let mut found = 0usize;
-            matcher.for_each_plain_literal_latin1(bytes, |_| found += 1);
-            found
-        } else {
-            input_units.find_ranges_from(matcher, 0, None).count()
+        let found = match MatchInput::new(input, full_unicode) {
+            MatchInput::Latin1(bytes) => matcher.count_ranges_latin1(bytes),
+            MatchInput::Ucs2(units) => matcher.find_ranges_from_ucs2(units, 0).count(),
+            MatchInput::Utf16(units) => matcher.find_ranges_from_utf16(units, 0).count(),
         };
         std::hint::black_box(found);
     }

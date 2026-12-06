@@ -375,9 +375,9 @@ impl PlainLiteral {
         }
         let bytes = self.latin1_bytes.as_deref()?;
         let tail = &text[start..];
-        let offset = match bytes {
-            &[b0] => memchr::memchr(b0, tail)?,
-            &[b0, b1] => {
+        let offset = match *bytes {
+            [b0] => memchr::memchr(b0, tail)?,
+            [b0, b1] => {
                 if tail.len() < 2 {
                     return None;
                 }
@@ -615,6 +615,11 @@ impl StartChar {
 
 #[derive(Debug, Clone)]
 pub struct CompiledRegex {
+    #[cfg(feature = "utf16")]
+    pub(crate) fixed_span: Option<crate::fixed_span::FixedSpan>,
+    #[cfg(feature = "utf16")]
+    pub(crate) unconditional_match: bool,
+
     // Sequence of instructions.
     pub insns: Vec<Insn>,
 

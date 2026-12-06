@@ -481,6 +481,17 @@ impl Regex {
         backends::find(self, text, start)
     }
 
+    /// Returns whether the program has a match at every valid start position.
+    ///
+    /// A caller that needs only a boolean can use this proof. A match may
+    /// still prefer a longer alternative, and metered execution must run
+    /// the program to account for its steps.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn has_unconditional_match(&self) -> bool {
+        self.cr.unconditional_match
+    }
+
     /// Returns whether this regex is a plain literal with a direct fast-path matcher.
     #[cfg(feature = "utf16")]
     #[inline]
@@ -550,6 +561,22 @@ impl Regex {
             }
         }
         true
+    }
+
+    /// Counts non-overlapping Latin-1 matches without materializing captures.
+    #[cfg(feature = "utf16")]
+    pub fn count_ranges_latin1(&self, text: &[u8]) -> usize {
+        if let Some(literal) = &self.cr.plain_literal {
+            if let Some(&[byte]) = literal.latin1_bytes.as_deref()
+                && !literal.anchored
+            {
+                return memchr::memchr_iter(byte, text).count();
+            }
+            let mut count = 0;
+            self.for_each_plain_literal_latin1(text, |_| count += 1);
+            return count;
+        }
+        self.find_ranges_from_latin1(text, 0).count()
     }
 
     /// Returns an iterator for matches found in 'text' starting at index `start`.
@@ -647,11 +674,7 @@ impl Regex {
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
-            start,
-        )
-        .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start)
     }
 
     /// Like [`Self::find_ranges_from_utf16`], and reports the steps of the match to `check`.
@@ -663,11 +686,8 @@ impl Regex {
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
-            start,
-        )
-        .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .ranges(start)
     }
 
     /// Iterates over UCS-2 match ranges without materializing capture results.
@@ -677,12 +697,18 @@ impl Regex {
         text: &'t [u16],
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        if self.cr.fixed_span.is_some() || self.cr.plain_literal.is_some() {
+            let mut position = start;
+            return exec::EitherIter::Left(core::iter::from_fn(move || {
+                let range = self.find_first_range_ucs2(text, position)?;
+                position = range.end + usize::from(range.is_empty());
+                Some(range)
+            }));
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
-            start,
+        exec::EitherIter::Right(
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start),
         )
-        .map(|matched| matched.range)
     }
 
     /// Like [`Self::find_ranges_from_ucs2`], and reports the steps of the match to `check`.
@@ -694,11 +720,8 @@ impl Regex {
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
-            start,
-        )
-        .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .ranges(start)
     }
 
     /// Iterates over Latin-1 match ranges without materializing capture results.
@@ -708,12 +731,18 @@ impl Regex {
         text: &'t [u8],
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        if self.cr.fixed_span.is_some() || self.cr.plain_literal.is_some() {
+            let mut position = start;
+            return exec::EitherIter::Left(core::iter::from_fn(move || {
+                let range = self.find_first_range_latin1(text, position)?;
+                position = range.end + usize::from(range.is_empty());
+                Some(range)
+            }));
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount),
-            start,
+        exec::EitherIter::Right(
+            BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start),
         )
-        .map(|matched| matched.range)
     }
 
     /// Like [`Self::find_ranges_from_latin1`], and reports the steps of the match to `check`.
@@ -725,11 +754,8 @@ impl Regex {
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        exec::Matches::new(
-            BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check)),
-            start,
-        )
-        .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
+            .ranges(start)
     }
 
     /// Returns the number of capturing groups in this regex.
@@ -839,6 +865,9 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_latin1_from(text, start);
         }
+        if let Some(program) = &self.cr.fixed_span {
+            return program.find(&self.cr, text, start);
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
     }
@@ -866,6 +895,9 @@ impl Regex {
     pub fn find_first_range_ucs2(&self, text: &[u16], start: usize) -> Option<Range> {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_ucs2_from(text, start);
+        }
+        if let Some(program) = &self.cr.fixed_span {
+            return program.find(&self.cr, text, start);
         }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
@@ -1014,10 +1046,11 @@ impl Regex {
             let end = literal.match_latin1_at(text, start)?;
             return Some(start..end);
         }
+        if let Some(program) = &self.cr.fixed_span {
+            return program.match_at(&self.cr, text, start);
+        }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
-            .match_at(start)
-            .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
     /// Like [`Self::find_range_at_latin1`], and reports the steps of the match to `check`.
@@ -1035,8 +1068,7 @@ impl Regex {
         }
         let input = Latin1Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
-            .match_at(start)
-            .map(|matched| matched.range)
+            .match_range_at(start)
     }
 
     /// Matches UTF-16 text at the given code unit offset and returns only the range.
@@ -1048,9 +1080,7 @@ impl Regex {
             return Some(start..end);
         }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
-            .match_at(start)
-            .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
     /// Like [`Self::find_range_at_utf16`], and reports the steps of the match to `check`.
@@ -1068,8 +1098,7 @@ impl Regex {
         }
         let input = Utf16Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
-            .match_at(start)
-            .map(|matched| matched.range)
+            .match_range_at(start)
     }
 
     /// Matches UCS-2 text at the given code unit offset and returns only the range.
@@ -1080,10 +1109,11 @@ impl Regex {
             let end = literal.match_ucs2_at(text, start)?;
             return Some(start..end);
         }
+        if let Some(program) = &self.cr.fixed_span {
+            return program.match_at(&self.cr, text, start);
+        }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount)
-            .match_at(start)
-            .map(|matched| matched.range)
+        BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
     /// Like [`Self::find_range_at_ucs2`], and reports the steps of the match to `check`.
@@ -1101,8 +1131,7 @@ impl Regex {
         }
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
-            .match_at(start)
-            .map(|matched| matched.range)
+            .match_range_at(start)
     }
 
     /// Replaces the first match of the regex in `text` with the replacement string.

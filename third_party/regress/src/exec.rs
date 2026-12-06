@@ -54,3 +54,30 @@ impl<Producer: MatchProducer> Iterator for Matches<Producer> {
         self.mp.next_match(pos, &mut self.position)
     }
 }
+
+#[cfg(feature = "utf16")]
+pub(crate) enum EitherIter<A, B> {
+    Left(A),
+    Right(B),
+}
+
+#[cfg(feature = "utf16")]
+impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for EitherIter<A, B> {
+    type Item = A::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(iter) => iter.next(),
+            Self::Right(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        match self {
+            Self::Left(iter) => iter.count(),
+            Self::Right(iter) => iter.count(),
+        }
+    }
+}

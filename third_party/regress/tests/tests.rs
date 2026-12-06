@@ -2448,3 +2448,116 @@ fn plain_literal_scan_finds_the_same_matches_as_the_iterator() {
         }
     }
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn fixed_width_range_search_agrees_with_capture_search() {
+    let patterns = [
+        (r"^(?:([a-z]+):)?([^#]*)(?:#(.*))?", ""),
+        (r"^\s*|\s*$", ""),
+        (r"^\s{1,3}|\s{2,4}$", ""),
+        (r"[a-z]{1,2}$", ""),
+        (r"\s?;\s?", ""),
+        (r".*(AB|aC|ef)!", "i"),
+        (r"(?:a.*(?:[bc]e|d)|g+)", ""),
+        (r"(?:[ab]+)?[ab]+c|[ab]", ""),
+        (r"\b(aBcD)\b", "i"),
+        (r"\b(aK)\b", "iu"),
+        (r"[aé]", "i"),
+        (r"[^\n]?", ""),
+        (r"(a)\1", ""),
+    ];
+    let texts = [
+        "",
+        "   ",
+        "  abz  ",
+        "Ab:xy z#é",
+        "aabb",
+        "ab;\tbcdabc",
+        "ef! AB? ab! aC?",
+        "xxde abebe",
+        "aBcD|AbCd",
+        "x ak á",
+        "  😀;\u{2028}",
+        "\u{00a0};\u{00a0}",
+    ];
+    for (pattern, flags) in patterns {
+        let regex = regress::Regex::with_flags(pattern, flags).unwrap();
+        for text in texts {
+            let wide: Vec<_> = text.encode_utf16().collect();
+            let latin1: Option<Vec<_>> = text
+                .chars()
+                .map(|ch| u8::try_from(u32::from(ch)).ok())
+                .collect();
+            let offsets = format!("/{pattern}/{flags} in {text:?}");
+            for start in 0..=wide.len() + 1 {
+                let expected = regex.find_first_ucs2(&wide, start).map(|m| m.range);
+                assert_eq!(
+                    regex.find_first_range_ucs2(&wide, start),
+                    expected,
+                    "{offsets} from {start}"
+                );
+                let expected = regex.find_at_ucs2(&wide, start).map(|m| m.range);
+                assert_eq!(
+                    regex.find_range_at_ucs2(&wide, start),
+                    expected,
+                    "{offsets} at {start}"
+                );
+                if let Some(latin1) = &latin1 {
+                    let expected = regex.find_first_latin1(latin1, start).map(|m| m.range);
+                    assert_eq!(
+                        regex.find_first_range_latin1(latin1, start),
+                        expected,
+                        "{offsets} from {start}"
+                    );
+                    let expected = regex.find_at_latin1(latin1, start).map(|m| m.range);
+                    assert_eq!(
+                        regex.find_range_at_latin1(latin1, start),
+                        expected,
+                        "{offsets} at {start}"
+                    );
+                }
+            }
+            let expected: Vec<_> = regex.find_from_ucs2(&wide, 0).map(|m| m.range).collect();
+            assert_eq!(
+                regex.find_ranges_from_ucs2(&wide, 0).collect::<Vec<_>>(),
+                expected,
+                "{offsets}"
+            );
+            if let Some(latin1) = &latin1 {
+                let expected: Vec<_> = regex.find_from_latin1(latin1, 0).map(|m| m.range).collect();
+                assert_eq!(
+                    regex.find_ranges_from_latin1(latin1, 0).collect::<Vec<_>>(),
+                    expected,
+                    "{offsets}"
+                );
+                assert_eq!(
+                    regex.count_ranges_latin1(latin1),
+                    expected.len(),
+                    "{offsets}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+#[test]
+fn unconditional_match_proof_keeps_assertions_and_preferred_ranges() {
+    let optional = regress::Regex::new(r"(?:([a-z]+):)?[^#]*(?:#(.*))?").unwrap();
+    assert!(optional.has_unconditional_match());
+    assert_eq!(
+        optional.find_first_range_latin1(b"scheme:path#hash", 0),
+        Some(0..16)
+    );
+    assert_eq!(optional.find_first_range_latin1(b"", 0), Some(0..0));
+
+    for pattern in [r"^a*", r"a*$", r"(?:\b)?b+", r"(?:ab)?c", r"(?=x)y*"] {
+        assert!(
+            !regress::Regex::new(pattern)
+                .unwrap()
+                .has_unconditional_match(),
+            "{pattern}"
+        );
+    }
+}

@@ -432,7 +432,7 @@ impl ByteSearcher for ByteBitmap {
             not(feature = "prohibit-unsafe")
         ))]
         {
-            return self.find_in_neon(bytes);
+            self.find_in_neon(bytes)
         }
         #[cfg(not(all(
             target_arch = "aarch64",
