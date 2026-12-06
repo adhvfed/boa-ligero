@@ -895,11 +895,12 @@ fn optimized_direct_callee_adapts_to_three_execution_phases() {
         function second(value) {{ return value + 2; }}
         function third(value) {{ return value + 3; }}
         first(0); second(0); third(0);
+        const fns = [first, second, third];
         function select(phase, value) {{
             {body}
-            if (phase === 0) return first(value);
-            if (phase === 1) return second(value);
-            return third(value);
+            if (phase === 0) return fns[0](value);
+            if (phase === 1) return fns[1](value);
+            return fns[2](value);
         }}
         function warm(value) {{ try {{ return select(0, value); }} finally {{}} }}
         function parent(phase, value) {{ return select(phase, value) + 1; }}
@@ -3635,4 +3636,261 @@ fn scalar_replacement_virtual_objects_methods_returns_aliasing_and_cold_deopt_id
     let stats = differential(SOURCE, "1052220|1192");
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 30, "{stats:?}");
+}
+
+#[test]
+fn inline_typeof_and_canonical_typename_equality() {
+    const SOURCE: &str = r#"
+        function classify(v) {
+            if (typeof v === "undefined") return 1;
+            if (typeof v === "boolean") return 2;
+            if (typeof v === "number") return 3;
+            if (typeof v === "string") return 4;
+            if (typeof v === "object") return 5;
+            if (typeof v === "function") return 6;
+            if (typeof v === "symbol") return 7;
+            if (typeof v === "bigint") return 8;
+            return 99;
+        }
+        function negCheck(v) {
+            let score = 0;
+            if ("string" !== typeof v) score += 1;
+            if (typeof v == "number") score += 2;
+            if (typeof v != "boolean") score += 4;
+            if (typeof v === "not-a-type") score += 8;
+            return score;
+        }
+        const inputs = [undefined, true, 42, 3.5, "hi", null, {}, function() {}, Symbol("s"), 10n];
+        let a = 0, b = 0;
+        for (let r = 0; r < 40; ++r) {
+            for (let i = 0; i < inputs.length; ++i) {
+                a += classify(inputs[i]);
+                b += negCheck(inputs[i]);
+            }
+        }
+        a + ":" + b;
+    "#;
+    let stats = differential(SOURCE, "1760:1960");
+    assert!(stats.compiled >= 2, "{stats:?}");
+}
+
+#[test]
+fn closure_scope_mutual_recursion_and_interleaved_binding_batch() {
+    const SOURCE: &str = r#"
+        function Node(car, cdr) {
+            this.car = car;
+            this.cdr = cdr;
+        }
+        function walk(depth, seed, extra, scale, deoptFlag) {
+            var k = seed + 1;
+            var tag = extra;
+            if (depth <= 0) {
+                if (deoptFlag) {
+                    return new Node(k + scale, tag);
+                }
+                return new Node(k, null);
+            }
+            var inner = function(step, acc) {
+                var helper = function(n, cur) {
+                    if (n <= 0) return cur;
+                    var sub = walk(depth - 1, seed + n, tag, scale, deoptFlag);
+                    return helper(n - 1, new Node(sub.car + cur.car, cur));
+                };
+                if (step <= 0) return acc;
+                return inner(step - 1, helper(2, acc));
+            };
+            return inner(2, new Node(scale, null));
+        }
+        let sum = 0;
+        for (let i = 0; i < 40; ++i) {
+            const r = walk(3, i & 3, "x", 2, i === 39);
+            sum += r.car;
+        }
+        String(sum);
+    "#;
+    let stats = differential(SOURCE, "19728");
+    assert!(stats.compiled >= 3, "{stats:?}");
+    assert!(stats.direct >= 100, "{stats:?}");
+}
+
+#[test]
+fn loop_root_compaction_preserves_returned_global_and_indexed_objects_under_gc() {
+    const SOURCE: &str = r#"
+        var globalBox = { val: 1 };
+        function Pair(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        function spinAndReturn(arr, n) {
+            let cur = globalBox;
+            let picked = arr[0];
+            for (let i = 0; i < n; ++i) {
+                const tmp = new Pair(i, cur.val);
+                if ((i & 7) === 0) {
+                    globalBox = { val: tmp.a + 1 };
+                    cur = globalBox;
+                    picked = arr[i & 3];
+                }
+            }
+            return cur.val + picked.v;
+        }
+        const table = [{ v: 10 }, { v: 20 }, { v: 30 }, { v: 40 }];
+        let total = 0;
+        for (let iter = 0; iter < 50; ++iter) {
+            total += spinAndReturn(table, 64);
+        }
+        String(total);
+    "#;
+    let stats = differential(SOURCE, "3350");
+    assert!(stats.compiled >= 1, "{stats:?}");
+}
+
+#[test]
+fn depth_capped_cold_promotion_and_fast_refresh() {
+    const SOURCE: &str = r#"
+        function leaf(n, acc) {
+            if (n <= 0) return acc;
+            var next = function(k, sum) {
+                if (k <= 0) return sum;
+                return leaf(n - 1, sum + k);
+            };
+            return next(2, acc + n);
+        }
+        function d8(x) { return leaf(4, x); }
+        function d7(x) { return d8(x + 1); }
+        function d6(x) { return d7(x + 1); }
+        function d5(x) { return d6(x + 1); }
+        function d4(x) { return d5(x + 1); }
+        function d3(x) { return d4(x + 1); }
+        function d2(x) { return d3(x + 1); }
+        function d1(x) { return d2(x + 1); }
+        let total = 0;
+        for (let i = 0; i < 12; ++i) {
+            total += d1(i);
+        }
+        String(total);
+    "#;
+    let mut ctx = Context::builder().jit(true).build().expect("JIT context");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    ctx.with_jit_backend_mut(|backend| {
+        backend.optimizing = Tier::new(256, true);
+    });
+    let value = ctx.eval(Source::from_bytes(SOURCE)).expect("cold eval");
+    assert_eq!(value.to_string(&mut ctx).expect("string"), "366");
+    let stats = ctx
+        .with_jit_backend_mut(|backend| backend.optimizing.as_ref().expect("tier").stats())
+        .expect("backend");
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.direct >= 10, "{stats:?}");
+}
+
+#[test]
+fn inherited_valid_mask_method_elision_invalidation_and_deopt() {
+    const SOURCE: &str = r#"
+        function Box(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+        Box.prototype.getY = function() {
+            return this.y;
+        };
+        Box.prototype.add = function(a, b) {
+            if (a < 0) {
+                return Number(a) + this.x + b;
+            }
+            return this.x + a + b;
+        };
+        Box.prototype.bump = function(delta) {
+            if (delta === 999) {
+                return Number(delta) + this.x;
+            }
+            return this.x + delta;
+        };
+
+        function runLoop(boxes, mutateAt, deoptAt) {
+            let total = 0;
+            for (let i = 0; i < 40; ++i) {
+                const b = boxes[i & 3];
+                const other = boxes[(i + 1) & 3];
+                // Generalized method load: arguments include property load + nested call.
+                total += b.add(other.x, b.getY());
+                // Pure-push elidable method load with cold deopt inside inlined callee.
+                const delta = i === deoptAt ? 999 : 1;
+                total += b.bump(delta);
+                if (i === mutateAt) {
+                    Box.prototype.bump = function(d) { return this.x + d * 10; };
+                }
+            }
+            return total;
+        }
+
+        const boxes = [new Box(1, 2), new Box(3, 4), new Box(5, 6), new Box(7, 8)];
+        let sum = 0;
+        for (let iter = 0; iter < 30; ++iter) {
+            sum += runLoop(boxes, iter === 25 ? 20 : -1, iter === 22 ? 15 : -1);
+        }
+        String(sum);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.inlined >= 1000, "{stats:?}");
+    assert!(stats.shape_dispatches >= 1000, "{stats:?}");
+    assert!(stats.inherited_loads < stats.shape_dispatches, "{stats:?}");
+}
+
+#[test]
+fn array_push_cached_proto_guard_invalidation() {
+    const SOURCE: &str = r#"
+        let protoHits = 0;
+        function poisonProto() {
+            Object.defineProperty(Array.prototype, "1", {
+                set(v) { protoHits += v; },
+                configurable: true,
+            });
+        }
+        function pushBatch(n, poisonAt) {
+            let sum = 0;
+            const arr = [1];
+            arr.push(2);
+            for (let i = 0; i < n; ++i) {
+                const local = [i];
+                local.push(i + 1);
+                local.push(i + 2);
+                sum += local.length;
+                if (i === poisonAt) {
+                    poisonProto();
+                }
+            }
+            return sum;
+        }
+
+        let total = 0;
+        for (let iter = 0; iter < 40; ++iter) {
+            total += pushBatch(20, iter === 35 ? 10 : -1);
+            if (iter === 35) {
+                delete Array.prototype[1];
+            }
+        }
+        String(total + protoHits * 1000);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 10, "{stats:?}");
 }
