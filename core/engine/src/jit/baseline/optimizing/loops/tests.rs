@@ -1045,3 +1045,170 @@ fn early_return_is_an_exit_from_the_loop_kernel() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn wide_mac_and_peeled_carry_loop_match_interpreter() {
+    let stats = differential_opt(
+        r#"
+        var BI_DB = 28, BI_DV = 1 << 28, BI_DM = BI_DV - 1;
+        function am3(i, x, w, j, c, n) {
+            var xl = x & 0x3fff, xh = x >> 14;
+            var this_array = this.array;
+            var w_array = w.array;
+            while (--n >= 0) {
+                var l = this_array[i] & 0x3fff;
+                var h = this_array[i++] >> 14;
+                var m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                w_array[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+        function Big(arr, t) { this.array = arr; this.t = t; }
+        Big.prototype.am = am3;
+        function reduce(m, x, mpl, mph, um) {
+            var x_array = x.array;
+            for (var i = 0; i < m.t; ++i) {
+                var j = x_array[i] & 0x7fff;
+                var u0 = (j * mpl + (((j * mph + (x_array[i] >> 15) * mpl) & um) << 15)) & BI_DM;
+                j = i + m.t;
+                x_array[j] += m.am(0, u0, x, i, 0, m.t);
+                while (x_array[j] >= BI_DV) {
+                    x_array[j] -= BI_DV;
+                    x_array[++j]++;
+                }
+            }
+            return x_array[m.t] + x_array[m.t + 1] + (m.t > 0 ? x_array[2 * m.t - 1] : 0);
+        }
+        var m = new Big([], 19);
+        for (var k = 0; k < 19; ++k) m.array.push(((k * 1234567 + 98765) & BI_DM) | 1);
+        var x = new Big([], 40);
+        for (var k = 0; k < 42; ++k) x.array.push((k * 7654321 + 13579) & BI_DM);
+        var out = 0;
+        for (var r = 0; r < 12; ++r) {
+            for (var k = 0; k < 38; ++k) x.array[k] = ((k + r) * 3333333 + 17) & BI_DM;
+            x.array[38] = 0; x.array[39] = 0; x.array[40] = 0; x.array[41] = 0;
+            out = (out + reduce(m, x, 0x1234, 0x567, 0x1fff)) | 0;
+        }
+        // Dirty limb fallback + carry propagation + OOB bailout path
+        x.array[0] = BI_DV + 5;
+        var dirty_out = reduce(m, x, 0x1234, 0x567, 0x1fff);
+        // Zero-trip outer loop
+        var empty_m = new Big([1], 0);
+        var zero_out = reduce(empty_m, x, 1, 1, 1);
+        [out, dirty_out, zero_out].join('|');
+        "#,
+        "863351555|578723584|380754603",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 1000,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn square_to_single_and_wide_mac_match_interpreter() {
+    let stats = differential_opt(
+        r#"
+        var BI_DV = 1 << 28, BI_DM = BI_DV - 1;
+        function am3(i, x, w, j, c, n) {
+            var xl = x & 0x3fff, xh = x >> 14;
+            var this_array = this.array;
+            var w_array = w.array;
+            while (--n >= 0) {
+                var l = this_array[i] & 0x3fff;
+                var h = this_array[i++] >> 14;
+                var m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                w_array[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+        function Big(arr, t) { this.array = arr; this.t = t; }
+        Big.prototype.am = am3;
+        function squareTo(x, r) {
+            var x_array = x.array;
+            var r_array = r.array;
+            var i = r.t = 2 * x.t;
+            while (--i >= 0) r_array[i] = 0;
+            for (i = 0; i < x.t - 1; ++i) {
+                var c = x.am(i, x_array[i], r, 2 * i, 0, 1);
+                if ((r_array[i + x.t] += x.am(i + 1, 2 * x_array[i], r, 2 * i + 1, c, x.t - i - 1)) >= BI_DV) {
+                    r_array[i + x.t] -= BI_DV;
+                    r_array[i + x.t + 1] = 1;
+                }
+            }
+            if (r.t > 0) r_array[r.t - 1] += x.am(i, x_array[i], r, 2 * i, 0, 1);
+            var sum = 0;
+            for (var k = 0; k < r.t; ++k) sum = (sum + r_array[k]) | 0;
+            return sum;
+        }
+        var x = new Big([], 19);
+        for (var k = 0; k < 19; ++k) x.array.push(((k * 14987653 + 77777) & BI_DM) | 1);
+        var r = new Big([], 0);
+        for (var k = 0; k < 38; ++k) r.array.push(0);
+        var acc = 0;
+        for (var iter = 0; iter < 15; ++iter) {
+            x.array[iter % 19] = ((x.array[iter % 19] + 0x7654321) & BI_DM);
+            acc = (acc + squareTo(x, r)) | 0;
+        }
+        // Dirty limb + short lengths (t = 1, t = 2)
+        x.array[3] = BI_DV + 3;
+        var dirty = squareTo(x, r);
+        var x1 = new Big([0x0abcdef], 1);
+        var r1 = new Big([0, 0], 0);
+        var s1 = squareTo(x1, r1);
+        var x2 = new Big([0x0fffffff, 0x0fffffff], 2);
+        var r2 = new Big([0, 0, 0, 0], 0);
+        var s2 = squareTo(x2, r2);
+        [acc, dirty, s1, s2, r2.array.join(',')].join('|');
+        "#,
+        "329478897|618950643|49928685|536870910|1,0,268435454,268435455",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 1000,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn copy_and_fill_vectorized_loops_match_interpreter() {
+    let stats = differential_opt(
+        r#"
+        function drShift(src, dst, n, t) {
+            for (var i = n; i < t; ++i) dst[i - n] = src[i];
+            return dst[0] + dst[t - n - 1];
+        }
+        function zeroFill(arr, n) {
+            var i = n;
+            while (--i >= 0) arr[i] = 0;
+            return arr[0] + arr[n - 1];
+        }
+        var lengths = [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 38];
+        var acc = 0;
+        for (var rep = 0; rep < 12; ++rep) {
+            for (var li = 0; li < lengths.length; ++li) {
+                var len = lengths[li];
+                var a = [];
+                var b = [];
+                for (var k = 0; k < len + 4; ++k) {
+                    a.push((k * 131 + rep + 1) & 0xfffffff);
+                    b.push(999);
+                }
+                acc = (acc + zeroFill(b, len + 4)) | 0;
+                acc = (acc + drShift(a, b, 2, len + 2)) | 0;
+                // Overlapping in-place shift (src === dst, dst offset < src offset)
+                acc = (acc + drShift(a, a, 2, len + 2)) | 0;
+            }
+        }
+        String(acc);
+        "#,
+        "484464",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 500,
+        "{stats:?}"
+    );
+}
