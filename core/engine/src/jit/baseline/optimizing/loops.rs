@@ -63,6 +63,10 @@ use analysis::Layout;
 
 const MAX_REGISTERS: usize = 64;
 const MAX_OPERATIONS: usize = 256;
+/// Maximum loop bytecodes for an optimizing-tier plan site. Each site emits a
+/// per-operation jump table in `graph::emit`, so huge loops rarely pay back
+/// their compile-time CFG cost.
+const MAX_PLAN_OPERATIONS: usize = 80;
 const MAX_EXITS: usize = 8;
 const MAX_INPUTS: usize = 32;
 const MAX_ARRAYS: usize = 8;
@@ -124,7 +128,7 @@ impl Loops {
             threshold: if threshold < 8 {
                 threshold
             } else {
-                HOT_LOOP_ITERATIONS as u32
+                (HOT_LOOP_ITERATIONS as u32).saturating_mul(4)
             },
             work: 0,
         }
@@ -179,7 +183,10 @@ impl Loops {
         let range_count = ranges.len();
         let mut sites: Vec<_> = ranges
             .into_iter()
-            .filter_map(|(header, last)| Site::new(operations, &live, header, last, 1, true))
+            .filter_map(|(header, last)| {
+                let site = Site::new(operations, &live, header, last, 1, true)?;
+                site.validate_plan_site(code, operations).then_some(site)
+            })
             .collect();
         if sites.len() < range_count {
             // Functions with outer non-kernel loops (e.g. inner carry loops) wait a
@@ -188,7 +195,72 @@ impl Loops {
                 site.countdown.set(8);
             }
         }
+        // Drop strictly-nested inner loop sites whose entire body is already
+        // covered by an enclosing call-containing site (`Mode::Fast`, which
+        // refills preemption in place and never preemption-exits into the inner
+        // loop). Non-call 2D loops (`Mode::Standard`) keep their inner sites so
+        // preemption exits can resume inside the inner loop kernel.
+        if sites.len() > 1 {
+            let ranges: Vec<(u32, u32)> = sites
+                .iter()
+                .map(|s| {
+                    let min_pc = s.operations.iter().map(|o| o.pc).min().unwrap_or(s.header);
+                    let max_pc = s.operations.iter().map(|o| o.pc).max().unwrap_or(s.header);
+                    (min_pc, max_pc)
+                })
+                .collect();
+            let mut keep = vec![true; sites.len()];
+            for i in 0..sites.len() {
+                let (i_min, i_max) = ranges[i];
+                for j in 0..sites.len() {
+                    if i == j || !sites[j].has_calls {
+                        continue;
+                    }
+                    let (j_min, j_max) = ranges[j];
+                    if j_min <= i_min
+                        && i_max <= j_max
+                        && sites[j].header != sites[i].header
+                        && sites[i]
+                            .operations
+                            .iter()
+                            .all(|op| sites[j].operations.iter().any(|outer| outer.pc == op.pc))
+                    {
+                        keep[i] = false;
+                        break;
+                    }
+                }
+            }
+            let mut idx = 0;
+            sites.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
         sites.sort_unstable_by_key(|site| site.header);
+        let has_f64_ic = code
+            .element_ic
+            .iter()
+            .any(|ic| ic.indexed_kind() == Some(crate::vm::IndexedKind::DenseF64));
+        if !has_f64_ic {
+            let site_is_primary = |site: &Site| {
+                let has_inner_backedge = site.operations.iter().enumerate().any(|(idx, op)| {
+                    idx + 1 < site.operations.len()
+                        && std::iter::once(op.next)
+                            .chain(op.branch)
+                            .any(|target| matches!(target, Target::Inside(t) if t <= idx))
+                });
+                let has_bindings = site
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.step, Step::Hoisted(_, Source::Binding(_))));
+                site.has_calls || has_inner_backedge || has_bindings
+            };
+            let any_primary = sites.iter().any(site_is_primary);
+            if !any_primary && (sites.len() < range_count || sites.len() >= 2) {
+                sites.clear();
+            }
+        }
         sites.into_boxed_slice()
     }
 
@@ -583,6 +655,36 @@ impl CalleePlan {
             register_count: code.register_count as u8,
             operations: operations.into_boxed_slice(),
         })
+    }
+
+    fn is_inlinable(code: &CodeBlock) -> bool {
+        if !code.is_ordinary()
+            || code.is_class_constructor()
+            || !code.handlers.is_empty()
+            || code.has_function_scope()
+            || code.has_binding_identifier()
+            || code.this_mode == ThisMode::Lexical
+            || code.register_count as usize > MAX_REGISTERS
+        {
+            return false;
+        }
+        let Ok(baseline) = super::super::Plan::new(code) else {
+            return false;
+        };
+        if baseline.operations.is_empty() || baseline.operations.len() > MAX_CALLEE_OPERATIONS {
+            return false;
+        }
+        let mut has_return = false;
+        for op in &baseline.operations {
+            let Some(step) = CalleeStep::decode(&op.instruction) else {
+                return false;
+            };
+            has_return |= matches!(step, CalleeStep::Return);
+            if op.targets.len() > 1 {
+                return false;
+            }
+        }
+        has_return
     }
 }
 
@@ -999,7 +1101,13 @@ pub(in crate::jit::baseline) struct Site {
     fast_entry: Cell<*const u8>,
     pub(in crate::jit::baseline) header: u32,
     has_calls: bool,
+    use_deopt: bool,
     operations: Box<[LoopOperation]>,
+    /// Indices into `operations` that can be resumed via the caller's switch
+    /// table (`index == 0` is always slot 0).
+    resumable_ops: Box<[usize]>,
+    /// Compact resume slot for each operation index (`u16::MAX` if non-resumable).
+    op_to_resume_slot: Box<[u16]>,
     /// Bytecodes outside the loop that its branches reach.
     exits: ArrayVec<(u32, u64), MAX_EXITS>,
     kernels: RefCell<ArrayVec<Kernel, MAX_KERNELS>>,
@@ -1015,7 +1123,7 @@ impl Site {
     fn new(
         operations: &[Operation],
         live: &Liveness,
-        header: u32,
+        mut header: u32,
         last: usize,
         threshold: u32,
         allow_calls: bool,
@@ -1107,6 +1215,62 @@ impl Site {
         if !iterates {
             return None;
         }
+        // Boa compiles `for (init; cond; update) body` as:
+        //   Jump -> cond; [update]; cond -> exit; IncrementLoopIteration; body; Jump -> update
+        // When `first - 1` is an unconditional jump to `cond` inside the loop,
+        // `0..k` (`update`) is straight-line without calls/iterations/branches,
+        // and no edge from outside the loop targets any loop op other than `cond`,
+        // rotate the loop so `header = cond` (index 0). Iteration 0 then enters
+        // the loop kernel directly instead of executing boxed outside it.
+        // Skip rotation for nested 2D non-call loops where keeping the inner
+        // loop's preheader layout untouched avoids register-pressure overhead.
+        let has_inner_backedge = loop_operations.iter().enumerate().any(|(idx, op)| {
+            idx + 1 < loop_operations.len()
+                && std::iter::once(op.next)
+                    .chain(op.branch)
+                    .any(|target| matches!(target, Target::Inside(t) if t <= idx))
+        });
+        if first > 0
+            && (has_calls || !has_inner_backedge)
+            && let Instruction::Jump { address } = operations[first - 1].instruction
+            && let Some(entry_abs) = find(u32::from(address))
+            && entry_abs > first
+            && entry_abs <= last
+            && let Some(k) = indices[entry_abs - first]
+            && k > 0
+        {
+            let update_straight_line = (0..k).all(|idx| {
+                let op = &loop_operations[idx];
+                op.branch.is_none()
+                    && op.next == Target::Inside(idx + 1)
+                    && !matches!(op.step, Step::Iteration | Step::Call(_))
+            });
+            let entry_pc = operations[entry_abs].pc;
+            let single_entry = update_straight_line
+                && operations.iter().enumerate().all(|(op_idx, op)| {
+                    if op_idx >= first && op_idx <= last && member[op_idx - first] {
+                        return true;
+                    }
+                    successors(op).all(|succ| {
+                        succ == entry_pc
+                            || find(succ)
+                                .is_none_or(|t| !(t >= first && t <= last && member[t - first]))
+                    })
+                });
+            if single_entry {
+                let len = loop_operations.len();
+                let remap = |target: Target| match target {
+                    Target::Inside(idx) => Target::Inside((idx + len - k) % len),
+                    Target::Outside(exit) => Target::Outside(exit),
+                };
+                loop_operations.rotate_left(k);
+                for op in &mut loop_operations {
+                    op.next = remap(op.next);
+                    op.branch = op.branch.map(remap);
+                }
+                header = entry_pc;
+            }
+        }
         if allow_calls {
             let mut depths: Vec<Option<u8>> = vec![None; loop_operations.len()];
             depths[0] = Some(0);
@@ -1143,12 +1307,53 @@ impl Site {
                 op.depth = depth?;
             }
         }
+        let has_bindings = loop_operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Hoisted(_, Source::Binding(_))));
+        let use_deopt = allow_calls && !has_bindings;
+        let mut resumable_ops = Vec::new();
+        let mut op_to_resume_slot = vec![u16::MAX; loop_operations.len()];
+        op_to_resume_slot[0] = 0;
+        resumable_ops.push(0);
+        if !has_calls && !use_deopt {
+            for (index, op) in loop_operations.iter().enumerate().skip(1) {
+                let can_fail = match op.step {
+                    Step::Binary(_, _, _, Binary::Compare(_))
+                    | Step::Constant(..)
+                    | Step::Move(..)
+                    | Step::Not(..)
+                    | Step::Compare(..)
+                    | Step::Test(..)
+                    | Step::Named(..)
+                    | Step::Hoisted(..)
+                    | Step::Push(..)
+                    | Step::Pop(..)
+                    | Step::Jump => false,
+                    Step::Binary(..)
+                    | Step::Remainder(..)
+                    | Step::Update(..)
+                    | Step::Negate(..)
+                    | Step::Int32(..)
+                    | Step::Load(..)
+                    | Step::Store(..)
+                    | Step::Call(..)
+                    | Step::Iteration => true,
+                };
+                if can_fail {
+                    op_to_resume_slot[index] = resumable_ops.len() as u16;
+                    resumable_ops.push(index);
+                }
+            }
+        }
         Some(Self {
             countdown: Cell::new(threshold),
             fast_entry: Cell::new(ptr::null()),
             header,
             has_calls,
+            use_deopt,
             operations: loop_operations.into_boxed_slice(),
+            resumable_ops: resumable_ops.into_boxed_slice(),
+            op_to_resume_slot: op_to_resume_slot.into_boxed_slice(),
             exits,
             kernels: RefCell::default(),
             callee_wide: RefCell::default(),
@@ -1158,8 +1363,292 @@ impl Site {
         })
     }
 
+    /// Filter out loop sites that cannot pay back their `graph::emit` jump-table
+    /// and CFG compile cost: oversized loops, loops whose element ICs already
+    /// observed non-dense storage, and call-containing loops whose call sites
+    /// statically or via seeded ICs cannot be inlined.
+    fn validate_plan_site(&self, code: &CodeBlock, operations: &[Operation]) -> bool {
+        use crate::vm::IndexedKind;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Producer {
+            Unknown,
+            Undefined,
+            Binding,
+            Global,
+            Named(u32),
+            CallResult,
+            Other,
+        }
+
+        if self.operations.len() > MAX_PLAN_OPERATIONS {
+            return false;
+        }
+
+        let has_load = self
+            .operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Load(..)));
+        let has_store = self
+            .operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Store(..)));
+        if !self.has_calls && !has_load && !has_store && operations.len() > 150 {
+            return false;
+        }
+        for op in &self.operations {
+            let Ok(idx) = operations.binary_search_by_key(&op.pc, |o| o.pc) else {
+                continue;
+            };
+            match operations[idx].instruction {
+                Instruction::GetPropertyByValue { ic_index, .. }
+                | Instruction::GetPropertyByValuePush { ic_index, .. } => {
+                    if let Some(IndexedKind::DenseElement | IndexedKind::SparseData) = code
+                        .element_ic
+                        .get(usize::from(ic_index))
+                        .and_then(crate::vm::ElementIC::indexed_kind)
+                    {
+                        return false;
+                    }
+                }
+                Instruction::SetPropertyByValue { ic_index, .. } => {
+                    match code
+                        .element_ic
+                        .get(usize::from(ic_index))
+                        .and_then(crate::vm::ElementIC::indexed_kind)
+                    {
+                        Some(IndexedKind::DenseElement) => return false,
+                        Some(IndexedKind::SparseData)
+                            if has_load || self.has_calls || self.operations.len() > 10 =>
+                        {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !self.has_calls {
+            if has_load && has_store && self.operations.len() > 12 {
+                let mut load_objs = 0_u64;
+                let mut store_objs = 0_u64;
+                let mut has_dec = false;
+                let mut has_inc = false;
+                for op in &self.operations {
+                    match op.step {
+                        Step::Load(_, obj, _, _) => load_objs |= bit(usize::from(obj)),
+                        Step::Store(obj, _, _) => store_objs |= bit(usize::from(obj)),
+                        Step::Update(_, _, -1) => has_dec = true,
+                        Step::Update(_, _, 1) => has_inc = true,
+                        _ => {}
+                    }
+                }
+                if has_dec && !has_inc && (load_objs & store_objs) == 0 {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        let merge = |a: Producer, b: Producer| {
+            if a == b {
+                a
+            } else if a == Producer::CallResult || b == Producer::CallResult {
+                Producer::CallResult
+            } else {
+                Producer::Other
+            }
+        };
+
+        let count = self.operations.len();
+        let mut reg_in: Vec<Option<[Producer; MAX_REGISTERS]>> = vec![None; count];
+        let mut stack_in: Vec<Option<ArrayVec<Producer, MAX_LOOP_OPERANDS>>> = vec![None; count];
+        reg_in[0] = Some([Producer::Unknown; MAX_REGISTERS]);
+        stack_in[0] = Some(ArrayVec::new());
+        let mut work = vec![0_usize];
+
+        while let Some(index) = work.pop() {
+            let mut regs = reg_in[index].expect("visited regs");
+            let mut stack = stack_in[index].clone().expect("visited stack");
+            let op = &self.operations[index];
+            match op.step {
+                Step::Constant(dst, Kind::Undefined, _) => {
+                    regs[usize::from(dst)] = Producer::Undefined;
+                }
+                Step::Hoisted(dst, Source::Binding(_)) => {
+                    regs[usize::from(dst)] = Producer::Binding;
+                }
+                Step::Hoisted(dst, Source::Global { .. }) => {
+                    regs[usize::from(dst)] = Producer::Global;
+                }
+                Step::Named(dst, obj, ic, length) => {
+                    if regs[usize::from(obj)] == Producer::CallResult {
+                        return false;
+                    }
+                    regs[usize::from(dst)] = if length {
+                        Producer::Other
+                    } else {
+                        Producer::Named(ic)
+                    };
+                }
+                Step::Load(dst, obj, _, _) => {
+                    if regs[usize::from(obj)] == Producer::CallResult {
+                        return false;
+                    }
+                    regs[usize::from(dst)] = Producer::Other;
+                }
+                Step::Store(obj, _, _) => {
+                    if regs[usize::from(obj)] == Producer::CallResult {
+                        return false;
+                    }
+                }
+                Step::Move(dst, src) => {
+                    regs[usize::from(dst)] = regs[usize::from(src)];
+                }
+                Step::Push(src) => {
+                    let _ = stack.try_push(regs[usize::from(src)]);
+                }
+                Step::Pop(dst) => {
+                    let popped = stack.pop().unwrap_or(Producer::Other);
+                    if let Some(dst) = dst {
+                        regs[usize::from(dst)] = if popped == Producer::CallResult {
+                            Producer::CallResult
+                        } else {
+                            Producer::Other
+                        };
+                    }
+                }
+                Step::Call(argc) => {
+                    let needed = usize::from(argc) + 2;
+                    if stack.len() < needed {
+                        return false;
+                    }
+                    let base = stack.len() - needed;
+                    let recv = stack[base];
+                    let callee = stack[base + 1];
+                    if callee == Producer::Binding || recv == Producer::CallResult {
+                        return false;
+                    }
+                    if !code.strict()
+                        && (recv == Producer::Undefined
+                            || (callee == Producer::Global && recv == Producer::Unknown))
+                    {
+                        return false;
+                    }
+                    let is_void = match op.next {
+                        Target::Inside(next_idx) => match self.operations[next_idx].step {
+                            Step::Pop(None) => true,
+                            Step::Pop(Some(dst)) => {
+                                let next_live = match self.operations[next_idx].next {
+                                    Target::Inside(after) => self.operations[after].live,
+                                    Target::Outside(exit) => self.exits[exit].1,
+                                };
+                                (next_live & bit(usize::from(dst))) == 0
+                            }
+                            _ => false,
+                        },
+                        Target::Outside(_) => false,
+                    };
+                    let has_dec = self
+                        .operations
+                        .iter()
+                        .any(|op| matches!(op.step, Step::Update(_, _, -1)));
+                    let has_inc = self
+                        .operations
+                        .iter()
+                        .any(|op| matches!(op.step, Step::Update(_, _, 1)));
+                    let reject_unseeded = is_void
+                        || (recv == Producer::Global && !has_store)
+                        || (!has_load && has_store && has_dec && !has_inc);
+                    if let Producer::Named(ic) = callee {
+                        if let Some(ic_ref) = code.ic.get(ic as usize) {
+                            let inherited = ic_ref.native_inherited_slots();
+                            let own = ic_ref.native_own_snapshots();
+                            if !inherited.is_empty() && own.is_empty() {
+                                let any_inlinable = inherited.iter().any(|slot| {
+                                    let Some(obj) = slot.value.as_object_borrowed() else {
+                                        return false;
+                                    };
+                                    if !OrdinaryFunction::is_function_object(&obj)
+                                        || obj.try_borrow().is_err()
+                                    {
+                                        return false;
+                                    }
+                                    let Some(ord) = obj.downcast_ref::<OrdinaryFunction>() else {
+                                        return false;
+                                    };
+                                    if ord.environments.len() != 0 {
+                                        return false;
+                                    }
+                                    ord.compiled_code_gc()
+                                        .is_some_and(|c| CalleePlan::is_inlinable(&c))
+                                });
+                                if !any_inlinable {
+                                    return false;
+                                }
+                            } else if reject_unseeded {
+                                return false;
+                            }
+                        } else if reject_unseeded {
+                            return false;
+                        }
+                    } else if reject_unseeded {
+                        return false;
+                    }
+                    stack.truncate(base);
+                    let _ = stack.try_push(Producer::CallResult);
+                }
+                step => {
+                    let (_, writes) = step.effects();
+                    let mut mask = writes;
+                    while mask != 0 {
+                        let reg = mask.trailing_zeros() as usize;
+                        regs[reg] = Producer::Other;
+                        mask &= mask - 1;
+                    }
+                }
+            }
+            for succ in std::iter::once(op.next).chain(op.branch) {
+                let Target::Inside(target_idx) = succ else {
+                    continue;
+                };
+                match (&mut reg_in[target_idx], &mut stack_in[target_idx]) {
+                    (None, None) => {
+                        reg_in[target_idx] = Some(regs);
+                        stack_in[target_idx] = Some(stack.clone());
+                        work.push(target_idx);
+                    }
+                    (Some(existing_regs), Some(existing_stack)) => {
+                        let mut changed = false;
+                        for (slot, &incoming) in existing_regs.iter_mut().zip(&regs) {
+                            let merged = merge(*slot, incoming);
+                            if merged != *slot {
+                                *slot = merged;
+                                changed = true;
+                            }
+                        }
+                        for (slot, &incoming) in existing_stack.iter_mut().zip(&stack) {
+                            let merged = merge(*slot, incoming);
+                            if merged != *slot {
+                                *slot = merged;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            work.push(target_idx);
+                        }
+                    }
+                    _ => unreachable!("reg_in and stack_in stay in sync"),
+                }
+            }
+        }
+        true
+    }
+
     pub(super) const fn has_calls(&self) -> bool {
-        self.has_calls
+        self.has_calls || self.use_deopt
     }
 
     pub(in crate::jit::baseline) fn signature(
@@ -1214,9 +1703,7 @@ impl Site {
         builder.set_cold_block(preempt);
         let resume_points: Vec<_> = std::iter::once(interpret)
             .chain(
-                self.operations
-                    .iter()
-                    .map(|op| op.pc)
+                self.operation_pcs()
                     .chain(self.exits.iter().map(|(pc, _)| *pc))
                     .map(|pc| blocks[&pc]),
             )
@@ -1266,7 +1753,9 @@ impl Site {
     }
 
     pub(super) fn operation_pcs(&self) -> impl Iterator<Item = u32> + '_ {
-        self.operations.iter().map(|op| op.pc)
+        self.resumable_ops
+            .iter()
+            .map(|&index| self.operations[index].pc)
     }
 
     pub(super) fn exit_pcs(&self) -> impl Iterator<Item = u32> + '_ {
@@ -1274,7 +1763,9 @@ impl Site {
     }
 
     pub(super) fn all_pcs_in(&self, blocks: &FxHashMap<u32, Block>) -> bool {
-        self.operation_pcs()
+        self.operations
+            .iter()
+            .map(|op| op.pc)
             .chain(self.exit_pcs())
             .all(|pc| blocks.contains_key(&pc))
     }
@@ -1283,22 +1774,30 @@ impl Site {
     /// kernel ran.
     fn resume_point(&self, target: Target) -> u32 {
         let index = match target {
-            Target::Inside(index) => index,
-            Target::Outside(index) => self.operations.len() + index,
+            Target::Inside(index) => {
+                let slot = self.op_to_resume_slot[index];
+                debug_assert_ne!(slot, u16::MAX, "resuming at non-resumable loop op");
+                usize::from(slot)
+            }
+            Target::Outside(index) => self.resumable_ops.len() + index,
         };
         index as u32 + 1
     }
 
     fn preempt_resume_point(&self) -> u32 {
-        (self.operations.len() + self.exits.len() + 1) as u32
+        (self.resumable_ops.len() + self.exits.len() + 1) as u32
     }
 
     fn preempt_resume_point_for(&self, target: Target) -> u32 {
         let offset = match target {
-            Target::Inside(index) => index,
-            Target::Outside(index) => self.operations.len() + index,
+            Target::Inside(index) => {
+                let slot = self.op_to_resume_slot[index];
+                debug_assert_ne!(slot, u16::MAX, "preempting at non-resumable loop op");
+                usize::from(slot)
+            }
+            Target::Outside(index) => self.resumable_ops.len() + index,
         };
-        (self.operations.len() + self.exits.len() + 1 + offset) as u32
+        (self.resumable_ops.len() + self.exits.len() + 1 + offset) as u32
     }
 
     fn target_pc(&self, target: Target) -> u32 {
@@ -1375,9 +1874,14 @@ impl Site {
             .saturating_sub(cost)
             .min(MAX_BALANCE);
         self.balance.set(balance);
-        // A resume at the header without an iteration made no progress.
-        // Entering again would fail the same check.
-        if balance <= -MAX_BALANCE || (exit.iterations == 0 && exit.target == Target::Inside(0)) {
+        // A resume at the header without an iteration made no progress, and a
+        // zero-iteration non-overflow guard failure in `use_deopt` mode forces
+        // a full function deopt without making loop progress.
+        if balance <= -MAX_BALANCE
+            || (exit.iterations == 0
+                && (exit.target == Target::Inside(0)
+                    || (self.use_deopt && exit.failed == Some(Failure::Other))))
+        {
             self.balance.set(0);
             self.delay();
         } else {
@@ -1387,29 +1891,32 @@ impl Site {
 
     #[cold]
     #[inline(never)]
-    fn compile_and_run_optimized(
+    fn compile_optimized(
         &self,
         context: &mut Context,
         tier_ptr: *mut Tier,
         env: &mut OptimizedLoopEnv<'_>,
         loop_iterations: *mut u64,
-    ) -> Option<(Completed, *const u8)> {
+    ) -> Option<CompiledOptimized> {
         if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
             self.delay();
             return None;
         }
-        self.attempts.set(self.attempts.get() + 1);
         let mut compile_with_tier = |tier: &mut Tier, context: &mut Context| {
+            self.attempts.set(self.attempts.get() + 1);
             let clock = CompileClock::start();
             let kernel = Layout::new_optimized(self, env)
                 .and_then(|layout| emit::compile(tier, self, layout, Some(env.function)));
             Tier::record_compile_time(&mut tier.stats, clock);
             let kernel = kernel?;
             tier.stats.loop_compiled += 1;
-            let fast_entry = kernel.fast_entry.unwrap_or(ptr::null());
+            if let Some(fast) = kernel.fast_entry {
+                self.kernels.borrow_mut().push(kernel);
+                return Some(CompiledOptimized::Fast(fast));
+            }
             let exit = kernel.run_optimized(context, env, loop_iterations);
             self.kernels.borrow_mut().push(kernel);
-            exit.map(|completed| (completed, fast_entry))
+            exit.map(CompiledOptimized::Standard)
         };
         if tier_ptr.is_null() {
             with_native_backend(context, |context, backend| {
@@ -1423,43 +1930,6 @@ impl Site {
             // re-enters `Tier` except through this cold non-reentrant helper.
             let tier = unsafe { &mut *tier_ptr };
             compile_with_tier(tier, context)
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn compile_fast_only_optimized(
-        &self,
-        context: &mut Context,
-        tier_ptr: *mut Tier,
-        env: &OptimizedLoopEnv<'_>,
-    ) -> Option<*const u8> {
-        if self.kernels.borrow().is_full() || self.attempts.get() >= MAX_ATTEMPTS {
-            self.delay();
-            return None;
-        }
-        self.attempts.set(self.attempts.get() + 1);
-        let compile_with_tier = |tier: &mut Tier| {
-            let clock = CompileClock::start();
-            let kernel = Layout::new_optimized(self, env)
-                .and_then(|layout| emit::compile(tier, self, layout, Some(env.function)));
-            Tier::record_compile_time(&mut tier.stats, clock);
-            let kernel = kernel?;
-            let fast_entry = kernel.fast_entry?;
-            tier.stats.loop_compiled += 1;
-            self.kernels.borrow_mut().push(kernel);
-            Some(fast_entry)
-        };
-        if tier_ptr.is_null() {
-            with_native_backend(context, |_, backend| {
-                let tier = backend.optimizing.as_deref_mut()?;
-                compile_with_tier(tier)
-            })
-            .flatten()
-        } else {
-            // SAFETY: see `compile_and_run_optimized`.
-            let tier = unsafe { &mut *tier_ptr };
-            compile_with_tier(tier)
         }
     }
 
@@ -1488,79 +1958,9 @@ enum LoopEnterOutcome {
     Preempt(Target),
 }
 
-#[inline]
-fn extract_one_view(owner: *const JsValue, is_double: u8) -> Option<View> {
-    // SAFETY: fast-entry caller guarantees `owner` points to a live `JsValue`
-    // (either an activation-rooted slot or an own/inherited property slot of a
-    // rooted object that cannot be mutated or collected during extraction).
-    let object = (unsafe { owner.as_ref() })?.as_object_borrowed()?;
-    if !object.is_array() {
-        return None;
-    }
-    let mut borrowed = object.try_borrow_mut().ok()?;
-    let view = match (&mut borrowed.properties_mut().indexed_properties, is_double) {
-        (IndexedProperties::DenseI32(values), 0) => View {
-            data: values.as_mut_ptr().cast(),
-            len: values.len() as u64,
-        },
-        (IndexedProperties::DenseF64(values), 1) => View {
-            data: values.as_mut_ptr().cast(),
-            len: values.len() as u64,
-        },
-        _ => return None,
-    };
-    if view.len > i32::MAX as u64 {
-        return None;
-    }
-    Some(view)
-}
-
-extern "C" fn extract_fast_view_1(owner: *const JsValue, is_double: u8, out: *mut View) -> u8 {
-    let Some(view) = extract_one_view(owner, is_double) else {
-        return 0;
-    };
-    // SAFETY: caller provides a writable `View` stack slot.
-    unsafe { out.write(view) };
-    1
-}
-
-extern "C" fn extract_fast_view_2(
-    owner0: *const JsValue,
-    is_double0: u8,
-    owner1: *const JsValue,
-    is_double1: u8,
-    out: *mut View,
-) -> u8 {
-    let Some(v0) = extract_one_view(owner0, is_double0) else {
-        return 0;
-    };
-    let Some(v1) = extract_one_view(owner1, is_double1) else {
-        return 0;
-    };
-    // SAFETY: caller provides a writable 2-element `View` stack buffer.
-    unsafe {
-        out.write(v0);
-        out.add(1).write(v1);
-    }
-    1
-}
-
-extern "C" fn extract_fast_view_n(
-    owners: *const *const JsValue,
-    kinds_mask: u64,
-    count: usize,
-    out: *mut View,
-) -> u8 {
-    for index in 0..count {
-        // SAFETY: caller provides `count` valid owner pointers and `count` writable `View` slots.
-        let owner = unsafe { *owners.add(index) };
-        let is_double = ((kinds_mask >> index) & 1) as u8;
-        let Some(view) = extract_one_view(owner, is_double) else {
-            return 0;
-        };
-        unsafe { out.add(index).write(view) };
-    }
-    1
+enum CompiledOptimized {
+    Fast(*const u8),
+    Standard(Completed),
 }
 
 /// Fill a contiguous interval in one operation. The kernel proves that the
@@ -1623,6 +2023,214 @@ extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value
     }
     if let Some(slot) = new_length {
         properties.storage[slot] = JsValue::new(end as i32);
+    }
+    1
+}
+
+enum DenseGrow {
+    Denied,
+    SameLength,
+    GrowSlot(usize),
+}
+
+fn check_dense_grow<T: ?Sized>(
+    array: &crate::object::Object<T>,
+    start: usize,
+    end: usize,
+) -> DenseGrow {
+    let properties = array.properties();
+    let len = match &properties.indexed_properties {
+        IndexedProperties::DenseI32(values) => values.len(),
+        IndexedProperties::DenseF64(values) => values.len(),
+        _ => return DenseGrow::Denied,
+    };
+    if start > len {
+        return DenseGrow::Denied;
+    }
+    if end <= len {
+        return DenseGrow::SameLength;
+    }
+    if !array.extensible
+        || !ordinary_prototypes_without(&properties.shape, 4, &|map| {
+            map.index_property_keys().len() != 0
+        })
+    {
+        return DenseGrow::Denied;
+    }
+    let Some(slot) = properties.shape.lookup(&StaticJsStrings::LENGTH.into()) else {
+        return DenseGrow::Denied;
+    };
+    if slot.attributes.is_accessor_descriptor() {
+        return DenseGrow::Denied;
+    }
+    let Some(old_len) = properties.storage[slot.index as usize].as_number() else {
+        return DenseGrow::Denied;
+    };
+    if end as f64 > old_len {
+        if !slot.attributes.contains(SlotAttributes::WRITABLE) {
+            return DenseGrow::Denied;
+        }
+        DenseGrow::GrowSlot(slot.index as usize)
+    } else {
+        DenseGrow::SameLength
+    }
+}
+
+/// Copy a contiguous interval between dense arrays in one operation. Handles
+/// growing the destination and aliased `src === dst` copies when the loop
+/// direction matches non-propagating `memmove` (`copy_within`) semantics.
+extern "C" fn copy_fast_dense(
+    src_owner: *const JsValue,
+    dst_owner: *const JsValue,
+    src_start: i64,
+    dst_start: i64,
+    len: i64,
+    stride_sign: i8,
+) -> u8 {
+    if src_start < 0 || dst_start < 0 || len <= 0 || (stride_sign != 1 && stride_sign != -1) {
+        return 0;
+    }
+    let (Some(src_end), Some(dst_end)) = (src_start.checked_add(len), dst_start.checked_add(len))
+    else {
+        return 0;
+    };
+    if src_end > i64::from(i32::MAX) || dst_end > i64::from(i32::MAX) {
+        return 0;
+    }
+    // SAFETY: the guarded fast-entry inputs keep both array owners live.
+    let Some(src_obj) = (unsafe { src_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(dst_obj) = (unsafe { dst_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    if !src_obj.is_array() || !dst_obj.is_array() {
+        return 0;
+    }
+    let (src_start, src_end, dst_start, dst_end) = (
+        src_start as usize,
+        src_end as usize,
+        dst_start as usize,
+        dst_end as usize,
+    );
+
+    if JsObject::equals(&src_obj, &dst_obj) {
+        let overlaps = dst_start < src_end && src_start < dst_end;
+        if overlaps && dst_start != src_start {
+            if stride_sign > 0 && dst_start > src_start {
+                return 0;
+            }
+            if stride_sign < 0 && dst_start < src_start {
+                return 0;
+            }
+        }
+        let Ok(mut array) = dst_obj.try_borrow_mut() else {
+            return 0;
+        };
+        let cur_len = match &array.properties().indexed_properties {
+            IndexedProperties::DenseI32(values) => values.len(),
+            IndexedProperties::DenseF64(values) => values.len(),
+            _ => return 0,
+        };
+        if src_end > cur_len {
+            return 0;
+        }
+        let grow = check_dense_grow(&array, dst_start, dst_end);
+        if matches!(grow, DenseGrow::Denied) {
+            return 0;
+        }
+        let properties = array.properties_mut();
+        match &mut properties.indexed_properties {
+            IndexedProperties::DenseI32(values) => {
+                if dst_end > values.len() {
+                    values.resize(dst_end, 0);
+                }
+                if dst_start != src_start {
+                    values.copy_within(src_start..src_end, dst_start);
+                }
+            }
+            IndexedProperties::DenseF64(values) => {
+                if dst_end > values.len() {
+                    values.resize(dst_end, 0.0);
+                }
+                if dst_start != src_start {
+                    values.copy_within(src_start..src_end, dst_start);
+                }
+            }
+            _ => return 0,
+        }
+        if let DenseGrow::GrowSlot(slot) = grow {
+            properties.storage[slot] = JsValue::new(dst_end as i32);
+        }
+        return 1;
+    }
+
+    let Ok(src_arr) = src_obj.try_borrow() else {
+        return 0;
+    };
+    let Ok(mut dst_arr) = dst_obj.try_borrow_mut() else {
+        return 0;
+    };
+    let src_len = match &src_arr.properties().indexed_properties {
+        IndexedProperties::DenseI32(values) => values.len(),
+        IndexedProperties::DenseF64(values) => values.len(),
+        _ => return 0,
+    };
+    if src_end > src_len {
+        return 0;
+    }
+    let grow = check_dense_grow(&dst_arr, dst_start, dst_end);
+    if matches!(grow, DenseGrow::Denied) {
+        return 0;
+    }
+    let dst_props = dst_arr.properties_mut();
+    match (
+        &src_arr.properties().indexed_properties,
+        &mut dst_props.indexed_properties,
+    ) {
+        (IndexedProperties::DenseI32(src), IndexedProperties::DenseI32(dst)) => {
+            if dst_end > dst.len() {
+                if dst_start < dst.len() {
+                    let mid = dst.len() - dst_start;
+                    dst[dst_start..].copy_from_slice(&src[src_start..src_start + mid]);
+                    dst.extend_from_slice(&src[src_start + mid..src_end]);
+                } else {
+                    dst.extend_from_slice(&src[src_start..src_end]);
+                }
+            } else {
+                dst[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
+            }
+        }
+        (IndexedProperties::DenseF64(src), IndexedProperties::DenseF64(dst)) => {
+            if dst_end > dst.len() {
+                if dst_start < dst.len() {
+                    let mid = dst.len() - dst_start;
+                    dst[dst_start..].copy_from_slice(&src[src_start..src_start + mid]);
+                    dst.extend_from_slice(&src[src_start + mid..src_end]);
+                } else {
+                    dst.extend_from_slice(&src[src_start..src_end]);
+                }
+            } else {
+                dst[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
+            }
+        }
+        (IndexedProperties::DenseI32(src), IndexedProperties::DenseF64(dst)) => {
+            if dst_end > dst.len() {
+                dst.resize(dst_end, 0.0);
+            }
+            for (d, &s) in dst[dst_start..dst_end]
+                .iter_mut()
+                .zip(&src[src_start..src_end])
+            {
+                *d = f64::from(s);
+            }
+        }
+        _ => return 0,
+    }
+    if let DenseGrow::GrowSlot(slot) = grow {
+        dst_props.storage[slot] = JsValue::new(dst_end as i32);
     }
     1
 }
@@ -1839,6 +2447,35 @@ extern "C" fn read_fast_global_fallback(
 
 #[cold]
 #[inline(never)]
+extern "C" fn refill_fast_preemption(
+    activation_ptr: *mut super::Activation,
+    loop_iterations: *mut u64,
+    unaccounted_iters: u64,
+    add_to_loop_iters: u8,
+) -> u64 {
+    // SAFETY: the optimizing caller has exclusive access to activation and context.
+    let context = unsafe { &mut *(*activation_ptr).context };
+    let activation = unsafe { &*activation_ptr };
+    if context.check_jit_preemption().is_err() {
+        return 0;
+    }
+    activation.loop_iterations.set(
+        activation
+            .loop_iterations
+            .get()
+            .saturating_add(unaccounted_iters),
+    );
+    if add_to_loop_iters != 0 && !loop_iterations.is_null() {
+        // SAFETY: emitter passes a live stack slot when loop iterations are tracked.
+        unsafe {
+            *loop_iterations = (*loop_iterations).wrapping_add(unaccounted_iters);
+        }
+    }
+    u64::from(context.preemption_countdown.max(1).cast_unsigned())
+}
+
+#[cold]
+#[inline(never)]
 #[allow(
     clippy::too_many_arguments,
     reason = "cold failure epilogue for fast-entry loop kernels"
@@ -1886,9 +2523,6 @@ extern "C" fn finish_fast_failure(
     };
     if failure == Failure::Preempt {
         site.countdown.set(1);
-        if context.check_jit_preemption().is_ok() {
-            return site.resume_point(target);
-        }
         // SAFETY: shared `activation` reference is no longer used below.
         unsafe { (*activation_ptr).preempted = true };
         return site.preempt_resume_point_for(target);
@@ -1912,6 +2546,27 @@ extern "C" fn finish_fast_failure(
     site.resume_point(target)
 }
 
+fn clear_dead_unspilled_registers(site: &Site, live: u64, registers: *mut NativeValue) {
+    let mut dead = site.written_registers() & !live & !site.spill_registers();
+    if dead == 0 {
+        return;
+    }
+    let undef = NativeValue {
+        bits: JsValue::undefined().jit_bits(),
+        owner: ptr::null(),
+    };
+    while dead != 0 {
+        let reg = dead.trailing_zeros() as usize;
+        // SAFETY: `registers` points to the caller's register buffer of length
+        // `code.register_count`, and every register bit in `written_registers()`
+        // is strictly below `code.register_count`.
+        unsafe {
+            registers.add(reg).write(undef);
+        }
+        dead &= dead - 1;
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(
@@ -1921,6 +2576,7 @@ extern "C" fn finish_fast_failure(
 extern "C" fn finish_fast_deopt_outer(
     activation_ptr: *mut super::Activation,
     site: *const Site,
+    outer_registers: *mut NativeValue,
     loop_iterations: *mut u64,
     op_index: u32,
     failure_code: u8,
@@ -1950,11 +2606,16 @@ extern "C" fn finish_fast_deopt_outer(
             .get()
             .saturating_add(unaccounted_iters),
     );
-    let operands = unsafe { std::slice::from_raw_parts(operands_ptr, depth as usize) }
-        .iter()
-        .map(|value| unsafe { value.clone_value() })
-        .collect();
+    let operands = if depth == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(operands_ptr, depth as usize) }
+            .iter()
+            .map(|value| unsafe { value.clone_value() })
+            .collect()
+    };
     let op = &site.operations[op_index as usize];
+    clear_dead_unspilled_registers(site, op.live, outer_registers);
     activation.loop_deopt = Some(LoopDeopt {
         pc: op.pc,
         operands,
@@ -1996,6 +2657,7 @@ struct CalleeDeoptFrame {
     callee_iters: u64,
     unaccounted_iters: u64,
     callee_live_mask: u64,
+    outer_registers: *mut NativeValue,
     outer_operands: *const NativeValue,
     callee_inputs: *const NativeValue,
     callee_regs: *const NativeValue,
@@ -2016,6 +2678,8 @@ extern "C" fn finish_fast_deopt_callee(
     let frame = unsafe { &*frame_ptr };
     let context = unsafe { &mut *(*activation_ptr).context };
     let activation = unsafe { &mut *activation_ptr };
+    let outer_live = site.operations[frame.outer_op_index as usize].live;
+    clear_dead_unspilled_registers(site, outer_live, frame.outer_registers);
     context.preemption_countdown = context
         .preemption_countdown
         .saturating_sub(i32::try_from(frame.unaccounted_iters).unwrap_or(i32::MAX));
@@ -2141,36 +2805,38 @@ pub(super) extern "C" fn enter_optimized_loop(
         return site.preempt_resume_point_for(Target::Inside(0));
     }
 
-    if site.has_calls {
-        // Copy active fast-entry pointers and release `site.kernels` borrow before invoking
-        // any kernel, since a cold overflow exit may clear `site.kernels`.
-        let entries: ArrayVec<*const u8, MAX_KERNELS> = site
-            .kernels
-            .borrow()
-            .iter()
-            .filter_map(|kernel| kernel.fast_entry)
-            .collect();
-        for fast in entries {
-            site.fast_entry.set(fast);
-            // SAFETY: `fast` has the `FastEntry` ABI compiled into `Tier`'s module.
-            let entry: FastEntry = unsafe { std::mem::transmute(fast) };
-            let resume = entry(
-                activation_ptr,
-                registers,
-                receiver_bits,
-                receiver_owner,
-                callee_owner,
-                loop_iterations,
-            );
-            if resume != 0 {
-                return resume;
-            }
+    // Copy active fast-entry pointers and release `site.kernels` borrow before invoking
+    // any kernel, since a cold overflow exit may clear `site.kernels`.
+    let fast_entries: ArrayVec<*const u8, MAX_KERNELS> = site
+        .kernels
+        .borrow()
+        .iter()
+        .filter_map(|kernel| kernel.fast_entry)
+        .collect();
+    for fast in fast_entries {
+        site.fast_entry.set(fast);
+        // SAFETY: `fast` has the `FastEntry` ABI compiled into `Tier`'s module.
+        let entry: FastEntry = unsafe { std::mem::transmute(fast) };
+        let resume = entry(
+            activation_ptr,
+            registers,
+            receiver_bits,
+            receiver_owner,
+            callee_owner,
+            loop_iterations,
+        );
+        if resume != 0 {
+            return resume;
         }
+    }
+
+    let result = {
         // SAFETY: emitter sized `registers` to `function.code().register_count`.
         let registers_slice = unsafe {
             std::slice::from_raw_parts_mut(registers, function.code().register_count as usize)
         };
-        let env = OptimizedLoopEnv {
+        let mut env = OptimizedLoopEnv {
+            // SAFETY: shared reference ends before any mutable write to `activation_ptr`.
             activation: unsafe { &*activation_ptr },
             function,
             registers: registers_slice,
@@ -2180,8 +2846,26 @@ pub(super) extern "C" fn enter_optimized_loop(
             },
             callee: callee_owner,
         };
-        if let Some(fast) = site.compile_fast_only_optimized(context, tier_ptr, &env) {
+        let matched = if site.has_calls || site.use_deopt {
+            None
+        } else {
+            let kernels = site.kernels.borrow();
+            kernels
+                .iter()
+                .find_map(|kernel| kernel.run_optimized(context, &mut env, loop_iterations))
+                .map(CompiledOptimized::Standard)
+        };
+        matched.or_else(|| site.compile_optimized(context, tier_ptr, &mut env, loop_iterations))
+    };
+
+    let exit = match result {
+        Some(CompiledOptimized::Fast(fast)) => {
+            if site.countdown.get() == 0 {
+                site.countdown.set(1);
+            }
             site.fast_entry.set(fast);
+            // SAFETY: `fast` has the `FastEntry` ABI compiled into `Tier`'s module,
+            // and `env` / `registers_slice` have been dropped above.
             let entry: FastEntry = unsafe { std::mem::transmute(fast) };
             let resume = entry(
                 activation_ptr,
@@ -2194,73 +2878,41 @@ pub(super) extern "C" fn enter_optimized_loop(
             if resume != 0 {
                 return resume;
             }
+            site.delay();
+            return 0;
         }
-        site.delay();
-        return 0;
-    }
-
-    // SAFETY: emitter sized `registers` to `function.code().register_count`.
-    let registers = unsafe {
-        std::slice::from_raw_parts_mut(registers, function.code().register_count as usize)
-    };
-    let mut env = OptimizedLoopEnv {
-        // SAFETY: shared reference ends before any mutable write to `activation_ptr`.
-        activation: unsafe { &*activation_ptr },
-        function,
-        registers,
-        receiver: NativeValue {
-            bits: receiver_bits,
-            owner: receiver_owner,
-        },
-        callee: callee_owner,
-    };
-
-    let matched = {
-        let kernels = site.kernels.borrow();
-        kernels.iter().find_map(|kernel| {
-            let fast = kernel.fast_entry.unwrap_or(ptr::null());
-            kernel
-                .run_optimized(context, &mut env, loop_iterations)
-                .map(|completed| (completed, fast))
-        })
-    };
-    let (exit, mut fast_entry) = if let Some(matched) = matched {
-        matched
-    } else {
-        let Some(compiled) =
-            site.compile_and_run_optimized(context, tier_ptr, &mut env, loop_iterations)
-        else {
+        Some(CompiledOptimized::Standard(exit)) => exit,
+        None => {
             if site.countdown.get() == 0 {
                 site.delay();
             }
             return 0;
-        };
-        compiled
+        }
     };
 
-    env.activation
+    // SAFETY: `env` was dropped above; shared reference ends before any mutable write.
+    let activation = unsafe { &*activation_ptr };
+    activation
         .loop_entries
-        .set(env.activation.loop_entries.get() + 1);
-    env.activation.loop_iterations.set(
-        env.activation
+        .set(activation.loop_entries.get() + 1);
+    activation.loop_iterations.set(
+        activation
             .loop_iterations
             .get()
             .saturating_add(exit.iterations),
     );
     if exit.failed == Some(Failure::Preempt) {
         site.countdown.set(1);
-        site.fast_entry.set(fast_entry);
+        site.fast_entry.set(ptr::null());
         if context.check_jit_preemption().is_ok() {
             return site.resume_point(exit.target);
         }
-        // SAFETY: `env` and all shared references to `activation_ptr` end here.
+        // SAFETY: shared reference to `activation_ptr` is no longer used below.
         unsafe { (*activation_ptr).preempted = true };
         return site.preempt_resume_point_for(exit.target);
     }
     if exit.failed.is_some() {
-        env.activation
-            .loop_exits
-            .set(env.activation.loop_exits.get() + 1);
+        activation.loop_exits.set(activation.loop_exits.get() + 1);
         if let Some(Failure::Overflow) = exit.failed
             && let Target::Inside(index) = exit.target
         {
@@ -2268,16 +2920,11 @@ pub(super) extern "C" fn enter_optimized_loop(
             if op.overflowed.replace(true) {
                 op.wide.set(true);
                 site.kernels.borrow_mut().clear();
-                fast_entry = ptr::null();
             }
         }
     }
     site.update_balance(&exit);
-    if site.countdown.get() == 1 && !site.kernels.borrow().is_empty() {
-        site.fast_entry.set(fast_entry);
-    } else {
-        site.fast_entry.set(ptr::null());
-    }
+    site.fast_entry.set(ptr::null());
     site.resume_point(exit.target)
 }
 
