@@ -2176,9 +2176,13 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
         function pow2(a, b) {
             return Math.pow(a, b);
         }
+        function powHalf(a) {
+            return Math.pow(a, 0.5);
+        }
         let warm = 0;
         for (let i = 0; i < 40; ++i) {
             warm += pow2(2, i % 10);
+            powHalf(i);
         }
         const edges = [
             pow2(2, 10),
@@ -2196,17 +2200,23 @@ fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
             Object.is(pow2(-0, -2), Infinity),
             Object.is(pow2(-1, 0.5), NaN),
             pow2('2', '5'),
+            powHalf(4),
+            Object.is(powHalf(-0), 0),
+            powHalf(-Infinity),
+            Object.is(powHalf(-1), NaN),
+            Object.is(powHalf(NaN), NaN),
+            powHalf('9'),
         ];
         // Reassigning Math.pow must fail the callee guard and call the new function.
         const savedPow = Math.pow;
         Math.pow = function (a, b) { return a + b; };
-        const patched = pow2(10, 20);
+        const patched = [pow2(10, 20), powHalf(10)];
         Math.pow = savedPow;
         warm + '|' + edges.join(',') + '|' + patched;
     "#;
     let pow_stats = differential(
         POW_SOURCE,
-        "4092|1024,49,2,true,true,true,true,true,1,1,1,true,true,true,32|30",
+        "4092|1024,49,2,true,true,true,true,true,1,1,1,true,true,true,32,2,true,Infinity,true,true,3|30,10.5",
     );
     assert!(pow_stats.entries >= 30, "{pow_stats:?}");
 

@@ -5019,12 +5019,14 @@ extern "C" fn construct_initialized_apply_forward(
         && cache.chain_cell.is_valid()
         && cache.fn_proto_chain.is_valid()
     {
+        // SAFETY: metadata owns each object. The probe only inspects layout
+        // and data slots, and all references expire before allocating.
         let hit = (|| -> Option<()> {
             if !meta.wrapper.uses_ordinary_named_reads() {
                 return None;
             }
             {
-                let wrapper_ref = meta.wrapper.try_borrow().ok()?;
+                let wrapper_ref = unsafe { meta.wrapper.try_borrow_unguarded() }?;
                 if wrapper_ref.shape().as_shared()?.to_addr_usize() != cache.wrapper_shape_addr {
                     return None;
                 }
@@ -5041,7 +5043,7 @@ extern "C" fn construct_initialized_apply_forward(
             {
                 // `cache.chain_cell.is_valid()` guarantees `expected_proto`'s
                 // shape (and therefore `target_slot_index`) has not changed.
-                let proto_ref = cache.expected_proto.try_borrow().ok()?;
+                let proto_ref = unsafe { cache.expected_proto.try_borrow_unguarded() }?;
                 if proto_ref
                     .properties()
                     .storage
@@ -5057,7 +5059,7 @@ extern "C" fn construct_initialized_apply_forward(
                 if !target_obj.uses_ordinary_named_reads() {
                     return None;
                 }
-                let target_ref = target_obj.try_borrow().ok()?;
+                let target_ref = unsafe { target_obj.try_borrow_unguarded() }?;
                 if target_ref.shape().as_shared()?.to_addr_usize() != cache.target_shape_addr {
                     return None;
                 }
@@ -5065,7 +5067,7 @@ extern "C" fn construct_initialized_apply_forward(
             {
                 // `cache.fn_proto_chain.is_valid()` guarantees `Function.prototype`'s
                 // shape (and `apply_slot_index`) has not changed.
-                let fn_proto_ref = cache.expected_fn_proto.try_borrow().ok()?;
+                let fn_proto_ref = unsafe { cache.expected_fn_proto.try_borrow_unguarded() }?;
                 if fn_proto_ref
                     .properties()
                     .storage

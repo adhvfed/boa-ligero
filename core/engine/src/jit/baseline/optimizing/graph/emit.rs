@@ -4253,12 +4253,29 @@ impl Emitter<'_, '_> {
                 let base_ty = frame.types.operand(op_index, first + 2);
                 let exp_ty = frame.types.operand(op_index, first + 3);
                 let base = self.number_typed(base, base_ty, miss);
-                let exponent = self.number_typed(exponent, exp_ty, miss);
-                let value = self.helper(
-                    self.signatures.math_pow,
-                    math_pow as *const () as usize,
-                    &[base, exponent],
-                );
+                let value = if exp_ty == KnownType::Const(JsValue::new(0.5).jit_bits()) {
+                    // A positive half exponent uses the principal square root.
+                    // JavaScript maps both signed zeros to +0 and -∞ to +∞.
+                    let zero = self.builder.ins().f64const(0.0);
+                    let negative_infinity = self.builder.ins().f64const(f64::NEG_INFINITY);
+                    let positive_infinity = self.builder.ins().f64const(f64::INFINITY);
+                    let is_negative_infinity =
+                        self.builder
+                            .ins()
+                            .fcmp(FloatCC::Equal, base, negative_infinity);
+                    let unsigned_zero = self.builder.ins().fadd(base, zero);
+                    let root = self.builder.ins().sqrt(unsigned_zero);
+                    self.builder
+                        .ins()
+                        .select(is_negative_infinity, positive_infinity, root)
+                } else {
+                    let exponent = self.number_typed(exponent, exp_ty, miss);
+                    self.helper(
+                        self.signatures.math_pow,
+                        math_pow as *const () as usize,
+                        &[base, exponent],
+                    )
+                };
                 self.number_value(value)
             }
             Intrinsic::ArrayPush => {
