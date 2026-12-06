@@ -130,6 +130,22 @@ unsafe impl Trace for Shape {
     }
 }
 
+impl Shape {
+    /// Marks this shape's underlying GC box without checking mark-stack capacity.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+        match &self.inner {
+            Inner::Unique(shape) => unsafe { shape.trace_unchecked(tracer) },
+            Inner::Shared(shape) => unsafe { shape.trace_unchecked(tracer) },
+        }
+    }
+}
+
 #[cfg(all(
     feature = "jit",
     target_pointer_width = "64",

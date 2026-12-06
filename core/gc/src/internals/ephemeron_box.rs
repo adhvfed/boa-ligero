@@ -161,9 +161,16 @@ pub(crate) trait ErasedEphemeronBox {
     /// the entry in its map's table.
     fn key_address(&self) -> Option<usize>;
 
+    /// Returns the header of the ephemeron's key while the key is still allocated, or `None`
+    /// once cleared.
+    unsafe fn key_header(&self) -> Option<&GcHeader>;
+
     /// Runs the finalization logic of the `EphemeronBox`'s held value, if the key is still live,
     /// and clears its contents.
     fn finalize_and_clear(&self);
+
+    /// Whether `finalize_and_clear` may run code capable of resurrecting an unreachable allocation.
+    fn can_resurrect(&self) -> bool;
 }
 
 impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
@@ -217,9 +224,19 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
         unsafe { self.key_ptr() }.map(|key| key.cast::<u8>().as_ptr().addr())
     }
 
+    unsafe fn key_header(&self) -> Option<&GcHeader> {
+        // SAFETY: Caller guarantees the ephemeron and its live key are allocated and not mutated.
+        unsafe { self.key().map(|key| &key.header) }
+    }
+
     fn finalize_and_clear(&self) {
         // SAFETY: the invariants of the garbage collector ensures this is only executed when
         // there are no remaining references to the inner data.
         unsafe { (*self.data.get()).take() };
+    }
+
+    #[inline]
+    fn can_resurrect(&self) -> bool {
+        V::needs_finalize_resurrection_check() || std::mem::needs_drop::<V>()
     }
 }

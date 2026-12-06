@@ -5,6 +5,7 @@ use std::{
 
 /// Protects the thread-local heap from reentrant operations. The allocator can use an
 /// unguarded access when it only touches reserved storage and cannot call back into the heap.
+#[repr(C)]
 pub(crate) struct HeapCell<T> {
     borrowed: Cell<bool>,
     value: UnsafeCell<T>,

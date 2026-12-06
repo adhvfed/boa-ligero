@@ -22,6 +22,7 @@ impl GlobalEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
         let bindings = self.bindings.try_borrow().ok()?;
         bindings
@@ -35,6 +36,7 @@ impl GlobalEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
         let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
             return false;
@@ -51,6 +53,7 @@ impl GlobalEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
+    #[inline]
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
         self.bindings.borrow()[index as usize].clone()
@@ -61,12 +64,14 @@ impl GlobalEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
+    #[inline]
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
     /// Gets the bindings of this poisonable environment.
+    #[inline]
     pub(crate) const fn bindings(&self) -> &GcRefCell<BindingValues> {
         &self.bindings
     }

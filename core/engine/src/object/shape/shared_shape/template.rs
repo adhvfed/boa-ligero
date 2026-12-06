@@ -1,12 +1,8 @@
 use boa_gc::{Finalize, Trace};
-use thin_vec::ThinVec;
 
 use crate::{
     JsValue,
-    object::{
-        IndexedProperties, JsObject, NativeObject, Object, ObjectData, PropertyMap,
-        shape::slot::SlotAttributes,
-    },
+    object::{IndexedProperties, JsObject, NativeObject, shape::slot::SlotAttributes},
     property::{Attribute, PropertyKey},
 };
 
@@ -117,6 +113,7 @@ impl ObjectTemplate {
     /// Create an object from the [`ObjectTemplate`]
     ///
     /// The storage must match the properties provided.
+    #[inline]
     pub(crate) fn create<T: NativeObject>(
         &self,
         data: T,
@@ -129,18 +126,13 @@ impl ObjectTemplate {
     ///
     /// The storage must match the properties provided. It does not apply to
     /// the indexed properties.
+    #[inline]
     pub(crate) fn create_with_indexed_properties<T: NativeObject>(
         &self,
         data: T,
         storage: impl IntoIterator<Item = JsValue>,
         indexed_properties: IndexedProperties,
     ) -> JsObject {
-        let object = Object {
-            data: ObjectData::new(data),
-            extensible: true,
-            properties: PropertyMap::new(self.shape.clone().into(), indexed_properties),
-            private_elements: ThinVec::new(),
-        };
-        JsObject::from_template(object, storage)
+        JsObject::from_template_parts(self.shape.clone().into(), indexed_properties, data, storage)
     }
 }

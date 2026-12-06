@@ -38,7 +38,7 @@ pub(crate) mod internals;
 use arena::{Arena, ReleaseBatch};
 use heap_cell::HeapCell;
 use internals::{
-    DropStorage, EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, ReleaseStrategy, WeakMapBox,
+    DropStorage, EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, PreSweepState, WeakMapBox,
 };
 use pointers::{NonTraceable, RawWeakMap};
 use std::{cell::Cell, mem, ptr::NonNull};
@@ -94,15 +94,34 @@ mod fast_gc {
     use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
     // 0 = unclaimed, 1 = transitioning, even non-zero = owning thread's `apple_thread_token()`.
-    static OWNER: AtomicUsize = AtomicUsize::new(0);
-    static PTR: AtomicPtr<HeapCell<BoaGc>> = AtomicPtr::new(std::ptr::null_mut());
+    #[repr(C)]
+    struct FastSlot {
+        owner: AtomicUsize,
+        ptr: AtomicPtr<HeapCell<BoaGc>>,
+    }
 
-    #[inline]
+    static SLOT: FastSlot = FastSlot {
+        owner: AtomicUsize::new(0),
+        ptr: AtomicPtr::new(std::ptr::null_mut()),
+    };
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn try_get_fast() -> Option<*const HeapCell<BoaGc>> {
+        let token = crate::apple_thread_token();
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            return Some(SLOT.ptr.load(Ordering::Relaxed));
+        }
+        None
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(super) fn with_gc<R>(f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
         let token = crate::apple_thread_token();
-        if OWNER.load(Ordering::Relaxed) == token {
-            let ptr = PTR.load(Ordering::Relaxed);
-            // SAFETY: `OWNER == token` guarantees this is the owning thread and `BoaGc::drop`
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            let ptr = SLOT.ptr.load(Ordering::Relaxed);
+            // SAFETY: `owner == token` guarantees this is the owning thread and `BoaGc::drop`
             // has not run yet (`BoaGc::drop` calls `unregister()` first).
             return f(unsafe { &*ptr });
         }
@@ -113,13 +132,15 @@ mod fast_gc {
     #[inline(never)]
     fn with_gc_slow<R>(token: usize, f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
         super::BOA_GC.with(|gc| {
-            if OWNER.load(Ordering::Relaxed) == 0
-                && OWNER
+            if SLOT.owner.load(Ordering::Relaxed) == 0
+                && SLOT
+                    .owner
                     .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
             {
-                PTR.store(std::ptr::from_ref(gc).cast_mut(), Ordering::Relaxed);
-                OWNER.store(token, Ordering::Release);
+                SLOT.ptr
+                    .store(std::ptr::from_ref(gc).cast_mut(), Ordering::Relaxed);
+                SLOT.owner.store(token, Ordering::Release);
             }
             f(gc)
         })
@@ -127,9 +148,9 @@ mod fast_gc {
 
     pub(super) fn unregister() {
         let token = crate::apple_thread_token();
-        if OWNER.load(Ordering::Relaxed) == token {
-            PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
-            OWNER.store(0, Ordering::Release);
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            SLOT.ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+            SLOT.owner.store(0, Ordering::Release);
         }
     }
 }
@@ -153,6 +174,8 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     #[cfg(feature = "gc-stress")]
     stress: stress::Stress::from_env(),
     arena: Arena::default(),
+    has_resurrecting_young: false,
+    has_resurrecting_old: false,
     strongs: Vec::default(),
     old_strongs: Vec::default(),
     weaks: Vec::default(),
@@ -163,14 +186,14 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     young_weak_maps: Vec::default(),
     weak_maps_to_clear: Vec::default(),
     mark_stack: Vec::default(),
-    non_resurrecting_dead: Vec::default(),
+    dead_scratch: Vec::default(),
     resurrecting_dead: Vec::default(),
     pending_ephemerons: Vec::default(),
     cleared_entries: Vec::default(),
 }));
 
-const NURSERY_CAPACITY: usize = 16 * 1024 * 1024;
-const INITIAL_MAJOR_THRESHOLD: usize = 4 * NURSERY_CAPACITY;
+const NURSERY_CAPACITY: usize = 24 * 1024 * 1024;
+const INITIAL_MAJOR_THRESHOLD: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct GcConfig {
@@ -190,7 +213,7 @@ impl Default for GcConfig {
         Self {
             threshold: NURSERY_CAPACITY,
             major_threshold: INITIAL_MAJOR_THRESHOLD,
-            used_space_percentage: 50,
+            used_space_percentage: 40,
         }
     }
 }
@@ -202,14 +225,19 @@ struct GcRuntimeData {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 struct BoaGc {
-    config: GcConfig,
+    /// Strong allocations made since the last collection.
+    strongs: Vec<GcErasedPointer>,
     runtime: GcRuntimeData,
+    config: GcConfig,
     #[cfg(feature = "gc-stress")]
     stress: Option<stress::Stress>,
     arena: Arena,
-    /// Strong allocations made since the last collection.
-    strongs: Vec<GcErasedPointer>,
+    /// Whether `strongs` may contain any box whose vtable has `can_resurrect() == true`.
+    has_resurrecting_young: bool,
+    /// Whether `old_strongs` may contain any box whose vtable has `can_resurrect() == true`.
+    has_resurrecting_old: bool,
     /// Survivors that stay marked between full collections.
     old_strongs: Vec<GcErasedPointer>,
     /// Ephemerons allocated since the last collection.
@@ -231,8 +259,8 @@ struct BoaGc {
     weak_maps_to_clear: Vec<usize>,
     /// Scratch stack for `Tracer`, reused across collections.
     mark_stack: Vec<GcErasedPointer>,
-    /// Scratch buffer for unreachable strong boxes that cannot resurrect, reused across collections.
-    non_resurrecting_dead: Vec<GcErasedPointer>,
+    /// Scratch buffer for dead old-generation strong boxes during full-GC sweep, reused across collections.
+    dead_scratch: Vec<GcErasedPointer>,
     /// Scratch buffer for unreachable strong boxes whose finalizer may resurrect, reused across collections.
     resurrecting_dead: Vec<GcErasedPointer>,
     /// Scratch buffer for unreachable ephemerons, reused across collections.
@@ -412,46 +440,112 @@ impl Allocator {
     /// Reserves an arena slot for a box of size class `class`, registers it in `strongs`, and
     /// accounts for `element_size` bytes. Shared non-generic fast path across all arena-sized `T`.
     #[inline]
-    fn alloc_arena_slot(class: usize, element_size: usize) -> NonNull<u8> {
-        with_gc(|state| {
-            // SAFETY: This callback neither allocates nor invokes user code. Both the arena
-            // free-list pop and the Vec push use storage that has already been reserved.
-            let slot = unsafe {
-                state.try_with_unchecked(|gc| {
-                    #[cfg(feature = "gc-stress")]
-                    if gc.stress.is_some() {
-                        return None;
-                    }
-                    if gc.runtime.bytes_allocated > gc.config.threshold
-                        || gc.strongs.len() == gc.strongs.capacity()
-                    {
-                        return None;
-                    }
-                    let slot = gc.arena.try_reserve_box_class(class)?;
-                    gc.strongs.push(slot.cast());
-                    gc.runtime.bytes_allocated += element_size;
-                    Some(slot)
+    fn alloc_arena_slot(class: usize, element_size: usize, can_resurrect: bool) -> NonNull<u8> {
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        {
+            if let Some(state_ptr) = fast_gc::try_get_fast() {
+                // SAFETY: `try_get_fast()` succeeded, so `state_ptr` points to this thread's
+                // live `HeapCell<BoaGc>`. Neither the arena free-list pop nor `strongs.push`
+                // allocates or invokes user code.
+                let state = unsafe { &*state_ptr };
+                let slot = unsafe {
+                    state.try_with_unchecked(|gc| {
+                        #[cfg(feature = "gc-stress")]
+                        if gc.stress.is_some() {
+                            return None;
+                        }
+                        let len = gc.strongs.len();
+                        if gc.runtime.bytes_allocated > gc.config.threshold
+                            || len == gc.strongs.capacity()
+                        {
+                            return None;
+                        }
+                        let slot = gc.arena.try_reserve_box_class(class)?;
+                        // SAFETY: `len < gc.strongs.capacity()` was just verified.
+                        gc.strongs.as_mut_ptr().add(len).write(slot.cast());
+                        gc.strongs.set_len(len + 1);
+                        gc.runtime.bytes_allocated += element_size;
+                        if can_resurrect {
+                            gc.has_resurrecting_young = true;
+                        }
+                        Some(slot)
+                    })
+                };
+                if let Some(Some(slot)) = slot {
+                    return slot;
+                }
+                return Self::alloc_arena_slot_slow(state, class, element_size, can_resurrect);
+            }
+            Self::alloc_arena_slot_slow_unclaimed(class, element_size, can_resurrect)
+        }
+        #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+        {
+            with_gc(|state| {
+                // SAFETY: This callback neither allocates nor invokes user code. Both the arena
+                // free-list pop and the Vec push use storage that has already been reserved.
+                let slot = unsafe {
+                    state.try_with_unchecked(|gc| {
+                        #[cfg(feature = "gc-stress")]
+                        if gc.stress.is_some() {
+                            return None;
+                        }
+                        let len = gc.strongs.len();
+                        if gc.runtime.bytes_allocated > gc.config.threshold
+                            || len == gc.strongs.capacity()
+                        {
+                            return None;
+                        }
+                        let slot = gc.arena.try_reserve_box_class(class)?;
+                        // SAFETY: `len < gc.strongs.capacity()` was just verified.
+                        gc.strongs.as_mut_ptr().add(len).write(slot.cast());
+                        gc.strongs.set_len(len + 1);
+                        gc.runtime.bytes_allocated += element_size;
+                        if can_resurrect {
+                            gc.has_resurrecting_young = true;
+                        }
+                        Some(slot)
+                    })
+                };
+                slot.flatten().unwrap_or_else(|| {
+                    Self::alloc_arena_slot_slow(state, class, element_size, can_resurrect)
                 })
-            };
-            slot.flatten()
-                .unwrap_or_else(|| Self::alloc_arena_slot_slow(state, class, element_size))
-        })
+            })
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_arena_slot_slow_unclaimed(
+        class: usize,
+        size: usize,
+        can_resurrect: bool,
+    ) -> NonNull<u8> {
+        with_gc(|state| Self::alloc_arena_slot_slow(state, class, size, can_resurrect))
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_arena_slot_slow(state: &HeapCell<BoaGc>, class: usize, size: usize) -> NonNull<u8> {
+    fn alloc_arena_slot_slow(
+        state: &HeapCell<BoaGc>,
+        class: usize,
+        size: usize,
+        can_resurrect: bool,
+    ) -> NonNull<u8> {
         let mut gc = state.borrow_mut();
         Self::manage_state(&mut gc);
         let slot = gc.arena.reserve_box_class(class);
         gc.strongs.push(slot.cast());
         gc.runtime.bytes_allocated += size;
+        if can_resurrect {
+            gc.has_resurrecting_young = true;
+        }
         slot
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_boxed<T: Trace>(value: GcBox<T>) -> NonNull<GcBox<T>> {
+    fn alloc_boxed<T: Trace>(value: GcBox<T>, can_resurrect: bool) -> NonNull<GcBox<T>> {
         let element_size = size_of::<GcBox<T>>();
         with_gc(|st| {
             let mut gc = st.borrow_mut();
@@ -461,6 +555,9 @@ impl Allocator {
                 NonNull::new(Box::into_raw(Box::new(value))).expect("Box pointers are non-null");
             gc.strongs.push(ptr.cast());
             gc.runtime.bytes_allocated += element_size;
+            if can_resurrect {
+                gc.has_resurrecting_young = true;
+            }
 
             ptr
         })
@@ -469,15 +566,20 @@ impl Allocator {
     /// Allocate a new garbage collected value to the Garbage Collector's heap.
     #[inline]
     fn alloc_gc_value<T: Trace>(value: T) -> NonNull<GcBox<T>> {
+        let can_resurrect = T::needs_finalize_resurrection_check();
         if Arena::fits::<T>() {
-            let ptr: NonNull<GcBox<T>> =
-                Self::alloc_arena_slot(Arena::class_of::<T>(), size_of::<GcBox<T>>()).cast();
+            let ptr: NonNull<GcBox<T>> = Self::alloc_arena_slot(
+                Arena::class_of::<T>(),
+                size_of::<GcBox<T>>(),
+                can_resurrect,
+            )
+            .cast();
             // SAFETY: `ptr` is an exclusive, properly aligned uninitialized arena slot of
             // `size_of::<GcBox<T>>()`. No GC can run between `alloc_arena_slot` and this write.
             unsafe { GcBox::write_in_arena(ptr, value) };
             ptr
         } else {
-            Self::alloc_boxed(GcBox::new(value))
+            Self::alloc_boxed(GcBox::new(value), can_resurrect)
         }
     }
 
@@ -486,13 +588,54 @@ impl Allocator {
     fn alloc_gc_value_non_resurrecting<T: Trace>(value: T) -> NonNull<GcBox<T>> {
         if Arena::fits::<T>() {
             let ptr: NonNull<GcBox<T>> =
-                Self::alloc_arena_slot(Arena::class_of::<T>(), size_of::<GcBox<T>>()).cast();
+                Self::alloc_arena_slot(Arena::class_of::<T>(), size_of::<GcBox<T>>(), false).cast();
             // SAFETY: `ptr` is an exclusive, properly aligned uninitialized arena slot of
             // `size_of::<GcBox<T>>()`. No GC can run between `alloc_arena_slot` and this write.
             unsafe { GcBox::write_in_arena_non_resurrecting(ptr, value) };
             ptr
         } else {
-            Self::alloc_boxed(GcBox::new_non_resurrecting(value))
+            Self::alloc_boxed(GcBox::new_non_resurrecting(value), false)
+        }
+    }
+
+    /// Allocates a `GcBox<T>` and initializes `T` directly into its value slot.
+    ///
+    /// # Safety
+    ///
+    /// `init` must completely initialize `*dst` without panicking or triggering GC.
+    #[inline]
+    unsafe fn alloc_gc_init<T: Trace>(
+        non_resurrecting: bool,
+        init: impl FnOnce(*mut T),
+    ) -> NonNull<GcBox<T>> {
+        let can_resurrect = !non_resurrecting && T::needs_finalize_resurrection_check();
+        if Arena::fits::<T>() {
+            let ptr: NonNull<GcBox<T>> = Self::alloc_arena_slot(
+                Arena::class_of::<T>(),
+                size_of::<GcBox<T>>(),
+                can_resurrect,
+            )
+            .cast();
+            // SAFETY: `ptr` is an exclusive, properly aligned uninitialized arena slot of
+            // `size_of::<GcBox<T>>()`. `init` initializes `*value_ptr` without panicking or GC.
+            unsafe {
+                let value_ptr = GcBox::write_header_in_arena(ptr, non_resurrecting);
+                init(value_ptr);
+            }
+            ptr
+        } else {
+            let mut value = mem::MaybeUninit::<T>::uninit();
+            // SAFETY: `init` completely initializes `value`.
+            let value = unsafe {
+                init(value.as_mut_ptr());
+                value.assume_init()
+            };
+            let gc_box = if non_resurrecting {
+                GcBox::new_non_resurrecting(value)
+            } else {
+                GcBox::new(value)
+            };
+            Self::alloc_boxed(gc_box, can_resurrect)
         }
     }
 
@@ -668,19 +811,214 @@ impl Collector {
             }
         }
 
-        let old = if young_only {
-            &[]
-        } else {
-            // Old objects keep their marks between full collections. Clear
-            // them so tracing can count incoming edges and test reachability.
-            for node in &gc.old_strongs {
-                // SAFETY: All nodes in the old generation are still allocated.
-                unsafe { node.as_ref() }
-                    .header
-                    .clear_mark_and_non_root_count();
+        let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack));
+        let mut unmarked_old = mem::take(&mut gc.dead_scratch);
+        let mut resurrecting_dead = mem::take(&mut gc.resurrecting_dead);
+        let mut pending_ephemerons = mem::take(&mut gc.pending_ephemerons);
+        let mut cleared = mem::take(&mut gc.cleared_entries);
+        unmarked_old.clear();
+        resurrecting_dead.clear();
+        pending_ephemerons.clear();
+        cleared.clear();
+
+        let has_resurrecting_young = gc.has_resurrecting_young;
+        let may_have_resurrecting =
+            has_resurrecting_young || (!young_only && gc.has_resurrecting_old);
+        let ephemerons_empty = gc.weaks.is_empty()
+            && if young_only {
+                gc.remembered_weaks.is_empty()
+            } else {
+                gc.old_weaks.is_empty()
+            };
+
+        // Pin active ephemeron keys via `inc_ref_count()` during pre-sweep so zero-RC pre-sweep
+        // can run unconditionally even when ephemerons exist without ever reclaiming an
+        // ephemeron's key (or anything reachable from it).
+        if !ephemerons_empty {
+            let old_ephs = if young_only {
+                gc.remembered_weaks.as_slice()
+            } else {
+                gc.old_weaks.as_slice()
+            };
+            for eph in old_ephs.iter().chain(gc.weaks.iter()) {
+                // SAFETY: All tracked ephemerons and their live keys remain allocated until sweep.
+                if let Some(hdr) = unsafe { eph.as_ref().key_header() } {
+                    hdr.inc_ref_count();
+                }
             }
-            gc.old_strongs.as_slice()
+        }
+
+        if !young_only {
+            // Fused clear-marks + reverse zero-RC pre-sweep in a single pass over `old_strongs`.
+            // Every ephemeron key is pinned above (`ref_count >= 1`), so any old box with
+            // `ref_count == 0` has zero live handles anywhere and (when non-resurrecting) can be
+            // dropped and released right away; survivors have their marks cleared while their
+            // header is already in L1.
+            let _guard = DropGuard::new();
+            // SAFETY: Ephemeron keys are pinned, `DropGuard` is active (`!finalizer_safe()`),
+            // and boxes with `can_resurrect()` are skipped when `CHECK_RESURRECT` is true.
+            unsafe {
+                if gc.has_resurrecting_old {
+                    Self::clear_and_pre_sweep_old::<true>(
+                        &mut gc.old_strongs,
+                        &mut gc.arena,
+                        &mut gc.runtime.bytes_allocated,
+                    );
+                } else {
+                    Self::clear_and_pre_sweep_old::<false>(
+                        &mut gc.old_strongs,
+                        &mut gc.arena,
+                        &mut gc.runtime.bytes_allocated,
+                    );
+                }
+            }
+        }
+
+        // Phase 0: Mark every object reachable from active root areas (JIT/VM stacks,
+        // `with_roots`) before partitioning/pre-sweeping zero-RC boxes or counting non-root edges.
+        // Any object marked here has all of its strong descendants marked as well.
+        roots::enqueue(&mut tracer);
+        // SAFETY: the active root areas contain live handles.
+        unsafe { tracer.trace_until_empty() };
+
+        // Phase 0.5: Partition Phase-0 marked boxes out of `old_strongs` (full GC, only when
+        // Phase 0 marked a significant fraction of `old_strongs`) and `strongs` (all GCs),
+        // reclaiming unmarked zero-RC non-resurrecting boxes immediately. When Phase 0 marked
+        // few old boxes (e.g. a full GC triggered while globals are not on the JIT stack), keep
+        // `gc.old_strongs` in place to avoid scanning/copying live old boxes twice.
+        let old_partitioned = !young_only
+            && !gc.old_strongs.is_empty()
+            && tracer.marked_count() >= gc.old_strongs.len() / 4;
+        let (saw_resurrecting_old_marked, saw_resurrecting_young_marked) = {
+            let _guard = DropGuard::new();
+            let saw_old = if old_partitioned {
+                // SAFETY: Ephemeron keys are pinned, `DropGuard` is active (`!finalizer_safe()`),
+                // and boxes with `can_resurrect()` are skipped when `CHECK_RESURRECT` is true.
+                unsafe {
+                    if gc.has_resurrecting_old {
+                        Self::partition_and_pre_sweep_old::<true>(
+                            &mut gc.old_strongs,
+                            &mut unmarked_old,
+                            &mut gc.arena,
+                            &mut gc.runtime.bytes_allocated,
+                        );
+                        !gc.old_strongs.is_empty()
+                    } else {
+                        Self::partition_and_pre_sweep_old::<false>(
+                            &mut gc.old_strongs,
+                            &mut unmarked_old,
+                            &mut gc.arena,
+                            &mut gc.runtime.bytes_allocated,
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+
+            // SAFETY: Ephemeron keys are pinned, `DropGuard` is active (`!finalizer_safe()`),
+            // and any box with `can_resurrect() == true` is skipped when `CHECK_RESURRECT` is true.
+            let saw_young = unsafe {
+                if has_resurrecting_young {
+                    Self::pre_sweep_young::<true>(
+                        &mut gc.strongs,
+                        &mut gc.old_strongs,
+                        &mut gc.arena,
+                        &mut gc.runtime.bytes_allocated,
+                    )
+                } else {
+                    Self::pre_sweep_young::<false>(
+                        &mut gc.strongs,
+                        &mut gc.old_strongs,
+                        &mut gc.arena,
+                        &mut gc.runtime.bytes_allocated,
+                    )
+                }
+            };
+            (saw_old, saw_young)
         };
+
+        if !ephemerons_empty {
+            let old_ephs = if young_only {
+                gc.remembered_weaks.as_slice()
+            } else {
+                gc.old_weaks.as_slice()
+            };
+            for eph in old_ephs.iter().chain(gc.weaks.iter()) {
+                // SAFETY: Every ephemeron key that was pinned above had `ref_count >= 1` throughout
+                // pre-sweep, so it is still allocated and its refcount restores cleanly.
+                if let Some(hdr) = unsafe { eph.as_ref().key_header() } {
+                    hdr.dec_ref_count();
+                }
+            }
+        }
+
+        // Fast exit when Phase 0 + 0.5 already marked or reclaimed every strong box and there are
+        // no ephemerons to process.
+        let old_remaining_empty = if young_only || old_partitioned {
+            unmarked_old.is_empty()
+        } else {
+            gc.old_strongs.is_empty()
+        };
+        if ephemerons_empty && gc.strongs.is_empty() && old_remaining_empty {
+            if young_only {
+                gc.has_resurrecting_old |= saw_resurrecting_young_marked;
+            } else {
+                gc.has_resurrecting_old =
+                    saw_resurrecting_old_marked | saw_resurrecting_young_marked;
+            }
+            gc.has_resurrecting_young = false;
+            raw::trim_after_collection(&mut gc.arena, tight_raw_trim);
+            gc.mark_stack = tracer.into_vec();
+            gc.dead_scratch = unmarked_old;
+            gc.resurrecting_dead = resurrecting_dead;
+            gc.pending_ephemerons = pending_ephemerons;
+            if young_only {
+                if !gc.young_weak_maps.is_empty() {
+                    for id in mem::take(&mut gc.young_weak_maps) {
+                        Self::free_weak_map_if_dead(gc, id);
+                    }
+                }
+            } else {
+                gc.young_weak_maps.clear();
+                for id in 1..=gc.weak_maps.len() {
+                    Self::free_weak_map_if_dead(gc, id);
+                }
+            }
+            Self::remove_cleared_entries(gc, &cleared);
+            gc.cleared_entries = cleared;
+            if !young_only {
+                if gc.old_strongs.capacity() > gc.old_strongs.len().saturating_mul(2).max(4096) {
+                    gc.old_strongs.shrink_to_fit();
+                }
+                if gc.old_weaks.capacity() > gc.old_weaks.len().saturating_mul(2).max(256) {
+                    gc.old_weaks.shrink_to_fit();
+                }
+                let live = gc.runtime.bytes_allocated;
+                if live > gc.config.major_threshold / 100 * gc.config.used_space_percentage
+                    || live < gc.config.major_threshold / 4
+                {
+                    gc.config.major_threshold = (live / gc.config.used_space_percentage)
+                        .saturating_mul(100)
+                        .max(INITIAL_MAJOR_THRESHOLD);
+                }
+            }
+            gc.config.threshold = gc
+                .config
+                .major_threshold
+                .min(gc.runtime.bytes_allocated.saturating_add(NURSERY_CAPACITY));
+            return;
+        }
+
+        // When `young_only || old_partitioned`, every box in `old_slice` and `gc.strongs` is
+        // unmarked, so reset `marked_count` to 0. Otherwise (`!young_only && !old_partitioned`),
+        // `pre_sweep_young` promoted every Phase-0 marked young box into `gc.old_strongs`, so
+        // `tracer.marked_count()` ALREADY equals the exact number of marked boxes in
+        // `gc.old_strongs U gc.strongs`.
+        if young_only || old_partitioned {
+            tracer.reset_marked_count();
+        }
 
         let ephemerons = Ephemerons {
             old: if young_only {
@@ -691,31 +1029,35 @@ impl Collector {
             young: &gc.weaks,
         };
 
-        Self::trace_non_roots(gc, old, ephemerons);
+        let old_slice: &[GcErasedPointer] = if young_only {
+            &[]
+        } else if old_partitioned {
+            &unmarked_old
+        } else {
+            &gc.old_strongs
+        };
 
-        let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack));
-        let mut non_resurrecting_dead = mem::take(&mut gc.non_resurrecting_dead);
-        let mut resurrecting_dead = mem::take(&mut gc.resurrecting_dead);
-        let mut pending_ephemerons = mem::take(&mut gc.pending_ephemerons);
-        let mut cleared = mem::take(&mut gc.cleared_entries);
-        non_resurrecting_dead.clear();
-        resurrecting_dead.clear();
-        pending_ephemerons.clear();
-        cleared.clear();
+        Self::trace_non_roots(gc, old_slice, ephemerons);
 
-        Self::mark_heap(
+        let has_strong_dead = Self::mark_heap(
             &mut tracer,
-            old,
+            old_slice,
             &gc.strongs,
             ephemerons,
-            &mut non_resurrecting_dead,
+            may_have_resurrecting,
             &mut resurrecting_dead,
             &mut pending_ephemerons,
         );
 
         debug_assert!(tracer.is_empty(), "The mark stack should be empty");
 
-        let ran_resurrecting_pass = !resurrecting_dead.is_empty() || !pending_ephemerons.is_empty();
+        let has_weak_dead = !pending_ephemerons.is_empty();
+        let has_resurrecting_ephemeron = has_weak_dead
+            && pending_ephemerons
+                .iter()
+                // SAFETY: All pointers in `pending_ephemerons` remain valid until sweep.
+                .any(|eph| unsafe { eph.as_ref() }.can_resurrect());
+        let ran_resurrecting_pass = !resurrecting_dead.is_empty() || has_resurrecting_ephemeron;
         if ran_resurrecting_pass {
             // Finalize only allocations that may run custom finalizer code (plus pending
             // ephemerons). Non-resurrecting dead allocations remain untouched until resurrection
@@ -726,37 +1068,52 @@ impl Collector {
 
             Self::mark_heap_after_finalize(
                 &mut tracer,
-                &resurrecting_dead,
-                &non_resurrecting_dead,
+                old_slice,
+                &gc.strongs,
                 &pending_ephemerons,
             );
+        } else if has_weak_dead {
+            // None of the pending ephemerons can resurrect (e.g. `WeakGc<T>` where `V = ()`).
+            // Clear their key/value slots and record weak-map removals without rescanning strongs.
+            // SAFETY: All pointers in `pending_ephemerons` are valid until `Self::fused_sweep`.
+            unsafe { Self::finalize(&[], &pending_ephemerons, &mut cleared) };
         }
 
-        let has_weak_dead = !pending_ephemerons.is_empty();
-
-        // SAFETY: `non_resurrecting_dead` and `resurrecting_dead` together cover every unmarked
-        // strong box in `old` and `strongs`, and all heap vectors contain valid allocations.
-        unsafe {
+        // SAFETY: All heap vectors contain valid allocations, and every unmarked box with
+        // `can_resurrect() == true` was finalized above if `ran_resurrecting_pass`.
+        let surviving_resurrecting = unsafe {
             Self::fused_sweep(
-                &non_resurrecting_dead,
-                &resurrecting_dead,
+                has_strong_dead,
                 ran_resurrecting_pass,
                 has_weak_dead,
+                young_only,
+                old_partitioned,
+                has_resurrecting_young,
+                may_have_resurrecting,
+                &mut unmarked_old,
                 &mut gc.strongs,
-                (!young_only).then_some(&mut gc.old_strongs),
+                &mut gc.old_strongs,
                 &mut gc.weaks,
                 (!young_only).then_some(&mut gc.old_weaks),
                 &mut gc.runtime.bytes_allocated,
                 &mut gc.arena,
                 tight_raw_trim,
-            );
+            )
+        };
+        if young_only {
+            gc.has_resurrecting_old |= saw_resurrecting_young_marked | surviving_resurrecting;
+        } else {
+            gc.has_resurrecting_old = saw_resurrecting_old_marked
+                | saw_resurrecting_young_marked
+                | surviving_resurrecting;
         }
+        gc.has_resurrecting_young = false;
 
-        non_resurrecting_dead.clear();
+        unmarked_old.clear();
         resurrecting_dead.clear();
         pending_ephemerons.clear();
         gc.mark_stack = tracer.into_vec();
-        gc.non_resurrecting_dead = non_resurrecting_dead;
+        gc.dead_scratch = unmarked_old;
         gc.resurrecting_dead = resurrecting_dead;
         gc.pending_ephemerons = pending_ephemerons;
 
@@ -779,7 +1136,6 @@ impl Collector {
         gc.remembered_weaks.clear();
         gc.old_weaks.append(&mut gc.weaks);
 
-        gc.old_strongs.append(&mut gc.strongs);
         if !young_only {
             if gc.old_strongs.capacity() > gc.old_strongs.len().saturating_mul(2).max(4096) {
                 gc.old_strongs.shrink_to_fit();
@@ -866,20 +1222,406 @@ impl Collector {
         gc.weak_maps_to_clear = retry;
     }
 
-    fn trace_non_roots(gc: &BoaGc, old: &[GcErasedPointer], ephemerons: Ephemerons<'_>) {
-        // Count all the handles located in GC heap.
-        // Then, we can find whether there is a reference from other places, and they are the roots.
-        // In a minor collection, incoming strong references from unscanned
-        // old objects contribute to the root count of their young targets.
-        for slice in [old, gc.strongs.as_slice()] {
-            for &node in slice {
-                // SAFETY: node must be valid as this phase cannot drop any node.
-                let trace_non_roots_fn = unsafe { node.as_ref() }.trace_non_roots_fn();
+    /// Drops and immediately releases one unmarked zero-RC box during Phase 0.5 pre-sweep.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn pre_sweep_drop_one(
+        node: GcErasedPointer,
+        vtable: &'static internals::VTable,
+        arena: &mut Arena,
+        batch: &mut ReleaseBatch,
+        freed_bytes: &mut usize,
+    ) {
+        debug_assert!(!vtable.can_resurrect());
+        let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+        // SAFETY: `node` has zero live handles anywhere; dropping its value decrements
+        // refcounts on children that still have `ref_count >= 1` and are still allocated.
+        unsafe { finalize_and_drop_fn(node) };
+        *freed_bytes += vtable.size();
+        // SAFETY: `node`'s value was just dropped.
+        let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+        if storage == DropStorage::Release {
+            // SAFETY: `node`'s value was dropped and its slot belongs to `arena`.
+            unsafe { batch.release(arena, node) };
+        } else {
+            // SAFETY: `node`'s value was dropped and `storage` matches its backing kind.
+            unsafe { Self::release_non_arena_dead(node, vtable, storage, arena) };
+        }
+    }
 
+    /// Runs bidirectional zero-RC cascade passes on a vector containing ONLY unmarked boxes.
+    #[inline(never)]
+    unsafe fn pre_sweep_unmarked_cascade_with_batch<const CHECK_RESURRECT: bool>(
+        nodes: &mut Vec<GcErasedPointer>,
+        arena: &mut Arena,
+        batch: &mut ReleaseBatch,
+        freed_bytes: &mut usize,
+    ) {
+        let len = nodes.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = nodes.as_mut_ptr();
+        let mut end = len;
+        let final_len = loop {
+            let mut keep = end;
+            let mut i = end;
+            while i > 0 {
+                i -= 1;
+                // SAFETY: `i < end <= len`, and every element in `nodes[..=i]` is still allocated.
+                let node = unsafe { *ptr.add(i) };
+                let node_ref = unsafe { node.as_ref() };
+                if node_ref.header.is_unmarked_zero_rc() {
+                    let vtable = node_ref.vtable;
+                    if CHECK_RESURRECT && vtable.can_resurrect() {
+                        keep -= 1;
+                        if keep != i {
+                            // SAFETY: `i < keep < end`.
+                            unsafe { ptr.add(keep).write(node) };
+                        }
+                        continue;
+                    }
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe { Self::pre_sweep_drop_one(node, vtable, arena, batch, freed_bytes) };
+                } else {
+                    keep -= 1;
+                    if keep != i {
+                        // SAFETY: `i < keep < end`.
+                        unsafe { ptr.add(keep).write(node) };
+                    }
+                }
+            }
+
+            let kept = end - keep;
+            if keep == 0 || kept == 0 {
+                break kept;
+            }
+            if keep * 8 < kept {
+                // SAFETY: `keep + kept == end`; compact surviving pointers into `0..kept`.
+                unsafe { std::ptr::copy(ptr.add(keep), ptr, kept) };
+                break kept;
+            }
+
+            let mut write = 0usize;
+            for j in keep..end {
+                // SAFETY: `j < end <= len`, and every element in `nodes[j..end]` is still allocated.
+                let node = unsafe { *ptr.add(j) };
+                let node_ref = unsafe { node.as_ref() };
+                if node_ref.header.is_unmarked_zero_rc() {
+                    let vtable = node_ref.vtable;
+                    if CHECK_RESURRECT && vtable.can_resurrect() {
+                        // SAFETY: `write < j < end`.
+                        unsafe { ptr.add(write).write(node) };
+                        write += 1;
+                        continue;
+                    }
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe { Self::pre_sweep_drop_one(node, vtable, arena, batch, freed_bytes) };
+                } else {
+                    // SAFETY: `write < j < end` because `keep > 0`.
+                    unsafe { ptr.add(write).write(node) };
+                    write += 1;
+                }
+            }
+
+            let freed_forward = kept - write;
+            if write == 0 || freed_forward * 8 < write {
+                break write;
+            }
+            end = write;
+        };
+
+        if final_len != len {
+            // SAFETY: `0..final_len` contains valid surviving unmarked pointers.
+            unsafe { nodes.set_len(final_len) };
+        }
+    }
+
+    /// Single-pass Phase 0.5 partition + zero-RC pre-sweep for young boxes (`gc.strongs`).
+    ///
+    /// Already-marked boxes are pushed to `marked_out`, zero-RC non-resurrecting boxes are dropped
+    /// and released immediately, and only remaining unmarked boxes stay in `strongs`.
+    /// Returns whether any already-marked box pushed to `marked_out` has `can_resurrect() == true`.
+    #[inline(never)]
+    unsafe fn pre_sweep_young<const CHECK_RESURRECT: bool>(
+        strongs: &mut Vec<GcErasedPointer>,
+        marked_out: &mut Vec<GcErasedPointer>,
+        arena: &mut Arena,
+        total_allocated: &mut usize,
+    ) -> bool {
+        let len = strongs.len();
+        if len == 0 {
+            return false;
+        }
+        let marked_start = marked_out.len();
+        let ptr = strongs.as_mut_ptr();
+        let mut batch = ReleaseBatch::new();
+        let mut freed_bytes = 0usize;
+        let mut saw_resurrecting = false;
+
+        let mut keep = len;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: `i < len`, and every element in `strongs[..=i]` is still allocated.
+            let node = unsafe { *ptr.add(i) };
+            let node_ref = unsafe { node.as_ref() };
+            match node_ref.header.pre_sweep_state() {
+                PreSweepState::Marked => {
+                    if CHECK_RESURRECT && !saw_resurrecting && node_ref.vtable.can_resurrect() {
+                        saw_resurrecting = true;
+                    }
+                    marked_out.push(node);
+                }
+                PreSweepState::UnmarkedZeroRc => {
+                    let vtable = node_ref.vtable;
+                    if CHECK_RESURRECT && vtable.can_resurrect() {
+                        keep -= 1;
+                        if keep != i {
+                            // SAFETY: `i < keep < len`.
+                            unsafe { ptr.add(keep).write(node) };
+                        }
+                        continue;
+                    }
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::pre_sweep_drop_one(node, vtable, arena, &mut batch, &mut freed_bytes);
+                    }
+                }
+                PreSweepState::UnmarkedKeep => {
+                    keep -= 1;
+                    if keep != i {
+                        // SAFETY: `i < keep < len`.
+                        unsafe { ptr.add(keep).write(node) };
+                    }
+                }
+            }
+        }
+        // Restore allocation order for newly promoted boxes (pushed in reverse during the
+        // backward scan above) so `clear_and_pre_sweep_old`'s reverse scan visits parents before
+        // their children and reclaims dead trees in a single pass.
+        if marked_out.len() > marked_start + 1 {
+            marked_out[marked_start..].reverse();
+        }
+
+        let unmarked_len = len - keep;
+        if unmarked_len == 0 {
+            strongs.clear();
+        } else if freed_bytes == 0 {
+            if keep > 0 {
+                // SAFETY: `keep + unmarked_len == len`; copy surviving unmarked pointers down to `0..unmarked_len`.
+                unsafe { std::ptr::copy(ptr.add(keep), ptr, unmarked_len) };
+                unsafe { strongs.set_len(unmarked_len) };
+            }
+        } else {
+            // Forward pass over only the unmarked survivors `keep..len`, compacting into `0..write`.
+            let mut write = 0usize;
+            for j in keep..len {
+                // SAFETY: `j < len`, and every element in `strongs[j..len]` is still allocated.
+                let node = unsafe { *ptr.add(j) };
+                let node_ref = unsafe { node.as_ref() };
+                if node_ref.header.is_unmarked_zero_rc() {
+                    let vtable = node_ref.vtable;
+                    if CHECK_RESURRECT && vtable.can_resurrect() {
+                        // SAFETY: `write < j < len` because `freed_bytes > 0` implies `keep > 0`.
+                        unsafe { ptr.add(write).write(node) };
+                        write += 1;
+                        continue;
+                    }
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::pre_sweep_drop_one(node, vtable, arena, &mut batch, &mut freed_bytes);
+                    }
+                } else {
+                    // SAFETY: `write < j < len` because `freed_bytes > 0` implies `keep > 0`.
+                    unsafe { ptr.add(write).write(node) };
+                    write += 1;
+                }
+            }
+            // SAFETY: `0..write` contains valid surviving unmarked pointers.
+            unsafe { strongs.set_len(write) };
+            let freed_forward = unmarked_len - write;
+            if write > 0 && freed_forward * 8 >= write {
+                // SAFETY: Forwarded to caller's contract.
+                unsafe {
+                    Self::pre_sweep_unmarked_cascade_with_batch::<CHECK_RESURRECT>(
+                        strongs,
+                        arena,
+                        &mut batch,
+                        &mut freed_bytes,
+                    );
+                }
+            }
+        }
+
+        // SAFETY: All buffered slots belong to `arena`.
+        unsafe { batch.flush(arena) };
+        *total_allocated -= freed_bytes;
+        saw_resurrecting
+    }
+
+    /// Fused full-GC mark-clearing + single reverse zero-RC pre-sweep over `gc.old_strongs`.
+    ///
+    /// Drops and releases zero-RC non-resurrecting old boxes immediately without ever writing
+    /// `non_root_count = 0` to them; survivors have their mark bits cleared while their 8-byte
+    /// header is already in L1 and are compacted in-place preserving original order.
+    /// Returns `true` if any old box was freed.
+    #[inline(never)]
+    unsafe fn clear_and_pre_sweep_old<const CHECK_RESURRECT: bool>(
+        old_strongs: &mut Vec<GcErasedPointer>,
+        arena: &mut Arena,
+        total_allocated: &mut usize,
+    ) {
+        let len = old_strongs.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = old_strongs.as_mut_ptr();
+        let mut batch = ReleaseBatch::new();
+        let mut freed_bytes = 0usize;
+
+        let mut keep = len;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: `i < len`, and every element in `old_strongs[..=i]` is still allocated.
+            let node = unsafe { *ptr.add(i) };
+            let node_ref = unsafe { node.as_ref() };
+            if node_ref.header.ref_count() == 0 {
+                let vtable = node_ref.vtable;
+                if !CHECK_RESURRECT || !vtable.can_resurrect() {
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::pre_sweep_drop_one(node, vtable, arena, &mut batch, &mut freed_bytes);
+                    }
+                    continue;
+                }
+            }
+            node_ref.header.clear_mark_and_non_root_count();
+            keep -= 1;
+            if keep != i {
+                // SAFETY: `i < keep < len`.
+                unsafe { ptr.add(keep).write(node) };
+            }
+        }
+
+        let kept = len - keep;
+        if keep > 0 && kept > 0 {
+            // SAFETY: `keep + kept == len`; compact surviving pointers into `0..kept`.
+            unsafe { std::ptr::copy(ptr.add(keep), ptr, kept) };
+        }
+        if kept != len {
+            // SAFETY: `0..kept` contains valid surviving old pointers.
+            unsafe { old_strongs.set_len(kept) };
+        }
+
+        // SAFETY: All buffered slots belong to `arena`.
+        unsafe { batch.flush(arena) };
+        *total_allocated -= freed_bytes;
+    }
+
+    /// Single-pass forward partition + zero-RC pre-sweep over `gc.old_strongs` after Phase 0.
+    ///
+    /// Phase-0 marked old boxes are compacted in-place at the front of `old_strongs` and skipped
+    /// completely by `trace_non_roots`, `mark_heap`, and `fused_sweep`. Unmarked zero-RC
+    /// non-resurrecting boxes are dropped and released immediately; remaining unmarked old boxes
+    /// are moved into `unmarked_old`, followed by a zero-RC cascade over `unmarked_old` only when
+    /// this forward pass freed at least one old box.
+    #[inline(never)]
+    unsafe fn partition_and_pre_sweep_old<const CHECK_RESURRECT: bool>(
+        old_strongs: &mut Vec<GcErasedPointer>,
+        unmarked_old: &mut Vec<GcErasedPointer>,
+        arena: &mut Arena,
+        total_allocated: &mut usize,
+    ) {
+        let len = old_strongs.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = old_strongs.as_mut_ptr();
+        let mut batch = ReleaseBatch::new();
+        let mut freed_bytes = 0usize;
+        let mut live_write = 0usize;
+
+        for read in 0..len {
+            // SAFETY: `read < len`, and every element in `old_strongs[read..len]` is still allocated.
+            let node = unsafe { *ptr.add(read) };
+            let node_ref = unsafe { node.as_ref() };
+            match node_ref.header.pre_sweep_state() {
+                PreSweepState::Marked => {
+                    if live_write != read {
+                        // SAFETY: `live_write < read < len`.
+                        unsafe { ptr.add(live_write).write(node) };
+                    }
+                    live_write += 1;
+                }
+                PreSweepState::UnmarkedZeroRc => {
+                    let vtable = node_ref.vtable;
+                    if CHECK_RESURRECT && vtable.can_resurrect() {
+                        unmarked_old.push(node);
+                    } else {
+                        // SAFETY: Forwarded to caller's contract.
+                        unsafe {
+                            Self::pre_sweep_drop_one(
+                                node,
+                                vtable,
+                                arena,
+                                &mut batch,
+                                &mut freed_bytes,
+                            );
+                        }
+                    }
+                }
+                PreSweepState::UnmarkedKeep => {
+                    unmarked_old.push(node);
+                }
+            }
+        }
+        // SAFETY: `0..live_write` holds valid Phase-0 marked old pointers.
+        unsafe { old_strongs.set_len(live_write) };
+
+        let freed_count = len - live_write - unmarked_old.len();
+        if !unmarked_old.is_empty() && freed_count * 4 >= unmarked_old.len() {
+            // SAFETY: Every element in `unmarked_old` is unmarked and still allocated.
+            unsafe {
+                Self::pre_sweep_unmarked_cascade_with_batch::<CHECK_RESURRECT>(
+                    unmarked_old,
+                    arena,
+                    &mut batch,
+                    &mut freed_bytes,
+                );
+            }
+        }
+
+        // SAFETY: All buffered slots belong to `arena`.
+        unsafe { batch.flush(arena) };
+        *total_allocated -= freed_bytes;
+    }
+
+    fn trace_non_roots(gc: &BoaGc, old: &[GcErasedPointer], ephemerons: Ephemerons<'_>) {
+        // Count all the handles located in the unmarked portion of the GC heap (`old` and
+        // `gc.strongs`). Phase-0 marked boxes have all of their strong descendants marked, so
+        // skipping them does not affect any unmarked box's `non_root_count`.
+        for &node in old {
+            // SAFETY: node must be valid as this phase cannot drop any node.
+            let node_ref = unsafe { node.as_ref() };
+            if !node_ref.is_marked() {
+                let trace_non_roots_fn = node_ref.trace_non_roots_fn();
                 // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
                 unsafe {
                     trace_non_roots_fn(node);
                 }
+            }
+        }
+        for &node in gc.strongs.as_slice() {
+            // SAFETY: node must be valid as this phase cannot drop any node.
+            let node_ref = unsafe { node.as_ref() };
+            debug_assert!(!node_ref.is_marked());
+            let trace_non_roots_fn = node_ref.trace_non_roots_fn();
+
+            // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
+            unsafe {
+                trace_non_roots_fn(node);
             }
         }
 
@@ -892,64 +1634,82 @@ impl Collector {
         }
     }
 
-    /// Walk the heap and mark any nodes deemed reachable, partitioning unreachable strong boxes
-    /// into `non_resurrecting_dead` and `resurrecting_dead` and unreachable/key-dead ephemerons
-    /// into `pending_ephemerons`.
+    /// Walk the heap and mark any nodes deemed reachable, collecting unreachable resurrecting
+    /// strong boxes into `resurrecting_dead` and unreachable/key-dead ephemerons into
+    /// `pending_ephemerons`. Returns `true` if any strong box is unreachable.
+    #[allow(clippy::too_many_lines)]
     fn mark_heap(
         tracer: &mut Tracer,
         old: &[GcErasedPointer],
         strongs: &[GcErasedPointer],
         ephemerons: Ephemerons<'_>,
-        non_resurrecting_dead: &mut Vec<GcErasedPointer>,
+        may_have_resurrecting: bool,
         resurrecting_dead: &mut Vec<GcErasedPointer>,
         pending_ephemerons: &mut Vec<EphemeronPointer>,
-    ) {
-        // === Preliminary mark phase ===
-        //
-        roots::enqueue(tracer);
-        // SAFETY: the active root areas contain live handles.
-        unsafe { tracer.trace_until_empty() };
-
-        // 0. Get the naive list of possibly dead nodes.
-        let mut marked_after_dead = false;
-        for slice in [old, strongs] {
-            for &node in slice {
-                // SAFETY: node must be valid as this phase cannot drop any node.
-                let node_ref = unsafe { node.as_ref() };
-                if node_ref.is_marked() {
-                    continue;
+    ) -> bool {
+        // 0. Mark all rooted strong boxes. Because `tracer.marked_count()` tracks every strong box
+        // in `old U strongs` that transitioned to marked, we can exit the loop the instant all
+        // `total_strongs` boxes are marked (e.g. right after tracing `GlobalObject` in `splay`).
+        let total_strongs = old.len() + strongs.len();
+        let mut marked_after_resurrecting_dead = false;
+        if tracer.marked_count() < total_strongs {
+            if may_have_resurrecting {
+                'strong_loop: for slice in [old, strongs] {
+                    for &node in slice {
+                        // SAFETY: node must be valid as this phase cannot drop any node.
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            continue;
+                        }
+                        if node_ref.is_rooted() {
+                            // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
+                            let marked_descendants = unsafe { tracer.trace_single_root(node) };
+                            if marked_descendants && !resurrecting_dead.is_empty() {
+                                marked_after_resurrecting_dead = true;
+                            }
+                            if tracer.marked_count() == total_strongs {
+                                break 'strong_loop;
+                            }
+                        } else if node_ref.vtable.can_resurrect() {
+                            resurrecting_dead.push(node);
+                        }
+                    }
                 }
-                if node_ref.is_rooted() {
-                    if !non_resurrecting_dead.is_empty() || !resurrecting_dead.is_empty() {
-                        marked_after_dead = true;
+            } else {
+                'strong_loop: for slice in [old, strongs] {
+                    for &node in slice {
+                        // SAFETY: node must be valid as this phase cannot drop any node.
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            continue;
+                        }
+                        if node_ref.is_rooted() {
+                            // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
+                            unsafe { tracer.trace_single_root(node) };
+                            if tracer.marked_count() == total_strongs {
+                                break 'strong_loop;
+                            }
+                        } else {
+                            debug_assert!(!node_ref.vtable.can_resurrect());
+                        }
                     }
-                    tracer.enqueue(node);
-
-                    // SAFETY: all nodes must be valid as this phase cannot drop any node.
-                    unsafe {
-                        tracer.trace_until_empty();
-                    }
-                } else if node_ref.vtable.can_resurrect() {
-                    resurrecting_dead.push(node);
-                } else {
-                    non_resurrecting_dead.push(node);
                 }
             }
         }
 
         // 0.1. Early return if there are no ephemerons in the GC
         if ephemerons.is_empty() {
-            if marked_after_dead {
-                non_resurrecting_dead.retain(|node| {
-                    // SAFETY: node must be valid as this phase cannot drop any node.
-                    unsafe { !node.as_ref().is_marked() }
-                });
+            debug_assert!(tracer.marked_count() <= total_strongs);
+            let has_dead = tracer.marked_count() < total_strongs;
+            if !has_dead {
+                resurrecting_dead.clear();
+            } else if marked_after_resurrecting_dead {
                 resurrecting_dead.retain(|node| {
                     // SAFETY: node must be valid as this phase cannot drop any node.
                     unsafe { !node.as_ref().is_marked() }
                 });
             }
-            return;
+            return has_dead;
         }
 
         // === Weak mark phase ===
@@ -974,9 +1734,14 @@ impl Collector {
                 pending_ephemerons.push(*eph);
             }
 
-            // SAFETY: all nodes must be valid as this phase cannot drop any node.
-            unsafe {
-                tracer.trace_until_empty();
+            if !tracer.is_empty() {
+                if !resurrecting_dead.is_empty() {
+                    marked_after_resurrecting_dead = true;
+                }
+                // SAFETY: all nodes must be valid as this phase cannot drop any node.
+                unsafe {
+                    tracer.trace_until_empty();
+                }
             }
         }
 
@@ -988,12 +1753,18 @@ impl Collector {
             pending_ephemerons.retain_mut(|eph| {
                 // SAFETY: node must be valid as this phase cannot drop any node.
                 let eph_ref = unsafe { eph.as_ref() };
+
                 // SAFETY: the garbage collector ensures `eph_ref` always points to valid data.
                 let is_key_marked = unsafe { !eph_ref.trace(tracer) };
 
-                // SAFETY: all nodes must be valid as this phase cannot drop any node.
-                unsafe {
-                    tracer.trace_until_empty();
+                if !tracer.is_empty() {
+                    if !resurrecting_dead.is_empty() {
+                        marked_after_resurrecting_dead = true;
+                    }
+                    // SAFETY: all nodes must be valid as this phase cannot drop any node.
+                    unsafe {
+                        tracer.trace_until_empty();
+                    }
                 }
 
                 is_key_marked
@@ -1007,35 +1778,36 @@ impl Collector {
         }
 
         // 3. The remaining list should contain the ephemerons that are either unreachable or its key
-        // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
-        // pointers.
-        non_resurrecting_dead.retain(|node| {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            unsafe { !node.as_ref().is_marked() }
-        });
-        resurrecting_dead.retain(|node| {
-            // SAFETY: node must be valid as this phase cannot drop any node.
-            unsafe { !node.as_ref().is_marked() }
-        });
+        // is dead. Cleanup resurrecting dead boxes only if marking occurred after they were recorded.
+        debug_assert!(tracer.marked_count() <= total_strongs);
+        let has_dead = tracer.marked_count() < total_strongs;
+        if !has_dead {
+            resurrecting_dead.clear();
+        } else if marked_after_resurrecting_dead {
+            resurrecting_dead.retain(|node| {
+                // SAFETY: node must be valid as this phase cannot drop any node.
+                unsafe { !node.as_ref().is_marked() }
+            });
+        }
+        has_dead
     }
 
     /// Re-mark any previously unreachable nodes that were resurrected by `Finalize::finalize`.
     ///
     /// Live ephemerons were already traced in `mark_heap`, and every ephemeron in `weak_dead`
-    /// already had its key/value cleared by `finalize_and_clear`, so only root checks on
-    /// `resurrecting_dead`, `non_resurrecting_dead`, and `weak_dead` (plus active root areas) can
-    /// mark additional nodes.
+    /// already had its key/value cleared by `finalize_and_clear`, so only root checks on `old`,
+    /// `strongs`, and `weak_dead` (plus active root areas) can mark additional nodes.
     fn mark_heap_after_finalize(
         tracer: &mut Tracer,
-        resurrecting_dead: &[GcErasedPointer],
-        non_resurrecting_dead: &[GcErasedPointer],
+        old: &[GcErasedPointer],
+        strongs: &[GcErasedPointer],
         weak_dead: &[EphemeronPointer],
     ) {
         roots::enqueue(tracer);
         // SAFETY: the active root areas contain live handles.
         unsafe { tracer.trace_until_empty() };
 
-        for slice in [resurrecting_dead, non_resurrecting_dead] {
+        for slice in [old, strongs] {
             for &node in slice {
                 // SAFETY: node must be valid as this phase cannot drop any node.
                 let node_ref = unsafe { node.as_ref() };
@@ -1097,139 +1869,391 @@ impl Collector {
         }
     }
 
-    #[inline]
-    unsafe fn drop_dead_values(
-        non_resurrecting_dead: &[GcErasedPointer],
-        resurrecting_dead: &[GcErasedPointer],
-        ran_resurrecting_pass: bool,
-    ) {
-        // Pass 1a: finalize children's refcounts and drop non-GC resources of every dead
-        // non-resurrecting value in one call while keeping every `GcBox` header valid.
-        if !non_resurrecting_dead.is_empty() {
-            if ran_resurrecting_pass {
-                for &node in non_resurrecting_dead {
-                    // SAFETY: Every pointer is valid and no box memory is freed until Pass 2.
-                    let node_ref = unsafe { node.as_ref() };
-                    if !node_ref.is_marked() {
-                        let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
-                        // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                        unsafe { finalize_and_drop_fn(node) };
-                    }
-                }
-            } else {
-                for &node in non_resurrecting_dead {
-                    // SAFETY: Caller guarantees every pointer is an unmarked, initialized,
-                    // non-resurrecting allocation, and no box memory is freed until Pass 2.
-                    let node_ref = unsafe { node.as_ref() };
-                    debug_assert!(!node_ref.is_marked());
-                    let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
-                    // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                    unsafe { finalize_and_drop_fn(node) };
-                }
-            }
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn classify_dead_storage(
+        node: GcErasedPointer,
+        vtable: &'static internals::VTable,
+    ) -> DropStorage {
+        let owner_offset = vtable.owner_offset();
+        if owner_offset >= 2 {
+            // SAFETY: `node` is an extended arena box whose value was already dropped.
+            unsafe { trailing::release_dropped_head(node, owner_offset) }
+        } else if owner_offset == internals::VTable::OWNER_ARENA {
+            DropStorage::Release
+        } else {
+            DropStorage::Boxed
         }
+    }
 
-        // Pass 1b: drop non-GC resources of every dead resurrecting value (already finalized in
-        // `Self::finalize`) while keeping `GcBox` headers valid until Pass 2.
-        for &node in resurrecting_dead {
-            // SAFETY: Every pointer is valid and no box memory is freed until Pass 2.
-            let node_ref = unsafe { node.as_ref() };
-            if !node_ref.is_marked() {
-                let drop_value_fn = node_ref.vtable.drop_value_fn();
-                // SAFETY: `node` was already finalized and `!finalizer_safe()`.
-                unsafe { drop_value_fn(node) };
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_non_arena_dead(
+        node: GcErasedPointer,
+        vtable: &'static internals::VTable,
+        storage: DropStorage,
+        arena: &mut Arena,
+    ) {
+        match storage {
+            DropStorage::Release => unreachable!(),
+            DropStorage::Leased => arena.defer_box_release(),
+            DropStorage::Boxed => {
+                // SAFETY: `node`'s value was already dropped; free box memory only.
+                unsafe { (vtable.dealloc_boxed_fn())(node) };
             }
         }
     }
 
     /// Unified sweep phase.
     ///
-    /// Pass 1 finalizes and drops every still-unmarked value in `non_resurrecting_dead` (in one
-    /// fused indirect call per object) and drops every still-unmarked value in `resurrecting_dead`
-    /// (already finalized in [`Self::finalize`]), while keeping all `GcBox` headers valid so
-    /// refcount decrements remain sound.
+    /// Pass 1 partitions live survivors (compacting `old_strongs` in place on full GC and
+    /// promoting live young boxes from `strong` to `old_strongs`) while finalizing and dropping
+    /// every dead value in one fused indirect call, keeping all `GcBox` headers valid so
+    /// refcount decrements remain sound. Dead arena-releasable old boxes are collected into
+    /// `dead_scratch`, dead arena-releasable young boxes are compacted in place at
+    /// `strong[0..dead_write]`, and rare dead boxed allocations are deferred to `dead_boxed`.
     ///
-    /// Pass 2 compacts the survivor vectors and releases every unmarked box's storage inline via
-    /// [`ReleaseStrategy`] with zero indirect calls for arena and extended boxes.
+    /// Pass 2 releases the arena dead boxes via [`ReleaseBatch`] without touching any `GcBox`
+    /// header or vtable again, then frees any deferred boxed allocations.
+    ///
+    /// Returns whether any surviving box visited by this sweep has `can_resurrect() == true`.
     ///
     /// # Safety
     ///
-    /// - `non_resurrecting_dead` and `resurrecting_dead` must contain only valid pointers
-    ///   belonging to `old` or `strong`, and together must include every unmarked strong box.
-    /// - Every box in `resurrecting_dead` must already have been finalized by [`Self::finalize`].
+    /// - All heap vectors must contain valid allocations.
+    /// - If `ran_resurrecting_pass`, every unmarked box with `can_resurrect() == true` must
+    ///   already have been finalized by [`Self::finalize`].
     /// - If `!has_weak_dead`, every ephemeron in `weak` and `old_weak` must be marked.
-    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools
+    )]
     unsafe fn fused_sweep(
-        non_resurrecting_dead: &[GcErasedPointer],
-        resurrecting_dead: &[GcErasedPointer],
+        has_strong_dead: bool,
         ran_resurrecting_pass: bool,
         has_weak_dead: bool,
+        young_only: bool,
+        old_partitioned: bool,
+        has_resurrecting_young: bool,
+        may_have_resurrecting: bool,
+        unmarked_old: &mut Vec<GcErasedPointer>,
         strong: &mut Vec<GcErasedPointer>,
-        old: Option<&mut Vec<GcErasedPointer>>,
+        old_strongs: &mut Vec<GcErasedPointer>,
         weak: &mut Vec<EphemeronPointer>,
         old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
         arena: &mut Arena,
         tight_raw_trim: bool,
-    ) {
+    ) -> bool {
         let _guard = DropGuard::new();
 
-        // SAFETY: Forwarded to caller's contract, and `DropGuard` is active (`!finalizer_safe()`).
-        unsafe {
-            Self::drop_dead_values(
-                non_resurrecting_dead,
-                resurrecting_dead,
-                ran_resurrecting_pass,
-            );
-        }
-
-        // Pass 2: compact survivor vectors and release box storage with zero value destructors.
-        let has_strong_dead = !non_resurrecting_dead.is_empty() || !resurrecting_dead.is_empty();
+        let mut surviving_resurrecting = false;
         let mut freed_bytes = 0usize;
-        if has_strong_dead {
-            let mut batch = ReleaseBatch::new();
 
-            for strong in old.into_iter().chain([strong]) {
-                strong.retain(|node| {
-                    // SAFETY: Every box's header and vtable are still valid until released below.
+        if has_strong_dead {
+            let strong_len = strong.len();
+            let strong_ptr = strong.as_mut_ptr();
+            let mut dead_write = 0usize;
+            let mut dead_boxed: Vec<GcErasedPointer> = Vec::new();
+
+            // Pass 1: finalize/drop every dead value in the old generation (either `unmarked_old`
+            // when partitioned, or `old_strongs` in place) and `strong`, keeping all `GcBox`
+            // headers intact until Pass 2. Dead arena-releasable old boxes end up in
+            // `unmarked_old`.
+            if ran_resurrecting_pass {
+                if old_partitioned {
+                    let old_len = unmarked_old.len();
+                    let old_ptr = unmarked_old.as_mut_ptr();
+                    let mut old_dead_write = 0usize;
+                    for read in 0..old_len {
+                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
+                        let node = unsafe { *old_ptr.add(read) };
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            if !surviving_resurrecting && node_ref.vtable.can_resurrect() {
+                                surviving_resurrecting = true;
+                            }
+                            old_strongs.push(node);
+                        } else {
+                            let vtable = node_ref.vtable;
+                            freed_bytes += vtable.size();
+                            if vtable.can_resurrect() {
+                                let drop_value_fn = vtable.drop_value_fn();
+                                // SAFETY: `node` was already finalized and `!finalizer_safe()`.
+                                unsafe { drop_value_fn(node) };
+                            } else {
+                                let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                                // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                                unsafe { finalize_and_drop_fn(node) };
+                            }
+                            // SAFETY: `node`'s value was just dropped.
+                            let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                            if storage == DropStorage::Release {
+                                if old_dead_write != read {
+                                    // SAFETY: `old_dead_write < read < old_len`.
+                                    unsafe { old_ptr.add(old_dead_write).write(node) };
+                                }
+                                old_dead_write += 1;
+                            } else if storage == DropStorage::Boxed {
+                                dead_boxed.push(node);
+                            } else {
+                                arena.defer_box_release();
+                            }
+                        }
+                    }
+                    // SAFETY: `0..old_dead_write` holds valid dead arena pointers.
+                    unsafe { unmarked_old.set_len(old_dead_write) };
+                } else if !young_only {
+                    debug_assert_eq!(unmarked_old.as_slice(), []);
+                    let old_len = old_strongs.len();
+                    let old_ptr = old_strongs.as_mut_ptr();
+                    let mut live_write = 0usize;
+                    for read in 0..old_len {
+                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
+                        let node = unsafe { *old_ptr.add(read) };
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            if !surviving_resurrecting && node_ref.vtable.can_resurrect() {
+                                surviving_resurrecting = true;
+                            }
+                            if live_write != read {
+                                // SAFETY: `live_write < read < old_len`.
+                                unsafe { old_ptr.add(live_write).write(node) };
+                            }
+                            live_write += 1;
+                        } else {
+                            let vtable = node_ref.vtable;
+                            freed_bytes += vtable.size();
+                            if vtable.can_resurrect() {
+                                let drop_value_fn = vtable.drop_value_fn();
+                                // SAFETY: `node` was already finalized and `!finalizer_safe()`.
+                                unsafe { drop_value_fn(node) };
+                            } else {
+                                let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                                // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                                unsafe { finalize_and_drop_fn(node) };
+                            }
+                            // SAFETY: `node`'s value was just dropped.
+                            let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                            if storage == DropStorage::Release {
+                                unmarked_old.push(node);
+                            } else if storage == DropStorage::Boxed {
+                                dead_boxed.push(node);
+                            } else {
+                                arena.defer_box_release();
+                            }
+                        }
+                    }
+                    // SAFETY: `0..live_write` holds valid surviving old pointers.
+                    unsafe { old_strongs.set_len(live_write) };
+                }
+
+                for read in 0..strong_len {
+                    // SAFETY: `read < strong_len`, and no box memory is freed until Pass 2.
+                    let node = unsafe { *strong_ptr.add(read) };
                     let node_ref = unsafe { node.as_ref() };
                     if node_ref.is_marked() {
                         debug_assert_eq!(node_ref.header.non_root_count(), 0);
-                        true
+                        if !surviving_resurrecting && node_ref.vtable.can_resurrect() {
+                            surviving_resurrecting = true;
+                        }
+                        old_strongs.push(node);
                     } else {
                         let vtable = node_ref.vtable;
                         freed_bytes += vtable.size();
-                        match vtable.release_strategy() {
-                            ReleaseStrategy::Arena => {
-                                // SAFETY: `node`'s value was dropped in Pass 1 and it sits in `arena`.
-                                unsafe { batch.release(arena, *node) };
+                        if vtable.can_resurrect() {
+                            let drop_value_fn = vtable.drop_value_fn();
+                            // SAFETY: `node` was already finalized and `!finalizer_safe()`.
+                            unsafe { drop_value_fn(node) };
+                        } else {
+                            let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                            // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                            unsafe { finalize_and_drop_fn(node) };
+                        }
+                        // SAFETY: `node`'s value was just dropped.
+                        let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                        if storage == DropStorage::Release {
+                            if dead_write != read {
+                                // SAFETY: `dead_write < read < strong_len`.
+                                unsafe { strong_ptr.add(dead_write).write(node) };
                             }
-                            ReleaseStrategy::Extended { owner_offset } => {
-                                // SAFETY: `node` is an extended arena box whose value was dropped in Pass 1.
-                                match unsafe { trailing::release_dropped_head(*node, owner_offset) }
-                                {
-                                    DropStorage::Release => {
-                                        // SAFETY: Both box head and trailing lease are gone.
-                                        unsafe { batch.release(arena, *node) };
-                                    }
-                                    DropStorage::Leased => arena.defer_box_release(),
-                                    DropStorage::Boxed => unreachable!(),
+                            dead_write += 1;
+                        } else if storage == DropStorage::Boxed {
+                            dead_boxed.push(node);
+                        } else {
+                            arena.defer_box_release();
+                        }
+                    }
+                }
+            } else {
+                if old_partitioned {
+                    let old_len = unmarked_old.len();
+                    let old_ptr = unmarked_old.as_mut_ptr();
+                    let mut old_dead_write = 0usize;
+                    for read in 0..old_len {
+                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
+                        let node = unsafe { *old_ptr.add(read) };
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            if !surviving_resurrecting
+                                && may_have_resurrecting
+                                && node_ref.vtable.can_resurrect()
+                            {
+                                surviving_resurrecting = true;
+                            }
+                            old_strongs.push(node);
+                        } else {
+                            let vtable = node_ref.vtable;
+                            freed_bytes += vtable.size();
+                            let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                            // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                            unsafe { finalize_and_drop_fn(node) };
+                            // SAFETY: `node`'s value was just dropped.
+                            let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                            if storage == DropStorage::Release {
+                                if old_dead_write != read {
+                                    // SAFETY: `old_dead_write < read < old_len`.
+                                    unsafe { old_ptr.add(old_dead_write).write(node) };
                                 }
-                            }
-                            ReleaseStrategy::Boxed(dealloc) => {
-                                // SAFETY: `node`'s value was dropped in Pass 1; free box memory only.
-                                unsafe { dealloc(*node) };
+                                old_dead_write += 1;
+                            } else if storage == DropStorage::Boxed {
+                                dead_boxed.push(node);
+                            } else {
+                                arena.defer_box_release();
                             }
                         }
-                        false
                     }
-                });
+                    // SAFETY: `0..old_dead_write` holds valid dead arena pointers.
+                    unsafe { unmarked_old.set_len(old_dead_write) };
+                } else if !young_only {
+                    debug_assert_eq!(unmarked_old.as_slice(), []);
+                    let old_len = old_strongs.len();
+                    let old_ptr = old_strongs.as_mut_ptr();
+                    let mut live_write = 0usize;
+                    for read in 0..old_len {
+                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
+                        let node = unsafe { *old_ptr.add(read) };
+                        let node_ref = unsafe { node.as_ref() };
+                        if node_ref.is_marked() {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            if !surviving_resurrecting
+                                && may_have_resurrecting
+                                && node_ref.vtable.can_resurrect()
+                            {
+                                surviving_resurrecting = true;
+                            }
+                            if live_write != read {
+                                // SAFETY: `live_write < read < old_len`.
+                                unsafe { old_ptr.add(live_write).write(node) };
+                            }
+                            live_write += 1;
+                        } else {
+                            let vtable = node_ref.vtable;
+                            freed_bytes += vtable.size();
+                            let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                            // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                            unsafe { finalize_and_drop_fn(node) };
+                            // SAFETY: `node`'s value was just dropped.
+                            let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                            if storage == DropStorage::Release {
+                                unmarked_old.push(node);
+                            } else if storage == DropStorage::Boxed {
+                                dead_boxed.push(node);
+                            } else {
+                                arena.defer_box_release();
+                            }
+                        }
+                    }
+                    // SAFETY: `0..live_write` holds valid surviving old pointers.
+                    unsafe { old_strongs.set_len(live_write) };
+                }
+
+                for read in 0..strong_len {
+                    // SAFETY: `read < strong_len`, and no box memory is freed until Pass 2.
+                    let node = unsafe { *strong_ptr.add(read) };
+                    let node_ref = unsafe { node.as_ref() };
+                    if node_ref.is_marked() {
+                        debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                        if !surviving_resurrecting
+                            && has_resurrecting_young
+                            && node_ref.vtable.can_resurrect()
+                        {
+                            surviving_resurrecting = true;
+                        }
+                        old_strongs.push(node);
+                    } else {
+                        let vtable = node_ref.vtable;
+                        freed_bytes += vtable.size();
+                        let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+                        // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
+                        unsafe { finalize_and_drop_fn(node) };
+                        // SAFETY: `node`'s value was just dropped.
+                        let storage = unsafe { Self::classify_dead_storage(node, vtable) };
+                        if storage == DropStorage::Release {
+                            if dead_write != read {
+                                // SAFETY: `dead_write < read < strong_len`.
+                                unsafe { strong_ptr.add(dead_write).write(node) };
+                            }
+                            dead_write += 1;
+                        } else if storage == DropStorage::Boxed {
+                            dead_boxed.push(node);
+                        } else {
+                            arena.defer_box_release();
+                        }
+                    }
+                }
             }
-            // SAFETY: All buffered slots belong to `arena`.
-            unsafe { batch.flush(arena) };
+
+            // Pass 2: release dead arena slots without touching box headers or vtables again.
+            if !unmarked_old.is_empty() || dead_write > 0 {
+                let mut batch = ReleaseBatch::new();
+                for &node in unmarked_old.iter() {
+                    // SAFETY: Every slot in `unmarked_old` holds an arena dead box dropped in Pass 1.
+                    unsafe { batch.release(arena, node) };
+                }
+                for i in 0..dead_write {
+                    // SAFETY: `i < dead_write`, and every slot holds an arena dead box dropped in Pass 1.
+                    let node = unsafe { *strong_ptr.add(i) };
+                    unsafe { batch.release(arena, node) };
+                }
+                // SAFETY: All buffered slots belong to `arena`.
+                unsafe { batch.flush(arena) };
+            }
+            for node in dead_boxed {
+                // SAFETY: `node` is a boxed dead allocation whose value was dropped in Pass 1.
+                let dealloc = unsafe { node.as_ref() }.vtable.dealloc_boxed_fn();
+                unsafe { dealloc(node) };
+            }
+            unmarked_old.clear();
+            strong.clear();
         } else {
+            surviving_resurrecting = if young_only {
+                has_resurrecting_young
+            } else {
+                may_have_resurrecting
+            };
             #[cfg(debug_assertions)]
-            for strong in old.into_iter().chain([strong]) {
+            {
+                if old_partitioned {
+                    for &node in unmarked_old.iter() {
+                        // SAFETY: Every box in the heap vectors is live when no strong boxes died.
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert!(node_ref.is_marked());
+                        debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                    }
+                } else if !young_only {
+                    for &node in old_strongs.iter() {
+                        // SAFETY: Every box in the heap vectors is live when no strong boxes died.
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert!(node_ref.is_marked());
+                        debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                    }
+                }
                 for &node in strong.iter() {
                     // SAFETY: Every box in the heap vectors is live when no strong boxes died.
                     let node_ref = unsafe { node.as_ref() };
@@ -1237,6 +2261,10 @@ impl Collector {
                     debug_assert_eq!(node_ref.header.non_root_count(), 0);
                 }
             }
+            if old_partitioned {
+                old_strongs.append(unmarked_old);
+            }
+            old_strongs.append(strong);
         }
 
         // Pass 3: compact survivor ephemerons and free dead ephemeron boxes.
@@ -1281,37 +2309,8 @@ impl Collector {
 
         // A10: return trimmed raw slots from the cache to the arena so empty chunks can unmap.
         raw::trim_after_collection(arena, tight_raw_trim);
-    }
 
-    /// # Safety
-    /// The node is a live allocation from this collector, unreachable by any reader.
-    #[inline]
-    unsafe fn drop_strong(arena: &mut Arena, batch: &mut ReleaseBatch, node: GcErasedPointer) {
-        // SAFETY: The caller guarantees the node and its vtable are still live.
-        let drop_fn = unsafe { node.as_ref() }.drop_fn();
-        // SAFETY: Forwarded to caller's contract.
-        unsafe { Self::drop_strong_with_fn(arena, batch, node, drop_fn) };
-    }
-
-    /// # Safety
-    /// The node is a live allocation from this collector, unreachable by any reader, and
-    /// `drop_fn` matches its vtable.
-    #[inline]
-    unsafe fn drop_strong_with_fn(
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        node: GcErasedPointer,
-        drop_fn: internals::DropFn,
-    ) {
-        // SAFETY: The vtable function drops the type installed in this node.
-        match unsafe { drop_fn(node) } {
-            DropStorage::Boxed => {}
-            DropStorage::Release => {
-                // SAFETY: Both the GC box and any trailing storage are gone.
-                unsafe { batch.release(arena, node) };
-            }
-            DropStorage::Leased => arena.defer_box_release(),
-        }
+        surviving_resurrecting
     }
 
     // Clean up the heap when BoaGc is dropped
@@ -1344,17 +2343,29 @@ impl Collector {
 
         // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.
         let _guard = DropGuard::new();
-        let mut batch = ReleaseBatch::new();
+        gc.arena.begin_shutdown();
 
         for node in mem::take(&mut gc.old_strongs)
             .into_iter()
             .chain(mem::take(&mut gc.strongs))
         {
             // SAFETY: Both heap vectors contain valid allocations, and the heap is shutting down.
-            unsafe { Self::drop_strong(&mut gc.arena, &mut batch, node) };
+            let vtable = unsafe { node.as_ref() }.vtable;
+            // SAFETY: `node`'s value is dropped once while `!finalizer_safe()`.
+            unsafe { (vtable.drop_value_fn())(node) };
+            let owner_offset = vtable.owner_offset();
+            if owner_offset == internals::VTable::OWNER_BOXED {
+                // SAFETY: `node` is a boxed allocation whose value was just dropped.
+                unsafe { (vtable.dealloc_boxed_fn())(node) };
+            } else if owner_offset >= 2 {
+                // SAFETY: Extended box whose value was just dropped; check for surviving trailing leases.
+                if unsafe { trailing::release_dropped_head(node, owner_offset) }
+                    == DropStorage::Leased
+                {
+                    gc.arena.defer_box_release();
+                }
+            }
         }
-        // SAFETY: All buffered slots belong to `gc.arena`.
-        unsafe { batch.flush(&mut gc.arena) };
 
         for node in mem::take(&mut gc.old_weaks)
             .into_iter()
@@ -1457,7 +2468,7 @@ pub fn release_free_memory() -> ReleasedMemory {
         gc.old_strongs.shrink_to_fit();
         gc.old_weaks.shrink_to_fit();
         gc.mark_stack.shrink_to_fit();
-        gc.non_resurrecting_dead.shrink_to_fit();
+        gc.dead_scratch.shrink_to_fit();
         gc.resurrecting_dead.shrink_to_fit();
         gc.pending_ephemerons.shrink_to_fit();
         gc.cleared_entries.shrink_to_fit();

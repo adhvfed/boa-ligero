@@ -1,13 +1,7 @@
 //! Auxiliary storage in the same arena slot as a GC box. The box and the storage have
 //! independent lifetimes: moving the storage owner out of the box does not move its bytes.
 
-use std::{
-    cell::Cell,
-    marker::PhantomData,
-    mem::MaybeUninit,
-    ptr::{self, NonNull},
-    rc::Rc,
-};
+use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, rc::Rc};
 
 use crate::{Allocator, GcBox, GcErasedPointer, Trace, arena, internals::DropStorage, raw};
 
@@ -58,40 +52,140 @@ pub(crate) unsafe fn release_dropped_head(
 pub(crate) struct ExtendedBox<T: Trace + 'static>(PhantomData<T>);
 
 impl<T: Trace + 'static> ExtendedBox<T> {
+    /// Whether `T` plus `bytes` of 8-byte-aligned trailing storage fits in a single arena slot.
     #[inline]
-    pub(crate) fn allocate_bytes(
-        value: T,
+    pub(crate) const fn fits_bytes(bytes: usize) -> bool {
+        if align_of::<GcBox<T>>() > arena::BOX_ALIGNMENT {
+            return false;
+        }
+        let Some(size) = payload_offset::<T>().checked_add(bytes) else {
+            return false;
+        };
+        size <= raw::MAX_BYTES
+    }
+
+    /// Allocates an extended arena slot with initialized GC header and trailing owner word,
+    /// returning `(box_ptr, uninit_value_ptr, trailing_lease)` without capturing values in a
+    /// closure across `alloc_arena_slot`.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_bytes`]`(bytes)` must be `true`.
+    /// - The caller must completely initialize `*uninit_value_ptr` before panicking or triggering
+    ///   garbage collection.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn allocate_bytes_uninit(
         bytes: usize,
         non_resurrecting: bool,
-    ) -> Result<(NonNull<GcBox<T>>, RawTrailingStorage), T> {
+    ) -> (NonNull<GcBox<T>>, *mut T, RawTrailingStorage) {
+        debug_assert!(Self::fits_bytes(bytes));
         let payload_off = payload_offset::<T>();
         let owner_off = owner_offset::<T>();
-        let Some(size) = payload_off.checked_add(bytes) else {
-            return Err(value);
-        };
-        if size > raw::MAX_BYTES || align_of::<GcBox<T>>() > arena::BOX_ALIGNMENT {
-            return Err(value);
-        }
+        let size = payload_off + bytes;
 
         debug_assert!(owner_off >= size_of::<GcBox<T>>());
         debug_assert!(owner_off > 0 && owner_off & 1 == 0);
         debug_assert!(owner_off.is_multiple_of(align_of::<Cell<usize>>()));
         debug_assert!(payload_off.is_multiple_of(arena::BOX_ALIGNMENT));
 
+        let can_resurrect = !non_resurrecting && T::needs_finalize_resurrection_check();
         // Like raw property blocks, the trailing bytes do not spend the tracing budget.
-        let slot =
-            Allocator::alloc_arena_slot(size.div_ceil(arena::BOX_ALIGNMENT), size_of::<GcBox<T>>());
+        let slot = Allocator::alloc_arena_slot(
+            size.div_ceil(arena::BOX_ALIGNMENT),
+            size_of::<GcBox<T>>(),
+            can_resurrect,
+        );
+        // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
+        // The head, owner word, and payload are disjoint.
+        unsafe {
+            let head = slot.cast::<GcBox<T>>();
+            let value_ptr = GcBox::write_header_in_extended(head, non_resurrecting);
+            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
+            owner_ptr.as_ptr().write(Cell::new(owner_off));
+            let payload = slot.byte_add(payload_off);
+            (
+                head,
+                value_ptr,
+                RawTrailingStorage {
+                    payload,
+                    marker: PhantomData,
+                },
+            )
+        }
+    }
+
+    /// Allocates an extended arena slot and initializes `T` directly at its `*mut T` address.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_bytes`]`(bytes)` must be `true`.
+    /// - `init` must completely initialize `*dst` without panicking or triggering GC.
+    #[inline]
+    pub(crate) unsafe fn allocate_bytes_init(
+        bytes: usize,
+        non_resurrecting: bool,
+        init: impl FnOnce(*mut T, RawTrailingStorage),
+    ) -> NonNull<GcBox<T>> {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            let (head, value_ptr, slots) = Self::allocate_bytes_uninit(bytes, non_resurrecting);
+            init(value_ptr, slots);
+            head
+        }
+    }
+
+    /// Allocates an extended arena slot and constructs `T` in place with its trailing lease.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_bytes`]`(bytes)` must be `true`.
+    /// - `build` must not panic or trigger garbage collection.
+    #[inline]
+    pub(crate) unsafe fn allocate_bytes_in_place(
+        bytes: usize,
+        non_resurrecting: bool,
+        build: impl FnOnce(RawTrailingStorage) -> T,
+    ) -> NonNull<GcBox<T>> {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            Self::allocate_bytes_init(bytes, non_resurrecting, move |dst, slots| {
+                dst.write(build(slots));
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn allocate_bytes(
+        value: T,
+        bytes: usize,
+        non_resurrecting: bool,
+    ) -> Result<(NonNull<GcBox<T>>, RawTrailingStorage), T> {
+        if !Self::fits_bytes(bytes) {
+            return Err(value);
+        }
+        let payload_off = payload_offset::<T>();
+        let owner_off = owner_offset::<T>();
+        let size = payload_off + bytes;
+
+        debug_assert!(owner_off >= size_of::<GcBox<T>>());
+        debug_assert!(owner_off > 0 && owner_off & 1 == 0);
+        debug_assert!(owner_off.is_multiple_of(align_of::<Cell<usize>>()));
+        debug_assert!(payload_off.is_multiple_of(arena::BOX_ALIGNMENT));
+
+        let can_resurrect = !non_resurrecting && T::needs_finalize_resurrection_check();
+        // Like raw property blocks, the trailing bytes do not spend the tracing budget.
+        let slot = Allocator::alloc_arena_slot(
+            size.div_ceil(arena::BOX_ALIGNMENT),
+            size_of::<GcBox<T>>(),
+            can_resurrect,
+        );
         // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
         // The head, owner word, and payload are disjoint, and none of these writes can invoke
         // the collector.
         unsafe {
             let head = slot.cast::<GcBox<T>>();
-            let gc_box = if non_resurrecting {
-                GcBox::new_extended_non_resurrecting(value)
-            } else {
-                GcBox::new_extended(value)
-            };
-            head.as_ptr().write(gc_box);
+            GcBox::write_in_extended(head, non_resurrecting, value);
             let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
             owner_ptr.as_ptr().write(Cell::new(owner_off));
             let payload = slot.byte_add(payload_off);
@@ -121,17 +215,6 @@ impl<T: Trace + 'static> ExtendedBox<T> {
                 },
             )
         })
-    }
-
-    /// Drops the head and reports whether the whole slot can go back to the arena.
-    pub(crate) unsafe fn drop_head(node: GcErasedPointer) -> DropStorage {
-        let head = node.cast::<GcBox<T>>().as_ptr();
-        // SAFETY: This vtable is only installed in an initialized extended box of `T`.
-        // Drop only the head; a lease may still use the disjoint trailing bytes.
-        unsafe {
-            ptr::drop_in_place(head);
-            release_dropped_head(node, owner_offset::<T>())
-        }
     }
 }
 
@@ -169,6 +252,42 @@ impl RawTrailingStorage {
             marker: PhantomData,
         }
     }
+    /// Releases an inline trailing lease if its owning box head has not already dropped.
+    ///
+    /// Returns `0` when the fast path completed (the common case during sweep), or the non-zero
+    /// deferred `state` word that the caller must pass to [`Self::finish_deferred_release`].
+    ///
+    /// # Safety
+    ///
+    /// `payload` must come from [`Self::into_raw`] on this thread and must not be released again.
+    #[doc(hidden)]
+    #[must_use]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn try_release_raw_fast(payload: NonNull<u8>) -> usize {
+        // SAFETY: The lease keeps its owner word and trailing bytes allocated.
+        let owner_ptr = unsafe { payload.byte_sub(size_of::<Cell<usize>>()) };
+        // SAFETY: Only the owner word is borrowed here, disjoint from the box head and payload.
+        let owner = unsafe { &*owner_ptr.cast::<Cell<usize>>().as_ptr() };
+        let state = owner.replace(0);
+        if state & 1 == 0 { 0 } else { state }
+    }
+
+    /// Completes a deferred slot release after [`Self::try_release_raw_fast`] returned non-zero.
+    ///
+    /// # Safety
+    ///
+    /// `payload` and `state` must come from a preceding [`Self::try_release_raw_fast`] call that
+    /// returned a non-zero `state`.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub unsafe fn finish_deferred_release(payload: NonNull<u8>, state: usize) {
+        // SAFETY: Same owner_ptr as `try_release_raw_fast`.
+        let owner_ptr = unsafe { payload.byte_sub(size_of::<Cell<usize>>()) };
+        // SAFETY: The head was already dropped and this is the last lease.
+        unsafe { release_deferred_slot(owner_ptr, state) };
+    }
 }
 
 #[cold]
@@ -184,15 +303,11 @@ unsafe fn release_deferred_slot(owner_ptr: NonNull<u8>, state: usize) {
 impl Drop for RawTrailingStorage {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: The lease keeps its owner word and trailing bytes allocated. The owner word
-        // sits immediately before `self.payload` with full slot provenance.
-        let owner_ptr = unsafe { self.payload.byte_sub(size_of::<Cell<usize>>()) };
-        // SAFETY: Only the owner word is borrowed here, disjoint from the box head and payload.
-        let owner = unsafe { &*owner_ptr.cast::<Cell<usize>>().as_ptr() };
-        let state = owner.replace(0);
-        if state & 1 != 0 {
-            // SAFETY: The head was already dropped and this is the last lease.
-            unsafe { release_deferred_slot(owner_ptr, state) };
+        // SAFETY: The lease owns `self.payload` and drops once.
+        let deferred = unsafe { Self::try_release_raw_fast(self.payload) };
+        if deferred != 0 {
+            // SAFETY: `deferred` came from `try_release_raw_fast`.
+            unsafe { Self::finish_deferred_release(self.payload, deferred) };
         }
     }
 }

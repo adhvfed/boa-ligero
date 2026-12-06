@@ -313,6 +313,145 @@ impl<T: Trace + ?Sized> Gc<T> {
         )
     }
 
+    /// Returns whether `T` plus `bytes` of 8-byte-aligned trailing storage fits in an arena slot.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn fits_trailing_bytes(bytes: usize) -> bool
+    where
+        T: Sized,
+    {
+        crate::trailing::ExtendedBox::<T>::fits_bytes(bytes)
+    }
+
+    /// Allocates a `Gc<T>` and initializes `T` directly into the allocation slot.
+    ///
+    /// # Safety
+    ///
+    /// - `init` must completely initialize `*dst` without panicking or invoking the collector.
+    /// - When `non_resurrecting` is `true`, running [`Trace::run_finalizer`] on the resulting
+    ///   value must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_init(non_resurrecting: bool, init: impl FnOnce(*mut T)) -> Self
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        let inner_ptr = unsafe { Allocator::alloc_gc_init(non_resurrecting, init) };
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
+    /// Allocates an arena slot with `bytes` of trailing storage and initializes `T` directly at
+    /// its `*mut T` address.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_trailing_bytes`]`(bytes)` must be `true`.
+    /// - `init` must completely initialize `*dst` without panicking or invoking the collector.
+    /// - When `non_resurrecting` is `true`, running [`Trace::run_finalizer`] on the resulting
+    ///   value must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_with_trailing_bytes_init(
+        bytes: usize,
+        non_resurrecting: bool,
+        init: impl FnOnce(*mut T, crate::RawTrailingStorage),
+    ) -> Self
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        let inner_ptr = unsafe {
+            crate::trailing::ExtendedBox::allocate_bytes_init(bytes, non_resurrecting, init)
+        };
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
+    /// Allocates an arena slot with `bytes` of trailing storage and returns the raw box pointer,
+    /// uninitialized value pointer, and trailing lease so callers can initialize fields directly
+    /// without capturing them in a closure across allocation.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_trailing_bytes`]`(bytes)` must be `true`.
+    /// - Caller must completely initialize the returned `*mut T` without panicking or invoking
+    ///   the collector before constructing a [`Gc`] via [`Self::from_raw_box`].
+    /// - When `non_resurrecting` is `true`, running [`Trace::run_finalizer`] on the resulting
+    ///   value must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn alloc_with_trailing_bytes_uninit(
+        bytes: usize,
+        non_resurrecting: bool,
+    ) -> (NonNull<GcBox<T>>, *mut T, crate::RawTrailingStorage)
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { crate::trailing::ExtendedBox::allocate_bytes_uninit(bytes, non_resurrecting) }
+    }
+
+    /// Wraps a fully initialized `NonNull<GcBox<T>>` returned by
+    /// [`Self::alloc_with_trailing_bytes_uninit`].
+    ///
+    /// # Safety
+    ///
+    /// `inner_ptr` must come from [`Self::alloc_with_trailing_bytes_uninit`] and its value must
+    /// be fully initialized.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub const unsafe fn from_raw_box(inner_ptr: NonNull<GcBox<T>>) -> Self
+    where
+        T: Sized,
+    {
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
+    /// Allocates an arena slot with `bytes` of trailing storage and constructs `T` in place.
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_trailing_bytes`]`(bytes)` must be `true`.
+    /// - `build` must not panic or invoke the garbage collector.
+    /// - When `non_resurrecting` is `true`, running [`Trace::run_finalizer`] on the resulting
+    ///   value must never resurrect any unreachable GC allocation.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_with_trailing_bytes_in_place(
+        bytes: usize,
+        non_resurrecting: bool,
+        build: impl FnOnce(crate::RawTrailingStorage) -> T,
+    ) -> Self
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        let inner_ptr = unsafe {
+            crate::trailing::ExtendedBox::allocate_bytes_in_place(bytes, non_resurrecting, build)
+        };
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
     /// Constructs a new `Gc<T>` while giving you a `WeakGc<T>` to the allocation, to allow
     /// constructing a T which holds a weak pointer to itself.
     ///

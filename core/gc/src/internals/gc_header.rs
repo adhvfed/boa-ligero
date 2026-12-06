@@ -4,6 +4,14 @@ const MARK_MASK: u32 = 1 << (u32::BITS - 1);
 const NON_ROOTS_MASK: u32 = !MARK_MASK;
 const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 
+/// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreSweepState {
+    Marked,
+    UnmarkedZeroRc,
+    UnmarkedKeep,
+}
+
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
 /// Mark/Sweep as well as a pointer to the next node in the heap.
 ///
@@ -76,6 +84,28 @@ impl GcHeader {
     #[inline]
     pub(crate) fn is_marked(&self) -> bool {
         self.non_root_count.get() & MARK_MASK != 0
+    }
+
+    /// Returns `true` if the header is unmarked and has `ref_count == 0`.
+    ///
+    /// Must only be called before `trace_non_roots`.
+    #[inline]
+    pub(crate) fn is_unmarked_zero_rc(&self) -> bool {
+        (self.ref_count.get() | self.non_root_count.get()) == 0
+    }
+
+    /// Classifies a header during Phase 0.5 pre-sweep in a single check.
+    ///
+    /// Must only be called after Phase 0 marking and before `trace_non_roots`.
+    #[inline]
+    pub(crate) fn pre_sweep_state(&self) -> PreSweepState {
+        if self.non_root_count.get().cast_signed() < 0 {
+            PreSweepState::Marked
+        } else if self.ref_count.get() == 0 {
+            PreSweepState::UnmarkedZeroRc
+        } else {
+            PreSweepState::UnmarkedKeep
+        }
     }
 
     #[inline]

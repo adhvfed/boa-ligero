@@ -1,7 +1,7 @@
 use crate::Trace;
 
 use super::{
-    DropFn, GcHeader, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
+    GcHeader, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
     vtable::{
         arena_vtable_of_non_resurrecting, extended_vtable_of, extended_vtable_of_non_resurrecting,
         vtable_of_non_resurrecting,
@@ -47,26 +47,6 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
-    /// Returns the head of an arena box with separately leased trailing storage.
-    #[inline]
-    pub(crate) fn new_extended(value: T) -> Self {
-        Self {
-            header: GcHeader::new(),
-            vtable: extended_vtable_of::<T>(),
-            value,
-        }
-    }
-
-    /// Returns the head of a non-resurrecting arena box with separately leased trailing storage.
-    #[inline]
-    pub(crate) fn new_extended_non_resurrecting(value: T) -> Self {
-        Self {
-            header: GcHeader::new(),
-            vtable: extended_vtable_of_non_resurrecting::<T>(),
-            value,
-        }
-    }
-
     /// Initializes an uninitialized arena slot with an arena-backed `GcBox<T>` in place.
     ///
     /// # Safety
@@ -96,6 +76,73 @@ impl<T: Trace> GcBox<T> {
             std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
             std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of_non_resurrecting::<T>());
             std::ptr::addr_of_mut!((*raw).value).write(value);
+        }
+    }
+
+    /// Initializes the header and vtable of an uninitialized arena `GcBox<T>` slot and returns
+    /// a raw pointer to its uninitialized `value` field.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_in_arena(
+        slot: std::ptr::NonNull<Self>,
+        non_resurrecting: bool,
+    ) -> *mut T {
+        let raw = slot.as_ptr();
+        let vtable = if non_resurrecting {
+            arena_vtable_of_non_resurrecting::<T>()
+        } else {
+            arena_vtable_of::<T>()
+        };
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
+            std::ptr::addr_of_mut!((*raw).value)
+        }
+    }
+
+    /// Initializes the header and vtable of an uninitialized extended arena `GcBox<T>` slot and
+    /// returns a raw pointer to its uninitialized `value` field.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_in_extended(
+        slot: std::ptr::NonNull<Self>,
+        non_resurrecting: bool,
+    ) -> *mut T {
+        let raw = slot.as_ptr();
+        let vtable = if non_resurrecting {
+            extended_vtable_of_non_resurrecting::<T>()
+        } else {
+            extended_vtable_of::<T>()
+        };
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
+            std::ptr::addr_of_mut!((*raw).value)
+        }
+    }
+
+    /// Initializes an uninitialized extended arena slot with a `GcBox<T>` in place.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_in_extended(
+        slot: std::ptr::NonNull<Self>,
+        non_resurrecting: bool,
+        value: T,
+    ) {
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            Self::write_header_in_extended(slot, non_resurrecting).write(value);
         }
     }
 }
@@ -155,10 +202,5 @@ impl<T: Trace + ?Sized> GcBox<T> {
     #[inline]
     pub(crate) fn trace_non_roots_fn(&self) -> TraceNonRootsFn {
         self.vtable.trace_non_roots_fn()
-    }
-
-    #[inline]
-    pub(crate) fn drop_fn(&self) -> DropFn {
-        self.vtable.drop_fn()
     }
 }

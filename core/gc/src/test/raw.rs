@@ -123,10 +123,10 @@ fn owners_dropped_by_the_sweep_give_their_slots_back() {
         // After the collection, the cache keeps up to 8 KiB of slots of each of the four raw
         // classes, and the rest of the raw pages went back to their chunks. The kept slots can
         // sit in different pages.
-        assert!(stats().arena_live_bytes <= 64 * 2 * 1024);
-        // `release_free_memory` empties the cache.
+        assert!(stats().arena_live_bytes <= 64 * crate::arena::PAGE_SIZE);
+        // `release_free_memory` empties the cache, leaving at most the current page of each class.
         release_free_memory();
-        assert!(stats().arena_live_bytes <= 5 * 2 * 1024);
+        assert!(stats().arena_live_bytes <= 5 * crate::arena::PAGE_SIZE);
     });
 }
 

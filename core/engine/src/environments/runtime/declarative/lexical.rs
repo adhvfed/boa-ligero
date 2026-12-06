@@ -1,19 +1,49 @@
-use super::BindingValues;
-use boa_gc::{Finalize, GcRefCell, Trace};
+use super::CompactBindings;
+use boa_gc::{Finalize, Trace, Tracer};
 
 use crate::JsValue;
 
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub(crate) struct LexicalEnvironment {
-    bindings: GcRefCell<BindingValues>,
+    bindings: CompactBindings,
+}
+
+// SAFETY: Traces and finalizes `bindings`.
+unsafe impl Trace for LexicalEnvironment {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Forwarding trace to `bindings`.
+        unsafe { Trace::trace(&self.bindings, tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to `bindings`.
+        unsafe { Trace::trace_non_roots(&self.bindings) };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.bindings);
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe { (*this).bindings.finalize_and_drop_in_sweep() };
+    }
 }
 
 impl LexicalEnvironment {
-    /// Creates a new `LexicalEnvironment`.
-    pub(crate) fn new(bindings: u32) -> Self {
-        Self {
-            bindings: GcRefCell::new(BindingValues::uninitialized(bindings)),
-        }
+    /// Creates a new `LexicalEnvironment` with pre-constructed [`CompactBindings`].
+    #[inline]
+    pub(crate) const fn with_bindings(bindings: CompactBindings) -> Self {
+        Self { bindings }
     }
 
     /// The address of an initialized binding, for optimized code that reads
@@ -23,12 +53,9 @@ impl LexicalEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
-        let bindings = self.bindings.try_borrow().ok()?;
-        bindings
-            .get(index as usize)?
-            .as_ref()
-            .map(std::ptr::from_ref)
+        self.bindings.jit_slot(index)
     }
 
     #[cfg(all(
@@ -36,15 +63,9 @@ impl LexicalEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
-        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
-            return false;
-        };
-        let Some(Some(slot)) = bindings.get_mut(index as usize) else {
-            return false;
-        };
-        slot.overwrite(value);
-        true
+        self.bindings.jit_write_slot(index, value)
     }
 
     /// Gets the binding value from the environment by it's index.
@@ -52,9 +73,10 @@ impl LexicalEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize].clone()
+        self.bindings.get(index)
     }
 
     /// Sets the binding value from the environment by index.
@@ -62,14 +84,16 @@ impl LexicalEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(value);
+        self.bindings.set(index, value);
     }
 
-    /// Gets the bindings of this poisonable environment.
-    #[expect(dead_code)]
-    pub(crate) const fn bindings(&self) -> &GcRefCell<BindingValues> {
-        &self.bindings
+    /// Sets the binding value at `index` only if it is currently uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+        self.bindings.set_if_uninitialized(index, value);
     }
 }

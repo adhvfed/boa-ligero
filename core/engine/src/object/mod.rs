@@ -6,7 +6,6 @@ use datatypes::ObjectData;
 pub use jsobject::{RecursionLimiter, Ref, RefMut};
 pub use operations::IntegrityLevel;
 pub use property_map::*;
-use thin_vec::ThinVec;
 
 use self::{internal_methods::ORDINARY_INTERNAL_METHODS, shape::Shape};
 use crate::{
@@ -168,9 +167,7 @@ impl dyn NativeObject {
 }
 
 /// The internal representation of a JavaScript object.
-#[derive(Debug, Finalize, Trace)]
-// SAFETY: This does not implement drop, so this is safe.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Finalize)]
 // SAFETY: This type must use `#[repr(C)]` to prevent the compiler from reordering fields,
 //         as it is used for casting between types.
 #[repr(C)]
@@ -181,9 +178,144 @@ pub struct Object<T: ?Sized> {
     pub(crate) extensible: bool,
     /// The `[[PrivateElements]]` internal slot: the object's private fields, and the brands of
     /// the classes whose private methods and accessors it has.
-    private_elements: ThinVec<PrivateSlot>,
+    ///
+    /// Stored as an optional boxed `Vec` so the common empty case is a single null word (`None`)
+    /// with zero memory dereferences on trace and sweep hot paths.
+    private_elements: Option<Box<Vec<PrivateSlot>>>,
     /// The inner object data
     data: ObjectData<T>,
+}
+
+// SAFETY: `Object<T>` traces `properties.shape`, `properties.storage`, `properties.indexed_properties`,
+// `private_elements`, and `data`. `extensible` is a primitive `bool`. `Object` does not implement `Drop`.
+unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_slow<T: Trace + ?Sized>(this: &Object<T>, tracer: &mut boa_gc::Tracer) {
+            tracer.reserve(this.properties.storage.len() + 1);
+            // SAFETY: Tracing all GC-managed fields of `Object<T>`.
+            unsafe {
+                Trace::trace(&this.properties.shape, tracer);
+                Trace::trace(&this.properties.storage, tracer);
+                Trace::trace(&this.data, tracer);
+                if this.properties.indexed_properties.needs_trace() {
+                    Trace::trace(&this.properties.indexed_properties, tracer);
+                }
+                if let Some(private_elements) = this.private_elements.as_deref() {
+                    for slot in private_elements {
+                        Trace::trace(slot, tracer);
+                    }
+                }
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_rare(
+            indexed: &IndexedProperties,
+            private_elements: Option<&Vec<PrivateSlot>>,
+            tracer: &mut boa_gc::Tracer,
+        ) {
+            if indexed.needs_trace() {
+                // SAFETY: Forwarding trace to indexed properties.
+                unsafe { Trace::trace(indexed, tracer) };
+            }
+            if let Some(private_elements) = private_elements {
+                for slot in private_elements {
+                    // SAFETY: Forwarding trace to private slot.
+                    unsafe { Trace::trace(slot, tracer) };
+                }
+            }
+        }
+
+        let needed = self.properties.storage.len() + 1;
+        if tracer.remaining_capacity() < needed {
+            // SAFETY: Tail-call slow path reserves capacity and traces all fields.
+            unsafe { trace_slow(self, tracer) };
+            return;
+        }
+
+        // SAFETY: `tracer.remaining_capacity() >= storage.len() + 1`, so enqueuing `shape`
+        // plus at most `storage.len()` objects fits without reallocating.
+        unsafe {
+            self.properties.shape.trace_unchecked(tracer);
+            self.properties.storage.trace_unchecked(tracer);
+            Trace::trace(&self.data, tracer);
+            if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
+                trace_rare(
+                    &self.properties.indexed_properties,
+                    self.private_elements.as_deref(),
+                    tracer,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_non_roots_rare(
+            indexed: &IndexedProperties,
+            private_elements: Option<&Vec<PrivateSlot>>,
+        ) {
+            if indexed.needs_trace() {
+                // SAFETY: Forwarding trace_non_roots to indexed properties.
+                unsafe { Trace::trace_non_roots(indexed) };
+            }
+            if let Some(private_elements) = private_elements {
+                for slot in private_elements {
+                    // SAFETY: Forwarding trace_non_roots to private slot.
+                    unsafe { Trace::trace_non_roots(slot) };
+                }
+            }
+        }
+
+        // SAFETY: Tracing non-roots of all GC-managed fields of `Object<T>`.
+        unsafe {
+            Trace::trace_non_roots(&self.properties.shape);
+            Trace::trace_non_roots(&self.properties.storage);
+            Trace::trace_non_roots(&self.data);
+            if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
+                trace_non_roots_rare(
+                    &self.properties.indexed_properties,
+                    self.private_elements.as_deref(),
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        #[cold]
+        #[inline(never)]
+        fn run_finalizer_rare(
+            indexed: &IndexedProperties,
+            private_elements: Option<&Vec<PrivateSlot>>,
+        ) {
+            if indexed.needs_trace() {
+                Trace::run_finalizer(indexed);
+            }
+            if let Some(private_elements) = private_elements {
+                for slot in private_elements {
+                    Trace::run_finalizer(slot);
+                }
+            }
+        }
+
+        Finalize::finalize(self);
+        Trace::run_finalizer(&self.properties.shape);
+        Trace::run_finalizer(&self.properties.storage);
+        Trace::run_finalizer(&self.data);
+        if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
+            run_finalizer_rare(
+                &self.properties.indexed_properties,
+                self.private_elements.as_deref(),
+            );
+        }
+    }
 }
 
 #[cfg(all(
@@ -200,7 +332,7 @@ impl<T: Default> Default for Object<T> {
         Self {
             properties: PropertyMap::default(),
             extensible: true,
-            private_elements: ThinVec::new(),
+            private_elements: None,
             data: ObjectData::default(),
         }
     }
@@ -223,6 +355,35 @@ pub(crate) struct PrivateSlot {
     pub(crate) value: JsValue,
 }
 
+impl<T> Object<T> {
+    /// Writes all fields of `Object<T>` directly into uninitialized memory at `dst` without
+    /// staging an intermediate `Object<T>` or `PropertyMap` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to properly aligned, writable memory for `Object<T>`.
+    #[inline]
+    pub(super) unsafe fn write_in_place(
+        dst: *mut Self,
+        shape: Shape,
+        storage: ObjectStorage,
+        indexed_properties: IndexedProperties,
+        extensible: bool,
+        data: T,
+    ) {
+        // SAFETY: Caller guarantees `dst` is valid for writes of `Object<T>`.
+        unsafe {
+            let props = &raw mut (*dst).properties;
+            (&raw mut (*props).indexed_properties).write(indexed_properties);
+            (&raw mut (*props).shape).write(shape);
+            (&raw mut (*props).storage).write(storage);
+            (&raw mut (*dst).extensible).write(extensible);
+            (&raw mut (*dst).private_elements).write(None);
+            (&raw mut (*dst).data).write(ObjectData::new(data));
+        }
+    }
+}
+
 impl<T: ?Sized> Object<T> {
     /// Drops all non-GC-object resources owned by this object during GC sweep
     /// (`!boa_gc::finalizer_safe()`).
@@ -236,7 +397,7 @@ impl<T: ?Sized> Object<T> {
     pub(super) unsafe fn drop_in_sweep(&mut self) {
         #[cold]
         #[inline(never)]
-        unsafe fn drop_private_elements(elements: &mut ThinVec<PrivateSlot>) {
+        unsafe fn drop_private_elements(elements: &mut Option<Box<Vec<PrivateSlot>>>) {
             // SAFETY: Caller guarantees `elements` will not be dropped again.
             unsafe { std::ptr::drop_in_place(elements) };
         }
@@ -247,7 +408,7 @@ impl<T: ?Sized> Object<T> {
             self.properties.indexed_properties.drop_in_sweep();
             self.properties.storage.drop_in_sweep();
         }
-        if self.private_elements.capacity() != 0 {
+        if self.private_elements.is_some() {
             // SAFETY: Forwarded to caller's contract.
             unsafe { drop_private_elements(&mut self.private_elements) };
         }
@@ -271,31 +432,119 @@ impl<T: ?Sized> Object<T> {
     {
         #[cold]
         #[inline(never)]
-        unsafe fn finalize_and_drop_private_elements(elements: &mut ThinVec<PrivateSlot>) {
-            for slot in elements.iter() {
-                Trace::run_finalizer(slot);
+        unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
+            this: &mut Object<T>,
+            start_idx: usize,
+        ) {
+            // SAFETY: Slots `0..start_idx` were already finalized and slot `start_idx` holds a
+            // non-object pointer; finish `start_idx..len`, release storage, finalize/drop `data`,
+            // and handle `indexed`/`private_elements`.
+            unsafe {
+                this.properties
+                    .storage
+                    .finalize_and_drop_values_from(start_idx);
+                if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
+                    this.properties
+                        .storage
+                        .finish_deallocate_slow(deferred_state);
+                }
+                Trace::run_finalizer(&this.data);
+                std::ptr::drop_in_place(&raw mut this.data);
+                if !this.properties.indexed_properties.is_empty_dense_i32()
+                    || this.private_elements.is_some()
+                {
+                    finalize_and_drop_rare(
+                        &mut this.properties.indexed_properties,
+                        &mut this.private_elements,
+                    );
+                }
             }
-            // SAFETY: Caller guarantees `elements` will not be dropped again.
-            unsafe { std::ptr::drop_in_place(elements) };
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn finalize_and_drop_after_slots<T: Trace + ?Sized>(
+            this: &mut Object<T>,
+            deferred_inline_state: usize,
+        ) {
+            // SAFETY: All storage slots are already finalized/dropped; finish releasing the
+            // storage block, `data`, `indexed`, and `private_elements`.
+            unsafe {
+                this.properties
+                    .storage
+                    .finish_deallocate_slow(deferred_inline_state);
+                Trace::run_finalizer(&this.data);
+                std::ptr::drop_in_place(&raw mut this.data);
+                if !this.properties.indexed_properties.is_empty_dense_i32()
+                    || this.private_elements.is_some()
+                {
+                    finalize_and_drop_rare(
+                        &mut this.properties.indexed_properties,
+                        &mut this.private_elements,
+                    );
+                }
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn finalize_and_drop_rare(
+            indexed: &mut IndexedProperties,
+            elements: &mut Option<Box<Vec<PrivateSlot>>>,
+        ) {
+            // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
+            unsafe {
+                indexed.finalize_and_drop_in_sweep();
+                if let Some(slots) = elements.as_deref() {
+                    for slot in slots {
+                        Trace::run_finalizer(slot);
+                    }
+                    std::ptr::drop_in_place(elements);
+                }
+            }
         }
 
         // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
         Trace::run_finalizer(&self.properties.shape);
-        // SAFETY: Forwarded to caller's contract.
-        unsafe {
-            self.properties
-                .indexed_properties
-                .finalize_and_drop_in_sweep();
-            self.properties.storage.finalize_and_drop_in_sweep();
+
+        let len = self.properties.storage.len();
+        if len > 0 {
+            let data = self.properties.storage.as_mut_ptr();
+            for i in 0..len {
+                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
+                let value = unsafe { &*data.add(i) };
+                if value.has_pointer() {
+                    if value.is_object() {
+                        Trace::run_finalizer(value);
+                    } else {
+                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object.
+                        unsafe { finalize_and_drop_from_slot(self, i) };
+                        return;
+                    }
+                }
+            }
         }
-        if self.private_elements.capacity() != 0 {
-            // SAFETY: Forwarded to caller's contract.
-            unsafe { finalize_and_drop_private_elements(&mut self.private_elements) };
+        // SAFETY: All storage slots are finalized; try leaf-releasing empty or non-deferred inline storage.
+        if let Err(deferred_state) = unsafe { self.properties.storage.try_deallocate_fast() } {
+            // SAFETY: Tail-call continuation finishes releasing storage + rest of object.
+            unsafe { finalize_and_drop_after_slots(self, deferred_state) };
+            return;
         }
         Trace::run_finalizer(&self.data);
         // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
         // both finalization and drop compile away completely.
         unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+        if !self.properties.indexed_properties.is_empty_dense_i32()
+            || self.private_elements.is_some()
+        {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe {
+                finalize_and_drop_rare(
+                    &mut self.properties.indexed_properties,
+                    &mut self.private_elements,
+                );
+            }
+        }
     }
 
     /// Returns the shape of the object.
@@ -677,13 +926,13 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
                 extensible: true,
-                private_elements: ThinVec::new(),
+                private_elements: None,
             },
             prototype: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
                 extensible: true,
-                private_elements: ThinVec::new(),
+                private_elements: None,
             },
             length: 0,
             name: js_string!(),

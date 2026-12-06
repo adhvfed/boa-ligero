@@ -103,6 +103,7 @@ pub(super) struct ForwardTransition {
 impl ForwardTransition {
     /// Insert a property transition.
     pub(super) fn insert_property(&self, key: TransitionKey, value: &Gc<SharedShapeInner>) {
+        let weak = SharedShapeInner::weak_self(value);
         let mut this = self.inner.borrow_mut();
         let properties = this.properties.get_or_insert_with(Box::default);
 
@@ -110,11 +111,12 @@ impl ForwardTransition {
             properties.map.retain(|_, v| v.is_upgradable());
         }
 
-        properties.map.insert(key, WeakGc::new(value));
+        properties.map.insert(key, weak);
     }
 
     /// Insert a prototype transition.
     pub(super) fn insert_prototype(&self, key: &JsPrototype, value: &Gc<SharedShapeInner>) {
+        let weak = SharedShapeInner::weak_self(value);
         let mut this = self.inner.borrow_mut();
         let prototypes = this.prototypes.get_or_insert_with(Box::default);
 
@@ -122,16 +124,15 @@ impl ForwardTransition {
             prototypes.map.retain(|_, v| v.is_upgradable());
         }
 
-        prototypes
-            .map
-            .insert(PrototypeAddress::of(key), WeakGc::new(value));
+        prototypes.map.insert(PrototypeAddress::of(key), weak);
     }
 
     /// Insert the transition of `Object.seal` or `Object.freeze`.
     pub(super) fn insert_integrity(&self, level: IntegrityLevel, value: &Gc<SharedShapeInner>) {
+        let weak = SharedShapeInner::weak_self(value);
         let mut this = self.inner.borrow_mut();
         let integrity = this.integrity.get_or_insert_with(Box::default);
-        *integrity.get_mut(level) = Some(WeakGc::new(value));
+        *integrity.get_mut(level) = Some(weak);
     }
 
     /// Get the transition of `Object.seal` or `Object.freeze`, return [`None`] otherwise.
