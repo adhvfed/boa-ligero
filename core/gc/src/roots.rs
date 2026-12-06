@@ -141,6 +141,18 @@ pub fn with_roots<T: Trace, R>(roots: &T, operation: impl FnOnce() -> R) -> R {
     }
 }
 
+#[inline]
+pub(crate) fn has_active_roots() -> bool {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    let area = {
+        // SAFETY: `active_roots_ptr()` points to this thread's `ACTIVE_ROOTS` `Cell`.
+        unsafe { &*fast_roots::active_roots_ptr() }.get()
+    };
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    let area = ACTIVE_ROOTS.with(Cell::get);
+    !area.is_null()
+}
+
 pub(crate) fn enqueue(tracer: &mut Tracer) {
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
     let mut area = {
@@ -158,7 +170,9 @@ pub(crate) fn enqueue(tracer: &mut Tracer) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::mem::ManuallyDrop;
+    use std::rc::Rc;
 
     use crate::{BOA_GC, Collector, Finalize, Gc, Trace, Tracer, WeakGc, force_collect};
 
@@ -209,5 +223,86 @@ mod tests {
         });
         force_collect();
         assert!(weak_outer.upgrade().is_none());
+    }
+
+    struct DropCounter {
+        value: u32,
+        drops: Rc<Cell<u32>>,
+        child: Option<Gc<Self>>,
+    }
+
+    impl Finalize for DropCounter {}
+
+    unsafe impl Trace for DropCounter {
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            if let Some(child) = &self.child {
+                unsafe { Trace::trace(child, tracer) };
+            }
+        }
+
+        unsafe fn trace_non_roots(&self) {
+            if let Some(child) = &self.child {
+                unsafe { Trace::trace_non_roots(child) };
+            }
+        }
+
+        fn run_finalizer(&self) {}
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    struct BorrowedCounter(ManuallyDrop<Gc<DropCounter>>);
+
+    impl Finalize for BorrowedCounter {}
+
+    unsafe impl Trace for BorrowedCounter {
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            unsafe { Trace::trace(&*self.0, tracer) };
+        }
+
+        unsafe fn trace_non_roots(&self) {}
+
+        fn run_finalizer(&self) {}
+    }
+
+    #[test]
+    fn scoped_roots_without_weak_handles_survive_full_collection() {
+        let drops = Rc::new(Cell::new(0));
+        let child = Gc::new(DropCounter {
+            value: 99,
+            drops: Rc::clone(&drops),
+            child: None,
+        });
+        let parent = Gc::new(DropCounter {
+            value: 7,
+            drops: Rc::clone(&drops),
+            child: Some(child),
+        });
+        // SAFETY: `parent_area` traces `parent` for the duration of `with_roots`
+        // without incrementing its refcount (so `parent` has `ref_count == 0` once
+        // `parent` is dropped, with no `WeakGc` pinning it).
+        let parent_area = BorrowedCounter(ManuallyDrop::new(unsafe {
+            std::ptr::read(&raw const parent)
+        }));
+        with_roots(&parent_area, || {
+            drop(parent);
+            // Promote `parent` and `child` to `old_strongs` via a minor GC.
+            BOA_GC.with(|gc| Collector::collect(&mut gc.borrow_mut(), true, false));
+            assert_eq!(drops.get(), 0);
+            // Full collection must not pre-sweep `parent` before Phase 0 marks `with_roots`.
+            force_collect();
+            assert_eq!(drops.get(), 0);
+            assert_eq!(parent_area.0.value, 7);
+            assert_eq!(parent_area.0.child.as_ref().unwrap().value, 99);
+            // Second full collection to confirm marks stayed consistent.
+            force_collect();
+            assert_eq!(drops.get(), 0);
+        });
+        force_collect();
+        assert_eq!(drops.get(), 2);
     }
 }

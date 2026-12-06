@@ -848,28 +848,42 @@ impl Collector {
             }
         }
 
+        let has_active_roots = roots::has_active_roots();
         if !young_only {
-            // Fused clear-marks + reverse zero-RC pre-sweep in a single pass over `old_strongs`.
-            // Every ephemeron key is pinned above (`ref_count >= 1`), so any old box with
-            // `ref_count == 0` has zero live handles anywhere and (when non-resurrecting) can be
-            // dropped and released right away; survivors have their marks cleared while their
-            // header is already in L1.
-            let _guard = DropGuard::new();
-            // SAFETY: Ephemeron keys are pinned, `DropGuard` is active (`!finalizer_safe()`),
-            // and boxes with `can_resurrect()` are skipped when `CHECK_RESURRECT` is true.
-            unsafe {
-                if gc.has_resurrecting_old {
-                    Self::clear_and_pre_sweep_old::<true>(
-                        &mut gc.old_strongs,
-                        &mut gc.arena,
-                        &mut gc.runtime.bytes_allocated,
-                    );
-                } else {
-                    Self::clear_and_pre_sweep_old::<false>(
-                        &mut gc.old_strongs,
-                        &mut gc.arena,
-                        &mut gc.runtime.bytes_allocated,
-                    );
+            if has_active_roots {
+                // Active `with_roots` areas can keep old boxes live with `ref_count == 0`, so we
+                // must only clear marks before Phase 0 and defer zero-RC pre-sweep until after
+                // Phase 0 has marked every root-area-reachable box.
+                for &node in &gc.old_strongs {
+                    // SAFETY: All old boxes are still allocated.
+                    unsafe { node.as_ref() }
+                        .header
+                        .clear_mark_and_non_root_count();
+                }
+            } else {
+                // Fused clear-marks + reverse zero-RC pre-sweep in a single pass over `old_strongs`.
+                // No `with_roots` area is active and every ephemeron key is pinned above
+                // (`ref_count >= 1`), so any old box with `ref_count == 0` has zero live handles
+                // anywhere and (when non-resurrecting) can be dropped and released right away;
+                // survivors have their marks cleared while their header is already in L1.
+                let _guard = DropGuard::new();
+                // SAFETY: Ephemeron keys are pinned, no `with_roots` area is active, `DropGuard`
+                // is active (`!finalizer_safe()`), and boxes with `can_resurrect()` are skipped
+                // when `CHECK_RESURRECT` is true.
+                unsafe {
+                    if gc.has_resurrecting_old {
+                        Self::clear_and_pre_sweep_old::<true>(
+                            &mut gc.old_strongs,
+                            &mut gc.arena,
+                            &mut gc.runtime.bytes_allocated,
+                        );
+                    } else {
+                        Self::clear_and_pre_sweep_old::<false>(
+                            &mut gc.old_strongs,
+                            &mut gc.arena,
+                            &mut gc.runtime.bytes_allocated,
+                        );
+                    }
                 }
             }
         }
@@ -877,9 +891,11 @@ impl Collector {
         // Phase 0: Mark every object reachable from active root areas (JIT/VM stacks,
         // `with_roots`) before partitioning/pre-sweeping zero-RC boxes or counting non-root edges.
         // Any object marked here has all of its strong descendants marked as well.
-        roots::enqueue(&mut tracer);
-        // SAFETY: the active root areas contain live handles.
-        unsafe { tracer.trace_until_empty() };
+        if has_active_roots {
+            roots::enqueue(&mut tracer);
+            // SAFETY: the active root areas contain live handles.
+            unsafe { tracer.trace_until_empty() };
+        }
 
         // Phase 0.5: Partition Phase-0 marked boxes out of `old_strongs` (full GC, only when
         // Phase 0 marked a significant fraction of `old_strongs`) and `strongs` (all GCs),
@@ -914,6 +930,26 @@ impl Collector {
                     }
                 }
             } else {
+                if !young_only && has_active_roots {
+                    // SAFETY: Phase 0 already marked every box reachable from active `with_roots`
+                    // areas, ephemeron keys are pinned, `DropGuard` is active, and boxes with
+                    // `can_resurrect()` are skipped when `CHECK_RESURRECT` is true.
+                    unsafe {
+                        if gc.has_resurrecting_old {
+                            Self::pre_sweep_unmarked_old::<true>(
+                                &mut gc.old_strongs,
+                                &mut gc.arena,
+                                &mut gc.runtime.bytes_allocated,
+                            );
+                        } else {
+                            Self::pre_sweep_unmarked_old::<false>(
+                                &mut gc.old_strongs,
+                                &mut gc.arena,
+                                &mut gc.runtime.bytes_allocated,
+                            );
+                        }
+                    }
+                }
                 false
             };
 
@@ -1498,6 +1534,64 @@ impl Collector {
                 }
             }
             node_ref.header.clear_mark_and_non_root_count();
+            keep -= 1;
+            if keep != i {
+                // SAFETY: `i < keep < len`.
+                unsafe { ptr.add(keep).write(node) };
+            }
+        }
+
+        let kept = len - keep;
+        if keep > 0 && kept > 0 {
+            // SAFETY: `keep + kept == len`; compact surviving pointers into `0..kept`.
+            unsafe { std::ptr::copy(ptr.add(keep), ptr, kept) };
+        }
+        if kept != len {
+            // SAFETY: `0..kept` contains valid surviving old pointers.
+            unsafe { old_strongs.set_len(kept) };
+        }
+
+        // SAFETY: All buffered slots belong to `arena`.
+        unsafe { batch.flush(arena) };
+        *total_allocated -= freed_bytes;
+    }
+
+    /// Single reverse zero-RC pre-sweep over `gc.old_strongs` after Phase 0 when `with_roots`
+    /// areas are active and `old_strongs` was not partitioned.
+    ///
+    /// Only drops unmarked boxes with `ref_count == 0`, preserving Phase-0 marks and
+    /// `tracer.marked_count()`.
+    #[inline(never)]
+    unsafe fn pre_sweep_unmarked_old<const CHECK_RESURRECT: bool>(
+        old_strongs: &mut Vec<GcErasedPointer>,
+        arena: &mut Arena,
+        total_allocated: &mut usize,
+    ) {
+        let len = old_strongs.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = old_strongs.as_mut_ptr();
+        let mut batch = ReleaseBatch::new();
+        let mut freed_bytes = 0usize;
+
+        let mut keep = len;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: `i < len`, and every element in `old_strongs[..=i]` is still allocated.
+            let node = unsafe { *ptr.add(i) };
+            let node_ref = unsafe { node.as_ref() };
+            if node_ref.header.is_unmarked_zero_rc() {
+                let vtable = node_ref.vtable;
+                if !CHECK_RESURRECT || !vtable.can_resurrect() {
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::pre_sweep_drop_one(node, vtable, arena, &mut batch, &mut freed_bytes);
+                    }
+                    continue;
+                }
+            }
             keep -= 1;
             if keep != i {
                 // SAFETY: `i < keep < len`.
