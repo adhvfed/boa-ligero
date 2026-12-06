@@ -62,8 +62,16 @@ mod fast_cache {
     };
 
     // 0 = unclaimed, 1 = transitioning, even non-zero = owning thread's `apple_thread_token()`.
-    static OWNER: AtomicUsize = AtomicUsize::new(0);
-    static PTR: AtomicPtr<Cache> = AtomicPtr::new(std::ptr::null_mut());
+    #[repr(C)]
+    struct FastSlot {
+        owner: AtomicUsize,
+        ptr: AtomicPtr<Cache>,
+    }
+
+    static SLOT: FastSlot = FastSlot {
+        owner: AtomicUsize::new(0),
+        ptr: AtomicPtr::new(std::ptr::null_mut()),
+    };
 
     struct Guard {
         token: usize,
@@ -71,9 +79,9 @@ mod fast_cache {
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            if OWNER.load(Ordering::Relaxed) == self.token {
-                PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
-                OWNER.store(0, Ordering::Release);
+            if SLOT.owner.load(Ordering::Relaxed) == self.token {
+                SLOT.ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+                SLOT.owner.store(0, Ordering::Release);
             }
         }
     }
@@ -82,12 +90,13 @@ mod fast_cache {
         static UNREGISTER: OnceCell<Guard> = const { OnceCell::new() };
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(super) fn with_cache<R>(f: impl FnOnce(&Cache) -> R) -> R {
         let token = crate::apple_thread_token();
-        if OWNER.load(Ordering::Relaxed) == token {
-            let ptr = PTR.load(Ordering::Relaxed);
-            // SAFETY: `OWNER == token` guarantees this is the owning thread and its `UNREGISTER`
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            let ptr = SLOT.ptr.load(Ordering::Relaxed);
+            // SAFETY: `owner == token` guarantees this is the owning thread and its `UNREGISTER`
             // guard has not been dropped yet, so `CACHE` is alive at `ptr`.
             return f(unsafe { &*ptr });
         }
@@ -98,17 +107,19 @@ mod fast_cache {
     #[inline(never)]
     fn with_cache_slow<R>(token: usize, f: impl FnOnce(&Cache) -> R) -> R {
         super::CACHE.with(|cache| {
-            if OWNER.load(Ordering::Relaxed) == 0 {
+            if SLOT.owner.load(Ordering::Relaxed) == 0 {
                 // Only claim if `UNREGISTER` is still accessible (not torn down during thread exit).
                 let _ = UNREGISTER.try_with(|cell| {
                     if cell.get().is_none()
-                        && OWNER
+                        && SLOT
+                            .owner
                             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                             .is_ok()
                     {
-                        PTR.store(std::ptr::from_ref(cache).cast_mut(), Ordering::Relaxed);
+                        SLOT.ptr
+                            .store(std::ptr::from_ref(cache).cast_mut(), Ordering::Relaxed);
                         cell.get_or_init(|| Guard { token });
-                        OWNER.store(token, Ordering::Release);
+                        SLOT.owner.store(token, Ordering::Release);
                     }
                 });
             }

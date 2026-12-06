@@ -35,7 +35,6 @@ use std::{
     mem::ManuallyDrop,
     result::Result as StdResult,
 };
-use thin_vec::ThinVec;
 
 #[cfg(not(feature = "jsvalue-enum"))]
 use boa_gc::GcBox;
@@ -147,14 +146,6 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
 }
 
 impl<T: NativeObject> VTableObject<T> {
-    #[inline]
-    fn into_object(self) -> Object<T> {
-        let mut this = ManuallyDrop::new(self);
-        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `VTableObject::drop` will not run
-        // and we take ownership of `this.object` once.
-        unsafe { ManuallyDrop::take(&mut this.object) }.into_inner()
-    }
-
     /// Whether finalizing a `VTableObject<T>` is guaranteed not to run custom resurrection code.
     #[inline]
     fn is_non_resurrecting() -> bool {
@@ -164,6 +155,12 @@ impl<T: NativeObject> VTableObject<T> {
         !T::needs_finalize_resurrection_check()
             || TypeId::of::<T>() == TypeId::of::<OrdinaryObject>()
             || TypeId::of::<T>() == TypeId::of::<OrdinaryFunction>()
+            || TypeId::of::<T>() == TypeId::of::<crate::native_function::NativeFunctionObject>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::function::BoundFunction>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::function::arguments::UnmappedArguments>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::function::arguments::MappedArguments>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::date::Date>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::regexp::RegExp>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::error::Error>()
@@ -171,6 +168,237 @@ impl<T: NativeObject> VTableObject<T> {
             || TypeId::of::<T>() == TypeId::of::<SharedArrayBuffer>()
             || TypeId::of::<T>() == TypeId::of::<JsString>()
             || TypeId::of::<T>() == TypeId::of::<JsSymbol>()
+            || TypeId::of::<T>() == TypeId::of::<crate::JsBigInt>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::array::ArrayIterator>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::string::StringIterator>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::object::for_in_iterator::ForInIterator>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::map::ordered_map::OrderedMap<JsValue>>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::set::ordered_set::OrderedSet>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::proxy::Proxy>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::promise::Promise>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::typed_array::TypedArray>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::dataview::DataView>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::generator::Generator>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::async_generator::AsyncGenerator>()
+    }
+
+    /// Writes all fields of `VTableObject<T>` directly into uninitialized memory at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to properly aligned, writable memory for `VTableObject<T>`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn write_parts_in_place(
+        dst: *mut Self,
+        vtable: &'static InternalObjectMethods,
+        shape: Shape,
+        storage: ObjectStorage,
+        indexed_properties: IndexedProperties,
+        extensible: bool,
+        data: T,
+    ) {
+        // SAFETY: Caller guarantees `dst` is valid for writes of `VTableObject<T>`.
+        unsafe {
+            (&raw mut (*dst).vtable).write(Cell::new(vtable));
+            let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
+            let obj_ptr = GcRefCell::init_borrow_and_value_ptr(cell_ptr);
+            Object::write_in_place(
+                obj_ptr,
+                shape,
+                storage,
+                indexed_properties,
+                extensible,
+                data,
+            );
+        }
+    }
+
+    /// Allocates a `VTableObject<T>` in a `Gc` box by writing all fields directly into the slot.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn alloc_parts_gc(
+        vtable: &'static InternalObjectMethods,
+        shape: Shape,
+        storage: ObjectStorage,
+        indexed_properties: IndexedProperties,
+        extensible: bool,
+        data: T,
+    ) -> Gc<Self> {
+        let non_resurrecting = Self::is_non_resurrecting();
+        // SAFETY: The initializer writes every field of `VTableObject<T>` directly without
+        // panicking or collecting; `non_resurrecting` matches `Self::is_non_resurrecting()`.
+        unsafe {
+            Gc::new_init(non_resurrecting, move |dst| {
+                Self::write_parts_in_place(
+                    dst,
+                    vtable,
+                    shape,
+                    storage,
+                    indexed_properties,
+                    extensible,
+                    data,
+                );
+            })
+        }
+    }
+
+    /// Allocates a `VTableObject<T>` with exact inline trailing slots for `inline_slots` property
+    /// values, writing all fields directly into the arena slot without staging an `Object<T>` on
+    /// the stack or capturing fields in a closure across allocation.
+    #[inline]
+    fn allocate_parts_with_inline_values(
+        vtable: &'static InternalObjectMethods,
+        shape: Shape,
+        indexed_properties: IndexedProperties,
+        extensible: bool,
+        data: T,
+        inline_slots: usize,
+        values: impl Iterator<Item = JsValue>,
+    ) -> Gc<Self> {
+        debug_assert!((1..=ObjectStorage::MAX_INLINE_VALUES).contains(&inline_slots));
+        let bytes = inline_slots * size_of::<JsValue>();
+        let always_fits = const {
+            Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
+        };
+        if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
+            let non_resurrecting = Self::is_non_resurrecting();
+            // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
+            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            let inner = unsafe {
+                let (gc_box, dst, slots) =
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                Self::write_parts_in_place(
+                    dst,
+                    vtable,
+                    shape,
+                    storage,
+                    indexed_properties,
+                    extensible,
+                    data,
+                );
+                Gc::from_raw_box(gc_box)
+            };
+            // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
+            // Populating via raw pointer avoids `GcRefCell::borrow_mut()` overhead and avoids
+            // holding a Rust `&mut` across `values.next()`.
+            unsafe {
+                let storage = &raw mut (*inner.object.as_ptr()).properties.storage;
+                ObjectStorage::populate_inline_raw(storage, inline_slots, values);
+            }
+            inner
+        } else {
+            let storage = ObjectStorage::from_values(values);
+            Self::alloc_parts_gc(vtable, shape, storage, indexed_properties, extensible, data)
+        }
+    }
+
+    /// Allocates a `VTableObject<T>` with `inline_slots` inline trailing slots populated from an
+    /// exact-size iterator, without closures or overflow branches on the hot path.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn allocate_parts_with_exact_inline_values(
+        vtable: &'static InternalObjectMethods,
+        shape: Shape,
+        extensible: bool,
+        data: T,
+        inline_slots: usize,
+        values: impl ExactSizeIterator<Item = JsValue>,
+    ) -> Gc<Self> {
+        debug_assert!((1..=ObjectStorage::MAX_INLINE_VALUES).contains(&inline_slots));
+        let bytes = inline_slots * size_of::<JsValue>();
+        let always_fits = const {
+            Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
+        };
+        if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
+            let non_resurrecting = Self::is_non_resurrecting();
+            // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
+            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            let inner = unsafe {
+                let (gc_box, dst, slots) =
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                Self::write_parts_in_place(
+                    dst,
+                    vtable,
+                    shape,
+                    storage,
+                    IndexedProperties::default(),
+                    extensible,
+                    data,
+                );
+                Gc::from_raw_box(gc_box)
+            };
+            // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
+            unsafe {
+                let storage = &raw mut (*inner.object.as_ptr()).properties.storage;
+                ObjectStorage::populate_inline_exact_raw(storage, inline_slots, values);
+            }
+            inner
+        } else {
+            let storage = ObjectStorage::from_values(values);
+            Self::alloc_parts_gc(
+                vtable,
+                shape,
+                storage,
+                IndexedProperties::default(),
+                extensible,
+                data,
+            )
+        }
+    }
+
+    /// Allocates a `VTableObject<T>` with `inline_slots` empty inline trailing slots, writing all
+    /// fields directly into the arena slot without staging an `Object<T>` on the stack.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn allocate_parts_with_empty_inline_slots(
+        vtable: &'static InternalObjectMethods,
+        shape: Shape,
+        extensible: bool,
+        data: T,
+        inline_slots: usize,
+    ) -> Gc<Self> {
+        debug_assert!((1..=ObjectStorage::MAX_INLINE_VALUES).contains(&inline_slots));
+        let bytes = inline_slots * size_of::<JsValue>();
+        let always_fits = const {
+            Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
+        };
+        if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
+            let non_resurrecting = Self::is_non_resurrecting();
+            // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
+            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            unsafe {
+                let (gc_box, dst, slots) =
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                Self::write_parts_in_place(
+                    dst,
+                    vtable,
+                    shape,
+                    storage,
+                    IndexedProperties::default(),
+                    extensible,
+                    data,
+                );
+                Gc::from_raw_box(gc_box)
+            }
+        } else {
+            Self::alloc_parts_gc(
+                vtable,
+                shape,
+                ObjectStorage::default(),
+                IndexedProperties::default(),
+                extensible,
+                data,
+            )
+        }
     }
 
     /// Allocates a `VTableObject<T>` in a `Gc` box with the tightest sound resurrection metadata.
@@ -187,51 +415,6 @@ impl<T: NativeObject> VTableObject<T> {
             unsafe { Gc::new_non_resurrecting(value) }
         } else {
             Gc::new(value)
-        }
-    }
-
-    /// Allocates the object with exact inline trailing slots for `inline_slots` property values
-    /// and populates them from `values`. Without room in an arena slot for them, falls back to
-    /// out-of-line [`ObjectStorage`] and an ordinary GC allocation.
-    #[inline]
-    fn allocate_with_inline_values(
-        object: Object<T>,
-        vtable: &'static InternalObjectMethods,
-        inline_slots: usize,
-        values: impl Iterator<Item = JsValue>,
-    ) -> Gc<Self> {
-        debug_assert!((1..=ObjectStorage::MAX_INLINE_VALUES).contains(&inline_slots));
-        let bytes = inline_slots * size_of::<JsValue>();
-        let value = Self {
-            object: ManuallyDrop::new(GcRefCell::new(object)),
-            vtable: Cell::new(vtable),
-        };
-        let result = if Self::is_non_resurrecting() {
-            // SAFETY: `Object`'s properties, shape, storage, and private slots have no custom
-            // finalizers, and `is_non_resurrecting()` verifies `T` cannot resurrect either.
-            unsafe { Gc::try_new_with_trailing_bytes_non_resurrecting(value, bytes) }
-        } else {
-            Gc::try_new_with_trailing_bytes(value, bytes)
-        };
-        match result {
-            Ok((inner, slots)) => {
-                // SAFETY: `slots` leases `inline_slots * size_of::<JsValue>()` 8-byte-aligned
-                // trailing bytes in this arena slot, and `storage` is fresh.
-                unsafe {
-                    inner
-                        .object
-                        .borrow_mut()
-                        .properties
-                        .storage
-                        .bind_inline_values(slots, inline_slots, values);
-                }
-                inner
-            }
-            Err(value) => {
-                let mut object = value.into_object();
-                object.properties.storage = ObjectStorage::from_values(values);
-                Self::alloc_gc(object, vtable)
-            }
         }
     }
 }
@@ -329,22 +512,47 @@ impl JsObject {
         JsObject { inner }.upcast()
     }
 
-    /// Creates an object from a template with its named property values.
+    /// Creates an object from a template's parts and its named property values without staging an
+    /// intermediate `Object<T>` on the stack.
     ///
     /// An empty object literal template gets [`ObjectStorage::DEFAULT_INLINE_VALUES`] inline
     /// slots for the properties added right after; templates with `1..=8` known values get the
     /// exact number of inline slots. Objects with larger data seldom gain properties, so their
     /// values stay in a separate block.
-    pub(crate) fn from_template<T: NativeObject>(
-        mut object: Object<T>,
+    #[inline]
+    pub(crate) fn from_template_parts<T: NativeObject>(
+        shape: Shape,
+        indexed_properties: IndexedProperties,
+        data: T,
         values: impl IntoIterator<Item = JsValue>,
     ) -> Self {
-        let vtable = object.data.as_ref().internal_methods();
+        #[cold]
+        #[inline(never)]
+        fn from_template_parts_slow<T: NativeObject>(
+            vtable: &'static InternalObjectMethods,
+            shape: Shape,
+            indexed_properties: IndexedProperties,
+            data: T,
+            values: impl Iterator<Item = JsValue>,
+        ) -> JsObject {
+            let storage = ObjectStorage::from_values(values);
+            let inner = VTableObject::alloc_parts_gc(
+                vtable,
+                shape,
+                storage,
+                indexed_properties,
+                true,
+                data,
+            );
+            JsObject { inner }.upcast()
+        }
+
+        let vtable = data.internal_methods();
         let values = values.into_iter();
         let (low, high) = values.size_hint();
-        if size_of::<T>() == 0
-            && let Some(high) = high
+        if let Some(high) = high
             && high <= ObjectStorage::MAX_INLINE_VALUES
+            && (size_of::<T>() == 0 || (low == high && high > 0))
         {
             let inline_slots = if high == 0 {
                 ObjectStorage::DEFAULT_INLINE_VALUES
@@ -356,12 +564,18 @@ impl JsObject {
                     ObjectStorage::MAX_INLINE_VALUES,
                 )
             };
-            let inner =
-                VTableObject::allocate_with_inline_values(object, vtable, inline_slots, values);
+            let inner = VTableObject::allocate_parts_with_inline_values(
+                vtable,
+                shape,
+                indexed_properties,
+                true,
+                data,
+                inline_slots,
+                values,
+            );
             return JsObject { inner }.upcast();
         }
-        object.properties.storage = ObjectStorage::from_values(values);
-        Self::from_object_and_vtable(object, vtable)
+        from_template_parts_slow(vtable, shape, indexed_properties, data, values)
     }
 
     /// Creates a new ordinary object with its prototype set to the `Object` prototype.
@@ -453,12 +667,24 @@ impl JsObject {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
-                private_elements: ThinVec::new(),
+                private_elements: None,
             },
             internal_methods,
         );
 
         JsObject { inner }.upcast()
+    }
+
+    /// Marks this object's GC box without checking mark-stack capacity.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { tracer.enqueue_gc_unchecked(&self.inner) };
     }
 
     /// Creates a new object with the provided prototype and object data.
@@ -501,33 +727,34 @@ impl JsObject {
         data: T,
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
-        let inner = VTableObject::alloc_gc(
-            Object {
-                data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_with_shared_shape(
-                    root_shape,
-                    prototype.into(),
-                ),
-                extensible: true,
-                private_elements: ThinVec::new(),
-            },
+        let shape = root_shape
+            .shape()
+            .change_prototype_transition(prototype.into())
+            .into();
+        let inner = VTableObject::alloc_parts_gc(
             internal_methods,
+            shape,
+            ObjectStorage::default(),
+            IndexedProperties::default(),
+            true,
+            data,
         );
 
         JsObject { inner }
     }
 
-    /// Creates a new extensible object without properties that has `shape`.
+    /// Creates a new extensible object without properties that has `shape`, pre-allocating
+    /// inline trailing slots for constructor-initialized properties.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
         let internal_methods = data.internal_methods();
-        let inner = VTableObject::alloc_gc(
-            Object {
-                data: ObjectData::new(data),
-                properties: PropertyMap::new(shape, IndexedProperties::default()),
-                extensible: true,
-                private_elements: ThinVec::new(),
-            },
+        let inner = VTableObject::allocate_parts_with_empty_inline_slots(
             internal_methods,
+            shape,
+            true,
+            data,
+            ObjectStorage::DEFAULT_INLINE_VALUES,
         );
 
         JsObject { inner }
@@ -548,44 +775,46 @@ impl JsObject {
         )),
         allow(dead_code)
     )]
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn from_shape_and_values<T: NativeObject>(
         shape: Shape,
         values: impl ExactSizeIterator<Item = JsValue>,
         data: T,
     ) -> Self {
+        #[cold]
+        #[inline(never)]
+        fn from_shape_and_values_slow<T: NativeObject>(
+            vtable: &'static InternalObjectMethods,
+            shape: Shape,
+            values: impl ExactSizeIterator<Item = JsValue>,
+            data: T,
+        ) -> JsObject {
+            let storage = if values.len() == 0 {
+                ObjectStorage::default()
+            } else {
+                ObjectStorage::from_values(values)
+            };
+            let inner = VTableObject::alloc_parts_gc(
+                vtable,
+                shape,
+                storage,
+                IndexedProperties::default(),
+                true,
+                data,
+            );
+            JsObject { inner }.upcast()
+        }
+
         let vtable = data.internal_methods();
         let len = values.len();
-        if len == 0 {
-            let object = Object {
-                data: ObjectData::new(data),
-                properties: PropertyMap::new(shape, IndexedProperties::default()),
-                extensible: true,
-                private_elements: ThinVec::new(),
-            };
-            return Self::from_object_and_vtable(object, vtable);
+        if len == 0 || len > ObjectStorage::MAX_INLINE_VALUES {
+            return from_shape_and_values_slow(vtable, shape, values, data);
         }
-        if len <= ObjectStorage::MAX_INLINE_VALUES {
-            let object = Object {
-                data: ObjectData::new(data),
-                properties: PropertyMap::new(shape, IndexedProperties::default()),
-                extensible: true,
-                private_elements: ThinVec::new(),
-            };
-            let inner = VTableObject::allocate_with_inline_values(object, vtable, len, values);
-            return JsObject { inner }.upcast();
-        }
-        let object = Object {
-            data: ObjectData::new(data),
-            properties: PropertyMap::with_storage(
-                shape,
-                ObjectStorage::from_values(values),
-                IndexedProperties::default(),
-            ),
-            extensible: true,
-            private_elements: ThinVec::new(),
-        };
-        Self::from_object_and_vtable(object, vtable)
+        let inner = VTableObject::allocate_parts_with_exact_inline_values(
+            vtable, shape, true, data, len, values,
+        );
+        JsObject { inner }.upcast()
     }
 
     /// Downcasts the object's inner data if the object is of type `T`.
@@ -1609,7 +1838,7 @@ impl<T: NativeObject> JsObject<T> {
                     prototype.into(),
                 ),
                 extensible: true,
-                private_elements: ThinVec::new(),
+                private_elements: None,
             },
             internal_methods,
         );
@@ -1641,7 +1870,7 @@ impl<T: NativeObject> JsObject<T> {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
-                private_elements: ThinVec::new(),
+                private_elements: None,
             },
             internal_methods,
         );

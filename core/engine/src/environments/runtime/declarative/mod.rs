@@ -8,22 +8,20 @@ pub(crate) use global::GlobalEnvironment;
 pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;
 
+use super::EnvironmentParent;
 use crate::{JsResult, JsValue};
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_gc::{Finalize, RawTrailingStorage, Trace, Tracer, custom_trace};
 use std::{
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
+    fmt,
+    mem::MaybeUninit,
     ops::{Deref, DerefMut},
+    ptr::{self, NonNull},
 };
 
 /// Direct binding slots. Only object values own GC edges.
 #[derive(Debug, Default, Finalize)]
 pub(crate) struct BindingValues(Vec<Option<JsValue>>);
-
-impl BindingValues {
-    fn uninitialized(count: u32) -> Self {
-        Self(vec![None; count as usize])
-    }
-}
 
 impl Deref for BindingValues {
     type Target = Vec<Option<JsValue>>;
@@ -53,6 +51,658 @@ unsafe impl Trace for BindingValues {
     });
 }
 
+/// Compact interior-mutable binding storage for [`FunctionEnvironment`] and [`LexicalEnvironment`].
+///
+/// Layout (24 bytes, no `GcRefCell` borrow flag):
+/// - `INLINE_TAG | len` (`1 <= len <= MAX_INLINE_BINDINGS`): `data` leases `len`
+///   `MaybeUninit<JsValue>` slots in the owning `GcBox`'s trailing storage via
+///   [`RawTrailingStorage`], and bit `i` of `init_mask` records whether slot `i` is initialized.
+/// - `0`: zero bindings, no allocation (`data` is dangling).
+/// - `len > 0` (high bit clear): heap fallback where `data` owns a `Box<Vec<Option<JsValue>>>`.
+pub(crate) struct CompactBindings {
+    inner: UnsafeCell<CompactBindingsInner>,
+}
+
+struct CompactBindingsInner {
+    data: NonNull<u8>,
+    init_mask: u64,
+    len_and_tag: usize,
+}
+
+#[cold]
+#[inline(never)]
+fn binding_index_out_of_range() -> ! {
+    panic!("binding index out of range");
+}
+
+impl CompactBindingsInner {
+    const INLINE_TAG: usize = 1 << (usize::BITS - 1);
+
+    #[inline]
+    const fn is_inline(&self) -> bool {
+        (self.len_and_tag as isize) < 0
+    }
+
+    #[inline]
+    const fn inline_len(&self) -> usize {
+        self.len_and_tag & !Self::INLINE_TAG
+    }
+
+    #[inline]
+    const fn inline_ptr(&self) -> *mut MaybeUninit<JsValue> {
+        self.data.as_ptr().cast()
+    }
+
+    #[inline]
+    unsafe fn heap_ref(&self) -> &Vec<Option<JsValue>> {
+        debug_assert!(!self.is_inline() && self.len_and_tag != 0);
+        // SAFETY: Non-inline non-empty storage owns a `Box<Vec<Option<JsValue>>>` in `data`.
+        unsafe { &*self.data.as_ptr().cast::<Vec<Option<JsValue>>>() }
+    }
+
+    #[inline]
+    unsafe fn heap_mut(&mut self) -> &mut Vec<Option<JsValue>> {
+        debug_assert!(!self.is_inline() && self.len_and_tag != 0);
+        // SAFETY: Non-inline non-empty storage owns a `Box<Vec<Option<JsValue>>>` in `data`.
+        unsafe { &mut *self.data.as_ptr().cast::<Vec<Option<JsValue>>>() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn get_heap(&self, idx: usize) -> Option<JsValue> {
+        assert!(self.len_and_tag != 0, "binding index out of range");
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        unsafe { self.heap_ref()[idx].clone() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn set_heap(&mut self, idx: usize, value: JsValue) -> Option<JsValue> {
+        assert!(self.len_and_tag != 0, "binding index out of range");
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        unsafe { self.heap_mut()[idx].replace(value) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_if_uninitialized_heap(&mut self, idx: usize, value: JsValue) -> Option<JsValue> {
+        assert!(self.len_and_tag != 0, "binding index out of range");
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        let slot = &mut unsafe { self.heap_mut() }[idx];
+        if slot.is_none() {
+            *slot = Some(value);
+            None
+        } else {
+            Some(value)
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn jit_slot_heap(&self, idx: usize) -> Option<*const JsValue> {
+        if self.len_and_tag == 0 {
+            return None;
+        }
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        unsafe { self.heap_ref() }
+            .get(idx)?
+            .as_ref()
+            .map(ptr::from_ref)
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn jit_write_slot_heap(&mut self, idx: usize, value: JsValue) -> bool {
+        if self.len_and_tag == 0 {
+            return false;
+        }
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        let Some(Some(slot)) = unsafe { self.heap_mut() }.get_mut(idx) else {
+            return false;
+        };
+        slot.overwrite(value);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_heap(&self, tracer: &mut Tracer) {
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        for value in unsafe { self.heap_ref() }.iter().flatten() {
+            if let Some(object) = value.as_object_borrowed() {
+                // SAFETY: Tracing each initialized object binding.
+                unsafe { Trace::trace(&*object, tracer) };
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_non_roots_heap(&self) {
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        for value in unsafe { self.heap_ref() }.iter().flatten() {
+            if let Some(object) = value.as_object_borrowed() {
+                // SAFETY: Tracing non-roots for each initialized object binding.
+                unsafe { Trace::trace_non_roots(&*object) };
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_finalizer_heap(&self) {
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        for value in unsafe { self.heap_ref() }.iter().flatten() {
+            if let Some(object) = value.as_object_borrowed() {
+                Trace::run_finalizer(&*object);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn finalize_and_drop_heap_in_sweep(&mut self) {
+        // SAFETY: `self.len_and_tag != 0` and not inline. Take ownership of the boxed `Vec`.
+        let vec = unsafe { Box::from_raw(self.data.as_ptr().cast::<Vec<Option<JsValue>>>()) };
+        self.len_and_tag = 0;
+        for value in vec.iter().flatten() {
+            if let Some(object) = value.as_object_borrowed() {
+                Trace::run_finalizer(&*object);
+            }
+        }
+        drop(vec);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_heap(&mut self) {
+        // SAFETY: `self.len_and_tag != 0` and not inline.
+        let vec = unsafe { Box::from_raw(self.data.as_ptr().cast::<Vec<Option<JsValue>>>()) };
+        self.len_and_tag = 0;
+        drop(vec);
+    }
+}
+
+impl CompactBindings {
+    /// Maximum number of bindings represented in the 64-bit `init_mask`.
+    pub(crate) const MAX_INLINE_BINDINGS: usize = 64;
+
+    /// Creates an empty [`CompactBindings`] with zero bindings and no allocation.
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            inner: UnsafeCell::new(CompactBindingsInner {
+                data: NonNull::dangling(),
+                init_mask: 0,
+                len_and_tag: 0,
+            }),
+        }
+    }
+
+    /// Creates an inline [`CompactBindings`] backed by `storage` with `len` uninitialized slots.
+    ///
+    /// # Safety
+    ///
+    /// `storage` must lease at least `len * size_of::<JsValue>()` 8-byte-aligned bytes, with
+    /// `1 <= len <= Self::MAX_INLINE_BINDINGS`.
+    #[inline]
+    pub(crate) unsafe fn from_inline(storage: RawTrailingStorage, len: usize) -> Self {
+        const { assert!(align_of::<JsValue>() <= 8) };
+        debug_assert!((1..=Self::MAX_INLINE_BINDINGS).contains(&len));
+        Self {
+            inner: UnsafeCell::new(CompactBindingsInner {
+                data: storage.into_raw(),
+                init_mask: 0,
+                len_and_tag: CompactBindingsInner::INLINE_TAG | len,
+            }),
+        }
+    }
+
+    /// Creates a heap-backed [`CompactBindings`] with `count` uninitialized slots.
+    #[inline]
+    pub(crate) fn from_heap(count: u32) -> Self {
+        let len = count as usize;
+        if len == 0 {
+            return Self::empty();
+        }
+        let boxed = Box::new(vec![None::<JsValue>; len]);
+        // SAFETY: `Box::into_raw` is always non-null.
+        let data = unsafe { NonNull::new_unchecked(Box::into_raw(boxed).cast::<u8>()) };
+        Self {
+            inner: UnsafeCell::new(CompactBindingsInner {
+                data,
+                init_mask: 0,
+                len_and_tag: len,
+            }),
+        }
+    }
+
+    /// Returns the number of binding slots.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        // SAFETY: Single-threaded VM; no mutable reference escapes.
+        let inner = unsafe { &*self.inner.get() };
+        if inner.is_inline() {
+            inner.inline_len()
+        } else if inner.len_and_tag == 0 {
+            0
+        } else {
+            // SAFETY: Non-inline non-empty storage holds a `Vec`.
+            unsafe { inner.heap_ref() }.len()
+        }
+    }
+
+    /// Gets the binding at `index`, returning `None` if uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
+        // SAFETY: Single-threaded VM; `JsValue::clone` never re-enters or collects.
+        let inner = unsafe { &*self.inner.get() };
+        let idx = index as usize;
+        if inner.is_inline() {
+            let len = inner.inline_len();
+            if idx >= len {
+                binding_index_out_of_range();
+            }
+            if ((inner.init_mask >> idx) & 1) != 0 {
+                // SAFETY: Bit `idx` is set in `init_mask`, so slot `idx` is initialized.
+                let val = unsafe { &*inner.inline_ptr().add(idx).cast::<JsValue>() };
+                Some(val.clone())
+            } else {
+                None
+            }
+        } else {
+            inner.get_heap(idx)
+        }
+    }
+
+    /// Sets the binding at `index` to `value`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set(&self, index: u32, value: JsValue) {
+        let old = {
+            // SAFETY: Single-threaded VM; we release the `&mut` before dropping `old`.
+            let inner = unsafe { &mut *self.inner.get() };
+            let idx = index as usize;
+            if inner.is_inline() {
+                let len = inner.inline_len();
+                if idx >= len {
+                    binding_index_out_of_range();
+                }
+                let bit = 1u64 << idx;
+                // SAFETY: `idx < len` and `data` owns `len` inline slots.
+                let slot = unsafe { inner.inline_ptr().add(idx).cast::<JsValue>() };
+                if (inner.init_mask & bit) != 0 {
+                    // SAFETY: Slot `idx` is already initialized; replace in place.
+                    let prev = unsafe { slot.read() };
+                    unsafe { slot.write(value) };
+                    Some(prev)
+                } else {
+                    // SAFETY: Slot `idx` was uninitialized; write value then publish init bit.
+                    unsafe { slot.write(value) };
+                    inner.init_mask |= bit;
+                    None
+                }
+            } else {
+                inner.set_heap(idx, value)
+            }
+        };
+        drop(old);
+    }
+
+    /// Sets the binding at `index` to `value` only if it is currently uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+        let unused = {
+            // SAFETY: Single-threaded VM; release `&mut inner` before dropping `unused`.
+            let inner = unsafe { &mut *self.inner.get() };
+            let idx = index as usize;
+            if inner.is_inline() {
+                let len = inner.inline_len();
+                if idx >= len {
+                    binding_index_out_of_range();
+                }
+                let bit = 1u64 << idx;
+                if (inner.init_mask & bit) == 0 {
+                    // SAFETY: `idx < len` and slot `idx` is uninitialized; write value then publish bit.
+                    unsafe { inner.inline_ptr().add(idx).cast::<JsValue>().write(value) };
+                    inner.init_mask |= bit;
+                    None
+                } else {
+                    Some(value)
+                }
+            } else {
+                inner.set_if_uninitialized_heap(idx, value)
+            }
+        };
+        drop(unused);
+    }
+
+    /// Clears the binding at `index` back to uninitialized.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    pub(crate) fn clear_slot(&self, index: usize) {
+        let old = {
+            // SAFETY: Single-threaded VM; we release the `&mut` before dropping `old`.
+            let inner = unsafe { &mut *self.inner.get() };
+            if inner.is_inline() {
+                let len = inner.inline_len();
+                assert!(index < len, "binding index out of range");
+                let bit = 1u64 << index;
+                if (inner.init_mask & bit) != 0 {
+                    inner.init_mask &= !bit;
+                    // SAFETY: Slot `index` was initialized and we just cleared its init bit.
+                    Some(unsafe { inner.inline_ptr().add(index).cast::<JsValue>().read() })
+                } else {
+                    None
+                }
+            } else {
+                assert!(inner.len_and_tag != 0, "binding index out of range");
+                // SAFETY: Non-inline non-empty storage holds a `Vec`.
+                unsafe { inner.heap_mut()[index].take() }
+            }
+        };
+        drop(old);
+    }
+
+    /// Grows binding storage to `new_len`, moving inline slots to a heap `Vec` if needed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resize_to(&self, new_len: usize) {
+        // SAFETY: Single-threaded VM; no concurrent access.
+        let inner = unsafe { &mut *self.inner.get() };
+        if inner.is_inline() {
+            let mut vec = vec![None::<JsValue>; new_len];
+            let mut mask = inner.init_mask;
+            inner.init_mask = 0;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                // SAFETY: Bit `idx` was set in `init_mask` and `idx < inline_len < new_len`.
+                vec[idx] = Some(unsafe { base.add(idx).read() });
+            }
+            let old_data = inner.data;
+            let boxed = Box::new(vec);
+            // SAFETY: `Box::into_raw` is always non-null.
+            inner.data = unsafe { NonNull::new_unchecked(Box::into_raw(boxed).cast::<u8>()) };
+            inner.len_and_tag = new_len;
+            // SAFETY: `old_data` was a `RawTrailingStorage` lease and is no longer referenced.
+            unsafe { drop(RawTrailingStorage::from_raw(old_data)) };
+        } else if inner.len_and_tag == 0 {
+            let boxed = Box::new(vec![None::<JsValue>; new_len]);
+            // SAFETY: `Box::into_raw` is always non-null.
+            inner.data = unsafe { NonNull::new_unchecked(Box::into_raw(boxed).cast::<u8>()) };
+            inner.len_and_tag = new_len;
+        } else {
+            // SAFETY: Non-inline non-empty storage holds a `Vec`.
+            unsafe { inner.heap_mut() }.resize(new_len, None);
+            inner.len_and_tag = new_len;
+        }
+    }
+
+    /// Returns the address of an initialized binding slot for JIT direct access.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
+        // SAFETY: Single-threaded VM; no mutation occurs here.
+        let inner = unsafe { &*self.inner.get() };
+        let idx = index as usize;
+        if inner.is_inline() {
+            if idx < inner.inline_len() && ((inner.init_mask >> idx) & 1) != 0 {
+                // SAFETY: `idx < inline_len` and slot `idx` is initialized.
+                return Some(unsafe { inner.inline_ptr().add(idx).cast::<JsValue>() });
+            }
+            return None;
+        }
+        inner.jit_slot_heap(idx)
+    }
+
+    /// Overwrites an already-initialized binding slot for JIT fast writes.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
+        // SAFETY: Single-threaded VM; `JsValue::overwrite` does not re-enter.
+        let inner = unsafe { &mut *self.inner.get() };
+        let idx = index as usize;
+        if inner.is_inline() {
+            if idx < inner.inline_len() && ((inner.init_mask >> idx) & 1) != 0 {
+                // SAFETY: `idx < inline_len` and slot `idx` is initialized.
+                unsafe { (*inner.inline_ptr().add(idx).cast::<JsValue>()).overwrite(value) };
+                return true;
+            }
+            return false;
+        }
+        inner.jit_write_slot_heap(idx, value)
+    }
+
+    /// Finalizes and drops all bindings and releases backing storage in a single sweep pass.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during GC sweep (`!boa_gc::finalizer_safe()`); `self` must
+    /// not be used or dropped afterwards.
+    #[inline]
+    pub(crate) unsafe fn finalize_and_drop_in_sweep(&mut self) {
+        let inner = self.inner.get_mut();
+        if inner.is_inline() {
+            let mut mask = inner.init_mask;
+            inner.init_mask = 0;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            #[cfg(not(feature = "trace"))]
+            {
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    // SAFETY: Bit `idx` was set in `init_mask`.
+                    let slot = unsafe { base.add(idx) };
+                    let value = unsafe { &*slot };
+                    if value.has_pointer() {
+                        if let Some(object) = value.as_object_borrowed() {
+                            Trace::run_finalizer(&*object);
+                        } else {
+                            // SAFETY: Non-object heap value dropped once before releasing lease.
+                            unsafe { ptr::drop_in_place(slot) };
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "trace")]
+            {
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    // SAFETY: Bit `idx` was set in `init_mask`.
+                    let slot = unsafe { base.add(idx) };
+                    Trace::run_finalizer(unsafe { &*slot });
+                    unsafe { ptr::drop_in_place(slot) };
+                }
+            }
+            inner.len_and_tag = 0;
+            // SAFETY: Inline storage owns a single `RawTrailingStorage` lease.
+            unsafe { drop(RawTrailingStorage::from_raw(inner.data)) };
+        } else if inner.len_and_tag != 0 {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { inner.finalize_and_drop_heap_in_sweep() };
+        }
+    }
+}
+
+impl fmt::Debug for CompactBindings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SAFETY: Single-threaded VM; formatting does not mutate bindings.
+        let inner = unsafe { &*self.inner.get() };
+        let mut list = f.debug_list();
+        if inner.is_inline() {
+            let base = inner.inline_ptr().cast::<JsValue>();
+            for idx in 0..inner.inline_len() {
+                if ((inner.init_mask >> idx) & 1) != 0 {
+                    // SAFETY: Slot `idx` is initialized.
+                    list.entry(&Some(unsafe { &*base.add(idx) }));
+                } else {
+                    list.entry(&None::<&JsValue>);
+                }
+            }
+        } else if inner.len_and_tag != 0 {
+            // SAFETY: Non-inline non-empty storage holds a `Vec`.
+            for slot in unsafe { inner.heap_ref() } {
+                list.entry(slot);
+            }
+        }
+        list.finish()
+    }
+}
+
+impl Drop for CompactBindings {
+    #[inline]
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut();
+        if inner.is_inline() {
+            let mut mask = inner.init_mask;
+            inner.init_mask = 0;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            #[cfg(not(feature = "trace"))]
+            {
+                if boa_gc::finalizer_safe() {
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        // SAFETY: Bit `idx` was set in `init_mask`.
+                        let slot = unsafe { base.add(idx) };
+                        if unsafe { (*slot).has_pointer() } {
+                            unsafe { ptr::drop_in_place(slot) };
+                        }
+                    }
+                } else {
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        // SAFETY: Bit `idx` was set in `init_mask`.
+                        let slot = unsafe { base.add(idx) };
+                        let value = unsafe { &*slot };
+                        if value.has_pointer() && !value.is_object() {
+                            unsafe { ptr::drop_in_place(slot) };
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "trace")]
+            {
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    // SAFETY: Bit `idx` was set in `init_mask`.
+                    unsafe { ptr::drop_in_place(base.add(idx)) };
+                }
+            }
+            inner.len_and_tag = 0;
+            // SAFETY: Inline storage owns a single `RawTrailingStorage` lease.
+            unsafe { drop(RawTrailingStorage::from_raw(inner.data)) };
+        } else if inner.len_and_tag != 0 {
+            inner.drop_heap();
+        }
+    }
+}
+
+impl Finalize for CompactBindings {}
+
+// SAFETY: Traces and finalizes every initialized object binding in inline or heap storage.
+unsafe impl Trace for CompactBindings {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Tracing does not mutate `CompactBindings`.
+        let inner = unsafe { &*self.inner.get() };
+        if inner.is_inline() {
+            let mut mask = inner.init_mask;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                // SAFETY: Bit `idx` is set in `init_mask`.
+                let value = unsafe { &*base.add(idx) };
+                if let Some(object) = value.as_object_borrowed() {
+                    // SAFETY: Forwarding trace to initialized object binding.
+                    unsafe { Trace::trace(&*object, tracer) };
+                }
+            }
+        } else if inner.len_and_tag != 0 {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { inner.trace_heap(tracer) };
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Tracing non-roots does not mutate `CompactBindings`.
+        let inner = unsafe { &*self.inner.get() };
+        if inner.is_inline() {
+            let mut mask = inner.init_mask;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                // SAFETY: Bit `idx` is set in `init_mask`.
+                let value = unsafe { &*base.add(idx) };
+                if let Some(object) = value.as_object_borrowed() {
+                    // SAFETY: Forwarding trace_non_roots to initialized object binding.
+                    unsafe { Trace::trace_non_roots(&*object) };
+                }
+            }
+        } else if inner.len_and_tag != 0 {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { inner.trace_non_roots_heap() };
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        // SAFETY: Finalizing does not mutate `CompactBindings`.
+        let inner = unsafe { &*self.inner.get() };
+        if inner.is_inline() {
+            let mut mask = inner.init_mask;
+            let base = inner.inline_ptr().cast::<JsValue>();
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                // SAFETY: Bit `idx` is set in `init_mask`.
+                let value = unsafe { &*base.add(idx) };
+                if let Some(object) = value.as_object_borrowed() {
+                    Trace::run_finalizer(&*object);
+                }
+            }
+        } else if inner.len_and_tag != 0 {
+            inner.run_finalizer_heap();
+        }
+    }
+}
+
 /// A declarative environment holds binding values at runtime.
 ///
 /// Bindings are stored in a fixed size list of optional values.
@@ -74,12 +724,55 @@ unsafe impl Trace for BindingValues {
 /// are marked as poisoned.
 /// All poisoned environments have to be checked for added bindings.
 /// Module Environments are never poisoned as they run in strict mode.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub(crate) struct DeclarativeEnvironment {
     kind: DeclarativeEnvironmentKind,
-    #[unsafe_ignore_trace]
+    parent: EnvironmentParent,
     poisoned: Cell<bool>,
     with: bool,
+}
+
+// SAFETY: Traces and finalizes `kind` and `parent`; `poisoned` and `with` are primitive `bool`s.
+unsafe impl Trace for DeclarativeEnvironment {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Forwarding trace to `kind` and `parent`.
+        unsafe {
+            Trace::trace(&self.kind, tracer);
+            Trace::trace(&self.parent, tracer);
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to `kind` and `parent`.
+        unsafe {
+            Trace::trace_non_roots(&self.kind);
+            Trace::trace_non_roots(&self.parent);
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.kind);
+        Trace::run_finalizer(&self.parent);
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+        // SAFETY: `poisoned` and `with` are `Copy` primitives with no drop glue.
+        unsafe {
+            <DeclarativeEnvironmentKind as Trace>::finalize_and_drop_in_sweep(
+                &raw mut (*this).kind,
+            );
+            <EnvironmentParent as Trace>::finalize_and_drop_in_sweep(&raw mut (*this).parent);
+        }
+    }
 }
 
 impl DeclarativeEnvironment {
@@ -87,26 +780,42 @@ impl DeclarativeEnvironment {
     pub(crate) fn global() -> Self {
         Self {
             kind: DeclarativeEnvironmentKind::Global(GlobalEnvironment::new()),
+            parent: EnvironmentParent::None,
             poisoned: Cell::new(false),
             with: false,
         }
     }
 
-    /// Creates a new `DeclarativeEnvironment` from its kind and compile environment.
-    pub(crate) fn new(kind: DeclarativeEnvironmentKind, poisoned: bool, with: bool) -> Self {
+    /// Creates a new `DeclarativeEnvironment` from its kind, parent, and flags.
+    #[inline]
+    pub(super) fn new(
+        kind: DeclarativeEnvironmentKind,
+        parent: EnvironmentParent,
+        poisoned: bool,
+        with: bool,
+    ) -> Self {
         Self {
             kind,
+            parent,
             poisoned: Cell::new(poisoned),
             with,
         }
     }
 
+    /// Returns a reference to this environment's parent link in the environment chain.
+    #[inline]
+    pub(super) const fn parent(&self) -> &EnvironmentParent {
+        &self.parent
+    }
+
     /// Returns a reference to the kind of the environment.
+    #[inline]
     pub(crate) const fn kind(&self) -> &DeclarativeEnvironmentKind {
         &self.kind
     }
 
     /// Returns whether this environment is a function environment.
+    #[inline]
     pub(crate) fn is_function(&self) -> bool {
         matches!(self.kind(), DeclarativeEnvironmentKind::Function(_))
     }
@@ -116,7 +825,8 @@ impl DeclarativeEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
         self.kind.get(index)
     }
@@ -126,9 +836,17 @@ impl DeclarativeEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         self.kind.set(index, value);
+    }
+
+    /// Sets the binding value at `index` only if it is currently uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+        self.kind.set_if_uninitialized(index, value);
     }
 
     #[track_caller]
@@ -136,7 +854,7 @@ impl DeclarativeEnvironment {
         self.kind.delete_binding(index)
     }
 
-    #[track_caller]
+    #[inline]
     pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
         self.kind.is_absent_binding(index)
     }
@@ -154,6 +872,7 @@ impl DeclarativeEnvironment {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+    #[inline]
     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
         self.kind.get_this_binding()
     }
@@ -166,11 +885,13 @@ impl DeclarativeEnvironment {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
+    #[inline]
     pub(crate) fn has_this_binding(&self) -> bool {
         self.kind.has_this_binding()
     }
 
     /// Returns `true` if this environment is poisoned.
+    #[inline]
     pub(crate) fn poisoned(&self) -> bool {
         self.poisoned.get()
     }
@@ -180,6 +901,7 @@ impl DeclarativeEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_poison_flag(&self) -> *const bool {
         self.poisoned.as_ptr()
     }
@@ -189,6 +911,7 @@ impl DeclarativeEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
         self.kind.jit_slot(index)
     }
@@ -198,16 +921,19 @@ impl DeclarativeEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
         self.kind.jit_write_slot(index, value)
     }
 
     /// Returns `true` if this environment is inside a `with` environment.
+    #[inline]
     pub(crate) fn with(&self) -> bool {
         self.with
     }
 
     /// Poisons this environment for future binding searches.
+    #[inline]
     pub(crate) fn poison(&self) {
         self.poisoned.set(true);
     }
@@ -221,7 +947,7 @@ impl DeclarativeEnvironment {
 }
 
 /// The kind of the declarative environment.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub(crate) enum DeclarativeEnvironmentKind {
     /// Only stores lexical bindings.
     Lexical(LexicalEnvironment),
@@ -233,8 +959,78 @@ pub(crate) enum DeclarativeEnvironmentKind {
     Module(ModuleEnvironment),
 }
 
+// SAFETY: Traces and finalizes the active environment variant.
+unsafe impl Trace for DeclarativeEnvironmentKind {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Forwarding trace to the active variant.
+        unsafe {
+            match self {
+                Self::Function(inner) => Trace::trace(inner, tracer),
+                Self::Lexical(inner) => Trace::trace(inner, tracer),
+                Self::Global(inner) => Trace::trace(inner, tracer),
+                Self::Module(inner) => Trace::trace(inner, tracer),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to the active variant.
+        unsafe {
+            match self {
+                Self::Function(inner) => Trace::trace_non_roots(inner),
+                Self::Lexical(inner) => Trace::trace_non_roots(inner),
+                Self::Global(inner) => Trace::trace_non_roots(inner),
+                Self::Module(inner) => Trace::trace_non_roots(inner),
+            }
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        match self {
+            Self::Function(inner) => Trace::run_finalizer(inner),
+            Self::Lexical(inner) => Trace::run_finalizer(inner),
+            Self::Global(inner) => Trace::run_finalizer(inner),
+            Self::Module(inner) => Trace::run_finalizer(inner),
+        }
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_rare_kind(kind: *mut DeclarativeEnvironmentKind) {
+            // SAFETY: Caller guarantees `kind` is swept once and not dropped again.
+            unsafe {
+                Trace::run_finalizer(&*kind);
+                ptr::drop_in_place(kind);
+            }
+        }
+
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        match unsafe { &mut *this } {
+            // SAFETY: Single-pass sweep of `FunctionEnvironment` and `LexicalEnvironment`.
+            Self::Function(inner) => unsafe {
+                <FunctionEnvironment as Trace>::finalize_and_drop_in_sweep(inner);
+            },
+            Self::Lexical(inner) => unsafe {
+                <LexicalEnvironment as Trace>::finalize_and_drop_in_sweep(inner);
+            },
+            Self::Global(_) | Self::Module(_) => unsafe { drop_rare_kind(this) },
+        }
+    }
+}
+
 impl DeclarativeEnvironmentKind {
     /// Unwraps the inner function environment if possible. Returns `None` otherwise.
+    #[inline]
     pub(crate) const fn as_function(&self) -> Option<&FunctionEnvironment> {
         if let Self::Function(fun) = &self {
             Some(fun)
@@ -244,6 +1040,7 @@ impl DeclarativeEnvironmentKind {
     }
 
     /// Unwraps the inner global environment if possible. Returns `None` otherwise.
+    #[inline]
     pub(crate) const fn as_global(&self) -> Option<&GlobalEnvironment> {
         if let Self::Global(fun) = &self {
             Some(fun)
@@ -253,6 +1050,7 @@ impl DeclarativeEnvironmentKind {
     }
 
     /// Unwraps the inner module environment if possible. Returns `None` otherwise.
+    #[inline]
     pub(crate) const fn as_module(&self) -> Option<&ModuleEnvironment> {
         if let Self::Module(module) = &self {
             Some(module)
@@ -268,11 +1066,12 @@ impl DeclarativeEnvironmentKind {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
         match self {
+            Self::Function(inner) => inner.jit_slot(index),
             Self::Lexical(inner) => inner.jit_slot(index),
             Self::Global(inner) => inner.jit_slot(index),
-            Self::Function(inner) => inner.jit_slot(index),
             Self::Module(_) => None,
         }
     }
@@ -285,12 +1084,33 @@ impl DeclarativeEnvironmentKind {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
         match self {
+            Self::Function(inner) => inner.jit_write_slot(index, value),
             Self::Lexical(inner) => inner.jit_write_slot(index, value),
             Self::Global(inner) => inner.jit_write_slot(index, value),
-            Self::Function(inner) => inner.jit_write_slot(index, value),
             Self::Module(_) => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_rare(&self, index: u32) -> Option<JsValue> {
+        match self {
+            Self::Global(inner) => inner.get(index),
+            Self::Module(inner) => inner.get(index),
+            Self::Function(_) | Self::Lexical(_) => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_rare(&self, index: u32, value: JsValue) {
+        match self {
+            Self::Global(inner) => inner.set(index, value),
+            Self::Module(inner) => inner.set(index, value),
+            Self::Function(_) | Self::Lexical(_) => unreachable!(),
         }
     }
 
@@ -299,13 +1119,31 @@ impl DeclarativeEnvironmentKind {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
         match self {
-            Self::Lexical(inner) => inner.get(index),
-            Self::Global(inner) => inner.get(index),
             Self::Function(inner) => inner.get(index),
-            Self::Module(inner) => inner.get(index),
+            Self::Lexical(inner) => inner.get(index),
+            Self::Global(_) | Self::Module(_) => self.get_rare(index),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_if_uninitialized_rare(&self, index: u32, value: JsValue) {
+        match self {
+            Self::Global(inner) => {
+                if inner.get(index).is_none() {
+                    inner.set(index, value);
+                }
+            }
+            Self::Module(inner) => {
+                if inner.get(index).is_none() {
+                    inner.set(index, value);
+                }
+            }
+            Self::Function(_) | Self::Lexical(_) => unreachable!(),
         }
     }
 
@@ -314,13 +1152,24 @@ impl DeclarativeEnvironmentKind {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         match self {
-            Self::Lexical(inner) => inner.set(index, value),
-            Self::Global(inner) => inner.set(index, value),
             Self::Function(inner) => inner.set(index, value),
-            Self::Module(inner) => inner.set(index, value),
+            Self::Lexical(inner) => inner.set(index, value),
+            Self::Global(_) | Self::Module(_) => self.set_rare(index, value),
+        }
+    }
+
+    /// Sets the binding value at `index` only if it is currently uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+        match self {
+            Self::Function(inner) => inner.set_if_uninitialized(index, value),
+            Self::Lexical(inner) => inner.set_if_uninitialized(index, value),
+            Self::Global(_) | Self::Module(_) => self.set_if_uninitialized_rare(index, value),
         }
     }
 
@@ -332,7 +1181,7 @@ impl DeclarativeEnvironmentKind {
         }
     }
 
-    #[track_caller]
+    #[inline]
     pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
         match self {
             Self::Function(inner) => inner.is_absent_binding(index),
@@ -355,6 +1204,7 @@ impl DeclarativeEnvironmentKind {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+    #[inline]
     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
         match self {
             Self::Lexical(_) | Self::Global(_) => Ok(None),
@@ -371,6 +1221,7 @@ impl DeclarativeEnvironmentKind {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
+    #[inline]
     pub(crate) fn has_this_binding(&self) -> bool {
         match self {
             Self::Lexical(_) => false,

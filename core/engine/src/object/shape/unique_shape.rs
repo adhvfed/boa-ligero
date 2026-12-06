@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt::Debug,
     rc::Rc,
 };
@@ -38,6 +38,9 @@ struct Inner {
     // SAFETY: `Watchers` holds no garbage collected values.
     #[unsafe_ignore_trace]
     watchers: RefCell<Option<Box<Watchers>>>,
+
+    /// Cached weak handle to this shape so inline caches share one ephemeron per live shape.
+    weak_self: OnceCell<WeakGc<Inner>>,
 }
 
 /// Represents a [`Shape`] that is not shared with any other object.
@@ -77,16 +80,30 @@ impl UniqueShape {
 }
 
 impl UniqueShape {
+    /// Marks this shape's inner GC box without checking mark-stack capacity.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { tracer.enqueue_gc_unchecked(&self.inner) };
+    }
+
     /// Create a new [`UniqueShape`].
     pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
         Self {
-            // SAFETY: `Inner` contains only `GcRefCell`/`JsPrototype`/non-GC fields with no custom `Finalize`.
+            // SAFETY: `Inner` contains only `GcRefCell`/`JsPrototype`/`OnceCell<WeakGc>`/non-GC fields
+            // with no custom `Finalize`.
             inner: unsafe {
                 Gc::new_non_resurrecting(Inner {
                     property_table: RefCell::new(property_table),
                     prototype: GcRefCell::new(prototype),
                     layout_version: Cell::new(0),
                     watchers: RefCell::default(),
+                    weak_self: OnceCell::new(),
                 })
             },
         }
@@ -404,9 +421,15 @@ impl WeakUniqueShape {
 }
 
 impl From<&UniqueShape> for WeakUniqueShape {
+    #[inline]
     fn from(value: &UniqueShape) -> Self {
-        WeakUniqueShape {
-            inner: WeakGc::new(&value.inner),
+        if let Some(weak) = value.inner.weak_self.get() {
+            return WeakUniqueShape {
+                inner: weak.clone(),
+            };
         }
+        let weak = WeakGc::new(&value.inner);
+        drop(value.inner.weak_self.set(weak.clone()));
+        WeakUniqueShape { inner: weak }
     }
 }

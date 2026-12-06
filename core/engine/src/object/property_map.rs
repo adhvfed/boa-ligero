@@ -148,6 +148,24 @@ impl IndexedProperties {
         }
     }
 
+    /// Whether this indexed property storage may contain GC-traced references.
+    #[inline]
+    pub(super) const fn needs_trace(&self) -> bool {
+        !matches!(self, Self::DenseI32(_) | Self::DenseF64(_))
+    }
+
+    /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
+    /// ordinary objects without indexed properties).
+    #[inline]
+    pub(super) fn is_empty_dense_i32(&self) -> bool {
+        // `ThinVec::new()` points at `thin_vec`'s static empty header, so comparing data pointers
+        // avoids dereferencing the header on the hot sweep path for ordinary objects.
+        matches!(
+            self,
+            Self::DenseI32(vec) if std::ptr::eq(vec.as_ptr(), ThinVec::<i32>::new().as_ptr())
+        )
+    }
+
     /// Drops all non-GC-object resources owned by `self` during GC sweep
     /// (`!boa_gc::finalizer_safe()`).
     ///
@@ -158,7 +176,7 @@ impl IndexedProperties {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn drop_in_sweep(&mut self) {
-        if matches!(self, Self::DenseI32(vec) if vec.capacity() == 0) {
+        if self.is_empty_dense_i32() {
             return;
         }
         // SAFETY: Forwarded to caller's contract.
@@ -224,7 +242,7 @@ impl IndexedProperties {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self) {
-        if matches!(self, Self::DenseI32(vec) if vec.capacity() == 0) {
+        if self.is_empty_dense_i32() {
             return;
         }
         // SAFETY: Forwarded to caller's contract.
@@ -466,6 +484,25 @@ impl IndexedProperties {
                 .value(value)
                 .build(),
         )
+    }
+
+    /// Reads an indexed data value directly without constructing a [`PropertyDescriptor`].
+    ///
+    /// Returns `Some(Some(value))` when found as a simple data property, `Some(None)` when
+    /// definitely absent, or `None` when stored in `SparseProperty` (which may hold an accessor).
+    #[inline]
+    pub(crate) fn get_simple_value(&self, key: u32) -> Option<Option<JsValue>> {
+        let value = match self {
+            Self::DenseI32(vec) => vec.get(key as usize).copied().map(JsValue::from),
+            Self::DenseF64(vec) => vec.get(key as usize).copied().map(JsValue::from),
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                vec.get(key as usize).cloned()
+            }
+            Self::HoleyElement(elements) => elements.get(key),
+            Self::SparseElement(map) => map.get(&key).cloned(),
+            Self::SparseProperty(_) => return None,
+        };
+        Some(value)
     }
 
     /// Helper function for converting from a dense storage type to sparse storage type.
@@ -1224,21 +1261,6 @@ impl PropertyMap {
             indexed_properties,
             shape,
             storage: ObjectStorage::default(),
-        }
-    }
-
-    /// Create a new [`PropertyMap`] with pre-populated named property `storage`.
-    #[must_use]
-    #[inline]
-    pub(crate) const fn with_storage(
-        shape: Shape,
-        storage: ObjectStorage,
-        indexed_properties: IndexedProperties,
-    ) -> Self {
-        Self {
-            indexed_properties,
-            shape,
-            storage,
         }
     }
 

@@ -1,20 +1,76 @@
-use super::BindingValues;
+use super::CompactBindings;
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, GcRefCell, Trace, custom_trace};
-use std::cell::RefCell;
+use boa_gc::{Finalize, Trace, Tracer};
+use std::{cell::UnsafeCell, fmt, ptr};
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
 
-#[derive(Debug, Trace, Finalize)]
+#[derive(Finalize)]
 pub(crate) struct FunctionEnvironment {
-    bindings: GcRefCell<BindingValues>,
-    #[unsafe_ignore_trace]
-    binding_statuses: RefCell<Vec<BindingStatus>>,
+    bindings: CompactBindings,
+    binding_statuses: UnsafeCell<Option<Box<Vec<BindingStatus>>>>,
     slots: FunctionSlots,
-
-    // Safety: Nothing in `Scope` needs tracing.
-    #[unsafe_ignore_trace]
     scope: Scope,
+}
+
+impl fmt::Debug for FunctionEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SAFETY: Single-threaded VM; formatting does not mutate `binding_statuses`.
+        let statuses = unsafe { &*self.binding_statuses.get() };
+        f.debug_struct("FunctionEnvironment")
+            .field("bindings", &self.bindings)
+            .field("binding_statuses", statuses)
+            .field("slots", &self.slots)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+// SAFETY: Traces and finalizes `bindings` and `slots`. `binding_statuses` and `scope` hold no GC
+// pointers.
+unsafe impl Trace for FunctionEnvironment {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Forwarding trace to GC-managed fields.
+        unsafe {
+            Trace::trace(&self.bindings, tracer);
+            Trace::trace(&self.slots, tracer);
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to GC-managed fields.
+        unsafe {
+            Trace::trace_non_roots(&self.bindings);
+            Trace::trace_non_roots(&self.slots);
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.bindings);
+        Trace::run_finalizer(&self.slots);
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe {
+            let this = &mut *this;
+            this.bindings.finalize_and_drop_in_sweep();
+            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots);
+            if let Some(statuses) = this.binding_statuses.get_mut().take() {
+                drop(statuses);
+            }
+            ptr::drop_in_place(&raw mut this.scope);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30,24 +86,31 @@ enum BindingStatus {
 }
 
 impl FunctionEnvironment {
-    /// Creates a new `FunctionEnvironment`.
-    pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
+    /// Creates a new `FunctionEnvironment` with pre-constructed [`CompactBindings`].
+    #[inline]
+    pub(crate) const fn with_bindings(
+        bindings: CompactBindings,
+        slots: FunctionSlots,
+        scope: Scope,
+    ) -> Self {
         Self {
-            bindings: GcRefCell::new(BindingValues::uninitialized(bindings_count)),
+            bindings,
             // Only bindings introduced by eval can be deleted. The flags are
             // allocated when extend_from_compile adds those bindings.
-            binding_statuses: RefCell::new(Vec::new()),
+            binding_statuses: UnsafeCell::new(None),
             slots,
             scope,
         }
     }
 
     /// Gets the slots of this function environment.
+    #[inline]
     pub(crate) const fn slots(&self) -> &FunctionSlots {
         &self.slots
     }
 
     /// Gets the compile time environment of this function environment.
+    #[inline]
     pub(crate) const fn compile(&self) -> &Scope {
         &self.scope
     }
@@ -59,12 +122,9 @@ impl FunctionEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
-        let bindings = self.bindings.try_borrow().ok()?;
-        bindings
-            .get(index as usize)?
-            .as_ref()
-            .map(std::ptr::from_ref)
+        self.bindings.jit_slot(index)
     }
 
     #[cfg(all(
@@ -72,15 +132,9 @@ impl FunctionEnvironment {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    #[inline]
     pub(crate) fn jit_write_slot(&self, index: u32, value: JsValue) -> bool {
-        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
-            return false;
-        };
-        let Some(Some(slot)) = bindings.get_mut(index as usize) else {
-            return false;
-        };
-        slot.overwrite(value);
-        true
+        self.bindings.jit_write_slot(index, value)
     }
 
     /// Gets the binding value from the environment by it's index.
@@ -88,9 +142,10 @@ impl FunctionEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize].clone()
+        self.bindings.get(index)
     }
 
     /// Sets the binding value from the environment by index.
@@ -98,46 +153,62 @@ impl FunctionEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
-    #[track_caller]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(value);
+        self.bindings.set(index, value);
+    }
+
+    /// Sets the binding value at `index` only if it is currently uninitialized.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+        self.bindings.set_if_uninitialized(index, value);
     }
 
     /// Adds slots for the variables that the compile time scope has gained.
     /// They stay absent until the code of an `eval` in this call declares them
     /// with [`Self::declare_absent_binding`].
+    #[cold]
+    #[inline(never)]
     pub(crate) fn extend_from_compile(&self) {
         let compile_bindings_len = self.scope.num_bindings() as usize;
-        let mut bindings = self.bindings.borrow_mut();
-        let bindings_len = bindings.len();
+        let bindings_len = self.bindings.len();
 
         if compile_bindings_len <= bindings_len {
             return;
         }
 
-        bindings.resize(compile_bindings_len, None);
+        self.bindings.resize_to(compile_bindings_len);
 
-        let mut statuses = self.binding_statuses.borrow_mut();
+        // SAFETY: Single-threaded VM; `binding_statuses` never escapes this method.
+        let statuses_opt = unsafe { &mut *self.binding_statuses.get() };
+        let statuses = statuses_opt.get_or_insert_with(|| Box::new(Vec::new()));
         statuses.resize(bindings_len, BindingStatus::Fixed);
         statuses.resize(compile_bindings_len, BindingStatus::Absent);
     }
 
     /// Whether this call does not have the variable at `index` of the compile
     /// time scope.
+    #[inline]
     pub(crate) fn is_absent_binding(&self, index: u32) -> bool {
         let index = index as usize;
-        match self.binding_statuses.borrow().get(index) {
-            Some(status) => matches!(status, BindingStatus::Absent),
-            None => index >= self.bindings.borrow().len(),
+        // SAFETY: Single-threaded VM; reference does not escape.
+        if let Some(statuses) = unsafe { &*self.binding_statuses.get() }.as_deref()
+            && let Some(&status) = statuses.get(index)
+        {
+            return matches!(status, BindingStatus::Absent);
         }
+        index >= self.bindings.len()
     }
 
     /// Makes the variable at `index` one that this call has, if it is absent.
     #[track_caller]
     pub(crate) fn declare_absent_binding(&self, index: u32) {
         let index = index as usize;
-        if let Some(status @ BindingStatus::Absent) =
-            self.binding_statuses.borrow_mut().get_mut(index)
+        // SAFETY: Single-threaded VM; reference does not escape.
+        if let Some(statuses) = unsafe { &mut *self.binding_statuses.get() }.as_deref_mut()
+            && let Some(status @ BindingStatus::Absent) = statuses.get_mut(index)
         {
             *status = BindingStatus::Deletable;
         }
@@ -146,11 +217,15 @@ impl FunctionEnvironment {
     #[track_caller]
     pub(crate) fn delete_binding(&self, index: u32) -> bool {
         let index = index as usize;
+        // SAFETY: Single-threaded VM; reference does not escape.
+        let status = unsafe { &mut *self.binding_statuses.get() }
+            .as_deref_mut()
+            .and_then(|statuses| statuses.get_mut(index));
 
-        match self.binding_statuses.borrow_mut().get_mut(index) {
+        match status {
             Some(status @ BindingStatus::Deletable) => {
-                self.bindings.borrow_mut()[index] = None;
                 *status = BindingStatus::Absent;
+                self.bindings.clear_slot(index);
                 true
             }
             Some(BindingStatus::Absent) => true,
@@ -168,8 +243,10 @@ impl FunctionEnvironment {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-bindthisvalue
     pub(crate) fn bind_this_value(&self, value: JsObject) -> JsResult<()> {
-        let mut this = self.slots.this.borrow_mut();
-        match &*this {
+        // SAFETY: Single-threaded VM; `ThisBindingStatus::Uninitialized` has no drop glue and
+        // no JS code runs while the mutable reference is held.
+        let this = unsafe { &mut *self.slots.this.get() };
+        match this {
             ThisBindingStatus::Lexical => {
                 unreachable!("1. Assert: envRec.[[ThisBindingStatus]] is not lexical.")
             }
@@ -205,7 +282,11 @@ impl FunctionEnvironment {
     #[track_caller]
     pub(crate) fn has_super_binding(&self) -> bool {
         // 1.If envRec.[[ThisBindingStatus]] is lexical, return false.
-        if matches!(&*self.slots.this.borrow(), ThisBindingStatus::Lexical) {
+        // SAFETY: Single-threaded VM; reference does not escape.
+        if matches!(
+            unsafe { &*self.slots.this.get() },
+            ThisBindingStatus::Lexical
+        ) {
             return false;
         }
 
@@ -226,9 +307,14 @@ impl FunctionEnvironment {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
+    #[inline]
     pub(crate) fn has_this_binding(&self) -> bool {
         // 1. If envRec.[[ThisBindingStatus]] is lexical, return false; otherwise, return true.
-        !matches!(&*self.slots.this.borrow(), ThisBindingStatus::Lexical)
+        // SAFETY: Single-threaded VM; reference does not escape.
+        !matches!(
+            unsafe { &*self.slots.this.get() },
+            ThisBindingStatus::Lexical
+        )
     }
 
     /// `GetThisBinding`
@@ -242,8 +328,10 @@ impl FunctionEnvironment {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+    #[inline]
     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
-        match &*self.slots.this.borrow() {
+        // SAFETY: Single-threaded VM; `JsValue::clone` does not re-enter.
+        match unsafe { &*self.slots.this.get() } {
             ThisBindingStatus::Lexical => Ok(None),
             // 2. If envRec.[[ThisBindingStatus]] is uninitialized, throw a ReferenceError exception.
             ThisBindingStatus::Uninitialized => Err(JsNativeError::reference()
@@ -269,20 +357,48 @@ pub(crate) enum ThisBindingStatus {
     Initialized(JsValue),
 }
 
+// SAFETY: Traces and finalizes the `JsValue` when `ThisBindingStatus::Initialized`.
 unsafe impl Trace for ThisBindingStatus {
-    custom_trace!(this, mark, {
-        match this {
-            Self::Initialized(obj) => mark(obj),
-            Self::Lexical | Self::Uninitialized => {}
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let Self::Initialized(val) = self
+            && let Some(object) = val.as_object_borrowed()
+        {
+            // SAFETY: Forwarding trace to initialized `this` object.
+            unsafe { Trace::trace(&*object, tracer) };
         }
-    });
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if let Self::Initialized(val) = self
+            && let Some(object) = val.as_object_borrowed()
+        {
+            // SAFETY: Forwarding trace_non_roots to initialized `this` object.
+            unsafe { Trace::trace_non_roots(&*object) };
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        if let Self::Initialized(val) = self
+            && let Some(object) = val.as_object_borrowed()
+        {
+            Trace::run_finalizer(&*object);
+        }
+    }
 }
 
 /// Holds the internal slots of a function environment.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Finalize)]
 pub(crate) struct FunctionSlots {
     /// The `[[ThisValue]]` and `[[ThisBindingStatus]]`  internal slots.
-    this: GcRefCell<ThisBindingStatus>,
+    this: UnsafeCell<ThisBindingStatus>,
 
     /// The `[[FunctionObject]]` internal slot.
     function_object: JsObject,
@@ -291,26 +407,125 @@ pub(crate) struct FunctionSlots {
     new_target: Option<JsObject>,
 }
 
+impl Clone for FunctionSlots {
+    #[inline]
+    fn clone(&self) -> Self {
+        // SAFETY: Single-threaded VM; `ThisBindingStatus::clone` does not re-enter.
+        let this = unsafe { (&*self.this.get()).clone() };
+        Self {
+            this: UnsafeCell::new(this),
+            function_object: self.function_object.clone(),
+            new_target: self.new_target.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for FunctionSlots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SAFETY: Single-threaded VM; formatting does not mutate `this`.
+        let this = unsafe { &*self.this.get() };
+        f.debug_struct("FunctionSlots")
+            .field("this", this)
+            .field("function_object", &self.function_object)
+            .field("new_target", &self.new_target)
+            .finish()
+    }
+}
+
+// SAFETY: Traces and finalizes `this`, `function_object`, and `new_target`.
+unsafe impl Trace for FunctionSlots {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Tracing does not mutate `this`.
+        unsafe {
+            Trace::trace(&*self.this.get(), tracer);
+            Trace::trace(&self.function_object, tracer);
+            if let Some(new_target) = &self.new_target {
+                Trace::trace(new_target, tracer);
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Tracing non-roots does not mutate `this`.
+        unsafe {
+            Trace::trace_non_roots(&*self.this.get());
+            Trace::trace_non_roots(&self.function_object);
+            if let Some(new_target) = &self.new_target {
+                Trace::trace_non_roots(new_target);
+            }
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        // SAFETY: Finalizing does not mutate `this`.
+        Trace::run_finalizer(unsafe { &*self.this.get() });
+        Trace::run_finalizer(&self.function_object);
+        if let Some(new_target) = &self.new_target {
+            Trace::run_finalizer(new_target);
+        }
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        let this = unsafe { &mut *this };
+        if let ThisBindingStatus::Initialized(val) = this.this.get_mut() {
+            #[cfg(not(feature = "trace"))]
+            {
+                if val.has_pointer() {
+                    if let Some(object) = val.as_object_borrowed() {
+                        Trace::run_finalizer(&*object);
+                    } else {
+                        // SAFETY: Non-object heap pointer dropped once during sweep.
+                        unsafe { ptr::drop_in_place(val) };
+                    }
+                }
+            }
+            #[cfg(feature = "trace")]
+            {
+                Trace::run_finalizer(val);
+                // SAFETY: Dropped once during sweep.
+                unsafe { ptr::drop_in_place(val) };
+            }
+        }
+        Trace::run_finalizer(&this.function_object);
+        if let Some(new_target) = &this.new_target {
+            Trace::run_finalizer(new_target);
+        }
+    }
+}
+
 impl FunctionSlots {
-    /// Creates a new `FunctionSluts`.
-    pub(crate) fn new(
+    /// Creates a new `FunctionSlots`.
+    #[inline]
+    pub(crate) const fn new(
         this: ThisBindingStatus,
         function_object: JsObject,
         new_target: Option<JsObject>,
     ) -> Self {
         Self {
-            this: GcRefCell::new(this),
+            this: UnsafeCell::new(this),
             function_object,
             new_target,
         }
     }
 
     /// Returns the value of the `[[FunctionObject]]` internal slot.
+    #[inline]
     pub(crate) const fn function_object(&self) -> &JsObject {
         &self.function_object
     }
 
     /// Returns the value of the `[[NewTarget]]` internal slot.
+    #[inline]
     pub(crate) const fn new_target(&self) -> Option<&JsObject> {
         self.new_target.as_ref()
     }

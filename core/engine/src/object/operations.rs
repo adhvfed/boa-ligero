@@ -1158,8 +1158,8 @@ impl JsObject {
     pub(crate) fn has_private_key(&self, key: usize) -> bool {
         self.borrow()
             .private_elements
-            .iter()
-            .any(|slot| slot.key == key)
+            .as_deref()
+            .is_some_and(|elements| elements.iter().any(|slot| slot.key == key))
     }
 
     /// `PrivateElementFind ( O, P )` for a private name.
@@ -1220,12 +1220,15 @@ impl JsObject {
         // 3. Let entry be PrivateElementFind(O, P).
         // 4. If entry is not empty, throw a TypeError exception.
         let mut object = self.borrow_mut();
-        if object.private_elements.iter().any(|slot| slot.key == key) {
+        let elements = object
+            .private_elements
+            .get_or_insert_with(|| Box::new(Vec::new()));
+        if elements.iter().any(|slot| slot.key == key) {
             return Err(js_error!(TypeError: "private field already exists on prototype"));
         }
 
         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        object.private_elements.push(PrivateSlot { key, value });
+        elements.push(PrivateSlot { key, value });
 
         // 6. Return unused.
         Ok(())
@@ -1262,14 +1265,17 @@ impl JsObject {
                 // 4. Let entry be PrivateElementFind(O, method.[[Key]]).
                 // 5. If entry is not empty, throw a TypeError exception.
                 let mut object = self.borrow_mut();
-                if object.private_elements.iter().any(|slot| slot.key == brand) {
+                let elements = object
+                    .private_elements
+                    .get_or_insert_with(|| Box::new(Vec::new()));
+                if elements.iter().any(|slot| slot.key == brand) {
                     return Err(
                         js_error!(TypeError: "private method already exists on class instance"),
                     );
                 }
 
                 // 6. Append method to O.[[PrivateElements]].
-                object.private_elements.push(PrivateSlot {
+                elements.push(PrivateSlot {
                     key: brand,
                     value: JsValue::undefined(),
                 });
@@ -1284,8 +1290,11 @@ impl JsObject {
     /// class, which the class gets while it is being defined.
     pub(crate) fn add_private_brand_once(&self, brand: usize) {
         let mut object = self.borrow_mut();
-        if !object.private_elements.iter().any(|slot| slot.key == brand) {
-            object.private_elements.push(PrivateSlot {
+        let elements = object
+            .private_elements
+            .get_or_insert_with(|| Box::new(Vec::new()));
+        if !elements.iter().any(|slot| slot.key == brand) {
+            elements.push(PrivateSlot {
                 key: brand,
                 value: JsValue::undefined(),
             });
@@ -1314,8 +1323,8 @@ impl JsObject {
                 let object = self.borrow();
                 return object
                     .private_elements
-                    .iter()
-                    .find(|slot| slot.key == name.key)
+                    .as_deref()
+                    .and_then(|elements| elements.iter().find(|slot| slot.key == name.key))
                     .map(|slot| slot.value.clone())
                     .ok_or_else(Self::missing_private_element);
             }
@@ -1365,8 +1374,8 @@ impl JsObject {
                 let mut object = self.borrow_mut();
                 let slot = object
                     .private_elements
-                    .iter_mut()
-                    .find(|slot| slot.key == name.key)
+                    .as_deref_mut()
+                    .and_then(|elements| elements.iter_mut().find(|slot| slot.key == name.key))
                     .ok_or_else(Self::missing_private_element)?;
                 slot.value = value;
                 return Ok(());
@@ -1473,6 +1482,7 @@ impl JsObject {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-initializeinstanceelements
+    #[inline]
     pub(crate) fn initialize_instance_elements(
         &self,
         constructor: &Self,
@@ -1485,11 +1495,24 @@ impl JsObject {
             let function = constructor
                 .downcast_ref::<OrdinaryFunction>()
                 .js_expect("class constructor must be function object")?;
-            function
-                .private_brand()
-                .map(|brand| (brand, function.private_method_count()))
+            let private_brand = function.private_brand();
+            if private_brand.is_none() && function.get_fields().is_empty() {
+                return Ok(());
+            }
+            private_brand.map(|brand| (brand, function.private_method_count()))
         };
 
+        self.initialize_instance_elements_slow(constructor, brand, context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn initialize_instance_elements_slow(
+        &self,
+        constructor: &Self,
+        brand: Option<(usize, u32)>,
+        context: &mut Context,
+    ) -> JsResult<()> {
         // 1. Let methods be the value of constructor.[[PrivateMethods]].
         // 2. For each PrivateElement method of methods, do
         //    a. Perform ? PrivateMethodOrAccessorAdd(O, method).

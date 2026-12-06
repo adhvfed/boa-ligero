@@ -117,6 +117,22 @@ impl<T> GcRefCell<T> {
         }
     }
 
+    /// Initializes the borrow flag of an uninitialized `GcRefCell<T>` at `dst` and returns a
+    /// raw pointer to its uninitialized inner `T` slot.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to properly aligned, writable memory for a `GcRefCell<T>`.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn init_borrow_and_value_ptr(dst: *mut Self) -> *mut T {
+        // SAFETY: Caller guarantees `dst` is valid for writes of `GcRefCell<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*dst).borrow).write(Cell::new(BORROWFLAG_INIT));
+            std::ptr::addr_of_mut!((*dst).cell).cast::<T>()
+        }
+    }
+
     /// Consumes the `GcCell`, returning the wrapped value.
     #[inline]
     pub fn into_inner(self) -> T {
@@ -145,6 +161,12 @@ impl<T: ?Sized> GcRefCell<T> {
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.cell.get_mut()
+    }
+
+    /// Returns a raw pointer to the underlying data in this cell.
+    #[inline]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.cell.get()
     }
 
     /// Immutably borrows the wrapped value.

@@ -511,29 +511,58 @@ pub(crate) enum CallValue {
 }
 
 impl CallValue {
-    /// Resolves the [`CallValue`], and return if the value is complete.
-    #[cfg_attr(feature = "native-backtrace", track_caller)]
-    pub(crate) fn resolve(mut self, context: &mut Context) -> JsResult<bool> {
+    #[cold]
+    #[inline(never)]
+    fn resolve_pending(
+        mut func: fn(
+            &JsObject,
+            argument_count: usize,
+            context: &mut InternalMethodCallContext<'_>,
+        ) -> JsResult<CallValue>,
+        mut object: JsObject,
+        mut argument_count: usize,
+        mut native_source_info: NativeSourceInfo,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         loop {
-            match self {
+            match func(
+                &object,
+                argument_count,
+                &mut InternalMethodCallContext::with_native_source_info(
+                    context,
+                    native_source_info,
+                ),
+            )? {
                 CallValue::Ready => return Ok(false),
                 CallValue::Complete => return Ok(true),
                 CallValue::Pending {
-                    func,
-                    object,
-                    argument_count,
-                    native_source_info,
+                    func: next_func,
+                    object: next_object,
+                    argument_count: next_argument_count,
+                    native_source_info: next_native_source_info,
                 } => {
-                    self = func(
-                        &object,
-                        argument_count,
-                        &mut InternalMethodCallContext::with_native_source_info(
-                            context,
-                            native_source_info,
-                        ),
-                    )?;
+                    func = next_func;
+                    object = next_object;
+                    argument_count = next_argument_count;
+                    native_source_info = next_native_source_info;
                 }
             }
+        }
+    }
+
+    /// Resolves the [`CallValue`], and return if the value is complete.
+    #[cfg_attr(feature = "native-backtrace", track_caller)]
+    #[inline]
+    pub(crate) fn resolve(self, context: &mut Context) -> JsResult<bool> {
+        match self {
+            CallValue::Ready => Ok(false),
+            CallValue::Complete => Ok(true),
+            CallValue::Pending {
+                func,
+                object,
+                argument_count,
+                native_source_info,
+            } => Self::resolve_pending(func, object, argument_count, native_source_info, context),
         }
     }
 }
@@ -761,6 +790,55 @@ pub(crate) fn ordinary_get(
     loop {
         let current = holder.as_ref().unwrap_or(obj);
 
+        // Fast path for ordinary own-property lookup: reads simple indexed or named data values
+        // directly without materializing a `PropertyDescriptor` and cloning the value twice.
+        if fn_addr_eq(
+            current.vtable().__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) {
+            let fast = {
+                let borrowed = current.borrow();
+                match key {
+                    PropertyKey::Index(index) => borrowed
+                        .properties
+                        .indexed_properties
+                        .get_simple_value(index.get()),
+                    _ => match borrowed.properties.shape.lookup(key) {
+                        Some(slot) if !slot.attributes.is_accessor_descriptor() => {
+                            let out_slot = context.slot();
+                            out_slot.index = slot.index;
+                            out_slot.attributes = (out_slot.attributes
+                                & SlotAttributes::INLINE_CACHE_BITS)
+                                | slot.attributes
+                                | SlotAttributes::FOUND;
+                            Some(Some(
+                                borrowed.properties.storage[slot.index as usize].clone(),
+                            ))
+                        }
+                        None => Some(None),
+                        Some(_) => None,
+                    },
+                }
+            };
+            match fast {
+                Some(Some(value)) => return Ok(value),
+                Some(None) => {
+                    let Some(parent) = current.__get_prototype_of__(context)? else {
+                        return Ok(JsValue::undefined());
+                    };
+                    context.slot().set_not_cacheable_if_already_prototype();
+                    context.slot().attributes |= SlotAttributes::PROTOTYPE;
+
+                    if !fn_addr_eq(parent.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__) {
+                        return parent.__get__(key, receiver, context);
+                    }
+                    holder = Some(parent);
+                    continue;
+                }
+                None => {}
+            }
+        }
+
         // 1. Assert: IsPropertyKey(P) is true.
         // 2. Let desc be ? O.[[GetOwnProperty]](P).
         match current.__get_own_property__(key, context)? {
@@ -821,6 +899,56 @@ pub(crate) fn ordinary_try_get(
     let mut holder: Option<JsObject> = None;
     loop {
         let current = holder.as_ref().unwrap_or(obj);
+
+        if fn_addr_eq(
+            current.vtable().__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) {
+            let fast = {
+                let borrowed = current.borrow();
+                match key {
+                    PropertyKey::Index(index) => borrowed
+                        .properties
+                        .indexed_properties
+                        .get_simple_value(index.get()),
+                    _ => match borrowed.properties.shape.lookup(key) {
+                        Some(slot) if !slot.attributes.is_accessor_descriptor() => {
+                            let out_slot = context.slot();
+                            out_slot.index = slot.index;
+                            out_slot.attributes = (out_slot.attributes
+                                & SlotAttributes::INLINE_CACHE_BITS)
+                                | slot.attributes
+                                | SlotAttributes::FOUND;
+                            Some(Some(
+                                borrowed.properties.storage[slot.index as usize].clone(),
+                            ))
+                        }
+                        None => Some(None),
+                        Some(_) => None,
+                    },
+                }
+            };
+            match fast {
+                Some(Some(value)) => return Ok(Some(value)),
+                Some(None) => {
+                    let Some(parent) = current.__get_prototype_of__(context)? else {
+                        return Ok(None);
+                    };
+                    context.slot().set_not_cacheable_if_already_prototype();
+                    context.slot().attributes |= SlotAttributes::PROTOTYPE;
+
+                    if !fn_addr_eq(
+                        parent.vtable().__try_get__,
+                        ORDINARY_INTERNAL_METHODS.__try_get__,
+                    ) {
+                        return parent.__try_get__(key, receiver, context);
+                    }
+                    holder = Some(parent);
+                    continue;
+                }
+                None => {}
+            }
+        }
 
         // 1. Assert: IsPropertyKey(P) is true.
         // 2. Let desc be ? O.[[GetOwnProperty]](P).

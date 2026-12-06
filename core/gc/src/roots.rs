@@ -21,8 +21,16 @@ mod fast_roots {
     };
 
     // 0 = unclaimed, 1 = transitioning, even non-zero = owning thread's `apple_thread_token()`.
-    static OWNER: AtomicUsize = AtomicUsize::new(0);
-    static PTR: AtomicPtr<Cell<*const RootArea>> = AtomicPtr::new(std::ptr::null_mut());
+    #[repr(C)]
+    struct FastSlot {
+        owner: AtomicUsize,
+        ptr: AtomicPtr<Cell<*const RootArea>>,
+    }
+
+    static SLOT: FastSlot = FastSlot {
+        owner: AtomicUsize::new(0),
+        ptr: AtomicPtr::new(std::ptr::null_mut()),
+    };
 
     struct Guard {
         token: usize,
@@ -30,9 +38,9 @@ mod fast_roots {
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            if OWNER.load(Ordering::Relaxed) == self.token {
-                PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
-                OWNER.store(0, Ordering::Release);
+            if SLOT.owner.load(Ordering::Relaxed) == self.token {
+                SLOT.ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+                SLOT.owner.store(0, Ordering::Release);
             }
         }
     }
@@ -41,50 +49,38 @@ mod fast_roots {
         static UNREGISTER: OnceCell<Guard> = const { OnceCell::new() };
     }
 
-    #[inline]
-    pub(super) fn with_active_roots<R>(f: impl FnOnce(&Cell<*const RootArea>) -> R) -> R {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn active_roots_ptr() -> *const Cell<*const RootArea> {
         let token = crate::apple_thread_token();
-        if OWNER.load(Ordering::Relaxed) == token {
-            let ptr = PTR.load(Ordering::Relaxed);
-            // SAFETY: `OWNER == token` guarantees this is the owning thread and its `UNREGISTER`
-            // guard has not been dropped yet, so `ACTIVE_ROOTS` is alive at `ptr`.
-            return f(unsafe { &*ptr });
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            return SLOT.ptr.load(Ordering::Relaxed);
         }
-        with_active_roots_slow(token, f)
+        active_roots_ptr_slow(token)
     }
 
     #[cold]
     #[inline(never)]
-    fn with_active_roots_slow<R>(token: usize, f: impl FnOnce(&Cell<*const RootArea>) -> R) -> R {
+    fn active_roots_ptr_slow(token: usize) -> *const Cell<*const RootArea> {
         super::ACTIVE_ROOTS.with(|active| {
-            if OWNER.load(Ordering::Relaxed) == 0 {
+            let ptr = std::ptr::from_ref(active);
+            if SLOT.owner.load(Ordering::Relaxed) == 0 {
                 // Only claim if `UNREGISTER` is still accessible (not torn down during thread exit).
                 let _ = UNREGISTER.try_with(|cell| {
                     if cell.get().is_none()
-                        && OWNER
+                        && SLOT
+                            .owner
                             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                             .is_ok()
                     {
-                        PTR.store(std::ptr::from_ref(active).cast_mut(), Ordering::Relaxed);
+                        SLOT.ptr.store(ptr.cast_mut(), Ordering::Relaxed);
                         cell.get_or_init(|| Guard { token });
-                        OWNER.store(token, Ordering::Release);
+                        SLOT.owner.store(token, Ordering::Release);
                     }
                 });
             }
-            f(active)
+            ptr
         })
-    }
-}
-
-#[inline]
-fn with_active_roots<R>(f: impl FnOnce(&Cell<*const RootArea>) -> R) -> R {
-    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
-    {
-        fast_roots::with_active_roots(f)
-    }
-    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
-    {
-        ACTIVE_ROOTS.with(f)
     }
 }
 
@@ -106,14 +102,19 @@ impl Drop for Scope<'_> {
 /// finalized by the collector and its edges never contribute to heap
 /// reference counts. The area's `Trace` implementation must be able to
 /// trace all initialized slots whenever the operation can collect.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub fn with_roots<T: Trace, R>(roots: &T, operation: impl FnOnce() -> R) -> R {
     unsafe fn trace<T: Trace>(roots: *const (), tracer: &mut Tracer) {
         // SAFETY: the scope keeps the borrowed root area live.
         unsafe { T::trace(&*roots.cast::<T>(), tracer) };
     }
 
-    with_active_roots(|active| {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        // SAFETY: `active_roots_ptr()` points to this thread's `const`-initialized
+        // `ACTIVE_ROOTS` `Cell`, which remains valid for the entire duration of `with_roots`.
+        let active = unsafe { &*fast_roots::active_roots_ptr() };
         let previous = active.get();
         let area = RootArea {
             previous,
@@ -123,11 +124,31 @@ pub fn with_roots<T: Trace, R>(roots: &T, operation: impl FnOnce() -> R) -> R {
         let _scope = Scope { active, previous };
         active.set(&raw const area);
         operation()
-    })
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    {
+        ACTIVE_ROOTS.with(|active| {
+            let previous = active.get();
+            let area = RootArea {
+                previous,
+                roots: ptr::from_ref(roots).cast(),
+                trace: trace::<T>,
+            };
+            let _scope = Scope { active, previous };
+            active.set(&raw const area);
+            operation()
+        })
+    }
 }
 
 pub(crate) fn enqueue(tracer: &mut Tracer) {
-    let mut area = with_active_roots(Cell::get);
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    let mut area = {
+        // SAFETY: `active_roots_ptr()` points to this thread's `ACTIVE_ROOTS` `Cell`.
+        unsafe { &*fast_roots::active_roots_ptr() }.get()
+    };
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    let mut area = ACTIVE_ROOTS.with(Cell::get);
     // SAFETY: registered areas are borrowed by with_roots on this thread.
     while let Some(current) = unsafe { area.as_ref() } {
         unsafe { (current.trace)(current.roots, tracer) };

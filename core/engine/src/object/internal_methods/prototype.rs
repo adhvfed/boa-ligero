@@ -161,6 +161,7 @@ impl ConstructorPrototypeCache {
         self.instances.borrow_mut()[Self::instance_index(address)] = Some(entry);
     }
 
+    #[inline]
     pub(crate) fn instance_of(&self, value: &JsValue, target: &JsValue) -> Option<bool> {
         let constructor = target.as_object_borrowed()?;
         if !OrdinaryFunction::has_ordinary_call(&constructor) {
@@ -241,6 +242,17 @@ fn cached_slots<T: Copy>(
         return Some(entry.slots);
     }
 
+    cached_slots_miss(cache, shape, version, lookup)
+}
+
+#[cold]
+#[inline(never)]
+fn cached_slots_miss<T: Copy>(
+    cache: &ShapeCache<T>,
+    shape: &Shape,
+    version: u64,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Option<T> {
     let slots = lookup()?;
     let has_room = {
         let mut entries = cache.borrow_mut();
@@ -277,21 +289,74 @@ fn has_ordinary_prototype(object: &JsObject) -> bool {
     )
 }
 
+#[inline]
 pub(crate) fn ordinary_chain_contains(object: &JsObject, expected: &JsObject) -> Option<bool> {
+    #[allow(variant_size_differences)]
+    enum Step {
+        Found(Option<bool>),
+        Continue(JsObject),
+    }
+
+    if !has_ordinary_prototype(object) {
+        return None;
+    }
+    let step = {
+        let obj_ref = object.try_borrow().ok()?;
+        obj_ref.shape().with_prototype(|p1| {
+            let Some(p1) = p1 else {
+                return Step::Found(Some(false));
+            };
+            if JsObject::equals(p1, expected) {
+                return Step::Found(Some(true));
+            }
+            if !has_ordinary_prototype(p1) {
+                return Step::Found(None);
+            }
+            let Ok(p1_ref) = p1.try_borrow() else {
+                return Step::Found(None);
+            };
+            p1_ref.shape().with_prototype(|p2| {
+                let Some(p2) = p2 else {
+                    return Step::Found(Some(false));
+                };
+                if JsObject::equals(p2, expected) {
+                    return Step::Found(Some(true));
+                }
+                if !has_ordinary_prototype(p2) {
+                    return Step::Found(None);
+                }
+                let Ok(p2_ref) = p2.try_borrow() else {
+                    return Step::Found(None);
+                };
+                p2_ref.shape().with_prototype(|p3| match p3 {
+                    None => Step::Found(Some(false)),
+                    Some(p3) if JsObject::equals(p3, expected) => Step::Found(Some(true)),
+                    Some(p3) => Step::Continue(p3.clone()),
+                })
+            })
+        })
+    };
+    match step {
+        Step::Found(result) => result,
+        Step::Continue(next) => ordinary_chain_contains_tail(next, expected),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ordinary_chain_contains_tail(mut current: JsObject, expected: &JsObject) -> Option<bool> {
     enum Step {
         Match,
         Next(JsObject),
         End,
     }
 
-    let mut next = None;
     loop {
-        let cursor = next.as_ref().unwrap_or(object);
-        if !has_ordinary_prototype(cursor) {
+        if !has_ordinary_prototype(&current) {
             return None;
         }
         let parent = {
-            let cursor = cursor.try_borrow().ok()?;
+            let cursor = current.try_borrow().ok()?;
             cursor.shape().with_prototype(|parent| match parent {
                 Some(parent) if JsObject::equals(parent, expected) => Step::Match,
                 Some(parent) => Step::Next(parent.clone()),
@@ -299,7 +364,7 @@ pub(crate) fn ordinary_chain_contains(object: &JsObject, expected: &JsObject) ->
             })
         };
         match parent {
-            Step::Next(parent) => next = Some(parent),
+            Step::Next(parent) => current = parent,
             Step::Match => return Some(true),
             Step::End => return Some(false),
         }

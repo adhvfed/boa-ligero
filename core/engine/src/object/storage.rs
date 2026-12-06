@@ -78,35 +78,97 @@ impl ObjectStorage {
         Self::is_inline_capacity(self.capacity)
     }
 
-    /// Leases the trailing slots of the containing box for fresh storage and populates them
-    /// from `values`.
+    /// Creates an empty inline storage leasing `inline` with capacity `capacity`.
     ///
     /// # Safety
     ///
     /// `inline` must lease at least `capacity * size_of::<JsValue>()` 8-byte-aligned bytes,
     /// with `1 <= capacity <= Self::MAX_INLINE_VALUES`.
     #[inline]
-    pub(super) unsafe fn bind_inline_values(
-        &mut self,
-        inline: RawTrailingStorage,
+    pub(super) unsafe fn from_inline_empty(inline: RawTrailingStorage, capacity: usize) -> Self {
+        debug_assert!((1..=Self::MAX_INLINE_VALUES).contains(&capacity));
+        Self {
+            data: inline.into_raw().cast(),
+            length: 0,
+            capacity: Self::inline_capacity(capacity),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn push_overflow(storage: *mut Self, value: JsValue) {
+        // SAFETY: Caller has exclusive access to `storage` outside `values.next()`.
+        unsafe { (*storage).push(value) };
+    }
+
+    /// Populates a freshly-bound empty inline [`ObjectStorage`] via raw pointer so callers do not
+    /// need a `GcRefCell` mutable borrow or a live `&mut` across `values.next()`.
+    ///
+    /// # Safety
+    ///
+    /// - `storage` must point to a freshly initialized empty inline [`ObjectStorage`] with
+    ///   `capacity` slots that no other code mutates concurrently.
+    #[inline]
+    pub(super) unsafe fn populate_inline_raw(
+        storage: *mut Self,
         capacity: usize,
         mut values: impl Iterator<Item = JsValue>,
     ) {
-        // Fresh storage has no block and no values, so nothing is lost or left behind.
-        debug_assert_eq!(self.capacity, 0, "inline slots require fresh storage");
-        debug_assert!((1..=Self::MAX_INLINE_VALUES).contains(&capacity));
-        self.data = inline.into_raw().cast();
-        self.capacity = Self::inline_capacity(capacity);
-        // Write up to `capacity` values directly without per-element capacity/grow checks.
-        // Updating `self.length` on each write keeps unwind drop sound if the iterator panics.
-        for value in values.by_ref().take(capacity) {
-            // SAFETY: `self.length < capacity`, and `self.data` owns `capacity` uninitialized slots.
-            unsafe { self.data.as_ptr().add(self.length).write(value) };
-            self.length += 1;
+        // SAFETY: `storage` points to an initialized `ObjectStorage` with inline `data` of
+        // `capacity` uninitialized slots and `length == 0`.
+        let dst = unsafe { (*storage).data.as_ptr() };
+        let mut len = 0usize;
+        while len < capacity {
+            let Some(value) = values.next() else {
+                return;
+            };
+            // SAFETY: `len < capacity`, and `dst` owns `capacity` uninitialized slots.
+            // Updating `(*storage).length` on each write keeps GC tracing and unwind drop sound
+            // if `values.next()` collects or panics.
+            unsafe {
+                dst.add(len).write(value);
+                len += 1;
+                (*storage).length = len;
+            }
         }
         // Handle iterators that yield more values than their initial hint.
-        for value in values {
-            self.push(value);
+        if let Some(value) = values.next() {
+            // SAFETY: Forwarded to caller's contract.
+            unsafe {
+                Self::push_overflow(storage, value);
+                for value in values {
+                    Self::push_overflow(storage, value);
+                }
+            }
+        }
+    }
+
+    /// Populates a freshly-bound empty inline [`ObjectStorage`] from an exact-size iterator of
+    /// length `capacity` without an overflow branch.
+    ///
+    /// # Safety
+    ///
+    /// - `storage` must point to a freshly initialized empty inline [`ObjectStorage`] with
+    ///   `capacity` slots that no other code mutates concurrently.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn populate_inline_exact_raw(
+        storage: *mut Self,
+        capacity: usize,
+        mut values: impl ExactSizeIterator<Item = JsValue>,
+    ) {
+        // SAFETY: `storage` points to an initialized `ObjectStorage` with inline `data` of
+        // `capacity` uninitialized slots and `length == 0`.
+        let dst = unsafe { (*storage).data.as_ptr() };
+        for len in 0..capacity {
+            let Some(value) = values.next() else {
+                break;
+            };
+            // SAFETY: `len < capacity`, and `dst` owns `capacity` uninitialized slots.
+            unsafe {
+                dst.add(len).write(value);
+                (*storage).length = len + 1;
+            }
         }
     }
 
@@ -114,24 +176,30 @@ impl ObjectStorage {
     /// capacity and otherwise allocating a fresh exact-sized block.
     #[inline]
     pub(crate) fn init_empty_from_slice_cloned(&mut self, values: &[&JsValue]) {
+        #[cold]
+        #[inline(never)]
+        fn realloc_empty(storage: &mut ObjectStorage, len: usize) {
+            let (data, capacity) = ObjectStorage::allocate(len);
+            // SAFETY: `storage.length == 0`, so no values need dropping before replacing the block.
+            unsafe { ObjectStorage::deallocate(storage.data, storage.capacity) };
+            storage.data = data;
+            storage.capacity = capacity;
+        }
+
         debug_assert_eq!(self.length, 0);
         let len = values.len();
         if len == 0 {
             return;
         }
         if self.capacity() < len {
-            let (data, capacity) = Self::allocate(len);
-            // SAFETY: `self.length == 0`, so no values need dropping before replacing the block.
-            unsafe { Self::deallocate(self.data, self.capacity) };
-            self.data = data;
-            self.capacity = capacity;
+            realloc_empty(self, len);
         }
         let dst = self.data.as_ptr();
-        for &value in values {
-            // SAFETY: `self.length < len <= self.capacity()`.
-            unsafe { dst.add(self.length).write(value.clone()) };
-            self.length += 1;
+        for (i, &value) in values.iter().enumerate() {
+            // SAFETY: `i < len <= self.capacity()`, and `JsValue::clone` cannot panic.
+            unsafe { dst.add(i).write(value.clone()) };
         }
+        self.length = len;
     }
 
     /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
@@ -159,6 +227,27 @@ impl ObjectStorage {
         drop(unsafe { Vec::from_raw_parts(data.as_ptr(), 0, capacity) });
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn deallocate_non_inline(data: NonNull<JsValue>, capacity: usize) {
+        if capacity <= Self::ARENA_VALUES {
+            // SAFETY: A block of this capacity is a raw slot (see the type's documentation), and
+            // the caller gives it back once.
+            unsafe { boa_gc::raw::deallocate(data.cast(), capacity * size_of::<JsValue>()) };
+        } else {
+            // SAFETY: A larger block is the allocation of a `Vec<JsValue>` with this capacity.
+            unsafe { Self::deallocate_vec(data, capacity) };
+        }
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_non_object_slot(slot: *mut JsValue) {
+        // SAFETY: Non-object heap pointer is dropped once before deallocating.
+        unsafe { ptr::drop_in_place(slot) };
+    }
+
     /// Frees a block without dropping its values.
     ///
     /// # Safety
@@ -171,13 +260,9 @@ impl ObjectStorage {
         } else if Self::is_inline_capacity(capacity) {
             // SAFETY: Only inline constructors set `INLINE_TAG`, with the pointer of a lease.
             unsafe { Self::release_inline(data) };
-        } else if capacity <= Self::ARENA_VALUES {
-            // SAFETY: A block of this capacity is a raw slot (see the type's documentation), and
-            // the caller gives it back once.
-            unsafe { boa_gc::raw::deallocate(data.cast(), capacity * size_of::<JsValue>()) };
         } else {
-            // SAFETY: A larger block is the allocation of a `Vec<JsValue>` with this capacity.
-            unsafe { Self::deallocate_vec(data, capacity) };
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { Self::deallocate_non_inline(data, capacity) };
         }
     }
 
@@ -185,7 +270,7 @@ impl ObjectStorage {
     ///
     /// # Safety
     ///
-    /// `data` must be the pointer that `bind_inline_values` stored, and nothing may use it
+    /// `data` must be the pointer that `from_inline_empty` stored, and nothing may use it
     /// afterwards.
     #[inline]
     unsafe fn release_inline(data: NonNull<JsValue>) {
@@ -213,7 +298,7 @@ impl ObjectStorage {
                 let value = unsafe { &*slot };
                 if value.has_pointer() && !value.is_object() {
                     // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                    unsafe { ptr::drop_in_place(slot) };
+                    unsafe { Self::drop_non_object_slot(slot) };
                 }
             }
         }
@@ -222,36 +307,95 @@ impl ObjectStorage {
         unsafe { Self::deallocate(self.data, self.capacity) };
     }
 
-    /// Finalizes GC object references, drops non-object heap values, and releases the backing
-    /// block in a single pass during fused non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`).
+    /// Attempts a leaf-friendly release of empty or non-deferred inline storage.
+    ///
+    /// Returns `Ok(())` when done, `Err(0)` when storage is non-inline (`deallocate_non_inline`
+    /// needed), or `Err(state)` when an inline slot had the deferred bit set.
     ///
     /// # Safety
     ///
-    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
-    /// must not be used or dropped afterwards.
+    /// Must be called at most once after all stored values have been finalized/dropped.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn try_deallocate_fast(&self) -> Result<(), usize> {
+        let cap = self.capacity;
+        if cap == 0 {
+            return Ok(());
+        }
+        if !Self::is_inline_capacity(cap) {
+            return Err(0);
+        }
+        // SAFETY: Only inline constructors set `INLINE_TAG`, with the pointer of a lease.
+        let deferred = unsafe { RawTrailingStorage::try_release_raw_fast(self.data.cast()) };
+        if deferred == 0 { Ok(()) } else { Err(deferred) }
+    }
+
+    /// Completes a slow storage deallocation after [`Self::try_deallocate_fast`] returned `Err`.
+    ///
+    /// # Safety
+    ///
+    /// `deferred_state` must be the error value returned by [`Self::try_deallocate_fast`].
     #[cfg(not(feature = "trace"))]
     #[inline]
-    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self) {
+    pub(super) unsafe fn finish_deallocate_slow(&self, deferred_state: usize) {
+        if deferred_state == 0 {
+            // SAFETY: Non-inline block with nonzero capacity.
+            unsafe { Self::deallocate_non_inline(self.data, self.capacity) };
+        } else {
+            // SAFETY: Inline lease whose box head already dropped.
+            unsafe {
+                RawTrailingStorage::finish_deferred_release(self.data.cast(), deferred_state)
+            };
+        }
+    }
+
+    /// Finishes finalizing and dropping storage slots starting at `start_idx` during GC sweep
+    /// (`!boa_gc::finalizer_safe()`), where `start_idx` is already known to hold a non-object
+    /// pointer value.
+    ///
+    /// # Safety
+    ///
+    /// - `start_idx < self.length`, and slot `start_idx` must hold a non-object pointer `JsValue`.
+    /// - Slots `0..start_idx` must already be finalized/dropped; the caller must deallocate the
+    ///   backing block afterwards and must not drop `self` again.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn finalize_and_drop_values_from(&mut self, start_idx: usize) {
         let len = self.length;
-        if len > 0 {
-            let data = self.data.as_ptr();
-            for i in 0..len {
-                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let slot = unsafe { data.add(i) };
-                // SAFETY: Reading the value's tag bits only.
-                let value = unsafe { &*slot };
-                if value.has_pointer() {
-                    if value.is_object() {
-                        Trace::run_finalizer(value);
-                    } else {
-                        // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                        unsafe { ptr::drop_in_place(slot) };
-                    }
+        let data = self.data.as_ptr();
+        // SAFETY: Caller guarantees `start_idx < len` and slot holds a non-object heap pointer.
+        unsafe { ptr::drop_in_place(data.add(start_idx)) };
+        for i in (start_idx + 1)..len {
+            // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
+            let slot = unsafe { data.add(i) };
+            // SAFETY: Reading the value's tag bits only.
+            let value = unsafe { &*slot };
+            if value.has_pointer() {
+                if value.is_object() {
+                    Trace::run_finalizer(value);
+                } else {
+                    // SAFETY: Non-object heap pointer is dropped once before deallocating.
+                    unsafe { ptr::drop_in_place(slot) };
                 }
             }
         }
-        // SAFETY: All initialized values have been finalized/dropped; free the block once.
-        unsafe { Self::deallocate(self.data, self.capacity) };
+    }
+
+    /// Marks every object value in storage without per-slot mark-stack capacity checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `tracer.remaining_capacity() >= self.len()`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+        for value in &**self {
+            if let Some(object) = value.as_object_borrowed() {
+                // SAFETY: Caller guarantees sufficient capacity in `tracer`.
+                unsafe { object.trace_unchecked(tracer) };
+            }
+        }
     }
 
     /// Moves the values to a block of at least `capacity` values.

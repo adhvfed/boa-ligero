@@ -1,6 +1,6 @@
 use std::any::TypeId;
 
-use crate::{GcBox, GcErasedPointer, Trace, Tracer, trailing::ExtendedBox};
+use crate::{GcBox, GcErasedPointer, Trace, Tracer};
 
 // Workaround: https://users.rust-lang.org/t/custom-vtables-with-integers/78508
 #[inline]
@@ -105,23 +105,6 @@ trait HasVTable: Trace + Sized + 'static {
         // double-dropping `Self`.
         drop(unsafe { Box::from_raw(this.cast::<std::mem::MaybeUninit<GcBox<Self>>>().as_ptr()) });
     }
-
-    // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-    unsafe fn drop_fn(this: GcErasedPointer) -> DropStorage {
-        // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-        let this = this.cast::<GcBox<Self>>();
-
-        // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
-        drop(unsafe { Box::from_raw(this.as_ptr()) });
-        DropStorage::Boxed
-    }
-
-    /// Drops the value of an arena box. The collector gives the slot back to the arena.
-    unsafe fn drop_in_arena(this: GcErasedPointer) -> DropStorage {
-        // SAFETY: The vtable belongs to the type stored in this arena box.
-        unsafe { this.cast::<GcBox<Self>>().as_ptr().drop_in_place() };
-        DropStorage::Release
-    }
 }
 
 impl<T: Trace + 'static> HasVTable for T {
@@ -131,10 +114,10 @@ impl<T: Trace + 'static> HasVTable for T {
         run_finalizer_fn: T::run_finalizer_fn,
         finalize_and_drop_fn: T::finalize_and_drop_fn,
         drop_value_fn: T::drop_value_fn,
-        drop_fn: T::drop_fn,
-        release_strategy: ReleaseStrategy::Boxed(T::dealloc_boxed_fn),
+        dealloc_boxed_fn: T::dealloc_boxed_fn,
         type_id: TypeId::of::<T>(),
         size: size_of::<GcBox<T>>(),
+        owner_offset: VTable::OWNER_BOXED,
         can_resurrect: true,
         #[cfg(test)]
         in_arena: false,
@@ -146,8 +129,7 @@ impl<T: Trace + 'static> HasVTable for T {
     };
 
     const ARENA_VTABLE: &'static VTable = &VTable {
-        drop_fn: T::drop_in_arena,
-        release_strategy: ReleaseStrategy::Arena,
+        owner_offset: VTable::OWNER_ARENA,
         #[cfg(test)]
         in_arena: true,
         ..*T::VTABLE
@@ -159,10 +141,7 @@ impl<T: Trace + 'static> HasVTable for T {
     };
 
     const EXTENDED_VTABLE: &'static VTable = &VTable {
-        drop_fn: ExtendedBox::<T>::drop_head,
-        release_strategy: ReleaseStrategy::Extended {
-            owner_offset: crate::trailing::owner_offset::<T>(),
-        },
+        owner_offset: crate::trailing::owner_offset::<T>(),
         ..*T::ARENA_VTABLE
     };
 
@@ -179,46 +158,43 @@ pub(crate) type FinalizeAndDropFn = unsafe fn(this: GcErasedPointer);
 pub(crate) type DropValueFn = unsafe fn(this: GcErasedPointer);
 pub(crate) type DeallocBoxedFn = unsafe fn(this: GcErasedPointer);
 
-/// How a box's underlying storage is released after its value has already been dropped.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ReleaseStrategy {
-    /// Plain arena box slot: return directly to the arena release batch.
-    Arena,
-    /// Extended arena box with trailing storage: check the owner word at `owner_offset`.
-    Extended { owner_offset: usize },
-    /// Heap-allocated `Box<GcBox<T>>`: deallocate memory without running `T`'s `Drop`.
-    Boxed(DeallocBoxedFn),
-}
-
 /// What remains of an allocation after its GC value is dropped.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropStorage {
-    Boxed,
-    Release,
-    Leased,
+    Release = 0,
+    Leased = 1,
+    Boxed = 2,
 }
-
-pub(crate) type DropFn = unsafe fn(this: GcErasedPointer) -> DropStorage;
 
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct VTable {
-    trace_fn: TraceFn,
     trace_non_roots_fn: TraceNonRootsFn,
-    run_finalizer_fn: RunFinalizerFn,
+    trace_fn: TraceFn,
     finalize_and_drop_fn: FinalizeAndDropFn,
-    drop_value_fn: DropValueFn,
-    drop_fn: DropFn,
-    release_strategy: ReleaseStrategy,
-    type_id: TypeId,
     size: usize,
+    /// Encodes the backing storage release strategy in a single word:
+    /// - `0` (`OWNER_ARENA`): plain arena slot.
+    /// - `1` (`OWNER_BOXED`): heap-boxed `Box<GcBox<T>>` (freed via `dealloc_boxed_fn`).
+    /// - even `>= 2`: extended arena slot whose trailing lease owner word sits at this byte offset.
+    owner_offset: usize,
     /// Whether running `run_finalizer_fn` on this type may invoke custom finalizer code capable
     /// of resurrecting an unreachable allocation.
     can_resurrect: bool,
     /// Whether the box sits in an arena slot, which the collector gives back after the drop.
     #[cfg(test)]
     in_arena: bool,
+    dealloc_boxed_fn: DeallocBoxedFn,
+    run_finalizer_fn: RunFinalizerFn,
+    drop_value_fn: DropValueFn,
+    type_id: TypeId,
 }
 
 impl VTable {
+    pub(crate) const OWNER_ARENA: usize = 0;
+    pub(crate) const OWNER_BOXED: usize = 1;
+
     pub(crate) fn trace_fn(&self) -> TraceFn {
         self.trace_fn
     }
@@ -241,21 +217,23 @@ impl VTable {
         self.drop_value_fn
     }
 
-    pub(crate) fn drop_fn(&self) -> DropFn {
-        self.drop_fn
-    }
-
     #[inline]
-    pub(crate) const fn release_strategy(&self) -> ReleaseStrategy {
-        self.release_strategy
+    pub(crate) fn dealloc_boxed_fn(&self) -> DeallocBoxedFn {
+        self.dealloc_boxed_fn
     }
 
     pub(crate) const fn type_id(&self) -> TypeId {
         self.type_id
     }
 
+    #[inline]
     pub(crate) fn size(&self) -> usize {
         self.size
+    }
+
+    #[inline]
+    pub(crate) fn owner_offset(&self) -> usize {
+        self.owner_offset
     }
 
     #[inline]

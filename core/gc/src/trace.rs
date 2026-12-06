@@ -22,21 +22,84 @@ use crate::GcErasedPointer;
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
     stack: Vec<GcErasedPointer>,
+    marked_count: usize,
 }
 
 impl Tracer {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self { stack: Vec::new() }
+        Self {
+            stack: Vec::new(),
+            marked_count: 0,
+        }
     }
 
     pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>) -> Self {
         stack.clear();
-        Self { stack }
+        Self {
+            stack,
+            marked_count: 0,
+        }
     }
 
     pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
         self.stack
+    }
+
+    #[inline]
+    pub(crate) fn reset_marked_count(&mut self) {
+        self.marked_count = 0;
+    }
+
+    #[inline]
+    pub(crate) fn marked_count(&self) -> usize {
+        self.marked_count
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, node: GcErasedPointer) {
+        self.stack.push(node);
+    }
+
+    /// Returns how many additional nodes can be enqueued without reallocating the mark stack.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn remaining_capacity(&self) -> usize {
+        self.stack.capacity() - self.stack.len()
+    }
+
+    /// Ensures the mark stack can hold at least `additional` more nodes without reallocating.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn reserve(&mut self, additional: usize) {
+        self.stack.reserve(additional);
+    }
+
+    /// Marks `gc`'s box if unmarked and pushes it onto the mark stack without a capacity check.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `self.remaining_capacity() >= 1` before calling this method.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn enqueue_gc_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
+        let node = gc.as_erased_pointer();
+        // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
+        let node_ref = unsafe { node.as_ref() };
+        if !node_ref.is_marked() {
+            node_ref.header.mark_and_reset_non_root_count();
+            let len = self.stack.len();
+            debug_assert!(len < self.stack.capacity());
+            // SAFETY: Caller guarantees `len < capacity`.
+            unsafe {
+                self.stack.as_mut_ptr().add(len).write(node);
+                self.stack.set_len(len + 1);
+            }
+        }
     }
 
     #[inline]
@@ -45,8 +108,41 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if !node_ref.is_marked() {
             node_ref.header.mark_and_reset_non_root_count();
-            self.stack.push(node);
+            let len = self.stack.len();
+            if len < self.stack.capacity() {
+                // SAFETY: `len < capacity`, so the slot is within the allocated buffer.
+                unsafe {
+                    self.stack.as_mut_ptr().add(len).write(node);
+                    self.stack.set_len(len + 1);
+                }
+            } else {
+                self.push_slow(node);
+            }
         }
+    }
+
+    /// Marks `node` directly and traces its descendants without pushing `node` itself onto the
+    /// work stack. Returns `true` if tracing `node` discovered and marked any other node.
+    ///
+    /// # Safety
+    ///
+    /// `node` must point to a valid, unmarked GC box belonging to the current heap.
+    #[inline]
+    pub(crate) unsafe fn trace_single_root(&mut self, node: GcErasedPointer) -> bool {
+        debug_assert_eq!(self.stack.as_slice(), []);
+        // SAFETY: Caller guarantees `node` is a valid, unmarked GC box.
+        let node_ref = unsafe { node.as_ref() };
+        node_ref.header.mark_and_reset_non_root_count();
+        self.marked_count += 1;
+        let trace_fn = node_ref.trace_fn();
+        // SAFETY: `trace_fn` comes from `node`'s own vtable.
+        unsafe { trace_fn(node, self) };
+        if self.stack.is_empty() {
+            return false;
+        }
+        // SAFETY: All pointers enqueued by `trace_fn` are valid live GC boxes.
+        unsafe { self.trace_until_empty() };
+        true
     }
 
     /// Traces through all the queued nodes until the stack is empty.
@@ -56,6 +152,7 @@ impl Tracer {
     /// All the pointers inside of the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
         while let Some(node) = self.stack.pop() {
+            self.marked_count += 1;
             // SAFETY: The caller guarantees all queued pointers are valid.
             let trace_fn = unsafe { node.as_ref() }.trace_fn();
 

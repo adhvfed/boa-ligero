@@ -4,7 +4,7 @@ pub(crate) mod template;
 #[cfg(test)]
 mod tests;
 
-use std::{hash::Hash, rc::Rc};
+use std::{cell::OnceCell, hash::Hash, rc::Rc};
 
 use bitflags::bitflags;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
@@ -116,11 +116,26 @@ struct Inner {
     /// [`None`] if it is the root shape.
     previous: Option<SharedShape>,
 
+    /// Cached weak handle to this shape so inline caches and transitions share one ephemeron.
+    weak_self: OnceCell<WeakGc<Inner>>,
+
     /// How many transitions have happened from the root node.
     transition_count: u16,
 
     /// Flags about the shape.
     flags: ShapeFlags,
+}
+
+impl Inner {
+    #[inline]
+    pub(super) fn weak_self(this: &Gc<Self>) -> WeakGc<Self> {
+        if let Some(weak) = this.weak_self.get() {
+            return weak.clone();
+        }
+        let weak = WeakGc::new(this);
+        drop(this.weak_self.set(weak.clone()));
+        weak
+    }
 }
 
 /// Represents a shared object shape.
@@ -150,6 +165,18 @@ impl SharedShape {
         assert!(align_of::<JsPrototype>() == align_of::<usize>());
         boa_gc::GcBox::<Inner>::VALUE_OFFSET + std::mem::offset_of!(Inner, prototype)
     };
+
+    /// Marks this shape's inner GC box without checking mark-stack capacity.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { tracer.enqueue_gc_unchecked(&self.inner) };
+    }
 
     fn property_table(&self) -> &PropertyTable {
         &self.inner.property_table
@@ -218,6 +245,7 @@ impl SharedShape {
             property_table: PropertyTable::with_capacity(4),
             attributes: None,
             previous: None,
+            weak_self: OnceCell::new(),
             flags: ShapeFlags::default(),
             transition_count: 0,
         })
@@ -247,6 +275,7 @@ impl SharedShape {
             attributes: self.inner.attributes.clone(),
             property_count: self.property_count(),
             previous: Some(self.clone()),
+            weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
         };
@@ -281,6 +310,7 @@ impl SharedShape {
             attributes: self.inner.attributes.clone(),
             property_count: self.property_count() + 1,
             previous: Some(self.clone()),
+            weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::insert_property_transition_from(self.flags()),
         };
@@ -334,6 +364,7 @@ impl SharedShape {
                 attributes: Some(attributes.into()),
                 property_count: self.property_count(),
                 previous: Some(self.clone()),
+                weak_self: OnceCell::new(),
                 transition_count: self.transition_count() + 1,
                 flags: ShapeFlags::configure_property_transition_from(self.flags()),
             };
@@ -400,6 +431,7 @@ impl SharedShape {
             attributes: Some(changed.into()),
             property_count: self.property_count(),
             previous: Some(self.clone()),
+            weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::configure_property_transition_from(self.flags()),
         });
@@ -507,13 +539,27 @@ impl SharedShape {
         }
 
         let property_table_inner = self.property_table().inner().borrow();
-        // The table can hold properties that only later shapes have.
-        let (index, slot) = property_table_inner.map.get(key)?;
-        if *index >= property_count {
-            return None;
-        }
-        let index = *index as usize;
-        let mut slot = *slot;
+        let (index, mut slot) = if property_count <= 4 {
+            let mut found = None;
+            for (idx, (entry_key, entry_slot)) in property_table_inner.keys
+                [..property_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if entry_key == key {
+                    found = Some((idx, *entry_slot));
+                    break;
+                }
+            }
+            found?
+        } else {
+            // The table can hold properties that only later shapes have.
+            let (index, slot) = property_table_inner.map.get(key)?;
+            if *index >= property_count {
+                return None;
+            }
+            (*index as usize, *slot)
+        };
         if let Some(attributes) = self.inner.attributes.as_deref()
             && let Some(attributes) = attributes.get(index)
         {
@@ -591,9 +637,10 @@ impl WeakSharedShape {
 }
 
 impl From<&SharedShape> for WeakSharedShape {
+    #[inline]
     fn from(value: &SharedShape) -> Self {
         WeakSharedShape {
-            inner: WeakGc::new(&value.inner),
+            inner: Inner::weak_self(&value.inner),
         }
     }
 }
