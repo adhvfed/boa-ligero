@@ -1,6 +1,10 @@
 //! Cranelift lowering. VM registers and operand slots are SSA variables.
 
-use std::{cell::Cell, mem::offset_of, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    mem::offset_of,
+    rc::Rc,
+};
 
 use boa_gc::{Finalize, Gc, GcRefCell, Trace};
 use cranelift_codegen::ir::{
@@ -14,14 +18,17 @@ use cranelift_module::{Linkage, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    Context, JsObject, JsValue,
+    Context, JsObject, JsString, JsValue,
     builtins::function::OrdinaryFunction,
     object::{
         ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
-        internal_methods::{InternalObjectMethods, ordinary_get_prototype_of},
+        internal_methods::{
+            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_get_prototype_of,
+        },
         shape::{Shape, SharedShape},
     },
     property::PropertyKey,
+    string::StaticJsStrings,
     vm::{
         NativeInheritedCache, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache,
         NativeOwnSnapshot,
@@ -32,25 +39,33 @@ use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
     property::{
         ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, inherited_slot_cached,
-        is_owning, verified_storage,
+        is_owning, unique_own_slot, verified_storage_data,
     },
 };
 use super::{
     super::{
-        self as runtime, Activation, ActiveFrame, Artifact, Entry, Function, NativeTarget,
-        ObjectRoots, RootSlots, SavedFrame, Tier, Value as NativeValue,
+        self as runtime, Activation, ActiveFrame, Artifact, Entry, FastCallCache, Function,
+        NativeTarget, ObjectRoots, RootSlots, SavedFrame, ShapeTarget, Tier, Value as NativeValue,
+        WrittenGlobals,
     },
-    ACCUMULATOR_LOCATION, BindingRef, Call, ClassOrigin, ConstructKind, ConstructSite,
-    DirectConstructMeta, DirectInitConstructMeta, Equality, InstanceOfCache, InstanceOfSlot,
-    Intrinsic, KnownType, MAX_REGISTERS, ObjectLiteralMeta, Operation, OrdinaryConstructSite,
-    RegUnboxedKind, Selected, Step, ValueClasses, ValueTypes, VirtualConstructGuard,
-    VirtualConstructMeta, array_pop, array_push, binding_env_poison_flag, captured_slot,
-    concat_strings, construct_initialized_direct, construct_ordinary_receiver, define_own_property,
-    equal, float_rem, global, instance_of, length, materialize_virtual_object, math_pow,
-    math_random, new_array, new_array_one, new_empty_object, new_i32_array, new_object_literal,
-    push_array, read, read_indexed, string_char_at, string_char_code_at, to_string_primitive,
-    truthy, type_of, write, write_captured, write_global, write_global_declarative, write_indexed,
-    write_slot,
+    ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, ClassOrigin, ConstructKind,
+    ConstructSite, DirectConstructMeta, DirectInitConstructMeta, Equality,
+    FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FrameBindingInit, InstanceOfCache,
+    InstanceOfSlot, Intrinsic, KnownType, MAX_LIVE_OWNERS, MAX_REGISTERS, ObjectLiteralMeta,
+    Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache,
+    UniqueOwnSlot, ValueClasses, ValueTypes, VirtualConstructGuard, VirtualConstructMeta,
+    VirtualStateTable, array_pop, array_push, binding_env_poison_flag, captured_slot,
+    concat_strings, construct_initialized_direct, construct_initialized_direct_2,
+    construct_ordinary_receiver, def_var_binding, define_own_property, equal,
+    fetch_captured_slots_batch, float_rem, frame_binding_env_poison_flag, frame_captured_slot,
+    frame_write_captured, get_function, global, init_frame_binding, init_frame_bindings_batch,
+    instance_of, length, materialize_live_virtual_object, materialize_live_virtual_object_2,
+    materialize_live_virtual_object_state, materialize_virtual_arguments,
+    materialize_virtual_object, materialize_virtual_object_state, math_pow, math_random, new_array,
+    new_array_one, new_empty_object, new_i32_array, new_object_literal, push_array, read,
+    read_indexed, read_unique, string_char_at, string_char_code_at, to_string_primitive, truthy,
+    type_name_index, type_of, write, write_captured, write_global, write_global_declarative,
+    write_indexed, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -58,7 +73,7 @@ use super::{
     construct_initialized_apply_forward,
 };
 
-const MAX_IR: usize = 49_152;
+const MAX_IR: usize = 131_072;
 /// Receiver classes with remembered facts, per frame.
 const MAX_RECEIVER_CLASSES: usize = 32;
 const WORD: Type = types::I64;
@@ -73,9 +88,29 @@ pub(in super::super) struct Dependencies {
     global_slots: Vec<NativeNamedSlot>,
     #[allow(
         clippy::vec_box,
+        reason = "each snapshot address is embedded in generated code before the vec finishes growing"
+    )]
+    global_values: Vec<Box<JsValue>>,
+    #[allow(
+        clippy::vec_box,
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     instanceof_caches: Vec<Box<InstanceOfCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    unique_own_caches: Vec<Box<UniqueOwnCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    store_caches: Vec<Box<StoreCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
+    array_proto_metas: Vec<Box<ArrayProtoMeta>>,
     #[allow(
         clippy::vec_box,
         reason = "each metadata address is embedded in generated code before the vec finishes growing"
@@ -108,10 +143,22 @@ pub(in super::super) struct Dependencies {
         reason = "each template address is embedded in generated code before the vec finishes growing"
     )]
     virtual_construct_metas: Vec<Box<VirtualConstructMeta>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each state table address is embedded in generated code before the vec finishes growing"
+    )]
+    virtual_state_tables: Vec<Box<VirtualStateTable>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    fast_call_caches: Vec<Box<FastCallCache>>,
     #[unsafe_ignore_trace]
     targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
     pure_targets: Vec<Rc<NativeTarget>>,
+    #[unsafe_ignore_trace]
+    shape_targets: Vec<Rc<ShapeTarget>>,
     #[unsafe_ignore_trace]
     inlined_callers: Vec<runtime::Key>,
     #[unsafe_ignore_trace]
@@ -120,15 +167,24 @@ pub(in super::super) struct Dependencies {
     intrinsic_sites: Vec<(u64, u32)>,
     #[unsafe_ignore_trace]
     construct_sites: Vec<(u64, u32)>,
+    #[unsafe_ignore_trace]
+    boundary_sites: Vec<(u64, u32)>,
+    #[unsafe_ignore_trace]
+    captured_binding_lists: Vec<Box<[u32]>>,
 }
 
 impl Dependencies {
+    pub(in super::super) fn functions(&self) -> &[Gc<Function>] {
+        &self.functions
+    }
+
     pub(in super::super) fn has_retired_callee(&self) -> bool {
         self.targets.iter().any(|target| !target.is_active())
             || self
                 .pure_targets
                 .iter()
                 .any(|target| !target.is_pure_active())
+            || self.shape_targets.iter().any(|target| !target.is_active())
     }
 
     pub(in super::super) fn calls_target(&self, target: &Rc<NativeTarget>) -> bool {
@@ -151,6 +207,10 @@ impl Dependencies {
             .any(|target| target.materializes.get())
     }
 
+    pub(in super::super) fn has_retired_shape_target(&self) -> bool {
+        self.shape_targets.iter().any(|target| target.retired.get())
+    }
+
     pub(in super::super) fn has_call_target(&self, code: u64, pc: u32, key: runtime::Key) -> bool {
         self.call_sites.contains(&(code, pc, key))
     }
@@ -161,6 +221,10 @@ impl Dependencies {
 
     pub(in super::super) fn has_construct_site(&self, code: u64, pc: u32) -> bool {
         self.construct_sites.contains(&(code, pc))
+    }
+
+    pub(in super::super) fn has_boundary_site(&self, code: u64, pc: u32) -> bool {
+        self.boundary_sites.contains(&(code, pc))
     }
 }
 
@@ -222,6 +286,31 @@ pub(in super::super) fn compile(
         activation,
         offset_of!(Activation, context) as i32,
     );
+    let objects_ptr = builder.ins().load(
+        WORD,
+        MemFlags::trusted(),
+        activation,
+        offset_of!(Activation, objects) as i32,
+    );
+    let root_global_poison_addr = if !selected.materializes
+        && !has_calling_loop_site_recursive(function, selected)
+        && needs_binding_env_guard_recursive(function, selected)
+    {
+        let addr = function.realm.environment().jit_poison_flag() as usize;
+        let flag = builder.ins().iconst(WORD, addr as i64);
+        let poisoned = builder.ins().load(types::I8, MemFlags::trusted(), flag, 0);
+        let ok = builder.create_block();
+        let bail = builder.create_block();
+        builder.set_cold_block(bail);
+        builder.ins().brif(poisoned, bail, &[], ok, &[]);
+        builder.switch_to_block(bail);
+        let zero = builder.ins().iconst(types::I8, 0);
+        builder.ins().return_(&[zero]);
+        builder.switch_to_block(ok);
+        addr
+    } else {
+        0
+    };
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
     builder.append_block_param(returns, WORD);
@@ -230,6 +319,7 @@ pub(in super::super) fn compile(
         builder: &mut builder,
         activation,
         context: context_ptr,
+        objects: objects_ptr,
         self_func,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
@@ -238,14 +328,32 @@ pub(in super::super) fn compile(
         reclaims_roots: true,
         self_recursive: selected.recursive,
         self_materializes: selected.materializes,
+        self_preserves_shapes: selected.preserves_shapes,
+        self_written_globals: selected.written_globals.clone(),
         type_names,
         facts: Vec::new(),
+        captured_slots: Vec::new(),
+        root_global_poison_addr,
         holders: FxHashMap::default(),
         global_values: FxHashMap::default(),
+        inherited_valid_mask: None,
+        inherited_values: FxHashMap::default(),
+        inherited_shared_mask: 0,
+        inherited_shared_by_slot: FxHashMap::default(),
+        inherited_by_object_slot: FxHashMap::default(),
+        array_proto_clean: None,
+        skip_const_globals: tier.mutated_globals.clone(),
         nonzero: Vec::new(),
         next_virtual_id: 0,
+        saved_frame_slot: None,
+        exit_inputs_slot: None,
+        slot_cache: FxHashMap::default(),
+        slot_cache_mutated: SlotCacheMutation::None,
+        slot_cache_allocated: false,
     };
     emitter.predeclare_global_values(function, selected);
+    emitter.predeclare_inherited_values(function, selected);
+    emitter.predeclare_array_proto_clean(function, selected);
     let inputs = emitter.inputs(
         input_ptr,
         &[receiver, first, second],
@@ -260,8 +368,10 @@ pub(in super::super) fn compile(
             depth,
             returns,
             callers: &[],
+            caller_exit: None,
             construct_miss: None,
             staged_init: None,
+            staged_deferred: None,
             input_facts: &[],
             input_types: &[],
             input_virtuals: &[],
@@ -318,12 +428,16 @@ pub(in super::super) fn compile(
     Some(Gc::new(Artifact {
         entry,
         target: Rc::clone(target),
+        shape_target: OnceCell::new(),
         depth: selected.depth,
         stack: selected.stack,
         frame_stack: selected.frame_stack,
         recursive: selected.recursive,
         materializes: selected.materializes,
+        needs_vm_frame: function.plan.needs_vm_frame,
         pure_constructor: selected.pure_constructor,
+        preserves_shapes: selected.preserves_shapes,
+        written_globals: selected.written_globals.clone(),
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
         enabled: Cell::new(1),
@@ -351,6 +465,7 @@ struct Signatures {
     env_poison_flag: SigRef,
     global: SigRef,
     captured: SigRef,
+    fetch_captured_batch: SigRef,
     type_of: SigRef,
     instance_of: SigRef,
     float_rem: SigRef,
@@ -359,6 +474,8 @@ struct Signatures {
     truth: SigRef,
     equal: SigRef,
     call: SigRef,
+    construct_init_2: SigRef,
+    materialize_live_2: SigRef,
     runtime_call: SigRef,
     event: SigRef,
     boundary: SigRef,
@@ -396,6 +513,7 @@ impl Signatures {
             env_poison_flag: signature(&[WORD; 2], Some(WORD)),
             global: signature(&[WORD; 5], Some(WORD)),
             captured: signature(&[WORD; 3], Some(WORD)),
+            fetch_captured_batch: signature(&[WORD; 6], None),
             type_of: signature(&[WORD; 3], Some(WORD)),
             instance_of: signature(&[WORD; 3], Some(types::I8)),
             float_rem: signature(&[types::F64, types::F64], Some(types::F64)),
@@ -404,6 +522,8 @@ impl Signatures {
             truth: signature(&[WORD; 2], Some(types::I8)),
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
             call: signature(&[WORD; 7], Some(types::I8)),
+            construct_init_2: signature(&[WORD; 7], Some(WORD)),
+            materialize_live_2: signature(&[WORD; 6], Some(WORD)),
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
@@ -686,14 +806,13 @@ impl RegSlot {
 ///
 /// A zero `shape` means nothing is known. A zero `write_shape` means writes
 /// were not verified. Every path that could change the object, and every new
-/// value of the class, sets both to zero.
-///
-/// The facts hold only shapes. A guard that reuses them loads the storage
-/// again, since two loads cost less than keeping more values alive.
+/// value of the class, sets both variables to zero.
 #[derive(Clone, Copy)]
 struct ReceiverFacts {
     /// The shared shape of an object that allows cached reads of own slots.
     shape: Variable,
+    /// The storage `data` pointer of the verified object (nonzero when cached).
+    data: Variable,
     /// The same shape when the object also uses the ordinary internal
     /// methods, so cached writes of own slots are allowed. Only a class that
     /// is written has it.
@@ -704,20 +823,26 @@ impl ReceiverFacts {
     fn new(builder: &mut FunctionBuilder<'_>, writes: bool) -> Self {
         Self {
             shape: builder.declare_var(WORD),
+            data: builder.declare_var(WORD),
             write_shape: writes.then(|| builder.declare_var(WORD)),
         }
     }
 
     fn variables(self) -> impl Iterator<Item = Variable> {
-        std::iter::once(self.shape).chain(self.write_shape)
+        [self.shape, self.data].into_iter().chain(self.write_shape)
     }
 }
 
-/// A fixed holder object with the layout that one guard expects.
-type HolderKey = (usize, i64, usize, usize, u64);
+/// A fixed holder object with the layout (and optional prototype-chain cell)
+/// that one guard expects.
+type HolderKey = (usize, i64, usize, usize, u64, usize);
 
 /// A specific slot on a verified global object cached across reads.
 type GlobalValueKey = (HolderKey, u32);
+
+/// A specific inherited prototype slot and expected value snapshot cached in
+/// `Emitter::inherited_valid_mask` (up to 64 entries per compilation).
+type InheritedValueKey = (HolderKey, u32, u64);
 
 #[derive(Clone, Copy)]
 struct GlobalValueCache {
@@ -727,21 +852,110 @@ struct GlobalValueCache {
     shape_tag: i64,
 }
 
-fn holder_key(object: usize, field: &NativeNamedSlot) -> HolderKey {
+fn holder_key(object: usize, field: &NativeNamedSlot, chain_valid_ptr: usize) -> HolderKey {
     let (tag, identity) = field.shape.jit_identity();
     let version = field
         .shape
         .jit_layout_version_ptr()
         .map_or(0, |pointer| pointer as usize);
-    (object, tag, identity, version, field.version)
+    (
+        object,
+        tag,
+        identity,
+        version,
+        field.version,
+        chain_valid_ptr,
+    )
+}
+
+const MAX_VIRTUAL_STATES: usize = 24;
+const MAX_VIRTUAL_FIELDS: usize = 10;
+
+/// Static description of a deferred nested `FinalShapeInit` child constructed
+/// inside a pure constructor (e.g. `this.color = new Color(0, 0, 0)`).
+struct DeferredChildSpec {
+    key: PropertyKey,
+    ctor_field_idx: usize,
+    child_pc: u32,
+    child_meta: VirtualConstructMeta,
+}
+
+/// Live deferred nested virtual child stored inside a parent `VirtualObject`.
+#[derive(Clone)]
+struct DeferredField {
+    key: PropertyKey,
+    field_idx: usize,
+    /// `I8` SSA variable: `1` while the field holds the unmaterialized child,
+    /// `0` once overwritten or materialized into `parent.fields[field_idx]`.
+    active: Variable,
+    template_ptr: usize,
+    child_shape_addr: usize,
+    fields: Rc<[Slot]>,
+}
+
+/// Multi-state layout for a growing virtual object that accepts post-construction
+/// own-property additions with exact per-path shapes and insertion orders.
+#[derive(Clone)]
+struct VirtualStateLayout {
+    state_var: Variable,
+    table_ptr: usize,
+    state_keys: Rc<[Rc<[PropertyKey]>]>,
+    state_shape_addrs: Rc<[usize]>,
+}
+
+type DeferredKey = Option<(PropertyKey, usize)>;
+
+struct AllocVirtualSpec {
+    class: u32,
+    template_ptr: usize,
+    base_shape_addr: usize,
+    final_shape_addr: usize,
+    keys: Rc<[PropertyKey]>,
+    deferred_key: DeferredKey,
+    growing_table_ptr: Option<usize>,
+    group_key: (usize, DeferredKey),
+}
+
+impl AllocVirtualSpec {
+    fn coalescable_with(&self, other: &Self) -> bool {
+        self.growing_table_ptr == other.growing_table_ptr
+            && self.deferred_key == other.deferred_key
+            && if self.growing_table_ptr.is_some() {
+                self.base_shape_addr == other.base_shape_addr
+            } else {
+                self.final_shape_addr == other.final_shape_addr
+            }
+    }
 }
 
 /// Static description of a scalar-replaced `FinalShapeInit` object used during
-/// escape analysis.
+/// escape analysis and growing-state discovery.
 #[derive(Clone)]
 struct VirtualSpec {
+    base_shape_addr: usize,
     final_shape_addr: usize,
     keys: Rc<[PropertyKey]>,
+    /// Optional `(property_key, child_final_shape_addr)` so merges only combine compatible deferreds.
+    deferred_key: DeferredKey,
+    /// Number of extra GC root slots needed for a deferred child during loop compaction.
+    deferred_field_count: usize,
+    /// Whether this virtual participates in multi-state growing shape tracking.
+    growing: bool,
+}
+
+impl VirtualSpec {
+    fn group_key(&self) -> (usize, DeferredKey) {
+        (self.base_shape_addr, self.deferred_key.clone())
+    }
+
+    fn compatible_with(&self, other: &Self) -> bool {
+        if self.growing || other.growing {
+            self.base_shape_addr == other.base_shape_addr && self.deferred_key == other.deferred_key
+        } else {
+            self.final_shape_addr == other.final_shape_addr
+                && self.deferred_key == other.deferred_key
+        }
+    }
 }
 
 /// Live scalar-replaced object tracked during Cranelift lowering.
@@ -754,16 +968,26 @@ struct VirtualSpec {
 struct VirtualObject {
     id: u32,
     template_ptr: usize,
+    base_shape_addr: usize,
     final_shape_addr: usize,
     keys: Rc<[PropertyKey]>,
     fields: Rc<[Slot]>,
+    deferred: Option<DeferredField>,
+    states: Option<VirtualStateLayout>,
 }
 
 impl VirtualObject {
     fn spec(&self) -> VirtualSpec {
         VirtualSpec {
+            base_shape_addr: self.base_shape_addr,
             final_shape_addr: self.final_shape_addr,
             keys: Rc::clone(&self.keys),
+            deferred_key: self
+                .deferred
+                .as_ref()
+                .map(|d| (d.key.clone(), d.child_shape_addr)),
+            deferred_field_count: self.deferred.as_ref().map_or(0, |d| d.fields.len()),
+            growing: self.states.is_some(),
         }
     }
 
@@ -776,8 +1000,38 @@ impl VirtualObject {
             id: self.id,
             template_ptr: self.template_ptr,
             fields: Rc::clone(&self.fields),
+            deferred: self.deferred.clone(),
+            states: self
+                .states
+                .as_ref()
+                .map(|layout| (layout.state_var, layout.table_ptr)),
         }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum VirtualEdgeAction {
+    /// Copy all scalar-replaced field slots from virtual class `src` to `dst`.
+    Copy { src: u32, dst: u32 },
+    /// Lazily materialize virtual class `src` on a cold merge-loss edge and
+    /// store the boxed `Pair` into frame location `loc`.
+    Materialize { src: u32, loc: usize },
+}
+
+#[derive(Default)]
+struct FrameVirtualPlan {
+    virtuals: FxHashMap<u32, VirtualObject>,
+    virtual_constructs: FxHashMap<u32, usize>,
+    virtual_deferred_constructs: FxHashMap<u32, (u32, usize, usize)>,
+    virtual_op_states: FxHashMap<(usize, u32), u32>,
+    virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
+    max_compact_owners: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VirtualArguments {
+    id: u32,
+    mapped: bool,
 }
 
 struct Frame<'a> {
@@ -795,6 +1049,9 @@ struct Frame<'a> {
     returns: Block,
     construct_miss: Option<Block>,
     staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [Slot])>,
+    /// Deferred child staged inside a pure `FinalShapeInit` constructor:
+    /// `(child_construct_pc, child_meta_idx, ctor_field_idx, deferred_field)`.
+    staged_deferred: Option<(u32, usize, usize, &'a DeferredField)>,
     blocks: FxHashMap<u32, Block>,
     misses: FxHashMap<u32, Block>,
     methods: FxHashMap<u32, MethodDispatch<'a>>,
@@ -806,15 +1063,24 @@ struct Frame<'a> {
     input_types: &'a [KnownType],
     /// Scalar-replaced virtual objects mapped by `ValueClasses` id.
     virtuals: FxHashMap<u32, VirtualObject>,
+    /// Non-escaping virtual `arguments` objects mapped by `ValueClasses` id.
+    virtual_args: FxHashMap<u32, VirtualArguments>,
     /// Index into `Dependencies::virtual_construct_metas` for each virtualized
     /// `Step::Construct` PC in this frame.
     virtual_constructs: FxHashMap<u32, usize>,
+    /// Deferred nested child construct metadata for a virtualized `Step::Construct` PC:
+    /// `(child_construct_pc, child_meta_idx, ctor_field_idx)`.
+    virtual_deferred_constructs: FxHashMap<u32, (u32, usize, usize)>,
+    /// Reachable state bitmask before `(op_index, class)` for growing virtuals.
+    virtual_op_states: FxHashMap<(usize, u32), u32>,
+    /// Virtual-object CFG edge transitions indexed by `(pred_op_index, succ_pc)`.
+    virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
     /// Virtual inputs passed to this inlined frame (aligned with `inputs`).
     input_virtuals: &'a [Option<VirtualObject>],
     /// Caller-provided virtual object to populate for `Step::Return`, if any.
     return_virtual: Option<&'a VirtualObject>,
     /// Whether each operation index can reach a `Step::Return`.
-    can_return: Vec<bool>,
+    can_return: &'a [bool],
     /// Facts for each value class that is a receiver often enough.
     class_facts: FxHashMap<u32, ReceiverFacts>,
     /// The receiver facts of each named load or store, by PC.
@@ -825,6 +1091,22 @@ struct Frame<'a> {
     result_resets: FxHashMap<u32, Vec<ReceiverFacts>>,
     /// Whether this frame was entered as a `[[Construct]]` call.
     is_construct: bool,
+    /// Shared cold block that captures the enclosing caller chain on deopt.
+    caller_exit: Option<&'a CallerExit>,
+    /// Tracks whether sloppy-mode `this` has already been verified as an object.
+    this_checked: Option<Variable>,
+    /// Cached declarative environment slot pointers by binding index, cleared on clobber.
+    captured_slots: FxHashMap<usize, Variable>,
+    /// `Step::Load` PCs whose shared-shape own slot pointer stays valid across
+    /// shape-preserving calls and pure constructs until its last use.
+    transient_shared_loads: FxHashSet<u32>,
+}
+
+struct CallerExit {
+    block: Block,
+    /// Unique virtual objects passed into the callee as inputs; `block` takes
+    /// a `(bits, owner)` pair of parameters for each entry in order.
+    shared_virtuals: Vec<(u32, VirtualObject)>,
 }
 
 #[derive(Clone, Copy)]
@@ -834,8 +1116,10 @@ struct FrameEntry<'a> {
     depth: Value,
     returns: Block,
     callers: &'a [&'a Snapshot],
+    caller_exit: Option<&'a CallerExit>,
     construct_miss: Option<Block>,
     staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [Slot])>,
+    staged_deferred: Option<(u32, usize, usize, &'a DeferredField)>,
     /// The caller's facts about each input, for an inlined call.
     input_facts: &'a [Option<ReceiverFacts>],
     /// Static value types known about each input, for an inlined call.
@@ -853,6 +1137,22 @@ impl Frame<'_> {
         (class != 0).then(|| self.virtuals.get(&class)).flatten()
     }
 
+    fn virtual_args_of(&self, class: u32) -> Option<VirtualArguments> {
+        (class != 0)
+            .then(|| self.virtual_args.get(&class).copied())
+            .flatten()
+    }
+
+    fn snapshot_location(&self, class: u32, concrete: impl FnOnce() -> Pair) -> SnapshotValue {
+        if let Some(vobj) = self.virtual_of(class) {
+            vobj.to_snapshot_value()
+        } else if let Some(vargs) = self.virtual_args_of(class) {
+            SnapshotValue::VirtualArguments(vargs.id, vargs.mapped)
+        } else {
+            SnapshotValue::Concrete(concrete())
+        }
+    }
+
     fn snapshot(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -864,28 +1164,20 @@ impl Frame<'_> {
         let class_state = self.classes.state(op_index);
         let mut state = Vec::with_capacity(self.registers.len() + operands + 1);
         state.extend(self.registers.iter().enumerate().map(|(index, slot)| {
-            (live & (1_u64 << index) != 0).then(|| {
-                self.virtual_of(class_state[index]).map_or_else(
-                    || SnapshotValue::Concrete(slot.get_pair(builder)),
-                    VirtualObject::to_snapshot_value,
-                )
-            })
+            (live & (1_u64 << index) != 0)
+                .then(|| self.snapshot_location(class_state[index], || slot.get_pair(builder)))
         }));
         state.extend((0..operands).map(|slot| {
             Some(
-                self.virtual_of(class_state[MAX_REGISTERS + slot])
-                    .map_or_else(
-                        || SnapshotValue::Concrete(self.operands[slot].get(builder)),
-                        VirtualObject::to_snapshot_value,
-                    ),
+                self.snapshot_location(class_state[MAX_REGISTERS + slot], || {
+                    self.operands[slot].get(builder)
+                }),
             )
         }));
         state.push(Some(
-            self.virtual_of(class_state[ACCUMULATOR_LOCATION])
-                .map_or_else(
-                    || SnapshotValue::Concrete(self.accumulator.get(builder)),
-                    VirtualObject::to_snapshot_value,
-                ),
+            self.snapshot_location(class_state[ACCUMULATOR_LOCATION], || {
+                self.accumulator.get(builder)
+            }),
         ));
         let inputs = self.input_ptr.map_or_else(
             || {
@@ -921,10 +1213,24 @@ impl Frame<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct MethodDispatch<'a> {
     selector: Variable,
     targets: &'a [Call],
+    elided: Vec<Option<(u64, usize)>>,
+}
+
+impl MethodDispatch<'_> {
+    fn has_elided(&self) -> bool {
+        self.elided.iter().any(Option::is_some)
+    }
+
+    fn elided_target(&self, index: usize, entry_bits: u64) -> bool {
+        self.elided
+            .get(index)
+            .copied()
+            .flatten()
+            .is_some_and(|(bits, _)| bits == entry_bits)
+    }
 }
 
 #[derive(Clone)]
@@ -932,12 +1238,15 @@ struct SnapshotVirtual {
     id: u32,
     template_ptr: usize,
     fields: Rc<[Slot]>,
+    deferred: Option<DeferredField>,
+    states: Option<(Variable, usize)>,
 }
 
 #[derive(Clone)]
 enum SnapshotValue {
     Concrete(Pair),
     Virtual(Box<SnapshotVirtual>),
+    VirtualArguments(u32, bool),
 }
 
 struct Snapshot {
@@ -957,6 +1266,14 @@ enum SnapshotInputs {
     Ssa(Vec<SnapshotValue>),
 }
 
+#[derive(Clone, Copy)]
+#[allow(variant_size_differences)]
+enum CallClobber<'a> {
+    Full,
+    SelfShapePreserving,
+    TargetShapePreserving(&'a ShapeTarget),
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "emitter flags are independent compilation properties"
@@ -966,23 +1283,794 @@ struct Emitter<'a, 'b> {
     signatures: Signatures,
     activation: Value,
     context: Value,
+    objects: Value,
     self_func: Option<FuncRef>,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
     self_recursive: bool,
     self_materializes: bool,
+    self_preserves_shapes: bool,
+    self_written_globals: WrittenGlobals,
     type_names: usize,
     /// Every receiver fact variable of the frames being emitted.
     facts: Vec<Variable>,
+    /// Every cached captured-slot pointer variable of the frames being emitted.
+    captured_slots: Vec<Variable>,
+    /// Root realm global poison flag address already checked in the prologue
+    /// (nonzero only when `!self_materializes` and at least one frame needs a
+    /// binding-environment guard).
+    root_global_poison_addr: usize,
     /// The storage address of each verified fixed holder, or zero.
     holders: FxHashMap<HolderKey, Variable>,
     /// Cached values loaded from fixed global slots, invalidated on clobber/writes/compaction.
     global_values: FxHashMap<GlobalValueKey, GlobalValueCache>,
+    /// Single 64-bit SSA bitmask tracking verified inherited prototype slots
+    /// (chain + holder shape + slot value match), invalidated on clobber/writes.
+    inherited_valid_mask: Option<Variable>,
+    /// Maps `(holder_key, slot_index, expected_bits)` to its single-bit mask in `inherited_valid_mask`.
+    inherited_values: FxHashMap<InheritedValueKey, u64>,
+    /// Bitmask of all `inherited_values` entries whose holder uses `Shape::JIT_SHARED_TAG`.
+    inherited_shared_mask: u64,
+    /// Bitmask of shared-shape `inherited_values` entries keyed by `(shape_identity, slot_index)`.
+    inherited_shared_by_slot: FxHashMap<(usize, u32), u64>,
+    /// Bitmask of `inherited_values` entries keyed by `(holder_object_addr, slot_index)`.
+    inherited_by_object_slot: FxHashMap<(usize, u32), u64>,
+    /// Cached SSA flag indicating `Array.prototype` and `Object.prototype` have valid
+    /// prototype chains and empty indexed properties for `(chain_valid_ptr, array_proto_ptr, object_proto_ptr)`.
+    array_proto_clean: Option<((usize, usize, usize), Variable)>,
+    /// Global `(object, slot_index)` pairs known to be mutated (globally or within this compilation).
+    skip_const_globals: FxHashSet<(usize, u32)>,
     /// Values that are never zero: verified shapes and storage addresses.
     nonzero: Vec<Value>,
     /// Monotonic identity counter for scalar-replaced virtual objects.
     next_virtual_id: u32,
+    /// Single reusable stack slot for `SavedFrame` records during exit capture.
+    saved_frame_slot: Option<StackSlot>,
+    /// Single reusable stack slot for spilling inlined frame inputs on exit.
+    exit_inputs_slot: Option<StackSlot>,
+    /// Straight-line / single-predecessor property value cache for the current
+    /// frame, keyed by `(receiver_class, property_name)`.
+    slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
+    /// Tracks which property keys / indexed slots may have been mutated in the
+    /// current frame or an inlined callee.
+    slot_cache_mutated: SlotCacheMutation,
+    /// Whether any operation in the current frame (or an inlined callee) may
+    /// have allocated on the GC heap.
+    slot_cache_allocated: bool,
+}
+
+#[derive(Default)]
+enum SlotCacheMutation {
+    #[default]
+    None,
+    Partial {
+        keys: FxHashSet<JsString>,
+        index_or_length: bool,
+    },
+    All,
+}
+
+impl SlotCacheMutation {
+    const MAX_TRACKED_KEYS: usize = 16;
+
+    fn record_all(&mut self) {
+        *self = Self::All;
+    }
+
+    fn record_key(&mut self, key: &JsString) {
+        let is_len = *key == StaticJsStrings::LENGTH;
+        match self {
+            Self::All => {}
+            Self::None => {
+                let mut keys = FxHashSet::default();
+                keys.insert(key.clone());
+                *self = Self::Partial {
+                    keys,
+                    index_or_length: is_len,
+                };
+            }
+            Self::Partial {
+                keys,
+                index_or_length,
+            } => {
+                *index_or_length |= is_len;
+                keys.insert(key.clone());
+                if keys.len() > Self::MAX_TRACKED_KEYS {
+                    *self = Self::All;
+                }
+            }
+        }
+    }
+
+    fn record_index_or_length(&mut self) {
+        match self {
+            Self::All => {}
+            Self::None => {
+                *self = Self::Partial {
+                    keys: FxHashSet::default(),
+                    index_or_length: true,
+                };
+            }
+            Self::Partial {
+                index_or_length, ..
+            } => {
+                *index_or_length = true;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match other {
+            Self::None => {}
+            Self::All => *self = Self::All,
+            Self::Partial {
+                keys: other_keys,
+                index_or_length: other_idx,
+            } => match self {
+                Self::All => {}
+                Self::None => {
+                    *self = Self::Partial {
+                        keys: other_keys.clone(),
+                        index_or_length: *other_idx,
+                    };
+                }
+                Self::Partial {
+                    keys,
+                    index_or_length,
+                } => {
+                    *index_or_length |= *other_idx;
+                    keys.extend(other_keys.iter().cloned());
+                    if keys.len() > Self::MAX_TRACKED_KEYS {
+                        *self = Self::All;
+                    }
+                }
+            },
+        }
+    }
+
+    fn apply_to(&self, cache: &mut FxHashMap<(u32, JsString), CachedSlot>, allocated: bool) {
+        match self {
+            Self::All => cache.clear(),
+            Self::None => {
+                if allocated {
+                    cache.retain(|_, entry| entry.kind == SlotCacheKind::Rooted);
+                }
+            }
+            Self::Partial {
+                keys,
+                index_or_length,
+            } => {
+                cache.retain(|(_, entry_name), entry| {
+                    entry.kind == SlotCacheKind::Rooted
+                        && !keys.contains(entry_name)
+                        && (!*index_or_length || !entry.is_index_or_length)
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotCacheKind {
+    /// Fully rooted `Pair` (or non-owning primitive): valid for any load and across GC allocations.
+    Rooted,
+    /// Transient pointer into a shared-shape object's storage: valid for `transient || transient_shared` loads.
+    TransientShared,
+    /// Transient pointer into any object's storage: valid only for `transient` loads.
+    Transient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteSrcKind {
+    Any,
+    NonOwning,
+    Object,
+}
+
+impl WriteSrcKind {
+    fn from_reg_type(ty: KnownType) -> Self {
+        if ty.is_non_owning() {
+            Self::NonOwning
+        } else if ty.is_object() {
+            Self::Object
+        } else {
+            Self::Any
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedSlot {
+    value: Pair,
+    kind: SlotCacheKind,
+    is_index_or_length: bool,
+}
+
+/// Identifies `Step::Load` operations whose shared-shape own-slot pointer stays
+/// valid until its last use even across pure constructors and shape-preserving
+/// calls (which cannot mutate or reallocate any `SharedShape` object's property
+/// storage).
+#[allow(clippy::too_many_arguments)]
+fn compute_frame_transient_shared_loads(
+    function: &Function,
+    selected: &Selected,
+    classes: &ValueClasses,
+    virtuals: &FxHashMap<u32, VirtualObject>,
+    virtual_constructs: &FxHashMap<u32, usize>,
+    virtual_edges: &FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
+    self_preserves_shapes: bool,
+    self_materializes: bool,
+) -> FxHashSet<u32> {
+    let ops = &function.plan.operations;
+    let len = ops.len();
+    if len == 0 {
+        return FxHashSet::default();
+    }
+    // Collect virtual object IDs whose fields may be read back without first
+    // materializing (via `Step::Load`, passing as a virtual input to an inlined
+    // call, or copying into another read virtual on a CFG edge). A transient
+    // shared load may only be stored into a non-read virtual when
+    // `can_cross_backedge` holds, ensuring its owner stays alive and unmutated
+    // until any later materialization clones every field.
+    let mut virtual_read_ids: FxHashSet<u32> = FxHashSet::default();
+    if !virtuals.is_empty() {
+        for (idx, op) in ops.iter().enumerate() {
+            match op.step {
+                Step::Load(_, src, _) => {
+                    if let Some(vobj) = virtuals.get(&classes.register(idx, src)) {
+                        virtual_read_ids.insert(vobj.id);
+                    }
+                }
+                Step::Call(argc) => {
+                    let can_virtual_input_call = selected.calls.get(&op.pc).is_some_and(|site| {
+                        !site.boundary
+                            && site.fn_call.is_none()
+                            && site.targets.len() == 1
+                            && matches!(site.targets[0], Call::Inline(..))
+                    });
+                    if can_virtual_input_call && op.depth >= argc + 2 {
+                        let first = op.depth - argc - 2;
+                        for slot in first..op.depth {
+                            if let Some(vobj) = virtuals.get(&classes.operand(idx, slot)) {
+                                virtual_read_ids.insert(vobj.id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for actions in virtual_edges.values() {
+                for action in actions {
+                    if let &VirtualEdgeAction::Copy { src, dst } = action
+                        && let Some(dst_vobj) = virtuals.get(&dst)
+                        && virtual_read_ids.contains(&dst_vobj.id)
+                        && let Some(src_vobj) = virtuals.get(&src)
+                        && virtual_read_ids.insert(src_vobj.id)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    // Forward dataflow:
+    // - `unstable`: values that may hold an unrooted transient pointer into a
+    //   mutable global/captured/array/unique slot (cannot stay transient across
+    //   `StoreGlobal`, `StoreCaptured`, or shape-preserving calls).
+    // - `loop_local`: values allocated/rooted in the current function frame
+    //   (cannot stay transient across a loop backedge because
+    //   `compact_loop_roots` may drop any root pushed since function entry).
+    let mut unstable = vec![(0_u64, 0_u64, false); len];
+    let mut loop_local = vec![(0_u64, 0_u64, false); len];
+    let mut visited = vec![false; len];
+    visited[0] = true;
+    let mut uwork = vec![0usize];
+    let ic_table = &function.code().ic;
+    while let Some(idx) = uwork.pop() {
+        let op = &ops[idx];
+        let (mut ureg, mut ustack, mut uacc) = unstable[idx];
+        let (mut lreg, mut lstack_m, mut lacc) = loop_local[idx];
+        match op.step {
+            Step::Global(dst, _, _) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                ureg &= !dst_m;
+                lreg |= dst_m;
+            }
+            Step::Captured(dst, _) | Step::LoadIndexed(dst, _, _) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                let is_transient = function.plan.transient_loads.contains(&op.pc)
+                    || function.plan.store_transient_loads.contains(&op.pc);
+                if is_transient {
+                    ureg |= dst_m;
+                    lreg &= !dst_m;
+                } else {
+                    ureg &= !dst_m;
+                    lreg |= dst_m;
+                }
+            }
+            Step::Load(dst, src, index) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                let src_m = 1_u64 << u32::from(src);
+                let src_virtual = virtuals.contains_key(&classes.register(idx, src));
+                let maybe_unique_transient = (function.plan.transient_loads.contains(&op.pc)
+                    || function.plan.store_transient_loads.contains(&op.pc))
+                    && {
+                        let ic = &ic_table[index];
+                        ic.native_own_snapshots().is_empty()
+                            && ic.native_inherited_slots().is_empty()
+                    };
+                if src_virtual || maybe_unique_transient || (ureg & src_m) != 0 {
+                    ureg |= dst_m;
+                } else {
+                    ureg &= !dst_m;
+                }
+                if !src_virtual && (lreg & src_m) != 0 {
+                    lreg |= dst_m;
+                } else {
+                    lreg &= !dst_m;
+                }
+            }
+            Step::Primitive(Primitive::Move(dst, src)) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                let src_m = 1_u64 << u32::from(src);
+                if ureg & src_m != 0 {
+                    ureg |= dst_m;
+                } else {
+                    ureg &= !dst_m;
+                }
+                if lreg & src_m != 0 {
+                    lreg |= dst_m;
+                } else {
+                    lreg &= !dst_m;
+                }
+            }
+            Step::Push(src) => {
+                if op.depth < 64 {
+                    let bit = 1_u64 << op.depth;
+                    let src_m = 1_u64 << u32::from(src);
+                    if ureg & src_m != 0 {
+                        ustack |= bit;
+                    } else {
+                        ustack &= !bit;
+                    }
+                    if lreg & src_m != 0 {
+                        lstack_m |= bit;
+                    } else {
+                        lstack_m &= !bit;
+                    }
+                }
+            }
+            Step::Pop(maybe_dst) => {
+                let popped_u = op
+                    .depth
+                    .checked_sub(1)
+                    .is_none_or(|top| top >= 64 || (ustack & (1_u64 << top)) != 0);
+                let popped_l = op
+                    .depth
+                    .checked_sub(1)
+                    .is_none_or(|top| top >= 64 || (lstack_m & (1_u64 << top)) != 0);
+                if let Some(top) = op.depth.checked_sub(1)
+                    && top < 64
+                {
+                    let bit = 1_u64 << top;
+                    ustack &= !bit;
+                    lstack_m &= !bit;
+                }
+                if let Some(dst) = maybe_dst {
+                    let dst_m = 1_u64 << u32::from(dst);
+                    if popped_u {
+                        ureg |= dst_m;
+                    } else {
+                        ureg &= !dst_m;
+                    }
+                    if popped_l {
+                        lreg |= dst_m;
+                    } else {
+                        lreg &= !dst_m;
+                    }
+                }
+            }
+            Step::Accumulator(src) => {
+                let src_m = 1_u64 << u32::from(src);
+                uacc = ureg & src_m != 0;
+                lacc = lreg & src_m != 0;
+            }
+            Step::FromAccumulator(dst) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                if uacc {
+                    ureg |= dst_m;
+                } else {
+                    ureg &= !dst_m;
+                }
+                if lacc {
+                    lreg |= dst_m;
+                } else {
+                    lreg &= !dst_m;
+                }
+            }
+            Step::Call(argc) => {
+                if op.depth < 64 && op.depth >= argc + 2 {
+                    let first = op.depth - argc - 2;
+                    let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
+                    let any_unstable =
+                        ustack & pop_mask != 0 || virtuals.contains_key(&classes.result(idx, 0));
+                    ustack &= !pop_mask;
+                    lstack_m &= !pop_mask;
+                    if any_unstable {
+                        ustack |= 1_u64 << first;
+                    }
+                    lstack_m |= 1_u64 << first;
+                } else {
+                    ustack = u64::MAX;
+                    lstack_m = u64::MAX;
+                }
+                uacc = false;
+                lacc = false;
+            }
+            Step::Construct(argc) => {
+                if op.depth < 64 && op.depth >= argc + 2 {
+                    let first = op.depth - argc - 2;
+                    let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
+                    let is_virtual = virtual_constructs.contains_key(&op.pc)
+                        || virtuals.contains_key(&classes.result(idx, 0));
+                    ustack &= !pop_mask;
+                    lstack_m &= !pop_mask;
+                    if is_virtual {
+                        ustack |= 1_u64 << first;
+                    }
+                    lstack_m |= 1_u64 << first;
+                } else {
+                    ustack = u64::MAX;
+                    lstack_m = u64::MAX;
+                }
+                uacc = false;
+                lacc = false;
+            }
+            Step::EmptyObject(dst) | Step::NewArray(dst) | Step::NewI32Array(dst, _, _) => {
+                let dst_m = 1_u64 << u32::from(dst);
+                if virtuals.contains_key(&classes.result(idx, 0)) {
+                    ureg |= dst_m;
+                } else {
+                    ureg &= !dst_m;
+                }
+                lreg |= dst_m;
+            }
+            _ => {
+                ureg &= !op.writes;
+                lreg &= !op.writes;
+            }
+        }
+        let mut push_succ = |succ_pc: u32| {
+            if let Ok(s_idx) = ops.binary_search_by_key(&succ_pc, |o| o.pc) {
+                let s_depth = ops[s_idx].depth;
+                let s_mask = if s_depth >= 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << s_depth) - 1
+                };
+                let next_ustack = ustack & s_mask;
+                let next_loop_stack = lstack_m & s_mask;
+                let next_ureg = ureg & ops[s_idx].live;
+                let next_loop_reg = lreg & ops[s_idx].live;
+                let (ur, us, ua) = &mut unstable[s_idx];
+                let (lr, ls, la) = &mut loop_local[s_idx];
+                if !visited[s_idx]
+                    || (next_ureg & !*ur) != 0
+                    || (next_ustack & !*us) != 0
+                    || (uacc && !*ua)
+                    || (next_loop_reg & !*lr) != 0
+                    || (next_loop_stack & !*ls) != 0
+                    || (lacc && !*la)
+                {
+                    visited[s_idx] = true;
+                    *ur |= next_ureg;
+                    *us |= next_ustack;
+                    *ua |= uacc;
+                    *lr |= next_loop_reg;
+                    *ls |= next_loop_stack;
+                    *la |= lacc;
+                    uwork.push(s_idx);
+                }
+            }
+        };
+        if let Some(target_pc) = op.target {
+            push_succ(target_pc);
+        }
+        if op.step.falls_through() {
+            push_succ(op.next);
+        }
+    }
+
+    let frame_preserves_shapes = selected.preserves_shapes;
+    let mut result = FxHashSet::default();
+    let mut seen = vec![(0_u64, 0_u64, false); len];
+    let mut worklist = Vec::new();
+    for start_idx in 0..len {
+        let Step::Load(dst, src, _) = ops[start_idx].step else {
+            continue;
+        };
+        if virtuals.contains_key(&classes.register(start_idx, src)) {
+            continue;
+        }
+        let src_m = 1_u64 << u32::from(src);
+        if !visited[start_idx] || (unstable[start_idx].0 & src_m) != 0 {
+            continue;
+        }
+        let pc = ops[start_idx].pc;
+        if function.plan.transient_loads.contains(&pc) {
+            continue;
+        }
+        let can_cross_backedge = frame_preserves_shapes && (loop_local[start_idx].0 & src_m) == 0;
+        let Ok(next_idx) = ops.binary_search_by_key(&ops[start_idx].next, |o| o.pc) else {
+            continue;
+        };
+        seen.fill((0, 0, false));
+        worklist.clear();
+        let initial_reg = (1_u64 << u32::from(dst)) & ops[next_idx].live;
+        if initial_reg != 0 {
+            seen[next_idx] = (initial_reg, 0, false);
+            worklist.push((next_idx, initial_reg, 0_u64, false));
+        }
+        let mut transient = true;
+        while let Some((idx, mut reg_mask, mut stack_mask, mut acc)) = worklist.pop() {
+            let op = &ops[idx];
+            match op.step {
+                Step::Primitive(Primitive::Move(move_dst, move_src)) => {
+                    let dst_m = 1_u64 << u32::from(move_dst);
+                    let src_m = 1_u64 << u32::from(move_src);
+                    if reg_mask & src_m != 0 {
+                        reg_mask |= dst_m;
+                    } else {
+                        reg_mask &= !dst_m;
+                    }
+                }
+                Step::Push(src) => {
+                    if op.depth >= 64 {
+                        transient = false;
+                        break;
+                    }
+                    let bit = 1_u64 << op.depth;
+                    if reg_mask & (1_u64 << u32::from(src)) != 0 {
+                        stack_mask |= bit;
+                    } else {
+                        stack_mask &= !bit;
+                    }
+                }
+                Step::Pop(maybe_dst) => {
+                    let Some(top) = op.depth.checked_sub(1) else {
+                        transient = false;
+                        break;
+                    };
+                    if top >= 64 {
+                        transient = false;
+                        break;
+                    }
+                    let bit = 1_u64 << top;
+                    let popped = stack_mask & bit != 0;
+                    stack_mask &= !bit;
+                    if let Some(dst) = maybe_dst {
+                        let dst_m = 1_u64 << u32::from(dst);
+                        if popped {
+                            reg_mask |= dst_m;
+                        } else {
+                            reg_mask &= !dst_m;
+                        }
+                    }
+                }
+                Step::Accumulator(src) => {
+                    acc = reg_mask & (1_u64 << u32::from(src)) != 0;
+                }
+                Step::FromAccumulator(dst) => {
+                    let dst_m = 1_u64 << u32::from(dst);
+                    if acc {
+                        reg_mask |= dst_m;
+                    } else {
+                        reg_mask &= !dst_m;
+                    }
+                }
+                Step::Call(argc) => {
+                    if op.depth >= 64 || op.depth < argc + 2 {
+                        transient = false;
+                        break;
+                    }
+                    let result_may_alias = if let Some((_, kind)) = selected.intrinsics.get(&op.pc)
+                    {
+                        if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                            transient = false;
+                            break;
+                        }
+                        matches!(kind, Intrinsic::String)
+                    } else if let Some(site) = selected.calls.get(&op.pc)
+                        && !site.boundary
+                        && !site.targets.is_empty()
+                        && site.targets.iter().all(|target| match target {
+                            Call::Inline(_, sub) => sub.preserves_shapes && !sub.materializes,
+                            Call::SelfRecursive(_) => self_preserves_shapes && !self_materializes,
+                            Call::Native(_, _, materializes, shape_target) => {
+                                !materializes && shape_target.is_some()
+                            }
+                        })
+                    {
+                        true
+                    } else {
+                        transient = false;
+                        break;
+                    };
+                    let first = op.depth - argc - 2;
+                    let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
+                    let arg_tracked = stack_mask & pop_mask != 0;
+                    stack_mask &= !pop_mask;
+                    if arg_tracked && result_may_alias {
+                        stack_mask |= 1_u64 << first;
+                    }
+                    acc = false;
+                }
+                Step::Construct(argc) => {
+                    if op.depth >= 64
+                        || op.depth < argc + 2
+                        || selected.boundary_calls.contains(&op.pc)
+                    {
+                        transient = false;
+                        break;
+                    }
+                    let pure = match selected.constructs.get(&op.pc) {
+                        Some(ConstructSite::Array { .. }) => true,
+                        Some(ConstructSite::Ordinary(site)) => site.pure && !site.returns_result,
+                        None => false,
+                    };
+                    if !pure {
+                        transient = false;
+                        break;
+                    }
+                    let first = op.depth - argc - 2;
+                    let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
+                    if virtual_constructs.contains_key(&op.pc) && (stack_mask & pop_mask) != 0 {
+                        let vclass = classes.result(idx, 0);
+                        if !can_cross_backedge
+                            || virtuals
+                                .get(&vclass)
+                                .is_none_or(|vobj| virtual_read_ids.contains(&vobj.id))
+                        {
+                            transient = false;
+                            break;
+                        }
+                    }
+                    stack_mask &= !pop_mask;
+                    acc = false;
+                }
+                Step::Store(obj, val, _) => {
+                    if let Some(vobj) = virtuals.get(&classes.register(idx, obj)) {
+                        if (reg_mask & (1_u64 << u32::from(val))) != 0
+                            && (!can_cross_backedge || virtual_read_ids.contains(&vobj.id))
+                        {
+                            transient = false;
+                            break;
+                        }
+                        reg_mask &= !op.writes;
+                    } else {
+                        if acc || stack_mask != 0 {
+                            transient = false;
+                            break;
+                        }
+                        let next_live = ops
+                            .binary_search_by_key(&op.next, |o| o.pc)
+                            .ok()
+                            .map_or(u64::MAX, |n| ops[n].live);
+                        if reg_mask & next_live != 0 {
+                            transient = false;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                Step::LoopIteration => {
+                    if !can_cross_backedge {
+                        transient = false;
+                        break;
+                    }
+                }
+                Step::Return => {
+                    if acc {
+                        transient = false;
+                        break;
+                    }
+                    continue;
+                }
+                Step::EmptyObject(_)
+                | Step::NewArray(_)
+                | Step::NewI32Array(..)
+                | Step::StoreGlobal(..)
+                | Step::StoreCaptured(..)
+                | Step::StoreCapturedGlobal(..)
+                | Step::CaptureGlobalLocator(..)
+                | Step::CaptureCapturedLocator(..)
+                | Step::Load(_, _, _)
+                | Step::Length(_, _, _)
+                | Step::LoadIndexed(_, _, _)
+                | Step::Global(_, _, _)
+                | Step::Captured(_, _)
+                | Step::Literal(_, _)
+                | Step::This(_)
+                | Step::Argument(_, _)
+                | Step::PopBinding
+                | Step::CheckReturn
+                | Step::TypeOf(_)
+                | Step::InstanceOf(_, _, _)
+                | Step::Remainder(_, _, _)
+                | Step::Equal(_, _, _, _, _)
+                | Step::CaseBranch(_, _)
+                | Step::Not(_)
+                | Step::Negate(_)
+                | Step::Int32(_, _)
+                | Step::Primitive(_)
+                | Step::Jump => {
+                    reg_mask &= !op.writes;
+                }
+                _ => {
+                    transient = false;
+                    break;
+                }
+            }
+            if reg_mask == 0 && stack_mask == 0 && !acc {
+                continue;
+            }
+            if let Some(target_pc) = op.target {
+                if target_pc <= op.pc && (!can_cross_backedge || stack_mask != 0 || acc) {
+                    transient = false;
+                    break;
+                }
+                if let Ok(t_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc) {
+                    let t_depth = ops[t_idx].depth;
+                    let t_stack_mask = if t_depth >= 64 {
+                        stack_mask
+                    } else {
+                        stack_mask & ((1_u64 << t_depth) - 1)
+                    };
+                    let next_reg = reg_mask & ops[t_idx].live;
+                    let (sr, ss, sa) = &mut seen[t_idx];
+                    if (next_reg & !*sr) != 0 || (t_stack_mask & !*ss) != 0 || (acc && !*sa) {
+                        *sr |= next_reg;
+                        *ss |= t_stack_mask;
+                        *sa |= acc;
+                        worklist.push((t_idx, *sr, *ss, *sa));
+                    }
+                } else {
+                    transient = false;
+                    break;
+                }
+            }
+            if op.step.falls_through() {
+                if let Ok(n_idx) = ops.binary_search_by_key(&op.next, |o| o.pc) {
+                    let n_depth = ops[n_idx].depth;
+                    let n_stack_mask = if n_depth >= 64 {
+                        stack_mask
+                    } else {
+                        stack_mask & ((1_u64 << n_depth) - 1)
+                    };
+                    let next_reg = reg_mask & ops[n_idx].live;
+                    let (sr, ss, sa) = &mut seen[n_idx];
+                    if (next_reg & !*sr) != 0 || (n_stack_mask & !*ss) != 0 || (acc && !*sa) {
+                        *sr |= next_reg;
+                        *ss |= n_stack_mask;
+                        *sa |= acc;
+                        worklist.push((n_idx, *sr, *ss, *sa));
+                    }
+                } else {
+                    transient = false;
+                    break;
+                }
+            }
+        }
+        if transient {
+            result.insert(pc);
+        }
+    }
+    result
 }
 
 /// Turns each conditional branch on a value that is known on every path into
@@ -1127,11 +2215,20 @@ fn forgets_facts(helper: usize) -> bool {
         to_string_primitive as *const () as usize,
         write_slot as *const () as usize,
         read as *const () as usize,
+        read_unique as *const () as usize,
         read_indexed as *const () as usize,
+        write_indexed as *const () as usize,
         global as *const () as usize,
         instance_of as *const () as usize,
         captured_slot as *const () as usize,
+        frame_captured_slot as *const () as usize,
+        fetch_captured_slots_batch as *const () as usize,
         binding_env_poison_flag as *const () as usize,
+        frame_binding_env_poison_flag as *const () as usize,
+        def_var_binding as *const () as usize,
+        init_frame_binding as *const () as usize,
+        init_frame_bindings_batch as *const () as usize,
+        get_function as *const () as usize,
         new_empty_object as *const () as usize,
         new_object_literal as *const () as usize,
         new_array as *const () as usize,
@@ -1142,7 +2239,21 @@ fn forgets_facts(helper: usize) -> bool {
         array_pop as *const () as usize,
         construct_ordinary_receiver as *const () as usize,
         construct_initialized_direct as *const () as usize,
+        construct_initialized_direct_2 as *const () as usize,
         materialize_virtual_object as *const () as usize,
+        materialize_virtual_object_state as *const () as usize,
+        materialize_live_virtual_object as *const () as usize,
+        materialize_live_virtual_object_2 as *const () as usize,
+        materialize_live_virtual_object_state as *const () as usize,
+        materialize_virtual_arguments as *const () as usize,
+        write_global as *const () as usize,
+        write_global_declarative as *const () as usize,
+        write_captured as *const () as usize,
+        frame_write_captured as *const () as usize,
+        runtime::check_preemption as *const () as usize,
+        runtime::compact_loop_roots as *const () as usize,
+        runtime::release_call_roots as *const () as usize,
+        runtime::mark_top_exit_frame_construct as *const () as usize,
         runtime::clone_root as *const () as usize,
         runtime::profile_event as *const () as usize,
         runtime::profile_boundary as *const () as usize,
@@ -1157,6 +2268,10 @@ fn forgets_facts(helper: usize) -> bool {
     {
         return false;
     }
+    #[cfg(test)]
+    if helper == runtime::collect_at_call as *const () as usize {
+        return false;
+    }
     #[cfg(not(feature = "trace"))]
     if helper == construct_apply_forward_receiver as *const () as usize
         || helper == construct_initialized_apply_forward as *const () as usize
@@ -1166,7 +2281,67 @@ fn forgets_facts(helper: usize) -> bool {
     true
 }
 
+/// Whether `function` or any transitively inlined callee needs a binding-env
+/// poison guard for global/captured accesses.
+fn needs_binding_env_guard_recursive(function: &Function, selected: &Selected) -> bool {
+    if function.plan.needs_binding_env_guard() {
+        return true;
+    }
+    for site in selected.calls.values() {
+        for target in &site.targets {
+            if let Call::Inline(callee, callee_selected) = target
+                && needs_binding_env_guard_recursive(callee, callee_selected)
+            {
+                return true;
+            }
+        }
+    }
+    for site in selected.constructs.values() {
+        if let ConstructSite::Ordinary(site) = site
+            && let Call::Inline(callee, callee_selected) = &site.target
+            && needs_binding_env_guard_recursive(callee, callee_selected)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `function` or any transitively inlined callee can enter a loop
+/// kernel that makes JS calls (which could poison binding environments).
+fn has_calling_loop_site_recursive(function: &Function, selected: &Selected) -> bool {
+    if function
+        .plan
+        .loops
+        .iter()
+        .any(super::super::loops::Site::has_calls)
+    {
+        return true;
+    }
+    for site in selected.calls.values() {
+        for target in &site.targets {
+            if let Call::Inline(callee, callee_selected) = target
+                && has_calling_loop_site_recursive(callee, callee_selected)
+            {
+                return true;
+            }
+        }
+    }
+    for site in selected.constructs.values() {
+        if let ConstructSite::Ordinary(site) = site
+            && let Call::Inline(callee, callee_selected) = &site.target
+            && has_calling_loop_site_recursive(callee, callee_selected)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn plan_opaque_pcs(function: &Function) -> FxHashSet<u32> {
+    if function.plan.has_virtual_arguments {
+        return FxHashSet::default();
+    }
     let ops = &function.plan.operations;
     let has_pc = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).is_ok();
     function
@@ -1178,6 +2353,736 @@ fn plan_opaque_pcs(function: &Function) -> FxHashSet<u32> {
         .collect()
 }
 
+fn compute_reachable_ops(ops: &[Operation], opaque: &FxHashSet<u32>) -> Vec<bool> {
+    let mut reachable = vec![false; ops.len()];
+    if ops.is_empty() {
+        return reachable;
+    }
+    let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+    let mut worklist = Vec::with_capacity(ops.len());
+    reachable[0] = true;
+    worklist.push(0);
+    for (idx, op) in ops.iter().enumerate() {
+        if opaque.contains(&op.pc) && !reachable[idx] {
+            reachable[idx] = true;
+            worklist.push(idx);
+        }
+    }
+    while let Some(idx) = worklist.pop() {
+        let op = &ops[idx];
+        let fallthrough = op.step.falls_through().then_some(op.next);
+        for succ_pc in op.target.into_iter().chain(fallthrough) {
+            if let Some(succ_idx) = index_of(succ_pc)
+                && !reachable[succ_idx]
+            {
+                reachable[succ_idx] = true;
+                worklist.push(succ_idx);
+            }
+        }
+    }
+    reachable
+}
+
+/// Returns true when the edge `op -> succ_pc` is a forward, pure control-flow
+/// transition with zero writes or side effects, so lazy materialization can
+/// safely deopt to `frame.misses[&op.pc]` if the root table is full.
+fn is_pure_control_edge(op: &Operation, succ_pc: u32) -> bool {
+    succ_pc > op.pc
+        && match op.step {
+            Step::Jump
+            | Step::Primitive(Primitive::BooleanBranch(_, _) | Primitive::NullishBranch(_, _)) => {
+                true
+            }
+            Step::Primitive(Primitive::IntegerBranch(_, _, cc)) => cc != IntCC::NotEqual,
+            _ => false,
+        }
+}
+
+/// Detects a single deferred nested `FinalShapeInit` child constructed inside
+/// a pure `FinalShapeInit` constructor and stored directly into `this.<key>`
+/// (e.g. `this.color = new Color(0, 0, 0)` inside `IntersectionInfo`).
+fn detect_staged_deferred_child(site: &OrdinaryConstructSite) -> Option<DeferredChildSpec> {
+    if !site.pure {
+        return None;
+    }
+    let Call::Inline(ctor_fn, ctor_selected) = &site.target else {
+        return None;
+    };
+    let init = ctor_fn.plan.final_shape_init.as_ref()?;
+    let ops = &ctor_fn.plan.operations;
+    let empty_opaque = FxHashSet::default();
+    let ctor_classes = ctor_fn
+        .plan
+        .value_classes(ctor_fn.key.arguments + 2, &empty_opaque);
+
+    for (store_idx, store_op) in ops.iter().enumerate() {
+        let Step::Store(_, src, _) = store_op.step else {
+            continue;
+        };
+        let Some(&ctor_field_idx) = init.pc_to_slot.get(&store_op.pc) else {
+            continue;
+        };
+        let src_class = ctor_classes.register(store_idx, src);
+        let Some(ClassOrigin::Result(child_idx)) = ctor_classes.origin(src_class) else {
+            continue;
+        };
+        if child_idx >= store_idx {
+            continue;
+        }
+        // Require straight-line flow from child construction to its staged store.
+        if ops[child_idx..store_idx]
+            .iter()
+            .any(|op| op.target.is_some() || matches!(op.step, Step::Return))
+        {
+            continue;
+        }
+        let child_op = &ops[child_idx];
+        if !matches!(child_op.step, Step::Construct(_)) {
+            continue;
+        }
+        let Some(ConstructSite::Ordinary(child_site)) = ctor_selected.constructs.get(&child_op.pc)
+        else {
+            continue;
+        };
+        let Some(child_meta) = VirtualConstructMeta::prepare(child_site) else {
+            continue;
+        };
+        // Ensure `src_class` is not observed anywhere else inside `ctor_fn`.
+        let mut safe = true;
+        for (idx, op) in ops.iter().enumerate() {
+            if idx == child_idx {
+                continue;
+            }
+            if idx == store_idx {
+                if let Step::Store(target, _, _) = op.step
+                    && ctor_classes.register(idx, target) == src_class
+                {
+                    safe = false;
+                    break;
+                }
+                continue;
+            }
+            match op.step {
+                Step::Push(_)
+                | Step::Pop(_)
+                | Step::Accumulator(_)
+                | Step::FromAccumulator(_)
+                | Step::Primitive(Primitive::Move(_, _)) => {}
+                Step::Return => {
+                    if ctor_classes.accumulator(idx) == src_class {
+                        safe = false;
+                        break;
+                    }
+                }
+                _ => {
+                    let state = ctor_classes.state(idx);
+                    let mut reads = op.reads;
+                    while reads != 0 {
+                        let reg = reads.trailing_zeros() as usize;
+                        reads &= reads - 1;
+                        if state[reg] == src_class {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if !safe {
+                        break;
+                    }
+                    if matches!(op.step, Step::Call(_) | Step::Construct(_))
+                        && (0..op.depth).any(|s| ctor_classes.operand(idx, s) == src_class)
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if safe {
+            return Some(DeferredChildSpec {
+                key: init.keys[ctor_field_idx].clone(),
+                ctor_field_idx,
+                child_pc: child_op.pc,
+                child_meta,
+            });
+        }
+    }
+    None
+}
+
+/// Registry of ordered own-property key sequences (states) for a growing virtual
+/// object group sharing a `(base_shape_addr, deferred_key)`.
+struct StateRegistry {
+    state_lists: Vec<Vec<PropertyKey>>,
+    union_keys: Vec<PropertyKey>,
+    locked: bool,
+}
+
+impl StateRegistry {
+    fn new() -> Self {
+        Self {
+            state_lists: Vec::new(),
+            union_keys: Vec::new(),
+            locked: false,
+        }
+    }
+
+    fn from_layout(layout: &VirtualStateLayout, union_keys: &[PropertyKey]) -> Self {
+        Self {
+            state_lists: layout.state_keys.iter().map(|ks| ks.to_vec()).collect(),
+            union_keys: union_keys.to_vec(),
+            locked: true,
+        }
+    }
+
+    fn find(&self, keys: &[PropertyKey]) -> Option<usize> {
+        self.state_lists.iter().position(|ks| ks.as_slice() == keys)
+    }
+
+    fn intern(&mut self, keys: Vec<PropertyKey>) -> Option<usize> {
+        if let Some(idx) = self.find(&keys) {
+            return Some(idx);
+        }
+        if self.locked || self.state_lists.len() >= MAX_VIRTUAL_STATES {
+            return None;
+        }
+        for key in &keys {
+            if !self.union_keys.contains(key) {
+                if self.union_keys.len() >= MAX_VIRTUAL_FIELDS {
+                    return None;
+                }
+                self.union_keys.push(key.clone());
+            }
+        }
+        let idx = self.state_lists.len();
+        self.state_lists.push(keys);
+        Some(idx)
+    }
+
+    fn transition(&mut self, state_id: usize, key: &PropertyKey) -> Option<usize> {
+        if self.state_lists[state_id].contains(key) {
+            return Some(state_id);
+        }
+        let mut next = self.state_lists[state_id].clone();
+        next.push(key.clone());
+        self.intern(next)
+    }
+}
+
+/// Discovered multi-state layout metadata for a growing virtual group before
+/// Cranelift SSA variables are allocated.
+struct GrowingGroupInfo {
+    state_keys: Rc<[Rc<[PropertyKey]>]>,
+    state_shape_addrs: Rc<[usize]>,
+    union_keys: Rc<[PropertyKey]>,
+    table: Option<Box<VirtualStateTable>>,
+    existing_table_ptr: Option<usize>,
+}
+
+/// Result of analyzing a callee that returns a freshly constructed virtual
+/// object (possibly growing with post-construction stores and/or a deferred child).
+struct CalleeReturnVirtual {
+    meta: VirtualConstructMeta,
+    deferred: Option<DeferredChildSpec>,
+    exit_key_lists: Vec<Vec<PropertyKey>>,
+    all_key_lists: Vec<Vec<PropertyKey>>,
+}
+
+/// Optimistically propagates `VirtualSpec` across `ClassOrigin::Merge` classes
+/// whose reachable incoming classes all agree on the same `(base_shape_addr, deferred_key)`.
+fn propagate_merge_virtuals(
+    function: &Function,
+    classes: &ValueClasses,
+    opaque: &FxHashSet<u32>,
+    reachable: &[bool],
+    can_return: &[bool],
+    afters: &[[u32; super::VALUE_LOCATIONS]],
+    candidates: &mut FxHashMap<u32, VirtualSpec>,
+) {
+    #[derive(Clone)]
+    enum MergeState {
+        Unknown,
+        Known(VirtualSpec),
+        Invalid,
+    }
+
+    let ops = &function.plan.operations;
+    let register_count = function.code().register_count as usize;
+    let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+
+    let mut merge_locs: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+    for (succ_idx, op) in ops.iter().enumerate() {
+        if succ_idx == 0 || !reachable[succ_idx] || !can_return[succ_idx] || opaque.contains(&op.pc)
+        {
+            continue;
+        }
+        let succ_live = function.plan.live_registers(op.pc);
+        let state = classes.state(succ_idx);
+        let mut consider = |loc: usize| {
+            let cls = state[loc];
+            if cls != 0
+                && !candidates.contains_key(&cls)
+                && classes.origin(cls) == Some(ClassOrigin::Merge(succ_idx))
+            {
+                merge_locs.insert(cls, (succ_idx, loc));
+            }
+        };
+        for r in 0..register_count {
+            if succ_live & (1_u64 << r) != 0 {
+                consider(r);
+            }
+        }
+        for slot in 0..op.depth {
+            consider(MAX_REGISTERS + slot);
+        }
+        consider(ACCUMULATOR_LOCATION);
+    }
+
+    if merge_locs.is_empty() {
+        return;
+    }
+
+    let mut preds_of: Vec<Vec<usize>> = vec![Vec::new(); ops.len()];
+    for (pred_idx, op) in ops.iter().enumerate() {
+        if !reachable[pred_idx] || !can_return[pred_idx] {
+            continue;
+        }
+        let fallthrough = op.step.falls_through().then_some(op.next);
+        for succ_pc in op.target.into_iter().chain(fallthrough) {
+            if let Some(succ_idx) = index_of(succ_pc) {
+                preds_of[succ_idx].push(pred_idx);
+            }
+        }
+    }
+
+    let mut merge_classes: Vec<u32> = merge_locs.keys().copied().collect();
+    merge_classes.sort_unstable();
+    let mut incoming: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut states: FxHashMap<u32, MergeState> = FxHashMap::default();
+    for &cls in &merge_classes {
+        let (succ_idx, loc) = merge_locs[&cls];
+        let mut in_list = Vec::with_capacity(preds_of[succ_idx].len());
+        for &pred_idx in &preds_of[succ_idx] {
+            in_list.push(afters[pred_idx][loc]);
+        }
+        incoming.insert(cls, in_list);
+        states.insert(cls, MergeState::Unknown);
+    }
+
+    let merge_spec = |prev: &mut Option<VirtualSpec>, spec: &VirtualSpec| -> bool {
+        match prev {
+            None => {
+                *prev = Some(spec.clone());
+                true
+            }
+            Some(existing)
+                if existing.base_shape_addr == spec.base_shape_addr
+                    && existing.deferred_key == spec.deferred_key =>
+            {
+                if existing.final_shape_addr != spec.final_shape_addr || spec.growing {
+                    existing.growing = true;
+                }
+                true
+            }
+            Some(_) => false,
+        }
+    };
+
+    loop {
+        let mut changed = false;
+        for &cls in &merge_classes {
+            let cur = states[&cls].clone();
+            if matches!(cur, MergeState::Invalid) {
+                continue;
+            }
+            let ins = &incoming[&cls];
+            if ins.is_empty() {
+                states.insert(cls, MergeState::Invalid);
+                changed = true;
+                continue;
+            }
+            let mut resolved = match cur {
+                MergeState::Known(spec) => Some(spec),
+                MergeState::Unknown => None,
+                MergeState::Invalid => unreachable!(),
+            };
+            let mut invalid = false;
+            for &in_cls in ins {
+                if in_cls == cls {
+                    continue;
+                }
+                if let Some(spec) = candidates.get(&in_cls) {
+                    if !merge_spec(&mut resolved, spec) {
+                        invalid = true;
+                        break;
+                    }
+                } else if let Some(in_state) = states.get(&in_cls) {
+                    match in_state {
+                        MergeState::Invalid => {
+                            invalid = true;
+                            break;
+                        }
+                        MergeState::Known(spec) => {
+                            if !merge_spec(&mut resolved, spec) {
+                                invalid = true;
+                                break;
+                            }
+                        }
+                        MergeState::Unknown => {}
+                    }
+                } else {
+                    invalid = true;
+                    break;
+                }
+            }
+            if invalid {
+                states.insert(cls, MergeState::Invalid);
+                changed = true;
+            } else if let Some(spec) = resolved {
+                let was_different = match &states[&cls] {
+                    MergeState::Unknown => true,
+                    MergeState::Known(prev) => prev.growing != spec.growing,
+                    MergeState::Invalid => false,
+                };
+                if was_different {
+                    states.insert(cls, MergeState::Known(spec));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for &cls in &merge_classes {
+        if let MergeState::Known(spec) = &states[&cls] {
+            candidates.insert(cls, spec.clone());
+        }
+    }
+}
+
+/// Discovers exact per-path property-addition state machines for any virtual
+/// candidate group `(base_shape_addr, deferred_key)` that grows after construction
+/// or merges differing shapes from the same base shape.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn discover_growing_states(
+    function: &Function,
+    classes: &ValueClasses,
+    reachable: &[bool],
+    can_return: &[bool],
+    afters: &[[u32; super::VALUE_LOCATIONS]],
+    candidates: &mut FxHashMap<u32, VirtualSpec>,
+    init_state_lists: &FxHashMap<u32, Vec<Vec<PropertyKey>>>,
+    extra_state_lists: &FxHashMap<u32, Vec<Vec<PropertyKey>>>,
+    local_metas: &mut FxHashMap<u32, (u32, bool, VirtualConstructMeta, Option<DeferredChildSpec>)>,
+    return_virtual: Option<(u32, &VirtualObject)>,
+) -> (
+    FxHashMap<(usize, DeferredKey), GrowingGroupInfo>,
+    FxHashMap<(usize, u32), u32>,
+) {
+    let ops = &function.plan.operations;
+    let register_count = function.code().register_count as usize;
+    let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+
+    let mut group_classes: FxHashMap<(usize, DeferredKey), Vec<u32>> = FxHashMap::default();
+    let mut group_needs_growing: FxHashSet<(usize, DeferredKey)> = FxHashSet::default();
+    let mut group_first_shape: FxHashMap<(usize, DeferredKey), usize> = FxHashMap::default();
+
+    for (&cls, spec) in candidates.iter() {
+        if matches!(classes.origin(cls), Some(ClassOrigin::Input(_))) {
+            continue;
+        }
+        let gkey = spec.group_key();
+        group_classes.entry(gkey.clone()).or_default().push(cls);
+        if spec.growing {
+            group_needs_growing.insert(gkey.clone());
+        }
+        if init_state_lists.get(&cls).is_some_and(|ls| ls.len() > 1)
+            || extra_state_lists.get(&cls).is_some_and(|ls| ls.len() > 1)
+        {
+            group_needs_growing.insert(gkey.clone());
+        }
+        match group_first_shape.entry(gkey.clone()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(spec.final_shape_addr);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != spec.final_shape_addr {
+                    group_needs_growing.insert(gkey);
+                }
+            }
+        }
+    }
+
+    if let Some((_, ret_vobj)) = return_virtual
+        && ret_vobj.states.is_some()
+    {
+        group_needs_growing.insert(ret_vobj.spec().group_key());
+    }
+
+    // Check for any post-construction own-property addition on a candidate class.
+    for (op_index, op) in ops.iter().enumerate() {
+        if !reachable[op_index] || !can_return[op_index] {
+            continue;
+        }
+        if let Step::Store(target, _, ic_index) = op.step {
+            let cls = classes.register(op_index, target);
+            if matches!(classes.origin(cls), Some(ClassOrigin::Input(_))) {
+                continue;
+            }
+            if let Some(spec) = candidates.get(&cls) {
+                let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                if !spec.keys.contains(&key) {
+                    group_needs_growing.insert(spec.group_key());
+                }
+            }
+        }
+    }
+
+    if group_needs_growing.is_empty() {
+        return (FxHashMap::default(), FxHashMap::default());
+    }
+
+    let mut growing_groups: FxHashMap<(usize, DeferredKey), GrowingGroupInfo> =
+        FxHashMap::default();
+    let mut op_states: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+
+    for gkey in group_needs_growing {
+        let Some(mut members) = group_classes.remove(&gkey) else {
+            continue;
+        };
+        members.sort_unstable();
+        let member_set: FxHashSet<u32> = members.iter().copied().collect();
+
+        let inherited_layout = return_virtual.and_then(|(_, rv)| {
+            (rv.spec().group_key() == gkey)
+                .then(|| rv.states.as_ref().map(|l| (l, rv.keys.as_ref())))
+                .flatten()
+        });
+
+        let mut registry = if let Some((layout, union_keys)) = inherited_layout {
+            StateRegistry::from_layout(layout, union_keys)
+        } else {
+            StateRegistry::new()
+        };
+
+        let mut ok = true;
+        for &cls in &members {
+            if let Some(lists) = init_state_lists.get(&cls) {
+                for ks in lists {
+                    if registry.intern(ks.clone()).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            if let Some(lists) = extra_state_lists.get(&cls) {
+                for ks in lists {
+                    if registry.intern(ks.clone()).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let mut in_masks: Vec<FxHashMap<u32, u32>> = vec![FxHashMap::default(); ops.len()];
+        let mut worklist: Vec<usize> = Vec::new();
+        for (op_index, op) in ops.iter().enumerate() {
+            if !reachable[op_index] || !can_return[op_index] {
+                continue;
+            }
+            if matches!(op.step, Step::Construct(_) | Step::Call(_)) {
+                let res = classes.result(op_index, 0);
+                if member_set.contains(&res) && init_state_lists.contains_key(&res) {
+                    worklist.push(op_index);
+                }
+            }
+        }
+
+        while let Some(op_index) = worklist.pop() {
+            let op = &ops[op_index];
+            let mut out = in_masks[op_index].clone();
+            match op.step {
+                Step::Construct(_) | Step::Call(_) => {
+                    let res = classes.result(op_index, 0);
+                    if member_set.contains(&res)
+                        && let Some(lists) = init_state_lists.get(&res)
+                    {
+                        let mut mask = 0u32;
+                        for ks in lists {
+                            let Some(id) = registry.find(ks) else {
+                                ok = false;
+                                break;
+                            };
+                            mask |= 1u32 << id;
+                        }
+                        if !ok {
+                            break;
+                        }
+                        out.insert(res, mask);
+                    }
+                }
+                Step::Store(target, _, ic_index) => {
+                    let cls = classes.register(op_index, target);
+                    if let Some(&cur_mask) = out.get(&cls) {
+                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                        let mut new_mask = 0u32;
+                        let mut bits = cur_mask;
+                        while bits != 0 {
+                            let s = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let Some(next_s) = registry.transition(s, &key) else {
+                                ok = false;
+                                break;
+                            };
+                            new_mask |= 1u32 << next_s;
+                        }
+                        if !ok {
+                            break;
+                        }
+                        out.insert(cls, new_mask);
+                    }
+                }
+                _ => {}
+            }
+            if out.is_empty() {
+                continue;
+            }
+            let after = &afters[op_index];
+            let fallthrough = op.step.falls_through().then_some(op.next);
+            for succ_pc in op.target.into_iter().chain(fallthrough) {
+                let Some(succ_idx) = index_of(succ_pc) else {
+                    continue;
+                };
+                if !reachable[succ_idx] || !can_return[succ_idx] {
+                    continue;
+                }
+                let succ_op = &ops[succ_idx];
+                let succ_live = function.plan.live_registers(succ_pc);
+                let succ_state = classes.state(succ_idx);
+                let mut changed = false;
+                let mut propagate = |loc: usize| {
+                    let src = after[loc];
+                    let dst = succ_state[loc];
+                    if let Some(&mask) = out.get(&src)
+                        && member_set.contains(&dst)
+                    {
+                        let entry = in_masks[succ_idx].entry(dst).or_insert(0);
+                        if (*entry | mask) != *entry {
+                            *entry |= mask;
+                            changed = true;
+                        }
+                    }
+                };
+                for r in 0..register_count {
+                    if succ_live & (1_u64 << r) != 0 {
+                        propagate(r);
+                    }
+                }
+                for slot in 0..succ_op.depth {
+                    propagate(MAX_REGISTERS + slot);
+                }
+                propagate(ACCUMULATOR_LOCATION);
+                if changed {
+                    worklist.push(succ_idx);
+                }
+            }
+        }
+        if !ok || registry.state_lists.is_empty() {
+            continue;
+        }
+
+        // Build or reuse the `VirtualStateTable` and widen every construct meta guard
+        // in this group so prototype setter checks cover all union keys.
+        let group_info = if let Some((layout, _)) = inherited_layout {
+            let mut guards_ok = true;
+            for &cls in &members {
+                if let Some((_, true, meta, _)) = local_metas.get_mut(&cls)
+                    && meta.widen_guard_keys(&registry.union_keys).is_none()
+                {
+                    guards_ok = false;
+                    break;
+                }
+            }
+            if !guards_ok {
+                continue;
+            }
+            GrowingGroupInfo {
+                state_keys: Rc::clone(&layout.state_keys),
+                state_shape_addrs: Rc::clone(&layout.state_shape_addrs),
+                union_keys: Rc::from(registry.union_keys.as_slice()),
+                table: None,
+                existing_table_ptr: Some(layout.table_ptr),
+            }
+        } else {
+            let Some(&rep_cls) = members.iter().find(|cls| local_metas.contains_key(*cls)) else {
+                continue;
+            };
+            let Some((_, _, rep_meta, _)) = local_metas.get_mut(&rep_cls) else {
+                continue;
+            };
+            let Some(table) =
+                rep_meta.extend_with_states(&registry.state_lists, &registry.union_keys)
+            else {
+                continue;
+            };
+            let mut guards_ok = true;
+            for &cls in &members {
+                if cls == rep_cls {
+                    continue;
+                }
+                if let Some((_, true, meta, _)) = local_metas.get_mut(&cls)
+                    && meta.widen_guard_keys(&registry.union_keys).is_none()
+                {
+                    guards_ok = false;
+                    break;
+                }
+            }
+            if !guards_ok {
+                continue;
+            }
+            let state_keys: Rc<[Rc<[PropertyKey]>]> =
+                table.entries.iter().map(|e| Rc::clone(&e.keys)).collect();
+            let state_shape_addrs: Rc<[usize]> =
+                table.entries.iter().map(|e| e.final_shape_addr).collect();
+            GrowingGroupInfo {
+                state_keys,
+                state_shape_addrs,
+                union_keys: Rc::from(registry.union_keys.as_slice()),
+                table: Some(Box::new(table)),
+                existing_table_ptr: None,
+            }
+        };
+
+        for &cls in &members {
+            if let Some(spec) = candidates.get_mut(&cls) {
+                spec.keys = Rc::clone(&group_info.union_keys);
+                spec.growing = true;
+            }
+        }
+        for (op_index, map) in in_masks.into_iter().enumerate() {
+            for (cls, mask) in map {
+                if mask != 0 {
+                    op_states.insert((op_index, cls), mask);
+                }
+            }
+        }
+        growing_groups.insert(gkey, group_info);
+    }
+
+    (growing_groups, op_states)
+}
+
 /// Returns the set of candidate `ValueClasses` in `function` that escape and
 /// therefore must remain heap-allocated.
 #[allow(clippy::too_many_arguments)]
@@ -1186,8 +3091,12 @@ fn find_escaped_classes(
     selected: &Selected,
     classes: &ValueClasses,
     opaque: &FxHashSet<u32>,
+    reachable: &[bool],
     can_return: &[bool],
+    afters: &[[u32; super::VALUE_LOCATIONS]],
     candidates: &FxHashMap<u32, VirtualSpec>,
+    growing_groups: &FxHashMap<(usize, DeferredKey), GrowingGroupInfo>,
+    op_states: &FxHashMap<(usize, u32), u32>,
     allowed_return_class: Option<u32>,
     self_materializes: bool,
 ) -> FxHashSet<u32> {
@@ -1204,6 +3113,11 @@ fn find_escaped_classes(
             escaped.insert(class);
         }
     };
+    if function.plan.has_virtual_arguments {
+        for index in 2..=function.key.arguments + 1 {
+            escape(&mut escaped, ValueClasses::input(index));
+        }
+    }
     let escape_live_state =
         |escaped: &mut FxHashSet<u32>, state: &[u32], live_regs: u64, depth: usize| {
             for (r, &class) in state.iter().enumerate().take(register_count) {
@@ -1217,7 +3131,23 @@ fn find_escaped_classes(
             escape(escaped, state[ACCUMULATOR_LOCATION]);
         };
 
+    // Collect loop intervals `(header_idx, header_pc, latch_pc)` so lazy
+    // materialization never fires for a virtual live across an enclosing loop.
+    let loops: Vec<(usize, u32, u32)> = ops
+        .iter()
+        .filter_map(|op| {
+            let target = op.target?;
+            (target <= op.pc)
+                .then(|| index_of(target).map(|header_idx| (header_idx, target, op.pc)))
+                .flatten()
+        })
+        .collect();
+
+    // Pass 1: operation-level escape checks.
     for (op_index, op) in ops.iter().enumerate() {
+        if !reachable[op_index] {
+            continue;
+        }
         let state = classes.state(op_index);
 
         // Loop kernels execute outside this frame's SSA tracking.
@@ -1227,78 +3157,26 @@ fn find_escaped_classes(
             }
         }
 
-        // No loop-carried virtuals: keeps loop compaction and loop phis simple and sound.
-        if matches!(op.step, Step::LoopIteration) {
-            escape_live_state(
-                &mut escaped,
-                state,
-                function.plan.live_registers(op.pc),
-                op.depth,
-            );
-        }
-
-        let after = classes.transfer_copy(op_index, op);
-
-        if let Some(target) = op.target
-            && target <= op.pc
-        {
-            escape_live_state(
-                &mut escaped,
-                state,
-                function.plan.live_registers(op.pc),
-                op.depth,
-            );
-            if let Some(target_idx) = index_of(target) {
-                let target_op = &ops[target_idx];
-                let target_live = function.plan.live_registers(target);
-                escape_live_state(&mut escaped, &after, target_live, target_op.depth);
-                escape_live_state(
-                    &mut escaped,
-                    classes.state(target_idx),
-                    target_live,
-                    target_op.depth,
-                );
-            }
-        }
-
-        // Merge-loss check: if a live virtual loses its identity at a CFG join
-        // (including into a `!can_return` block, where `emit_miss` would fail
-        // to recognize it), it must escape.
-        let fallthrough = op.step.falls_through().then_some(op.next);
-        for succ_pc in op.target.into_iter().chain(fallthrough) {
-            if let Some(succ_idx) = index_of(succ_pc) {
-                let succ_op = &ops[succ_idx];
-                let succ_live = function.plan.live_registers(succ_pc);
-                let succ_state = classes.state(succ_idx);
-                for r in 0..register_count {
-                    let class = after[r];
-                    if succ_live & (1_u64 << r) != 0
-                        && candidates.contains_key(&class)
-                        && succ_state[r] != class
-                    {
-                        escaped.insert(class);
-                    }
-                }
-                for slot in 0..succ_op.depth {
-                    let class = after[MAX_REGISTERS + slot];
-                    if candidates.contains_key(&class) && succ_state[MAX_REGISTERS + slot] != class
-                    {
-                        escaped.insert(class);
-                    }
-                }
-                let acc_class = after[ACCUMULATOR_LOCATION];
-                if candidates.contains_key(&acc_class)
-                    && succ_state[ACCUMULATOR_LOCATION] != acc_class
-                {
-                    escaped.insert(acc_class);
-                }
-            }
-        }
-
         // Cold blocks that can never reach `Step::Return` (e.g. `throw` paths)
         // jump straight to `miss` during lowering, materializing any live virtuals.
         if !can_return[op_index] {
             continue;
+        }
+
+        // Guard against self-clobbering: if an op produces a virtual class `res`
+        // that is still live in `state` before the op runs, escape it.
+        if matches!(op.step, Step::Construct(_) | Step::Call(_)) {
+            let res = classes.result(op_index, 0);
+            if candidates.contains_key(&res) {
+                let live_regs = function.plan.live_registers(op.pc);
+                let live_before = (0..register_count)
+                    .any(|r| live_regs & (1_u64 << r) != 0 && state[r] == res)
+                    || (0..op.depth).any(|slot| state[MAX_REGISTERS + slot] == res)
+                    || state[ACCUMULATOR_LOCATION] == res;
+                if live_before {
+                    escaped.insert(res);
+                }
+            }
         }
 
         match op.step {
@@ -1309,6 +3187,8 @@ fn find_escaped_classes(
             | Step::Push(_)
             | Step::Pop(_)
             | Step::PopBinding
+            | Step::DefVar(_)
+            | Step::VirtualArguments(..)
             | Step::CheckReturn
             | Step::Jump
             | Step::LoopIteration
@@ -1324,14 +3204,40 @@ fn find_escaped_classes(
                 if let Some(spec) = candidates.get(&class) {
                     let ic = &function.code().ic[ic_index];
                     let key: PropertyKey = ic.name.clone().into();
-                    let own = spec.keys.contains(&key);
-                    let inherited = !own
-                        && ic
-                            .native_inherited_slots()
-                            .iter()
-                            .any(|entry| entry.receiver_shape() == spec.final_shape_addr);
-                    if !own && !inherited {
+                    if spec.growing
+                        && let Some(group) = growing_groups.get(&spec.group_key())
+                        && let Some(&mask) = op_states.get(&(op_index, class))
+                    {
+                        let inherited_slots = ic.native_inherited_slots();
+                        let mut any_supported = false;
+                        let mut bits = mask;
+                        while bits != 0 {
+                            let s = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if group.state_keys[s].contains(&key)
+                                || inherited_slots.iter().any(|entry| {
+                                    entry.receiver_shape() == group.state_shape_addrs[s]
+                                })
+                            {
+                                any_supported = true;
+                                break;
+                            }
+                        }
+                        if !any_supported {
+                            escaped.insert(class);
+                        }
+                    } else if spec.growing {
                         escaped.insert(class);
+                    } else {
+                        let own = spec.keys.contains(&key);
+                        let inherited = !own
+                            && ic
+                                .native_inherited_slots()
+                                .iter()
+                                .any(|entry| entry.receiver_shape() == spec.final_shape_addr);
+                        if !own && !inherited {
+                            escaped.insert(class);
+                        }
                     }
                 }
             }
@@ -1341,13 +3247,26 @@ fn find_escaped_classes(
                 let target_class = classes.register(op_index, target);
                 if let Some(spec) = candidates.get(&target_class) {
                     let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
-                    if !spec.keys.contains(&key) {
+                    if spec.growing {
+                        if !growing_groups.contains_key(&spec.group_key())
+                            || !op_states.contains_key(&(op_index, target_class))
+                            || !spec.keys.contains(&key)
+                        {
+                            escaped.insert(target_class);
+                        }
+                    } else if !spec.keys.contains(&key) {
                         escaped.insert(target_class);
                     }
                 }
             }
             Step::Construct(argc) => {
-                if selected.boundary_calls.contains(&op.pc) {
+                let materializes = selected.boundary_calls.contains(&op.pc)
+                    || matches!(
+                        selected.constructs.get(&op.pc),
+                        Some(ConstructSite::Ordinary(site))
+                            if matches!(site.target, Call::Native(_, _, true, _))
+                    );
+                if materializes {
                     escape_live_state(
                         &mut escaped,
                         state,
@@ -1373,7 +3292,7 @@ fn find_escaped_classes(
                 } else if let Some(site) = selected.calls.get(&op.pc) {
                     let materializes = site.boundary
                         || site.targets.iter().any(|target| {
-                            matches!(target, Call::Native(_, _, true))
+                            matches!(target, Call::Native(_, _, true, _))
                                 || (matches!(target, Call::SelfRecursive(_)) && self_materializes)
                         });
                     if materializes {
@@ -1396,13 +3315,14 @@ fn find_escaped_classes(
                             let class = classes.operand(op_index, first + input_idx);
                             if let Some(spec) = candidates.get(&class)
                                 && !escaped.contains(&class)
-                                && callee_input_escapes(
-                                    callee,
-                                    callee_selected,
-                                    input_idx,
-                                    spec,
-                                    self_materializes,
-                                )
+                                && (spec.growing
+                                    || callee_input_escapes(
+                                        callee,
+                                        callee_selected,
+                                        input_idx,
+                                        spec,
+                                        self_materializes,
+                                    ))
                             {
                                 escaped.insert(class);
                             }
@@ -1420,7 +3340,12 @@ fn find_escaped_classes(
             }
             Step::Return => {
                 let ret_class = classes.accumulator(op_index);
-                if Some(ret_class) != allowed_return_class {
+                if let Some(allowed) = allowed_return_class {
+                    if ret_class != allowed {
+                        escape(&mut escaped, ret_class);
+                    }
+                } else if matches!(classes.origin(ret_class), Some(ClassOrigin::Input(_))) {
+                    // Input virtuals must keep caller identity, so never live-materialize on return.
                     escape(&mut escaped, ret_class);
                 }
             }
@@ -1435,22 +3360,139 @@ fn find_escaped_classes(
         }
     }
 
+    // Pass 2: fixed-point CFG edge validation (virtual-to-virtual copies,
+    // cold merge-loss lazy materialization, and loop root compaction limits).
+    let mut live_locs: Vec<usize> = Vec::with_capacity(register_count + super::MAX_OPERANDS + 1);
+    loop {
+        let prev_len = escaped.len();
+
+        for (pred_idx, pred_op) in ops.iter().enumerate() {
+            if !reachable[pred_idx] || !can_return[pred_idx] {
+                continue;
+            }
+            let after = &afters[pred_idx];
+            let fallthrough = pred_op.step.falls_through().then_some(pred_op.next);
+            for succ_pc in pred_op.target.into_iter().chain(fallthrough) {
+                let Some(succ_idx) = index_of(succ_pc) else {
+                    continue;
+                };
+                let succ_op = &ops[succ_idx];
+                let succ_live = function.plan.live_registers(succ_pc);
+                let succ_state = classes.state(succ_idx);
+                live_locs.clear();
+                for r in 0..register_count {
+                    if succ_live & (1_u64 << r) != 0 {
+                        live_locs.push(r);
+                    }
+                }
+                for slot in 0..succ_op.depth {
+                    live_locs.push(MAX_REGISTERS + slot);
+                }
+                live_locs.push(ACCUMULATOR_LOCATION);
+
+                let pure_edge = is_pure_control_edge(pred_op, succ_pc);
+                for &loc in &live_locs {
+                    let src = after[loc];
+                    let dst = succ_state[loc];
+                    let src_ok =
+                        src != 0 && candidates.contains_key(&src) && !escaped.contains(&src);
+                    let dst_ok =
+                        dst != 0 && candidates.contains_key(&dst) && !escaped.contains(&dst);
+                    if dst_ok && src == dst {
+                        continue;
+                    }
+                    if dst_ok && src_ok {
+                        let compatible = candidates[&src].compatible_with(&candidates[&dst]);
+                        let is_input = matches!(classes.origin(src), Some(ClassOrigin::Input(_)));
+                        let aliased = live_locs
+                            .iter()
+                            .any(|&loc2| loc2 != loc && after[loc2] == src);
+                        if !compatible || is_input || aliased {
+                            escaped.insert(dst);
+                        }
+                    } else if dst_ok && !src_ok {
+                        escaped.insert(dst);
+                    } else if !dst_ok && src_ok {
+                        let is_input = matches!(classes.origin(src), Some(ClassOrigin::Input(_)));
+                        let identity_split = live_locs.iter().any(|&loc2| {
+                            after[loc2] == src && {
+                                let d2 = succ_state[loc2];
+                                d2 != 0 && candidates.contains_key(&d2) && !escaped.contains(&d2)
+                            }
+                        });
+                        let live_across_enclosing_loop =
+                            loops.iter().any(|&(h_idx, h_pc, l_pc)| {
+                                h_pc <= pred_op.pc
+                                    && pred_op.pc <= l_pc
+                                    && classes.state(h_idx).contains(&src)
+                            });
+                        if !pure_edge || is_input || identity_split || live_across_enclosing_loop {
+                            escaped.insert(src);
+                        }
+                    }
+                }
+            }
+
+            // Ensure `compact_loop_roots` never exceeds `MAX_LIVE_OWNERS`.
+            if matches!(pred_op.step, Step::Jump)
+                && let Some(target) = pred_op.target
+                && target < pred_op.pc
+                && let Some(target_idx) = index_of(target)
+            {
+                let target_live = function.plan.live_registers(target);
+                let target_state = classes.state(target_idx);
+                let mut total_slots = 0usize;
+                let mut seen_virtuals: FxHashSet<u32> = FxHashSet::default();
+                let mut count_loc = |loc: usize| {
+                    let cls = target_state[loc];
+                    if cls != 0 && candidates.contains_key(&cls) && !escaped.contains(&cls) {
+                        if seen_virtuals.insert(cls) {
+                            let spec = &candidates[&cls];
+                            total_slots += spec.keys.len() + spec.deferred_field_count;
+                        }
+                    } else {
+                        total_slots += 1;
+                    }
+                };
+                for r in 0..register_count {
+                    if target_live & (1_u64 << r) != 0 {
+                        count_loc(r);
+                    }
+                }
+                for slot in 0..pred_op.depth {
+                    count_loc(MAX_REGISTERS + slot);
+                }
+                count_loc(ACCUMULATOR_LOCATION);
+                if total_slots > MAX_LIVE_OWNERS {
+                    for cls in seen_virtuals {
+                        escaped.insert(cls);
+                    }
+                }
+            }
+        }
+
+        if escaped.len() == prev_len {
+            break;
+        }
+    }
+
     escaped
 }
 
-/// Checks if a monomorphic inlined `callee` returns a freshly constructed
-/// `FinalShapeInit` object on every `Step::Return` without letting it escape
-/// inside `callee`. Returns the `VirtualConstructMeta` describing its shape.
+/// Checks if an inlined `callee` returns a freshly constructed `FinalShapeInit`
+/// object (possibly growing with post-construction stores and/or a deferred child)
+/// on every `Step::Return` without letting it escape inside `callee`.
 fn callee_return_virtual(
     callee: &Function,
     callee_selected: &Selected,
     self_materializes: bool,
-) -> Option<VirtualConstructMeta> {
+) -> Option<CalleeReturnVirtual> {
     let opaque = plan_opaque_pcs(callee);
     let classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
-    let can_return = callee.plan.can_return_flags();
+    let can_return = &callee.plan.can_return;
 
     let mut ret_class: Option<u32> = None;
+    let mut return_indices: Vec<usize> = Vec::new();
     for (op_index, op) in callee.plan.operations.iter().enumerate() {
         if matches!(op.step, Step::Return) {
             let class = classes.accumulator(op_index);
@@ -1462,6 +3504,7 @@ fn callee_return_virtual(
                 Some(prev) if prev == class => {}
                 Some(_) => return None,
             }
+            return_indices.push(op_index);
         }
     }
     let ret_class = ret_class?;
@@ -1469,42 +3512,173 @@ fn callee_return_virtual(
         return None;
     };
     let src_op = &callee.plan.operations[src_idx];
-    let meta = match src_op.step {
+    let (meta, deferred, init_lists, extra_lists, is_construct) = match src_op.step {
         Step::Construct(_) => {
             let ConstructSite::Ordinary(site) = callee_selected.constructs.get(&src_op.pc)? else {
                 return None;
             };
-            VirtualConstructMeta::prepare(site)?
+            let meta = VirtualConstructMeta::prepare(site)?;
+            let deferred = detect_staged_deferred_child(site);
+            let init_keys = meta.template.keys.to_vec();
+            (meta, deferred, vec![init_keys], Vec::new(), true)
         }
         Step::Call(_) => {
             let site = callee_selected.calls.get(&src_op.pc)?;
-            if site.boundary || site.fn_call.is_some() || site.targets.len() != 1 {
+            if site.boundary
+                || site.fn_call.is_some()
+                || site.targets.is_empty()
+                || !site.targets.iter().all(|t| matches!(t, Call::Inline(..)))
+            {
                 return None;
             }
-            let Call::Inline(sub_callee, sub_selected) = &site.targets[0] else {
-                return None;
-            };
-            callee_return_virtual(sub_callee, sub_selected, self_materializes)?
+            let mut combined: Option<CalleeReturnVirtual> = None;
+            for target in &site.targets {
+                let Call::Inline(sub_callee, sub_selected) = target else {
+                    return None;
+                };
+                let crv = callee_return_virtual(sub_callee, sub_selected, self_materializes)?;
+                match &mut combined {
+                    None => combined = Some(crv),
+                    Some(prev) => {
+                        let prev_def = prev
+                            .deferred
+                            .as_ref()
+                            .map(|d| (&d.key, d.child_meta.template.final_shape_addr));
+                        let cur_def = crv
+                            .deferred
+                            .as_ref()
+                            .map(|d| (&d.key, d.child_meta.template.final_shape_addr));
+                        if prev.meta.base_shape_addr != crv.meta.base_shape_addr
+                            || prev_def != cur_def
+                        {
+                            return None;
+                        }
+                        for ks in crv.exit_key_lists {
+                            if !prev.exit_key_lists.contains(&ks) {
+                                prev.exit_key_lists.push(ks);
+                            }
+                        }
+                        for ks in crv.all_key_lists {
+                            if !prev.all_key_lists.contains(&ks) {
+                                prev.all_key_lists.push(ks);
+                            }
+                        }
+                    }
+                }
+            }
+            let combined = combined?;
+            (
+                combined.meta,
+                combined.deferred,
+                combined.exit_key_lists,
+                combined.all_key_lists,
+                false,
+            )
         }
         _ => return None,
     };
+
+    let deferred_key = deferred
+        .as_ref()
+        .map(|d| (d.key.clone(), d.child_meta.template.final_shape_addr));
+    let deferred_field_count = deferred
+        .as_ref()
+        .map_or(0, |d| d.child_meta.template.keys.len());
     let spec = VirtualSpec {
+        base_shape_addr: meta.base_shape_addr,
         final_shape_addr: meta.template.final_shape_addr,
         keys: Rc::clone(&meta.template.keys),
+        deferred_key,
+        deferred_field_count,
+        growing: init_lists.len() > 1 || extra_lists.len() > 1,
     };
+    let gkey = spec.group_key();
+
     let mut candidates = FxHashMap::default();
     candidates.insert(ret_class, spec);
+    let mut init_state_lists = FxHashMap::default();
+    init_state_lists.insert(ret_class, init_lists.clone());
+    let mut extra_state_lists = FxHashMap::default();
+    if !extra_lists.is_empty() {
+        extra_state_lists.insert(ret_class, extra_lists);
+    }
+    let mut local_metas = FxHashMap::default();
+    local_metas.insert(ret_class, (src_op.pc, is_construct, meta, deferred));
+
+    let reachable = compute_reachable_ops(&callee.plan.operations, &opaque);
+    let afters: Vec<_> = callee
+        .plan
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| classes.transfer_copy(idx, op))
+        .collect();
+
+    let (growing_groups, op_states) = discover_growing_states(
+        callee,
+        &classes,
+        &reachable,
+        can_return,
+        &afters,
+        &mut candidates,
+        &init_state_lists,
+        &extra_state_lists,
+        &mut local_metas,
+        None,
+    );
+
     let escaped = find_escaped_classes(
         callee,
         callee_selected,
         &classes,
         &opaque,
-        &can_return,
+        &reachable,
+        can_return,
+        &afters,
         &candidates,
+        &growing_groups,
+        &op_states,
         Some(ret_class),
         self_materializes,
     );
-    (!escaped.contains(&ret_class)).then_some(meta)
+    if escaped.contains(&ret_class) {
+        return None;
+    }
+
+    let (_, _, meta, deferred) = local_metas.remove(&ret_class)?;
+    if let Some(group) = growing_groups.get(&gkey) {
+        let mut exit_mask = 0u32;
+        for &ret_idx in &return_indices {
+            if let Some(&m) = op_states.get(&(ret_idx, ret_class)) {
+                exit_mask |= m;
+            }
+        }
+        let mut exit_key_lists = Vec::new();
+        let mut bits = exit_mask;
+        while bits != 0 {
+            let s = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            exit_key_lists.push(group.state_keys[s].to_vec());
+        }
+        if exit_key_lists.is_empty() {
+            return None;
+        }
+        let all_key_lists = group.state_keys.iter().map(|ks| ks.to_vec()).collect();
+        Some(CalleeReturnVirtual {
+            meta,
+            deferred,
+            exit_key_lists,
+            all_key_lists,
+        })
+    } else {
+        let keys = meta.template.keys.to_vec();
+        Some(CalleeReturnVirtual {
+            meta,
+            deferred,
+            exit_key_lists: vec![keys.clone()],
+            all_key_lists: vec![keys],
+        })
+    }
 }
 
 /// Returns `true` if passing a virtual object with `spec` as `input_idx` into
@@ -1516,22 +3690,36 @@ fn callee_input_escapes(
     spec: &VirtualSpec,
     self_materializes: bool,
 ) -> bool {
-    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 {
+    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 || spec.growing {
         return true;
     }
     let opaque = plan_opaque_pcs(callee);
     let classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
-    let can_return = callee.plan.can_return_flags();
+    let can_return = &callee.plan.can_return;
     let input_class = ValueClasses::input(input_idx);
     let mut candidates = FxHashMap::default();
     candidates.insert(input_class, spec.clone());
+    let reachable = compute_reachable_ops(&callee.plan.operations, &opaque);
+    let afters: Vec<_> = callee
+        .plan
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| classes.transfer_copy(idx, op))
+        .collect();
+    let empty_groups = FxHashMap::default();
+    let empty_states = FxHashMap::default();
     let escaped = find_escaped_classes(
         callee,
         callee_selected,
         &classes,
         &opaque,
-        &can_return,
+        &reachable,
+        can_return,
+        &afters,
         &candidates,
+        &empty_groups,
+        &empty_states,
         None,
         self_materializes,
     );
@@ -1543,12 +3731,13 @@ impl Emitter<'_, '_> {
     /// once or inside a loop body, so every `clobber()` / store / loop backedge
     /// sees and invalidates them uniformly.
     fn predeclare_global_values(&mut self, function: &Function, selected: &Selected) {
-        const MAX_CACHED_GLOBALS: usize = 16;
+        const MAX_CACHED_GLOBALS: usize = 24;
         fn collect(
             function: &Function,
             selected: &Selected,
             in_loop: bool,
             counts: &mut FxHashMap<GlobalValueKey, (u32, bool)>,
+            written: &mut FxHashSet<(usize, u32)>,
         ) {
             let loops: Vec<_> = function
                 .plan
@@ -1566,18 +3755,30 @@ impl Emitter<'_, '_> {
                     Step::Global(_, _, Some(cache))
                     | Step::CaptureGlobalLocator(Some(_), _, Some(cache)) => {
                         if let Some(access) = function.global_slot(cache) {
-                            let key =
-                                (holder_key(access.object, &access.field), access.field.index);
+                            let key = (
+                                holder_key(access.object, &access.field, 0),
+                                access.field.index,
+                            );
                             let entry = counts.entry(key).or_insert((0, false));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 |= op_in_loop;
+                        }
+                    }
+                    Step::StoreGlobal(_, _, Some(cache)) => {
+                        if let Some(access) = function.global_slot(cache) {
+                            written.insert((access.object, access.field.index));
+                        }
+                    }
+                    Step::StoreCapturedGlobal(_, BindingRef::Global { ic_index }) => {
+                        if let Some(access) = function.global_slot(ic_index as usize) {
+                            written.insert((access.object, access.field.index));
                         }
                     }
                     Step::Call(_) => {
                         if let Some(site) = selected.calls.get(&op.pc) {
                             for call in &site.targets {
                                 if let Call::Inline(callee, callee_selected) = call {
-                                    collect(callee, callee_selected, op_in_loop, counts);
+                                    collect(callee, callee_selected, op_in_loop, counts, written);
                                 }
                             }
                         }
@@ -1586,7 +3787,7 @@ impl Emitter<'_, '_> {
                         if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
                             && let Call::Inline(callee, callee_selected) = &site.target
                         {
-                            collect(callee, callee_selected, op_in_loop, counts);
+                            collect(callee, callee_selected, op_in_loop, counts, written);
                         }
                     }
                     _ => {}
@@ -1595,7 +3796,13 @@ impl Emitter<'_, '_> {
         }
 
         let mut counts = FxHashMap::default();
-        collect(function, selected, false, &mut counts);
+        collect(
+            function,
+            selected,
+            false,
+            &mut counts,
+            &mut self.skip_const_globals,
+        );
         let mut chosen: Vec<_> = counts
             .into_iter()
             .filter(|&(_, (count, in_loop))| in_loop || count >= 2)
@@ -1634,28 +3841,315 @@ impl Emitter<'_, '_> {
         }
     }
 
-    /// Forgets every fact about objects. Called after any code that can run
-    /// JavaScript or change an object's layout.
-    fn clobber(&mut self) {
-        if self.facts.is_empty() && self.holders.is_empty() && self.global_values.is_empty() {
+    /// Pre-declares a single 64-bit validity bitmask for inherited prototype
+    /// slots loaded inside loops or multiple times, so repeated method lookups
+    /// skip prototype holder checks and slot value loads/comparisons once verified.
+    fn predeclare_inherited_values(&mut self, function: &Function, selected: &Selected) {
+        const MAX_CACHED_INHERITED: usize = 64;
+        fn collect(
+            function: &Function,
+            selected: &Selected,
+            in_loop: bool,
+            counts: &mut FxHashMap<InheritedValueKey, (u32, bool)>,
+        ) {
+            let loops: Vec<_> = function
+                .plan
+                .operations
+                .iter()
+                .filter_map(|op| {
+                    op.target
+                        .filter(|&target| target <= op.pc)
+                        .map(|t| t..=op.pc)
+                })
+                .collect();
+            let ic_table = &function.code().ic;
+            for op in &function.plan.operations {
+                let op_in_loop = in_loop || loops.iter().any(|range| range.contains(&op.pc));
+                match op.step {
+                    Step::Load(_, _, index) => {
+                        for entry in ic_table[index].native_inherited_slots() {
+                            let entry_bits = entry.value_bits();
+                            let entry_owning = (entry_bits & JsValue::JIT_KIND_MASK)
+                                >= JsValue::JIT_FIRST_POINTER_TAG;
+                            if !entry_owning {
+                                continue;
+                            }
+                            let chain = entry
+                                .chain_cell
+                                .as_ref()
+                                .map_or(0, |cell| cell.valid_ptr() as usize);
+                            let hkey = holder_key(entry.prototype, &entry.field, chain);
+                            let key = (hkey, entry.field.index, entry_bits);
+                            let slot = counts.entry(key).or_insert((0, false));
+                            slot.0 = slot.0.saturating_add(1);
+                            slot.1 |= op_in_loop;
+                        }
+                    }
+                    Step::Call(_) => {
+                        if let Some(site) = selected.calls.get(&op.pc) {
+                            for call in &site.targets {
+                                if let Call::Inline(callee, callee_selected) = call {
+                                    collect(callee, callee_selected, op_in_loop, counts);
+                                }
+                            }
+                        }
+                    }
+                    Step::Construct(_) => {
+                        if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                            && let Call::Inline(callee, callee_selected) = &site.target
+                        {
+                            collect(callee, callee_selected, op_in_loop, counts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut counts = FxHashMap::default();
+        collect(function, selected, false, &mut counts);
+        let mut chosen: Vec<_> = counts
+            .into_iter()
+            .filter(|&(_, (count, in_loop))| in_loop || count >= 2)
+            .collect();
+        chosen.sort_unstable_by_key(|&(key, (count, in_loop))| {
+            (std::cmp::Reverse(in_loop), std::cmp::Reverse(count), key)
+        });
+        chosen.truncate(MAX_CACHED_INHERITED);
+        if chosen.is_empty() {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
-        for &variable in self.facts.iter().chain(self.holders.values()) {
+        let mask_var = self.builder.declare_var(WORD);
+        self.builder.def_var(mask_var, zero);
+        self.inherited_valid_mask = Some(mask_var);
+        for (bit_idx, (key, _)) in chosen.into_iter().enumerate() {
+            let bit_mask = 1u64 << bit_idx;
+            let (hkey, slot_index, _) = key;
+            self.inherited_values.insert(key, bit_mask);
+            if hkey.1 == Shape::JIT_SHARED_TAG {
+                self.inherited_shared_mask |= bit_mask;
+                *self
+                    .inherited_shared_by_slot
+                    .entry((hkey.2, slot_index))
+                    .or_default() |= bit_mask;
+            }
+            *self
+                .inherited_by_object_slot
+                .entry((hkey.0, slot_index))
+                .or_default() |= bit_mask;
+        }
+    }
+
+    fn predeclare_array_proto_clean(&mut self, function: &Function, selected: &Selected) {
+        fn find_push_key(
+            function: &Function,
+            selected: &Selected,
+        ) -> Option<(usize, usize, usize)> {
+            if selected
+                .intrinsics
+                .values()
+                .any(|&(_, kind)| kind == Intrinsic::ArrayPush)
+                && let Some((_, chain, array_proto, object_proto)) =
+                    ArrayProtoMeta::new(&function.realm).inline_fast_ptrs()
+            {
+                return Some((chain, array_proto, object_proto));
+            }
+            for site in selected.calls.values() {
+                for call in &site.targets {
+                    if let Call::Inline(callee, callee_selected) = call
+                        && let Some(key) = find_push_key(callee, callee_selected)
+                    {
+                        return Some(key);
+                    }
+                }
+            }
+            for site in selected.constructs.values() {
+                if let ConstructSite::Ordinary(site) = site
+                    && let Call::Inline(callee, callee_selected) = &site.target
+                    && let Some(key) = find_push_key(callee, callee_selected)
+                {
+                    return Some(key);
+                }
+            }
+            None
+        }
+        let Some(key) = find_push_key(function, selected) else {
+            return;
+        };
+        let zero = self.builder.ins().iconst(WORD, 0);
+        let flag = self.builder.declare_var(WORD);
+        self.builder.def_var(flag, zero);
+        self.array_proto_clean = Some((key, flag));
+    }
+
+    fn clobber_array_proto_clean(&mut self) {
+        if let Some((_, flag)) = self.array_proto_clean {
+            let zero = self.builder.ins().iconst(WORD, 0);
+            self.builder.def_var(flag, zero);
+        }
+    }
+
+    fn clobber_inherited_values(&mut self) {
+        if let Some(mask_var) = self.inherited_valid_mask {
+            let zero = self.builder.ins().iconst(WORD, 0);
+            self.builder.def_var(mask_var, zero);
+        }
+    }
+
+    fn clear_inherited_bits(&mut self, clear_mask: u64) {
+        if clear_mask == 0 {
+            return;
+        }
+        if let Some(mask_var) = self.inherited_valid_mask {
+            let cur = self.builder.use_var(mask_var);
+            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
+            self.builder.def_var(mask_var, cleared);
+        }
+    }
+
+    fn invalidate_slot_cache_all(&mut self) {
+        self.slot_cache.clear();
+        self.slot_cache_mutated.record_all();
+        self.slot_cache_allocated = true;
+    }
+
+    fn invalidate_slot_cache_gc(&mut self) {
+        self.slot_cache
+            .retain(|_, entry| entry.kind == SlotCacheKind::Rooted);
+        self.slot_cache_allocated = true;
+    }
+
+    fn is_statically_rooted(
+        frame: &Frame<'_>,
+        op_index: usize,
+        src: crate::vm::opcode::RegisterOperand,
+        is_top_level: bool,
+    ) -> bool {
+        let src_class = frame.classes.register(op_index, src);
+        if src_class == 0 {
+            return false;
+        }
+        match frame.classes.origin(src_class) {
+            Some(ClassOrigin::Input(_)) => is_top_level,
+            Some(ClassOrigin::Result(def_idx)) => {
+                let def_op = &frame.function.plan.operations[def_idx];
+                match def_op.step {
+                    Step::Literal(..)
+                    | Step::EmptyObject(..)
+                    | Step::NewArray(..)
+                    | Step::NewI32Array(..)
+                    | Step::GetFunction(..)
+                    | Step::Construct(..)
+                    | Step::Call(..)
+                    | Step::Global(..)
+                    | Step::CaptureGlobalLocator(Some(_), ..)
+                    | Step::CaptureCapturedLocator(Some(_), ..)
+                    | Step::TypeOf(..)
+                    | Step::Length(..) => true,
+                    Step::Load(_, load_src, _) => {
+                        let pc = def_op.pc;
+                        frame.virtuals.is_empty()
+                            && !frame.function.plan.transient_loads.contains(&pc)
+                            && !frame.function.plan.store_transient_loads.contains(&pc)
+                            && !frame.transient_shared_loads.contains(&pc)
+                            && frame
+                                .virtual_args_of(frame.classes.register(def_idx, load_src))
+                                .is_none()
+                    }
+                    Step::LoadIndexed(..) | Step::Captured(..) => {
+                        let pc = def_op.pc;
+                        !frame.function.plan.transient_loads.contains(&pc)
+                            && !frame.function.plan.store_transient_loads.contains(&pc)
+                            && !frame.transient_shared_loads.contains(&pc)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Forgets every fact about objects. Called after any code that can run
+    /// JavaScript or change an object's layout.
+    fn clobber(&mut self) {
+        self.invalidate_slot_cache_all();
+        if self.facts.is_empty()
+            && self.captured_slots.is_empty()
+            && self.holders.is_empty()
+            && self.global_values.is_empty()
+            && self.inherited_valid_mask.is_none()
+            && self.array_proto_clean.is_none()
+        {
+            return;
+        }
+        let zero = self.builder.ins().iconst(WORD, 0);
+        for &variable in self
+            .facts
+            .iter()
+            .chain(self.captured_slots.iter())
+            .chain(self.holders.values())
+        {
             self.builder.def_var(variable, zero);
         }
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
         }
+        if let Some(mask_var) = self.inherited_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
+        if let Some((_, flag)) = self.array_proto_clean {
+            self.builder.def_var(flag, zero);
+        }
     }
 
     fn clobber_global_values(&mut self) {
-        if self.global_values.is_empty() {
+        if self.global_values.is_empty()
+            && self.inherited_valid_mask.is_none()
+            && self.array_proto_clean.is_none()
+        {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
+        }
+        if let Some(mask_var) = self.inherited_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
+        if let Some((_, flag)) = self.array_proto_clean {
+            self.builder.def_var(flag, zero);
+        }
+    }
+
+    fn clobber_written_globals(&mut self, written: &WrittenGlobals) {
+        self.clobber_array_proto_clean();
+        if self.global_values.is_empty() && self.inherited_valid_mask.is_none() {
+            return;
+        }
+        match written {
+            WrittenGlobals::All => self.clobber_global_values(),
+            WrittenGlobals::Slots(slots) => {
+                if slots.is_empty() {
+                    return;
+                }
+                let mut zero = None;
+                for (&(hkey, slot_index), cache) in &self.global_values {
+                    if slots.contains(&(hkey.0, slot_index)) {
+                        let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
+                        self.builder.def_var(cache.valid, z);
+                    }
+                }
+                if !self.inherited_by_object_slot.is_empty() {
+                    let mut clear_mask = 0u64;
+                    for slot in slots {
+                        if let Some(&bits) = self.inherited_by_object_slot.get(slot) {
+                            clear_mask |= bits;
+                        }
+                    }
+                    self.clear_inherited_bits(clear_mask);
+                }
+            }
         }
     }
 
@@ -1666,6 +4160,20 @@ impl Emitter<'_, '_> {
                 let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
                 self.builder.def_var(cache.valid, z);
             }
+        }
+        self.clear_inherited_bits(self.inherited_shared_mask);
+    }
+
+    fn clobber_shared_global_values_for(&mut self, shape: usize, index: u32) {
+        let mut zero = None;
+        for (&(hkey, slot_index), cache) in &self.global_values {
+            if cache.shape_tag == Shape::JIT_SHARED_TAG && hkey.2 == shape && slot_index == index {
+                let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
+                self.builder.def_var(cache.valid, z);
+            }
+        }
+        if let Some(&clear_mask) = self.inherited_shared_by_slot.get(&(shape, index)) {
+            self.clear_inherited_bits(clear_mask);
         }
     }
 
@@ -1683,7 +4191,21 @@ impl Emitter<'_, '_> {
 
     /// The variable holding the verified storage of a fixed holder object.
     fn holder(&mut self, object: usize, field: &NativeNamedSlot) -> Variable {
-        let key = holder_key(object, field);
+        let key = holder_key(object, field, 0);
+        *self
+            .holders
+            .entry(key)
+            .or_insert_with(|| self.builder.declare_var(WORD))
+    }
+
+    /// The variable holding the verified storage of an inherited prototype
+    /// holder, including its prototype-chain validity cell.
+    fn inherited_holder(&mut self, entry: &NativeInheritedSlot) -> Variable {
+        let chain = entry
+            .chain_cell
+            .as_ref()
+            .map_or(0, |cell| cell.valid_ptr() as usize);
+        let key = holder_key(entry.prototype, &entry.field, chain);
         *self
             .holders
             .entry(key)
@@ -1702,18 +4224,48 @@ impl Emitter<'_, '_> {
             return ReadReceiver::emit(self.builder, miss, bits);
         };
         let known = self.builder.use_var(facts.shape);
-        let ready = self.reuse_storage(known, bits);
+        let ready = self.reuse_storage(known, facts.data, bits);
         let fresh = ReadReceiver::emit(self.builder, miss, bits);
         self.define_read_facts(facts, fresh);
-        self.builder.ins().jump(
-            ready,
-            &[fresh.shape.into(), fresh.length.into(), fresh.data.into()],
-        );
+        self.builder
+            .ins()
+            .jump(ready, &[fresh.shape.into(), fresh.data.into()]);
         self.builder.switch_to_block(ready);
-        let &[shape, length, data] = self.builder.block_params(ready) else {
+        let &[shape, data] = self.builder.block_params(ready) else {
             unreachable!()
         };
-        ReadReceiver::known(shape, length, data, shape)
+        ReadReceiver::known(shape, data, shape)
+    }
+
+    fn read_receiver_shape(
+        &mut self,
+        miss: Block,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+    ) -> Value {
+        let Some(facts) = facts else {
+            return ReadReceiver::emit_shape_only(self.builder, miss, bits).0;
+        };
+        let known = self.builder.use_var(facts.shape);
+        let verify = self.builder.create_block();
+        let ready = self.builder.create_block();
+        self.builder.append_block_param(ready, WORD);
+        self.builder
+            .ins()
+            .brif(known, ready, &[known.into()], verify, &[]);
+        self.builder.switch_to_block(verify);
+        let (shape, vtable) = ReadReceiver::emit_shape_only(self.builder, miss, bits);
+        if let Some(variable) = facts.write_shape {
+            let ordinary = ReadReceiver::known(shape, shape, vtable).ordinary_writes(self.builder);
+            let zero = self.word(0);
+            let write_shape = self.builder.ins().select(ordinary, shape, zero);
+            self.builder.def_var(variable, write_shape);
+        }
+        self.nonzero.push(shape);
+        self.builder.def_var(facts.shape, shape);
+        self.builder.ins().jump(ready, &[shape.into()]);
+        self.builder.switch_to_block(ready);
+        self.builder.block_params(ready)[0]
     }
 
     fn define_read_facts(&mut self, facts: ReceiverFacts, fresh: ReadReceiver) {
@@ -1724,28 +4276,62 @@ impl Emitter<'_, '_> {
             self.builder.def_var(variable, write_shape);
         }
         self.nonzero.push(fresh.shape);
+        self.nonzero.push(fresh.data);
         self.builder.def_var(facts.shape, fresh.shape);
+        self.builder.def_var(facts.data, fresh.data);
     }
 
-    /// Branches on a remembered shape. A nonzero shape loads the storage of
-    /// `bits` and jumps to the returned block with the shape, the storage
-    /// length and the storage data. Otherwise code continues in a new block,
-    /// which must verify `bits` and jump there with the same values.
-    fn reuse_storage(&mut self, known: Value, bits: Value) -> Block {
+    /// Branches on a remembered shape. A nonzero shape reuses cached storage
+    /// data (or loads it once if only shape was verified) and jumps to `ready`.
+    /// Otherwise code continues in a new block, which must verify `bits` and
+    /// jump there with `(shape, data)`.
+    fn reuse_storage(&mut self, known: Value, facts_data: Variable, bits: Value) -> Block {
         let reuse = self.builder.create_block();
+        let load_data = self.builder.create_block();
         let verify = self.builder.create_block();
         let ready = self.builder.create_block();
-        for _ in 0..3 {
+        for _ in 0..2 {
             self.builder.append_block_param(ready, WORD);
         }
         self.builder.ins().brif(known, reuse, &[], verify, &[]);
         self.builder.switch_to_block(reuse);
-        let (length, data) = verified_storage(self.builder, bits);
-        self.builder
-            .ins()
-            .jump(ready, &[known.into(), length.into(), data.into()]);
+        let known_data = self.builder.use_var(facts_data);
+        self.builder.ins().brif(
+            known_data,
+            ready,
+            &[known.into(), known_data.into()],
+            load_data,
+            &[],
+        );
+        self.builder.switch_to_block(load_data);
+        let data = verified_storage_data(self.builder, bits);
+        self.nonzero.push(data);
+        self.builder.def_var(facts_data, data);
+        self.builder.ins().jump(ready, &[known.into(), data.into()]);
         self.builder.switch_to_block(verify);
         ready
+    }
+
+    /// Reuses cached storage `data` for an already-verified receiver, or loads
+    /// and caches it once.
+    fn verified_data(&mut self, bits: Value, facts: Option<ReceiverFacts>) -> Value {
+        let Some(facts) = facts else {
+            return verified_storage_data(self.builder, bits);
+        };
+        let known_data = self.builder.use_var(facts.data);
+        let load_data = self.builder.create_block();
+        let ready = self.builder.create_block();
+        self.builder.append_block_param(ready, WORD);
+        self.builder
+            .ins()
+            .brif(known_data, ready, &[known_data.into()], load_data, &[]);
+        self.builder.switch_to_block(load_data);
+        let data = verified_storage_data(self.builder, bits);
+        self.nonzero.push(data);
+        self.builder.def_var(facts.data, data);
+        self.builder.ins().jump(ready, &[data.into()]);
+        self.builder.switch_to_block(ready);
+        self.builder.block_params(ready)[0]
     }
 
     /// Verifies that `bits` is an object that allows cached own-slot writes,
@@ -1761,18 +4347,17 @@ impl Emitter<'_, '_> {
             return WriteReceiver::emit(self.builder, miss, bits);
         };
         let known = self.builder.use_var(write_shape);
-        let ready = self.reuse_storage(known, bits);
+        let ready = self.reuse_storage(known, facts.data, bits);
         let fresh = WriteReceiver::emit(self.builder, miss, bits);
         self.define_write_facts(facts, write_shape, fresh);
-        self.builder.ins().jump(
-            ready,
-            &[fresh.shape.into(), fresh.length.into(), fresh.data.into()],
-        );
+        self.builder
+            .ins()
+            .jump(ready, &[fresh.shape.into(), fresh.data.into()]);
         self.builder.switch_to_block(ready);
-        let &[shape, length, data] = self.builder.block_params(ready) else {
+        let &[shape, data] = self.builder.block_params(ready) else {
             unreachable!()
         };
-        WriteReceiver::known(shape, length, data)
+        WriteReceiver::known(shape, data)
     }
 
     fn define_write_facts(
@@ -1783,7 +4368,9 @@ impl Emitter<'_, '_> {
     ) {
         // The ordinary internal methods also allow cached reads.
         self.nonzero.push(fresh.shape);
+        self.nonzero.push(fresh.data);
         self.builder.def_var(facts.shape, fresh.shape);
+        self.builder.def_var(facts.data, fresh.data);
         self.builder.def_var(write_shape, fresh.shape);
     }
 
@@ -1876,8 +4463,10 @@ impl Emitter<'_, '_> {
             depth,
             returns,
             callers,
+            caller_exit,
             construct_miss,
             staged_init,
+            staged_deferred,
             input_facts,
             input_types,
             input_virtuals,
@@ -1898,10 +4487,6 @@ impl Emitter<'_, '_> {
         });
         let root_bases = (self.reclaims_roots && function.plan.has_loop_count)
             .then(|| (self.root_count::<true>(), self.root_count::<false>()));
-        let poison_flag = function
-            .plan
-            .needs_binding_env_guard()
-            .then(|| self.resolve_binding_env_poison_flag(function, inputs[1]));
         let blocks: FxHashMap<_, _> = function
             .plan
             .operations
@@ -1922,12 +4507,23 @@ impl Emitter<'_, '_> {
         } else {
             FxHashMap::default()
         };
-        let loop_sites: FxHashMap<_, _> = if construct_miss.is_none() {
+        let loop_sites: FxHashMap<_, _> = if construct_miss.is_none()
+            && !function.plan.has_virtual_arguments
+        {
             function
                 .plan
                 .loops
                 .iter()
-                .filter(|site| site.all_pcs_in(&blocks))
+                .filter(|site| {
+                    site.all_pcs_in(&blocks)
+                        && !(site.has_calls()
+                            && site.operation_pcs().any(|pc| {
+                                selected.calls.get(&pc).is_some_and(|c| {
+                                    !c.targets.is_empty()
+                                        && c.targets.iter().all(|t| matches!(t, Call::Inline(..)))
+                                })
+                            }))
+                })
                 .map(|site| (site.header, site))
                 .collect()
         } else {
@@ -1944,35 +4540,69 @@ impl Emitter<'_, '_> {
             mask | site.written_registers() | extra
         });
         let classes = function.plan.value_classes(inputs.len(), &opaque);
-        let can_return = function.plan.can_return_flags();
-        let (virtuals, virtual_constructs) = if staged_init.is_some() {
-            (FxHashMap::default(), FxHashMap::default())
+        let can_return = &function.plan.can_return;
+        let FrameVirtualPlan {
+            virtuals,
+            virtual_constructs,
+            virtual_deferred_constructs,
+            virtual_op_states,
+            virtual_edges,
+            max_compact_owners,
+        } = if staged_init.is_some() {
+            FrameVirtualPlan::default()
         } else {
             self.analyze_frame_virtuals(
                 function,
                 selected,
                 &classes,
                 &opaque,
-                &can_return,
+                can_return,
                 input_virtuals,
                 return_virtual,
                 undefined,
             )
         };
-        let types = function.plan.value_types(selected, input_types, &opaque);
+        let mut virtual_args = FxHashMap::default();
+        if function.plan.has_virtual_arguments {
+            for (op_index, op) in function.plan.operations.iter().enumerate() {
+                if let Step::VirtualArguments(_, mapped) = op.step {
+                    let class = classes.result(op_index, 0);
+                    let id = self.next_virtual_id;
+                    self.next_virtual_id += 1;
+                    virtual_args.insert(class, VirtualArguments { id, mapped });
+                }
+            }
+        }
+        let types = function.plan.value_types(
+            function,
+            selected,
+            input_types,
+            &opaque,
+            function.key.arguments,
+            &self.skip_const_globals,
+        );
         let mut unboxed_kinds = types.unboxed_registers(
             &function.plan,
             code.register_count as usize,
             input_types,
             loop_written_mask,
         );
-        if !virtuals.is_empty() {
+        if !virtuals.is_empty() || !virtual_args.is_empty() {
             let reg_count = code.register_count as usize;
             for op_index in 0..function.plan.operations.len() {
                 let state = classes.state(op_index);
                 for (r, slot_kind) in unboxed_kinds.iter_mut().enumerate().take(reg_count) {
-                    if virtuals.contains_key(&state[r]) {
+                    if virtuals.contains_key(&state[r]) || virtual_args.contains_key(&state[r]) {
                         *slot_kind = None;
+                    }
+                }
+            }
+            for actions in virtual_edges.values() {
+                for action in actions {
+                    if let &VirtualEdgeAction::Materialize { loc, .. } = action
+                        && loc < reg_count
+                    {
+                        unboxed_kinds[loc] = None;
                     }
                 }
             }
@@ -1981,9 +4611,10 @@ impl Emitter<'_, '_> {
             .into_iter()
             .map(|kind| RegSlot::new(self.builder, kind, undefined))
             .collect();
-        let spill = self.stack(
-            (code.register_count as usize + function.plan.stack + 1) * size_of::<NativeValue>(),
-        );
+        let spill_bytes = ((code.register_count as usize + function.plan.stack + 1)
+            * size_of::<NativeValue>())
+        .max(max_compact_owners * size_of::<*const JsValue>());
+        let spill = self.stack(spill_bytes);
         let loop_regs = (!loop_sites.is_empty())
             .then(|| self.stack(code.register_count as usize * size_of::<NativeValue>()));
         let loop_iters_slot = (!loop_sites.is_empty() && loop_iterations.is_some())
@@ -1995,51 +4626,75 @@ impl Emitter<'_, '_> {
                 let load = site.method?;
                 let variable = self.builder.declare_var(WORD);
                 self.builder.def_var(variable, undefined.owner);
+                let elided = if load.elidable {
+                    let inherited = function.code().ic[load.index].native_inherited_slots();
+                    site.targets
+                        .iter()
+                        .map(|target| {
+                            if !matches!(target, Call::Inline(..)) {
+                                return None;
+                            }
+                            let primary_bits = target.function().primary_callee_bits?;
+                            let mut matched: Option<(u64, Box<JsValue>)> = None;
+                            for entry in &inherited {
+                                if runtime::Key::from_value(
+                                    &entry.value,
+                                    target.function().key.arguments,
+                                ) == Some(target.function().key)
+                                {
+                                    let bits = entry.value_bits();
+                                    let owning = (bits & JsValue::JIT_KIND_MASK)
+                                        >= JsValue::JIT_FIRST_POINTER_TAG;
+                                    if !owning || bits != primary_bits {
+                                        return None;
+                                    }
+                                    if matched.is_none() {
+                                        matched = Some((bits, Box::new((*entry.value).clone())));
+                                    }
+                                }
+                            }
+                            let (bits, snapshot) = matched?;
+                            let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
+                            self.dependencies.global_values.push(snapshot);
+                            Some((bits, owner_ptr))
+                        })
+                        .collect()
+                } else {
+                    vec![None; site.targets.len()]
+                };
                 Some((
                     load.pc,
                     MethodDispatch {
                         selector: variable,
                         targets: &site.targets,
+                        elided,
                     },
                 ))
             })
             .collect();
-        let class_facts =
-            self.receiver_classes(function, &classes, staged_init.is_some(), &virtuals);
         let facts_base = self.facts.len();
+        let class_facts = self.receiver_classes(
+            function,
+            selected,
+            &classes,
+            staged_init.is_some(),
+            &virtuals,
+            input_facts,
+        );
         let mut receivers = FxHashMap::default();
         let mut merge_resets: FxHashMap<u32, Vec<ReceiverFacts>> = FxHashMap::default();
         let mut result_resets: FxHashMap<u32, Vec<ReceiverFacts>> = FxHashMap::default();
-        let zero = (!class_facts.is_empty()).then(|| self.word(0));
         for (&class, &facts) in &class_facts {
-            self.facts.extend(facts.variables());
-            let caller = match classes.origin(class) {
-                Some(ClassOrigin::Input(input)) => input_facts.get(input).copied().flatten(),
+            match classes.origin(class) {
+                Some(ClassOrigin::Input(_)) | None => {}
                 Some(ClassOrigin::Result(index)) => {
                     let pc = function.plan.operations[index].pc;
                     result_resets.entry(pc).or_default().push(facts);
-                    None
                 }
                 Some(ClassOrigin::Merge(index)) => {
                     let pc = function.plan.operations[index].pc;
                     merge_resets.entry(pc).or_default().push(facts);
-                    None
                 }
-                None => None,
-            };
-            // Every entry starts with the caller's facts about an input,
-            // and with nothing for any other class.
-            let zero = zero.expect("a frame with facts has a zero");
-            let shared = caller.map(|caller| {
-                std::iter::once((facts.shape, Some(caller.shape)))
-                    .chain(facts.write_shape.map(|own| (own, caller.write_shape)))
-                    .collect::<Vec<_>>()
-            });
-            let pairs =
-                shared.unwrap_or_else(|| facts.variables().map(|own| (own, None)).collect());
-            for (variable, source) in pairs {
-                let value = source.map_or(zero, |source| self.builder.use_var(source));
-                self.builder.def_var(variable, value);
             }
         }
         for (index, op) in function.plan.operations.iter().enumerate() {
@@ -2049,6 +4704,113 @@ impl Emitter<'_, '_> {
                 receivers.insert(op.pc, facts);
             }
         }
+        let this_known_from_caller = input_types.first().is_some_and(|ty| ty.is_object())
+            || input_virtuals.first().is_some_and(Option::is_some);
+        let this_checked =
+            if staged_init.is_none() && !function.code().strict() && !this_known_from_caller {
+                let this_ops = function
+                    .plan
+                    .operations
+                    .iter()
+                    .filter(|op| matches!(op.step, Step::This(_)))
+                    .count();
+                if this_ops >= 2 || (this_ops == 1 && function.plan.has_loop_count) {
+                    let var = self.builder.declare_var(WORD);
+                    let zero = self.word(0);
+                    self.builder.def_var(var, zero);
+                    Some(var)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let poison_flag = if function.plan.needs_binding_env_guard() {
+            let entry_miss = construct_miss.unwrap_or_else(|| misses[&0]);
+            self.resolve_binding_env_guard(function, inputs[1], entry_miss)
+        } else {
+            None
+        };
+        let backward_targets: FxHashSet<u32> = function
+            .plan
+            .operations
+            .iter()
+            .filter_map(|op| op.target.filter(|&target| target <= op.pc))
+            .collect();
+        let captured_slots_base = self.captured_slots.len();
+        let mut captured_counts: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut locally_init_bindings: FxHashSet<usize> = FxHashSet::default();
+        for op in &function.plan.operations {
+            let binding = match op.step {
+                Step::Captured(_, binding)
+                | Step::StoreCaptured(_, binding)
+                | Step::CaptureCapturedLocator(Some(_), binding) => Some(binding),
+                Step::PutLexical(_, binding)
+                | Step::DefInitVar(_, binding)
+                | Step::DefVar(binding) => {
+                    locally_init_bindings.insert(binding);
+                    Some(binding)
+                }
+                Step::StoreCapturedGlobal(_, BindingRef::Captured { binding_index }) => {
+                    Some(binding_index as usize)
+                }
+                _ => None,
+            };
+            if let Some(binding) = binding {
+                *captured_counts.entry(binding).or_default() += 1;
+            }
+        }
+        let mut outer_candidates: Vec<(usize, usize)> = captured_counts
+            .iter()
+            .filter(|&(&binding, _)| !locally_init_bindings.contains(&binding))
+            .map(|(&binding, &count)| (binding, count))
+            .collect();
+        outer_candidates
+            .sort_unstable_by_key(|&(binding, count)| (std::cmp::Reverse(count), binding));
+        outer_candidates.truncate(32);
+        let code_bindings = &function.code().bindings;
+        outer_candidates.sort_unstable_by_key(|&(binding, _)| {
+            let scope = match code_bindings[binding].scope() {
+                boa_ast::scope::BindingLocatorScope::Stack(index) => index as usize,
+                _ => usize::MAX,
+            };
+            (scope, binding)
+        });
+        let batch_outer = outer_candidates.len() >= 2;
+        let mut captured_slots = FxHashMap::default();
+        if !captured_counts.is_empty() {
+            let has_loop = !backward_targets.is_empty() || function.plan.has_loop_count;
+            let mut zero = None;
+            for (binding, count) in captured_counts {
+                let in_outer_batch =
+                    batch_outer && outer_candidates.iter().any(|&(b, _)| b == binding);
+                if count >= 2 || has_loop || in_outer_batch {
+                    let z = *zero.get_or_insert_with(|| self.word(0));
+                    let var = self.builder.declare_var(WORD);
+                    self.builder.def_var(var, z);
+                    captured_slots.insert(binding, var);
+                    self.captured_slots.push(var);
+                }
+            }
+        }
+        let transient_shared_loads = if staged_init.is_none()
+            && input_virtuals.iter().all(Option::is_none)
+            && return_virtual.is_none()
+            && function.realm.global_object().borrow().shape().is_unique()
+        {
+            compute_frame_transient_shared_loads(
+                function,
+                selected,
+                &classes,
+                &virtuals,
+                &virtual_constructs,
+                &virtual_edges,
+                self.self_preserves_shapes,
+                self.self_materializes,
+            )
+        } else {
+            FxHashSet::default()
+        };
         let frame = Frame {
             function,
             selected,
@@ -2064,6 +4826,7 @@ impl Emitter<'_, '_> {
             returns,
             construct_miss,
             staged_init,
+            staged_deferred,
             blocks,
             misses,
             methods,
@@ -2074,7 +4837,11 @@ impl Emitter<'_, '_> {
             types,
             input_types,
             virtuals,
+            virtual_args,
             virtual_constructs,
+            virtual_deferred_constructs,
+            virtual_op_states,
+            virtual_edges,
             input_virtuals,
             return_virtual,
             can_return,
@@ -2083,39 +4850,377 @@ impl Emitter<'_, '_> {
             merge_resets,
             result_resets,
             is_construct,
+            caller_exit,
+            this_checked,
+            captured_slots,
+            transient_shared_loads,
         };
-        let backward_targets: FxHashSet<u32> = function
-            .plan
-            .operations
-            .iter()
-            .filter_map(|op| op.target.filter(|&target| target <= op.pc))
-            .collect();
+        let ops = &function.plan.operations;
+        let mut pred_count = vec![0u32; ops.len()];
+        if !ops.is_empty() {
+            pred_count[0] = 1;
+        }
+        for op in ops {
+            if let Some(target_pc) = op.target
+                && let Ok(t_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc)
+            {
+                pred_count[t_idx] = pred_count[t_idx].saturating_add(1);
+            }
+            if op.step.falls_through()
+                && let Ok(n_idx) = ops.binary_search_by_key(&op.next, |o| o.pc)
+            {
+                pred_count[n_idx] = pred_count[n_idx].saturating_add(1);
+            }
+        }
+        for &pc in &opaque {
+            if let Ok(idx) = ops.binary_search_by_key(&pc, |o| o.pc) {
+                pred_count[idx] = pred_count[idx].saturating_add(2);
+            }
+        }
+        if batch_outer {
+            let binding_list: Box<[u32]> = outer_candidates
+                .iter()
+                .map(|&(b, _)| u32::try_from(b).expect("binding index fits in u32"))
+                .collect();
+            let count = binding_list.len();
+            let list_ptr = self.word(binding_list.as_ptr() as usize);
+            self.dependencies.captured_binding_lists.push(binding_list);
+            let out_slot = self.stack(count * size_of::<*const JsValue>());
+            let out_ptr = self.builder.ins().stack_addr(WORD, out_slot, 0);
+            let function_word = self.word(std::ptr::from_ref(&**function) as usize);
+            let count_word = self.word(count);
+            self.invoke(
+                self.signatures.fetch_captured_batch,
+                fetch_captured_slots_batch as *const () as usize,
+                &[
+                    self.activation,
+                    function_word,
+                    frame.inputs[1].owner,
+                    list_ptr,
+                    out_ptr,
+                    count_word,
+                ],
+            );
+            for (idx, &(binding, _)) in outer_candidates.iter().enumerate() {
+                let slot = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    out_ptr,
+                    (idx * size_of::<*const JsValue>()) as i32,
+                );
+                if let Some(&var) = frame.captured_slots.get(&binding) {
+                    self.builder.def_var(var, slot);
+                }
+            }
+        }
+        let mut saved_caches: FxHashMap<u32, FxHashMap<(u32, JsString), CachedSlot>> =
+            FxHashMap::default();
+        self.slot_cache.clear();
         self.builder.ins().jump(frame.blocks[&0], &[]);
-        for (op_index, operation) in function.plan.operations.iter().enumerate() {
+        let mut skip_until = 0usize;
+        for (op_index, operation) in ops.iter().enumerate() {
+            if op_index < skip_until {
+                continue;
+            }
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
             self.forget(frame.merge_resets.get(&operation.pc));
+            self.slot_cache = saved_caches.remove(&operation.pc).unwrap_or_default();
             let check_preemption =
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
                     || backward_targets.contains(&operation.pc);
             let loop_site = loop_sites.get(&operation.pc).copied();
-            self.operation(
-                &frame,
-                op_index,
-                operation,
-                callers,
-                check_preemption,
-                loop_site,
-            );
+            let is_init_step = |step: &Step| {
+                matches!(
+                    step,
+                    Step::PutLexical(..) | Step::DefInitVar(..) | Step::DefVar(_)
+                )
+            };
+            let is_pure_setup_step = |step: &Step| match *step {
+                Step::Argument(dst, _) | Step::Primitive(Primitive::Constant(dst, _)) => {
+                    matches!(frame.registers[usize::from(dst)], RegSlot::Boxed(..))
+                }
+                Step::Primitive(Primitive::Move(dst, src)) => {
+                    matches!(frame.registers[usize::from(dst)], RegSlot::Boxed(..))
+                        && matches!(frame.registers[usize::from(src)], RegSlot::Boxed(..))
+                }
+                _ => false,
+            };
+            let mut batch_end = op_index + 1;
+            let mut init_count =
+                usize::from(frame.can_return[op_index] && is_init_step(&operation.step));
+            if init_count == 1 {
+                let mut scan = op_index + 1;
+                while scan < ops.len() && init_count < 32 && scan - op_index < 64 {
+                    let prev = &ops[scan - 1];
+                    let curr = &ops[scan];
+                    let is_init = is_init_step(&curr.step);
+                    if !frame.can_return[scan]
+                        || (!is_init && !is_pure_setup_step(&curr.step))
+                        || pred_count[scan] != 1
+                        || prev.next != curr.pc
+                        || backward_targets.contains(&curr.pc)
+                        || loop_sites.contains_key(&curr.pc)
+                        || frame.virtual_edges.contains_key(&(scan - 1, curr.pc))
+                        || frame.merge_resets.contains_key(&curr.pc)
+                    {
+                        break;
+                    }
+                    scan += 1;
+                    if is_init {
+                        init_count += 1;
+                        batch_end = scan;
+                    }
+                }
+            }
+            let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
+                skip_until = batch_end;
+                let fell = self.emit_frame_binding_init_batch(
+                    &frame,
+                    op_index,
+                    batch_end,
+                    init_count,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (batch_end - 1, &ops[batch_end - 1], false, fell)
+            } else {
+                let (jt, ft) = self.operation(
+                    &frame,
+                    op_index,
+                    operation,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (op_index, operation, jt, ft)
+            };
+            if !self.slot_cache.is_empty() {
+                let target_ok =
+                    jumped_target
+                        .then_some(end_op.target)
+                        .flatten()
+                        .filter(|&target_pc| {
+                            target_pc > end_op.pc
+                                && !frame.virtual_edges.contains_key(&(end_index, target_pc))
+                                && ops
+                                    .binary_search_by_key(&target_pc, |o| o.pc)
+                                    .is_ok_and(|idx| pred_count[idx] == 1)
+                        });
+                let next_ok = fell_through.then_some(end_op.next).filter(|&next_pc| {
+                    next_pc > end_op.pc
+                        && !frame.virtual_edges.contains_key(&(end_index, next_pc))
+                        && ops
+                            .binary_search_by_key(&next_pc, |o| o.pc)
+                            .is_ok_and(|idx| pred_count[idx] == 1)
+                });
+                match (target_ok, next_ok) {
+                    (Some(t_pc), Some(n_pc)) => {
+                        saved_caches.insert(t_pc, self.slot_cache.clone());
+                        saved_caches.insert(n_pc, std::mem::take(&mut self.slot_cache));
+                    }
+                    (Some(t_pc), None) => {
+                        saved_caches.insert(t_pc, std::mem::take(&mut self.slot_cache));
+                    }
+                    (None, Some(n_pc)) => {
+                        saved_caches.insert(n_pc, std::mem::take(&mut self.slot_cache));
+                    }
+                    (None, None) => {
+                        self.slot_cache.clear();
+                    }
+                }
+            }
         }
+        self.slot_cache.clear();
         if construct_miss.is_none() {
-            for (op_index, operation) in function.plan.operations.iter().enumerate() {
+            for (op_index, operation) in ops.iter().enumerate() {
                 self.emit_miss(&frame, op_index, operation, callers);
             }
         }
+        self.captured_slots.truncate(captured_slots_base);
         self.facts.truncate(facts_base);
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_frame_binding_init_batch(
+        &mut self,
+        frame: &Frame<'_>,
+        start_index: usize,
+        end_index: usize,
+        init_count: usize,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+    ) -> bool {
+        let ops = &frame.function.plan.operations;
+        let first_op = &ops[start_index];
+        let last_index = end_index - 1;
+        let last_op = &ops[last_index];
+        let miss = frame
+            .construct_miss
+            .unwrap_or_else(|| frame.misses[&first_op.pc]);
+        if check_preemption {
+            self.emit_preemption_check(miss);
+        }
+        if let Some(site) = loop_site {
+            self.clobber();
+            self.emit_loop_site(frame, site, callers);
+        }
+        let items_slot = self.stack(init_count * size_of::<FrameBindingInit>());
+        let items_ptr = self.builder.ins().stack_addr(WORD, items_slot, 0);
+        let mut has_def_var = false;
+        let zero = self.word(0);
+        let mut pending_regs: Vec<(usize, Pair)> = Vec::new();
+        let mut init_bindings: Vec<(usize, usize)> = Vec::with_capacity(init_count);
+        let mut item_idx = 0usize;
+        for op in &ops[start_index..end_index] {
+            match op.step {
+                Step::Argument(dst, index) => {
+                    let value = frame
+                        .inputs
+                        .get(index + 2)
+                        .copied()
+                        .unwrap_or_else(|| self.immediate(JsValue::undefined().jit_bits()));
+                    let dst_idx = usize::from(dst);
+                    if let Some((_, pair)) = pending_regs.iter_mut().find(|(r, _)| *r == dst_idx) {
+                        *pair = value;
+                    } else {
+                        pending_regs.push((dst_idx, value));
+                    }
+                }
+                Step::Primitive(Primitive::Constant(dst, bits)) => {
+                    let value = self.immediate(bits);
+                    let dst_idx = usize::from(dst);
+                    if let Some((_, pair)) = pending_regs.iter_mut().find(|(r, _)| *r == dst_idx) {
+                        *pair = value;
+                    } else {
+                        pending_regs.push((dst_idx, value));
+                    }
+                }
+                Step::Primitive(Primitive::Move(dst, src)) => {
+                    let src_idx = usize::from(src);
+                    let value = pending_regs
+                        .iter()
+                        .find(|(r, _)| *r == src_idx)
+                        .map_or_else(
+                            || frame.registers[src_idx].get_pair(self.builder),
+                            |&(_, pair)| pair,
+                        );
+                    let dst_idx = usize::from(dst);
+                    if let Some((_, pair)) = pending_regs.iter_mut().find(|(r, _)| *r == dst_idx) {
+                        *pair = value;
+                    } else {
+                        pending_regs.push((dst_idx, value));
+                    }
+                }
+                Step::PutLexical(src, binding) | Step::DefInitVar(src, binding) => {
+                    let src_idx = usize::from(src);
+                    let value = pending_regs
+                        .iter()
+                        .find(|(r, _)| *r == src_idx)
+                        .map_or_else(
+                            || frame.registers[src_idx].get_pair(self.builder),
+                            |&(_, pair)| pair,
+                        );
+                    let base_off = (item_idx * size_of::<FrameBindingInit>()) as i32;
+                    let flags = if frame.captured_slots.contains_key(&binding) {
+                        FRAME_BINDING_INIT_WANT_SLOT
+                    } else {
+                        0
+                    };
+                    let binding_word = self.word(binding | flags);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        binding_word,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, binding) as i32,
+                    );
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        value.bits,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, bits) as i32,
+                    );
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        value.owner,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, owner) as i32,
+                    );
+                    init_bindings.push((item_idx, binding));
+                    item_idx += 1;
+                }
+                Step::DefVar(binding) => {
+                    has_def_var = true;
+                    let base_off = (item_idx * size_of::<FrameBindingInit>()) as i32;
+                    let flags = FRAME_BINDING_INIT_DEF_VAR
+                        | if frame.captured_slots.contains_key(&binding) {
+                            FRAME_BINDING_INIT_WANT_SLOT
+                        } else {
+                            0
+                        };
+                    let binding_word = self.word(binding | flags);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        binding_word,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, binding) as i32,
+                    );
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        zero,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, bits) as i32,
+                    );
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        zero,
+                        items_ptr,
+                        base_off + offset_of!(FrameBindingInit, owner) as i32,
+                    );
+                    init_bindings.push((item_idx, binding));
+                    item_idx += 1;
+                }
+                _ => unreachable!("batch contains only frame binding init and pure setup ops"),
+            }
+        }
+        debug_assert_eq!(item_idx, init_count);
+        let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+        let count_word = self.word(init_count);
+        let wrote = self.helper(
+            self.signatures.write_global,
+            init_frame_bindings_batch as *const () as usize,
+            &[self.activation, function, items_ptr, count_word],
+        );
+        self.require_nonzero(wrote, miss);
+        for (dst_idx, value) in pending_regs {
+            frame.registers[dst_idx].set_pair(self.builder, value);
+        }
+        for (i, binding) in init_bindings {
+            if let Some(&var) = frame.captured_slots.get(&binding) {
+                let base_off = (i * size_of::<FrameBindingInit>()) as i32;
+                let slot = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    items_ptr,
+                    base_off + offset_of!(FrameBindingInit, owner) as i32,
+                );
+                self.builder.def_var(var, slot);
+                self.nonzero.push(slot);
+            }
+        }
+        if has_def_var {
+            self.invalidate_slot_cache_all();
+        }
+        let next = frame.blocks.get(&last_op.next).copied().unwrap_or(miss);
+        if next != miss {
+            self.emit_edge_actions(frame, last_index, last_op.next, miss);
+        }
+        self.builder.ins().jump(next, &[]);
+        next != miss
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn analyze_frame_virtuals(
         &mut self,
         function: &Function,
@@ -2126,10 +5231,14 @@ impl Emitter<'_, '_> {
         input_virtuals: &[Option<VirtualObject>],
         return_virtual: Option<&VirtualObject>,
         undefined: Pair,
-    ) -> (FxHashMap<u32, VirtualObject>, FxHashMap<u32, usize>) {
+    ) -> FrameVirtualPlan {
         let mut candidates: FxHashMap<u32, VirtualSpec> = FxHashMap::default();
-        let mut local_metas: FxHashMap<u32, (u32, bool, VirtualConstructMeta)> =
-            FxHashMap::default();
+        let mut local_metas: FxHashMap<
+            u32,
+            (u32, bool, VirtualConstructMeta, Option<DeferredChildSpec>),
+        > = FxHashMap::default();
+        let mut init_state_lists: FxHashMap<u32, Vec<Vec<PropertyKey>>> = FxHashMap::default();
+        let mut extra_state_lists: FxHashMap<u32, Vec<Vec<PropertyKey>>> = FxHashMap::default();
 
         for (index, opt) in input_virtuals.iter().enumerate() {
             if let Some(vobj) = opt {
@@ -2157,31 +5266,109 @@ impl Emitter<'_, '_> {
                     if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
                         && let Some(meta) = VirtualConstructMeta::prepare(site)
                     {
+                        let deferred = detect_staged_deferred_child(site);
+                        let deferred_key = deferred
+                            .as_ref()
+                            .map(|d| (d.key.clone(), d.child_meta.template.final_shape_addr));
+                        let deferred_field_count = deferred
+                            .as_ref()
+                            .map_or(0, |d| d.child_meta.template.keys.len());
                         let class = classes.result(op_index, 0);
                         let spec = VirtualSpec {
+                            base_shape_addr: meta.base_shape_addr,
                             final_shape_addr: meta.template.final_shape_addr,
                             keys: Rc::clone(&meta.template.keys),
+                            deferred_key,
+                            deferred_field_count,
+                            growing: false,
                         };
+                        init_state_lists.insert(class, vec![meta.template.keys.to_vec()]);
                         candidates.insert(class, spec);
-                        local_metas.insert(class, (op.pc, true, meta));
+                        local_metas.insert(class, (op.pc, true, meta, deferred));
                     }
                 }
                 Step::Call(_) => {
                     if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
                         && site.fn_call.is_none()
-                        && site.targets.len() == 1
-                        && let Call::Inline(callee, callee_selected) = &site.targets[0]
-                        && let Some(meta) =
-                            callee_return_virtual(callee, callee_selected, self.self_materializes)
+                        && !site.targets.is_empty()
+                        && site.targets.iter().all(|t| matches!(t, Call::Inline(..)))
                     {
-                        let class = classes.result(op_index, 0);
-                        let spec = VirtualSpec {
-                            final_shape_addr: meta.template.final_shape_addr,
-                            keys: Rc::clone(&meta.template.keys),
-                        };
-                        candidates.insert(class, spec);
-                        local_metas.insert(class, (op.pc, false, meta));
+                        let mut combined: Option<CalleeReturnVirtual> = None;
+                        let mut all_ok = true;
+                        for target in &site.targets {
+                            let Call::Inline(callee, callee_selected) = target else {
+                                all_ok = false;
+                                break;
+                            };
+                            let Some(crv) = callee_return_virtual(
+                                callee,
+                                callee_selected,
+                                self.self_materializes,
+                            ) else {
+                                all_ok = false;
+                                break;
+                            };
+                            match &mut combined {
+                                None => combined = Some(crv),
+                                Some(prev) => {
+                                    let prev_def = prev
+                                        .deferred
+                                        .as_ref()
+                                        .map(|d| (&d.key, d.child_meta.template.final_shape_addr));
+                                    let cur_def = crv
+                                        .deferred
+                                        .as_ref()
+                                        .map(|d| (&d.key, d.child_meta.template.final_shape_addr));
+                                    if prev.meta.base_shape_addr != crv.meta.base_shape_addr
+                                        || prev_def != cur_def
+                                    {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    for ks in crv.exit_key_lists {
+                                        if !prev.exit_key_lists.contains(&ks) {
+                                            prev.exit_key_lists.push(ks);
+                                        }
+                                    }
+                                    for ks in crv.all_key_lists {
+                                        if !prev.all_key_lists.contains(&ks) {
+                                            prev.all_key_lists.push(ks);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if all_ok
+                            && let Some(crv) = combined
+                            && crv.all_key_lists.len() <= MAX_VIRTUAL_STATES
+                        {
+                            let deferred_key = crv
+                                .deferred
+                                .as_ref()
+                                .map(|d| (d.key.clone(), d.child_meta.template.final_shape_addr));
+                            let deferred_field_count = crv
+                                .deferred
+                                .as_ref()
+                                .map_or(0, |d| d.child_meta.template.keys.len());
+                            let growing =
+                                crv.exit_key_lists.len() > 1 || crv.all_key_lists.len() > 1;
+                            let class = classes.result(op_index, 0);
+                            let spec = VirtualSpec {
+                                base_shape_addr: crv.meta.base_shape_addr,
+                                final_shape_addr: crv.meta.template.final_shape_addr,
+                                keys: Rc::clone(&crv.meta.template.keys),
+                                deferred_key,
+                                deferred_field_count,
+                                growing,
+                            };
+                            init_state_lists.insert(class, crv.exit_key_lists);
+                            if crv.all_key_lists.len() > 1 {
+                                extra_state_lists.insert(class, crv.all_key_lists);
+                            }
+                            candidates.insert(class, spec);
+                            local_metas.insert(class, (op.pc, false, crv.meta, crv.deferred));
+                        }
                     }
                 }
                 _ => {}
@@ -2189,22 +5376,102 @@ impl Emitter<'_, '_> {
         }
 
         if candidates.is_empty() {
-            return (FxHashMap::default(), FxHashMap::default());
+            return FrameVirtualPlan::default();
         }
+
+        let ops = &function.plan.operations;
+        let reachable = compute_reachable_ops(ops, opaque);
+        let afters: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .map(|(idx, op)| classes.transfer_copy(idx, op))
+            .collect();
+
+        propagate_merge_virtuals(
+            function,
+            classes,
+            opaque,
+            &reachable,
+            can_return,
+            &afters,
+            &mut candidates,
+        );
+
+        let (mut growing_groups, virtual_op_states) = discover_growing_states(
+            function,
+            classes,
+            &reachable,
+            can_return,
+            &afters,
+            &mut candidates,
+            &init_state_lists,
+            &extra_state_lists,
+            &mut local_metas,
+            allowed_return_class.zip(return_virtual),
+        );
 
         let escaped = find_escaped_classes(
             function,
             selected,
             classes,
             opaque,
+            &reachable,
             can_return,
+            &afters,
             &candidates,
+            &growing_groups,
+            &virtual_op_states,
             allowed_return_class,
             self.self_materializes,
         );
 
+        // Materialize `VirtualStateTable` dependencies only for growing groups with
+        // at least one non-escaped class.
+        let mut group_tables: FxHashMap<
+            (usize, DeferredKey),
+            (
+                usize,
+                Rc<[Rc<[PropertyKey]>]>,
+                Rc<[usize]>,
+                Rc<[PropertyKey]>,
+            ),
+        > = FxHashMap::default();
+        for (cls, spec) in &candidates {
+            if escaped.contains(cls) || !spec.growing {
+                continue;
+            }
+            let gkey = spec.group_key();
+            if group_tables.contains_key(&gkey) {
+                continue;
+            }
+            if let Some(group) = growing_groups.remove(&gkey) {
+                let table_ptr = if let Some(table) = group.table {
+                    let ptr = std::ptr::from_ref(&*table) as usize;
+                    self.dependencies.virtual_state_tables.push(table);
+                    ptr
+                } else {
+                    group
+                        .existing_table_ptr
+                        .expect("reused growing group must carry table_ptr")
+                };
+                group_tables.insert(
+                    gkey,
+                    (
+                        table_ptr,
+                        group.state_keys,
+                        group.state_shape_addrs,
+                        group.union_keys,
+                    ),
+                );
+            }
+        }
+
         let mut virtuals = FxHashMap::default();
         let mut virtual_constructs = FxHashMap::default();
+        let mut virtual_deferred_constructs = FxHashMap::default();
+        let mut shape_templates: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut deferred_templates: FxHashMap<(PropertyKey, usize), (usize, usize)> =
+            FxHashMap::default();
 
         for (index, opt) in input_virtuals.iter().enumerate() {
             if let Some(vobj) = opt {
@@ -2213,6 +5480,13 @@ impl Emitter<'_, '_> {
                     !escaped.contains(&class),
                     "inlined callee input virtual must not escape"
                 );
+                shape_templates.insert(vobj.final_shape_addr, vobj.template_ptr);
+                if let Some(ref d) = vobj.deferred {
+                    deferred_templates.insert(
+                        (d.key.clone(), d.child_shape_addr),
+                        (d.template_ptr, d.fields.len()),
+                    );
+                }
                 virtuals.insert(class, vobj.clone());
             }
         }
@@ -2222,13 +5496,33 @@ impl Emitter<'_, '_> {
                 !escaped.contains(&ret_class),
                 "inlined callee return virtual must not escape"
             );
+            shape_templates.insert(ret_vobj.final_shape_addr, ret_vobj.template_ptr);
+            if let Some(ref d) = ret_vobj.deferred {
+                deferred_templates.insert(
+                    (d.key.clone(), d.child_shape_addr),
+                    (d.template_ptr, d.fields.len()),
+                );
+            }
             virtuals.insert(ret_class, ret_vobj.clone());
-            if let Some((op_pc, true, meta)) = local_metas.remove(&ret_class) {
+            if let Some((op_pc, true, meta, deferred)) = local_metas.remove(&ret_class) {
                 let meta_idx = self.dependencies.virtual_construct_metas.len();
                 self.dependencies
                     .virtual_construct_metas
                     .push(Box::new(meta));
                 virtual_constructs.insert(op_pc, meta_idx);
+                if let Some(def_spec) = deferred {
+                    let child_meta_idx = self.dependencies.virtual_construct_metas.len();
+                    let child_box = Box::new(def_spec.child_meta);
+                    let child_tpl = std::ptr::from_ref(&child_box.template) as usize;
+                    let child_shape = child_box.template.final_shape_addr;
+                    let child_len = child_box.template.keys.len();
+                    self.dependencies.virtual_construct_metas.push(child_box);
+                    deferred_templates.insert((def_spec.key, child_shape), (child_tpl, child_len));
+                    virtual_deferred_constructs.insert(
+                        op_pc,
+                        (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
+                    );
+                }
             } else {
                 local_metas.remove(&ret_class);
             }
@@ -2240,34 +5534,369 @@ impl Emitter<'_, '_> {
             .collect();
         surviving.sort_unstable_by_key(|&(class, _)| class);
 
-        for (class, (op_pc, is_construct, meta)) in surviving {
+        // Collect all local + merge virtual specs so non-interfering Copy-connected
+        // classes can share a single VirtualObject (avoiding redundant SSA vars and
+        // edge-copy trampoline blocks across CFG joins).
+        let mut alloc_specs: Vec<AllocVirtualSpec> = Vec::new();
+        for (class, (op_pc, is_construct, meta, deferred)) in surviving {
             let meta_idx = self.dependencies.virtual_construct_metas.len();
             let boxed = Box::new(meta);
             let template_ptr = std::ptr::from_ref(&boxed.template) as usize;
+            let base_shape_addr = boxed.base_shape_addr;
             let final_shape_addr = boxed.template.final_shape_addr;
-            let keys = Rc::clone(&boxed.template.keys);
+            let default_keys = Rc::clone(&boxed.template.keys);
             self.dependencies.virtual_construct_metas.push(boxed);
+            shape_templates.insert(final_shape_addr, template_ptr);
             if is_construct {
                 virtual_constructs.insert(op_pc, meta_idx);
             }
-            let id = self.next_virtual_id;
-            self.next_virtual_id += 1;
-            let fields: Rc<[Slot]> = (0..keys.len())
-                .map(|_| Slot::new(self.builder, undefined))
-                .collect();
-            virtuals.insert(
+            let deferred_key = if let Some(def_spec) = deferred {
+                let child_meta_idx = self.dependencies.virtual_construct_metas.len();
+                let child_box = Box::new(def_spec.child_meta);
+                let child_tpl = std::ptr::from_ref(&child_box.template) as usize;
+                let child_shape = child_box.template.final_shape_addr;
+                let child_len = child_box.template.keys.len();
+                self.dependencies.virtual_construct_metas.push(child_box);
+                deferred_templates
+                    .insert((def_spec.key.clone(), child_shape), (child_tpl, child_len));
+                if is_construct {
+                    virtual_deferred_constructs.insert(
+                        op_pc,
+                        (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
+                    );
+                }
+                Some((def_spec.key, child_shape))
+            } else {
+                None
+            };
+            let group_key = (base_shape_addr, deferred_key.clone());
+            let (growing_table_ptr, keys) = if candidates.get(&class).is_some_and(|s| s.growing)
+                && let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key)
+            {
+                (Some(*table_ptr), Rc::clone(union_keys))
+            } else {
+                (None, default_keys)
+            };
+            alloc_specs.push(AllocVirtualSpec {
                 class,
-                VirtualObject {
-                    id,
-                    template_ptr,
-                    final_shape_addr,
-                    keys,
-                    fields,
-                },
-            );
+                template_ptr,
+                base_shape_addr,
+                final_shape_addr,
+                keys,
+                deferred_key,
+                growing_table_ptr,
+                group_key,
+            });
         }
 
-        (virtuals, virtual_constructs)
+        let mut surviving_merges: Vec<(u32, VirtualSpec)> = candidates
+            .into_iter()
+            .filter(|(class, _)| {
+                !escaped.contains(class)
+                    && !virtuals.contains_key(class)
+                    && !alloc_specs.iter().any(|s| s.class == *class)
+            })
+            .collect();
+        surviving_merges.sort_unstable_by_key(|&(class, _)| class);
+        for (class, spec) in surviving_merges {
+            let group_key = spec.group_key();
+            let (growing_table_ptr, keys, template_ptr) = if spec.growing {
+                let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key) else {
+                    continue;
+                };
+                let tpl = shape_templates
+                    .get(&spec.final_shape_addr)
+                    .copied()
+                    .unwrap_or(0);
+                (Some(*table_ptr), Rc::clone(union_keys), tpl)
+            } else {
+                let Some(&tpl) = shape_templates.get(&spec.final_shape_addr) else {
+                    continue;
+                };
+                (None, spec.keys, tpl)
+            };
+            alloc_specs.push(AllocVirtualSpec {
+                class,
+                template_ptr,
+                base_shape_addr: spec.base_shape_addr,
+                final_shape_addr: spec.final_shape_addr,
+                keys,
+                deferred_key: spec.deferred_key,
+                growing_table_ptr,
+                group_key,
+            });
+        }
+
+        let register_count = function.code().register_count as usize;
+        let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+
+        if !alloc_specs.is_empty() {
+            let spec_idx: FxHashMap<u32, usize> = alloc_specs
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.class, i))
+                .collect();
+            let n = alloc_specs.len();
+            let mut interferes: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); n];
+            let mut copy_pairs: Vec<(usize, usize)> = Vec::new();
+            let mut before_set: Vec<usize> = Vec::new();
+            let mut after_set: Vec<usize> = Vec::new();
+
+            let mark_clique = |set: &[usize], interferes: &mut [FxHashSet<usize>]| {
+                for i in 0..set.len() {
+                    let a = set[i];
+                    for &b in &set[i + 1..] {
+                        if a != b {
+                            interferes[a].insert(b);
+                            interferes[b].insert(a);
+                        }
+                    }
+                }
+            };
+
+            for (op_idx, op) in ops.iter().enumerate() {
+                if !reachable[op_idx] || !can_return[op_idx] {
+                    continue;
+                }
+                let state = classes.state(op_idx);
+                let live_regs = function.plan.live_registers(op.pc);
+                before_set.clear();
+                for (r, &cls) in state.iter().enumerate().take(register_count) {
+                    if live_regs & (1_u64 << r) != 0
+                        && let Some(&idx) = spec_idx.get(&cls)
+                    {
+                        before_set.push(idx);
+                    }
+                }
+                for slot in 0..op.depth {
+                    if let Some(&idx) = spec_idx.get(&state[MAX_REGISTERS + slot]) {
+                        before_set.push(idx);
+                    }
+                }
+                if let Some(&idx) = spec_idx.get(&state[ACCUMULATOR_LOCATION]) {
+                    before_set.push(idx);
+                }
+                mark_clique(&before_set, &mut interferes);
+
+                let after = &afters[op_idx];
+                // Any virtual produced by this op (e.g. Call/Construct) executes while
+                // live-before virtuals are active and thus interferes with all of them.
+                if matches!(op.step, Step::Call(_) | Step::Construct(_)) {
+                    let res = classes.result(op_idx, 0);
+                    if let Some(&res_idx) = spec_idx.get(&res) {
+                        for &b in &before_set {
+                            if b != res_idx {
+                                interferes[res_idx].insert(b);
+                                interferes[b].insert(res_idx);
+                            }
+                        }
+                    }
+                }
+
+                let fallthrough = op.step.falls_through().then_some(op.next);
+                for succ_pc in op.target.into_iter().chain(fallthrough) {
+                    let Some(succ_idx) = index_of(succ_pc) else {
+                        continue;
+                    };
+                    let succ_op = &ops[succ_idx];
+                    let succ_live = function.plan.live_registers(succ_pc);
+                    let succ_state = classes.state(succ_idx);
+                    after_set.clear();
+                    let mut visit_loc = |loc: usize| {
+                        let src = after[loc];
+                        let dst = succ_state[loc];
+                        if let Some(&s_idx) = spec_idx.get(&src) {
+                            after_set.push(s_idx);
+                            if src != dst
+                                && let Some(&d_idx) = spec_idx.get(&dst)
+                                && alloc_specs[s_idx].coalescable_with(&alloc_specs[d_idx])
+                            {
+                                copy_pairs.push((s_idx, d_idx));
+                            }
+                        }
+                    };
+                    for r in 0..register_count {
+                        if succ_live & (1_u64 << r) != 0 {
+                            visit_loc(r);
+                        }
+                    }
+                    for slot in 0..succ_op.depth {
+                        visit_loc(MAX_REGISTERS + slot);
+                    }
+                    visit_loc(ACCUMULATOR_LOCATION);
+                    mark_clique(&after_set, &mut interferes);
+                }
+            }
+
+            let mut group_of: Vec<usize> = (0..n).collect();
+            let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+            for (a, b) in copy_pairs {
+                let ga = group_of[a];
+                let gb = group_of[b];
+                if ga == gb || !alloc_specs[a].coalescable_with(&alloc_specs[b]) {
+                    continue;
+                }
+                let conflicts = groups[ga]
+                    .iter()
+                    .any(|&x| groups[gb].iter().any(|&y| interferes[x].contains(&y)));
+                if !conflicts {
+                    let moved = std::mem::take(&mut groups[gb]);
+                    for &member in &moved {
+                        group_of[member] = ga;
+                    }
+                    groups[ga].extend(moved);
+                }
+            }
+
+            let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+            let zero_i32 = self.builder.ins().iconst(types::I32, 0);
+            for members in groups {
+                let Some(&rep_idx) = members.first() else {
+                    continue;
+                };
+                let rep = &alloc_specs[rep_idx];
+                let id = self.next_virtual_id;
+                self.next_virtual_id += 1;
+                let fields: Rc<[Slot]> = (0..rep.keys.len())
+                    .map(|_| Slot::new(self.builder, undefined))
+                    .collect();
+                let deferred = rep
+                    .deferred_key
+                    .as_ref()
+                    .and_then(|(def_key, child_shape)| {
+                        let &(child_tpl, child_len) =
+                            deferred_templates.get(&(def_key.clone(), *child_shape))?;
+                        let field_idx = rep.keys.iter().position(|k| k == def_key)?;
+                        let active = self.builder.declare_var(types::I8);
+                        self.builder.def_var(active, zero_i8);
+                        let def_fields: Rc<[Slot]> = (0..child_len)
+                            .map(|_| Slot::new(self.builder, undefined))
+                            .collect();
+                        Some(DeferredField {
+                            key: def_key.clone(),
+                            field_idx,
+                            active,
+                            template_ptr: child_tpl,
+                            child_shape_addr: *child_shape,
+                            fields: def_fields,
+                        })
+                    });
+                let states = rep.growing_table_ptr.map(|table_ptr| {
+                    let (_, ref state_keys, ref state_shape_addrs, _) =
+                        group_tables[&rep.group_key];
+                    let state_var = self.builder.declare_var(types::I32);
+                    self.builder.def_var(state_var, zero_i32);
+                    VirtualStateLayout {
+                        state_var,
+                        table_ptr,
+                        state_keys: Rc::clone(state_keys),
+                        state_shape_addrs: Rc::clone(state_shape_addrs),
+                    }
+                });
+                let vobj = VirtualObject {
+                    id,
+                    template_ptr: rep.template_ptr,
+                    base_shape_addr: rep.base_shape_addr,
+                    final_shape_addr: rep.final_shape_addr,
+                    keys: Rc::clone(&rep.keys),
+                    fields,
+                    deferred,
+                    states,
+                };
+                for idx in members {
+                    virtuals.insert(alloc_specs[idx].class, vobj.clone());
+                }
+            }
+        }
+
+        // Collect virtual edge transitions and max loop root compaction slot count.
+        let mut virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>> =
+            FxHashMap::default();
+        let mut max_compact_owners = 0usize;
+
+        if !virtuals.is_empty() {
+            for (pred_idx, pred_op) in ops.iter().enumerate() {
+                if !reachable[pred_idx] || !can_return[pred_idx] {
+                    continue;
+                }
+                let after = &afters[pred_idx];
+                let fallthrough = pred_op.step.falls_through().then_some(pred_op.next);
+                for succ_pc in pred_op.target.into_iter().chain(fallthrough) {
+                    let Some(succ_idx) = index_of(succ_pc) else {
+                        continue;
+                    };
+                    let succ_op = &ops[succ_idx];
+                    let succ_live = function.plan.live_registers(succ_pc);
+                    let succ_state = classes.state(succ_idx);
+                    let mut actions = Vec::new();
+                    let mut check_loc = |loc: usize| {
+                        let src = after[loc];
+                        let dst = succ_state[loc];
+                        let src_vobj = virtuals.get(&src);
+                        let dst_vobj = virtuals.get(&dst);
+                        if let (Some(sv), Some(dv)) = (src_vobj, dst_vobj) {
+                            if sv.id != dv.id {
+                                actions.push(VirtualEdgeAction::Copy { src, dst });
+                            }
+                        } else if dst_vobj.is_none() && src_vobj.is_some() {
+                            actions.push(VirtualEdgeAction::Materialize { src, loc });
+                        }
+                    };
+                    for r in 0..register_count {
+                        if succ_live & (1_u64 << r) != 0 {
+                            check_loc(r);
+                        }
+                    }
+                    for slot in 0..succ_op.depth {
+                        check_loc(MAX_REGISTERS + slot);
+                    }
+                    check_loc(ACCUMULATOR_LOCATION);
+                    if !actions.is_empty() {
+                        virtual_edges.insert((pred_idx, succ_pc), actions);
+                    }
+                }
+
+                if matches!(pred_op.step, Step::Jump)
+                    && let Some(target) = pred_op.target
+                    && target < pred_op.pc
+                    && let Some(target_idx) = index_of(target)
+                {
+                    let target_live = function.plan.live_registers(target);
+                    let target_state = classes.state(target_idx);
+                    let mut total_slots = 0usize;
+                    let mut seen_ids: FxHashSet<u32> = FxHashSet::default();
+                    let mut count_loc = |loc: usize| {
+                        if let Some(vobj) = virtuals.get(&target_state[loc]) {
+                            if seen_ids.insert(vobj.id) {
+                                total_slots += vobj.fields.len()
+                                    + vobj.deferred.as_ref().map_or(0, |d| d.fields.len());
+                            }
+                        } else {
+                            total_slots += 1;
+                        }
+                    };
+                    for r in 0..register_count {
+                        if target_live & (1_u64 << r) != 0 {
+                            count_loc(r);
+                        }
+                    }
+                    for slot in 0..pred_op.depth {
+                        count_loc(MAX_REGISTERS + slot);
+                    }
+                    count_loc(ACCUMULATOR_LOCATION);
+                    max_compact_owners = max_compact_owners.max(total_slots);
+                }
+            }
+        }
+
+        FrameVirtualPlan {
+            virtuals,
+            virtual_constructs,
+            virtual_deferred_constructs,
+            virtual_op_states,
+            virtual_edges,
+            max_compact_owners,
+        }
     }
 
     /// The class of the object a named load or store uses, if facts about it
@@ -2281,6 +5910,7 @@ impl Emitter<'_, '_> {
         let class = match op.step {
             Step::Load(_, src, _) => classes.register(index, src),
             Step::Store(target, _, _) if !staged => classes.register(index, target),
+            Step::InstanceOf(_, left, _) => classes.register(index, left),
             _ => return None,
         };
         // An operation's own result is a new value when it runs again.
@@ -2288,13 +5918,15 @@ impl Emitter<'_, '_> {
     }
 
     /// Chooses the value classes whose facts are worth keeping: those used as
-    /// a receiver more than once, or inside a loop.
+    /// a receiver more than once, inside a loop, or already carrying caller facts.
     fn receiver_classes(
         &mut self,
         function: &Gc<Function>,
+        selected: &Selected,
         classes: &ValueClasses,
         staged: bool,
         virtuals: &FxHashMap<u32, VirtualObject>,
+        input_facts: &[Option<ReceiverFacts>],
     ) -> FxHashMap<u32, ReceiverFacts> {
         let operations = &function.plan.operations;
         let loops = operations
@@ -2307,25 +5939,100 @@ impl Emitter<'_, '_> {
             .collect::<Vec<_>>();
         let mut uses: FxHashMap<u32, (usize, bool, bool)> = FxHashMap::default();
         for (index, op) in operations.iter().enumerate() {
+            let in_loop = loops.iter().any(|range| range.contains(&op.pc));
             if let Some(class) = Self::receiver_class(classes, index, op, staged)
                 && !virtuals.contains_key(&class)
             {
                 let entry = uses.entry(class).or_default();
                 entry.0 += 1;
-                entry.1 |= loops.iter().any(|range| range.contains(&op.pc));
+                entry.1 |= in_loop;
                 entry.2 |= matches!(op.step, Step::Store(..));
+            } else if let Step::Call(argc) = op.step
+                && let Some(site) = selected.calls.get(&op.pc)
+            {
+                let mut reads_this = false;
+                let mut writes_this = false;
+                for target in &site.targets {
+                    if let Call::Inline(callee, _) = target {
+                        reads_this |= callee.plan.reads_this;
+                        writes_this |= callee.plan.writes_this;
+                    }
+                }
+                if reads_this || writes_this {
+                    let first = op.depth - argc - 2;
+                    let receiver_slot = if site.fn_call.is_some() {
+                        (argc >= 1).then_some(first + 2)
+                    } else {
+                        Some(first)
+                    };
+                    if let Some(slot) = receiver_slot {
+                        let class = classes.operand(index, slot);
+                        if class != 0 && !virtuals.contains_key(&class) {
+                            let entry = uses.entry(class).or_default();
+                            entry.0 += 1;
+                            entry.1 |= in_loop;
+                            entry.2 |= writes_this;
+                        }
+                    }
+                }
             }
         }
+        let caller_of = |class: u32| -> Option<ReceiverFacts> {
+            match classes.origin(class) {
+                Some(ClassOrigin::Input(input)) => input_facts.get(input).copied().flatten(),
+                _ => None,
+            }
+        };
         let mut chosen = uses
             .into_iter()
-            .filter(|&(_, (count, in_loop, _))| count >= 2 || in_loop)
+            .filter(|&(class, (count, in_loop, _))| {
+                count >= 2 || in_loop || caller_of(class).is_some()
+            })
             .collect::<Vec<_>>();
         chosen.sort_unstable_by_key(|&(class, (count, ..))| (std::cmp::Reverse(count), class));
         chosen.truncate(MAX_RECEIVER_CLASSES);
-        chosen
+        let mut zero = None;
+        let mut result: FxHashMap<u32, ReceiverFacts> = chosen
             .into_iter()
-            .map(|(class, (_, _, writes))| (class, ReceiverFacts::new(self.builder, writes)))
-            .collect()
+            .map(|(class, (_, _, writes))| {
+                let facts = if let Some(caller) = caller_of(class) {
+                    let write_shape = if writes {
+                        caller.write_shape.or_else(|| {
+                            let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
+                            let var = self.builder.declare_var(WORD);
+                            self.builder.def_var(var, z);
+                            self.facts.push(var);
+                            Some(var)
+                        })
+                    } else {
+                        caller.write_shape
+                    };
+                    ReceiverFacts {
+                        shape: caller.shape,
+                        data: caller.data,
+                        write_shape,
+                    }
+                } else {
+                    let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
+                    let facts = ReceiverFacts::new(self.builder, writes);
+                    for var in facts.variables() {
+                        self.builder.def_var(var, z);
+                        self.facts.push(var);
+                    }
+                    facts
+                };
+                (class, facts)
+            })
+            .collect();
+        for (input, &facts) in input_facts.iter().enumerate() {
+            if let Some(caller) = facts {
+                let class = ValueClasses::input(input);
+                if !virtuals.contains_key(&class) {
+                    result.entry(class).or_insert(caller);
+                }
+            }
+        }
+        result
     }
 
     fn emit_loop_site(
@@ -2478,7 +6185,7 @@ impl Emitter<'_, '_> {
             .brif(slow_resume, reloaded, &[slow_resume.into()], interpret, &[]);
 
         self.builder.switch_to_block(reloaded);
-        self.clobber_global_values();
+        self.clobber();
         let resume = self.builder.block_params(reloaded)[0];
         let reload_regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
         if let Some(loop_iterations) = frame.loop_iterations {
@@ -2587,7 +6294,7 @@ impl Emitter<'_, '_> {
                 is_construct: frame.is_construct,
             };
             let mut materialized = FxHashMap::default();
-            let record = self.spill_frame(&snapshot, true, &mut materialized);
+            let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
             let capture_helper = if snapshot.is_construct {
                 runtime::capture_loop_deopt_frame_construct as *const () as usize
             } else {
@@ -2618,16 +6325,16 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
-    ) {
+    ) -> (bool, bool) {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
         // Inside an inlined pure constructor, any guard miss rewinds directly
         // to the enclosing `Step::Construct` miss block.
         let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
-        if !frame.can_return[op_index] && !frame.virtuals.is_empty() {
+        if !frame.can_return[op_index] {
             self.builder.ins().jump(miss, &[]);
-            return;
+            return (false, false);
         }
         if check_preemption {
             self.emit_preemption_check(miss);
@@ -2648,13 +6355,32 @@ impl Emitter<'_, '_> {
                 let known_object = frame.input_types.first().is_some_and(|ty| ty.is_object())
                     || frame.input_virtuals.first().is_some_and(Option::is_some);
                 if frame.staged_init.is_none() && !frame.function.code().strict() && !known_object {
-                    let kind = self.kind(this.bits);
-                    let invalid = self.builder.ins().icmp_imm(
-                        IntCC::NotEqual,
-                        kind,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
-                    );
-                    self.check(invalid, miss);
+                    if let Some(checked_var) = frame.this_checked {
+                        let checked = self.builder.use_var(checked_var);
+                        let ok = self.builder.create_block();
+                        let verify = self.builder.create_block();
+                        self.builder.ins().brif(checked, ok, &[], verify, &[]);
+                        self.builder.switch_to_block(verify);
+                        let kind = self.kind(this.bits);
+                        let invalid = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            kind,
+                            JsValue::JIT_FIRST_POINTER_TAG as i64,
+                        );
+                        self.check(invalid, miss);
+                        let one = self.word(1);
+                        self.builder.def_var(checked_var, one);
+                        self.builder.ins().jump(ok, &[]);
+                        self.builder.switch_to_block(ok);
+                    } else {
+                        let kind = self.kind(this.bits);
+                        let invalid = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            kind,
+                            JsValue::JIT_FIRST_POINTER_TAG as i64,
+                        );
+                        self.check(invalid, miss);
+                    }
                 }
                 reg(dst).set_pair(self.builder, this);
             }
@@ -2684,61 +6410,299 @@ impl Emitter<'_, '_> {
             }
             S::Pop(None) | S::PopBinding | S::CheckReturn => {}
             S::Load(dst, src, index) => {
-                if let Some(vobj) = frame.virtual_of(frame.classes.register(op_index, src)) {
+                let src_class = frame.classes.register(op_index, src);
+                if frame.virtual_args_of(src_class).is_some() {
+                    debug_assert_eq!(
+                        frame.function.code().ic[index].name,
+                        StaticJsStrings::LENGTH
+                    );
+                    let argc = frame.inputs.len().saturating_sub(2) as i32;
+                    reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
+                } else if let Some(vobj) = frame.virtual_of(src_class) {
                     let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
-                    let value = if let Some(slot_idx) = vobj.slot_of(&key) {
+                    let value = if let Some(layout) = &vobj.states {
+                        self.load_growing_virtual(
+                            frame, op_index, op.pc, index, src_class, vobj, layout, &key, miss,
+                        )
+                    } else if let Some(slot_idx) = vobj.slot_of(&key) {
+                        if vobj
+                            .deferred
+                            .as_ref()
+                            .is_some_and(|d| d.field_idx == slot_idx)
+                        {
+                            self.ensure_deferred_materialized(vobj, miss);
+                        }
                         vobj.fields[slot_idx].get(self.builder)
                     } else {
-                        let method = frame.methods.get(&op.pc).copied();
-                        self.load_virtual_inherited(frame.function, index, vobj, method, miss)
+                        let method = frame.methods.get(&op.pc);
+                        self.load_virtual_inherited_for_shape(
+                            frame.function,
+                            index,
+                            vobj.final_shape_addr,
+                            method,
+                            miss,
+                        )
                     };
                     reg(dst).set_pair(self.builder, value);
                 } else {
-                    let receiver = reg(src).get_pair(self.builder);
-                    let method = frame.methods.get(&op.pc).copied();
-                    let facts = frame.receivers.get(&op.pc).copied();
-                    let value = self.load(frame.function, index, receiver, method, facts, miss);
-                    reg(dst).set_pair(self.builder, value);
+                    let method = frame.methods.get(&op.pc);
+                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
+                        || (frame.staged_init.is_none()
+                            && frame.virtuals.is_empty()
+                            && frame.function.plan.store_transient_loads.contains(&op.pc));
+                    let transient_shared =
+                        transient || frame.transient_shared_loads.contains(&op.pc);
+                    let name = &frame.function.code().ic[index].name;
+                    let cached_entry = (method.is_none() && src_class != 0)
+                        .then(|| self.slot_cache.get(&(src_class, name.clone())).copied())
+                        .flatten();
+                    let is_unboxed_primitive = matches!(
+                        reg(dst),
+                        RegSlot::I32(_) | RegSlot::F64(_) | RegSlot::Bool(_)
+                    );
+                    if let Some(cached) = cached_entry {
+                        let direct_ok = is_unboxed_primitive
+                            || match cached.kind {
+                                SlotCacheKind::Rooted => true,
+                                SlotCacheKind::TransientShared => transient || transient_shared,
+                                SlotCacheKind::Transient => transient,
+                            };
+                        if direct_ok {
+                            reg(dst).set_pair(self.builder, cached.value);
+                        } else {
+                            let upgraded = self.retain_cached_pair(cached.value, miss);
+                            reg(dst).set_pair(self.builder, upgraded);
+                            self.slot_cache.insert(
+                                (src_class, name.clone()),
+                                CachedSlot {
+                                    value: upgraded,
+                                    kind: SlotCacheKind::Rooted,
+                                    is_index_or_length: cached.is_index_or_length,
+                                },
+                            );
+                        }
+                    } else {
+                        let receiver = reg(src).get_pair(self.builder);
+                        let facts = frame.receivers.get(&op.pc).copied();
+                        let value = self.load(
+                            frame.function,
+                            index,
+                            receiver,
+                            method,
+                            facts,
+                            transient,
+                            transient_shared,
+                            miss,
+                        );
+                        reg(dst).set_pair(self.builder, value);
+                        if src_class != 0 && method.is_none_or(|m| !m.has_elided()) {
+                            let (cached_value, kind) = if is_unboxed_primitive {
+                                (
+                                    Pair {
+                                        bits: value.bits,
+                                        owner: self.word(0),
+                                    },
+                                    SlotCacheKind::Rooted,
+                                )
+                            } else if !transient && !transient_shared {
+                                (value, SlotCacheKind::Rooted)
+                            } else if !transient && transient_shared {
+                                (value, SlotCacheKind::TransientShared)
+                            } else {
+                                let ic = &frame.function.code().ic[index];
+                                let own_only_shared = method.is_none()
+                                    && frame.function.string_prototype_slot(index).is_none()
+                                    && !ic.has_observed_inherited()
+                                    && ic.native_inherited_slots().is_empty()
+                                    && !ic.native_own_snapshots().is_empty();
+                                (
+                                    value,
+                                    if own_only_shared {
+                                        SlotCacheKind::TransientShared
+                                    } else {
+                                        SlotCacheKind::Transient
+                                    },
+                                )
+                            };
+                            let is_index_or_length = *name == StaticJsStrings::LENGTH
+                                || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                            self.slot_cache.insert(
+                                (src_class, name.clone()),
+                                CachedSlot {
+                                    value: cached_value,
+                                    kind,
+                                    is_index_or_length,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             S::Length(dst, src, index) => {
-                let receiver = reg(src).get_pair(self.builder);
-                let value = self.load_length(
-                    frame.function,
-                    index,
-                    receiver,
-                    reg_ty(src).is_object(),
-                    miss,
-                );
-                reg(dst).set_pair(self.builder, value);
+                let src_class = frame.classes.register(op_index, src);
+                if frame.virtual_args_of(src_class).is_some() {
+                    let argc = frame.inputs.len().saturating_sub(2) as i32;
+                    reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
+                } else if src_class != 0
+                    && let Some(cached) = self
+                        .slot_cache
+                        .get(&(src_class, StaticJsStrings::LENGTH))
+                        .copied()
+                        .filter(|entry| entry.kind == SlotCacheKind::Rooted)
+                {
+                    reg(dst).set_pair(self.builder, cached.value);
+                } else {
+                    let receiver = reg(src).get_pair(self.builder);
+                    let value = self.load_length(
+                        frame.function,
+                        index,
+                        receiver,
+                        reg_ty(src).is_object(),
+                        miss,
+                    );
+                    reg(dst).set_pair(self.builder, value);
+                    if src_class != 0 {
+                        self.slot_cache.insert(
+                            (src_class, StaticJsStrings::LENGTH),
+                            CachedSlot {
+                                value,
+                                kind: SlotCacheKind::Rooted,
+                                is_index_or_length: true,
+                            },
+                        );
+                    }
+                }
             }
             S::Store(target, src, index) => {
                 if let Some((pc_to_slot, slots)) = frame.staged_init {
-                    let src = reg(src).get_pair(self.builder);
-                    slots[pc_to_slot[&op.pc]].set(self.builder, src);
-                } else if let Some(vobj) =
-                    frame.virtual_of(frame.classes.register(op_index, target))
-                {
+                    let ctor_slot = pc_to_slot[&op.pc];
+                    if frame
+                        .staged_deferred
+                        .is_some_and(|(_, _, def_ctor_slot, _)| def_ctor_slot == ctor_slot)
+                    {
+                        // Deferred child was staged directly into `def.fields` with `active = 1`.
+                    } else {
+                        let src = reg(src).get_pair(self.builder);
+                        slots[ctor_slot].set(self.builder, src);
+                    }
+                } else if let Some(vobj) = {
+                    let target_class = frame.classes.register(op_index, target);
+                    frame.virtual_of(target_class).map(|v| (target_class, v))
+                } {
+                    let (target_class, vobj) = vobj;
                     let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
                     let slot_idx = vobj
                         .slot_of(&key)
                         .expect("escape analysis verified virtual own-property store");
                     let src = reg(src).get_pair(self.builder);
+                    if let Some(ref def) = vobj.deferred
+                        && def.field_idx == slot_idx
+                    {
+                        let zero = self.builder.ins().iconst(types::I8, 0);
+                        self.builder.def_var(def.active, zero);
+                        let undef = self.immediate(JsValue::undefined().jit_bits());
+                        for slot in def.fields.iter() {
+                            slot.set(self.builder, undef);
+                        }
+                    }
                     vobj.fields[slot_idx].set(self.builder, src);
+                    if let Some(layout) = &vobj.states {
+                        let mask = frame
+                            .virtual_op_states
+                            .get(&(op_index, target_class))
+                            .copied()
+                            .expect("growing virtual store must have state mask");
+                        let mut transitions: Vec<(usize, usize)> = Vec::new();
+                        let mut bits = mask;
+                        while bits != 0 {
+                            let old_s = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let new_s = if layout.state_keys[old_s].contains(&key) {
+                                old_s
+                            } else {
+                                let mut next_keys = layout.state_keys[old_s].to_vec();
+                                next_keys.push(key.clone());
+                                layout
+                                    .state_keys
+                                    .iter()
+                                    .position(|ks| ks.as_ref() == next_keys.as_slice())
+                                    .expect("growing virtual transition state must exist")
+                            };
+                            transitions.push((old_s, new_s));
+                        }
+                        if transitions.iter().any(|&(old_s, new_s)| old_s != new_s) {
+                            let first_new = transitions[0].1;
+                            if transitions.iter().all(|&(_, new_s)| new_s == first_new) {
+                                let c = self.builder.ins().iconst(types::I32, first_new as i64);
+                                self.builder.def_var(layout.state_var, c);
+                            } else {
+                                let cur = self.builder.use_var(layout.state_var);
+                                let mut next_state = cur;
+                                for (old_s, new_s) in transitions {
+                                    if old_s != new_s {
+                                        let is_old = self.builder.ins().icmp_imm(
+                                            IntCC::Equal,
+                                            cur,
+                                            old_s as i64,
+                                        );
+                                        let new_val =
+                                            self.builder.ins().iconst(types::I32, new_s as i64);
+                                        next_state =
+                                            self.builder.ins().select(is_old, new_val, next_state);
+                                    }
+                                }
+                                self.builder.def_var(layout.state_var, next_state);
+                            }
+                        }
+                    }
                 } else {
+                    let target_class = frame.classes.register(op_index, target);
                     let target = reg(target).get_pair(self.builder);
-                    let src_non_owning = reg_ty(src).is_non_owning();
-                    let src = reg(src).get_pair(self.builder);
+                    let src_ty = reg_ty(src);
+                    let src_non_owning = src_ty.is_non_owning();
+                    let src_kind = WriteSrcKind::from_reg_type(src_ty);
+                    let src_rooted = src_non_owning
+                        || Self::is_statically_rooted(frame, op_index, src, callers.is_empty());
+                    let src_pair = reg(src).get_pair(self.builder);
                     let facts = frame.receivers.get(&op.pc).copied();
                     self.store(
                         frame.function,
                         index,
                         target,
-                        src,
-                        src_non_owning,
+                        src_pair,
+                        src_kind,
                         facts,
                         miss,
                     );
+                    let name = &frame.function.code().ic[index].name;
+                    self.slot_cache_mutated.record_key(name);
+                    self.slot_cache_allocated = true;
+                    let is_len = *name == StaticJsStrings::LENGTH;
+                    self.slot_cache.retain(|(_, entry_name), entry| {
+                        entry_name != name
+                            && entry.kind == SlotCacheKind::Rooted
+                            && (!is_len || !entry.is_index_or_length)
+                    });
+                    if target_class != 0 && src_rooted {
+                        let forwarded = if src_non_owning {
+                            Pair {
+                                bits: src_pair.bits,
+                                owner: self.word(0),
+                            }
+                        } else {
+                            src_pair
+                        };
+                        let is_index_or_length = is_len
+                            || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                        self.slot_cache.insert(
+                            (target_class, name.clone()),
+                            CachedSlot {
+                                value: forwarded,
+                                kind: SlotCacheKind::Rooted,
+                                is_index_or_length,
+                            },
+                        );
+                    }
                 }
             }
             S::EmptyObject(dst) => {
@@ -2760,18 +6724,21 @@ impl Emitter<'_, '_> {
                     )
                 };
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
             }
             S::DefineOwnProperty(target, src, index) => {
                 let target = reg(target).get_pair(self.builder);
-                let src_non_owning = reg_ty(src).is_non_owning();
+                let src_ty = reg_ty(src);
+                let src_non_owning = src_ty.is_non_owning();
+                let src_kind = WriteSrcKind::from_reg_type(src_ty);
                 let src = reg(src).get_pair(self.builder);
                 if let Some(&slot) = frame.function.plan.literal_slots.get(&op.pc) {
                     // The literal's object has its final shape and no other
                     // code has seen it, so the slot exists and holds
                     // `undefined`.
-                    let (_, data) = verified_storage(self.builder, target.bits);
+                    let data = verified_storage_data(self.builder, target.bits);
                     let slot = self
                         .builder
                         .ins()
@@ -2782,7 +6749,7 @@ impl Emitter<'_, '_> {
                             .store(MemFlags::trusted(), src.bits, slot, 0);
                     } else {
                         let done = self.builder.create_block();
-                        self.emit_write_slot(slot, src, false, done);
+                        self.emit_write_slot(slot, src, src_kind, done);
                         self.builder.switch_to_block(done);
                     }
                 } else {
@@ -2801,6 +6768,8 @@ impl Emitter<'_, '_> {
                         ],
                     );
                     self.require_nonzero(defined, miss);
+                    self.clobber_global_values();
+                    self.invalidate_slot_cache_all();
                 }
             }
             S::NewArray(dst) => {
@@ -2811,6 +6780,7 @@ impl Emitter<'_, '_> {
                     &[self.activation, function],
                 );
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
             }
@@ -2825,6 +6795,7 @@ impl Emitter<'_, '_> {
                     &[self.activation, function, values_ptr, len],
                 );
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
                 let last_bits = JsValue::new(last_val).jit_bits();
@@ -2839,14 +6810,34 @@ impl Emitter<'_, '_> {
                     &[array.owner, src.bits, src.owner],
                 );
                 self.require_nonzero(pushed, miss);
+                self.slot_cache_mutated.record_index_or_length();
+                self.slot_cache_allocated = true;
+                self.slot_cache.retain(|_, entry| {
+                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                });
             }
             S::LoadIndexed(dst, object, index) => {
-                let obj_ty = reg_ty(object);
-                let idx_ty = reg_ty(index);
-                let object = reg(object).get_pair(self.builder);
-                let index = self.read_exact_index(reg(index), idx_ty, miss);
-                let value = self.load_indexed(object, obj_ty.is_object(), index, miss);
-                reg(dst).set_pair(self.builder, value);
+                if frame
+                    .virtual_args_of(frame.classes.register(op_index, object))
+                    .is_some()
+                {
+                    let idx_ty = reg_ty(index);
+                    let index = self.read_exact_index(reg(index), idx_ty, miss);
+                    let value = self.load_virtual_argument(frame, index, miss);
+                    reg(dst).set_pair(self.builder, value);
+                } else {
+                    let obj_ty = reg_ty(object);
+                    let idx_ty = reg_ty(index);
+                    let object = reg(object).get_pair(self.builder);
+                    let index = self.read_exact_index(reg(index), idx_ty, miss);
+                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
+                        || (frame.staged_init.is_none()
+                            && frame.virtuals.is_empty()
+                            && frame.function.plan.store_transient_loads.contains(&op.pc));
+                    let value =
+                        self.load_indexed(object, obj_ty.is_object(), index, transient, miss);
+                    reg(dst).set_pair(self.builder, value);
+                }
             }
             S::StoreIndexed(object, index, src) => {
                 let obj_ty = reg_ty(object);
@@ -2855,6 +6846,11 @@ impl Emitter<'_, '_> {
                 let object = reg(object).get_pair(self.builder);
                 let index = self.read_exact_index(reg(index), idx_ty, miss);
                 self.store_indexed(object, obj_ty.is_object(), index, reg(src), src_ty, miss);
+                self.slot_cache_mutated.record_index_or_length();
+                self.slot_cache_allocated = true;
+                self.slot_cache.retain(|_, entry| {
+                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                });
             }
             S::Global(dst, binding, cache) => {
                 let value = self.load_global(
@@ -2868,7 +6864,7 @@ impl Emitter<'_, '_> {
                 reg(dst).set_pair(self.builder, value);
             }
             S::StoreGlobal(src, binding, cache) => {
-                let src_non_owning = reg_ty(src).is_non_owning();
+                let src_kind = WriteSrcKind::from_reg_type(reg_ty(src));
                 let value = reg(src).get_pair(self.builder);
                 self.store_global(
                     frame.function,
@@ -2876,9 +6872,10 @@ impl Emitter<'_, '_> {
                     binding,
                     cache,
                     value,
-                    src_non_owning,
+                    src_kind,
                     miss,
                 );
+                self.invalidate_slot_cache_all();
             }
             S::CaptureGlobalLocator(dst, binding, cache) => {
                 if let Some(dst) = dst {
@@ -2891,17 +6888,12 @@ impl Emitter<'_, '_> {
                         miss,
                     );
                     reg(dst).set_pair(self.builder, value);
-                } else {
-                    self.guard_binding_env(
-                        frame
-                            .poison_flag
-                            .expect("global locator requires poison flag"),
-                        miss,
-                    );
+                } else if let Some(poison_flag) = frame.poison_flag {
+                    self.guard_binding_env(poison_flag, miss);
                 }
             }
             S::StoreCapturedGlobal(src, binding) => {
-                let src_non_owning = reg_ty(src).is_non_owning();
+                let src_kind = WriteSrcKind::from_reg_type(reg_ty(src));
                 let value = reg(src).get_pair(self.builder);
                 match binding {
                     BindingRef::Global { ic_index } => {
@@ -2911,9 +6903,10 @@ impl Emitter<'_, '_> {
                             0,
                             Some(ic_index as usize),
                             value,
-                            src_non_owning,
+                            src_kind,
                             miss,
                         );
+                        self.invalidate_slot_cache_all();
                     }
                     BindingRef::Declarative { binding_index } => {
                         self.store_global(
@@ -2922,63 +6915,222 @@ impl Emitter<'_, '_> {
                             binding_index as usize,
                             None,
                             value,
-                            src_non_owning,
+                            src_kind,
                             miss,
                         );
+                        self.invalidate_slot_cache_all();
                     }
                     BindingRef::Captured { binding_index } => {
-                        self.store_captured(
-                            frame.function,
-                            frame.inputs[1],
-                            binding_index as usize,
-                            value,
-                            miss,
-                        );
+                        self.store_captured(frame, binding_index as usize, value, src_kind, miss);
                     }
                 }
             }
             S::Captured(dst, binding) => {
-                let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
+                let transient = frame.function.plan.transient_loads.contains(&op.pc)
+                    || (frame.staged_init.is_none()
+                        && frame.virtuals.is_empty()
+                        && frame.function.plan.store_transient_loads.contains(&op.pc));
+                let value = self.load_captured(frame, binding, transient, miss);
                 reg(dst).set_pair(self.builder, value);
             }
             S::StoreCaptured(src, binding) => {
+                let src_kind = WriteSrcKind::from_reg_type(reg_ty(src));
                 let value = reg(src).get_pair(self.builder);
-                self.store_captured(frame.function, frame.inputs[1], binding, value, miss);
+                self.store_captured(frame, binding, value, src_kind, miss);
             }
             S::CaptureCapturedLocator(dst, binding) => {
                 if let Some(dst) = dst {
-                    let value = self.load_captured(frame.function, frame.inputs[1], binding, miss);
+                    let value = self.load_captured(frame, binding, false, miss);
                     reg(dst).set_pair(self.builder, value);
-                } else {
-                    self.guard_binding_env(
-                        frame
-                            .poison_flag
-                            .expect("captured locator requires poison flag"),
-                        miss,
-                    );
+                } else if let Some(poison_flag) = frame.poison_flag {
+                    self.guard_binding_env(poison_flag, miss);
                 }
             }
-            S::Literal(dst, index) => {
-                let literal = &frame.function.literals[&index];
-                let bits = self.word(literal.jit_bits() as usize);
-                let owner = self.word(std::ptr::from_ref(&**literal) as usize);
-                reg(dst).set_pair(self.builder, Pair { bits, owner });
-            }
-            S::TypeOf(dst) => {
-                let value = reg(dst).get_pair(self.builder);
-                let names = self.word(self.type_names);
-                let owner = self.helper(
-                    self.signatures.type_of,
-                    type_of as *const () as usize,
-                    &[value.bits, value.owner, names],
+            S::PutLexical(src, binding) | S::DefInitVar(src, binding) => {
+                let value = reg(src).get_pair(self.builder);
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let binding_word = self.word(binding);
+                let slot = self.helper(
+                    self.signatures.global,
+                    init_frame_binding as *const () as usize,
+                    &[
+                        self.activation,
+                        function,
+                        binding_word,
+                        value.bits,
+                        value.owner,
+                    ],
                 );
+                self.require_nonzero(slot, miss);
+                if let Some(&var) = frame.captured_slots.get(&binding) {
+                    self.builder.def_var(var, slot);
+                    self.nonzero.push(slot);
+                }
+            }
+            S::DefVar(binding) => {
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let binding_word = self.word(binding);
+                let slot = self.helper(
+                    self.signatures.captured,
+                    def_var_binding as *const () as usize,
+                    &[self.activation, function, binding_word],
+                );
+                self.require_nonzero(slot, miss);
+                if let Some(&var) = frame.captured_slots.get(&binding) {
+                    self.builder.def_var(var, slot);
+                    self.nonzero.push(slot);
+                }
+                self.clobber_global_values();
+                self.invalidate_slot_cache_all();
+            }
+            S::GetFunction(dst, index) => {
+                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                let index = self.word(index);
+                let owner = self.helper(
+                    self.signatures.captured,
+                    get_function as *const () as usize,
+                    &[self.activation, function, index],
+                );
+                self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
             }
+            S::VirtualArguments(dst, _) => {
+                let placeholder = self.immediate(JsValue::undefined().jit_bits());
+                reg(dst).set_pair(self.builder, placeholder);
+            }
+            S::Literal(dst, index) => {
+                let literal = &frame.function.literals[&index];
+                let (bits, owner) = if let Some(name_idx) = type_name_index(literal) {
+                    let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
+                    // SAFETY: `self.type_names` points into `Tier::type_names: Box<[JsValue; 8]>`,
+                    // which remains pinned and GC-traced for the tier's lifetime.
+                    let bits = unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
+                    (self.word(bits), self.word(owner_ptr))
+                } else {
+                    (
+                        self.word(literal.jit_bits() as usize),
+                        self.word(std::ptr::from_ref(&**literal) as usize),
+                    )
+                };
+                reg(dst).set_pair(self.builder, Pair { bits, owner });
+            }
+            S::TypeOf(dst) => {
+                const _: () = assert!(size_of::<JsValue>() == 8);
+                let src_ty = reg_ty(dst);
+                let fixed_idx = match src_ty.kind() {
+                    KnownType::Int32 | KnownType::Float | KnownType::Number => Some(3),
+                    KnownType::Bool => Some(2),
+                    KnownType::String | KnownType::TypeName => Some(4),
+                    _ => match src_ty.as_const_bits() {
+                        Some(b) if b == JsValue::undefined().jit_bits() => Some(0),
+                        Some(b) if b == JsValue::null().jit_bits() => Some(1),
+                        _ => None,
+                    },
+                };
+                if let Some(name_idx) = fixed_idx {
+                    let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
+                    let bits = unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
+                    let bits = self.word(bits);
+                    let owner = self.word(owner_ptr);
+                    reg(dst).set_pair(self.builder, Pair { bits, owner });
+                } else if src_ty.is_object() {
+                    let value = reg(dst).get_pair(self.builder);
+                    let names = self.word(self.type_names);
+                    let owner = self.helper(
+                        self.signatures.type_of,
+                        type_of as *const () as usize,
+                        &[value.bits, value.owner, names],
+                    );
+                    let value = self.root_value(owner);
+                    reg(dst).set_pair(self.builder, value);
+                } else {
+                    let value = reg(dst).get_pair(self.builder);
+                    let kind = self.kind(value.bits);
+                    let is_object = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        kind,
+                        JsValue::JIT_FIRST_POINTER_TAG as i64,
+                    );
+                    let obj_block = self.builder.create_block();
+                    let non_obj_block = self.builder.create_block();
+                    let done = self.builder.create_block();
+                    self.builder.append_block_param(done, WORD);
+                    self.builder
+                        .ins()
+                        .brif(is_object, obj_block, &[], non_obj_block, &[]);
+
+                    self.builder.switch_to_block(non_obj_block);
+                    let tag_step = JsValue::JIT_STRING_TAG - JsValue::JIT_FIRST_POINTER_TAG;
+                    let symbol_tag = JsValue::JIT_STRING_TAG + tag_step;
+                    let bigint_tag = JsValue::JIT_STRING_TAG + tag_step * 2;
+                    let is_str = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        kind,
+                        JsValue::JIT_STRING_TAG as i64,
+                    );
+                    let is_bool = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        kind,
+                        JsValue::from(false).jit_bits() as i64,
+                    );
+                    let is_nullish = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        kind,
+                        JsValue::null().jit_bits() as i64,
+                    );
+                    let is_undef = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        value.bits,
+                        JsValue::undefined().jit_bits() as i64,
+                    );
+                    let is_sym = self
+                        .builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, kind, symbol_tag as i64);
+                    let is_bigint =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, kind, bigint_tag as i64);
+                    let idx_undef = self.word(0);
+                    let idx_null = self.word(1);
+                    let idx_bool = self.word(2);
+                    let idx_num = self.word(3);
+                    let idx_str = self.word(4);
+                    let idx_sym = self.word(5);
+                    let idx_bigint = self.word(7);
+                    let nullish_idx = self.builder.ins().select(is_undef, idx_undef, idx_null);
+                    let idx = self.builder.ins().select(is_bigint, idx_bigint, idx_num);
+                    let idx = self.builder.ins().select(is_sym, idx_sym, idx);
+                    let idx = self.builder.ins().select(is_nullish, nullish_idx, idx);
+                    let idx = self.builder.ins().select(is_bool, idx_bool, idx);
+                    let idx = self.builder.ins().select(is_str, idx_str, idx);
+                    let byte_off = self.builder.ins().ishl_imm(idx, 3);
+                    let names = self.word(self.type_names);
+                    let fast_owner = self.builder.ins().iadd(names, byte_off);
+                    self.builder.ins().jump(done, &[fast_owner.into()]);
+
+                    self.builder.switch_to_block(obj_block);
+                    let names = self.word(self.type_names);
+                    let slow_owner = self.helper(
+                        self.signatures.type_of,
+                        type_of as *const () as usize,
+                        &[value.bits, value.owner, names],
+                    );
+                    self.builder.ins().jump(done, &[slow_owner.into()]);
+
+                    self.builder.switch_to_block(done);
+                    let owner = self.builder.block_params(done)[0];
+                    let value = self.root_value(owner);
+                    reg(dst).set_pair(self.builder, value);
+                }
+            }
             S::InstanceOf(dst, left, right) => {
+                let lhs_facts = frame.receivers.get(&op.pc).copied();
                 let left = reg(left).get_pair(self.builder);
                 let right = reg(right).get_pair(self.builder);
-                let result = self.emit_instance_of_bool(left, right, miss);
+                let result = self.emit_instance_of_bool(left, right, lhs_facts, miss);
                 reg(dst).set_bool(self.builder, result);
             }
             S::Remainder(dst, left, right) => {
@@ -3002,6 +7154,25 @@ impl Emitter<'_, '_> {
                 };
                 reg(dst).set_bool(self.builder, result);
             }
+            S::CaseBranch(value, condition) => {
+                let matched = self.equality_typed(
+                    reg(value),
+                    reg_ty(value),
+                    reg(condition),
+                    reg_ty(condition),
+                    Equality::Strict,
+                    miss,
+                );
+                self.emit_branch_with_edges(
+                    frame,
+                    op_index,
+                    matched,
+                    op.target.expect("case target"),
+                    op.next,
+                    miss,
+                );
+                next = None;
+            }
             S::Not(dst) => {
                 if frame
                     .virtual_of(frame.classes.register(op_index, dst))
@@ -3024,12 +7195,13 @@ impl Emitter<'_, '_> {
             }
             S::Primitive(primitive) => {
                 if let Some(condition) = self.primitive(frame, op_index, primitive, miss) {
-                    self.builder.ins().brif(
+                    self.emit_branch_with_edges(
+                        frame,
+                        op_index,
                         condition,
-                        frame.blocks[&op.target.expect("branch target")],
-                        &[],
-                        next.expect("fallthrough"),
-                        &[],
+                        op.target.expect("branch target"),
+                        op.next,
+                        miss,
                     );
                     next = None;
                 }
@@ -3042,12 +7214,14 @@ impl Emitter<'_, '_> {
             }
             S::Jump => {
                 let target = op.target.expect("jump target");
+                self.emit_edge_actions(frame, op_index, target, miss);
                 if target < op.pc
                     && let Some((objects, owned)) = frame.root_bases
                 {
                     self.release_loop_roots(frame, target, op.depth, objects, owned);
                 }
-                next = Some(frame.blocks[&target]);
+                self.builder.ins().jump(frame.blocks[&target], &[]);
+                next = None;
             }
             S::Call(argc) => {
                 if self.call(frame, op_index, op, argc, callers, miss) {
@@ -3086,6 +7260,8 @@ impl Emitter<'_, '_> {
             S::Return => {
                 let value = if frame.return_virtual.is_some() {
                     self.immediate(JsValue::undefined().jit_bits())
+                } else if let Some(vobj) = frame.virtual_of(frame.classes.accumulator(op_index)) {
+                    self.emit_materialize_live_virtual(vobj, miss)
                 } else {
                     frame.accumulator.get(self.builder)
                 };
@@ -3098,7 +7274,438 @@ impl Emitter<'_, '_> {
         }
         if let Some(next) = next {
             self.forget(frame.result_resets.get(&op.pc));
+            if next != miss {
+                self.emit_edge_actions(frame, op_index, op.next, miss);
+            }
             self.builder.ins().jump(next, &[]);
+            return (false, next != miss);
+        }
+        match op.step {
+            S::CaseBranch(..) | S::Primitive(_) if op.target.is_some() => (true, true),
+            S::Jump => (true, false),
+            _ => (false, false),
+        }
+    }
+
+    fn ensure_deferred_materialized(&mut self, vobj: &VirtualObject, miss: Block) {
+        let Some(ref def) = vobj.deferred else {
+            return;
+        };
+        let active = self.builder.use_var(def.active);
+        let mat_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.set_cold_block(mat_block);
+        self.builder.ins().brif(active, mat_block, &[], done, &[]);
+        self.builder.switch_to_block(mat_block);
+        let count = def.fields.len();
+        let values_ptr = self.values(count);
+        for (index, slot) in def.fields.iter().enumerate() {
+            let field_val = slot.get(self.builder);
+            field_val.store(self.builder, values_ptr, index);
+        }
+        let template_word = self.word(def.template_ptr);
+        let count_word = self.word(count);
+        let owner = self.helper(
+            self.signatures.read,
+            materialize_live_virtual_object as *const () as usize,
+            &[self.activation, template_word, values_ptr, count_word],
+        );
+        self.require_nonzero(owner, miss);
+        let child_pair = self.root_value(owner);
+        vobj.fields[def.field_idx].set(self.builder, child_pair);
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder.def_var(def.active, zero);
+        let undef = self.immediate(JsValue::undefined().jit_bits());
+        for slot in def.fields.iter() {
+            slot.set(self.builder, undef);
+        }
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_growing_virtual(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        pc: u32,
+        index: usize,
+        src_class: u32,
+        vobj: &VirtualObject,
+        layout: &VirtualStateLayout,
+        key: &PropertyKey,
+        miss: Block,
+    ) -> Pair {
+        let mask = frame
+            .virtual_op_states
+            .get(&(op_index, src_class))
+            .copied()
+            .expect("growing virtual load must have state mask");
+        let own_slot = vobj.slot_of(key);
+        let mut own_states: Vec<usize> = Vec::new();
+        let mut missing_states: Vec<usize> = Vec::new();
+        let mut bits = mask;
+        while bits != 0 {
+            let s = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if own_slot.is_some() && layout.state_keys[s].contains(key) {
+                own_states.push(s);
+            } else {
+                missing_states.push(s);
+            }
+        }
+        let method = frame.methods.get(&pc);
+        if missing_states.is_empty() {
+            let slot_idx = own_slot.expect("own states require union slot");
+            if let Some(method) = method {
+                let no_target = self.word(0);
+                self.builder.def_var(method.selector, no_target);
+            }
+            if vobj
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.field_idx == slot_idx)
+            {
+                self.ensure_deferred_materialized(vobj, miss);
+            }
+            return vobj.fields[slot_idx].get(self.builder);
+        }
+
+        let ic = &frame.function.code().ic[index];
+        let inherited_slots = ic.native_inherited_slots();
+        let mut cached_missing: Vec<usize> = Vec::new();
+        let mut has_uncached_missing = false;
+        for &s in &missing_states {
+            let shape_addr = layout.state_shape_addrs[s];
+            if inherited_slots
+                .iter()
+                .any(|entry| entry.receiver_shape() == shape_addr)
+            {
+                cached_missing.push(s);
+            } else {
+                has_uncached_missing = true;
+            }
+        }
+
+        if own_states.is_empty() {
+            if cached_missing.len() == 1 && !has_uncached_missing {
+                return self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[cached_missing[0]],
+                    method,
+                    miss,
+                );
+            }
+            let cur_state = self.builder.use_var(layout.state_var);
+            let done = self.builder.create_block();
+            self.builder.append_block_param(done, WORD);
+            self.builder.append_block_param(done, WORD);
+            for &s in &cached_missing {
+                let hit = self.builder.create_block();
+                let next = self.builder.create_block();
+                let matches = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, s as i64);
+                self.builder.ins().brif(matches, hit, &[], next, &[]);
+                self.builder.switch_to_block(hit);
+                let val = self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[s],
+                    method,
+                    miss,
+                );
+                self.builder
+                    .ins()
+                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.switch_to_block(next);
+            }
+            self.builder.ins().jump(miss, &[]);
+            self.builder.switch_to_block(done);
+            return Pair::block_params(self.builder, done);
+        }
+
+        // Mixed own and missing states.
+        if let Some(method) = method {
+            let no_target = self.word(0);
+            self.builder.def_var(method.selector, no_target);
+        }
+        let slot_idx = own_slot.expect("own states require union slot");
+        let cur_state = self.builder.use_var(layout.state_var);
+        let own_block = self.builder.create_block();
+        let missing_block = self.builder.create_block();
+        if cached_missing.is_empty() {
+            self.builder.set_cold_block(missing_block);
+        }
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        self.builder.append_block_param(done, WORD);
+
+        if missing_states.len() == 1 {
+            let is_missing =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, missing_states[0] as i64);
+            self.builder
+                .ins()
+                .brif(is_missing, missing_block, &[], own_block, &[]);
+        } else if own_states.len() == 1 {
+            let is_own = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, cur_state, own_states[0] as i64);
+            self.builder
+                .ins()
+                .brif(is_own, own_block, &[], missing_block, &[]);
+        } else {
+            let own_mask = own_states.iter().fold(0u32, |m, &s| m | (1u32 << s));
+            let one = self.builder.ins().iconst(types::I32, 1);
+            let bit = self.builder.ins().ishl(one, cur_state);
+            let is_own = self.builder.ins().band_imm(bit, i64::from(own_mask));
+            self.builder
+                .ins()
+                .brif(is_own, own_block, &[], missing_block, &[]);
+        }
+
+        self.builder.switch_to_block(own_block);
+        if vobj
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.field_idx == slot_idx)
+        {
+            self.ensure_deferred_materialized(vobj, miss);
+        }
+        let own_val = vobj.fields[slot_idx].get(self.builder);
+        self.builder
+            .ins()
+            .jump(done, &[own_val.bits.into(), own_val.owner.into()]);
+
+        self.builder.switch_to_block(missing_block);
+        if cached_missing.len() == 1 && !has_uncached_missing {
+            let val = self.load_virtual_inherited_for_shape(
+                frame.function,
+                index,
+                layout.state_shape_addrs[cached_missing[0]],
+                method,
+                miss,
+            );
+            self.builder
+                .ins()
+                .jump(done, &[val.bits.into(), val.owner.into()]);
+        } else {
+            for &s in &cached_missing {
+                let hit = self.builder.create_block();
+                let next = self.builder.create_block();
+                let matches = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, s as i64);
+                self.builder.ins().brif(matches, hit, &[], next, &[]);
+                self.builder.switch_to_block(hit);
+                let val = self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[s],
+                    method,
+                    miss,
+                );
+                self.builder
+                    .ins()
+                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.switch_to_block(next);
+            }
+            self.builder.ins().jump(miss, &[]);
+        }
+
+        self.builder.switch_to_block(done);
+        Pair::block_params(self.builder, done)
+    }
+
+    fn emit_materialize_live_virtual(&mut self, vobj: &VirtualObject, miss: Block) -> Pair {
+        self.ensure_deferred_materialized(vobj, miss);
+        let count = vobj.fields.len();
+        let owner = if let Some(ref layout) = vobj.states {
+            let values_ptr = self.values(count);
+            for (index, slot) in vobj.fields.iter().enumerate() {
+                let field_val = slot.get(self.builder);
+                field_val.store(self.builder, values_ptr, index);
+            }
+            let table_word = self.word(layout.table_ptr);
+            let state_val = self.builder.use_var(layout.state_var);
+            let state_word = self.builder.ins().uextend(WORD, state_val);
+            self.helper(
+                self.signatures.read,
+                materialize_live_virtual_object_state as *const () as usize,
+                &[self.activation, table_word, state_word, values_ptr],
+            )
+        } else if count == 2 {
+            let template_word = self.word(vobj.template_ptr);
+            let v0 = vobj.fields[0].get(self.builder);
+            let v1 = vobj.fields[1].get(self.builder);
+            self.helper(
+                self.signatures.materialize_live_2,
+                materialize_live_virtual_object_2 as *const () as usize,
+                &[
+                    self.activation,
+                    template_word,
+                    v0.bits,
+                    v0.owner,
+                    v1.bits,
+                    v1.owner,
+                ],
+            )
+        } else {
+            let values_ptr = self.values(count);
+            for (index, slot) in vobj.fields.iter().enumerate() {
+                let field_val = slot.get(self.builder);
+                field_val.store(self.builder, values_ptr, index);
+            }
+            let template_word = self.word(vobj.template_ptr);
+            let count_word = self.word(count);
+            self.helper(
+                self.signatures.read,
+                materialize_live_virtual_object as *const () as usize,
+                &[self.activation, template_word, values_ptr, count_word],
+            )
+        };
+        self.require_nonzero(owner, miss);
+        self.event(12);
+        self.root_value(owner)
+    }
+
+    fn emit_edge_actions(&mut self, frame: &Frame<'_>, op_index: usize, succ_pc: u32, miss: Block) {
+        let Some(actions) = frame.virtual_edges.get(&(op_index, succ_pc)) else {
+            return;
+        };
+        // 1. Materialize all merge-loss virtuals before mutating any slots or
+        //    virtual fields, deduplicating by `vobj.id` to preserve `===`.
+        let mut materialized_ids: FxHashMap<u32, Pair> = FxHashMap::default();
+        let mut mat_writes: Vec<(usize, Pair)> = Vec::new();
+        for action in actions {
+            if let &VirtualEdgeAction::Materialize { src, loc } = action {
+                let vobj = frame
+                    .virtual_of(src)
+                    .expect("materialized edge source must be virtual");
+                let pair = if let Some(&existing) = materialized_ids.get(&vobj.id) {
+                    existing
+                } else {
+                    let pair = self.emit_materialize_live_virtual(vobj, miss);
+                    materialized_ids.insert(vobj.id, pair);
+                    pair
+                };
+                mat_writes.push((loc, pair));
+            }
+        }
+        // 2. Read all `Copy` source fields, deferred children, and state vars
+        //    before writing destinations (parallel-copy semantics).
+        let mut copy_reads = Vec::new();
+        for action in actions {
+            if let &VirtualEdgeAction::Copy { src, dst } = action {
+                let src_vobj = frame
+                    .virtual_of(src)
+                    .expect("copy edge source must be virtual");
+                let dst_vobj = frame
+                    .virtual_of(dst)
+                    .expect("copy edge destination must be virtual");
+                debug_assert_eq!(src_vobj.fields.len(), dst_vobj.fields.len());
+                let values: Vec<Pair> = src_vobj
+                    .fields
+                    .iter()
+                    .map(|slot| slot.get(self.builder))
+                    .collect();
+                let deferred_read = match (&src_vobj.deferred, &dst_vobj.deferred) {
+                    (Some(sdef), Some(ddef)) => {
+                        debug_assert_eq!(sdef.fields.len(), ddef.fields.len());
+                        let active = self.builder.use_var(sdef.active);
+                        let def_vals: Vec<Pair> = sdef
+                            .fields
+                            .iter()
+                            .map(|slot| slot.get(self.builder))
+                            .collect();
+                        Some((active, def_vals))
+                    }
+                    _ => None,
+                };
+                let state_read = match (&src_vobj.states, &dst_vobj.states) {
+                    (Some(sl), Some(_)) => Some(self.builder.use_var(sl.state_var)),
+                    _ => None,
+                };
+                copy_reads.push((dst_vobj, values, deferred_read, state_read));
+            }
+        }
+        // 3. Store materialized boxed values into destination locations.
+        let reg_count = frame.registers.len();
+        for (loc, pair) in mat_writes {
+            if loc < reg_count {
+                frame.registers[loc].set_pair(self.builder, pair);
+            } else if loc == ACCUMULATOR_LOCATION {
+                frame.accumulator.set(self.builder, pair);
+            } else {
+                frame.operands[loc - MAX_REGISTERS].set(self.builder, pair);
+            }
+        }
+        // 4. Write all parallel virtual copies.
+        for (dst_vobj, values, deferred_read, state_read) in copy_reads {
+            for (slot, pair) in dst_vobj.fields.iter().zip(values) {
+                slot.set(self.builder, pair);
+            }
+            if let (Some(ddef), Some((active, def_vals))) = (&dst_vobj.deferred, deferred_read) {
+                self.builder.def_var(ddef.active, active);
+                for (slot, pair) in ddef.fields.iter().zip(def_vals) {
+                    slot.set(self.builder, pair);
+                }
+            }
+            if let (Some(dl), Some(state_val)) = (&dst_vobj.states, state_read) {
+                self.builder.def_var(dl.state_var, state_val);
+            }
+        }
+    }
+
+    fn emit_branch_with_edges(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        condition: Value,
+        target_pc: u32,
+        fallthrough_pc: u32,
+        miss: Block,
+    ) {
+        let target_block = frame.blocks[&target_pc];
+        let fallthrough_block = frame.blocks[&fallthrough_pc];
+        let has_target_edge = frame.virtual_edges.contains_key(&(op_index, target_pc));
+        let has_fall_edge = frame
+            .virtual_edges
+            .contains_key(&(op_index, fallthrough_pc));
+        if !has_target_edge && !has_fall_edge {
+            self.builder
+                .ins()
+                .brif(condition, target_block, &[], fallthrough_block, &[]);
+            return;
+        }
+        let then_dst = if has_target_edge {
+            self.builder.create_block()
+        } else {
+            target_block
+        };
+        let else_dst = if has_fall_edge {
+            self.builder.create_block()
+        } else {
+            fallthrough_block
+        };
+        self.builder
+            .ins()
+            .brif(condition, then_dst, &[], else_dst, &[]);
+        if has_target_edge {
+            self.builder.switch_to_block(then_dst);
+            self.emit_edge_actions(frame, op_index, target_pc, miss);
+            self.builder.ins().jump(target_block, &[]);
+        }
+        if has_fall_edge {
+            self.builder.switch_to_block(else_dst);
+            self.emit_edge_actions(frame, op_index, fallthrough_pc, miss);
+            self.builder.ins().jump(fallthrough_block, &[]);
         }
     }
 
@@ -3132,7 +7739,25 @@ impl Emitter<'_, '_> {
         if !callers.is_empty() {
             self.event(3);
         }
-        self.capture_exit(&snapshot, callers);
+        self.capture_exit(&snapshot, frame.caller_exit);
+    }
+
+    fn saved_frame_slot(&mut self) -> StackSlot {
+        if let Some(slot) = self.saved_frame_slot {
+            return slot;
+        }
+        let slot = self.stack(size_of::<SavedFrame>());
+        self.saved_frame_slot = Some(slot);
+        slot
+    }
+
+    fn exit_inputs_slot(&mut self) -> StackSlot {
+        if let Some(slot) = self.exit_inputs_slot {
+            return slot;
+        }
+        let slot = self.stack((runtime::MAX_ARGUMENTS + 2) * size_of::<NativeValue>());
+        self.exit_inputs_slot = Some(slot);
+        slot
     }
 
     fn runtime_call(
@@ -3144,10 +7769,21 @@ impl Emitter<'_, '_> {
         helper: usize,
         miss: Block,
     ) {
+        self.dependencies
+            .boundary_sites
+            .push((frame.function.code().debug_id, op.pc));
         let undefined = self.immediate(JsValue::undefined().jit_bits());
         let snapshot = frame.snapshot(self.builder, op_index, op.pc, op.depth);
         let mut materialized = FxHashMap::default();
-        let record = self.spill_frame(&snapshot, false, &mut materialized);
+        let fast_cache = if helper == runtime::call_boundary::<false> as *const () as usize {
+            let cache = Box::new(FastCallCache::default());
+            let ptr = std::ptr::from_ref(cache.as_ref()) as usize;
+            self.dependencies.fast_call_caches.push(cache);
+            ptr
+        } else {
+            0
+        };
+        let record = self.spill_frame(&snapshot, false, &mut materialized, fast_cache);
         let first = op.depth - argc - 2;
         let callee = frame.operands[first + 1].get(self.builder);
         let argc = self.word(argc);
@@ -3196,7 +7832,7 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(changed_limits, restore, &[], stop, &[]);
         self.builder.switch_to_block(restore);
-        let record = self.spill_frame(&snapshot, true, &mut materialized);
+        let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
         self.invoke(
             self.signatures.capture,
             runtime::restore_boundary_registers as *const () as usize,
@@ -3211,16 +7847,62 @@ impl Emitter<'_, '_> {
         frame.accumulator.set(self.builder, undefined);
     }
 
-    fn capture_exit(&mut self, snapshot: &Snapshot, callers: &[&Snapshot]) {
+    fn capture_exit(&mut self, snapshot: &Snapshot, caller_exit: Option<&CallerExit>) {
         let mut materialized = FxHashMap::default();
-        for snapshot in std::iter::once(snapshot).chain(callers.iter().rev().copied()) {
-            self.capture_frame(snapshot, &mut materialized);
+        self.capture_frame(snapshot, &mut materialized);
+        self.finish_exit(caller_exit, &mut materialized);
+    }
+
+    fn finish_exit(
+        &mut self,
+        caller_exit: Option<&CallerExit>,
+        materialized: &mut FxHashMap<u32, Pair>,
+    ) {
+        let Some(exit) = caller_exit else {
+            self.failed();
+            return;
+        };
+        let mut args = Vec::with_capacity(exit.shared_virtuals.len() * 2);
+        for (id, vobj) in &exit.shared_virtuals {
+            let pair = if let Some(&pair) = materialized.get(id) {
+                pair
+            } else {
+                self.materialize_snapshot_value(&vobj.to_snapshot_value(), materialized, None)
+            };
+            args.push(pair.bits.into());
+            args.push(pair.owner.into());
         }
-        self.failed();
+        self.builder.ins().jump(exit.block, &args);
+    }
+
+    fn emit_caller_exit_block(
+        &mut self,
+        exit: &CallerExit,
+        saved: &Snapshot,
+        outer_exit: Option<&CallerExit>,
+    ) {
+        self.builder.seal_block(exit.block);
+        self.builder.switch_to_block(exit.block);
+        if self.builder.is_unreachable() {
+            return;
+        }
+        let params: Vec<Value> = self.builder.block_params(exit.block).to_vec();
+        let mut materialized = FxHashMap::default();
+        for (index, (id, _)) in exit.shared_virtuals.iter().enumerate() {
+            materialized.insert(
+                *id,
+                Pair {
+                    bits: params[index * 2],
+                    owner: params[index * 2 + 1],
+                },
+            );
+        }
+        self.capture_frame(saved, &mut materialized);
+        self.finish_exit(outer_exit, &mut materialized);
     }
 
     fn capture_frame(&mut self, snapshot: &Snapshot, materialized: &mut FxHashMap<u32, Pair>) {
-        let record = self.spill_frame(snapshot, true, materialized);
+        let record = self.spill_frame(snapshot, true, materialized, 0);
         let helper = if snapshot.is_construct {
             runtime::capture_exit_frame_construct as *const () as usize
         } else {
@@ -3229,10 +7911,60 @@ impl Emitter<'_, '_> {
         self.invoke(self.signatures.capture, helper, &[self.activation, record]);
     }
 
+    fn load_virtual_argument(&mut self, frame: &Frame<'_>, index: Value, miss: Block) -> Pair {
+        let args = frame.inputs.get(2..).unwrap_or(&[]);
+        let arg_count = args.len();
+        let oob =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, index, arg_count as i64);
+        self.check(oob, miss);
+        match arg_count {
+            0 => self.immediate(JsValue::undefined().jit_bits()),
+            1 => args[0],
+            2 => {
+                let is_zero = self.builder.ins().icmp_imm(IntCC::Equal, index, 0);
+                Pair {
+                    bits: self
+                        .builder
+                        .ins()
+                        .select(is_zero, args[0].bits, args[1].bits),
+                    owner: self
+                        .builder
+                        .ins()
+                        .select(is_zero, args[0].owner, args[1].owner),
+                }
+            }
+            _ => {
+                if let Some(input_ptr) = frame.input_ptr {
+                    let wide = self.builder.ins().uextend(WORD, index);
+                    let slot = self.builder.ins().iadd_imm(wide, 2);
+                    let offset = self
+                        .builder
+                        .ins()
+                        .imul_imm(slot, size_of::<NativeValue>() as i64);
+                    let address = self.builder.ins().iadd(input_ptr, offset);
+                    Pair::load(self.builder, address, 0)
+                } else {
+                    let mut acc = args[arg_count - 1];
+                    for i in (0..arg_count - 1).rev() {
+                        let matches = self.builder.ins().icmp_imm(IntCC::Equal, index, i as i64);
+                        acc = Pair {
+                            bits: self.builder.ins().select(matches, args[i].bits, acc.bits),
+                            owner: self.builder.ins().select(matches, args[i].owner, acc.owner),
+                        };
+                    }
+                    acc
+                }
+            }
+        }
+    }
+
     fn materialize_snapshot_value(
         &mut self,
         value: &SnapshotValue,
         materialized: &mut FxHashMap<u32, Pair>,
+        varg_context: Option<(*const Function, Value, usize)>,
     ) -> Pair {
         match value {
             SnapshotValue::Concrete(pair) => *pair,
@@ -3240,21 +7972,101 @@ impl Emitter<'_, '_> {
                 if let Some(&pair) = materialized.get(&v.id) {
                     return pair;
                 }
+                let deferred_override = v.deferred.as_ref().map(|def| {
+                    let is_active = self.builder.use_var(def.active);
+                    let mat_block = self.builder.create_block();
+                    let keep_block = self.builder.create_block();
+                    let merge_block = self.builder.create_block();
+                    self.builder.append_block_param(merge_block, WORD);
+                    self.builder.append_block_param(merge_block, WORD);
+                    self.builder
+                        .ins()
+                        .brif(is_active, mat_block, &[], keep_block, &[]);
+
+                    self.builder.switch_to_block(mat_block);
+                    let child_count = def.fields.len();
+                    let child_values_ptr = self.values(child_count);
+                    for (idx, slot) in def.fields.iter().enumerate() {
+                        let fv = slot.get(self.builder);
+                        fv.store(self.builder, child_values_ptr, idx);
+                    }
+                    let child_template_word = self.word(def.template_ptr);
+                    let child_count_word = self.word(child_count);
+                    let child_owner = self.helper(
+                        self.signatures.read,
+                        materialize_virtual_object as *const () as usize,
+                        &[
+                            self.activation,
+                            child_template_word,
+                            child_values_ptr,
+                            child_count_word,
+                        ],
+                    );
+                    let child_pair = self.root_value(child_owner);
+                    self.builder.ins().jump(
+                        merge_block,
+                        &[child_pair.bits.into(), child_pair.owner.into()],
+                    );
+
+                    self.builder.switch_to_block(keep_block);
+                    let existing = v.fields[def.field_idx].get(self.builder);
+                    self.builder
+                        .ins()
+                        .jump(merge_block, &[existing.bits.into(), existing.owner.into()]);
+
+                    self.builder.switch_to_block(merge_block);
+                    (def.field_idx, Pair::block_params(self.builder, merge_block))
+                });
                 let count = v.fields.len();
                 let values_ptr = self.values(count);
                 for (index, slot) in v.fields.iter().enumerate() {
-                    let field_val = slot.get(self.builder);
+                    let field_val = if let Some((def_idx, pair)) = deferred_override
+                        && index == def_idx
+                    {
+                        pair
+                    } else {
+                        slot.get(self.builder)
+                    };
                     field_val.store(self.builder, values_ptr, index);
                 }
-                let template_word = self.word(v.template_ptr);
-                let count_word = self.word(count);
-                let owner = self.helper(
-                    self.signatures.read,
-                    materialize_virtual_object as *const () as usize,
-                    &[self.activation, template_word, values_ptr, count_word],
-                );
+                let owner = if let Some((state_var, table_ptr)) = v.states {
+                    let table_word = self.word(table_ptr);
+                    let state_val = self.builder.use_var(state_var);
+                    let state_word = self.builder.ins().uextend(WORD, state_val);
+                    self.helper(
+                        self.signatures.read,
+                        materialize_virtual_object_state as *const () as usize,
+                        &[self.activation, table_word, state_word, values_ptr],
+                    )
+                } else {
+                    let template_word = self.word(v.template_ptr);
+                    let count_word = self.word(count);
+                    self.helper(
+                        self.signatures.read,
+                        materialize_virtual_object as *const () as usize,
+                        &[self.activation, template_word, values_ptr, count_word],
+                    )
+                };
                 let pair = self.root_value(owner);
                 materialized.insert(v.id, pair);
+                pair
+            }
+            &SnapshotValue::VirtualArguments(id, mapped) => {
+                if let Some(&pair) = materialized.get(&id) {
+                    return pair;
+                }
+                let (function, inputs_ptr, argc) = varg_context
+                    .expect("virtual arguments can only appear in frame state, not inputs");
+                let fn_word = self.word(function as usize);
+                let argc_word = self.word(argc);
+                let mapped_word = self.word(usize::from(mapped));
+                let owner = self.helper(
+                    self.signatures.global,
+                    materialize_virtual_arguments as *const () as usize,
+                    &[self.activation, fn_word, inputs_ptr, argc_word, mapped_word],
+                );
+                let pair = self.root_value(owner);
+                materialized.insert(id, pair);
                 pair
             }
         }
@@ -3265,15 +8077,25 @@ impl Emitter<'_, '_> {
         snapshot: &Snapshot,
         include_registers: bool,
         materialized: &mut FxHashMap<u32, Pair>,
+        fast_cache: usize,
     ) -> Value {
         let inputs = match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => {
                 let pairs: Vec<Pair> = values
                     .iter()
-                    .map(|value| self.materialize_snapshot_value(value, materialized))
+                    .map(|value| self.materialize_snapshot_value(value, materialized, None))
                     .collect();
-                self.spill_values(&pairs)
+                if pairs.len() <= runtime::MAX_ARGUMENTS + 2 {
+                    let slot = self.exit_inputs_slot();
+                    let ptr = self.builder.ins().stack_addr(WORD, slot, 0);
+                    for (index, value) in pairs.iter().copied().enumerate() {
+                        value.store(self.builder, ptr, index);
+                    }
+                    ptr
+                } else {
+                    self.spill_values(&pairs)
+                }
             }
         };
         let state = self.builder.ins().stack_addr(WORD, snapshot.spill, 0);
@@ -3282,23 +8104,28 @@ impl Emitter<'_, '_> {
         } else {
             snapshot.state.len() - snapshot.operands - 1
         };
+        // SAFETY: `snapshot.function` stays live for the duration of compilation.
+        let argc = unsafe { &*snapshot.function }.key.arguments;
+        let varg_ctx = Some((snapshot.function, inputs, argc));
         for (index, value) in snapshot.state.iter().enumerate().skip(first) {
             if let Some(value) = value {
-                let pair = self.materialize_snapshot_value(value, materialized);
+                let pair = self.materialize_snapshot_value(value, materialized, varg_ctx);
                 pair.store(self.builder, state, index);
             }
         }
-        let slot = self.stack(size_of::<SavedFrame>());
+        let slot = self.saved_frame_slot();
         let record = self.builder.ins().stack_addr(WORD, slot, 0);
         let function = self.word(snapshot.function as usize);
         let pc = self.word(snapshot.pc as usize);
         let operands = self.word(snapshot.operands);
+        let fast_cache = self.word(fast_cache);
         for (offset, value) in [
             (offset_of!(SavedFrame, function), function),
             (offset_of!(SavedFrame, inputs), inputs),
             (offset_of!(SavedFrame, pc), pc),
             (offset_of!(SavedFrame, state), state),
             (offset_of!(SavedFrame, operands), operands),
+            (offset_of!(SavedFrame, fast_cache), fast_cache),
         ] {
             self.builder
                 .ins()
@@ -3361,11 +8188,17 @@ impl Emitter<'_, '_> {
                 block
             });
         let dispatch_miss = fallback.unwrap_or(miss);
-        let can_virtual_call = !site.boundary
+        let can_virtual_input_call = !site.boundary
             && site.fn_call.is_none()
             && targets.len() == 1
             && matches!(targets[0], Call::Inline(..));
-        let input_virtuals: Vec<Option<VirtualObject>> = if can_virtual_call {
+        let can_virtual_return_call = !site.boundary
+            && site.fn_call.is_none()
+            && !targets.is_empty()
+            && targets
+                .iter()
+                .all(|target| matches!(target, Call::Inline(..)));
+        let input_virtuals: Vec<Option<VirtualObject>> = if can_virtual_input_call {
             (first..op.depth)
                 .map(|slot| {
                     frame
@@ -3376,7 +8209,7 @@ impl Emitter<'_, '_> {
         } else {
             Vec::new()
         };
-        let return_virtual = can_virtual_call
+        let return_virtual = can_virtual_return_call
             .then(|| frame.virtual_of(frame.classes.result(op_index, 0)).cloned())
             .flatten();
         let (function, inputs, input_facts, input_types) = if let Some(fn_call_bits) = site.fn_call
@@ -3444,32 +8277,66 @@ impl Emitter<'_, '_> {
         let returned = self.builder.create_block();
         self.builder.append_block_param(returned, WORD);
         self.builder.append_block_param(returned, WORD);
+        let exit_block = self.builder.create_block();
+        self.builder.set_cold_block(exit_block);
+        let mut shared_virtuals: Vec<(u32, VirtualObject)> = Vec::new();
+        for vobj in input_virtuals.iter().flatten() {
+            if !shared_virtuals.iter().any(|(id, _)| *id == vobj.id) {
+                shared_virtuals.push((vobj.id, vobj.clone()));
+                self.builder.append_block_param(exit_block, WORD);
+                self.builder.append_block_param(exit_block, WORD);
+            }
+        }
+        let call_exit = CallerExit {
+            block: exit_block,
+            shared_virtuals,
+        };
         let entry = FrameEntry {
             input_ptr: None,
             inputs: &inputs,
             depth: frame.depth,
             returns: returned,
             callers,
+            caller_exit: Some(&call_exit),
             construct_miss: None,
             staged_init: None,
+            staged_deferred: None,
             input_facts: &input_facts,
             input_types: &input_types,
             input_virtuals: &input_virtuals,
             return_virtual: return_virtual.as_ref(),
             is_construct: false,
         };
+        let method_dispatch = site.method.map(|method| &frame.methods[&method.pc]);
         let arms = targets
             .iter()
             .map(|_| self.builder.create_block())
             .collect::<Vec<_>>();
-        if let Some(method) = site.method {
-            let selector = self.builder.use_var(frame.methods[&method.pc].selector);
+        if let Some(method) = method_dispatch {
+            let selector = self.builder.use_var(method.selector);
             let by_identity = self.builder.create_block();
-            let mut dispatch = Switch::new();
-            for (index, &arm) in arms.iter().enumerate() {
-                dispatch.set_entry((index + 1) as u128, arm);
+            self.builder.set_cold_block(by_identity);
+            if arms.len() == 1 {
+                self.builder
+                    .ins()
+                    .brif(selector, arms[0], &[], by_identity, &[]);
+            } else {
+                for (index, &arm) in arms.iter().enumerate() {
+                    let next = if index + 1 == arms.len() {
+                        by_identity
+                    } else {
+                        self.builder.create_block()
+                    };
+                    let matches =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, selector, (index + 1) as i64);
+                    self.builder.ins().brif(matches, arm, &[], next, &[]);
+                    if index + 1 < arms.len() {
+                        self.builder.switch_to_block(next);
+                    }
+                }
             }
-            dispatch.emit(self.builder, selector, by_identity);
             self.builder.switch_to_block(by_identity);
         }
         let primary_count = targets
@@ -3568,7 +8435,10 @@ impl Emitter<'_, '_> {
             object,
             JsObject::JIT_ORDINARY_CODE_OFFSET as i32,
         );
-        for (&arm, target) in arms.iter().zip(targets) {
+        for (index, (&arm, target)) in arms.iter().zip(targets).enumerate() {
+            if method_dispatch.is_some_and(|m| m.elided[index].is_some()) {
+                continue;
+            }
             let other = self.builder.create_block();
             let matches =
                 self.builder
@@ -3577,7 +8447,10 @@ impl Emitter<'_, '_> {
             self.builder.ins().brif(matches, arm, &[], other, &[]);
             self.builder.switch_to_block(other);
         }
-        for (&arm, target) in arms.iter().zip(targets) {
+        for (index, (&arm, target)) in arms.iter().zip(targets).enumerate() {
+            if method_dispatch.is_some_and(|m| m.elided[index].is_some()) {
+                continue;
+            }
             let lazy = target.function().lazy_code_raw;
             if lazy != 0 {
                 let other = self.builder.create_block();
@@ -3587,13 +8460,61 @@ impl Emitter<'_, '_> {
             }
         }
         self.builder.ins().jump(dispatch_miss, &[]);
-        for (arm, target) in arms.into_iter().zip(targets) {
+        let preserve_inline_cache = !site.boundary
+            && !targets.is_empty()
+            && targets
+                .iter()
+                .all(|target| matches!(target, Call::Inline(..)));
+        let mut saved_cache = if preserve_inline_cache {
+            std::mem::take(&mut self.slot_cache)
+        } else {
+            self.slot_cache.clear();
+            FxHashMap::default()
+        };
+        let mut saved_mutated = std::mem::take(&mut self.slot_cache_mutated);
+        let saved_allocated = self.slot_cache_allocated;
+        let mut any_mutated = if preserve_inline_cache {
+            SlotCacheMutation::None
+        } else {
+            SlotCacheMutation::All
+        };
+        let mut any_allocated = !preserve_inline_cache;
+        for (index, (arm, target)) in arms.into_iter().zip(targets).enumerate() {
             self.builder.switch_to_block(arm);
             if targets.len() > 1 {
                 self.event(4);
             }
-            self.one_call(target, entry, &saved, miss);
+            self.slot_cache.clear();
+            self.slot_cache_mutated = SlotCacheMutation::None;
+            self.slot_cache_allocated = false;
+            if let Some((entry_bits, owner_ptr)) = method_dispatch.and_then(|m| m.elided[index]) {
+                let mut arm_inputs = inputs.clone();
+                arm_inputs[1] = Pair {
+                    bits: self.word(entry_bits as usize),
+                    owner: self.word(owner_ptr),
+                };
+                let arm_miss = self.builder.create_block();
+                self.builder.set_cold_block(arm_miss);
+                let arm_entry = FrameEntry {
+                    inputs: &arm_inputs,
+                    ..entry
+                };
+                self.one_call(target, arm_entry, &saved, arm_miss);
+                self.builder.switch_to_block(arm_miss);
+                let mut arm_miss_snap = frame.snapshot(self.builder, op_index, op.pc, op.depth);
+                arm_miss_snap.state[frame.registers.len() + first + 1] =
+                    Some(SnapshotValue::Concrete(Pair {
+                        bits: self.word(entry_bits as usize),
+                        owner: self.word(owner_ptr),
+                    }));
+                self.capture_exit(&arm_miss_snap, frame.caller_exit);
+            } else {
+                self.one_call(target, entry, &saved, miss);
+            }
+            any_mutated.merge(&self.slot_cache_mutated);
+            any_allocated |= self.slot_cache_allocated;
         }
+        self.emit_caller_exit_block(&call_exit, &saved, frame.caller_exit);
         if let Some(fallback) = fallback {
             self.builder.switch_to_block(fallback);
             self.runtime_call(
@@ -3610,6 +8531,15 @@ impl Emitter<'_, '_> {
                 .jump(returned, &[result.bits.into(), result.owner.into()]);
         }
         self.builder.switch_to_block(returned);
+        saved_mutated.merge(&any_mutated);
+        self.slot_cache_mutated = saved_mutated;
+        self.slot_cache_allocated = saved_allocated || any_allocated;
+        if preserve_inline_cache {
+            any_mutated.apply_to(&mut saved_cache, any_allocated);
+            self.slot_cache = saved_cache;
+        } else {
+            self.slot_cache.clear();
+        }
         let result = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, result);
         true
@@ -3632,7 +8562,7 @@ impl Emitter<'_, '_> {
         self.dependencies.construct_sites.push((caller_code, op.pc));
         let first = op.depth - argc - 2;
         let callee = frame.operands[first + 1].get(self.builder);
-        let (kind, target, returns_result, pure) = match site {
+        let (ordinary_site, kind, target, returns_result, pure) = match site {
             ConstructSite::Array { callee_bits } => {
                 let wrong_callee =
                     self.builder
@@ -3656,6 +8586,7 @@ impl Emitter<'_, '_> {
                     )
                 };
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 self.event(12);
                 let value = self.root_value(owner);
                 frame.operands[first].set(self.builder, value);
@@ -3668,10 +8599,122 @@ impl Emitter<'_, '_> {
                     returns_result,
                     pure,
                 } = &**site;
-                (kind, target, *returns_result, *pure)
+                (&**site, kind, target, *returns_result, *pure)
             }
         };
         let ctor_fn = target.function();
+
+        // Deferred nested `FinalShapeInit` child inside a staged virtual
+        // constructor (e.g. `this.color = new Color(0, 0, 0)`): validate child
+        // constructor/prototype guards and stage directly into `def.fields`.
+        if let Some((child_pc, child_meta_idx, _def_ctor_slot, def)) = frame.staged_deferred
+            && op.pc == child_pc
+            && let Call::Inline(ctor_fn, ctor_selected) = target
+            && let Some(init) = ctor_fn.plan.final_shape_init.as_ref()
+        {
+            match &self.dependencies.virtual_construct_metas[child_meta_idx].guard {
+                VirtualConstructGuard::Direct { ctor_bits, .. } => {
+                    let expected = *ctor_bits;
+                    let wrong_callee =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, callee.bits, expected as i64);
+                    self.check(wrong_callee, miss);
+                }
+                #[cfg(not(feature = "trace"))]
+                VirtualConstructGuard::ApplyForward { .. } => {
+                    let ConstructKind::ApplyForward { wrapper, .. } = kind else {
+                        unreachable!("mismatched virtual construct guard");
+                    };
+                    let wrapper_bits = JsValue::from(wrapper.clone()).jit_bits();
+                    let wrong_wrapper = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        callee.bits,
+                        wrapper_bits as i64,
+                    );
+                    self.check(wrong_wrapper, miss);
+                }
+            }
+            self.emit_virtual_construct_guard(child_meta_idx, miss);
+            let depth = self.builder.ins().iadd_imm(frame.depth, 1);
+            let max_depth = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, max_depth) as i32,
+            );
+            let overflow = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+            self.check(overflow, miss);
+
+            let undefined = self.immediate(JsValue::undefined().jit_bits());
+            for slot in def.fields.iter() {
+                slot.set(self.builder, undefined);
+            }
+            let ctor_callee = match kind {
+                #[cfg(not(feature = "trace"))]
+                ConstructKind::ApplyForward { .. } => ctor_fn
+                    .primary_callee_bits
+                    .map_or(callee, |bits| self.immediate(bits)),
+                ConstructKind::Direct => callee,
+            };
+            let mut inputs = Vec::with_capacity(argc + 2);
+            inputs.push(undefined);
+            inputs.push(ctor_callee);
+            for index in 0..argc {
+                inputs.push(frame.operands[first + 2 + index].get(self.builder));
+            }
+            let mut input_types = Vec::with_capacity(argc + 2);
+            input_types.push(KnownType::Object);
+            input_types.push(KnownType::Object);
+            for index in 0..argc {
+                input_types.push(frame.types.operand(op_index, first + 2 + index));
+            }
+            let ctor_returned = self.builder.create_block();
+            self.builder.append_block_param(ctor_returned, WORD);
+            self.builder.append_block_param(ctor_returned, WORD);
+            self.dependencies.inlined_callers.push(ctor_fn.key);
+            self.event(0);
+            let mut saved_cache = std::mem::take(&mut self.slot_cache);
+            let mut saved_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            let saved_allocated = self.slot_cache_allocated;
+            self.slot_cache_mutated = SlotCacheMutation::None;
+            self.slot_cache_allocated = false;
+            self.function(
+                ctor_fn,
+                ctor_selected,
+                FrameEntry {
+                    input_ptr: None,
+                    inputs: &inputs,
+                    depth,
+                    returns: ctor_returned,
+                    callers: &[],
+                    caller_exit: None,
+                    construct_miss: Some(miss),
+                    staged_init: Some((&init.pc_to_slot, &def.fields)),
+                    staged_deferred: None,
+                    input_facts: &[],
+                    input_types: &input_types,
+                    input_virtuals: &[],
+                    return_virtual: None,
+                    is_construct: false,
+                },
+            );
+            let ctor_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            let ctor_allocated = self.slot_cache_allocated;
+            saved_mutated.merge(&ctor_mutated);
+            self.slot_cache_mutated = saved_mutated;
+            self.slot_cache_allocated = saved_allocated || ctor_allocated;
+            ctor_mutated.apply_to(&mut saved_cache, ctor_allocated);
+            self.slot_cache = saved_cache;
+            self.builder.switch_to_block(ctor_returned);
+            let one = self.builder.ins().iconst(types::I8, 1);
+            self.builder.def_var(def.active, one);
+            frame.operands[first].set(self.builder, undefined);
+            return true;
+        }
 
         // Allocation-elided scalar replacement for non-escaping `FinalShapeInit`
         // objects: validate constructor/prototype guards inline without any
@@ -3723,9 +8766,40 @@ impl Emitter<'_, '_> {
             for slot in vobj.fields.iter() {
                 slot.set(self.builder, undefined);
             }
+            let staged_slots: Vec<Slot> = init
+                .keys
+                .iter()
+                .map(|key| {
+                    let slot_idx = vobj
+                        .slot_of(key)
+                        .expect("virtual object must contain all constructor init keys");
+                    vobj.fields[slot_idx]
+                })
+                .collect();
+            let staged_deferred = if let Some(ref def) = vobj.deferred {
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                self.builder.def_var(def.active, zero);
+                for slot in def.fields.iter() {
+                    slot.set(self.builder, undefined);
+                }
+                frame.virtual_deferred_constructs.get(&op.pc).map(
+                    |&(child_pc, child_meta_idx, def_ctor_slot)| {
+                        (child_pc, child_meta_idx, def_ctor_slot, def)
+                    },
+                )
+            } else {
+                None
+            };
+            let ctor_callee = match kind {
+                #[cfg(not(feature = "trace"))]
+                ConstructKind::ApplyForward { .. } => ctor_fn
+                    .primary_callee_bits
+                    .map_or(callee, |bits| self.immediate(bits)),
+                ConstructKind::Direct => callee,
+            };
             let mut inputs = Vec::with_capacity(argc + 2);
             inputs.push(undefined);
-            inputs.push(callee);
+            inputs.push(ctor_callee);
             for index in 0..argc {
                 inputs.push(frame.operands[first + 2 + index].get(self.builder));
             }
@@ -3740,6 +8814,11 @@ impl Emitter<'_, '_> {
             self.builder.append_block_param(ctor_returned, WORD);
             self.dependencies.inlined_callers.push(ctor_fn.key);
             self.event(0);
+            let mut saved_cache = std::mem::take(&mut self.slot_cache);
+            let mut saved_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            let saved_allocated = self.slot_cache_allocated;
+            self.slot_cache_mutated = SlotCacheMutation::None;
+            self.slot_cache_allocated = false;
             self.function(
                 ctor_fn,
                 ctor_selected,
@@ -3749,8 +8828,10 @@ impl Emitter<'_, '_> {
                     depth,
                     returns: ctor_returned,
                     callers: &[],
+                    caller_exit: None,
                     construct_miss: Some(miss),
-                    staged_init: Some((&init.pc_to_slot, &vobj.fields)),
+                    staged_init: Some((&init.pc_to_slot, &staged_slots)),
+                    staged_deferred,
                     input_facts: &[],
                     input_types: &input_types,
                     input_virtuals: &[],
@@ -3758,7 +8839,23 @@ impl Emitter<'_, '_> {
                     is_construct: false,
                 },
             );
+            let ctor_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            let ctor_allocated = self.slot_cache_allocated;
+            saved_mutated.merge(&ctor_mutated);
+            self.slot_cache_mutated = saved_mutated;
+            self.slot_cache_allocated = saved_allocated || ctor_allocated;
+            ctor_mutated.apply_to(&mut saved_cache, ctor_allocated);
+            self.slot_cache = saved_cache;
             self.builder.switch_to_block(ctor_returned);
+            if let Some(ref layout) = vobj.states {
+                let init_state_id = layout
+                    .state_keys
+                    .iter()
+                    .position(|ks| ks.as_ref() == init.keys.as_slice())
+                    .expect("growing virtual state layout must contain constructor init state");
+                let state_val = self.builder.ins().iconst(types::I32, init_state_id as i64);
+                self.builder.def_var(layout.state_var, state_val);
+            }
             frame.operands[first].set(self.builder, undefined);
             return true;
         }
@@ -3895,9 +8992,16 @@ impl Emitter<'_, '_> {
             let staged_slots: Vec<Slot> = (0..init.keys.len())
                 .map(|_| Slot::new(self.builder, undefined))
                 .collect();
+            let ctor_callee = match kind {
+                #[cfg(not(feature = "trace"))]
+                ConstructKind::ApplyForward { .. } => ctor_fn
+                    .primary_callee_bits
+                    .map_or(callee, |bits| self.immediate(bits)),
+                ConstructKind::Direct => callee,
+            };
             let mut inputs = Vec::with_capacity(argc + 2);
             inputs.push(undefined);
-            inputs.push(callee);
+            inputs.push(ctor_callee);
             for index in 0..argc {
                 inputs.push(frame.operands[first + 2 + index].get(self.builder));
             }
@@ -3912,6 +9016,10 @@ impl Emitter<'_, '_> {
             self.builder.append_block_param(ctor_returned, WORD);
             self.dependencies.inlined_callers.push(ctor_fn.key);
             self.event(0);
+            let mut saved_cache = std::mem::take(&mut self.slot_cache);
+            let mut saved_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            self.slot_cache_mutated = SlotCacheMutation::None;
+            self.slot_cache_allocated = false;
             self.function(
                 ctor_fn,
                 ctor_selected,
@@ -3921,8 +9029,10 @@ impl Emitter<'_, '_> {
                     depth,
                     returns: ctor_returned,
                     callers: &[],
+                    caller_exit: None,
                     construct_miss: Some(miss),
                     staged_init: Some((&init.pc_to_slot, &staged_slots)),
+                    staged_deferred: None,
                     input_facts: &[],
                     input_types: &input_types,
                     input_virtuals: &[],
@@ -3930,46 +9040,171 @@ impl Emitter<'_, '_> {
                     is_construct: false,
                 },
             );
+            let ctor_mutated = std::mem::take(&mut self.slot_cache_mutated);
+            saved_mutated.merge(&ctor_mutated);
+            self.slot_cache_mutated = saved_mutated;
+            self.slot_cache_allocated = true;
+            ctor_mutated.apply_to(&mut saved_cache, true);
+            self.slot_cache = saved_cache;
             self.builder.switch_to_block(ctor_returned);
-            let values_ptr = self.values(staged_slots.len());
-            for (index, slot) in staged_slots.iter().enumerate() {
-                let value = slot.get(self.builder);
-                value.store(self.builder, values_ptr, index);
-            }
-            let this_owner = match kind {
-                ConstructKind::Direct => {
+            let this_owner = if let Some(vmeta) = VirtualConstructMeta::prepare(ordinary_site) {
+                let meta_idx = self.dependencies.virtual_construct_metas.len();
+                let boxed = Box::new(vmeta);
+                let template_ptr = std::ptr::from_ref(&boxed.template) as usize;
+                let expected_ctor_bits = match &boxed.guard {
+                    VirtualConstructGuard::Direct { ctor_bits, .. } => Some(*ctor_bits),
+                    #[cfg(not(feature = "trace"))]
+                    VirtualConstructGuard::ApplyForward { .. } => None,
+                };
+                self.dependencies.virtual_construct_metas.push(boxed);
+                let emit_fast_materialize = |this: &mut Self| {
+                    this.emit_virtual_construct_guard(meta_idx, miss);
+                    let tpl = this.word(template_ptr);
+                    if staged_slots.len() == 2 {
+                        let v0 = staged_slots[0].get(this.builder);
+                        let v1 = staged_slots[1].get(this.builder);
+                        this.helper(
+                            this.signatures.materialize_live_2,
+                            materialize_live_virtual_object_2 as *const () as usize,
+                            &[this.activation, tpl, v0.bits, v0.owner, v1.bits, v1.owner],
+                        )
+                    } else {
+                        let values_ptr = this.values(staged_slots.len());
+                        for (index, slot) in staged_slots.iter().enumerate() {
+                            let value = slot.get(this.builder);
+                            value.store(this.builder, values_ptr, index);
+                        }
+                        let count = this.word(staged_slots.len());
+                        this.helper(
+                            this.signatures.read,
+                            materialize_live_virtual_object as *const () as usize,
+                            &[this.activation, tpl, values_ptr, count],
+                        )
+                    }
+                };
+                if let Some(ctor_bits) = expected_ctor_bits {
+                    let same_ctor = self.builder.create_block();
+                    let other_ctor = self.builder.create_block();
+                    self.builder.set_cold_block(other_ctor);
+                    let done = self.builder.create_block();
+                    self.builder.append_block_param(done, WORD);
+                    let is_primary =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, callee.bits, ctor_bits as i64);
+                    self.builder
+                        .ins()
+                        .brif(is_primary, same_ctor, &[], other_ctor, &[]);
+
+                    self.builder.switch_to_block(same_ctor);
+                    let fast_owner = emit_fast_materialize(self);
+                    self.builder.ins().jump(done, &[fast_owner.into()]);
+
+                    self.builder.switch_to_block(other_ctor);
                     let meta = Box::new(DirectInitConstructMeta::new(
                         init.keys.clone().into_boxed_slice(),
                     ));
                     let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                     self.dependencies.direct_init_construct_caches.push(meta);
-                    self.helper(
-                        self.signatures.read,
-                        construct_initialized_direct as *const () as usize,
-                        &[self.activation, meta_ptr, callee.owner, values_ptr],
-                    )
+                    let slow_owner = if staged_slots.len() == 2 {
+                        let v0 = staged_slots[0].get(self.builder);
+                        let v1 = staged_slots[1].get(self.builder);
+                        self.helper(
+                            self.signatures.construct_init_2,
+                            construct_initialized_direct_2 as *const () as usize,
+                            &[
+                                self.activation,
+                                meta_ptr,
+                                callee.owner,
+                                v0.bits,
+                                v0.owner,
+                                v1.bits,
+                                v1.owner,
+                            ],
+                        )
+                    } else {
+                        let values_ptr = self.values(staged_slots.len());
+                        for (index, slot) in staged_slots.iter().enumerate() {
+                            let value = slot.get(self.builder);
+                            value.store(self.builder, values_ptr, index);
+                        }
+                        self.helper(
+                            self.signatures.read,
+                            construct_initialized_direct as *const () as usize,
+                            &[self.activation, meta_ptr, callee.owner, values_ptr],
+                        )
+                    };
+                    self.builder.ins().jump(done, &[slow_owner.into()]);
+
+                    self.builder.switch_to_block(done);
+                    self.builder.block_params(done)[0]
+                } else {
+                    emit_fast_materialize(self)
                 }
-                #[cfg(not(feature = "trace"))]
-                ConstructKind::ApplyForward {
-                    wrapper,
-                    wrapper_code,
-                    forward,
-                } => {
-                    let meta = Box::new(ApplyForwardInitConstructMeta::new(
-                        wrapper.clone(),
-                        wrapper_code.clone(),
-                        *forward,
-                        ctor_fn.key,
-                        ctor_fn.primary_callee_bits,
-                        init.keys.clone().into_boxed_slice(),
-                    ));
-                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
-                    self.dependencies.apply_forward_init_metas.push(meta);
-                    self.helper(
-                        self.signatures.release_call_roots,
-                        construct_initialized_apply_forward as *const () as usize,
-                        &[self.activation, meta_ptr, values_ptr],
-                    )
+            } else {
+                match kind {
+                    ConstructKind::Direct => {
+                        let meta = Box::new(DirectInitConstructMeta::new(
+                            init.keys.clone().into_boxed_slice(),
+                        ));
+                        let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                        self.dependencies.direct_init_construct_caches.push(meta);
+                        if staged_slots.len() == 2 {
+                            let v0 = staged_slots[0].get(self.builder);
+                            let v1 = staged_slots[1].get(self.builder);
+                            self.helper(
+                                self.signatures.construct_init_2,
+                                construct_initialized_direct_2 as *const () as usize,
+                                &[
+                                    self.activation,
+                                    meta_ptr,
+                                    callee.owner,
+                                    v0.bits,
+                                    v0.owner,
+                                    v1.bits,
+                                    v1.owner,
+                                ],
+                            )
+                        } else {
+                            let values_ptr = self.values(staged_slots.len());
+                            for (index, slot) in staged_slots.iter().enumerate() {
+                                let value = slot.get(self.builder);
+                                value.store(self.builder, values_ptr, index);
+                            }
+                            self.helper(
+                                self.signatures.read,
+                                construct_initialized_direct as *const () as usize,
+                                &[self.activation, meta_ptr, callee.owner, values_ptr],
+                            )
+                        }
+                    }
+                    #[cfg(not(feature = "trace"))]
+                    ConstructKind::ApplyForward {
+                        wrapper,
+                        wrapper_code,
+                        forward,
+                    } => {
+                        let values_ptr = self.values(staged_slots.len());
+                        for (index, slot) in staged_slots.iter().enumerate() {
+                            let value = slot.get(self.builder);
+                            value.store(self.builder, values_ptr, index);
+                        }
+                        let meta = Box::new(ApplyForwardInitConstructMeta::new(
+                            wrapper.clone(),
+                            wrapper_code.clone(),
+                            *forward,
+                            ctor_fn.key,
+                            ctor_fn.primary_callee_bits,
+                            init.keys.clone().into_boxed_slice(),
+                        ));
+                        let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                        self.dependencies.apply_forward_init_metas.push(meta);
+                        self.helper(
+                            self.signatures.release_call_roots,
+                            construct_initialized_apply_forward as *const () as usize,
+                            &[self.activation, meta_ptr, values_ptr],
+                        )
+                    }
                 }
             };
             self.require_nonzero(this_owner, miss);
@@ -3988,14 +9223,20 @@ impl Emitter<'_, '_> {
             return true;
         }
 
+        self.invalidate_slot_cache_all();
+
         // For out-of-line native constructors, verify target availability and
         // machine stack headroom before allocating the receiver object.
         let native_dispatch = match target {
-            Call::Native(ctor_fn, ctor_target, _) => {
+            Call::Native(ctor_fn, ctor_target, callee_materializes, _) => {
                 self.dependencies.functions.push(Gc::clone(ctor_fn));
                 self.dependencies.targets.push(Rc::clone(ctor_target));
-                self.dependencies.pure_targets.push(Rc::clone(ctor_target));
-                let entry_slot = self.word(ctor_target.pure_entry_ptr() as usize);
+                let entry_slot = if *callee_materializes {
+                    self.word(ctor_target.entry_ptr() as usize)
+                } else {
+                    self.dependencies.pure_targets.push(Rc::clone(ctor_target));
+                    self.word(ctor_target.pure_entry_ptr() as usize)
+                };
                 let callee_entry =
                     self.builder
                         .ins()
@@ -4013,7 +9254,7 @@ impl Emitter<'_, '_> {
                         .ins()
                         .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
                 self.check(stack_overflow, miss);
-                Some((callee_entry, input_ptr))
+                Some((callee_entry, input_ptr, *callee_materializes))
             }
             Call::Inline(..) => None,
             Call::SelfRecursive(_) => unreachable!("constructors cannot self-recurse"),
@@ -4085,6 +9326,14 @@ impl Emitter<'_, '_> {
         }
 
         let saved = (!pure).then(|| frame.snapshot(self.builder, op_index, op.next, first));
+        let ctor_exit = (!pure).then(|| {
+            let block = self.builder.create_block();
+            self.builder.set_cold_block(block);
+            CallerExit {
+                block,
+                shared_virtuals: Vec::new(),
+            }
+        });
 
         let ctor_returned = self.builder.create_block();
         self.builder.append_block_param(ctor_returned, WORD);
@@ -4117,8 +9366,10 @@ impl Emitter<'_, '_> {
                         depth,
                         returns: ctor_returned,
                         callers: inline_callers,
+                        caller_exit: ctor_exit.as_ref(),
                         construct_miss: inline_construct_miss,
                         staged_init: None,
+                        staged_deferred: None,
                         input_facts: &[],
                         input_types: &input_types,
                         input_virtuals: &[],
@@ -4127,10 +9378,18 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
-            (Call::Native(..), Some((callee_entry, input_ptr))) => {
+            (Call::Native(..), Some((callee_entry, input_ptr, callee_materializes))) => {
                 for (index, value) in inputs.iter().copied().enumerate() {
                     value.store(self.builder, input_ptr, index);
                 }
+                let prev_active = callee_materializes.then(|| {
+                    self.push_active_frames(
+                        callers,
+                        saved.as_ref().expect("materializing construct snapshot"),
+                        frame.depth,
+                        true,
+                    )
+                });
                 let undefined = self.word(JsValue::undefined().jit_bits() as usize);
                 let first_arg = inputs.get(2).map_or(undefined, |value| value.bits);
                 let second_arg = inputs.get(3).map_or(undefined, |value| value.bits);
@@ -4150,6 +9409,22 @@ impl Emitter<'_, '_> {
                     ],
                 );
                 self.clobber();
+                if let Some((prev, prev_env)) = prev_active {
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        prev,
+                        self.activation,
+                        offset_of!(Activation, active_frame) as i32,
+                    );
+                    if let Some(prev_env) = prev_env {
+                        self.builder.ins().store(
+                            MemFlags::trusted(),
+                            prev_env,
+                            self.activation,
+                            offset_of!(Activation, active_environments) as i32,
+                        );
+                    }
+                }
                 let status = self.builder.inst_results(call)[0];
                 let failed = self.builder.create_block();
                 self.builder.set_cold_block(failed);
@@ -4170,10 +9445,7 @@ impl Emitter<'_, '_> {
                         runtime::mark_top_exit_frame_construct as *const () as usize,
                         &[self.activation],
                     );
-                    self.capture_exit(
-                        saved.as_ref().expect("non-pure construct snapshot"),
-                        callers,
-                    );
+                    self.finish_exit(ctor_exit.as_ref(), &mut FxHashMap::default());
                 }
                 self.builder.switch_to_block(complete);
                 let value = Pair::load(self.builder, result, 0);
@@ -4182,6 +9454,9 @@ impl Emitter<'_, '_> {
                     .jump(ctor_returned, &[value.bits.into(), value.owner.into()]);
             }
             _ => unreachable!("mismatched construct dispatch"),
+        }
+        if let (Some(ctor_exit), Some(saved)) = (ctor_exit.as_ref(), saved.as_ref()) {
+            self.emit_caller_exit_block(ctor_exit, saved, frame.caller_exit);
         }
 
         self.builder.switch_to_block(ctor_returned);
@@ -4281,53 +9556,46 @@ impl Emitter<'_, '_> {
             Intrinsic::ArrayPush => {
                 let receiver = frame.operands[first].get(self.builder);
                 let argument = frame.operands[first + 2].get(self.builder);
-                let array_shape = self.word(
-                    frame
-                        .function
-                        .realm
-                        .intrinsics()
-                        .templates()
-                        .array()
-                        .shape()
-                        .to_addr_usize(),
+                let receiver_ty = frame.types.operand(op_index, first);
+                let arg_ty = frame.types.operand(op_index, first + 2);
+                let meta = Box::new(ArrayProtoMeta::new(&frame.function.realm));
+                let fast_ptrs = meta.inline_fast_ptrs();
+                let meta_addr = std::ptr::from_ref(&*meta) as usize;
+                self.dependencies.array_proto_metas.push(meta);
+                let out = self.emit_array_push(
+                    receiver,
+                    receiver_ty,
+                    argument,
+                    arg_ty,
+                    fast_ptrs,
+                    meta_addr,
+                    miss,
                 );
-                let bits = self.helper(
-                    self.signatures.array_push,
-                    array_push as *const () as usize,
-                    &[receiver.owner, argument.bits, argument.owner, array_shape],
-                );
-                let failed = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    bits,
-                    JsValue::null().jit_bits() as i64,
-                );
-                self.check(failed, miss);
-                Pair {
-                    bits,
-                    owner: self.word(0),
-                }
+                self.slot_cache_mutated.record_index_or_length();
+                self.slot_cache_allocated = true;
+                self.slot_cache.retain(|_, entry| {
+                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                });
+                out
             }
             Intrinsic::ArrayPop => {
                 let receiver = frame.operands[first].get(self.builder);
-                let array_shape = self.word(
-                    frame
-                        .function
-                        .realm
-                        .intrinsics()
-                        .templates()
-                        .array()
-                        .shape()
-                        .to_addr_usize(),
-                );
-                let slot = self.stack(size_of::<NativeValue>());
-                let out = self.builder.ins().stack_addr(WORD, slot, 0);
-                let ok = self.helper(
-                    self.signatures.array_pop,
-                    array_pop as *const () as usize,
-                    &[self.activation, receiver.owner, array_shape, out],
-                );
-                self.require_nonzero(ok, miss);
-                Pair::load(self.builder, out, 0)
+                let receiver_ty = frame.types.operand(op_index, first);
+                let array_shape_addr = frame
+                    .function
+                    .realm
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .shape()
+                    .to_addr_usize();
+                let out = self.emit_array_pop(receiver, receiver_ty, array_shape_addr, miss);
+                self.slot_cache_mutated.record_index_or_length();
+                self.slot_cache_allocated = true;
+                self.slot_cache.retain(|_, entry| {
+                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                });
+                out
             }
             Intrinsic::StringCharCodeAt => {
                 let receiver = frame.operands[first].get(self.builder);
@@ -4362,6 +9630,7 @@ impl Emitter<'_, '_> {
                     ],
                 );
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 self.root_value(owner)
             }
             Intrinsic::String => {
@@ -4372,6 +9641,7 @@ impl Emitter<'_, '_> {
                     &[self.activation, arg.bits, arg.owner],
                 );
                 self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
                 self.root_value(owner)
             }
             Intrinsic::Sqrt
@@ -4428,6 +9698,7 @@ impl Emitter<'_, '_> {
             depth: caller_depth,
             returns,
             callers,
+            caller_exit,
             ..
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
@@ -4467,14 +9738,23 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
-            Call::Native(function, target, callee_materializes) => {
+            Call::Native(function, target, callee_materializes, shape_target) => {
                 self.dependencies.functions.push(Gc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
-                let entry_slot = if *callee_materializes {
-                    self.word(target.entry_ptr() as usize)
+                let (entry_slot, clobber) = if let Some(st) = shape_target {
+                    self.dependencies.shape_targets.push(Rc::clone(st));
+                    (
+                        self.word(st.entry_ptr() as usize),
+                        CallClobber::TargetShapePreserving(st.as_ref()),
+                    )
+                } else if *callee_materializes {
+                    (self.word(target.entry_ptr() as usize), CallClobber::Full)
                 } else {
                     self.dependencies.pure_targets.push(Rc::clone(target));
-                    self.word(target.pure_entry_ptr() as usize)
+                    (
+                        self.word(target.pure_entry_ptr() as usize),
+                        CallClobber::Full,
+                    )
                 };
                 let callee_entry =
                     self.builder
@@ -4491,31 +9771,159 @@ impl Emitter<'_, '_> {
                     Some(callee_entry),
                     *callee_materializes,
                     reclaim_roots,
+                    clobber,
                     inputs,
                     caller_depth,
                     depth,
                     returns,
                     saved,
                     callers,
+                    caller_exit,
                     miss,
                 );
             }
             Call::SelfRecursive(function) => {
                 self.dependencies.functions.push(Gc::clone(function));
+                let clobber = if !self.self_materializes && self.self_preserves_shapes {
+                    CallClobber::SelfShapePreserving
+                } else {
+                    CallClobber::Full
+                };
                 self.emit_native_call(
                     None,
                     self.self_materializes,
                     true,
+                    clobber,
                     inputs,
                     caller_depth,
                     depth,
                     returns,
                     saved,
                     callers,
+                    caller_exit,
                     miss,
                 );
             }
         }
+    }
+
+    fn push_active_frames(
+        &mut self,
+        callers: &[&Snapshot],
+        saved: &Snapshot,
+        caller_depth: Value,
+        child_is_construct: bool,
+    ) -> (Value, Option<Value>) {
+        let prev = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, active_frame) as i32,
+        );
+        let zero = self.word(0);
+        let mut prev_env = None;
+        let mut current = prev;
+        for (index, snapshot) in callers
+            .iter()
+            .copied()
+            .chain(std::iter::once(saved))
+            .enumerate()
+        {
+            let frame_inputs = match &snapshot.inputs {
+                SnapshotInputs::Stack(address) => *address,
+                SnapshotInputs::Ssa(values) => {
+                    let pairs: Vec<Pair> = values
+                        .iter()
+                        .map(|value| match value {
+                            SnapshotValue::Concrete(pair) => *pair,
+                            SnapshotValue::Virtual(_) | SnapshotValue::VirtualArguments(..) => {
+                                unreachable!(
+                                    "escape analysis forbids virtual inputs across materializing calls"
+                                )
+                            }
+                        })
+                        .collect();
+                    self.spill_values(&pairs)
+                }
+            };
+            let slot = self.stack(size_of::<ActiveFrame>());
+            let record = self.builder.ins().stack_addr(WORD, slot, 0);
+            let function = self.word(snapshot.function as usize);
+            let pc = self.word(snapshot.pc as usize);
+            let frame_depth = if index == callers.len() {
+                caller_depth
+            } else {
+                self.builder
+                    .ins()
+                    .iadd_imm(caller_depth, -((callers.len() - index) as i64))
+            };
+            let env_ptr = if index == 0 && unsafe { &*snapshot.function }.plan.needs_vm_frame {
+                let loaded = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    self.activation,
+                    offset_of!(Activation, active_environments) as i32,
+                );
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    zero,
+                    self.activation,
+                    offset_of!(Activation, active_environments) as i32,
+                );
+                prev_env = Some(loaded);
+                loaded
+            } else {
+                zero
+            };
+            for (offset, value) in [
+                (offset_of!(ActiveFrame, parent), current),
+                (offset_of!(ActiveFrame, function), function),
+                (offset_of!(ActiveFrame, inputs), frame_inputs),
+                (offset_of!(ActiveFrame, pc), pc),
+                (offset_of!(ActiveFrame, depth), frame_depth),
+                (offset_of!(ActiveFrame, environments), env_ptr),
+            ] {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), value, record, offset as i32);
+            }
+            if let Some(iterations) = snapshot.loop_iterations {
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    iterations,
+                    record,
+                    offset_of!(ActiveFrame, loop_iterations) as i32,
+                );
+            }
+            let is_construct = self
+                .builder
+                .ins()
+                .iconst(types::I8, i64::from(snapshot.is_construct));
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                is_construct,
+                record,
+                offset_of!(ActiveFrame, is_construct) as i32,
+            );
+            let child_construct = self.builder.ins().iconst(
+                types::I8,
+                i64::from(child_is_construct && index == callers.len()),
+            );
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                child_construct,
+                record,
+                offset_of!(ActiveFrame, child_is_construct) as i32,
+            );
+            current = record;
+        }
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            current,
+            self.activation,
+            offset_of!(Activation, active_frame) as i32,
+        );
+        (prev, prev_env)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4524,12 +9932,14 @@ impl Emitter<'_, '_> {
         indirect_entry: Option<Value>,
         push_active_frame: bool,
         reclaim_roots: bool,
+        clobber: CallClobber<'_>,
         inputs: &[Pair],
         caller_depth: Value,
         depth: Value,
         returns: Block,
         saved: &Snapshot,
         callers: &[&Snapshot],
+        caller_exit: Option<&CallerExit>,
         miss: Block,
     ) {
         let input_ptr = self.spill_values(inputs);
@@ -4544,77 +9954,8 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
         self.check(overflow, miss);
-        let prev_active = push_active_frame.then(|| {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                self.activation,
-                offset_of!(Activation, active_frame) as i32,
-            );
-            let mut current = prev;
-            for (index, snapshot) in callers
-                .iter()
-                .copied()
-                .chain(std::iter::once(saved))
-                .enumerate()
-            {
-                let frame_inputs = match &snapshot.inputs {
-                    SnapshotInputs::Stack(address) => *address,
-                    SnapshotInputs::Ssa(values) => {
-                        let pairs: Vec<Pair> = values
-                            .iter()
-                            .map(|value| match value {
-                                SnapshotValue::Concrete(pair) => *pair,
-                                SnapshotValue::Virtual(_) => {
-                                    unreachable!(
-                                        "escape analysis forbids virtual inputs across materializing calls"
-                                    )
-                                }
-                            })
-                            .collect();
-                        self.spill_values(&pairs)
-                    }
-                };
-                let slot = self.stack(size_of::<ActiveFrame>());
-                let record = self.builder.ins().stack_addr(WORD, slot, 0);
-                let function = self.word(snapshot.function as usize);
-                let pc = self.word(snapshot.pc as usize);
-                let frame_depth = if index == callers.len() {
-                    caller_depth
-                } else {
-                    self.builder
-                        .ins()
-                        .iadd_imm(caller_depth, -((callers.len() - index) as i64))
-                };
-                for (offset, value) in [
-                    (offset_of!(ActiveFrame, parent), current),
-                    (offset_of!(ActiveFrame, function), function),
-                    (offset_of!(ActiveFrame, inputs), frame_inputs),
-                    (offset_of!(ActiveFrame, pc), pc),
-                    (offset_of!(ActiveFrame, depth), frame_depth),
-                ] {
-                    self.builder
-                        .ins()
-                        .store(MemFlags::trusted(), value, record, offset as i32);
-                }
-                if let Some(iterations) = snapshot.loop_iterations {
-                    self.builder.ins().store(
-                        MemFlags::trusted(),
-                        iterations,
-                        record,
-                        offset_of!(ActiveFrame, loop_iterations) as i32,
-                    );
-                }
-                current = record;
-            }
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                current,
-                self.activation,
-                offset_of!(Activation, active_frame) as i32,
-            );
-            prev
-        });
+        let prev_active =
+            push_active_frame.then(|| self.push_active_frames(callers, saved, caller_depth, false));
         let root_bases =
             reclaim_roots.then(|| (self.root_count::<true>(), self.root_count::<false>()));
         let undefined = self.word(JsValue::undefined().jit_bits() as usize);
@@ -4639,14 +9980,33 @@ impl Emitter<'_, '_> {
             let func_ref = self.self_func.expect("predeclared self-recursive FuncRef");
             self.builder.ins().call(func_ref, &args)
         };
-        self.clobber();
-        if let Some(prev) = prev_active {
+        match clobber {
+            CallClobber::Full => {
+                self.clobber();
+            }
+            CallClobber::SelfShapePreserving => {
+                let written = self.self_written_globals.clone();
+                self.clobber_written_globals(&written);
+            }
+            CallClobber::TargetShapePreserving(shape_target) => {
+                self.clobber_written_globals(&shape_target.written_globals);
+            }
+        }
+        if let Some((prev, prev_env)) = prev_active {
             self.builder.ins().store(
                 MemFlags::trusted(),
                 prev,
                 self.activation,
                 offset_of!(Activation, active_frame) as i32,
             );
+            if let Some(prev_env) = prev_env {
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    prev_env,
+                    self.activation,
+                    offset_of!(Activation, active_environments) as i32,
+                );
+            }
         }
         let status = self.builder.inst_results(call)[0];
         let failed = self.builder.create_block();
@@ -4654,7 +10014,7 @@ impl Emitter<'_, '_> {
         let complete = self.builder.create_block();
         self.builder.ins().brif(status, complete, &[], failed, &[]);
         self.builder.switch_to_block(failed);
-        self.capture_exit(saved, callers);
+        self.finish_exit(caller_exit, &mut FxHashMap::default());
         self.builder.switch_to_block(complete);
         let value = Pair::load(self.builder, result, 0);
         let value = if let Some((object_base, owned_base)) = root_bases {
@@ -4668,18 +10028,29 @@ impl Emitter<'_, '_> {
     }
 
     fn release_call_roots(&mut self, value: Pair, object_base: Value, owned_base: Value) -> Pair {
+        const THRESHOLD: i64 = 256;
+        const _: () = assert!((THRESHOLD as usize).is_power_of_two());
+
         let object_count = self.root_count::<true>();
-        let objects_high = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            object_count,
-            (runtime::MAX_ROOTS / 4) as i64,
-        );
-        let objects_grew =
+        let owned_count = self.root_count::<false>();
+        let obj_diff = self.builder.ins().isub(object_count, object_base);
+        let owned_high_bits = self.builder.ins().band_imm(owned_count, !(THRESHOLD - 1));
+        let any_high = self.builder.ins().bor(obj_diff, owned_high_bits);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        let check_reclaim = self.builder.create_block();
+        self.builder.set_cold_block(check_reclaim);
+        self.builder
+            .ins()
+            .brif(any_high, check_reclaim, &[], done, &[value.owner.into()]);
+
+        self.builder.switch_to_block(check_reclaim);
+        let should_reclaim_objects =
             self.builder
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThan, object_count, object_base);
-        let should_reclaim_objects = self.builder.ins().band(objects_high, objects_grew);
         let after_objects = self.builder.create_block();
+        self.builder.set_cold_block(after_objects);
         self.builder.append_block_param(after_objects, WORD);
         let reclaim_objects = self.builder.create_block();
         self.builder.set_cold_block(reclaim_objects);
@@ -4725,19 +10096,15 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(after_objects);
         let owner = self.builder.block_params(after_objects)[0];
 
-        let owned_count = self.root_count::<false>();
-        let owned_high = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            owned_count,
-            (runtime::MAX_ROOTS / 4) as i64,
-        );
+        let owned_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, THRESHOLD);
         let owned_grew =
             self.builder
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
         let should_reclaim_owned = self.builder.ins().band(owned_high, owned_grew);
-        let done = self.builder.create_block();
-        self.builder.append_block_param(done, WORD);
         let reclaim_owned = self.builder.create_block();
         self.builder.set_cold_block(reclaim_owned);
         self.builder.ins().brif(
@@ -4749,6 +10116,24 @@ impl Emitter<'_, '_> {
         );
 
         self.builder.switch_to_block(reclaim_owned);
+        // Fast-skip when the callee pushed exactly one owned root and returned
+        // it (`owned_count == owned_base + 1 && owner == &roots.slots[owned_base]`):
+        // `release_call_roots` would be a complete no-op.
+        let owned_plus_one = self.builder.ins().iadd_imm(owned_base, 1);
+        let single_root = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, owned_count, owned_plus_one);
+        let first_owned = self.root_slot::<false>(owned_base);
+        let is_first_owner = self.builder.ins().icmp(IntCC::Equal, owner, first_owned);
+        let noop_reclaim = self.builder.ins().band(single_root, is_first_owner);
+        let call_reclaim = self.builder.create_block();
+        self.builder.set_cold_block(call_reclaim);
+        self.builder
+            .ins()
+            .brif(noop_reclaim, done, &[owner.into()], call_reclaim, &[]);
+
+        self.builder.switch_to_block(call_reclaim);
         let new_owner = self.helper(
             self.signatures.release_call_roots,
             runtime::release_call_roots as *const () as usize,
@@ -4813,13 +10198,16 @@ impl Emitter<'_, '_> {
         self.check(failed, miss);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         &mut self,
         function: &Gc<Function>,
         index: usize,
         receiver: Pair,
-        method: Option<MethodDispatch<'_>>,
+        method: Option<&MethodDispatch<'_>>,
         facts: Option<ReceiverFacts>,
+        transient: bool,
+        transient_shared: bool,
         miss: Block,
     ) -> Pair {
         if let Some(method) = method {
@@ -4827,6 +10215,7 @@ impl Emitter<'_, '_> {
             self.builder.def_var(method.selector, no_target);
         }
         let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
@@ -4835,7 +10224,14 @@ impl Emitter<'_, '_> {
         let inherited = ic.native_inherited_slots();
         let slots = self.builder.create_block();
         self.builder.append_block_param(slots, WORD);
-        if let Some(proto_slot) = function.string_prototype_slot(index) {
+        let own_slots = if transient_shared && !transient {
+            let block = self.builder.create_block();
+            self.builder.append_block_param(block, WORD);
+            block
+        } else {
+            slots
+        };
+        if let Some((proto_slot, snapshot)) = function.string_prototype_slot(index) {
             let kind = self.kind(receiver.bits);
             let is_string =
                 self.builder
@@ -4860,6 +10256,27 @@ impl Emitter<'_, '_> {
             );
             self.dependencies.global_slots.push(proto_slot.field);
             self.event(6);
+            if let Some(snapshot) = snapshot {
+                let expected_bits = snapshot.jit_bits();
+                let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
+                self.dependencies.global_values.push(snapshot);
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                let changed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
+                let replaced = self.builder.create_block();
+                self.builder.set_cold_block(replaced);
+                let owner = self.word(owner_ptr);
+                self.builder.ins().brif(
+                    changed,
+                    replaced,
+                    &[],
+                    joined,
+                    &[bits.into(), owner.into()],
+                );
+                self.builder.switch_to_block(replaced);
+            }
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(object_path);
         }
@@ -4872,55 +10289,165 @@ impl Emitter<'_, '_> {
             block
         });
         let inherited_miss = try_inherited_cache.unwrap_or(fallback);
-        let prepared = self.read_receiver(fallback, receiver.bits, facts);
+        let unique_cache = (own.is_empty() && inherited.is_empty()).then(|| {
+            let cache = Box::new(UniqueOwnCache::default());
+            let cache_ptr = std::ptr::from_ref(&*cache) as usize;
+            let slot_ptr = cache.slot_ptr() as usize;
+            self.dependencies.unique_own_caches.push(cache);
+            let block = self.builder.create_block();
+            (cache_ptr, slot_ptr, block)
+        });
+        let receiver_miss = unique_cache.map_or(fallback, |(_, _, block)| block);
+        let inherited_only = own.is_empty() && !inherited.is_empty();
+        let (shape, prepared_opt) = if inherited_only {
+            (
+                self.read_receiver_shape(receiver_miss, receiver.bits, facts),
+                None,
+            )
+        } else {
+            let prepared = self.read_receiver(receiver_miss, receiver.bits, facts);
+            (prepared.shape, Some(prepared))
+        };
         for entry in &inherited {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();
-            let matches = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                prepared.shape,
-                entry.receiver_shape() as i64,
-            );
+            let matches =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, shape, entry.receiver_shape() as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let holder = self.holder(entry.prototype, &entry.field);
-            let slot = inherited_slot_cached(
-                self.builder,
-                inherited_miss,
-                entry,
-                Some(StorageCache {
-                    variable: holder,
-                    nonzero: &mut self.nonzero,
-                }),
-            );
-            self.event(6);
-            if let Some(method) = method
-                && let Some((index, _)) = method.targets.iter().enumerate().find(|(_, target)| {
+            let method_index = method.and_then(|method| {
+                method.targets.iter().position(|target| {
                     runtime::Key::from_value(&entry.value, target.function().key.arguments)
                         == Some(target.function().key)
                 })
-            {
-                // Shapes fix the location of the method, while this guard
-                // verifies its value. A replacement can keep both shapes.
+            });
+            let entry_bits = entry.value_bits();
+            let entry_owning =
+                (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG;
+            let elide_callee = method
+                .is_some_and(|m| method_index.is_some_and(|idx| m.elided_target(idx, entry_bits)));
+            let cached_bit = if method_index.is_some() || entry_owning {
+                let chain = entry
+                    .chain_cell
+                    .as_ref()
+                    .map_or(0, |cell| cell.valid_ptr() as usize);
+                let hkey = holder_key(entry.prototype, &entry.field, chain);
+                self.inherited_values
+                    .get(&(hkey, entry.field.index, entry_bits))
+                    .copied()
+            } else {
+                None
+            };
+            if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
+                let verified = self.builder.create_block();
+                let verify = self.builder.create_block();
+                self.builder.set_cold_block(verify);
+                let mask = self.builder.use_var(mask_var);
+                let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                self.builder.ins().brif(valid, verified, &[], verify, &[]);
+
+                self.builder.switch_to_block(verify);
+                let holder = self.inherited_holder(entry);
+                let slot = inherited_slot_cached(
+                    self.builder,
+                    inherited_miss,
+                    entry,
+                    Some(StorageCache {
+                        variable: holder,
+                        nonzero: &mut self.nonzero,
+                    }),
+                );
+                self.event(6);
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                let changed =
+                let changed = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
+                let replaced = self.builder.create_block();
+                self.builder.set_cold_block(replaced);
+                self.check(changed, replaced);
+                let cur_mask = self.builder.use_var(mask_var);
+                let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
+                self.builder.def_var(mask_var, updated_mask);
+                self.builder.ins().jump(verified, &[]);
+
+                self.builder.switch_to_block(replaced);
+                self.builder.ins().jump(slots, &[slot.into()]);
+
+                self.builder.switch_to_block(verified);
+                if let (Some(method), Some(index)) = (method, method_index) {
+                    let selector = self.word(index + 1);
+                    self.builder.def_var(method.selector, selector);
+                    self.event(7);
+                }
+                if elide_callee {
+                    let zero = self.word(0);
+                    self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                } else {
+                    let expected = self.word(entry_bits as usize);
+                    let owner = if entry_owning {
+                        self.word(std::ptr::from_ref(&*entry.value) as usize)
+                    } else {
+                        self.word(0)
+                    };
                     self.builder
                         .ins()
-                        .icmp_imm(IntCC::NotEqual, bits, entry.value_bits() as i64);
-                let replaced = self.builder.create_block();
-                self.check(changed, replaced);
-                let selector = self.word(index + 1);
-                self.builder.def_var(method.selector, selector);
-                let owner = self.word(std::ptr::from_ref(&*entry.value) as usize);
-                self.event(7);
-                self.builder
-                    .ins()
-                    .jump(joined, &[bits.into(), owner.into()]);
-                self.builder.switch_to_block(replaced);
+                        .jump(joined, &[expected.into(), owner.into()]);
+                }
+            } else {
+                let holder = self.inherited_holder(entry);
+                let slot = inherited_slot_cached(
+                    self.builder,
+                    inherited_miss,
+                    entry,
+                    Some(StorageCache {
+                        variable: holder,
+                        nonzero: &mut self.nonzero,
+                    }),
+                );
+                self.event(6);
+                if method_index.is_some() || entry_owning {
+                    // Shapes fix the location of the property, while this guard
+                    // verifies its value. Using the GC-rooted snapshot skips
+                    // pushing the object into `Activation.objects`.
+                    let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                    let changed =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
+                    let replaced = self.builder.create_block();
+                    self.builder.set_cold_block(replaced);
+                    self.check(changed, replaced);
+                    if let (Some(method), Some(index)) = (method, method_index) {
+                        let selector = self.word(index + 1);
+                        self.builder.def_var(method.selector, selector);
+                        self.event(7);
+                    }
+                    if elide_callee {
+                        let zero = self.word(0);
+                        self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                    } else {
+                        let owner = if entry_owning {
+                            self.word(std::ptr::from_ref(&*entry.value) as usize)
+                        } else {
+                            self.word(0)
+                        };
+                        self.builder
+                            .ins()
+                            .jump(joined, &[bits.into(), owner.into()]);
+                    }
+                    self.builder.switch_to_block(replaced);
+                }
+                self.builder.ins().jump(slots, &[slot.into()]);
             }
-            self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
+        let prepared = prepared_opt.unwrap_or_else(|| {
+            let data = self.verified_data(receiver.bits, facts);
+            ReadReceiver::known(shape, data, shape)
+        });
         // A site that read from several layouts keeps one slot guard for each.
         for entry in &own {
             let hit = self.builder.create_block();
@@ -4933,12 +10460,12 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(hit);
             let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
             self.event(10);
-            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.ins().jump(own_slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
         if let Some(try_inherited_cache) = try_inherited_cache {
             let slot = prepared.slot(self.builder, try_inherited_cache, &cache);
-            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.ins().jump(own_slots, &[slot.into()]);
             self.builder.switch_to_block(try_inherited_cache);
             let inherited_cache = ic.native_inherited_cache();
             let slot = prepared.inherited_cache_slot(self.builder, fallback, &inherited_cache);
@@ -4947,6 +10474,21 @@ impl Emitter<'_, '_> {
             self.dependencies.inherited_caches.push(inherited_cache);
         } else {
             let slot = prepared.slot(self.builder, fallback, &cache);
+            self.builder.ins().jump(own_slots, &[slot.into()]);
+        }
+        if let Some((_, slot_ptr, try_unique)) = unique_cache {
+            self.builder.switch_to_block(try_unique);
+            let slot = unique_own_slot(
+                self.builder,
+                fallback,
+                receiver.bits,
+                slot_ptr,
+                offset_of!(UniqueOwnSlot, shape),
+                offset_of!(UniqueOwnSlot, version_ptr),
+                offset_of!(UniqueOwnSlot, version),
+                offset_of!(UniqueOwnSlot, index),
+            );
+            self.event(10);
             self.builder.ins().jump(slots, &[slot.into()]);
         }
         self.dependencies.caches.push(cache);
@@ -4954,15 +10496,41 @@ impl Emitter<'_, '_> {
         self.dependencies.inherited_slots.extend(inherited);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
-        self.retain_slot(slot, joined, miss);
+        if transient {
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+        } else {
+            self.retain_slot(slot, joined, miss);
+        }
+        if own_slots != slots {
+            self.builder.switch_to_block(own_slots);
+            let slot = self.builder.block_params(own_slots)[0];
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+        }
         self.builder.switch_to_block(fallback);
         let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
-        let owner = self.helper(
-            self.signatures.read,
-            read as *const () as usize,
-            &[self.activation, function, index, receiver.owner],
-        );
+        let owner = if let Some((cache_ptr, _, _)) = unique_cache {
+            let unique_cache_word = self.word(cache_ptr);
+            self.helper(
+                self.signatures.global,
+                read_unique as *const () as usize,
+                &[
+                    self.activation,
+                    function,
+                    index,
+                    receiver.owner,
+                    unique_cache_word,
+                ],
+            )
+        } else {
+            self.helper(
+                self.signatures.read,
+                read as *const () as usize,
+                &[self.activation, function, index, receiver.owner],
+            )
+        };
         self.require_nonzero(owner, miss);
         let found = self.root_value(owner);
         self.builder
@@ -5159,194 +10727,423 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn load_virtual_inherited(
+    fn load_virtual_inherited_for_shape(
         &mut self,
         function: &Gc<Function>,
         index: usize,
-        vobj: &VirtualObject,
-        method: Option<MethodDispatch<'_>>,
+        receiver_shape: usize,
+        method: Option<&MethodDispatch<'_>>,
         miss: Block,
     ) -> Pair {
+        if let Some(method) = method {
+            let no_target = self.word(0);
+            self.builder.def_var(method.selector, no_target);
+        }
         let ic = &function.code().ic[index];
         let entry = ic
             .native_inherited_slots()
             .into_iter()
-            .find(|entry| entry.receiver_shape() == vobj.final_shape_addr)
+            .find(|entry| entry.receiver_shape() == receiver_shape)
             .expect("escape analysis verified inherited slot for virtual receiver");
-        let holder = self.holder(entry.prototype, &entry.field);
-        let slot = inherited_slot_cached(
-            self.builder,
-            miss,
-            &entry,
-            Some(StorageCache {
-                variable: holder,
-                nonzero: &mut self.nonzero,
-            }),
-        );
-        self.event(6);
+        let method_index = method.and_then(|method| {
+            method.targets.iter().position(|target| {
+                runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                    == Some(target.function().key)
+            })
+        });
+        let entry_bits = entry.value_bits();
+        let entry_owning = (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG;
+        let elide_callee = method
+            .is_some_and(|m| method_index.is_some_and(|idx| m.elided_target(idx, entry_bits)));
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        if let Some(method) = method
-            && let Some((target_index, _)) =
-                method.targets.iter().enumerate().find(|(_, target)| {
-                    runtime::Key::from_value(&entry.value, target.function().key.arguments)
-                        == Some(target.function().key)
-                })
-        {
+        let cached_bit = if method_index.is_some() || entry_owning {
+            let chain = entry
+                .chain_cell
+                .as_ref()
+                .map_or(0, |cell| cell.valid_ptr() as usize);
+            let hkey = holder_key(entry.prototype, &entry.field, chain);
+            self.inherited_values
+                .get(&(hkey, entry.field.index, entry_bits))
+                .copied()
+        } else {
+            None
+        };
+        if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
+            let verified = self.builder.create_block();
+            let verify = self.builder.create_block();
+            self.builder.set_cold_block(verify);
+            let mask = self.builder.use_var(mask_var);
+            let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+            self.builder.ins().brif(valid, verified, &[], verify, &[]);
+
+            self.builder.switch_to_block(verify);
+            let holder = self.inherited_holder(&entry);
+            let slot = inherited_slot_cached(
+                self.builder,
+                miss,
+                &entry,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            );
+            self.event(6);
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            let changed =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, bits, entry.value_bits() as i64);
+            let changed = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
             let replaced = self.builder.create_block();
             self.builder.set_cold_block(replaced);
             self.check(changed, replaced);
-            let selector = self.word(target_index + 1);
-            self.builder.def_var(method.selector, selector);
-            let owner = self.word(std::ptr::from_ref(&*entry.value) as usize);
-            self.event(7);
-            self.builder
-                .ins()
-                .jump(joined, &[bits.into(), owner.into()]);
+            let cur_mask = self.builder.use_var(mask_var);
+            let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
+            self.builder.def_var(mask_var, updated_mask);
+            self.builder.ins().jump(verified, &[]);
+
             self.builder.switch_to_block(replaced);
+            self.retain_slot(slot, joined, miss);
+
+            self.builder.switch_to_block(verified);
+            if let (Some(method), Some(target_index)) = (method, method_index) {
+                let selector = self.word(target_index + 1);
+                self.builder.def_var(method.selector, selector);
+                self.event(7);
+            }
+            if elide_callee {
+                let zero = self.word(0);
+                self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+            } else {
+                let expected = self.word(entry_bits as usize);
+                let owner = if entry_owning {
+                    self.word(std::ptr::from_ref(&*entry.value) as usize)
+                } else {
+                    self.word(0)
+                };
+                self.builder
+                    .ins()
+                    .jump(joined, &[expected.into(), owner.into()]);
+            }
+        } else {
+            let holder = self.inherited_holder(&entry);
+            let slot = inherited_slot_cached(
+                self.builder,
+                miss,
+                &entry,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            );
+            self.event(6);
+            if method_index.is_some() || entry_owning {
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                let changed = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
+                let replaced = self.builder.create_block();
+                self.builder.set_cold_block(replaced);
+                self.check(changed, replaced);
+                if let (Some(method), Some(target_index)) = (method, method_index) {
+                    let selector = self.word(target_index + 1);
+                    self.builder.def_var(method.selector, selector);
+                    self.event(7);
+                }
+                if elide_callee {
+                    let zero = self.word(0);
+                    self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                } else {
+                    let owner = if entry_owning {
+                        self.word(std::ptr::from_ref(&*entry.value) as usize)
+                    } else {
+                        self.word(0)
+                    };
+                    self.builder
+                        .ins()
+                        .jump(joined, &[bits.into(), owner.into()]);
+                }
+                self.builder.switch_to_block(replaced);
+            }
+            self.retain_slot(slot, joined, miss);
         }
-        self.retain_slot(slot, joined, miss);
         self.dependencies.inherited_slots.push(entry);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
     }
 
-    fn emit_write_slot(&mut self, slot: Value, src: Pair, src_non_owning: bool, done: Block) {
+    fn emit_write_slot(&mut self, slot: Value, src: Pair, src_kind: WriteSrcKind, done: Block) {
         let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
         let replace = self.builder.create_block();
         self.builder.ins().brif(changed, replace, &[], done, &[]);
         self.builder.switch_to_block(replace);
-        let may_own = if src_non_owning {
-            is_owning(self.builder, previous)
-        } else {
-            let combined = self.builder.ins().bor(src.bits, previous);
-            is_owning(self.builder, combined)
-        };
-        let owned = self.builder.create_block();
-        let primitive = self.builder.create_block();
-        self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
-        self.builder.switch_to_block(primitive);
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), src.bits, slot, 0);
-        self.builder.ins().jump(done, &[]);
-        self.builder.switch_to_block(owned);
-        let prev_kind = self.kind(previous);
-        let prev_fast = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            prev_kind,
-            JsValue::JIT_FIRST_POINTER_TAG as i64,
-        );
-        let (src_kind, both_fast) = if src_non_owning {
-            (None, prev_fast)
-        } else {
-            let src_kind = self.kind(src.bits);
-            let src_fast = self.builder.ins().icmp_imm(
-                IntCC::UnsignedLessThanOrEqual,
-                src_kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
-            (Some(src_kind), self.builder.ins().band(src_fast, prev_fast))
-        };
-        let fast_object = self.builder.create_block();
-        let slow_owned = self.builder.create_block();
-        self.builder.set_cold_block(slow_owned);
-        self.builder
-            .ins()
-            .brif(both_fast, fast_object, &[], slow_owned, &[]);
 
-        self.builder.switch_to_block(fast_object);
-        if let Some(src_kind) = src_kind {
-            let src_is_obj = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                src_kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
-            let inc_src = self.builder.create_block();
-            let do_store = self.builder.create_block();
-            self.builder
-                .ins()
-                .brif(src_is_obj, inc_src, &[], do_store, &[]);
+        match src_kind {
+            WriteSrcKind::Object => {
+                let prev_kind = self.kind(previous);
+                let prev_fast = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let fast_object = self.builder.create_block();
+                let slow_owned = self.builder.create_block();
+                self.builder.set_cold_block(slow_owned);
+                self.builder
+                    .ins()
+                    .brif(prev_fast, fast_object, &[], slow_owned, &[]);
 
-            self.builder.switch_to_block(inc_src);
-            let src_ptr = self
-                .builder
-                .ins()
-                .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
-            let rc = self.builder.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                src_ptr,
-                JsObject::JIT_REF_COUNT_OFFSET as i32,
-            );
-            let new_rc = self.builder.ins().iadd_imm(rc, 1);
-            let overflow = self
-                .builder
-                .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
-            let store_rc = self.builder.create_block();
-            self.builder
-                .ins()
-                .brif(overflow, slow_owned, &[], store_rc, &[]);
+                self.builder.switch_to_block(fast_object);
+                let src_ptr = self
+                    .builder
+                    .ins()
+                    .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
+                let rc = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    src_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                let new_rc = self.builder.ins().iadd_imm(rc, 1);
+                let overflow = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+                let store_rc = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(overflow, slow_owned, &[], store_rc, &[]);
 
-            self.builder.switch_to_block(store_rc);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                new_rc,
-                src_ptr,
-                JsObject::JIT_REF_COUNT_OFFSET as i32,
-            );
-            self.builder.ins().jump(do_store, &[]);
+                self.builder.switch_to_block(store_rc);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    new_rc,
+                    src_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                let prev_is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let dec_prev = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(prev_is_obj, dec_prev, &[], done, &[]);
 
-            self.builder.switch_to_block(do_store);
+                self.builder.switch_to_block(dec_prev);
+                let prev_ptr = self
+                    .builder
+                    .ins()
+                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
+                let prev_rc = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    dec_rc,
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                self.builder.ins().jump(done, &[]);
+
+                self.builder.switch_to_block(slow_owned);
+                self.invoke(
+                    self.signatures.write_slot,
+                    write_slot as *const () as usize,
+                    &[slot, src.bits, src.owner],
+                );
+                self.builder.ins().jump(done, &[]);
+            }
+            WriteSrcKind::NonOwning => {
+                let prev_kind = self.kind(previous);
+                let may_own = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let owned = self.builder.create_block();
+                let primitive = self.builder.create_block();
+                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
+                self.builder.switch_to_block(primitive);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                self.builder.ins().jump(done, &[]);
+
+                self.builder.switch_to_block(owned);
+                // `previous` is owning (`>= JIT_FIRST_POINTER_TAG`), so `== JIT_FIRST_POINTER_TAG`
+                // uniquely identifies a fast-path `JsObject`.
+                let prev_is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let fast_object = self.builder.create_block();
+                let slow_owned = self.builder.create_block();
+                self.builder.set_cold_block(slow_owned);
+                self.builder
+                    .ins()
+                    .brif(prev_is_obj, fast_object, &[], slow_owned, &[]);
+
+                self.builder.switch_to_block(fast_object);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                let prev_ptr = self
+                    .builder
+                    .ins()
+                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
+                let prev_rc = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    dec_rc,
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                self.builder.ins().jump(done, &[]);
+
+                self.builder.switch_to_block(slow_owned);
+                self.invoke(
+                    self.signatures.write_slot,
+                    write_slot as *const () as usize,
+                    &[slot, src.bits, src.owner],
+                );
+                self.builder.ins().jump(done, &[]);
+            }
+            WriteSrcKind::Any => {
+                let combined = self.builder.ins().bor(src.bits, previous);
+                let may_own = is_owning(self.builder, combined);
+                let owned = self.builder.create_block();
+                let primitive = self.builder.create_block();
+                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
+                self.builder.switch_to_block(primitive);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(owned);
+                let prev_kind = self.kind(previous);
+                let prev_fast = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let src_kind_tag = self.kind(src.bits);
+                let src_fast = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    src_kind_tag,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let both_fast = self.builder.ins().band(src_fast, prev_fast);
+                let fast_object = self.builder.create_block();
+                let slow_owned = self.builder.create_block();
+                self.builder.set_cold_block(slow_owned);
+                self.builder
+                    .ins()
+                    .brif(both_fast, fast_object, &[], slow_owned, &[]);
+
+                self.builder.switch_to_block(fast_object);
+                let src_is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    src_kind_tag,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let inc_src = self.builder.create_block();
+                let do_store = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(src_is_obj, inc_src, &[], do_store, &[]);
+
+                self.builder.switch_to_block(inc_src);
+                let src_ptr = self
+                    .builder
+                    .ins()
+                    .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
+                let rc = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    src_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                let new_rc = self.builder.ins().iadd_imm(rc, 1);
+                let overflow = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+                let store_rc = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(overflow, slow_owned, &[], store_rc, &[]);
+
+                self.builder.switch_to_block(store_rc);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    new_rc,
+                    src_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                self.builder.ins().jump(do_store, &[]);
+
+                self.builder.switch_to_block(do_store);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                let prev_is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    prev_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let dec_prev = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(prev_is_obj, dec_prev, &[], done, &[]);
+
+                self.builder.switch_to_block(dec_prev);
+                let prev_ptr = self
+                    .builder
+                    .ins()
+                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
+                let prev_rc = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    dec_rc,
+                    prev_ptr,
+                    JsObject::JIT_REF_COUNT_OFFSET as i32,
+                );
+                self.builder.ins().jump(done, &[]);
+
+                self.builder.switch_to_block(slow_owned);
+                self.invoke(
+                    self.signatures.write_slot,
+                    write_slot as *const () as usize,
+                    &[slot, src.bits, src.owner],
+                );
+                self.builder.ins().jump(done, &[]);
+            }
         }
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), src.bits, slot, 0);
-        let prev_is_obj = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            prev_kind,
-            JsValue::JIT_FIRST_POINTER_TAG as i64,
-        );
-        let dec_prev = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(prev_is_obj, dec_prev, &[], done, &[]);
-
-        self.builder.switch_to_block(dec_prev);
-        let prev_ptr = self
-            .builder
-            .ins()
-            .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
-        let prev_rc = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            prev_ptr,
-            JsObject::JIT_REF_COUNT_OFFSET as i32,
-        );
-        let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            dec_rc,
-            prev_ptr,
-            JsObject::JIT_REF_COUNT_OFFSET as i32,
-        );
-        self.builder.ins().jump(done, &[]);
-
-        self.builder.switch_to_block(slow_owned);
-        self.invoke(
-            self.signatures.write_slot,
-            write_slot as *const () as usize,
-            &[slot, src.bits, src.owner],
-        );
-        self.builder.ins().jump(done, &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5356,7 +11153,7 @@ impl Emitter<'_, '_> {
         index: usize,
         target: Pair,
         src: Pair,
-        src_non_owning: bool,
+        src_kind: WriteSrcKind,
         facts: Option<ReceiverFacts>,
         miss: Block,
     ) {
@@ -5382,27 +11179,31 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, prepared.shape, entry.shape() as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
+            let slot = prepared.indexed_slot(self.builder, entry.index);
+            self.clobber_shared_global_values_for(entry.shape(), entry.index);
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
         let slot = prepared.slot(self.builder, fallback, &cache);
+        self.clobber_shared_global_values();
         self.builder.ins().jump(slots, &[slot.into()]);
         self.dependencies.caches.push(cache);
         self.dependencies.own_snapshots.extend(own);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
         self.event(9);
-        self.clobber_shared_global_values();
-        self.emit_write_slot(slot, src, src_non_owning, done);
+        self.emit_write_slot(slot, src, src_kind, done);
         self.builder.switch_to_block(fallback);
+        let store_cache = Box::new(StoreCache::default());
+        let cache_ptr = self.word(std::ptr::from_ref(&*store_cache) as usize);
+        self.dependencies.store_caches.push(store_cache);
         let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
         let index = self.word(index);
         let wrote = self.helper(
             self.signatures.write,
             write as *const () as usize,
             &[
-                self.activation,
+                cache_ptr,
                 function,
                 index,
                 target.owner,
@@ -5411,12 +11212,93 @@ impl Emitter<'_, '_> {
             ],
         );
         self.require_nonzero(wrote, miss);
+        self.clobber_global_values();
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(done);
     }
 
-    fn resolve_binding_env_poison_flag(&mut self, function: &Gc<Function>, callee: Pair) -> Value {
-        if let Some(primary_bits) = function.primary_callee_bits {
+    fn resolve_binding_env_guard(
+        &mut self,
+        function: &Gc<Function>,
+        callee: Pair,
+        miss: Block,
+    ) -> Option<Value> {
+        if self.root_global_poison_addr != 0 {
+            if function.code().has_function_scope() {
+                let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
+                let flag = self.helper(
+                    self.signatures.env_poison_flag,
+                    frame_binding_env_poison_flag as *const () as usize,
+                    &[self.activation, func_ptr],
+                );
+                let poisoned = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), flag, 0);
+                self.check(poisoned, miss);
+            } else if let Some(primary_bits) = function.primary_callee_bits {
+                let global_addr = function.realm.environment().jit_poison_flag() as usize;
+                let is_primary =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, callee.bits, primary_bits as i64);
+                let slow = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                if global_addr == self.root_global_poison_addr {
+                    self.builder.ins().brif(is_primary, done, &[], slow, &[]);
+                } else {
+                    let primary = self.builder.create_block();
+                    self.builder.ins().brif(is_primary, primary, &[], slow, &[]);
+                    self.builder.switch_to_block(primary);
+                    let global_flag = self.word(global_addr);
+                    let poisoned =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), global_flag, 0);
+                    self.check(poisoned, miss);
+                    self.builder.ins().jump(done, &[]);
+                }
+
+                self.builder.switch_to_block(slow);
+                let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
+                let flag = self.helper(
+                    self.signatures.env_poison_flag,
+                    binding_env_poison_flag as *const () as usize,
+                    &[func_ptr, callee.owner],
+                );
+                let poisoned = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), flag, 0);
+                self.check(poisoned, miss);
+                self.builder.ins().jump(done, &[]);
+
+                self.builder.switch_to_block(done);
+            } else {
+                let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
+                let flag = self.helper(
+                    self.signatures.env_poison_flag,
+                    binding_env_poison_flag as *const () as usize,
+                    &[func_ptr, callee.owner],
+                );
+                let poisoned = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), flag, 0);
+                self.check(poisoned, miss);
+            }
+            return None;
+        }
+
+        let flag = if function.code().has_function_scope() {
+            let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
+            self.helper(
+                self.signatures.env_poison_flag,
+                frame_binding_env_poison_flag as *const () as usize,
+                &[self.activation, func_ptr],
+            )
+        } else if let Some(primary_bits) = function.primary_callee_bits {
             let global_flag = self.word(function.realm.environment().jit_poison_flag() as usize);
             let is_primary =
                 self.builder
@@ -5429,6 +11311,7 @@ impl Emitter<'_, '_> {
             self.builder
                 .ins()
                 .brif(is_primary, done, &[global_flag.into()], slow, &[]);
+
             self.builder.switch_to_block(slow);
             let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let flag = self.helper(
@@ -5437,6 +11320,7 @@ impl Emitter<'_, '_> {
                 &[func_ptr, callee.owner],
             );
             self.builder.ins().jump(done, &[flag.into()]);
+
             self.builder.switch_to_block(done);
             self.builder.block_params(done)[0]
         } else {
@@ -5446,7 +11330,8 @@ impl Emitter<'_, '_> {
                 binding_env_poison_flag as *const () as usize,
                 &[func_ptr, callee.owner],
             )
-        }
+        };
+        Some(flag)
     }
 
     fn guard_binding_env(&mut self, poison_flag: Value, miss: Block) {
@@ -5457,6 +11342,7 @@ impl Emitter<'_, '_> {
         self.check(poisoned, miss);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_global(
         &mut self,
         function: &Gc<Function>,
@@ -5466,12 +11352,94 @@ impl Emitter<'_, '_> {
         cache: Option<usize>,
         miss: Block,
     ) -> Pair {
-        if let Some(access) = cache.and_then(|index| function.global_slot(index)) {
-            self.guard_binding_env(
-                poison_flag.expect("cached global load requires poison flag"),
-                miss,
+        if let Some((access, expected_bits)) = cache
+            .and_then(|index| function.global_primitive_const(index))
+            .filter(|(access, _)| {
+                !self
+                    .skip_const_globals
+                    .contains(&(access.object, access.field.index))
+            })
+        {
+            let hkey = holder_key(access.object, &access.field, 0);
+            let cached = self.global_values.get(&(hkey, access.field.index)).copied();
+            let done = self.builder.create_block();
+            if let Some(cached) = cached {
+                let miss_cache = self.builder.create_block();
+                let valid = self.builder.use_var(cached.valid);
+                self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
+                self.builder.switch_to_block(miss_cache);
+            }
+            if let Some(poison_flag) = poison_flag {
+                self.guard_binding_env(poison_flag, miss);
+            }
+            let fallback = self.builder.create_block();
+            self.builder.set_cold_block(fallback);
+            let mutated = self.builder.create_block();
+            self.builder.set_cold_block(mutated);
+            let holder = self.holder(access.object, &access.field);
+            let slot = fixed_named_slot_cached(
+                self.builder,
+                fallback,
+                access.object,
+                &access.field,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
             );
-            let hkey = holder_key(access.object, &access.field);
+            let obj_addr = access.object;
+            let slot_idx = access.field.index;
+            self.dependencies.global_slots.push(access.field);
+            self.event(8);
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            let changed = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
+            let ok = self.builder.create_block();
+            self.builder.ins().brif(changed, mutated, &[], ok, &[]);
+
+            self.builder.switch_to_block(fallback);
+            let slow_val = self.load_global_slow(function, callee, binding, cache, miss);
+            let slow_changed =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, slow_val.bits, expected_bits as i64);
+            self.builder
+                .ins()
+                .brif(slow_changed, mutated, &[], done, &[]);
+
+            self.builder.switch_to_block(mutated);
+            let obj_val = self.word(obj_addr);
+            let idx_val = self.word(slot_idx as usize);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                obj_val,
+                self.activation,
+                offset_of!(Activation, mutated_global_object) as i32,
+            );
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                idx_val,
+                self.activation,
+                offset_of!(Activation, mutated_global_index) as i32,
+            );
+            self.builder.ins().jump(miss, &[]);
+
+            self.builder.switch_to_block(ok);
+            if let Some(cached) = cached {
+                let one = self.word(1);
+                self.builder.def_var(cached.valid, one);
+            }
+            self.builder.ins().jump(done, &[]);
+
+            self.builder.switch_to_block(done);
+            return self.immediate(expected_bits);
+        }
+        if let Some((access, snapshot)) =
+            cache.and_then(|index| function.global_slot_with_snapshot(index))
+        {
+            let hkey = holder_key(access.object, &access.field, 0);
             let cached = self.global_values.get(&(hkey, access.field.index)).copied();
             let joined = self.builder.create_block();
             self.builder.append_block_param(joined, WORD);
@@ -5489,6 +11457,9 @@ impl Emitter<'_, '_> {
                     .jump(joined, &[bits.into(), owner.into()]);
                 self.builder.switch_to_block(miss_cache);
             }
+            if let Some(poison_flag) = poison_flag {
+                self.guard_binding_env(poison_flag, miss);
+            }
             let fallback = self.builder.create_block();
             self.builder.set_cold_block(fallback);
             let holder = self.holder(access.object, &access.field);
@@ -5504,13 +11475,39 @@ impl Emitter<'_, '_> {
             );
             self.dependencies.global_slots.push(access.field);
             self.event(8);
-            if let Some(cached) = cached {
+            let retain_target = if cached.is_some() {
                 let fast_loaded = self.builder.create_block();
                 self.builder.append_block_param(fast_loaded, WORD);
                 self.builder.append_block_param(fast_loaded, WORD);
-                self.retain_slot(slot, fast_loaded, miss);
-                self.builder.switch_to_block(fast_loaded);
-                let value = Pair::block_params(self.builder, fast_loaded);
+                fast_loaded
+            } else {
+                joined
+            };
+            if let Some(snapshot) = snapshot {
+                let expected_bits = snapshot.jit_bits();
+                let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
+                self.dependencies.global_values.push(snapshot);
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                let changed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
+                let slow_retain = self.builder.create_block();
+                self.builder.set_cold_block(slow_retain);
+                let owner = self.word(owner_ptr);
+                self.builder.ins().brif(
+                    changed,
+                    slow_retain,
+                    &[],
+                    retain_target,
+                    &[bits.into(), owner.into()],
+                );
+                self.builder.switch_to_block(slow_retain);
+            }
+            self.retain_slot(slot, retain_target, miss);
+            if let Some(cached) = cached {
+                self.builder.switch_to_block(retain_target);
+                let value = Pair::block_params(self.builder, retain_target);
                 let one = self.word(1);
                 self.builder.def_var(cached.valid, one);
                 self.builder.def_var(cached.bits, value.bits);
@@ -5518,8 +11515,6 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .jump(joined, &[value.bits.into(), value.owner.into()]);
-            } else {
-                self.retain_slot(slot, joined, miss);
             }
             self.builder.switch_to_block(fallback);
             let value = self.load_global_slow(function, callee, binding, cache, miss);
@@ -5541,7 +11536,7 @@ impl Emitter<'_, '_> {
         binding: usize,
         cache: Option<usize>,
         src: Pair,
-        src_non_owning: bool,
+        src_kind: WriteSrcKind,
         miss: Block,
     ) {
         if let Some(poison_flag) = poison_flag {
@@ -5572,7 +11567,13 @@ impl Emitter<'_, '_> {
                         self.builder.def_var(cached.valid, z);
                     }
                 }
-                self.emit_write_slot(slot, src, src_non_owning, done);
+                if let Some(&clear_mask) = self
+                    .inherited_by_object_slot
+                    .get(&(access.object, field_index))
+                {
+                    self.clear_inherited_bits(clear_mask);
+                }
+                self.emit_write_slot(slot, src, src_kind, done);
                 self.builder.switch_to_block(fallback);
                 let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
                 let index = self.word(cache);
@@ -5582,6 +11583,7 @@ impl Emitter<'_, '_> {
                     &[func_ptr, index, src.bits, src.owner],
                 );
                 self.require_nonzero(wrote, miss);
+                self.clobber_global_values();
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);
                 return;
@@ -5594,6 +11596,7 @@ impl Emitter<'_, '_> {
                 &[func_ptr, index, src.bits, src.owner],
             );
             self.require_nonzero(wrote, miss);
+            self.clobber_global_values();
         } else {
             let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let index = self.word(binding);
@@ -5603,10 +11606,17 @@ impl Emitter<'_, '_> {
                 &[func_ptr, index, src.bits, src.owner],
             );
             self.require_nonzero(wrote, miss);
+            self.clobber_global_values();
         }
     }
 
-    fn emit_instance_of_bool(&mut self, lhs: Pair, rhs: Pair, miss: Block) -> Value {
+    fn emit_instance_of_bool(
+        &mut self,
+        lhs: Pair,
+        rhs: Pair,
+        lhs_facts: Option<ReceiverFacts>,
+        miss: Block,
+    ) -> Value {
         const SHAPE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
         const STORAGE_OFFSET: i32 =
@@ -5618,26 +11628,26 @@ impl Emitter<'_, '_> {
         self.dependencies.instanceof_caches.push(cache);
 
         let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, types::I8);
 
         let slot_addr = self.word(slot_ptr);
-        let cached_shape = self.builder.ins().load(
+        let cached_rhs_bits = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             slot_addr,
-            offset_of!(InstanceOfSlot, shape) as i32,
+            offset_of!(InstanceOfSlot, rhs_bits) as i32,
         );
-        let uncached = self.builder.ins().icmp_imm(IntCC::Equal, cached_shape, 0);
-        self.check(uncached, fallback);
+        // `cached_rhs_bits` is 0 until initialized; a live object value always
+        // has nonzero tag bits, so one comparison checks both initialization
+        // and constructor identity (including its immutable vtable).
+        let wrong_rhs = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, rhs.bits, cached_rhs_bits);
+        self.check(wrong_rhs, fallback);
 
-        let rhs_kind = self.kind(rhs.bits);
-        let rhs_not_obj = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            rhs_kind,
-            JsValue::JIT_FIRST_POINTER_TAG as i64,
-        );
-        self.check(rhs_not_obj, fallback);
         let rhs_obj = self
             .builder
             .ins()
@@ -5654,43 +11664,67 @@ impl Emitter<'_, '_> {
             GcRefCell::<ErasedObject>::UNBORROWED as i64,
         );
         self.check(rhs_borrowed, fallback);
-        let rhs_vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            rhs_obj,
-            JsObject::JIT_VTABLE_OFFSET as i32,
-        );
-        let cached_vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            slot_addr,
-            offset_of!(InstanceOfSlot, vtable) as i32,
-        );
-        let wrong_vtable = self
-            .builder
-            .ins()
-            .icmp(IntCC::NotEqual, rhs_vtable, cached_vtable);
-        self.check(wrong_vtable, fallback);
         let rhs_shape_tag =
             self.builder
                 .ins()
                 .load(types::I8, MemFlags::trusted(), rhs_obj, SHAPE_OFFSET);
-        let rhs_not_shared =
+        let cached_rhs_shape_tag = self.builder.ins().load(
+            types::I8,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, rhs_shape_tag) as i32,
+        );
+        let wrong_tag =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::NotEqual, rhs_shape_tag, Shape::JIT_SHARED_TAG);
-        self.check(rhs_not_shared, fallback);
+                .icmp(IntCC::NotEqual, rhs_shape_tag, cached_rhs_shape_tag);
+        self.check(wrong_tag, fallback);
         let rhs_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             rhs_obj,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let cached_rhs_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, rhs_shape) as i32,
+        );
         let wrong_shape = self
             .builder
             .ins()
-            .icmp(IntCC::NotEqual, rhs_shape, cached_shape);
+            .icmp(IntCC::NotEqual, rhs_shape, cached_rhs_shape);
         self.check(wrong_shape, fallback);
+        let rhs_version_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, rhs_version_ptr) as i32,
+        );
+        let check_rhs_version = self.builder.create_block();
+        let rhs_shape_ok = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(rhs_version_ptr, check_rhs_version, &[], rhs_shape_ok, &[]);
+        self.builder.switch_to_block(check_rhs_version);
+        let actual_rhs_version =
+            self.builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), rhs_version_ptr, 0);
+        let cached_rhs_version = self.builder.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, rhs_version) as i32,
+        );
+        let wrong_version =
+            self.builder
+                .ins()
+                .icmp(IntCC::NotEqual, actual_rhs_version, cached_rhs_version);
+        self.check(wrong_version, fallback);
+        self.builder.ins().jump(rhs_shape_ok, &[]);
+        self.builder.switch_to_block(rhs_shape_ok);
 
         let lhs_kind = self.kind(lhs.bits);
         let lhs_is_obj = self.builder.ins().icmp_imm(
@@ -5705,61 +11739,242 @@ impl Emitter<'_, '_> {
             .brif(lhs_is_obj, check_proto, &[], done, &[zero.into()]);
         self.builder.switch_to_block(check_proto);
 
-        let proto_index = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            slot_addr,
-            offset_of!(InstanceOfSlot, proto_index) as i32,
-        );
-        let proto_index = self.builder.ins().uextend(WORD, proto_index);
-        let rhs_len = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            rhs_obj,
-            STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
-        );
-        let out_of_bounds =
-            self.builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, proto_index, rhs_len);
-        self.check(out_of_bounds, fallback);
+        // The guarded shape (plus layout version for UniqueShape) fixes
+        // `prototype`'s slot offset and guarantees `rhs`'s storage contains it.
         let rhs_data = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             rhs_obj,
             STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
         );
-        let proto_offset = self
-            .builder
-            .ins()
-            .imul_imm(proto_index, size_of::<JsValue>() as i64);
+        let proto_offset = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, proto_offset) as i32,
+        );
         let proto_addr = self.builder.ins().iadd(rhs_data, proto_offset);
         let proto_bits = self
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), proto_addr, 0);
-        let proto_kind = self.kind(proto_bits);
-        let proto_not_obj = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            proto_kind,
-            JsValue::JIT_FIRST_POINTER_TAG as i64,
+        let expected_proto_bits = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, expected_proto_bits) as i32,
         );
-        self.check(proto_not_obj, fallback);
-        let expected_proto = self
-            .builder
-            .ins()
-            .band_imm(proto_bits, JsValue::JIT_POINTER_MASK as i64);
+        let proto_changed =
+            self.builder
+                .ins()
+                .icmp(IntCC::NotEqual, proto_bits, expected_proto_bits);
+        self.check(proto_changed, fallback);
 
         let lhs_obj = self
             .builder
             .ins()
             .band_imm(lhs.bits, JsValue::JIT_POINTER_MASK as i64);
         let loop_head = self.builder.create_block();
+        self.builder.set_cold_block(loop_head);
         self.builder.append_block_param(loop_head, WORD);
-        self.builder.ins().jump(loop_head, &[lhs_obj.into()]);
+
+        let have_lhs_shape = self.builder.create_block();
+        self.builder.append_block_param(have_lhs_shape, WORD);
+
+        // Every vtable that sets `facts.shape` (`property_reads != READS_NONE`)
+        // uses `ordinary_get_prototype_of`, so a known shared shape skips all
+        // receiver borrow/vtable/shape checks.
+        if let Some(shape) = lhs_facts.map(|facts| facts.shape) {
+            let known = self.builder.use_var(shape);
+            let verify_lhs = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(known, have_lhs_shape, &[known.into()], verify_lhs, &[]);
+            self.builder.switch_to_block(verify_lhs);
+        }
+
+        let lhs_borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_obj,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let lhs_borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            lhs_borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(lhs_borrowed, fallback);
+        let lhs_vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_obj,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let lhs_get_proto = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_vtable,
+            offset_of!(InternalObjectMethods, __get_prototype_of__) as i32,
+        );
+        let is_ordinary_proto_lhs = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            lhs_get_proto,
+            ordinary_get_prototype_of as *const () as usize as i64,
+        );
+        let check_lhs_shape = self.builder.create_block();
+        self.builder.ins().brif(
+            is_ordinary_proto_lhs,
+            check_lhs_shape,
+            &[],
+            loop_head,
+            &[lhs_obj.into()],
+        );
+
+        self.builder.switch_to_block(check_lhs_shape);
+        let lhs_shape_tag =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), lhs_obj, SHAPE_OFFSET);
+        let lhs_not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, lhs_shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(lhs_not_shared, fallback);
+        let lhs_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_obj,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        if let Some(facts) = lhs_facts {
+            let is_ordinary = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                lhs_vtable,
+                (&raw const ORDINARY_INTERNAL_METHODS) as usize as i64,
+            );
+            let cur_shape = self.builder.use_var(facts.shape);
+            let next_shape = self.builder.ins().select(is_ordinary, lhs_shape, cur_shape);
+            self.builder.def_var(facts.shape, next_shape);
+            if let Some(write_shape) = facts.write_shape {
+                let cur_write = self.builder.use_var(write_shape);
+                let next_write = self.builder.ins().select(is_ordinary, lhs_shape, cur_write);
+                self.builder.def_var(write_shape, next_write);
+            }
+        }
+        self.builder.ins().jump(have_lhs_shape, &[lhs_shape.into()]);
+
+        self.builder.switch_to_block(have_lhs_shape);
+        let lhs_shape = self.builder.block_params(have_lhs_shape)[0];
+        let cached_hit_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, lhs_hit_shape) as i32,
+        );
+        let one = self.builder.ins().iconst(types::I8, 1);
+        let hit_1hop = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, lhs_shape, cached_hit_shape);
+        let check_miss = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(hit_1hop, done, &[one.into()], check_miss, &[]);
+
+        self.builder.switch_to_block(check_miss);
+        let cached_miss_shape = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, lhs_miss_shape) as i32,
+        );
+        let hit_miss_shape = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, lhs_shape, cached_miss_shape);
+        let check_miss_chain = self.builder.create_block();
+        let slow_walk = self.builder.create_block();
+        self.builder.set_cold_block(slow_walk);
+        self.builder
+            .ins()
+            .brif(hit_miss_shape, check_miss_chain, &[], slow_walk, &[]);
+
+        self.builder.switch_to_block(check_miss_chain);
+        let miss_chain_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            slot_addr,
+            offset_of!(InstanceOfSlot, lhs_miss_chain_valid_ptr) as i32,
+        );
+        let miss_chain_valid =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), miss_chain_ptr, 0);
+        let zero_miss = self.builder.ins().iconst(types::I8, 0);
+        self.builder
+            .ins()
+            .brif(miss_chain_valid, done, &[zero_miss.into()], fallback, &[]);
+
+        self.builder.switch_to_block(slow_walk);
+        let expected_proto = self
+            .builder
+            .ins()
+            .band_imm(expected_proto_bits, JsValue::JIT_POINTER_MASK as i64);
+        let first_parent = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_shape,
+            SharedShape::JIT_PROTOTYPE_OFFSET as i32,
+        );
+        let matched_first = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, first_parent, expected_proto);
+        let check_populate = self.builder.create_block();
+        let walk_next = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(matched_first, check_populate, &[], walk_next, &[]);
+
+        self.builder.switch_to_block(check_populate);
+        // Populate `lhs_hit_shape` once via fallback when the first direct
+        // instance arrives after caching `rhs` on a non-instance.
+        let uncached_lhs = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, cached_hit_shape, 0);
+        self.builder
+            .ins()
+            .brif(uncached_lhs, fallback, &[], done, &[one.into()]);
+
+        self.builder.switch_to_block(walk_next);
+        let first_null = self.builder.ins().icmp_imm(IntCC::Equal, first_parent, 0);
+        let zero2 = self.builder.ins().iconst(types::I8, 0);
+        let check_populate_miss = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(first_null, done, &[zero2.into()], check_populate_miss, &[]);
+
+        self.builder.switch_to_block(check_populate_miss);
+        let uncached_miss = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, cached_miss_shape, 0);
+        self.builder.ins().brif(
+            uncached_miss,
+            fallback,
+            &[],
+            loop_head,
+            &[first_parent.into()],
+        );
 
         self.builder.switch_to_block(loop_head);
         let cursor = self.builder.block_params(loop_head)[0];
+        let expected_proto_loop = self
+            .builder
+            .ins()
+            .band_imm(expected_proto_bits, JsValue::JIT_POINTER_MASK as i64);
         let cursor_borrow = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -5814,18 +12029,22 @@ impl Emitter<'_, '_> {
         let matched = self
             .builder
             .ins()
-            .icmp(IntCC::Equal, parent, expected_proto);
-        let one = self.builder.ins().iconst(types::I8, 1);
+            .icmp(IntCC::Equal, parent, expected_proto_loop);
+        let one_loop = self.builder.ins().iconst(types::I8, 1);
         let not_matched = self.builder.create_block();
         self.builder
             .ins()
-            .brif(matched, done, &[one.into()], not_matched, &[]);
+            .brif(matched, done, &[one_loop.into()], not_matched, &[]);
         self.builder.switch_to_block(not_matched);
         let is_null = self.builder.ins().icmp_imm(IntCC::Equal, parent, 0);
-        let zero = self.builder.ins().iconst(types::I8, 0);
-        self.builder
-            .ins()
-            .brif(is_null, done, &[zero.into()], loop_head, &[parent.into()]);
+        let zero_loop = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().brif(
+            is_null,
+            done,
+            &[zero_loop.into()],
+            loop_head,
+            &[parent.into()],
+        );
 
         self.builder.switch_to_block(fallback);
         let cache_word = self.word(cache_ptr);
@@ -5939,7 +12158,7 @@ impl Emitter<'_, '_> {
             &[bits.into(), no_owner.into()],
         );
         self.builder.switch_to_block(fallback);
-        let value = self.load(function, index, receiver, None, None, miss);
+        let value = self.load(function, index, receiver, None, None, false, false, miss);
         self.builder
             .ins()
             .jump(joined, &[value.bits.into(), value.owner.into()]);
@@ -5947,11 +12166,681 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_array_push(
+        &mut self,
+        receiver: Pair,
+        receiver_ty: KnownType,
+        argument: Pair,
+        arg_ty: KnownType,
+        fast_ptrs: Option<(usize, usize, usize, usize)>,
+        meta_addr: usize,
+        miss: Block,
+    ) -> Pair {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+        const EXTENSIBLE_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+            + offset_of!(crate::object::Object<()>, extensible))
+            as i32;
+        const THIN_VEC_CAP_OFFSET: i32 = size_of::<usize>() as i32;
+
+        let Some((array_shape_addr, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) =
+            fast_ptrs
+        else {
+            let meta_ptr = self.word(meta_addr);
+            let bits = self.helper(
+                self.signatures.array_push,
+                array_push as *const () as usize,
+                &[receiver.owner, argument.bits, argument.owner, meta_ptr],
+            );
+            let failed =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+            self.check(failed, miss);
+            self.clobber_array_proto_clean();
+            return Pair {
+                bits,
+                owner: self.word(0),
+            };
+        };
+
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+
+        if receiver_ty != KnownType::Object {
+            let kind = self.kind(receiver.bits);
+            let not_object = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                kind,
+                JsValue::JIT_FIRST_POINTER_TAG as i64,
+            );
+            self.check(not_object, fallback);
+        }
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, fallback);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let not_array = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        self.check(not_array, fallback);
+        let shape_tag =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), obj_ptr, SHAPE_OFFSET);
+        let not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(not_shared, fallback);
+        let shape_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let wrong_shape =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, shape_ptr, array_shape_addr as i64);
+        self.check(wrong_shape, fallback);
+        let extensible =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), obj_ptr, EXTENSIBLE_OFFSET);
+        let not_extensible = self.builder.ins().icmp_imm(IntCC::Equal, extensible, 0);
+        self.check(not_extensible, fallback);
+
+        let cached_clean_var = self
+            .array_proto_clean
+            .filter(|&(key, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
+            .map(|(_, flag)| flag);
+        let proto_ok = cached_clean_var.map(|flag| {
+            let verify_proto = self.builder.create_block();
+            self.builder.set_cold_block(verify_proto);
+            let ok = self.builder.create_block();
+            let is_clean = self.builder.use_var(flag);
+            self.builder
+                .ins()
+                .brif(is_clean, ok, &[], verify_proto, &[]);
+            self.builder.switch_to_block(verify_proto);
+            (flag, ok)
+        });
+
+        let valid_addr = self.word(chain_valid_ptr);
+        let valid = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+        let chain_invalid = self.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
+        self.check(chain_invalid, fallback);
+
+        for proto_addr in [array_proto_ptr, object_proto_ptr] {
+            let proto = self.word(proto_addr);
+            let p_borrow = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                proto,
+                JsObject::JIT_BORROW_OFFSET as i32,
+            );
+            let p_borrowed = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                p_borrow,
+                GcRefCell::<ErasedObject>::UNBORROWED as i64,
+            );
+            self.check(p_borrowed, fallback);
+            let p_tag =
+                self.builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), proto, INDEXED_OFFSET);
+            let p_not_dense = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                p_tag,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+            );
+            self.check(p_not_dense, fallback);
+            let p_hdr = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                proto,
+                INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
+            );
+            let p_len = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                p_hdr,
+                IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+            );
+            let p_nonempty = self.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
+            self.check(p_nonempty, fallback);
+        }
+
+        if let Some((flag, ok)) = proto_ok {
+            let one = self.word(1);
+            self.builder.def_var(flag, one);
+            self.builder.ins().jump(ok, &[]);
+            self.builder.switch_to_block(ok);
+        }
+
+        let storage_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let len_bits = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), storage_data, 0);
+        let len_kind = self.kind(len_bits);
+        let len_not_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+        self.check(len_not_i32, fallback);
+        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+        let len_invalid = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            len32,
+            i64::from(i32::MAX),
+        );
+        self.check(len_invalid, fallback);
+        let len64 = self.builder.ins().uextend(WORD, len32);
+
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
+        );
+        let vec_len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let len_mismatch = self.builder.ins().icmp(IntCC::NotEqual, vec_len, len64);
+        self.check(len_mismatch, fallback);
+        let vec_cap = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), hdr, THIN_VEC_CAP_OFFSET);
+        let full = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, len64, vec_cap);
+        self.check(full, fallback);
+
+        let new_len32 = self.builder.ins().iadd_imm(len32, 1);
+        let new_len64 = self.builder.ins().iadd_imm(len64, 1);
+        let new_len_bits = self.integer_value(new_len32).bits;
+
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let check_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], check_i32, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let arg_known_prim = matches!(
+            arg_ty,
+            KnownType::Int32 | KnownType::Number | KnownType::Bool | KnownType::Nullish
+        ) || matches!(
+            arg_ty,
+            KnownType::Const(c) if (c & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+        );
+        if !arg_known_prim {
+            let store_el = self.builder.create_block();
+            if arg_ty != KnownType::Object {
+                let owns = is_owning(self.builder, argument.bits);
+                let retain_obj = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(owns, retain_obj, &[], store_el, &[]);
+
+                self.builder.switch_to_block(retain_obj);
+                let arg_kind = self.kind(argument.bits);
+                let arg_not_obj = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    arg_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                self.check(arg_not_obj, fallback);
+            }
+            let arg_ptr = self
+                .builder
+                .ins()
+                .band_imm(argument.bits, JsValue::JIT_POINTER_MASK as i64);
+            let rc = self.builder.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                arg_ptr,
+                JsObject::JIT_REF_COUNT_OFFSET as i32,
+            );
+            let new_rc = self.builder.ins().iadd_imm(rc, 1);
+            let rc_overflow = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+            self.check(rc_overflow, fallback);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_rc,
+                arg_ptr,
+                JsObject::JIT_REF_COUNT_OFFSET as i32,
+            );
+            self.builder.ins().jump(store_el, &[]);
+            self.builder.switch_to_block(store_el);
+        }
+
+        let offset = self.builder.ins().ishl_imm(len64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            argument.bits,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().jump(done, &[new_len_bits.into()]);
+
+        self.builder.switch_to_block(check_i32);
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], fallback, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        if arg_ty != KnownType::Int32 {
+            let arg_kind = self.kind(argument.bits);
+            let arg_not_i32 = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                arg_kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(arg_not_i32, fallback);
+        }
+        let val32 = self.builder.ins().ireduce(types::I32, argument.bits);
+        let offset = self.builder.ins().ishl_imm(len64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val32,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().jump(done, &[new_len_bits.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let meta_ptr = self.word(meta_addr);
+        let bits = self.helper(
+            self.signatures.array_push,
+            array_push as *const () as usize,
+            &[receiver.owner, argument.bits, argument.owner, meta_ptr],
+        );
+        let failed =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+        self.check(failed, miss);
+        self.clobber_array_proto_clean();
+        self.builder.ins().jump(done, &[bits.into()]);
+
+        self.builder.switch_to_block(done);
+        let bits = self.builder.block_params(done)[0];
+        Pair {
+            bits,
+            owner: self.word(0),
+        }
+    }
+
+    fn emit_array_pop(
+        &mut self,
+        receiver: Pair,
+        receiver_ty: KnownType,
+        array_shape_addr: usize,
+        miss: Block,
+    ) -> Pair {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+        const ROOTS_LEN_OFFSET: i32 =
+            (offset_of!(Activation, roots) + offset_of!(RootSlots, len)) as i32;
+        const ROOTS_SLOTS_OFFSET: i64 =
+            (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64;
+
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        self.builder.append_block_param(done, WORD);
+
+        if receiver_ty != KnownType::Object {
+            let kind = self.kind(receiver.bits);
+            let not_object = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                kind,
+                JsValue::JIT_FIRST_POINTER_TAG as i64,
+            );
+            self.check(not_object, fallback);
+        }
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
+        let borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_BORROW_OFFSET as i32,
+        );
+        let borrowed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            borrow,
+            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+        );
+        self.check(borrowed, fallback);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let not_array = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        self.check(not_array, fallback);
+        let shape_tag =
+            self.builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), obj_ptr, SHAPE_OFFSET);
+        let not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(not_shared, fallback);
+        let shape_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let wrong_shape =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, shape_ptr, array_shape_addr as i64);
+        self.check(wrong_shape, fallback);
+
+        let storage_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let len_bits = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), storage_data, 0);
+        let len_kind = self.kind(len_bits);
+        let len_not_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+        self.check(len_not_i32, fallback);
+        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+        let len_negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, len32, 0);
+        self.check(len_negative, fallback);
+        let len64 = self.builder.ins().uextend(WORD, len32);
+
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
+        );
+        let vec_len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let len_mismatch = self.builder.ins().icmp(IntCC::NotEqual, vec_len, len64);
+        self.check(len_mismatch, fallback);
+
+        let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, len64, 0);
+        let non_empty = self.builder.create_block();
+        let undef = self.word(JsValue::undefined().jit_bits() as usize);
+        let no_owner = self.word(0);
+        self.builder.ins().brif(
+            is_empty,
+            done,
+            &[undef.into(), no_owner.into()],
+            non_empty,
+            &[],
+        );
+
+        self.builder.switch_to_block(non_empty);
+        let new_len32 = self.builder.ins().iadd_imm(len32, -1);
+        let new_len64 = self.builder.ins().iadd_imm(len64, -1);
+        let new_len_bits = self.integer_value(new_len32).bits;
+
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let check_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], check_i32, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let offset = self.builder.ins().ishl_imm(new_len64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let elem_bits = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let owns = is_owning(self.builder, elem_bits);
+        let root_elem = self.builder.create_block();
+        let prim_elem = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(owns, root_elem, &[], prim_elem, &[]);
+
+        self.builder.switch_to_block(root_elem);
+        let roots_len =
+            self.builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), self.activation, ROOTS_LEN_OFFSET);
+        let roots_full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            roots_len,
+            runtime::MAX_ROOTS as i64,
+        );
+        self.check(roots_full, fallback);
+        let root_off = self.builder.ins().ishl_imm(roots_len, 3);
+        let roots_base = self
+            .builder
+            .ins()
+            .iadd_imm(self.activation, ROOTS_SLOTS_OFFSET);
+        let root_slot = self.builder.ins().iadd(roots_base, root_off);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), elem_bits, root_slot, 0);
+        let next_roots_len = self.builder.ins().iadd_imm(roots_len, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_roots_len,
+            self.activation,
+            ROOTS_LEN_OFFSET,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder
+            .ins()
+            .jump(done, &[elem_bits.into(), root_slot.into()]);
+
+        self.builder.switch_to_block(prim_elem);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder
+            .ins()
+            .jump(done, &[elem_bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(check_i32);
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], fallback, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let offset = self.builder.ins().ishl_imm(new_len64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let elem32 = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        let boxed = self.integer_value(elem32);
+        self.builder
+            .ins()
+            .jump(done, &[boxed.bits.into(), boxed.owner.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let array_shape = self.word(array_shape_addr);
+        let slot = self.stack(size_of::<NativeValue>());
+        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let ok = self.helper(
+            self.signatures.array_pop,
+            array_pop as *const () as usize,
+            &[self.activation, receiver.owner, array_shape, out],
+        );
+        self.require_nonzero(ok, miss);
+        let pair = Pair::load(self.builder, out, 0);
+        self.builder
+            .ins()
+            .jump(done, &[pair.bits.into(), pair.owner.into()]);
+
+        self.builder.switch_to_block(done);
+        Pair::block_params(self.builder, done)
+    }
+
     fn load_indexed(
         &mut self,
         object: Pair,
         known_object: bool,
         index: Value,
+        transient: bool,
         miss: Block,
     ) -> Pair {
         const INDEXED_OFFSET: i32 =
@@ -6062,10 +12951,10 @@ impl Emitter<'_, '_> {
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );
         let dense_el = self.builder.create_block();
-        let dense_f64 = self.builder.create_block();
+        let dense_float = self.builder.create_block();
         self.builder
             .ins()
-            .brif(is_el, dense_el, &[], dense_f64, &[]);
+            .brif(is_el, dense_el, &[], dense_float, &[]);
 
         self.builder.switch_to_block(dense_el);
         let offset = self.builder.ins().ishl_imm(idx64, 3);
@@ -6074,9 +12963,14 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
-        self.retain_slot(slot, joined, miss);
+        if transient {
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+        } else {
+            self.retain_slot(slot, joined, miss);
+        }
 
-        self.builder.switch_to_block(dense_f64);
+        self.builder.switch_to_block(dense_float);
         let offset = self.builder.ins().ishl_imm(idx64, 3);
         let addr = self.builder.ins().iadd(hdr, offset);
         let value = self.builder.ins().load(
@@ -6222,10 +13116,10 @@ impl Emitter<'_, '_> {
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );
         let dense_el = self.builder.create_block();
-        let dense_f64 = self.builder.create_block();
+        let dense_float = self.builder.create_block();
         self.builder
             .ins()
-            .brif(is_el, dense_el, &[], dense_f64, &[]);
+            .brif(is_el, dense_el, &[], dense_float, &[]);
 
         self.builder.switch_to_block(dense_el);
         let src_pair = src_slot.get_pair(self.builder);
@@ -6235,9 +13129,9 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
-        self.emit_write_slot(slot, src_pair, src_ty.is_non_owning(), done);
+        self.emit_write_slot(slot, src_pair, WriteSrcKind::from_reg_type(src_ty), done);
 
-        self.builder.switch_to_block(dense_f64);
+        self.builder.switch_to_block(dense_float);
         let val = self.read_f64(src_slot, src_ty, fallback);
         let offset = self.builder.ins().ishl_imm(idx64, 3);
         let addr = self.builder.ins().iadd(hdr, offset);
@@ -6257,50 +13151,121 @@ impl Emitter<'_, '_> {
             &[object.owner, index, src_fallback.bits, src_fallback.owner],
         );
         self.require_nonzero(wrote, miss);
+        self.clobber_inherited_values();
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(done);
+        self.clobber_array_proto_clean();
+    }
+
+    fn fetch_captured_slot(
+        &mut self,
+        function: &Gc<Function>,
+        callee: Pair,
+        binding: usize,
+        miss: Block,
+    ) -> Value {
+        let has_scope = function.code().has_function_scope();
+        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
+        let binding = self.word(binding);
+        let slot = if has_scope {
+            self.helper(
+                self.signatures.captured,
+                frame_captured_slot as *const () as usize,
+                &[self.activation, function, binding],
+            )
+        } else {
+            self.helper(
+                self.signatures.captured,
+                captured_slot as *const () as usize,
+                &[function, callee.owner, binding],
+            )
+        };
+        self.require_nonzero(slot, miss);
+        slot
+    }
+
+    fn resolve_captured_slot(&mut self, frame: &Frame<'_>, binding: usize, miss: Block) -> Value {
+        if let Some(&var) = frame.captured_slots.get(&binding) {
+            let cached = self.builder.use_var(var);
+            let done = self.builder.create_block();
+            self.builder.append_block_param(done, WORD);
+            let slow = self.builder.create_block();
+            self.builder.set_cold_block(slow);
+            self.builder
+                .ins()
+                .brif(cached, done, &[cached.into()], slow, &[]);
+            self.builder.switch_to_block(slow);
+            let fetched = self.fetch_captured_slot(frame.function, frame.inputs[1], binding, miss);
+            self.builder.def_var(var, fetched);
+            self.nonzero.push(fetched);
+            self.builder.ins().jump(done, &[fetched.into()]);
+            self.builder.switch_to_block(done);
+            self.builder.block_params(done)[0]
+        } else {
+            self.fetch_captured_slot(frame.function, frame.inputs[1], binding, miss)
+        }
     }
 
     fn load_captured(
         &mut self,
-        function: &Gc<Function>,
-        callee: Pair,
+        frame: &Frame<'_>,
         binding: usize,
+        transient: bool,
         miss: Block,
     ) -> Pair {
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
-        let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
-        let binding = self.word(binding);
-        let slot = self.helper(
-            self.signatures.captured,
-            captured_slot as *const () as usize,
-            &[function, callee.owner, binding],
-        );
-        self.require_nonzero(slot, miss);
+        let slot = self.resolve_captured_slot(frame, binding, miss);
         self.event(11);
-        self.retain_slot(slot, joined, miss);
-        self.builder.switch_to_block(joined);
-        Pair::block_params(self.builder, joined)
+        if transient {
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            Pair { bits, owner: slot }
+        } else {
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, WORD);
+            self.builder.append_block_param(joined, WORD);
+            self.retain_slot(slot, joined, miss);
+            self.builder.switch_to_block(joined);
+            Pair::block_params(self.builder, joined)
+        }
     }
 
     fn store_captured(
         &mut self,
-        function: &Gc<Function>,
-        callee: Pair,
+        frame: &Frame<'_>,
         binding: usize,
         src: Pair,
+        src_kind: WriteSrcKind,
         miss: Block,
     ) {
-        let function = self.word(std::ptr::from_ref(&**function) as usize);
+        if frame.captured_slots.contains_key(&binding) {
+            let slot = self.resolve_captured_slot(frame, binding, miss);
+            let done = self.builder.create_block();
+            self.emit_write_slot(slot, src, src_kind, done);
+            self.builder.switch_to_block(done);
+            return;
+        }
+        let has_scope = frame.function.code().has_function_scope();
+        let function = self.word(std::ptr::from_ref::<Function>(&**frame.function) as usize);
         let binding = self.word(binding);
-        let wrote = self.helper(
-            self.signatures.runtime_call,
-            write_captured as *const () as usize,
-            &[function, callee.owner, binding, src.bits, src.owner],
-        );
+        let wrote = if has_scope {
+            self.helper(
+                self.signatures.runtime_call,
+                frame_write_captured as *const () as usize,
+                &[self.activation, function, binding, src.bits, src.owner],
+            )
+        } else {
+            self.helper(
+                self.signatures.runtime_call,
+                write_captured as *const () as usize,
+                &[
+                    function,
+                    frame.inputs[1].owner,
+                    binding,
+                    src.bits,
+                    src.owner,
+                ],
+            )
+        };
         self.require_nonzero(wrote, miss);
     }
 
@@ -6361,17 +13326,68 @@ impl Emitter<'_, '_> {
             .jump(joined, &[bits.into(), owner.into()]);
     }
 
+    fn retain_cached_pair(&mut self, cached: Pair, miss: Block) -> Pair {
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+        let owns = is_owning(self.builder, cached.bits);
+        let root = self.builder.create_block();
+        let none = self.word(0);
+        self.builder
+            .ins()
+            .brif(owns, root, &[], joined, &[cached.bits.into(), none.into()]);
+        self.builder.switch_to_block(root);
+        let kind = self.kind(cached.bits);
+        let is_object =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let borrowed = self.builder.create_block();
+        let clone = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_object, borrowed, &[], clone, &[]);
+        self.builder.switch_to_block(borrowed);
+        let owner = self.borrow_object(cached.bits, miss);
+        self.event(5);
+        self.builder
+            .ins()
+            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.builder.switch_to_block(clone);
+        let owner = self.helper(
+            self.signatures.clone,
+            runtime::clone_root as *const () as usize,
+            &[self.activation, cached.owner],
+        );
+        self.require_nonzero(owner, miss);
+        self.builder
+            .ins()
+            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    fn object_roots_ptr(&mut self) -> Value {
+        self.objects
+    }
+
     fn root_count<const OBJECTS: bool>(&mut self) -> Value {
-        self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            if OBJECTS {
-                offset_of!(Activation, objects) + offset_of!(ObjectRoots, len)
-            } else {
-                offset_of!(Activation, roots) + offset_of!(RootSlots, len)
-            } as i32,
-        )
+        if OBJECTS {
+            let objects = self.object_roots_ptr();
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                objects,
+                offset_of!(ObjectRoots, len) as i32,
+            )
+        } else {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                (offset_of!(Activation, roots) + offset_of!(RootSlots, len)) as i32,
+            )
+        }
     }
 
     fn root_slot<const OBJECTS: bool>(&mut self, index: Value) -> Value {
@@ -6379,23 +13395,27 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .imul_imm(index, size_of::<JsValue>() as i64);
-        let slots = self.builder.ins().iadd_imm(
-            self.activation,
-            if OBJECTS {
-                offset_of!(Activation, objects) + offset_of!(ObjectRoots, slots)
-            } else {
-                offset_of!(Activation, roots) + offset_of!(RootSlots, slots)
-            } as i64,
-        );
+        let slots = if OBJECTS {
+            let objects = self.object_roots_ptr();
+            self.builder
+                .ins()
+                .iadd_imm(objects, offset_of!(ObjectRoots, slots) as i64)
+        } else {
+            self.builder.ins().iadd_imm(
+                self.activation,
+                (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64,
+            )
+        };
         self.builder.ins().iadd(slots, offset)
     }
 
     fn set_object_count(&mut self, count: Value) {
+        let objects = self.object_roots_ptr();
         self.builder.ins().store(
             MemFlags::trusted(),
             count,
-            self.activation,
-            (offset_of!(Activation, objects) + offset_of!(ObjectRoots, len)) as i32,
+            objects,
+            offset_of!(ObjectRoots, len) as i32,
         );
     }
 
@@ -6407,29 +13427,43 @@ impl Emitter<'_, '_> {
         object_base: Value,
         owned_base: Value,
     ) {
-        let threshold = (runtime::MAX_ROOTS / 2) as i64;
+        const HIGH_WATER: i64 = (runtime::MAX_ROOTS / 2) as i64;
+        const _: () = assert!((runtime::MAX_ROOTS / 2).is_power_of_two());
+
         let obj_count = self.root_count::<true>();
         let owned_count = self.root_count::<false>();
-        let obj_full =
+        let combined = self.builder.ins().bor(obj_count, owned_count);
+        let any_high =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, threshold);
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, combined, HIGH_WATER);
+        let done = self.builder.create_block();
+        let check_compact = self.builder.create_block();
+        self.builder.set_cold_block(check_compact);
+        self.builder
+            .ins()
+            .brif(any_high, check_compact, &[], done, &[]);
+
+        self.builder.switch_to_block(check_compact);
+        let obj_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, HIGH_WATER);
         let obj_grew = self
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, obj_count, object_base);
-        let obj_need = self.builder.ins().band(obj_full, obj_grew);
-        let owned_full =
+        let obj_need = self.builder.ins().band(obj_high, obj_grew);
+        let owned_high =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, threshold);
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, HIGH_WATER);
         let owned_grew =
             self.builder
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
-        let owned_need = self.builder.ins().band(owned_full, owned_grew);
+        let owned_need = self.builder.ins().band(owned_high, owned_grew);
         let needs_compact = self.builder.ins().bor(obj_need, owned_need);
-        let done = self.builder.create_block();
         let compact = self.builder.create_block();
         self.builder.set_cold_block(compact);
         self.builder
@@ -6441,16 +13475,52 @@ impl Emitter<'_, '_> {
         // update their owner variables in place.
         self.builder.switch_to_block(compact);
         let live = frame.function.plan.live_registers(target);
+        let target_idx = frame
+            .function
+            .plan
+            .operations
+            .binary_search_by_key(&target, |op| op.pc)
+            .expect("loop compaction target");
+        let target_classes = frame.classes.state(target_idx);
         let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
+        let mut seen_virtuals: FxHashSet<u32> = FxHashSet::default();
         for (index, slot) in frame.registers.iter().enumerate() {
-            if live & (1_u64 << index) != 0
-                && let RegSlot::Boxed(slot) = *slot
-            {
+            if live & (1_u64 << index) != 0 {
+                if let Some(vobj) = frame.virtual_of(target_classes[index]) {
+                    if seen_virtuals.insert(vobj.id) {
+                        slots.extend(vobj.fields.iter().copied());
+                        if let Some(ref def) = vobj.deferred {
+                            slots.extend(def.fields.iter().copied());
+                        }
+                    }
+                } else if let RegSlot::Boxed(slot) = *slot {
+                    slots.push(slot);
+                }
+            }
+        }
+        for (slot_idx, &slot) in frame.operands[..depth].iter().enumerate() {
+            if let Some(vobj) = frame.virtual_of(target_classes[MAX_REGISTERS + slot_idx]) {
+                if seen_virtuals.insert(vobj.id) {
+                    slots.extend(vobj.fields.iter().copied());
+                    if let Some(ref def) = vobj.deferred {
+                        slots.extend(def.fields.iter().copied());
+                    }
+                }
+            } else {
                 slots.push(slot);
             }
         }
-        slots.extend_from_slice(&frame.operands[..depth]);
-        slots.push(frame.accumulator);
+        if let Some(vobj) = frame.virtual_of(target_classes[ACCUMULATOR_LOCATION]) {
+            if seen_virtuals.insert(vobj.id) {
+                slots.extend(vobj.fields.iter().copied());
+                if let Some(ref def) = vobj.deferred {
+                    slots.extend(def.fields.iter().copied());
+                }
+            }
+        } else {
+            slots.push(frame.accumulator);
+        }
+        debug_assert!(slots.len() <= MAX_LIVE_OWNERS);
         let buf = self.builder.ins().stack_addr(WORD, frame.spill, 0);
         for (index, slot) in slots.iter().enumerate() {
             let owner = self.builder.use_var(slot.1);
@@ -6638,8 +13708,13 @@ impl Emitter<'_, '_> {
         if ty.is_nullish() {
             return self.builder.ins().iconst(types::I8, 0);
         }
-        if ty.is_object() && !cfg!(feature = "annex-b") {
-            return self.builder.ins().iconst(types::I8, 1);
+        if ty.is_object() {
+            if !cfg!(feature = "annex-b") {
+                return self.builder.ins().iconst(types::I8, 1);
+            }
+            let pair = slot.get_pair(self.builder);
+            let is_dda = self.object_is_html_dda(pair.bits);
+            return self.builder.ins().icmp_imm(IntCC::Equal, is_dda, 0);
         }
         match slot {
             RegSlot::Bool(var) => self.builder.use_var(var),
@@ -6867,6 +13942,70 @@ impl Emitter<'_, '_> {
         }
     }
 
+    /// Loads `object.vtable().is_html_dda` (`0` or `1` as `I8`) from a known-object NaN-boxed word.
+    fn object_is_html_dda(&mut self, bits: Value) -> Value {
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        self.builder.ins().load(
+            types::I8,
+            MemFlags::trusted(),
+            vtable,
+            offset_of!(InternalObjectMethods, is_html_dda) as i32,
+        )
+    }
+
+    /// Evaluates `value == null` (identical to `value == undefined`) inline, including Annex B
+    /// `[[IsHTMLDDA]]` objects without invoking the C equality helper.
+    fn loose_eq_nullish(&mut self, slot: RegSlot, ty: KnownType) -> Value {
+        if ty.is_nullish() {
+            return self.builder.ins().iconst(types::I8, 1);
+        }
+        if ty.is_number()
+            || ty.is_bool()
+            || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
+        {
+            return self.builder.ins().iconst(types::I8, 0);
+        }
+        let pair = slot.get_pair(self.builder);
+        if ty.is_object() {
+            if !cfg!(feature = "annex-b") {
+                return self.builder.ins().iconst(types::I8, 0);
+            }
+            return self.object_is_html_dda(pair.bits);
+        }
+        let kind = self.kind(pair.bits);
+        let is_nullish =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::null().jit_bits() as i64);
+        if !cfg!(feature = "annex-b") {
+            return is_nullish;
+        }
+        let is_obj =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let obj_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I8);
+        self.builder
+            .ins()
+            .brif(is_obj, obj_block, &[], done, &[is_nullish.into()]);
+        self.builder.switch_to_block(obj_block);
+        let is_dda = self.object_is_html_dda(pair.bits);
+        self.builder.ins().jump(done, &[is_dda.into()]);
+        self.builder.switch_to_block(done);
+        self.builder.block_params(done)[0]
+    }
+
     fn truth(&mut self, value: Pair) -> Value {
         let kind = self.kind(value.bits);
         let null = JsValue::null().jit_bits();
@@ -6898,6 +14037,22 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(fast, joined, &[truth.into()], fallback, &[]);
         self.builder.switch_to_block(fallback);
+        if cfg!(feature = "annex-b") {
+            let is_object = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, object as i64);
+            let obj_block = self.builder.create_block();
+            let non_obj = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_object, obj_block, &[], non_obj, &[]);
+            self.builder.switch_to_block(obj_block);
+            let is_dda = self.object_is_html_dda(value.bits);
+            let obj_truth = self.builder.ins().icmp_imm(IntCC::Equal, is_dda, 0);
+            self.builder.ins().jump(joined, &[obj_truth.into()]);
+            self.builder.switch_to_block(non_obj);
+        }
         let is_float = self.builder.ins().icmp_imm(
             IntCC::UnsignedLessThan,
             kind,
@@ -6957,6 +14112,11 @@ impl Emitter<'_, '_> {
             let right = self.read_bool_truth(right_slot, right_ty);
             return self.builder.ins().icmp(IntCC::Equal, left, right);
         }
+        if left_ty == KnownType::TypeName && right_ty == KnownType::TypeName {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        }
         if !matches!(mode, Equality::Value)
             && left_ty.is_number()
             && right_ty.is_number()
@@ -6973,39 +14133,82 @@ impl Emitter<'_, '_> {
             let right = right_slot.get_pair(self.builder);
             return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
         }
-        if matches!(mode, Equality::Loose) && !cfg!(feature = "annex-b") {
-            let non_nullish = |ty: KnownType| {
-                ty.is_number()
-                    || ty.is_bool()
-                    || ty.is_object()
-                    || matches!(ty.kind(), KnownType::String)
-            };
+        if matches!(mode, Equality::Loose) {
             if left_ty.is_nullish() {
-                if right_ty.is_nullish() {
-                    return self.builder.ins().iconst(types::I8, 1);
-                }
-                if non_nullish(right_ty) {
-                    return self.builder.ins().iconst(types::I8, 0);
-                }
-                let right = right_slot.get_pair(self.builder);
-                let kind = self.kind(right.bits);
-                return self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    kind,
-                    JsValue::null().jit_bits() as i64,
-                );
+                return self.loose_eq_nullish(right_slot, right_ty);
             }
             if right_ty.is_nullish() {
-                if non_nullish(left_ty) {
-                    return self.builder.ins().iconst(types::I8, 0);
-                }
+                return self.loose_eq_nullish(left_slot, left_ty);
+            }
+            if left_ty.is_object() && right_ty.is_object() {
                 let left = left_slot.get_pair(self.builder);
-                let kind = self.kind(left.bits);
-                return self.builder.ins().icmp_imm(
+                let right = right_slot.get_pair(self.builder);
+                return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            }
+            if left_ty.is_int32() || right_ty.is_int32() {
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                let other = if left_ty.is_int32() { right } else { left };
+                let other_kind = self.kind(other.bits);
+                let is_i32 = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    kind,
+                    other_kind,
+                    JsValue::JIT_INT32_TAG as i64,
+                );
+                let is_nullish = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    other_kind,
                     JsValue::null().jit_bits() as i64,
                 );
+                let fast = self.builder.ins().bor(is_i32, is_nullish);
+                let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+                return self.guarded_equality(left, right, mode, miss, fast, result);
+            }
+            if left_ty.is_object() || right_ty.is_object() {
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                let (obj, other) = if left_ty.is_object() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let other_kind = self.kind(other.bits);
+                let is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    other_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let is_nullish = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    other_kind,
+                    JsValue::null().jit_bits() as i64,
+                );
+                let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+                if !cfg!(feature = "annex-b") {
+                    let fast = self.builder.ins().bor(is_obj, is_nullish);
+                    return self.guarded_equality(left, right, mode, miss, fast, same_word);
+                }
+                let not_obj = self.builder.create_block();
+                let null_block = self.builder.create_block();
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let joined = self.builder.create_block();
+                self.builder.append_block_param(joined, types::I8);
+                self.builder
+                    .ins()
+                    .brif(is_obj, joined, &[same_word.into()], not_obj, &[]);
+                self.builder.switch_to_block(not_obj);
+                self.builder
+                    .ins()
+                    .brif(is_nullish, null_block, &[], slow, &[]);
+                self.builder.switch_to_block(null_block);
+                let is_dda = self.object_is_html_dda(obj.bits);
+                self.builder.ins().jump(joined, &[is_dda.into()]);
+                self.builder.switch_to_block(slow);
+                let helper_res = self.equality_helper(left, right, mode, miss);
+                self.builder.ins().jump(joined, &[helper_res.into()]);
+                self.builder.switch_to_block(joined);
+                return self.builder.block_params(joined)[0];
             }
         }
         let left = left_slot.get_pair(self.builder);
@@ -7020,6 +14223,7 @@ impl Emitter<'_, '_> {
         let left_kind = self.kind(left.bits);
         let right_kind = self.kind(right.bits);
         let null_tag = JsValue::null().jit_bits() as i64;
+        let obj_tag = JsValue::JIT_FIRST_POINTER_TAG as i64;
         let left_nullish = self
             .builder
             .ins()
@@ -7036,10 +14240,6 @@ impl Emitter<'_, '_> {
             JsValue::JIT_FIRST_POINTER_TAG,
         );
         let mut fast = self.builder.ins().band(same_kind, word_kind);
-        if !cfg!(feature = "annex-b") {
-            let nullish = self.builder.ins().bor(left_nullish, right_nullish);
-            fast = self.builder.ins().bor(fast, nullish);
-        }
         let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
         let non_float = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThanOrEqual,
@@ -7049,19 +14249,87 @@ impl Emitter<'_, '_> {
         let identical_non_float = self.builder.ins().band(same_word, non_float);
         fast = self.builder.ins().bor(fast, identical_non_float);
         let result = self.builder.ins().bor(same_word, both_nullish);
-        self.guarded_equality(left, right, mode, miss, fast, result)
+        if !cfg!(feature = "annex-b") {
+            let nullish = self.builder.ins().bor(left_nullish, right_nullish);
+            fast = self.builder.ins().bor(fast, nullish);
+            return self.guarded_equality(left, right, mode, miss, fast, result);
+        }
+        let left_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, left_kind, obj_tag);
+        let right_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, right_kind, obj_tag);
+        let left_non_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, left_kind, obj_tag);
+        let right_non_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, right_kind, obj_tag);
+        let left_null_non_obj = self.builder.ins().band(left_nullish, right_non_obj);
+        let right_null_non_obj = self.builder.ins().band(right_nullish, left_non_obj);
+        let null_non_obj = self
+            .builder
+            .ins()
+            .bor(left_null_non_obj, right_null_non_obj);
+        fast = self.builder.ins().bor(fast, null_non_obj);
+
+        let fallback = self.builder.create_block();
+        let dda_block = self.builder.create_block();
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[result.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let left_null_obj = self.builder.ins().band(left_nullish, right_obj);
+        let right_null_obj = self.builder.ins().band(right_nullish, left_obj);
+        let null_vs_obj = self.builder.ins().bor(left_null_obj, right_null_obj);
+        self.builder
+            .ins()
+            .brif(null_vs_obj, dda_block, &[], slow, &[]);
+        self.builder.switch_to_block(dda_block);
+        let obj_bits = self
+            .builder
+            .ins()
+            .select(left_null_obj, right.bits, left.bits);
+        let is_dda = self.object_is_html_dda(obj_bits);
+        self.builder.ins().jump(joined, &[is_dda.into()]);
+        self.builder.switch_to_block(slow);
+        let helper_res = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[helper_res.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
     }
 
     fn word_equality(&mut self, left: Pair, right: Pair, mode: Equality, miss: Block) -> Value {
         let left_kind = self.kind(left.bits);
         let right_kind = self.kind(right.bits);
         // Either boolean, nullish or object operand determines equality by
-        // its exact word. Numbers can use that test when both are int32.
+        // its exact word. Any non-number (boolean..=bigint) paired with a
+        // different kind is also unequal without calling the helper.
+        // Numbers can use exact word equality when both are int32.
         let boolean = JsValue::from(false).jit_bits();
         let object = JsValue::JIT_FIRST_POINTER_TAG;
+        let non_num_max = JsValue::JIT_STRING_TAG
+            + (JsValue::JIT_STRING_TAG - JsValue::JIT_FIRST_POINTER_TAG) * 2;
         let left_word = self.kind_range(left_kind, boolean, object);
         let right_word = self.kind_range(right_kind, boolean, object);
         let word = self.builder.ins().bor(left_word, right_word);
+        let left_non_num = self.kind_range(left_kind, boolean, non_num_max);
+        let right_non_num = self.kind_range(right_kind, boolean, non_num_max);
+        let any_non_num = self.builder.ins().bor(left_non_num, right_non_num);
+        let diff_kind = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, left_kind, right_kind);
+        let diff_non_num = self.builder.ins().band(any_non_num, diff_kind);
         let left_int =
             self.builder
                 .ins()
@@ -7071,7 +14339,8 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::Equal, right_kind, JsValue::JIT_INT32_TAG as i64);
         let both_int = self.builder.ins().band(left_int, right_int);
-        let fast = self.builder.ins().bor(word, both_int);
+        let fast = self.builder.ins().bor(word, diff_non_num);
+        let fast = self.builder.ins().bor(fast, both_int);
         let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
         let non_float = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThanOrEqual,
@@ -7093,6 +14362,7 @@ impl Emitter<'_, '_> {
         result: Value,
     ) -> Value {
         let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I8);
         self.builder
@@ -7242,7 +14512,7 @@ impl Emitter<'_, '_> {
                 } else if ty.is_number()
                     || ty.is_bool()
                     || ty.is_object()
-                    || matches!(ty.kind(), KnownType::String)
+                    || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
                 {
                     return Some(
                         self.builder
@@ -7388,6 +14658,7 @@ impl Emitter<'_, '_> {
             &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
         );
         self.require_nonzero(owner, miss);
+        self.invalidate_slot_cache_gc();
         let value = self.root_value(owner);
         self.builder
             .ins()

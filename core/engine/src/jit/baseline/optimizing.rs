@@ -1,7 +1,7 @@
 //! Whole-function entry and interpreter reconstruction for the optimizing tier.
 
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, OnceCell, UnsafeCell},
     collections::hash_map::Entry as HashEntry,
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
@@ -20,9 +20,10 @@ use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::function::{
-        BuiltInFunctionObject, OrdinaryFunction, prepare_function_call,
+        BuiltInFunctionObject, OrdinaryFunction, ThisMode, prepare_function_call,
         try_construct_ordinary_receiver,
     },
+    environments::{EnvironmentStack, FunctionSlots, ThisBindingStatus},
     jit::{JitBackend, OptimizingStats, compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::{internal_methods::InternalMethodCallContext, shape::slot::SlotAttributes},
@@ -34,18 +35,20 @@ use crate::{
         opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
     },
 };
+use boa_ast::scope::BindingLocatorScope;
 
 mod graph;
 pub(super) mod loops;
 
-const MAX_ARGUMENTS: usize = 8;
+const MAX_ARGUMENTS: usize = 12;
 const MAX_FRAMES: usize = 24;
 const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
 const MAX_WORK: usize = 320_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
-const CUMULATIVE_LOOP_ITERATIONS: u64 = 1_024;
+const CUMULATIVE_LOOP_ITERATIONS: u64 = 512;
+const WARM_LOOP_ITERATIONS: u64 = 256;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
 const MAX_FEEDBACK_REFRESHES: u8 = 6;
@@ -79,11 +82,14 @@ impl Value {
 
     /// A non-null owner points to an initialized value held live by its
     /// owner or the activation. A null owner denotes a non-owning primitive.
+    #[inline]
     unsafe fn clone_value(self) -> JsValue {
-        match unsafe { self.owner.as_ref() } {
-            Some(owner) => owner.clone(),
-            None => unsafe { JsValue::from_jit_primitive(self.bits) },
+        if self.owner.is_null()
+            || (self.bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+        {
+            return unsafe { JsValue::from_jit_primitive(self.bits) };
         }
+        unsafe { (&*self.owner).clone() }
     }
 }
 
@@ -92,25 +98,25 @@ struct LoopDeopt {
     operands: Vec<JsValue>,
 }
 
-/// The native activation holds owned references and borrowed GC objects.
-/// Both backing arrays stay at fixed addresses throughout the call chain.
+/// The native activation holds owned references and a pointer to borrowed GC
+/// objects. Both backing arrays stay at fixed addresses throughout the call
+/// chain. Keeping `ObjectRoots` out-of-line in the caller's stack frame lets
+/// `OptimizingTier::run` register it once with `boa_gc::with_roots` without
+/// aliasing `&mut Activation` in helper or loop-deopt paths.
 struct Activation {
-    roots: RootSlots,
-    objects: ObjectRoots,
-    exit_frames: Vec<Snapshot>,
-    construct_exit_indices: Vec<usize>,
-    #[allow(
-        clippy::vec_box,
-        reason = "boxed JsValue pointers must remain stable across Vec growth during deopt materialization"
-    )]
-    exit_virtuals: Vec<Box<JsValue>>,
-    call_exit: Option<CallExit>,
-    loop_deopt: Option<LoopDeopt>,
+    objects: *const ObjectRoots,
     context: *mut Context,
     tier: *mut Tier,
     boundary: *mut Boundary,
     active_frame: *const ActiveFrame,
+    active_environments: *const EnvironmentStack,
     max_depth: usize,
+    recursion_budget: usize,
+    remaining_stack: usize,
+    stack_base_depth: usize,
+    frame_stack_cost: usize,
+    tier_max_frame_stack: *const Cell<usize>,
+    has_dynamic_target: bool,
     stack_floor: usize,
     profile: *const Profile,
     loop_entries: Cell<u64>,
@@ -119,6 +125,19 @@ struct Activation {
     preempted: bool,
     #[cfg(test)]
     collect: bool,
+    exit_frames: Vec<Snapshot>,
+    construct_exit_indices: Vec<usize>,
+    exit_environments: Vec<(usize, EnvironmentStack)>,
+    #[allow(
+        clippy::vec_box,
+        reason = "boxed JsValue pointers must remain stable across Vec growth during deopt materialization"
+    )]
+    exit_virtuals: Vec<Box<JsValue>>,
+    call_exit: Option<CallExit>,
+    loop_deopt: Option<LoopDeopt>,
+    mutated_global_object: usize,
+    mutated_global_index: usize,
+    roots: RootSlots,
 }
 
 /// Stack-allocated link describing an active native caller frame above a
@@ -131,27 +150,72 @@ struct ActiveFrame {
     pc: usize,
     depth: usize,
     loop_iterations: MaybeUninit<u64>,
+    environments: *const EnvironmentStack,
+    is_construct: u8,
+    child_is_construct: u8,
 }
 
 /// Snapshots of object-valued slots. Generated code copies the object word
-/// into this area and publishes the initialized prefix. Only collection
-/// safepoints need to register the area with the collector.
+/// into this area and publishes the initialized prefix. The area is registered
+/// once per top-level activation in `OptimizingTier::run`.
 struct ObjectRoots {
-    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
     len: Cell<usize>,
+    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
 }
 
 impl ObjectRoots {
-    #[inline(always)]
-    #[allow(
-        clippy::inline_always,
-        reason = "builds the uninitialized slot array in the activation, not in a copy"
-    )]
-    const fn new() -> Self {
-        Self {
-            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
-            len: Cell::new(0),
+    fn is_full(&self) -> bool {
+        self.len.get() >= MAX_ROOTS
+    }
+
+    fn push_object(&self, object: JsObject) -> *const JsValue {
+        let index = self.len.get();
+        let Some(slot) = self.slots.get(index) else {
+            return ptr::null();
+        };
+        let address = slot.get().cast::<JsValue>();
+        // SAFETY: `object` is an owned `JsObject`. Convert its raw handle into
+        // a tagged `JsValue` (preserving provenance) without dropping it, store
+        // the bits into `ObjectRoots`, publish `len` so `ObjectRoots::trace`
+        // keeps it alive, then drop the single `JsObject` root handle inline
+        // (avoiding `#[cold] NanBoxedValue::drop_pointer`).
+        let raw = object.into_raw();
+        let value = ManuallyDrop::new(JsValue::from(unsafe { JsObject::from_raw(raw) }));
+        unsafe { address.write(ptr::read(ptr::from_ref(&*value))) };
+        self.len.set(index + 1);
+        drop(unsafe { JsObject::from_raw(raw) });
+        address
+    }
+}
+
+impl Activation {
+    fn objects_is_full(&self) -> bool {
+        // SAFETY: `objects` remains valid for the duration of the activation.
+        unsafe { (*self.objects).is_full() }
+    }
+
+    fn push_object(&self, object: JsObject) -> *const JsValue {
+        // SAFETY: `objects` remains valid for the duration of the activation.
+        unsafe { (*self.objects).push_object(object) }
+    }
+
+    fn push_root(&self, value: JsValue) -> *const JsValue {
+        if value.is_object() {
+            // SAFETY: `objects` remains valid for the duration of the activation.
+            let objects = unsafe { &*self.objects };
+            let index = objects.len.get();
+            if let Some(slot) = objects.slots.get(index) {
+                let address = slot.get().cast::<JsValue>();
+                // SAFETY: `index` is uninitialized. Copy the tagged object word
+                // with provenance into `ObjectRoots` and publish `len` before
+                // dropping `value`.
+                unsafe { address.write(ptr::read(ptr::from_ref(&value))) };
+                objects.len.set(index + 1);
+                drop(value);
+                return address;
+            }
         }
+        self.roots.push(value)
     }
 }
 
@@ -173,6 +237,47 @@ unsafe impl Trace for ObjectRoots {
     fn run_finalizer(&self) {}
 }
 
+struct FastCallCacheEntry {
+    key: Key,
+    artifact: Gc<Artifact>,
+    for_fn_call: bool,
+    strict: bool,
+}
+
+pub(crate) struct FastCallCache {
+    entry: UnsafeCell<Option<FastCallCacheEntry>>,
+}
+
+impl Default for FastCallCache {
+    fn default() -> Self {
+        Self {
+            entry: UnsafeCell::new(None),
+        }
+    }
+}
+
+impl Finalize for FastCallCache {}
+
+// SAFETY: `FastCallCache` is single-threaded and only accessed while no JS is
+// running inside `try_fast_call`; its cached `Gc<Artifact>` is traced here.
+unsafe impl Trace for FastCallCache {
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let Some(entry) = unsafe { &*self.entry.get() } {
+            unsafe { entry.artifact.trace(tracer) };
+        }
+    }
+
+    unsafe fn trace_non_roots(&self) {
+        if let Some(entry) = unsafe { &*self.entry.get() } {
+            unsafe { entry.artifact.trace_non_roots() };
+        }
+    }
+
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+    }
+}
+
 #[repr(C)]
 struct SavedFrame {
     function: *const Function,
@@ -182,26 +287,15 @@ struct SavedFrame {
     operands: usize,
     loop_iterations: MaybeUninit<u64>,
     live_registers: u64,
+    fast_cache: *const FastCallCache,
 }
 
 struct RootSlots {
-    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
     len: Cell<usize>,
+    slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
 }
 
 impl RootSlots {
-    #[inline(always)]
-    #[allow(
-        clippy::inline_always,
-        reason = "builds the uninitialized slot array in the activation, not in a copy"
-    )]
-    const fn new() -> Self {
-        Self {
-            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_ROOTS],
-            len: Cell::new(0),
-        }
-    }
-
     fn is_full(&self) -> bool {
         self.len.get() >= MAX_ROOTS
     }
@@ -252,7 +346,7 @@ extern "C" fn compact_loop_roots(
     let owners = unsafe { std::slice::from_raw_parts_mut(owners, count) };
     let threshold = MAX_ROOTS / 2;
 
-    let objects = unsafe { &(*activation).objects };
+    let objects = unsafe { &*(*activation).objects };
     let obj_prev = objects.len.get();
     if obj_prev >= threshold && obj_prev > object_base {
         let start = objects.slots[object_base].get().cast::<JsValue>() as usize;
@@ -479,11 +573,12 @@ impl Function {
         let lazy_code_raw = lazy_code
             .as_ref()
             .map_or(0, |lazy| Gc::as_raw(lazy).as_ptr() as usize);
-        let (primary_object, primary_callee_bits) = if ordinary.environments.len() == 0 {
-            (value.as_object(), Some(value.jit_bits()))
-        } else {
-            (None, None)
-        };
+        let (primary_object, primary_callee_bits) =
+            if ordinary.environments.len() == 0 && !code.has_function_scope() {
+                (value.as_object(), Some(value.jit_bits()))
+            } else {
+                (None, None)
+            };
         let vtable = OrdinaryFunction::jit_vtable(code.has_prototype_property()) as usize;
         let realm = ordinary.realm().clone();
         let realm_raw = realm.jit_identity();
@@ -508,8 +603,69 @@ impl Function {
         &self.code
     }
 
+    fn snapshot_constant_value(&self, value: &JsValue) -> Option<Box<JsValue>> {
+        let keep = value.is_string()
+            || value.is_symbol()
+            || value.as_object_borrowed().is_some_and(|obj| {
+                obj.is_callable()
+                    || JsObject::equals(&obj, &self.realm.intrinsics().objects().math())
+            });
+        keep.then(|| Box::new(value.clone()))
+    }
+
     fn global_slot(&self, cache: usize) -> Option<GlobalSlot> {
         self.global_slot_in(self.code(), cache)
+    }
+
+    fn global_slot_with_snapshot(
+        &self,
+        cache: usize,
+    ) -> Option<(GlobalSlot, Option<Box<JsValue>>)> {
+        let object = self.realm.global_object();
+        if !object.uses_ordinary_property_reads() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let object = object.try_borrow().ok()?;
+        let key = self.code().ic[cache].name.clone().into();
+        let slot = object.shape().lookup(&key)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        let current = object.properties().storage.get(slot.index as usize)?;
+        let snapshot = self.snapshot_constant_value(current);
+        Some((
+            GlobalSlot {
+                object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+                field: NativeNamedSlot::new(object.shape(), slot.index),
+            },
+            snapshot,
+        ))
+    }
+
+    fn global_primitive_const(&self, cache: usize) -> Option<(GlobalSlot, u64)> {
+        let object = self.realm.global_object();
+        if !object.uses_ordinary_property_reads() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let object = object.try_borrow().ok()?;
+        let key = self.code().ic[cache].name.clone().into();
+        let slot = object.shape().lookup(&key)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        let current = object.properties().storage.get(slot.index as usize)?;
+        if !(current.is_null_or_undefined() || current.is_boolean() || current.as_i32().is_some()) {
+            return None;
+        }
+        Some((
+            GlobalSlot {
+                object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+                field: NativeNamedSlot::new(object.shape(), slot.index),
+            },
+            current.jit_bits(),
+        ))
     }
 
     fn global_slot_in(&self, code: &CodeBlock, cache: usize) -> Option<GlobalSlot> {
@@ -554,7 +710,7 @@ impl Function {
         })
     }
 
-    fn string_prototype_slot(&self, cache: usize) -> Option<GlobalSlot> {
+    fn string_prototype_slot(&self, cache: usize) -> Option<(GlobalSlot, Option<Box<JsValue>>)> {
         let name = &self.code().ic[cache].name;
         if *name == StaticJsStrings::LENGTH {
             return None;
@@ -578,11 +734,15 @@ impl Function {
         {
             return None;
         }
-        object.properties().storage.get(slot.index as usize)?;
-        Some(GlobalSlot {
-            object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
-            field: NativeNamedSlot::new(object.shape(), slot.index),
-        })
+        let current = object.properties().storage.get(slot.index as usize)?;
+        let snapshot = self.snapshot_constant_value(current);
+        Some((
+            GlobalSlot {
+                object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+                field: NativeNamedSlot::new(object.shape(), slot.index),
+            },
+            snapshot,
+        ))
     }
 
     fn frame_stack(&self) -> usize {
@@ -652,6 +812,96 @@ impl NativeTarget {
     }
 }
 
+/// Summary of fixed global-object slots a shape-preserving function may write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WrittenGlobals {
+    /// Writes at most these `(global_object_addr, slot_index)` pairs.
+    Slots(Vec<(usize, u32)>),
+    /// May write arbitrary global slots.
+    All,
+}
+
+impl WrittenGlobals {
+    const MAX_TRACKED: usize = 8;
+
+    const fn empty() -> Self {
+        Self::Slots(Vec::new())
+    }
+
+    fn insert(&mut self, slot: (usize, u32)) {
+        if let Self::Slots(slots) = self
+            && !slots.contains(&slot)
+        {
+            if slots.len() >= Self::MAX_TRACKED {
+                *self = Self::All;
+            } else {
+                slots.push(slot);
+            }
+        }
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        match other {
+            Self::All => *self = Self::All,
+            Self::Slots(slots) => {
+                for &slot in slots {
+                    self.insert(slot);
+                }
+            }
+        }
+    }
+
+    fn is_subset_of(&self, superset: &Self) -> bool {
+        match (self, superset) {
+            (_, Self::All) => true,
+            (Self::All, Self::Slots(_)) => false,
+            (Self::Slots(sub), Self::Slots(sup)) => sub.iter().all(|slot| sup.contains(slot)),
+        }
+    }
+}
+
+/// Indirection cell for a shape-preserving native callee with an immutable
+/// `written_globals` contract. If a callee ever loses `preserves_shapes` or
+/// expands its written global set, this cell is retired (`entry = 0`,
+/// `retired = true`) so any active caller immediately bails out safely and
+/// recompiles against the updated contract.
+struct ShapeTarget {
+    entry: Cell<usize>,
+    retired: Cell<bool>,
+    written_globals: WrittenGlobals,
+}
+
+impl ShapeTarget {
+    const fn new(written_globals: WrittenGlobals) -> Self {
+        Self {
+            entry: Cell::new(0),
+            retired: Cell::new(false),
+            written_globals,
+        }
+    }
+
+    const fn with_entry(entry: usize, written_globals: WrittenGlobals) -> Self {
+        Self {
+            entry: Cell::new(entry),
+            retired: Cell::new(false),
+            written_globals,
+        }
+    }
+
+    const fn entry_ptr(&self) -> *const usize {
+        self.entry.as_ptr()
+    }
+
+    fn is_active(&self) -> bool {
+        self.entry.get() != 0
+    }
+
+    fn retire(&self) {
+        self.entry.set(0);
+        self.retired.set(true);
+    }
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "artifact metadata flags are independent compilation properties"
@@ -662,12 +912,18 @@ struct Artifact {
     entry: Entry,
     #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
+    #[unsafe_ignore_trace]
+    shape_target: OnceCell<Rc<ShapeTarget>>,
     depth: usize,
     stack: usize,
     frame_stack: usize,
     recursive: bool,
     materializes: bool,
+    needs_vm_frame: bool,
     pure_constructor: bool,
+    preserves_shapes: bool,
+    #[unsafe_ignore_trace]
+    written_globals: WrittenGlobals,
     reclaims_roots: bool,
     retains_frame: bool,
     #[unsafe_ignore_trace]
@@ -686,7 +942,7 @@ struct Artifact {
 
 impl Artifact {
     fn may_materialize(&self) -> bool {
-        self.materializes
+        self.materializes || self.needs_vm_frame
     }
 
     fn disable(&self) {
@@ -696,6 +952,11 @@ impl Artifact {
         }
         if self.target.pure_entry.get() == self.entry as usize {
             self.target.pure_entry.set(0);
+        }
+        if let Some(shape_target) = self.shape_target.get()
+            && shape_target.entry.get() == self.entry as usize
+        {
+            shape_target.entry.set(0);
         }
     }
 
@@ -749,10 +1010,11 @@ extern "C" fn rollback_pure_construct_exit(
     // its `Step::Construct` PC.
     unsafe {
         let activation = &mut *activation;
-        activation.objects.len.set(object_base);
+        (*activation.objects).len.set(object_base);
         activation.roots.truncate(owned_base);
         activation.exit_frames.clear();
         activation.construct_exit_indices.clear();
+        activation.exit_environments.clear();
         activation.exit_virtuals.clear();
         activation.call_exit = None;
     }
@@ -769,9 +1031,9 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
         return;
     }
     let frame = unsafe { &*frame };
+    let function = unsafe { &*frame.function };
     let snapshot = unsafe { Snapshot::capture(frame) };
     if !activation.preempted && activation.exit_frames.is_empty() {
-        let function = unsafe { &*frame.function };
         let site = function
             .plan
             .call_argument_count(snapshot.pc)
@@ -797,6 +1059,14 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
                 });
             }
         }
+    }
+    let idx = activation.exit_frames.len();
+    if function.plan.needs_vm_frame
+        && let Some(environments) = unsafe { activation.active_environments.as_ref() }
+    {
+        activation
+            .exit_environments
+            .push((idx, environments.clone()));
     }
     activation.exit_frames.push(snapshot);
 }
@@ -847,6 +1117,14 @@ extern "C" fn capture_loop_deopt_frame(activation: *mut Activation, frame: *cons
         } else {
             0
         };
+        let idx = activation.exit_frames.len();
+        if function.plan.needs_vm_frame
+            && let Some(environments) = activation.active_environments.as_ref()
+        {
+            activation
+                .exit_environments
+                .push((idx, environments.clone()));
+        }
         activation.exit_frames.push(Snapshot {
             inputs,
             registers,
@@ -915,7 +1193,13 @@ impl Snapshot {
         }
     }
 
-    fn restore(mut self, ctx: &mut Context, entry: bool, is_construct: bool) {
+    fn restore(
+        mut self,
+        ctx: &mut Context,
+        entry: bool,
+        is_construct: bool,
+        environments: Option<EnvironmentStack>,
+    ) {
         let argument_count = self.inputs.len() - 2;
         let object = self.inputs[1].as_object().expect("ordinary callee");
         let object_this = self.inputs[0].is_object();
@@ -925,6 +1209,9 @@ impl Snapshot {
             }
         }
         prepare_frame(ctx, &object, argument_count, object_this, is_construct);
+        if let Some(environments) = environments {
+            *ctx.vm.frame_mut().environments_mut() = environments;
+        }
         self.restore_state(ctx);
     }
 
@@ -1047,7 +1334,7 @@ enum Dispatch {
 struct PreparedEntry {
     key: Key,
     artifact: Gc<Artifact>,
-    max_frame_stack: usize,
+    max_frame_stack: Rc<Cell<usize>>,
     profile: *const Profile,
     #[cfg(test)]
     collect: bool,
@@ -1065,6 +1352,7 @@ struct RunResult {
     loop_entries: u64,
     loop_iterations: u64,
     loop_exits: u64,
+    mutated_global: Option<(usize, u32)>,
 }
 
 impl Execution {
@@ -1083,6 +1371,7 @@ struct Boundary {
     continuation: u32,
     outcome: Option<Outcome>,
     retain_frame: bool,
+    prepared: bool,
     resumed_nested: bool,
     caller: Option<BoundaryCaller>,
 }
@@ -1105,7 +1394,12 @@ enum BoundaryStatus {
 }
 
 impl ActiveFrame {
-    unsafe fn install_boundary(&self, ctx: &mut Context, entry: bool) -> Option<CallRecord> {
+    unsafe fn install_boundary(
+        &self,
+        ctx: &mut Context,
+        entry: bool,
+        is_construct: bool,
+    ) -> Option<CallRecord> {
         // SAFETY: the suspended native caller frame owns its inputs slice.
         unsafe {
             let function = &*self.function;
@@ -1117,8 +1411,11 @@ impl ActiveFrame {
             let object = record.inputs[1].as_object().expect("ordinary callee");
             let object_this = record.inputs[0].is_object();
             if entry {
-                prepare_frame(ctx, &object, argc, object_this, false);
+                prepare_frame(ctx, &object, argc, object_this, is_construct);
                 let frame = ctx.vm.frame_mut();
+                if let Some(environments) = self.environments.as_ref() {
+                    *frame.environments_mut() = environments.clone();
+                }
                 frame.pc = self.pc as u32;
                 if function.plan.has_loop_count {
                     frame.loop_iteration_count = self.loop_iterations.assume_init();
@@ -1126,8 +1423,11 @@ impl ActiveFrame {
                 Some(record)
             } else {
                 record.push(ctx);
-                prepare_frame(ctx, &object, argc, object_this, false);
+                prepare_frame(ctx, &object, argc, object_this, is_construct);
                 let frame = ctx.vm.frame_mut();
+                if let Some(environments) = self.environments.as_ref() {
+                    *frame.environments_mut() = environments.clone();
+                }
                 frame.pc = self.pc as u32;
                 if function.plan.has_loop_count {
                     frame.loop_iteration_count = self.loop_iterations.assume_init();
@@ -1139,7 +1439,7 @@ impl ActiveFrame {
 }
 
 impl SavedFrame {
-    unsafe fn install_nested_boundary(&self, ctx: &mut Context) {
+    unsafe fn install_nested_boundary(&self, ctx: &mut Context, is_construct: bool) {
         // SAFETY: the suspended native frame owns its live inputs and operands.
         unsafe {
             let function = &*self.function;
@@ -1151,7 +1451,7 @@ impl SavedFrame {
             let object = record.inputs[1].as_object().expect("ordinary callee");
             let object_this = record.inputs[0].is_object();
             record.push(ctx);
-            prepare_frame(ctx, &object, argc, object_this, false);
+            prepare_frame(ctx, &object, argc, object_this, is_construct);
             self.install_operands(ctx);
         }
     }
@@ -1164,11 +1464,19 @@ impl Boundary {
                 let frame = ctx.vm.pop_frame().expect("materialized nested caller");
                 ctx.vm.stack.truncate_to_frame(&frame);
             }
-            let frame = ctx.vm.pop_frame().expect("materialized caller");
-            ctx.vm.stack.truncate_to_frame(&frame);
-            caller.record.push(ctx);
-            ctx.vm.frame_mut().pc = caller.pc;
-            ctx.vm.set_return_value(caller.result);
+            if self.prepared {
+                let frame = ctx.vm.frames.last_mut().expect("prepared caller");
+                frame.clear_binding_stack();
+                let frame = ctx.vm.frames.last().expect("prepared caller");
+                ctx.vm.stack.truncate_to_operands(frame);
+                ctx.vm.set_return_value(caller.result);
+            } else {
+                let frame = ctx.vm.pop_frame().expect("materialized caller");
+                ctx.vm.stack.truncate_to_frame(&frame);
+                caller.record.push(ctx);
+                ctx.vm.frame_mut().pc = caller.pc;
+                ctx.vm.set_return_value(caller.result);
+            }
         }
     }
 }
@@ -1178,7 +1486,7 @@ fn resolve_pure_constructor_artifact(
     caller_fn: &Function,
     target_val: &JsValue,
     argc: usize,
-) -> Option<Gc<Artifact>> {
+) -> Option<(Gc<Artifact>, usize)> {
     let target_obj = target_val.as_object_borrowed()?;
     if !OrdinaryFunction::is_function_object(&target_obj) {
         return None;
@@ -1221,7 +1529,7 @@ fn resolve_pure_constructor_artifact(
         let Some(candidate) = Tier::remember_function(
             &mut tier.functions,
             &mut tier.stats,
-            &mut tier.max_frame_stack,
+            &tier.max_frame_stack,
             tier.threshold,
             &caller_fn.realm,
             key,
@@ -1253,7 +1561,12 @@ fn resolve_pure_constructor_artifact(
         }
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
-                return artifact.pure_constructor.then(|| Gc::clone(artifact));
+                return artifact.pure_constructor.then(|| {
+                    (
+                        Gc::clone(artifact),
+                        artifact_per_frame(artifact, tier.max_frame_stack.get()),
+                    )
+                });
             }
             if !artifact.retry.get() {
                 return None;
@@ -1277,7 +1590,133 @@ fn resolve_pure_constructor_artifact(
         let function = Gc::clone(&candidate.function);
         tier.compile(&function, false)
             .filter(|artifact| artifact.pure_constructor)
+            .map(|artifact| {
+                let per_frame = artifact_per_frame(&artifact, tier.max_frame_stack.get());
+                (artifact, per_frame)
+            })
     })?
+}
+
+#[inline]
+fn artifact_per_frame(artifact: &Artifact, tier_max_frame_stack: usize) -> usize {
+    if artifact.dependencies.has_dynamic_target() {
+        tier_max_frame_stack.max(artifact.frame_stack)
+    } else {
+        artifact.frame_stack
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SavedBudget {
+    max_depth: usize,
+    remaining_stack: usize,
+    stack_base_depth: usize,
+    frame_stack_cost: usize,
+    has_dynamic_target: bool,
+}
+
+#[inline]
+unsafe fn refresh_dynamic_budget(activation: *mut Activation) {
+    if !unsafe { (*activation).has_dynamic_target } {
+        return;
+    }
+    let tier_max = unsafe { (*(*activation).tier_max_frame_stack).get() };
+    let prev_cost = unsafe { (*activation).frame_stack_cost };
+    if tier_max > prev_cost {
+        let new_max = unsafe {
+            (*activation).recursion_budget.min(
+                (*activation)
+                    .stack_base_depth
+                    .saturating_add((*activation).remaining_stack / tier_max.max(1)),
+            )
+        };
+        unsafe {
+            (*activation).frame_stack_cost = tier_max;
+            (*activation).max_depth = (*activation).max_depth.min(new_max);
+        }
+    }
+}
+
+#[inline]
+unsafe fn enter_nested_budget(
+    activation: *mut Activation,
+    caller_fn: &Function,
+    native_depth: usize,
+    callee: &Artifact,
+    callee_per_frame: usize,
+) -> Option<SavedBudget> {
+    let prev = SavedBudget {
+        max_depth: unsafe { (*activation).max_depth },
+        remaining_stack: unsafe { (*activation).remaining_stack },
+        stack_base_depth: unsafe { (*activation).stack_base_depth },
+        frame_stack_cost: unsafe { (*activation).frame_stack_cost },
+        has_dynamic_target: unsafe { (*activation).has_dynamic_target },
+    };
+    let recursion_budget = unsafe { (*activation).recursion_budget };
+    if native_depth >= recursion_budget {
+        return None;
+    }
+    let frames_since_base = native_depth.saturating_sub(prev.stack_base_depth);
+    let used_stack = if frames_since_base <= 1 {
+        caller_fn.frame_stack()
+    } else {
+        let mut total = caller_fn.frame_stack();
+        let mut cursor = unsafe { (*activation).active_frame };
+        let mut remaining_links = frames_since_base - 1;
+        while remaining_links > 0 {
+            if let Some(af) = unsafe { cursor.as_ref() } {
+                total = total.saturating_add(unsafe { (*af.function).frame_stack() });
+                cursor = af.parent;
+                remaining_links -= 1;
+            } else {
+                total = total.saturating_add(remaining_links.saturating_mul(prev.frame_stack_cost));
+                break;
+            }
+        }
+        total
+    };
+    let new_remaining_stack = prev.remaining_stack.checked_sub(used_stack)?;
+    let callee_has_dynamic = callee.dependencies.has_dynamic_target();
+    let new_max_depth = if callee.may_materialize() || callee.recursive || callee_has_dynamic {
+        let extra_frames = new_remaining_stack / callee_per_frame.max(1);
+        if extra_frames == 0 || (!callee.recursive && callee.depth > extra_frames) {
+            return None;
+        }
+        let limit = recursion_budget.min(native_depth.saturating_add(extra_frames));
+        if native_depth >= limit
+            || (!callee.recursive && native_depth.saturating_add(callee.depth) > limit)
+        {
+            return None;
+        }
+        limit
+    } else {
+        if callee.stack > new_remaining_stack
+            || native_depth.saturating_add(callee.depth) > recursion_budget
+        {
+            return None;
+        }
+        recursion_budget
+    };
+    unsafe {
+        (*activation).max_depth = new_max_depth;
+        (*activation).remaining_stack = new_remaining_stack;
+        (*activation).stack_base_depth = native_depth;
+        (*activation).frame_stack_cost = callee_per_frame;
+        (*activation).has_dynamic_target = callee_has_dynamic;
+    }
+    Some(prev)
+}
+
+#[inline]
+unsafe fn restore_nested_budget(activation: *mut Activation, prev: SavedBudget) {
+    unsafe {
+        (*activation).max_depth = prev.max_depth;
+        (*activation).remaining_stack = prev.remaining_stack;
+        (*activation).stack_base_depth = prev.stack_base_depth;
+        (*activation).frame_stack_cost = prev.frame_stack_cost;
+        (*activation).has_dynamic_target = prev.has_dynamic_target;
+        refresh_dynamic_budget(activation);
+    }
 }
 
 fn try_fast_construct(
@@ -1295,19 +1734,19 @@ fn try_fast_construct(
     // SAFETY: `activation` stays live and pinned for this call. While
     // `with_roots(&(*activation).objects, ...)` holds a shared reference to
     // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
-    let (native_depth, max_depth, stack_floor) = unsafe {
+    let (native_depth, recursion_budget, stack_floor) = unsafe {
         let native_depth = (*activation)
             .active_frame
             .as_ref()
             .map_or(1, |af| af.depth + 1);
         (
             native_depth,
-            (*activation).max_depth,
+            (*activation).recursion_budget,
             (*activation).stack_floor,
         )
     };
     let marker = 0_u8;
-    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+    if native_depth >= recursion_budget || (&raw const marker as usize) < stack_floor {
         return None;
     }
     let caller_fn = unsafe { &*frame.function };
@@ -1331,7 +1770,7 @@ fn try_fast_construct(
     #[cfg(feature = "trace")]
     let apply_forward: Option<(Gc<CodeBlock>, ())> = None;
 
-    let (this_val, target_val, ctor_artifact, returns_result) =
+    let (this_val, target_val, (ctor_artifact, ctor_per_frame), returns_result) =
         if let Some((wrapper_code, forward)) = apply_forward {
             #[cfg(not(feature = "trace"))]
             {
@@ -1375,7 +1814,7 @@ fn try_fast_construct(
             }
             #[cfg(feature = "trace")]
             {
-                let _ = (wrapper_code, forward);
+                drop((wrapper_code, forward));
                 unreachable!()
             }
         } else {
@@ -1398,6 +1837,15 @@ fn try_fast_construct(
             (JsValue::from(this_obj), callee_val.clone(), artifact, true)
         };
 
+    let prev_budget = unsafe {
+        enter_nested_budget(
+            activation,
+            caller_fn,
+            native_depth,
+            &ctor_artifact,
+            ctor_per_frame,
+        )
+    }?;
     let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
     inputs[0] = Value::borrowed(&this_val);
     inputs[1] = Value::borrowed(&target_val);
@@ -1407,7 +1855,7 @@ fn try_fast_construct(
         // SAFETY: the caller spilled all live operands up to `frame.operands`.
         *slot = unsafe { (*frame.state.add(arg_start + index)).assume_init() };
     }
-    let object_base = unsafe { (*activation).objects.len.get() };
+    let object_base = unsafe { (*(*activation).objects).len.get() };
     let root_base = unsafe { (*activation).roots.len.get() };
     let exit_base = unsafe { (*activation).exit_frames.len() };
     let saved_call_exit = unsafe { (*activation).call_exit.take() };
@@ -1421,16 +1869,20 @@ fn try_fast_construct(
         &raw mut ctor_result,
         native_depth + 1,
     );
+    unsafe { restore_nested_budget(activation, prev_budget) };
     let samples = ctor_artifact.samples.get().saturating_add(1);
     ctor_artifact.samples.set(samples);
     if completed == 0 {
         unsafe {
-            (*activation).objects.len.set(object_base);
+            (*(*activation).objects).len.set(object_base);
             (*activation).roots.truncate(root_base);
             (*activation).exit_frames.truncate(exit_base);
             (*activation)
                 .construct_exit_indices
                 .retain(|&idx| idx < exit_base);
+            (*activation)
+                .exit_environments
+                .retain(|(idx, _)| *idx < exit_base);
             (*activation).call_exit = saved_call_exit;
         }
         let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
@@ -1456,10 +1908,10 @@ fn try_fast_construct(
         this_val
     };
     let owner = unsafe {
-        (*activation).objects.len.set(object_base);
+        (*(*activation).objects).len.set(object_base);
         (*activation).roots.truncate(root_base);
         (*activation).call_exit = saved_call_exit;
-        (*activation).roots.push(constructed)
+        (*activation).push_root(constructed)
     };
     debug_assert!(!owner.is_null());
     // SAFETY: the caller reserved the result slot and the activation keeps its
@@ -1479,7 +1931,7 @@ fn resolve_fast_call_artifact(
     callee_val: &JsValue,
     key: Key,
     this_is_object_for_fn_call: Option<bool>,
-) -> Option<Gc<Artifact>> {
+) -> Option<(Gc<Artifact>, usize)> {
     let callee_obj = callee_val.as_object_borrowed()?;
     if !OrdinaryFunction::is_function_object(&callee_obj) {
         return None;
@@ -1507,21 +1959,25 @@ fn resolve_fast_call_artifact(
         let candidate = Tier::remember_function(
             &mut tier.functions,
             &mut tier.stats,
-            &mut tier.max_frame_stack,
+            &tier.max_frame_stack,
             tier.threshold,
             &caller_fn.realm,
             key,
             callee_val,
         )?;
-        if !candidate
-            .function
-            .same_origin(&caller_fn.realm, caller_fn.runnable.as_ref())
+        if (this_is_object_for_fn_call.is_some() && candidate.function.plan.needs_vm_frame)
+            || !candidate
+                .function
+                .same_origin(&caller_fn.realm, caller_fn.runnable.as_ref())
         {
             return None;
         }
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
-                return Some(Gc::clone(artifact));
+                return Some((
+                    Gc::clone(artifact),
+                    artifact_per_frame(artifact, tier.max_frame_stack.get()),
+                ));
             }
             if !artifact.retry.get() {
                 return None;
@@ -1543,8 +1999,62 @@ fn resolve_fast_call_artifact(
         }
         candidate.next_compile = candidate.next_compile.saturating_mul(2);
         let function = Gc::clone(&candidate.function);
-        tier.compile(&function, false)
+        tier.compile(&function, false).map(|artifact| {
+            let per_frame = artifact_per_frame(&artifact, tier.max_frame_stack.get());
+            (artifact, per_frame)
+        })
     })?
+}
+
+fn build_fast_vm_environments(target_val: &JsValue, this_input: Value) -> Option<EnvironmentStack> {
+    let callee_obj = target_val.as_object_borrowed()?;
+    #[cfg(not(feature = "trace"))]
+    // SAFETY: `resolve_fast_call_artifact` verified `OrdinaryFunction`,
+    // `target_val` keeps it alive, and no JS runs here.
+    let ordinary = unsafe { callee_obj.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+    #[cfg(feature = "trace")]
+    let ordinary = callee_obj.downcast_ref::<OrdinaryFunction>()?;
+    let code = ordinary.compiled_codeblock()?;
+    if code.is_class_constructor() {
+        return None;
+    }
+    let mut environments = ordinary.environments.clone();
+    let global = ordinary.realm().environment();
+    let mut last_env = 0;
+    if code.has_binding_identifier() {
+        let index = environments.push_lexical(1, global);
+        environments.put_lexical_value(
+            BindingLocatorScope::Stack(index),
+            0,
+            callee_obj.clone().into(),
+            global,
+        );
+        last_env += 1;
+    }
+    if code.has_function_scope() {
+        let this = if code.this_mode == ThisMode::Lexical {
+            ThisBindingStatus::Lexical
+        } else if code.strict()
+            || (this_input.bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG
+        {
+            ThisBindingStatus::Initialized(unsafe { this_input.clone_value() })
+        } else if this_input.bits == JsValue::undefined().jit_bits()
+            || this_input.bits == JsValue::null().jit_bits()
+        {
+            ThisBindingStatus::Initialized(ordinary.realm().global_this().clone().into())
+        } else {
+            return None;
+        };
+        let scope = code.constant_scope(last_env);
+        let declares_variables = code.has_sloppy_direct_eval();
+        environments.push_function(
+            scope,
+            FunctionSlots::new(this, callee_obj.clone(), None),
+            declares_variables,
+            global,
+        );
+    }
+    Some(environments)
 }
 
 fn try_fast_call(
@@ -1559,11 +2069,16 @@ fn try_fast_call(
     let caller_registers = caller_fn.code().register_count as usize;
     let first = caller_registers + frame.operands - argc - 2;
 
-    let is_fn_call = callee_val
-        .as_object_borrowed()
-        .is_some_and(|obj| BuiltInFunctionObject::is_call(&obj));
+    let callee_obj = callee_val.as_object_borrowed()?;
+    let is_fn_call = if OrdinaryFunction::is_function_object(&callee_obj) {
+        false
+    } else if BuiltInFunctionObject::is_call(&callee_obj) {
+        true
+    } else {
+        return None;
+    };
 
-    let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
+    let mut inputs = [MaybeUninit::<Value>::uninit(); MAX_ARGUMENTS + 2];
     let (target_val, call_argc, this_is_object_for_fn_call) = if is_fn_call {
         let call_argc = argc.saturating_sub(1);
         if call_argc > MAX_ARGUMENTS {
@@ -1572,17 +2087,23 @@ fn try_fast_call(
         // SAFETY: the caller spilled all live operands up to `frame.operands`.
         let target_slot = unsafe { (*frame.state.add(first)).assume_init() };
         let target_val = unsafe { target_slot.owner.as_ref() }?;
-        inputs[0] = if argc >= 1 {
+        inputs[0].write(if argc >= 1 {
             unsafe { (*frame.state.add(first + 2)).assume_init() }
         } else {
             Value::undefined()
-        };
-        inputs[1] = target_slot;
+        });
+        inputs[1].write(target_slot);
         for index in 0..call_argc {
-            inputs[2 + index] = unsafe { (*frame.state.add(first + 3 + index)).assume_init() };
+            inputs[2 + index].write(unsafe { (*frame.state.add(first + 3 + index)).assume_init() });
         }
-        let this_is_object =
-            (inputs[0].bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG;
+        if call_argc < 2 {
+            if call_argc == 0 {
+                inputs[2].write(Value::undefined());
+            }
+            inputs[3].write(Value::undefined());
+        }
+        let this_bits = unsafe { inputs[0].assume_init_ref().bits };
+        let this_is_object = (this_bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG;
         (target_val, call_argc, Some(this_is_object))
     } else {
         if argc > MAX_ARGUMENTS {
@@ -1590,7 +2111,13 @@ fn try_fast_call(
         }
         for (index, slot) in inputs.iter_mut().take(argc + 2).enumerate() {
             // SAFETY: the caller spilled all live operands up to `frame.operands`.
-            *slot = unsafe { (*frame.state.add(first + index)).assume_init() };
+            slot.write(unsafe { (*frame.state.add(first + index)).assume_init() });
+        }
+        if argc < 2 {
+            if argc == 0 {
+                inputs[2].write(Value::undefined());
+            }
+            inputs[3].write(Value::undefined());
         }
         (callee_val, argc, None)
     };
@@ -1599,29 +2126,106 @@ fn try_fast_call(
     // SAFETY: `activation` stays live and pinned for this call. While
     // `with_roots(&(*activation).objects, ...)` holds a shared reference to
     // `objects`, only disjoint fields or interior-mutable `Cell`s are touched.
-    let (native_depth, max_depth, stack_floor) = unsafe {
+    let (native_depth, recursion_budget, stack_floor) = unsafe {
         let native_depth = (*activation)
             .active_frame
             .as_ref()
             .map_or(1, |af| af.depth + 1);
         (
             native_depth,
-            (*activation).max_depth,
+            (*activation).recursion_budget,
             (*activation).stack_floor,
         )
     };
     let marker = 0_u8;
-    if native_depth >= max_depth || (&raw const marker as usize) < stack_floor {
+    if native_depth >= recursion_budget || (&raw const marker as usize) < stack_floor {
         return None;
     }
-    let callee_artifact =
-        resolve_fast_call_artifact(ctx, caller_fn, target_val, key, this_is_object_for_fn_call)?;
-    if native_depth.saturating_add(callee_artifact.depth) > max_depth {
-        return None;
-    }
+    let for_fn_call = this_is_object_for_fn_call.is_some();
+    let cached = unsafe { frame.fast_cache.as_ref() }.and_then(|cache| {
+        let entry = unsafe { (&*cache.entry.get()).as_ref() }?;
+        if entry.key == key
+            && entry.for_fn_call == for_fn_call
+            && entry.artifact.enabled.get() != 0
+            && this_is_object_for_fn_call.is_none_or(|is_obj| entry.strict || is_obj)
+        {
+            let tier_max = unsafe { (*(*activation).tier_max_frame_stack).get() };
+            let per_frame = artifact_per_frame(&entry.artifact, tier_max);
+            Some((Gc::clone(&entry.artifact), per_frame))
+        } else {
+            None
+        }
+    });
+    let (callee_artifact, callee_per_frame) = if let Some(hit) = cached {
+        hit
+    } else {
+        let (artifact, per_frame) = resolve_fast_call_artifact(
+            ctx,
+            caller_fn,
+            target_val,
+            key,
+            this_is_object_for_fn_call,
+        )?;
+        if let Some(cache) = unsafe { frame.fast_cache.as_ref() } {
+            let strict = if for_fn_call {
+                target_val
+                    .as_object_borrowed()
+                    .and_then(|o| {
+                        #[cfg(not(feature = "trace"))]
+                        let ord = unsafe { o.downcast_ref_unguarded::<OrdinaryFunction>() }?;
+                        #[cfg(feature = "trace")]
+                        let ord = o.downcast_ref::<OrdinaryFunction>()?;
+                        Some(ord.codeblock().strict())
+                    })
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            unsafe {
+                *cache.entry.get() = Some(FastCallCacheEntry {
+                    key,
+                    artifact: Gc::clone(&artifact),
+                    for_fn_call,
+                    strict,
+                });
+            }
+        }
+        (artifact, per_frame)
+    };
+    let prev_budget = unsafe {
+        enter_nested_budget(
+            activation,
+            caller_fn,
+            native_depth,
+            &callee_artifact,
+            callee_per_frame,
+        )
+    }?;
 
-    let may_materialize = callee_artifact.may_materialize();
+    let vm_environments = if callee_artifact.needs_vm_frame {
+        let object_base = unsafe { (*(*activation).objects).len.get() };
+        let root_base = unsafe { (*activation).roots.len.get() };
+        if ctx.preemption_countdown <= 0
+            || object_base + 64 >= MAX_ROOTS
+            || root_base + 64 >= MAX_ROOTS
+        {
+            unsafe { restore_nested_budget(activation, prev_budget) };
+            return None;
+        }
+        let Some(environments) =
+            build_fast_vm_environments(target_val, unsafe { inputs[0].assume_init() })
+        else {
+            unsafe { restore_nested_budget(activation, prev_budget) };
+            return None;
+        };
+        Some(environments)
+    } else {
+        None
+    };
+
+    let may_materialize = callee_artifact.may_materialize() || vm_environments.is_some();
     let prev_active = unsafe { (*activation).active_frame };
+    let prev_environments = unsafe { (*activation).active_environments };
     let (_, next_pc) = caller_fn.code().bytecode.next_instruction(frame.pc);
     let active = ActiveFrame {
         parent: prev_active,
@@ -1630,30 +2234,41 @@ fn try_fast_call(
         pc: next_pc,
         depth: native_depth,
         loop_iterations: frame.loop_iterations,
+        environments: prev_environments,
+        is_construct: 0,
+        child_is_construct: 0,
     };
     if may_materialize {
         let boundary = unsafe { (*activation).boundary.as_mut() }.expect("materializing entry");
         if boundary.caller.is_some() {
             boundary.remove_frame(ctx);
         }
-        unsafe { (*activation).active_frame = &raw const active };
+        unsafe {
+            (*activation).active_frame = &raw const active;
+            (*activation).active_environments =
+                vm_environments.as_ref().map_or(ptr::null(), ptr::from_ref);
+        }
     }
 
-    let object_base = unsafe { (*activation).objects.len.get() };
+    let object_base = unsafe { (*(*activation).objects).len.get() };
     let root_base = unsafe { (*activation).roots.len.get() };
     let mut callee_result = Value::undefined();
     let completed = (callee_artifact.entry)(
         activation,
-        inputs.as_ptr(),
-        inputs[0].bits,
-        inputs[2].bits,
-        inputs[3].bits,
+        inputs.as_ptr().cast::<Value>(),
+        unsafe { inputs[0].assume_init_ref().bits },
+        unsafe { inputs[2].assume_init_ref().bits },
+        unsafe { inputs[3].assume_init_ref().bits },
         &raw mut callee_result,
         native_depth + 1,
     );
 
+    unsafe { restore_nested_budget(activation, prev_budget) };
     if may_materialize {
-        unsafe { (*activation).active_frame = prev_active };
+        unsafe {
+            (*activation).active_frame = prev_active;
+            (*activation).active_environments = prev_environments;
+        }
     }
 
     if completed == 0 {
@@ -1673,17 +2288,27 @@ fn try_fast_call(
         // callee (never the caller!), finish the callee in the interpreter,
         // and return its value so the caller continues running natively.
         let call_exit = unsafe { (*activation).call_exit.take() };
+        let mutated_global = unsafe {
+            let obj = (*activation).mutated_global_object;
+            if obj != 0 {
+                (*activation).mutated_global_object = 0;
+                Some((obj, (*activation).mutated_global_index as u32))
+            } else {
+                None
+            }
+        };
         let exit_frames = std::mem::take(unsafe { &mut (*activation).exit_frames });
         let construct_indices =
             std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
+        let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
         with_native_backend(ctx, |_, backend| {
             if let Some(tier) = &mut backend.optimizing {
-                tier.record_fast_exit(key, &callee_artifact, call_exit);
+                tier.record_fast_exit(key, &callee_artifact, call_exit.as_ref(), mutated_global);
             }
         });
         if exit_frames.is_empty() {
             unsafe {
-                (*activation).objects.len.set(object_base);
+                (*(*activation).objects).len.set(object_base);
                 (*activation).roots.truncate(root_base);
             }
             return None;
@@ -1700,7 +2325,16 @@ fn try_fast_call(
         }
         ctx.vm.frame_mut().pc = next;
         for (orig_idx, exit_frame) in exit_frames.into_iter().enumerate().rev() {
-            exit_frame.restore(ctx, false, construct_indices.contains(&orig_idx));
+            let environments = exit_environments
+                .iter()
+                .position(|(idx, _)| *idx == orig_idx)
+                .map(|pos| exit_environments.swap_remove(pos).1);
+            exit_frame.restore(
+                ctx,
+                false,
+                construct_indices.contains(&orig_idx),
+                environments,
+            );
         }
         let exec_result = ctx.run_interpreter_until_frame_depth(depth);
         let status = ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result);
@@ -1734,12 +2368,12 @@ fn try_fast_call(
             boundary.remove_frame(ctx);
         }
         unsafe {
-            (*activation).objects.len.set(object_base);
+            (*(*activation).objects).len.set(object_base);
             (*activation).roots.truncate(root_base);
         }
         let bits = value.jit_bits();
         if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
-            let owner = unsafe { (*activation).roots.push(value) };
+            let owner = unsafe { (*activation).push_root(value) };
             debug_assert!(!owner.is_null());
             unsafe { result.write(Value::borrowed(&*owner)) };
         } else {
@@ -1760,12 +2394,12 @@ fn try_fast_call(
     // `inputs` and the activation roots remain live.
     let returned = unsafe { callee_result.clone_value() };
     unsafe {
-        (*activation).objects.len.set(object_base);
+        (*(*activation).objects).len.set(object_base);
         (*activation).roots.truncate(root_base);
     }
     let bits = returned.jit_bits();
     if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
-        let owner = unsafe { (*activation).roots.push(returned) };
+        let owner = unsafe { (*activation).push_root(returned) };
         debug_assert!(!owner.is_null());
         unsafe { result.write(Value::borrowed(&*owner)) };
     } else {
@@ -1793,12 +2427,70 @@ fn install_boundary_caller(
     }
     if boundary.caller.is_some() {
         unsafe { frame.install_operands(ctx) };
+    } else if boundary.prepared {
+        let caller_result = ctx.vm.take_return_value();
+        if activation.active_frame.is_null() {
+            unsafe { frame.install_operands(ctx) };
+            boundary.caller = Some(BoundaryCaller {
+                record: CallRecord {
+                    inputs: ArrayVec::new(),
+                },
+                pc: 0,
+                result: caller_result,
+                extra_frames: 0,
+            });
+        } else {
+            let mut ancestors = Vec::new();
+            let mut cursor = activation.active_frame;
+            while let Some(active) = unsafe { cursor.as_ref() } {
+                ancestors.push(active);
+                cursor = active.parent;
+            }
+            ancestors.reverse();
+            {
+                let entry_active = ancestors[0];
+                let entry_fn = unsafe { &*entry_active.function };
+                let vm_frame = ctx.vm.frame_mut();
+                vm_frame.pc = entry_active.pc as u32;
+                if entry_fn.plan.has_loop_count {
+                    vm_frame.loop_iteration_count =
+                        unsafe { entry_active.loop_iterations.assume_init() };
+                }
+            }
+            for idx in 1..ancestors.len() {
+                let is_construct =
+                    ancestors[idx].is_construct != 0 || ancestors[idx - 1].child_is_construct != 0;
+                unsafe { ancestors[idx].install_boundary(ctx, false, is_construct) };
+            }
+            let frame_is_construct = ancestors
+                .last()
+                .is_some_and(|active| active.child_is_construct != 0);
+            unsafe { frame.install_nested_boundary(ctx, frame_is_construct) };
+            if let Some(environments) = unsafe { activation.active_environments.as_ref() }
+                && unsafe { &*frame.function }.plan.needs_vm_frame
+            {
+                *ctx.vm.frame_mut().environments_mut() = environments.clone();
+            }
+            boundary.caller = Some(BoundaryCaller {
+                record: CallRecord {
+                    inputs: ArrayVec::new(),
+                },
+                pc: 0,
+                result: caller_result,
+                extra_frames: ancestors.len(),
+            });
+        }
     } else {
         let caller_pc = ctx.vm.frame().pc;
         let caller_result = ctx.vm.take_return_value();
         ctx.vm.frame_mut().pc = boundary.continuation;
         if activation.active_frame.is_null() {
             let record = unsafe { frame.install_boundary(ctx) };
+            if let Some(environments) = unsafe { activation.active_environments.as_ref() }
+                && unsafe { &*frame.function }.plan.needs_vm_frame
+            {
+                *ctx.vm.frame_mut().environments_mut() = environments.clone();
+            }
             boundary.caller = Some(BoundaryCaller {
                 record,
                 pc: caller_pc,
@@ -1813,12 +2505,22 @@ fn install_boundary_caller(
                 cursor = active.parent;
             }
             ancestors.reverse();
-            let record = unsafe { ancestors[0].install_boundary(ctx, true) }
+            let record = unsafe { ancestors[0].install_boundary(ctx, true, false) }
                 .expect("outermost native call record");
-            for active in &ancestors[1..] {
-                unsafe { active.install_boundary(ctx, false) };
+            for idx in 1..ancestors.len() {
+                let is_construct =
+                    ancestors[idx].is_construct != 0 || ancestors[idx - 1].child_is_construct != 0;
+                unsafe { ancestors[idx].install_boundary(ctx, false, is_construct) };
             }
-            unsafe { frame.install_nested_boundary(ctx) };
+            let frame_is_construct = ancestors
+                .last()
+                .is_some_and(|active| active.child_is_construct != 0);
+            unsafe { frame.install_nested_boundary(ctx, frame_is_construct) };
+            if let Some(environments) = unsafe { activation.active_environments.as_ref() }
+                && unsafe { &*frame.function }.plan.needs_vm_frame
+            {
+                *ctx.vm.frame_mut().environments_mut() = environments.clone();
+            }
             boundary.caller = Some(BoundaryCaller {
                 record,
                 pc: caller_pc,
@@ -1859,83 +2561,93 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     let frame = unsafe { &*frame };
     let pc = frame.pc as u32;
     let opcode = if CONSTRUCT { Opcode::New } else { Opcode::Call };
-    with_roots(&activation.objects, || {
-        if let Some(callee_val) = unsafe { callee.as_ref() } {
-            let fast = if CONSTRUCT {
-                try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
-            } else {
-                try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
-            };
-            if let Some(status) = fast {
-                return status;
-            }
-        }
-        install_boundary_caller(ctx, activation, boundary, frame);
-        if let Some(callee) = unsafe { callee.as_ref() } {
-            debug_assert_eq!(
-                ctx.vm
-                    .stack
-                    .calling_convention_get_function(argc)
-                    .jit_bits(),
-                callee.jit_bits()
-            );
-        }
-        let limits = ctx.runtime_limits();
-        let status = if CONSTRUCT {
-            ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+    if let Some(callee_val) = unsafe { callee.as_ref() } {
+        let fast = if CONSTRUCT {
+            try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
         } else {
-            let code = unsafe { &*frame.function }.code();
-            let (_, next) = code.bytecode.next_instruction(pc as usize);
-            try_call(ctx, argc, pc, next as u32).unwrap_or_else(|| {
-                ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
-            })
+            try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
         };
-        if status > u64::from(u32::MAX) {
-            boundary.outcome = Some(Outcome::Status(status));
-            return BoundaryStatus::Unwound;
+        if let Some(status) = fast {
+            return status;
         }
-        let current = ctx.runtime_limits();
-        if ctx.requires_exact_instruction_budget()
-            || current.loop_iteration_limit() != u64::MAX
-            || current.stack_size_limit() != limits.stack_size_limit()
-            || current.recursion_limit() != limits.recursion_limit()
-            || current.host_frame_cost() != limits.host_frame_cost()
-            || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
-        {
-            boundary.outcome = Some(Outcome::Exit);
-            return BoundaryStatus::Resume;
-        }
-        let value = ctx.vm.stack.pop();
-        if boundary.retain_frame
-            && boundary
-                .caller
-                .as_ref()
-                .is_none_or(|caller| caller.extra_frames == 0)
-        {
-            let frame = ctx.vm.frames.last_mut().expect("materialized caller");
-            frame.clear_binding_stack();
-            let frame = ctx.vm.frames.last().expect("materialized caller");
-            ctx.vm.stack.truncate_to_operands(frame);
-        } else {
-            boundary.remove_frame(ctx);
-        }
-        let owner = activation.roots.push(value);
+    }
+    install_boundary_caller(ctx, activation, boundary, frame);
+    if let Some(callee) = unsafe { callee.as_ref() } {
+        debug_assert_eq!(
+            ctx.vm
+                .stack
+                .calling_convention_get_function(argc)
+                .jit_bits(),
+            callee.jit_bits()
+        );
+    }
+    let limits = ctx.runtime_limits();
+    let status = if CONSTRUCT {
+        ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+    } else {
+        let code = unsafe { &*frame.function }.code();
+        let (_, next) = code.bytecode.next_instruction(pc as usize);
+        try_call(ctx, argc, pc, next as u32).unwrap_or_else(|| {
+            ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+        })
+    };
+    if status > u64::from(u32::MAX) {
+        boundary.outcome = Some(Outcome::Status(status));
+        return BoundaryStatus::Unwound;
+    }
+    let current = ctx.runtime_limits();
+    if ctx.requires_exact_instruction_budget()
+        || current.loop_iteration_limit() != u64::MAX
+        || current.stack_size_limit() != limits.stack_size_limit()
+        || current.recursion_limit() != limits.recursion_limit()
+        || current.host_frame_cost() != limits.host_frame_cost()
+        || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+    {
+        boundary.outcome = Some(Outcome::Exit);
+        return BoundaryStatus::Resume;
+    }
+    let value = ctx.vm.stack.pop();
+    if boundary.retain_frame
+        && boundary
+            .caller
+            .as_ref()
+            .is_none_or(|caller| caller.extra_frames == 0)
+    {
+        let frame = ctx.vm.frames.last_mut().expect("materialized caller");
+        frame.clear_binding_stack();
+        let frame = ctx.vm.frames.last().expect("materialized caller");
+        ctx.vm.stack.truncate_to_operands(frame);
+    } else {
+        boundary.remove_frame(ctx);
+    }
+    let bits = value.jit_bits();
+    if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+        let owner = activation.push_root(value);
         debug_assert!(!owner.is_null());
         // SAFETY: the caller reserved the result slot and the activation
         // keeps its owning value live across later allocations.
         unsafe { result.write(Value::borrowed(&*owner)) };
-        if let Some(profile) = unsafe { activation.profile.as_ref() } {
-            profile
-                .materialized_calls
-                .set(profile.materialized_calls.get() + 1);
-            if CONSTRUCT {
-                profile
-                    .constructor_calls
-                    .set(profile.constructor_calls.get() + 1);
-            }
+    } else {
+        // SAFETY: non-owning primitive requires no root slot.
+        unsafe {
+            result.write(Value {
+                bits,
+                owner: ptr::null(),
+            });
         }
-        BoundaryStatus::Returned
-    })
+    }
+    if let Some(profile) = unsafe { activation.profile.as_ref() } {
+        profile
+            .materialized_calls
+            .set(profile.materialized_calls.get() + 1);
+        if CONSTRUCT {
+            profile
+                .constructor_calls
+                .set(profile.constructor_calls.get() + 1);
+        }
+    }
+    unsafe { refresh_dynamic_budget(activation_ptr) };
+    BoundaryStatus::Returned
 }
 
 extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *const SavedFrame) {
@@ -1960,6 +2672,12 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
             let bindings = vm_frame.binding_stack().iter().cloned().collect();
             let pc = vm_frame.pc;
             let loop_iterations = vm_frame.loop_iteration_count;
+            let idx = activation.exit_frames.len();
+            if function.plan.needs_vm_frame {
+                activation
+                    .exit_environments
+                    .push((idx, (*vm_frame.environments).clone()));
+            }
             let accumulator = ctx.vm.take_return_value();
             let snapshot = Snapshot {
                 inputs: inputs.iter().map(|value| value.clone_value()).collect(),
@@ -2043,18 +2761,25 @@ extern "C" fn profile_boundary(activation: *mut Activation, callee: *const JsVal
 
 #[cfg(test)]
 extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
-    // SAFETY: generated code lends the activation for this pure GC poll.
+    // SAFETY: generated code lends the activation for this pure GC poll;
+    // `OptimizingTier::run` already holds `with_roots(&objects, ...)`.
     let activation = unsafe { &*activation };
     if activation.collect {
-        with_roots(&activation.objects, boa_gc::force_collect);
+        boa_gc::force_collect();
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "candidate state tracks independent compilation flags"
+)]
 #[derive(Trace, Finalize)]
 struct Candidate {
     function: Gc<Function>,
     #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
+    #[unsafe_ignore_trace]
+    shape_target: Option<Rc<ShapeTarget>>,
     calls: u32,
     next_compile: u32,
     versions: u8,
@@ -2062,6 +2787,7 @@ struct Candidate {
     feedback_refreshes: u8,
     loop_refresh: bool,
     loop_attempted: bool,
+    depth_capped: bool,
     artifact: Option<Gc<Artifact>>,
 }
 
@@ -2222,9 +2948,12 @@ pub(in crate::jit) struct Tier {
     /// (built-ins, ineligible JS functions, retired targets, or polymorphic
     /// sites) and should fall back through `call_boundary` instead of deopting.
     boundary_calls: FxHashSet<(u64, u32)>,
+    mutated_globals: FxHashSet<(usize, u32)>,
     hot_loops: FxHashSet<u64>,
     loop_heat: FxHashMap<u64, (u32, u64)>,
-    max_frame_stack: usize,
+    warm_loops: FxHashSet<u64>,
+    warm_loop_heat: FxHashMap<u64, (u32, u64)>,
+    max_frame_stack: Rc<Cell<usize>>,
     work: usize,
     code_bytes: usize,
     serial: usize,
@@ -2296,9 +3025,12 @@ impl Tier {
             construct_sites: FxHashMap::default(),
             intrinsics: FxHashMap::default(),
             boundary_calls: FxHashSet::default(),
+            mutated_globals: FxHashSet::default(),
             hot_loops: FxHashSet::default(),
             loop_heat: FxHashMap::default(),
-            max_frame_stack: 1,
+            warm_loops: FxHashSet::default(),
+            warm_loop_heat: FxHashMap::default(),
+            max_frame_stack: Rc::new(Cell::new(1)),
             work: 0,
             code_bytes: 0,
             serial: 0,
@@ -2396,7 +3128,7 @@ impl Tier {
     fn remember_function<'a>(
         functions: &'a mut FxHashMap<Key, Option<Candidate>>,
         stats: &mut OptimizingStats,
-        max_frame_stack: &mut usize,
+        max_frame_stack: &Cell<usize>,
         threshold: u32,
         realm: &Realm,
         key: Key,
@@ -2418,10 +3150,14 @@ impl Tier {
         }
         let clock = CompileClock::start();
         let candidate = Function::new(key, value).map(|function| {
-            *max_frame_stack = (*max_frame_stack).max(function.frame_stack());
+            let frame_stack = function.frame_stack();
+            if frame_stack > max_frame_stack.get() {
+                max_frame_stack.set(frame_stack);
+            }
             Candidate {
                 function: Gc::new(function),
                 target: Rc::new(NativeTarget::new()),
+                shape_target: None,
                 calls: 0,
                 next_compile: threshold,
                 versions: 0,
@@ -2429,6 +3165,7 @@ impl Tier {
                 feedback_refreshes: 0,
                 loop_refresh: false,
                 loop_attempted: false,
+                depth_capped: false,
                 artifact: None,
             }
         });
@@ -2519,7 +3256,7 @@ impl Tier {
                 let candidate = Self::remember_function(
                     &mut self.functions,
                     &mut self.stats,
-                    &mut self.max_frame_stack,
+                    &self.max_frame_stack,
                     self.threshold,
                     caller_realm,
                     target_key,
@@ -2541,7 +3278,7 @@ impl Tier {
             }
             #[cfg(feature = "trace")]
             {
-                let _ = (wrapper_code, forward);
+                drop((wrapper_code, forward));
                 unreachable!()
             }
         }
@@ -2561,7 +3298,7 @@ impl Tier {
         let candidate = Self::remember_function(
             &mut self.functions,
             &mut self.stats,
-            &mut self.max_frame_stack,
+            &self.max_frame_stack,
             self.threshold,
             caller_realm,
             key,
@@ -2611,7 +3348,7 @@ impl Tier {
             && Self::remember_function(
                 &mut self.functions,
                 &mut self.stats,
-                &mut self.max_frame_stack,
+                &self.max_frame_stack,
                 self.threshold,
                 caller_realm,
                 target_key,
@@ -2677,60 +3414,57 @@ impl Tier {
                 .is_some_and(|artifact| artifact.may_materialize())
     }
 
+    fn is_unresolved_construct_site(
+        &self,
+        function: &Function,
+        code_id: u64,
+        pc: u32,
+        argc: usize,
+    ) -> bool {
+        if self.boundary_calls.contains(&(code_id, pc)) {
+            return false;
+        }
+        let Some(ConstructFeedback::Target(target)) = self.construct_sites.get(&(code_id, pc))
+        else {
+            return true;
+        };
+        let Some(target_key) = target.target_key() else {
+            return !matches!(target, ConstructTarget::Array { argc: a, .. } if *a == argc);
+        };
+        if target_key.arguments != argc {
+            return true;
+        }
+        let Some(Some(candidate)) = self.functions.get(&target_key) else {
+            return true;
+        };
+        if !candidate
+            .function
+            .same_origin(&function.realm, function.runnable.as_ref())
+        {
+            return true;
+        }
+        match target {
+            ConstructTarget::Direct { .. } => {
+                !candidate.function.code().has_prototype_property()
+                    || candidate.function.plan.needs_vm_frame
+            }
+            #[cfg(not(feature = "trace"))]
+            ConstructTarget::ApplyForward { .. } => {
+                !candidate.function.plan.is_pure_constructor_candidate()
+            }
+            ConstructTarget::Array { .. } => unreachable!("handled above"),
+        }
+    }
+
     fn has_unresolved_construct(&self, function: &Function) -> bool {
         if !function.plan.materializes {
             return false;
         }
         let code_id = function.code().debug_id;
-        for (pc, argc) in function.plan.construct_sites() {
-            let Some(ConstructFeedback::Target(target)) = self.construct_sites.get(&(code_id, pc))
-            else {
-                return true;
-            };
-            let Some(target_key) = target.target_key() else {
-                if !matches!(target, ConstructTarget::Array { argc: a, .. } if *a == argc) {
-                    return true;
-                }
-                continue;
-            };
-            if target_key.arguments != argc {
-                return true;
-            }
-            let Some(Some(candidate)) = self.functions.get(&target_key) else {
-                return true;
-            };
-            if !candidate
-                .function
-                .same_origin(&function.realm, function.runnable.as_ref())
-            {
-                return true;
-            }
-            match target {
-                ConstructTarget::Direct { .. } => {
-                    if !candidate.function.code().has_prototype_property() {
-                        return true;
-                    }
-                    if !candidate.function.plan.is_pure_constructor_candidate()
-                        && (self.has_boundary_call(&candidate.function)
-                            || candidate.target.materializes.get()
-                            || candidate
-                                .artifact
-                                .as_ref()
-                                .is_some_and(|artifact| artifact.may_materialize()))
-                    {
-                        return true;
-                    }
-                }
-                #[cfg(not(feature = "trace"))]
-                ConstructTarget::ApplyForward { .. } => {
-                    if !candidate.function.plan.is_pure_constructor_candidate() {
-                        return true;
-                    }
-                }
-                ConstructTarget::Array { .. } => unreachable!("handled above"),
-            }
-        }
-        false
+        function
+            .plan
+            .construct_sites()
+            .any(|(pc, argc)| self.is_unresolved_construct_site(function, code_id, pc, argc))
     }
 
     fn refresh_for_exit(
@@ -2744,14 +3478,56 @@ impl Tier {
         let Some(Some(caller)) = self.functions.get(&exit_caller) else {
             return false;
         };
-        if !in_entry && caller.artifact.is_none() {
-            return false;
+        let max_versions = MAX_VERSIONS + MAX_FEEDBACK_REFRESHES + u8::from(from_loop);
+        let caller_active = caller
+            .artifact
+            .as_ref()
+            .is_some_and(|art| art.enabled.get() != 0);
+        if !in_entry && !caller_active {
+            let hosts: Vec<Key> = self
+                .functions
+                .iter()
+                .filter_map(|(&host_key, slot)| {
+                    let host = slot.as_ref()?;
+                    let art = host.artifact.as_ref()?;
+                    (host_key != entry
+                        && art.enabled.get() != 0
+                        && art.dependencies.inlined_caller(exit_caller)
+                        && host.versions < max_versions)
+                        .then_some(host_key)
+                })
+                .collect();
+            if hosts.is_empty() {
+                if caller.artifact.is_none() {
+                    return false;
+                }
+            } else {
+                let caller_depth_capped = caller.depth_capped;
+                let host_warmup = if caller_depth_capped { 1 } else { 2 };
+                for host_key in hosts {
+                    if let Some(Some(host)) = self.functions.get_mut(&host_key) {
+                        if let Some(art) = &host.artifact {
+                            art.refresh_call_targets();
+                        }
+                        if caller_depth_capped {
+                            host.depth_capped = true;
+                        }
+                        host.next_compile = host.calls.saturating_add(host_warmup);
+                        host.allow_feedback_refresh();
+                        host.dependency_refresh = true;
+                        if host.function.plan.has_loop_count {
+                            host.loop_refresh = true;
+                        }
+                    }
+                }
+                return true;
+            }
         }
         let Some(Some(owner)) = self.functions.get(&entry) else {
             return false;
         };
+        let depth_capped = caller.depth_capped || owner.depth_capped;
         let direct = !in_entry || artifact.dependencies.calls_target(&caller.target);
-        let max_versions = MAX_VERSIONS + MAX_FEEDBACK_REFRESHES + u8::from(from_loop);
         if caller.versions >= max_versions {
             return false;
         }
@@ -2767,8 +3543,17 @@ impl Tier {
                 owner.loop_refresh = true;
             }
         }
-        let warmup_calls = if in_entry { 8 } else { 2 };
+        let warmup_calls = if depth_capped {
+            1
+        } else if in_entry {
+            8
+        } else {
+            2
+        };
         if let Some(Some(caller)) = self.functions.get_mut(&exit_caller) {
+            if depth_capped {
+                caller.depth_capped = true;
+            }
             caller.next_compile = caller.calls.saturating_add(warmup_calls);
             caller.allow_feedback_refresh();
             if direct {
@@ -2779,6 +3564,9 @@ impl Tier {
             && exit_caller != entry
             && let Some(Some(owner)) = self.functions.get_mut(&entry)
         {
+            if depth_capped {
+                owner.depth_capped = true;
+            }
             owner.next_compile = owner.calls.saturating_add(warmup_calls);
             owner.allow_feedback_refresh();
             if direct {
@@ -2812,6 +3600,9 @@ impl Tier {
         ) {
             Self::observe_construct_site(&mut self.construct_sites, exit.code, exit.pc, target)
         } else {
+            if is_uncompiled_lazy_function(&caller_realm, &exit.callee) {
+                return false;
+            }
             if let Some(existing) = self.construct_sites.get_mut(&site)
                 && let ConstructFeedback::Target(current) = existing
                 && !current.matches_callee(&exit.callee, exit.arguments)
@@ -2829,26 +3620,38 @@ impl Tier {
         let Some(Some(caller)) = self.functions.get(&exit.caller) else {
             return false;
         };
-        let target_key = match self.construct_sites.get(&site) {
-            Some(ConstructFeedback::Target(target)) => target.target_key(),
-            _ => None,
+        let (is_direct, target_key) = match self.construct_sites.get(&site) {
+            Some(ConstructFeedback::Target(target)) => (
+                matches!(target, ConstructTarget::Direct { .. }),
+                target.target_key(),
+            ),
+            _ => (false, None),
         };
         if let Some(key) = target_key
             && let Some(Some(candidate)) = self.functions.get(&key)
         {
-            let target_materializes = self.has_boundary_call(&candidate.function)
-                || candidate.target.materializes.get()
-                || candidate
-                    .artifact
-                    .as_ref()
-                    .is_some_and(|target_artifact| target_artifact.may_materialize());
-            let target_retired = !candidate.target.is_pure_active()
+            let target_disallowed = if is_direct {
+                candidate.function.plan.needs_vm_frame
+            } else {
+                self.has_boundary_call(&candidate.function)
+                    || candidate.target.materializes.get()
+                    || candidate
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|target_artifact| target_artifact.may_materialize())
+            };
+            let target_active = if is_direct {
+                candidate.target.is_active()
+            } else {
+                candidate.target.is_pure_active()
+            };
+            let target_retired = !target_active
                 && (candidate.versions >= candidate.version_limit()
                     || candidate
                         .artifact
                         .as_ref()
                         .is_some_and(|target_artifact| !target_artifact.retry.get()));
-            if target_materializes || target_retired {
+            if target_disallowed || target_retired {
                 return self.record_boundary_call(exit, entry, artifact, from_loop);
             }
         }
@@ -2864,14 +3667,30 @@ impl Tier {
             _ => false,
         };
         if !changed {
-            let compiled = artifact.dependencies.has_construct_site(exit.code, exit.pc)
-                || caller.artifact.as_ref().is_some_and(|caller_artifact| {
-                    caller_artifact
-                        .dependencies
-                        .has_construct_site(exit.code, exit.pc)
-                });
-            if compiled || !target_ready {
+            let in_entry =
+                exit.caller == entry || artifact.dependencies.inlined_caller(exit.caller);
+            let compiled = if in_entry {
+                artifact.dependencies.has_construct_site(exit.code, exit.pc)
+            } else if let Some(caller_artifact) =
+                caller.artifact.as_ref().filter(|a| a.enabled.get() != 0)
+            {
+                caller_artifact
+                    .dependencies
+                    .has_construct_site(exit.code, exit.pc)
+            } else {
+                self.functions.values().flatten().any(|host| {
+                    host.artifact.as_ref().is_some_and(|art| {
+                        art.enabled.get() != 0
+                            && art.dependencies.inlined_caller(exit.caller)
+                            && art.dependencies.has_construct_site(exit.code, exit.pc)
+                    })
+                })
+            };
+            if compiled {
                 return false;
+            }
+            if !target_ready {
+                return self.record_boundary_call(exit, entry, artifact, from_loop);
             }
         }
         if !self.refresh_for_exit(exit.caller, entry, artifact, from_loop) {
@@ -2879,7 +3698,11 @@ impl Tier {
         }
         if let Some(key) = target_key
             && let Some(Some(target)) = self.functions.get_mut(&key)
-            && !target.target.is_pure_active()
+            && !(if is_direct {
+                target.target.is_active()
+            } else {
+                target.target.is_pure_active()
+            })
         {
             target.dependency_refresh = true;
         }
@@ -2894,8 +3717,41 @@ impl Tier {
         from_loop: bool,
     ) -> bool {
         let site = (exit.code, exit.pc);
-        if self.boundary_calls.len() >= MAX_SITES || !self.boundary_calls.insert(site) {
+        let inserted = if self.boundary_calls.contains(&site) {
+            false
+        } else if self.boundary_calls.len() < MAX_SITES {
+            self.boundary_calls.insert(site);
+            true
+        } else {
             return false;
+        };
+        if !inserted {
+            let in_entry =
+                exit.caller == entry || artifact.dependencies.inlined_caller(exit.caller);
+            let compiled = if in_entry {
+                artifact.dependencies.has_boundary_site(exit.code, exit.pc)
+            } else if let Some(caller_artifact) = self
+                .functions
+                .get(&exit.caller)
+                .and_then(Option::as_ref)
+                .and_then(|caller| caller.artifact.as_ref())
+                .filter(|a| a.enabled.get() != 0)
+            {
+                caller_artifact
+                    .dependencies
+                    .has_boundary_site(exit.code, exit.pc)
+            } else {
+                self.functions.values().flatten().any(|host| {
+                    host.artifact.as_ref().is_some_and(|art| {
+                        art.enabled.get() != 0
+                            && art.dependencies.inlined_caller(exit.caller)
+                            && art.dependencies.has_boundary_site(exit.code, exit.pc)
+                    })
+                })
+            };
+            if compiled {
+                return false;
+            }
         }
         self.refresh_for_exit(exit.caller, entry, artifact, from_loop)
     }
@@ -2957,12 +3813,15 @@ impl Tier {
             (&exit.callee, exit.arguments)
         };
         let Some(key) = Key::from_value(target_val, target_argc) else {
+            if is_uncompiled_lazy_function(&caller_realm, target_val) {
+                return false;
+            }
             return self.record_boundary_call(exit, entry, artifact, from_loop);
         };
         if Self::remember_function(
             &mut self.functions,
             &mut self.stats,
-            &mut self.max_frame_stack,
+            &self.max_frame_stack,
             self.threshold,
             &caller_realm,
             key,
@@ -3016,14 +3875,27 @@ impl Tier {
             key == exit.caller || target.target.is_active() || self.can_inline_callee(target);
         let mut promote_target = false;
         if !observed {
-            let compiled = artifact
-                .dependencies
-                .has_call_target(exit.code, exit.pc, key)
-                || caller.artifact.as_ref().is_some_and(|caller_artifact| {
-                    caller_artifact
-                        .dependencies
-                        .has_call_target(exit.code, exit.pc, key)
-                });
+            let in_entry =
+                exit.caller == entry || artifact.dependencies.inlined_caller(exit.caller);
+            let compiled = if in_entry {
+                artifact
+                    .dependencies
+                    .has_call_target(exit.code, exit.pc, key)
+            } else if let Some(caller_artifact) =
+                caller.artifact.as_ref().filter(|a| a.enabled.get() != 0)
+            {
+                caller_artifact
+                    .dependencies
+                    .has_call_target(exit.code, exit.pc, key)
+            } else {
+                self.functions.values().flatten().any(|host| {
+                    host.artifact.as_ref().is_some_and(|art| {
+                        art.enabled.get() != 0
+                            && art.dependencies.inlined_caller(exit.caller)
+                            && art.dependencies.has_call_target(exit.code, exit.pc, key)
+                    })
+                })
+            };
             if compiled {
                 if !target.target.is_active()
                     && target.versions < target.version_limit()
@@ -3034,13 +3906,19 @@ impl Tier {
                         .as_ref()
                         .is_some_and(|target_artifact| target_artifact.retry.get())
                 {
+                    let caller_depth_capped = caller.depth_capped;
                     let compile_target = {
                         let Some(Some(target)) = self.functions.get_mut(&key) else {
                             return false;
                         };
                         target.calls = target.calls.saturating_add(1);
-                        let cap = target.calls.saturating_add(8);
-                        target.next_compile = target.next_compile.min(cap);
+                        if target.depth_capped || caller_depth_capped {
+                            target.depth_capped = true;
+                            target.next_compile = target.calls;
+                        } else {
+                            let cap = target.calls.saturating_add(8);
+                            target.next_compile = target.next_compile.min(cap);
+                        }
                         if target.calls >= target.next_compile {
                             target.next_compile = target
                                 .calls
@@ -3105,16 +3983,50 @@ impl Tier {
         key: Key,
         argc: usize,
         pc: u32,
+        at_native_depth_cap: bool,
         viable: &mut bool,
     ) -> Option<(Key, Gc<Artifact>)> {
-        let value = ctx.vm.stack.calling_convention_get_function(argc);
         let caller = ctx.vm.frame();
         let caller_code = caller.code_block().debug_id;
+        if let Some(entry) = self.functions.get(&key) {
+            let Some(candidate) = entry.as_ref() else {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            };
+            if !candidate.function.same_frame_origin(caller) {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            }
+            Self::observe(&mut self.sites, caller_code, pc, key);
+            if (candidate.function.plan.needs_vm_frame
+                || matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full)))
+                && self.boundary_calls.len() < MAX_SITES
+            {
+                self.boundary_calls.insert((caller_code, pc));
+            }
+            if let Some(artifact) = &candidate.artifact
+                && artifact.enabled.get() != 0
+            {
+                let needs_loop_upgrade = candidate.function.plan.has_loop_count
+                    && !self.hot_loops.is_empty()
+                    && self.hot_loops.contains(&candidate.function.code().debug_id)
+                    && (!artifact.reclaims_roots || artifact.dependencies.has_retired_callee());
+                if !needs_loop_upgrade {
+                    *viable = true;
+                    return Some((key, Gc::clone(artifact)));
+                }
+            }
+        }
+        let value = ctx.vm.stack.calling_convention_get_function(argc);
         let function = {
             let Some(candidate) = Self::remember_function(
                 &mut self.functions,
                 &mut self.stats,
-                &mut self.max_frame_stack,
+                &self.max_frame_stack,
                 self.threshold,
                 &caller.realm,
                 key,
@@ -3132,7 +4044,8 @@ impl Tier {
                 return None;
             }
             Self::observe(&mut self.sites, caller_code, pc, key);
-            if matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full))
+            if (candidate.function.plan.needs_vm_frame
+                || matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full)))
                 && self.boundary_calls.len() < MAX_SITES
             {
                 self.boundary_calls.insert((caller_code, pc));
@@ -3140,8 +4053,9 @@ impl Tier {
             Gc::clone(&candidate.function)
         };
         if function.plan.has_loop_count
-            && !self.has_unresolved_construct(&function)
+            && !self.hot_loops.is_empty()
             && self.hot_loops.contains(&function.code().debug_id)
+            && !self.has_unresolved_construct(&function)
             && let Some(artifact) = self.loop_artifact(key)
         {
             *viable = true;
@@ -3161,14 +4075,30 @@ impl Tier {
             return None;
         }
         *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
+        if at_native_depth_cap {
+            candidate.depth_capped = true;
+        }
         candidate.calls = candidate.calls.saturating_add(1);
-        if candidate.calls != candidate.next_compile
+        let warm_loop_ready = candidate.artifact.is_none()
+            && candidate.next_compile == self.threshold
+            && !candidate.function.plan.needs_vm_frame
+            && candidate.function.plan.bytecodes <= 256
+            && !self.warm_loops.is_empty()
+            && self
+                .warm_loops
+                .contains(&candidate.function.code().debug_id);
+        let depth_cap_ready = at_native_depth_cap
+            && candidate.artifact.is_none()
+            && candidate.next_compile == self.threshold
+            && candidate.calls >= 2
+            && (candidate.function.plan.has_loop_count || candidate.function.plan.has_nested_calls);
+        if (!warm_loop_ready && !depth_cap_ready && candidate.calls != candidate.next_compile)
             || self.work >= MAX_WORK
             || self.code_bytes >= MAX_CODE_BYTES
         {
             return None;
         }
-        if candidate.calls == self.threshold {
+        if warm_loop_ready || depth_cap_ready || candidate.calls == self.threshold {
             self.stats.hot += 1;
             self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
         }
@@ -3185,6 +4115,7 @@ impl Tier {
         Some((key, artifact))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn entry_for_function_call(
         &mut self,
         ctx: &Context,
@@ -3192,17 +4123,63 @@ impl Tier {
         raw_argc: usize,
         pc: u32,
         this_is_object: bool,
+        at_native_depth_cap: bool,
         viable: &mut bool,
     ) -> Option<PreparedEntry> {
         let fn_call_val = ctx.vm.stack.calling_convention_get_function(raw_argc);
-        let value = ctx.vm.stack.calling_convention_get_this(raw_argc);
         let caller = ctx.vm.frame();
         let caller_code = caller.code_block().debug_id;
+        if let Some(entry) = self.functions.get(&key) {
+            let Some(candidate) = entry.as_ref() else {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            };
+            if !candidate.function.same_frame_origin(caller)
+                || (!candidate.function.code().strict() && !this_is_object)
+            {
+                if self.boundary_calls.len() < MAX_SITES {
+                    self.boundary_calls.insert((caller_code, pc));
+                }
+                return None;
+            }
+            Self::observe_fn_call_site(&mut self.fn_call_sites, caller_code, pc, fn_call_val, key);
+            if (candidate.function.plan.needs_vm_frame
+                || matches!(
+                    self.fn_call_sites.get(&(caller_code, pc)),
+                    Some((_, Feedback::Full))
+                ))
+                && self.boundary_calls.len() < MAX_SITES
+            {
+                self.boundary_calls.insert((caller_code, pc));
+            }
+            if let Some(artifact) = &candidate.artifact
+                && artifact.enabled.get() != 0
+            {
+                let needs_loop_upgrade = candidate.function.plan.has_loop_count
+                    && !self.hot_loops.is_empty()
+                    && self.hot_loops.contains(&candidate.function.code().debug_id)
+                    && (!artifact.reclaims_roots || artifact.dependencies.has_retired_callee());
+                if !needs_loop_upgrade {
+                    *viable = true;
+                    return Some(PreparedEntry {
+                        key,
+                        artifact: Gc::clone(artifact),
+                        max_frame_stack: Rc::clone(&self.max_frame_stack),
+                        profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+                        #[cfg(test)]
+                        collect: self.collect,
+                    });
+                }
+            }
+        }
+        let value = ctx.vm.stack.calling_convention_get_this(raw_argc);
         let function = {
             let Some(candidate) = Self::remember_function(
                 &mut self.functions,
                 &mut self.stats,
-                &mut self.max_frame_stack,
+                &self.max_frame_stack,
                 self.threshold,
                 &caller.realm,
                 key,
@@ -3222,18 +4199,21 @@ impl Tier {
                 return None;
             }
             Self::observe_fn_call_site(&mut self.fn_call_sites, caller_code, pc, fn_call_val, key);
-            if matches!(
-                self.fn_call_sites.get(&(caller_code, pc)),
-                Some((_, Feedback::Full))
-            ) && self.boundary_calls.len() < MAX_SITES
+            if (candidate.function.plan.needs_vm_frame
+                || matches!(
+                    self.fn_call_sites.get(&(caller_code, pc)),
+                    Some((_, Feedback::Full))
+                ))
+                && self.boundary_calls.len() < MAX_SITES
             {
                 self.boundary_calls.insert((caller_code, pc));
             }
             Gc::clone(&candidate.function)
         };
         let artifact = if function.plan.has_loop_count
-            && !self.has_unresolved_construct(&function)
+            && !self.hot_loops.is_empty()
             && self.hot_loops.contains(&function.code().debug_id)
+            && !self.has_unresolved_construct(&function)
             && let Some(artifact) = self.loop_artifact(key)
         {
             *viable = true;
@@ -3264,53 +4244,57 @@ impl Tier {
                     }
                     candidate.next_compile = candidate.next_compile.saturating_mul(2);
                     let function = Gc::clone(&candidate.function);
-                    match self.compile(&function, false) {
-                        Some(artifact) => artifact,
-                        None => {
-                            if let Some(Some(candidate)) = self.functions.get_mut(&key)
-                                && let Some(artifact) = &candidate.artifact
-                            {
-                                artifact.retry.set(false);
-                            }
-                            return None;
-                        }
-                    }
-                }
-            } else {
-                if candidate.versions >= candidate.version_limit() {
-                    return None;
-                }
-                *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
-                candidate.calls = candidate.calls.saturating_add(1);
-                if candidate.calls != candidate.next_compile
-                    || self.work >= MAX_WORK
-                    || self.code_bytes >= MAX_CODE_BYTES
-                {
-                    return None;
-                }
-                if candidate.calls == self.threshold {
-                    self.stats.hot += 1;
-                    self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
-                }
-                candidate.next_compile = candidate.next_compile.saturating_mul(2);
-                let function = Gc::clone(&candidate.function);
-                match self.compile(&function, false) {
-                    Some(artifact) => artifact,
-                    None => {
+                    let Some(artifact) = self.compile(&function, false) else {
                         if let Some(Some(candidate)) = self.functions.get_mut(&key)
                             && let Some(artifact) = &candidate.artifact
                         {
                             artifact.retry.set(false);
                         }
                         return None;
-                    }
+                    };
+                    artifact
                 }
+            } else {
+                if candidate.versions >= candidate.version_limit() {
+                    return None;
+                }
+                *viable = self.work < MAX_WORK && self.code_bytes < MAX_CODE_BYTES;
+                if at_native_depth_cap {
+                    candidate.depth_capped = true;
+                }
+                candidate.calls = candidate.calls.saturating_add(1);
+                let depth_cap_ready = at_native_depth_cap
+                    && candidate.next_compile == self.threshold
+                    && candidate.calls >= 2
+                    && (candidate.function.plan.has_loop_count
+                        || candidate.function.plan.has_nested_calls);
+                if (!depth_cap_ready && candidate.calls != candidate.next_compile)
+                    || self.work >= MAX_WORK
+                    || self.code_bytes >= MAX_CODE_BYTES
+                {
+                    return None;
+                }
+                if depth_cap_ready || candidate.calls == self.threshold {
+                    self.stats.hot += 1;
+                    self.stats.hot_small += u64::from(candidate.function.plan.inlineable());
+                }
+                candidate.next_compile = candidate.next_compile.saturating_mul(2);
+                let function = Gc::clone(&candidate.function);
+                let Some(artifact) = self.compile(&function, false) else {
+                    if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                        && let Some(artifact) = &candidate.artifact
+                    {
+                        artifact.retry.set(false);
+                    }
+                    return None;
+                };
+                artifact
             }
         };
         Some(PreparedEntry {
             key,
             artifact,
-            max_frame_stack: self.max_frame_stack,
+            max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             #[cfg(test)]
             collect: self.collect,
@@ -3355,10 +4339,34 @@ impl Tier {
             return None;
         }
         let target = Rc::clone(&candidate.target);
+        let pre_created_shape_target = if candidate.shape_target.is_none() {
+            if let Some(written_globals) = graph::estimate_shape_target(self, function) {
+                let st = Rc::new(ShapeTarget::new(written_globals));
+                if let Some(Some(candidate)) = self.functions.get_mut(&key) {
+                    candidate.shape_target = Some(Rc::clone(&st));
+                }
+                Some(st)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        graph::seed_feedback(self, function);
+        let parent_depth_capped = self
+            .functions
+            .get(&key)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.depth_capped);
         if !ancestors.is_full() {
             let nested = !ancestors.is_empty();
             ancestors.push(key);
             for dependency in graph::dependencies(self, function, nested || from_loop) {
+                if parent_depth_capped
+                    && let Some(Some(dep)) = self.functions.get_mut(&dependency.key)
+                {
+                    dep.depth_capped = true;
+                }
                 if self
                     .compile_candidate(&dependency, ancestors, from_loop)
                     .is_some()
@@ -3373,20 +4381,37 @@ impl Tier {
             }
             ancestors.pop();
         }
-        if self.work >= MAX_WORK || self.code_bytes >= MAX_CODE_BYTES {
+        let compiled = (|| {
+            if self.work >= MAX_WORK || self.code_bytes >= MAX_CODE_BYTES {
+                return None;
+            }
+            let plan = graph::select(self, function, ancestors)?;
+            let serial = self.serial;
+            self.serial += 1;
+            graph::compile(
+                self,
+                function,
+                &target,
+                &plan,
+                serial,
+                from_loop && ancestors.is_empty(),
+            )
+        })();
+        let Some(artifact) = compiled else {
+            if let Some(pre) = pre_created_shape_target {
+                pre.retire();
+                if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                    && candidate
+                        .shape_target
+                        .as_ref()
+                        .is_some_and(|existing| Rc::ptr_eq(existing, &pre))
+                {
+                    candidate.shape_target = None;
+                }
+                self.invalidate_retired_shape_callers();
+            }
             return None;
-        }
-        let plan = graph::select(self, function, ancestors)?;
-        let serial = self.serial;
-        self.serial += 1;
-        let artifact = graph::compile(
-            self,
-            function,
-            &target,
-            &plan,
-            serial,
-            from_loop && ancestors.is_empty(),
-        )?;
+        };
         let may_materialize = artifact.may_materialize();
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
@@ -3402,6 +4427,35 @@ impl Tier {
         if became_materializing {
             candidate.target.materializes.set(true);
         }
+        let mut shape_target_retired = false;
+        if !may_materialize && artifact.preserves_shapes {
+            let reuse = candidate.shape_target.as_ref().is_some_and(|existing| {
+                !existing.retired.get()
+                    && artifact
+                        .written_globals
+                        .is_subset_of(&existing.written_globals)
+            });
+            let published = if reuse {
+                let st = Rc::clone(candidate.shape_target.as_ref().expect("checked reuse"));
+                st.entry.set(artifact.entry as usize);
+                st
+            } else {
+                if let Some(old) = candidate.shape_target.take() {
+                    old.retire();
+                    shape_target_retired = true;
+                }
+                let st = Rc::new(ShapeTarget::with_entry(
+                    artifact.entry as usize,
+                    artifact.written_globals.clone(),
+                ));
+                candidate.shape_target = Some(Rc::clone(&st));
+                st
+            };
+            drop(artifact.shape_target.set(published));
+        } else if let Some(old) = candidate.shape_target.take() {
+            old.retire();
+            shape_target_retired = true;
+        }
         self.stats.compiled += 1;
         if became_materializing {
             for other in self.functions.values_mut().flatten() {
@@ -3416,9 +4470,27 @@ impl Tier {
                 }
             }
         }
+        if shape_target_retired {
+            self.invalidate_retired_shape_callers();
+        }
         Some(artifact)
     }
 
+    fn invalidate_retired_shape_callers(&mut self) {
+        for other in self.functions.values_mut().flatten() {
+            if let Some(other_artifact) = &other.artifact
+                && other_artifact.enabled.get() != 0
+                && other_artifact.dependencies.has_retired_shape_target()
+            {
+                other_artifact.refresh_call_targets();
+                other.dependency_refresh = true;
+                other.allow_feedback_refresh();
+                other.next_compile = other.calls.saturating_add(1);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn invoke(
         &mut self,
         ctx: &mut Context,
@@ -3426,13 +4498,14 @@ impl Tier {
         argc: usize,
         pc: u32,
         continuation: u32,
+        at_native_depth_cap: bool,
         viable: &mut bool,
     ) -> Option<Dispatch> {
-        let (key, artifact) = self.entry(ctx, key, argc, pc, viable)?;
+        let (key, artifact) = self.entry(ctx, key, argc, pc, at_native_depth_cap, viable)?;
         let entry = PreparedEntry {
             key,
             artifact,
-            max_frame_stack: self.max_frame_stack,
+            max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             #[cfg(test)]
             collect: self.collect,
@@ -3446,18 +4519,66 @@ impl Tier {
         Some(Dispatch::Complete(run.execution.into_outcome()))
     }
 
+    fn refresh_retired_callees(&mut self, artifact: &Artifact) -> bool {
+        if artifact.dependencies.has_materialized_pure_target()
+            || artifact.dependencies.has_retired_shape_target()
+        {
+            return false;
+        }
+        let mut to_refresh = Vec::new();
+        let mut waiting_warmup = false;
+        for dep in artifact.dependencies.functions() {
+            let key = dep.key;
+            let Some(Some(candidate)) = self.functions.get(&key) else {
+                continue;
+            };
+            if candidate.target.is_active() {
+                continue;
+            }
+            let retryable = candidate
+                .artifact
+                .as_ref()
+                .is_some_and(|dep_artifact| dep_artifact.retry.get())
+                && candidate.versions < candidate.version_limit();
+            if !retryable {
+                return false;
+            }
+            if candidate.calls >= candidate.next_compile {
+                if !to_refresh
+                    .iter()
+                    .any(|existing: &Gc<Function>| existing.key == key)
+                {
+                    to_refresh.push(Gc::clone(dep));
+                }
+            } else {
+                waiting_warmup = true;
+            }
+        }
+        for dep in to_refresh {
+            drop(self.compile(&dep, false));
+        }
+        artifact.enabled.get() != 0
+            && (!artifact.dependencies.has_retired_callee() || waiting_warmup)
+    }
+
     fn loop_artifact(&mut self, key: Key) -> Option<Gc<Artifact>> {
+        let existing = {
+            let candidate = self.functions.get(&key)?.as_ref()?;
+            candidate.artifact.as_ref().and_then(|artifact| {
+                (artifact.enabled.get() != 0 && artifact.reclaims_roots)
+                    .then(|| Gc::clone(artifact))
+            })
+        };
+        if let Some(artifact) = existing
+            && (!artifact.dependencies.has_retired_callee()
+                || self.refresh_retired_callees(&artifact))
+        {
+            return Some(artifact);
+        }
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         let retired_callee = candidate.artifact.as_ref().is_some_and(|artifact| {
             artifact.enabled.get() != 0 && artifact.dependencies.has_retired_callee()
         });
-        if let Some(artifact) = &candidate.artifact
-            && artifact.enabled.get() != 0
-            && artifact.reclaims_roots
-            && !retired_callee
-        {
-            return Some(Gc::clone(artifact));
-        }
         if candidate.versions > candidate.version_limit()
             || (candidate.loop_attempted && !candidate.loop_refresh && !retired_callee)
         {
@@ -3489,7 +4610,7 @@ impl Tier {
             let candidate = Self::remember_function(
                 &mut self.functions,
                 &mut self.stats,
-                &mut self.max_frame_stack,
+                &self.max_frame_stack,
                 self.threshold,
                 &frame.realm,
                 key,
@@ -3498,10 +4619,16 @@ impl Tier {
             Gc::clone(&candidate.function)
         };
         if !function.plan.has_loop_count
-            || self.has_unresolved_construct(&function)
+            || function.plan.needs_vm_frame
             || !function.same_frame_origin(frame)
         {
             return None;
+        }
+        if self.has_unresolved_construct(&function) {
+            graph::seed_feedback(self, &function);
+            if self.has_unresolved_construct(&function) {
+                return None;
+            }
         }
         let artifact = self.loop_artifact(key)?;
         if artifact.may_materialize() {
@@ -3510,7 +4637,7 @@ impl Tier {
         let entry = PreparedEntry {
             key,
             artifact,
-            max_frame_stack: self.max_frame_stack,
+            max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             #[cfg(test)]
             collect: self.collect,
@@ -3540,6 +4667,19 @@ impl Tier {
             artifact.misses.set(0);
             return;
         };
+        if let Some(mutated) = run.mutated_global {
+            self.mutated_globals.insert(mutated);
+            self.stats.exits += 1;
+            artifact.refresh_call_targets();
+            if let Some(Some(candidate)) = self.functions.get_mut(&entry.key) {
+                candidate.allow_feedback_refresh();
+                candidate.next_compile = candidate.calls.saturating_add(1);
+                if from_loop {
+                    candidate.loop_refresh = true;
+                }
+            }
+            return;
+        }
         let transient = call_exit
             .as_ref()
             .is_some_and(|call| self.observe_exit(call, entry.key, artifact, from_loop));
@@ -3562,12 +4702,26 @@ impl Tier {
         }
     }
 
-    fn record_fast_exit(&mut self, key: Key, artifact: &Gc<Artifact>, call_exit: Option<CallExit>) {
+    fn record_fast_exit(
+        &mut self,
+        key: Key,
+        artifact: &Gc<Artifact>,
+        call_exit: Option<&CallExit>,
+        mutated_global: Option<(usize, u32)>,
+    ) {
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
-        let transient = call_exit
-            .as_ref()
-            .is_some_and(|call| self.observe_exit(call, key, artifact, false));
+        if let Some(mutated) = mutated_global {
+            self.mutated_globals.insert(mutated);
+            self.stats.exits += 1;
+            artifact.refresh_call_targets();
+            if let Some(Some(candidate)) = self.functions.get_mut(&key) {
+                candidate.allow_feedback_refresh();
+                candidate.next_compile = candidate.calls.saturating_add(1);
+            }
+            return;
+        }
+        let transient = call_exit.is_some_and(|call| self.observe_exit(call, key, artifact, false));
         self.stats.exits += 1;
         if transient {
             return;
@@ -3586,7 +4740,48 @@ impl Tier {
     }
 }
 
+#[inline]
+fn cached_stack_floor(marker_addr: usize) -> Option<usize> {
+    thread_local! {
+        static STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    let (high, low) = STACK_BOUNDS.get();
+    if marker_addr <= high && marker_addr > low {
+        let remaining = marker_addr - low;
+        if remaining >= 4 * EXIT_RESERVE {
+            return Some(low.saturating_add(EXIT_RESERVE));
+        }
+    }
+    let remaining = stacker::remaining_stack()?;
+    let new_low = marker_addr.saturating_sub(remaining);
+    if remaining < 2 * EXIT_RESERVE {
+        return None;
+    }
+    STACK_BOUNDS.set((marker_addr, new_low));
+    Some(new_low.saturating_add(EXIT_RESERVE))
+}
+
 impl PreparedEntry {
+    fn can_prepare_materializing(&self, ctx: &Context) -> bool {
+        let artifact = &self.artifact;
+        let limits = ctx.runtime_limits();
+        let caller_depth = ctx.vm.frames.len() - 1;
+        let depth = caller_depth.saturating_add(
+            ctx.vm
+                .host_call_depth
+                .saturating_mul(limits.host_frame_cost()),
+        );
+        let mut max_depth = limits.recursion_limit().saturating_sub(depth);
+        let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
+        let per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
+        max_depth = max_depth.min(headroom.saturating_sub(per_frame + 1) / per_frame.max(1));
+        if max_depth == 0 || (!artifact.recursive && artifact.depth > max_depth) {
+            return false;
+        }
+        let marker = 0_u8;
+        cached_stack_floor(&raw const marker as usize).is_some()
+    }
+
     fn run<const MATERIALIZES: bool, const PREPARED: bool>(
         &self,
         ctx: &mut Context,
@@ -3594,6 +4789,13 @@ impl PreparedEntry {
         continuation: u32,
         tier: *mut Tier,
     ) -> Option<RunResult> {
+        struct ScopedActivation(MaybeUninit<Activation>);
+        impl Drop for ScopedActivation {
+            fn drop(&mut self) {
+                // SAFETY: initialized in-place immediately below before any early return.
+                unsafe { self.0.assume_init_drop() };
+            }
+        }
         let artifact = &self.artifact;
         debug_assert_eq!(MATERIALIZES, artifact.may_materialize());
         let limits = ctx.runtime_limits();
@@ -3603,17 +4805,14 @@ impl PreparedEntry {
                 .host_call_depth
                 .saturating_mul(limits.host_frame_cost()),
         );
-        let mut max_depth = limits.recursion_limit().saturating_sub(depth);
-        if MATERIALIZES || artifact.recursive || artifact.dependencies.has_dynamic_target() {
-            let per_frame = if MATERIALIZES {
-                graph::MAX_FRAME_STACK
-            } else if artifact.dependencies.has_dynamic_target() {
-                self.max_frame_stack.max(artifact.frame_stack)
-            } else {
-                artifact.frame_stack
-            };
-            let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
-            max_depth = max_depth.min(headroom.saturating_sub(1) / per_frame.max(1));
+        let recursion_budget = limits.recursion_limit().saturating_sub(depth);
+        let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
+        let remaining_stack = headroom.saturating_sub(1);
+        let entry_has_dynamic = artifact.dependencies.has_dynamic_target();
+        let entry_per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
+        let mut max_depth = recursion_budget;
+        if MATERIALIZES || artifact.recursive || entry_has_dynamic {
+            max_depth = max_depth.min(remaining_stack / entry_per_frame.max(1));
             if max_depth == 0 || (!artifact.recursive && artifact.depth > max_depth) {
                 return None;
             }
@@ -3624,42 +4823,61 @@ impl PreparedEntry {
         }
 
         let marker = 0_u8;
-        let remaining = stacker::remaining_stack()?;
-        if remaining < 2 * EXIT_RESERVE {
-            return None;
-        }
-        let stack_floor = (&raw const marker as usize)
-            .saturating_sub(remaining)
-            .saturating_add(EXIT_RESERVE);
+        let stack_floor = cached_stack_floor(&raw const marker as usize)?;
         let mut boundary = MATERIALIZES.then(|| Boundary {
             context: ptr::from_mut(ctx),
             continuation,
             outcome: None,
             retain_frame: artifact.retains_frame,
+            prepared: PREPARED,
             resumed_nested: false,
             caller: None,
         });
-        let mut activation = Activation {
-            context: ptr::from_mut(ctx),
-            tier,
-            roots: RootSlots::new(),
-            objects: ObjectRoots::new(),
-            exit_frames: Vec::new(),
-            construct_exit_indices: Vec::new(),
-            exit_virtuals: Vec::new(),
-            call_exit: None,
-            loop_deopt: None,
-            loop_entries: Cell::new(0),
-            loop_iterations: Cell::new(0),
-            loop_exits: Cell::new(0),
-            preempted: false,
-            boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
-            active_frame: ptr::null(),
-            max_depth,
-            stack_floor,
-            profile: self.profile,
+        let mut objects_slot = MaybeUninit::<ObjectRoots>::uninit();
+        // SAFETY: `ObjectRoots::slots` is `[UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS]`,
+        // which is valid uninitialized; initializing `len` completes `ObjectRoots`.
+        let objects: &ObjectRoots = unsafe {
+            let ptr = objects_slot.as_mut_ptr();
+            (&raw mut (*ptr).len).write(Cell::new(0));
+            objects_slot.assume_init_ref()
+        };
+        let mut activation_slot = ScopedActivation(MaybeUninit::<Activation>::uninit());
+        // SAFETY: every non-uninit field of `Activation` (including `roots.len`) is
+        // initialized in-place here without copying the 16KB `RootSlots` array.
+        let activation: &mut Activation = unsafe {
+            let ptr = activation_slot.0.as_mut_ptr();
+            (&raw mut (*ptr).objects).write(ptr::from_ref(objects));
+            (&raw mut (*ptr).context).write(ptr::from_mut(ctx));
+            (&raw mut (*ptr).tier).write(tier);
+            (&raw mut (*ptr).boundary)
+                .write(boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut));
+            (&raw mut (*ptr).active_frame).write(ptr::null());
+            (&raw mut (*ptr).active_environments).write(ptr::null());
+            (&raw mut (*ptr).max_depth).write(max_depth);
+            (&raw mut (*ptr).recursion_budget).write(recursion_budget);
+            (&raw mut (*ptr).remaining_stack).write(remaining_stack);
+            (&raw mut (*ptr).stack_base_depth).write(0);
+            (&raw mut (*ptr).frame_stack_cost).write(entry_per_frame);
+            (&raw mut (*ptr).tier_max_frame_stack).write(Rc::as_ptr(&self.max_frame_stack));
+            (&raw mut (*ptr).has_dynamic_target).write(entry_has_dynamic);
+            (&raw mut (*ptr).stack_floor).write(stack_floor);
+            (&raw mut (*ptr).profile).write(self.profile);
+            (&raw mut (*ptr).loop_entries).write(Cell::new(0));
+            (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
+            (&raw mut (*ptr).loop_exits).write(Cell::new(0));
+            (&raw mut (*ptr).preempted).write(false);
             #[cfg(test)]
-            collect: self.collect,
+            (&raw mut (*ptr).collect).write(self.collect);
+            (&raw mut (*ptr).exit_frames).write(Vec::new());
+            (&raw mut (*ptr).construct_exit_indices).write(Vec::new());
+            (&raw mut (*ptr).exit_environments).write(Vec::new());
+            (&raw mut (*ptr).exit_virtuals).write(Vec::new());
+            (&raw mut (*ptr).call_exit).write(None);
+            (&raw mut (*ptr).loop_deopt).write(None);
+            (&raw mut (*ptr).mutated_global_object).write(0);
+            (&raw mut (*ptr).mutated_global_index).write(0);
+            (&raw mut (*ptr).roots.len).write(Cell::new(0));
+            activation_slot.0.assume_init_mut()
         };
         let stack = &ctx.vm.stack;
         let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
@@ -3692,25 +4910,31 @@ impl PreparedEntry {
             *input = Value::borrowed(value);
         }
         let mut result = Value::undefined();
-        let completed = (artifact.entry)(
-            &raw mut activation,
-            inputs.as_ptr(),
-            inputs[0].bits,
-            inputs[2].bits,
-            inputs[3].bits,
-            &raw mut result,
-            1,
-        );
+        let completed = with_roots(objects, || {
+            (artifact.entry)(
+                ptr::from_mut(activation),
+                inputs.as_ptr(),
+                inputs[0].bits,
+                inputs[2].bits,
+                inputs[3].bits,
+                &raw mut result,
+                1,
+            )
+        });
         let finish = |execution: Execution, activation: &Activation| RunResult {
             execution,
             loop_entries: activation.loop_entries.get(),
             loop_iterations: activation.loop_iterations.get(),
             loop_exits: activation.loop_exits.get(),
+            mutated_global: (activation.mutated_global_object != 0).then_some((
+                activation.mutated_global_object,
+                activation.mutated_global_index as u32,
+            )),
         };
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
             if let Some(outcome) = boundary.outcome.take() {
-                return Some(finish(Execution::Boundary(outcome), &activation));
+                return Some(finish(Execution::Boundary(outcome), activation));
             }
             resumed_nested = boundary.resumed_nested;
             boundary.remove_frame(ctx);
@@ -3719,12 +4943,13 @@ impl PreparedEntry {
             // SAFETY: the VM inputs and activation roots are both still live.
             return Some(finish(
                 Execution::Return(unsafe { result.clone_value() }),
-                &activation,
+                activation,
             ));
         }
         let frames = std::mem::take(&mut activation.exit_frames);
         let construct_indices = std::mem::take(&mut activation.construct_exit_indices);
-        with_roots(&activation.objects, || {
+        let mut exit_environments = std::mem::take(&mut activation.exit_environments);
+        with_roots(objects, || {
             if !PREPARED {
                 ctx.vm.frame_mut().pc = continuation;
             }
@@ -3741,18 +4966,27 @@ impl PreparedEntry {
                     }
                     frame.restore_state(ctx);
                 } else {
-                    frame.restore(ctx, is_entry, construct_indices.contains(&orig_idx));
+                    let environments = exit_environments
+                        .iter()
+                        .position(|(idx, _)| *idx == orig_idx)
+                        .map(|pos| exit_environments.swap_remove(pos).1);
+                    frame.restore(
+                        ctx,
+                        is_entry,
+                        construct_indices.contains(&orig_idx),
+                        environments,
+                    );
                 }
             }
         });
         if activation.preempted {
-            return Some(finish(Execution::Preempted, &activation));
+            return Some(finish(Execution::Preempted, activation));
         }
         if resumed_nested {
-            return Some(finish(Execution::Boundary(Outcome::Exit), &activation));
+            return Some(finish(Execution::Boundary(Outcome::Exit), activation));
         }
         let call_exit = activation.call_exit.take();
-        Some(finish(Execution::GuardExit(call_exit), &activation))
+        Some(finish(Execution::GuardExit(call_exit), activation))
     }
 }
 
@@ -3900,10 +5134,11 @@ impl Value {
 }
 
 pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
-    const MIN_CUMULATIVE_LOOP_CALL_ITERATIONS: u64 = 96;
+    const MIN_CUMULATIVE_LOOP_CALL_ITERATIONS: u64 = 16;
+    const MIN_WARM_LOOP_CALL_ITERATIONS: u64 = 4;
     let frame = ctx.vm.frame();
     let count = frame.loop_iteration_count;
-    if count >= MIN_CUMULATIVE_LOOP_CALL_ITERATIONS
+    if count >= MIN_WARM_LOOP_CALL_ITERATIONS
         && frame.realm.addr() == ctx.active_jit_realm_addr
         && !frame.construct()
         && frame.code_block().is_ordinary()
@@ -3919,21 +5154,38 @@ pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
             }
             if count >= HOT_LOOP_ITERATIONS {
                 tier.loop_heat.remove(&id);
+                tier.warm_loop_heat.remove(&id);
                 tier.hot_loops.insert(id);
                 return;
             }
             if !has_ic {
                 return;
             }
-            if let Some((calls, total)) = tier.loop_heat.get_mut(&id) {
-                *calls = calls.saturating_add(1);
-                *total = total.saturating_add(count);
-                if *calls >= 4 && *total >= CUMULATIVE_LOOP_ITERATIONS {
-                    tier.loop_heat.remove(&id);
-                    tier.hot_loops.insert(id);
+            if count >= MIN_CUMULATIVE_LOOP_CALL_ITERATIONS {
+                if let Some((calls, total)) = tier.loop_heat.get_mut(&id) {
+                    *calls = calls.saturating_add(1);
+                    *total = total.saturating_add(count);
+                    if *calls >= 4 && *total >= CUMULATIVE_LOOP_ITERATIONS {
+                        tier.loop_heat.remove(&id);
+                        tier.warm_loop_heat.remove(&id);
+                        tier.hot_loops.insert(id);
+                        return;
+                    }
+                } else if tier.loop_heat.len() < MAX_FUNCTIONS {
+                    tier.loop_heat.insert(id, (1, count));
                 }
-            } else if tier.loop_heat.len() < MAX_FUNCTIONS {
-                tier.loop_heat.insert(id, (1, count));
+            }
+            if !tier.warm_loops.contains(&id) && tier.warm_loops.len() < MAX_FUNCTIONS {
+                if let Some((calls, total)) = tier.warm_loop_heat.get_mut(&id) {
+                    *calls = calls.saturating_add(1);
+                    *total = total.saturating_add(count);
+                    if *calls >= 16 && *total >= WARM_LOOP_ITERATIONS {
+                        tier.warm_loop_heat.remove(&id);
+                        tier.warm_loops.insert(id);
+                    }
+                } else if tier.warm_loop_heat.len() < MAX_FUNCTIONS {
+                    tier.warm_loop_heat.insert(id, (1, count));
+                }
             }
         });
     }
@@ -3989,6 +5241,10 @@ pub(in crate::jit) fn try_call_with_viability(
     if let Some(key) = Key::from_value(callee, argc) {
         return try_ordinary_call(ctx, key, argc, pc, next, viable);
     }
+    if is_uncompiled_lazy_function(&ctx.vm.frame().realm, callee) {
+        *viable = true;
+        return None;
+    }
     if callee
         .as_object_borrowed()
         .is_some_and(|object| BuiltInFunctionObject::is_call(&object))
@@ -4038,12 +5294,14 @@ fn try_function_prototype_call(
     let depth = ctx.vm.frames.len();
     let code_id = ctx.vm.frame().code_block().debug_id;
     let entry = with_native_backend(ctx, |ctx, backend| {
+        let at_native_depth_cap = backend.native_call_depth >= super::super::MAX_NATIVE_CALL_DEPTH;
         backend.optimizing.as_mut()?.entry_for_function_call(
             ctx,
             target_key,
             argc,
             pc,
             this_is_object,
+            at_native_depth_cap,
             viable,
         )
     })??;
@@ -4062,7 +5320,37 @@ fn try_function_prototype_call(
         ctx.vm.stack.push(arg);
     }
     let may_materialize = entry.artifact.may_materialize();
-    let run = if may_materialize {
+    let needs_vm_frame = entry.artifact.needs_vm_frame;
+    let run = if needs_vm_frame {
+        if entry.can_prepare_materializing(ctx) {
+            let callee_obj = ctx
+                .vm
+                .stack
+                .calling_convention_get_function(call_argc)
+                .as_object()
+                .expect("ordinary callee");
+            let this_obj = ctx
+                .vm
+                .stack
+                .calling_convention_get_this(call_argc)
+                .is_object();
+            ctx.vm.frame_mut().pc = next;
+            prepare_frame(ctx, &callee_obj, call_argc, this_obj, false);
+            Some(
+                entry
+                    .run::<true, true>(ctx, call_argc, next, ptr::null_mut())
+                    .unwrap_or(RunResult {
+                        execution: Execution::GuardExit(None),
+                        loop_entries: 0,
+                        loop_iterations: 0,
+                        loop_exits: 0,
+                        mutated_global: None,
+                    }),
+            )
+        } else {
+            None
+        }
+    } else if may_materialize {
         entry.run::<true, false>(ctx, call_argc, next, ptr::null_mut())
     } else {
         entry.run::<false, false>(ctx, call_argc, next, ptr::null_mut())
@@ -4094,10 +5382,17 @@ fn try_function_prototype_call(
     });
     match run.execution.into_outcome() {
         Outcome::Return(value) => {
-            ctx.vm.frame_mut().pc = next;
-            ctx.vm
-                .stack
-                .calling_convention_complete_fast_call(call_argc, value);
+            if needs_vm_frame {
+                let popped = ctx.vm.pop_frame().expect("prepared optimizing frame");
+                ctx.vm.stack.truncate_to_frame(&popped);
+                ctx.vm.frame_mut().pc = next;
+                ctx.vm.stack.push(value);
+            } else {
+                ctx.vm.frame_mut().pc = next;
+                ctx.vm
+                    .stack
+                    .calling_convention_complete_fast_call(call_argc, value);
+            }
             Some(u64::from(next))
         }
         Outcome::Exit => {
@@ -4132,17 +5427,43 @@ fn try_ordinary_call(
     let depth = ctx.vm.frames.len();
     let code_id = ctx.vm.frame().code_block().debug_id;
     let dispatch = with_native_backend(ctx, |ctx, backend| {
+        let at_native_depth_cap = backend.native_call_depth >= super::super::MAX_NATIVE_CALL_DEPTH;
         backend
             .optimizing
             .as_mut()?
-            .invoke(ctx, key, argc, pc, next, viable)
+            .invoke(ctx, key, argc, pc, next, at_native_depth_cap, viable)
     })??;
+    let mut prepared_frame = false;
     let outcome = match dispatch {
         Dispatch::Complete(outcome) => outcome,
         Dispatch::Materialize(entry) => {
-            // The constructor runs through the live baseline scheduler, so
-            // the backend must be accessible while generated code is paused.
-            let run = entry.run::<true, false>(ctx, argc, next, ptr::null_mut())?;
+            // The constructor or function-scoped callee runs with a live
+            // context/frame, so the backend must be accessible while paused.
+            let run = if entry.artifact.needs_vm_frame {
+                if !entry.can_prepare_materializing(ctx) {
+                    return None;
+                }
+                let callee_obj = ctx
+                    .vm
+                    .stack
+                    .calling_convention_get_function(argc)
+                    .as_object()?;
+                let this_obj = ctx.vm.stack.calling_convention_get_this(argc).is_object();
+                ctx.vm.frame_mut().pc = next;
+                prepare_frame(ctx, &callee_obj, argc, this_obj, false);
+                prepared_frame = true;
+                entry
+                    .run::<true, true>(ctx, argc, next, ptr::null_mut())
+                    .unwrap_or(RunResult {
+                        execution: Execution::GuardExit(None),
+                        loop_entries: 0,
+                        loop_iterations: 0,
+                        loop_exits: 0,
+                        mutated_global: None,
+                    })
+            } else {
+                entry.run::<true, false>(ctx, argc, next, ptr::null_mut())?
+            };
             with_native_backend(ctx, |_, backend| {
                 if let Some(tier) = &mut backend.optimizing {
                     tier.record(&entry, &run, false);
@@ -4153,10 +5474,17 @@ fn try_ordinary_call(
     };
     match outcome {
         Outcome::Return(value) => {
-            ctx.vm.frame_mut().pc = next;
-            ctx.vm
-                .stack
-                .calling_convention_complete_fast_call(argc, value);
+            if prepared_frame {
+                let popped = ctx.vm.pop_frame().expect("prepared optimizing frame");
+                ctx.vm.stack.truncate_to_frame(&popped);
+                ctx.vm.frame_mut().pc = next;
+                ctx.vm.stack.push(value);
+            } else {
+                ctx.vm.frame_mut().pc = next;
+                ctx.vm
+                    .stack
+                    .calling_convention_complete_fast_call(argc, value);
+            }
             Some(u64::from(next))
         }
         Outcome::Exit => {
@@ -4172,6 +5500,20 @@ fn try_ordinary_call(
         }
         Outcome::Status(status) => Some(status),
     }
+}
+
+fn is_uncompiled_lazy_function(realm: &Realm, value: &JsValue) -> bool {
+    let Some(object) = value.as_object_borrowed() else {
+        return false;
+    };
+    if !OrdinaryFunction::is_function_object(&object) {
+        return false;
+    }
+    object
+        .downcast_ref::<OrdinaryFunction>()
+        .is_some_and(|ordinary| {
+            *ordinary.realm() == *realm && ordinary.compiled_codeblock().is_none()
+        })
 }
 
 #[inline]
@@ -4203,7 +5545,9 @@ pub(in crate::jit) fn observe_construct(ctx: &mut Context, argc: usize, pc: u32)
             tier.classify_construct_target(&frame.realm, runnable.as_ref(), callee_val, argc)
         {
             Tier::observe_construct_site(&mut tier.construct_sites, caller_code, pc, target);
-        } else if tier.boundary_calls.len() < MAX_SITES {
+        } else if !is_uncompiled_lazy_function(&frame.realm, callee_val)
+            && tier.boundary_calls.len() < MAX_SITES
+        {
             tier.boundary_calls.insert(site);
         }
     });

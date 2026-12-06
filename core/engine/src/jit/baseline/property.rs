@@ -123,8 +123,7 @@ impl Access {
             emitter.ordinary_reads(vtable);
         }
 
-        let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
-        let index = emitter.initialized_index(cached, length);
+        let index = emitter.cached_index(cached);
         let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
         let slot = emitter.data_slot(data, index);
         let register = emitter.register(registers, self.value);
@@ -186,7 +185,6 @@ impl Access {
 #[derive(Clone, Copy)]
 pub(super) struct ReadReceiver {
     pub(super) shape: Value,
-    pub(super) length: Value,
     pub(super) data: Value,
     /// The internal methods of the object. Ordinary methods also allow a cached write.
     pub(super) vtable: Value,
@@ -201,20 +199,33 @@ impl ReadReceiver {
         emitter.ordinary_reads(vtable);
         Self {
             shape,
-            length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
             data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
             vtable,
         }
+    }
+
+    /// Verify receiver and load only its shared shape and vtable, skipping storage
+    /// header loads when an inherited fast path does not need own-slot storage.
+    pub(super) fn emit_shape_only(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+    ) -> (Value, Value) {
+        let mut emitter = Emitter { builder, miss };
+        let object = emitter.shared_object(boxed);
+        let shape = emitter.shape_identity(object);
+        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+        emitter.ordinary_reads(vtable);
+        (shape, vtable)
     }
 
     /// A receiver that an earlier guard verified to have `shape`.
     ///
     /// `vtable` is only read by the code that records facts, so it is any
     /// value here.
-    pub(super) const fn known(shape: Value, length: Value, data: Value, vtable: Value) -> Self {
+    pub(super) const fn known(shape: Value, data: Value, vtable: Value) -> Self {
         Self {
             shape,
-            length,
             data,
             vtable,
         }
@@ -230,22 +241,17 @@ impl ReadReceiver {
         )
     }
 
-    /// The slot at a fixed index. The receiver's layout, which the caller
-    /// compared, fixes the index. The storage can still be shorter.
+    /// The slot at a fixed index. The receiver's shared shape, which the caller
+    /// compared, fixes the index and guarantees that storage contains it.
     pub(super) fn indexed_slot(
         self,
         builder: &mut FunctionBuilder<'_>,
-        miss: Block,
+        _miss: Block,
         index: u32,
     ) -> Value {
-        let mut emitter = Emitter { builder, miss };
-        let index = emitter.builder.ins().iconst(types::I64, i64::from(index));
-        let initialized = emitter
-            .builder
+        builder
             .ins()
-            .icmp(IntCC::UnsignedLessThan, index, self.length);
-        emitter.guard(initialized);
-        emitter.data_slot(self.data, index)
+            .iadd_imm(self.data, i64::from(index) * size_of::<JsValue>() as i64)
     }
 
     pub(super) fn slot(
@@ -257,7 +263,7 @@ impl ReadReceiver {
         let mut emitter = Emitter { builder, miss };
         let (cached, expected) = emitter.cached_shape(cache);
         emitter.require_shape(self.shape, expected);
-        let index = emitter.initialized_index(cached, self.length);
+        let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }
 
@@ -401,7 +407,6 @@ impl ReadReceiver {
 #[derive(Clone, Copy)]
 pub(super) struct WriteReceiver {
     pub(super) shape: Value,
-    pub(super) length: Value,
     pub(super) data: Value,
 }
 
@@ -414,34 +419,19 @@ impl WriteReceiver {
         let shape = emitter.shape_identity(object);
         Self {
             shape,
-            length: emitter.storage(object, ObjectStorage::LENGTH_OFFSET),
             data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
         }
     }
 
     /// A receiver that an earlier guard verified for writes.
-    pub(super) const fn known(shape: Value, length: Value, data: Value) -> Self {
-        Self {
-            shape,
-            length,
-            data,
-        }
+    pub(super) const fn known(shape: Value, data: Value) -> Self {
+        Self { shape, data }
     }
 
-    pub(super) fn indexed_slot(
-        self,
-        builder: &mut FunctionBuilder<'_>,
-        miss: Block,
-        index: u32,
-    ) -> Value {
-        let mut emitter = Emitter { builder, miss };
-        let index = emitter.builder.ins().iconst(types::I64, i64::from(index));
-        let initialized = emitter
-            .builder
+    pub(super) fn indexed_slot(self, builder: &mut FunctionBuilder<'_>, index: u32) -> Value {
+        builder
             .ins()
-            .icmp(IntCC::UnsignedLessThan, index, self.length);
-        emitter.guard(initialized);
-        emitter.data_slot(self.data, index)
+            .iadd_imm(self.data, i64::from(index) * size_of::<JsValue>() as i64)
     }
 
     pub(super) fn slot(
@@ -455,30 +445,77 @@ impl WriteReceiver {
         emitter.require_shape(self.shape, expected);
         let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
         emitter.require(writable, 1);
-        let index = emitter.initialized_index(cached, self.length);
+        let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }
 }
 
-/// The storage length and data address of an object that an earlier guard
-/// verified.
+/// The storage data address of an object that an earlier guard verified.
 ///
 /// Only code that changes the object's layout moves its storage. The caller
 /// verifies the object again after such code.
-pub(super) fn verified_storage(builder: &mut FunctionBuilder<'_>, boxed: Value) -> (Value, Value) {
+pub(super) fn verified_storage_data(builder: &mut FunctionBuilder<'_>, boxed: Value) -> Value {
     let object = builder
         .ins()
         .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
     let storage = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
-    let [length, data] = [ObjectStorage::LENGTH_OFFSET, ObjectStorage::DATA_OFFSET].map(|field| {
-        builder.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            object,
-            (storage + field) as i32,
-        )
-    });
-    (length, data)
+    builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        object,
+        (storage + ObjectStorage::DATA_OFFSET) as i32,
+    )
+}
+
+/// Emit a 1-way runtime-mutable own-property lookup for a `UniqueShape` object.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unique_own_slot(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    boxed: Value,
+    slot_ptr: usize,
+    shape_offset: usize,
+    version_ptr_offset: usize,
+    version_offset: usize,
+    index_offset: usize,
+) -> Value {
+    let mut emitter = Emitter { builder, miss };
+    let kind = emitter
+        .builder
+        .ins()
+        .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
+    emitter.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+    let object = emitter
+        .builder
+        .ins()
+        .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
+    emitter.require_unborrowed(object);
+    let tag = emitter.load(types::I8, object, Emitter::SHAPE_OFFSET);
+    emitter.require(tag, Shape::JIT_UNIQUE_TAG);
+    let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+    emitter.ordinary_reads(vtable);
+    let cached = emitter.builder.ins().iconst(types::I64, slot_ptr as i64);
+    let expected_shape = emitter.load(types::I64, cached, shape_offset);
+    let actual_shape = emitter.shape_identity(object);
+    emitter.require_shape(actual_shape, expected_shape);
+    let version_ptr = emitter.load(types::I64, cached, version_ptr_offset);
+    let expected_version = emitter.load(types::I64, cached, version_offset);
+    let actual_version = emitter.load(types::I64, version_ptr, 0);
+    let version_ok = emitter
+        .builder
+        .ins()
+        .icmp(IntCC::Equal, actual_version, expected_version);
+    emitter.guard(version_ok);
+    let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
+    let raw_index = emitter.load(types::I32, cached, index_offset);
+    let index = emitter.builder.ins().uextend(types::I64, raw_index);
+    let initialized = emitter
+        .builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, index, length);
+    emitter.guard(initialized);
+    let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
+    emitter.data_slot(data, index)
 }
 
 /// Load the current storage only after checking the prototype chain and layout.
@@ -506,16 +543,18 @@ pub(super) fn inherited_slot_cached(
     entry: &NativeInheritedSlot,
     known: Option<StorageCache<'_>>,
 ) -> Value {
-    if let Some(cell) = &entry.chain_cell {
-        let mut emitter = Emitter { builder, miss };
-        let valid_ptr = emitter
-            .builder
-            .ins()
-            .iconst(types::I64, cell.valid_ptr() as i64);
-        let valid = emitter.load(types::I8, valid_ptr, 0);
-        emitter.guard(valid);
-    }
-    fixed_named_slot_cached(builder, miss, entry.prototype, &entry.field, known)
+    let chain_valid_ptr = entry
+        .chain_cell
+        .as_ref()
+        .map(|cell| cell.valid_ptr() as usize);
+    fixed_named_slot_cached_with_chain(
+        builder,
+        miss,
+        entry.prototype,
+        &entry.field,
+        chain_valid_ptr,
+        known,
+    )
 }
 
 /// The address of a slot of a fixed holder object, such as the global object
@@ -526,7 +565,7 @@ pub(super) fn fixed_named_slot(
     object: usize,
     field: &NativeNamedSlot,
 ) -> Value {
-    fixed_named_slot_cached(builder, miss, object, field, None)
+    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, None)
 }
 
 /// [`fixed_named_slot`] that can skip the holder checks.
@@ -541,6 +580,17 @@ pub(super) fn fixed_named_slot_cached(
     field: &NativeNamedSlot,
     known: Option<StorageCache<'_>>,
 ) -> Value {
+    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, known)
+}
+
+fn fixed_named_slot_cached_with_chain(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    object: usize,
+    field: &NativeNamedSlot,
+    chain_valid_ptr: Option<usize>,
+    known: Option<StorageCache<'_>>,
+) -> Value {
     let data = if let Some(StorageCache { variable, nonzero }) = known {
         let cached = builder.use_var(variable);
         let verify = builder.create_block();
@@ -550,14 +600,14 @@ pub(super) fn fixed_named_slot_cached(
             .ins()
             .brif(cached, ready, &[cached.into()], verify, &[]);
         builder.switch_to_block(verify);
-        let data = verified_holder_storage(builder, miss, object, field);
+        let data = verified_holder_storage(builder, miss, object, field, chain_valid_ptr);
         nonzero.push(data);
         builder.def_var(variable, data);
         builder.ins().jump(ready, &[data.into()]);
         builder.switch_to_block(ready);
         builder.block_params(ready)[0]
     } else {
-        verified_holder_storage(builder, miss, object, field)
+        verified_holder_storage(builder, miss, object, field, chain_valid_ptr)
     };
     // The guarded layout fixes this slot's index and guarantees that
     // the current backing allocation contains it.
@@ -571,8 +621,14 @@ fn verified_holder_storage(
     miss: Block,
     object: usize,
     field: &NativeNamedSlot,
+    chain_valid_ptr: Option<usize>,
 ) -> Value {
     let mut emitter = Emitter { builder, miss };
+    if let Some(valid_ptr) = chain_valid_ptr {
+        let valid_ptr = emitter.builder.ins().iconst(types::I64, valid_ptr as i64);
+        let valid = emitter.load(types::I8, valid_ptr, 0);
+        emitter.guard(valid);
+    }
     let holder = emitter.builder.ins().iconst(types::I64, object as i64);
     emitter.require_unborrowed(holder);
     let (tag, identity) = field.shape.jit_identity();
@@ -667,15 +723,9 @@ impl Emitter<'_, '_> {
         self.load(types::I64, object, storage + field)
     }
 
-    fn initialized_index(&mut self, cached: Value, length: Value) -> Value {
+    fn cached_index(&mut self, cached: Value) -> Value {
         let index = self.load(types::I32, cached, offset_of!(NativeOwnSlot, index));
-        let index = self.builder.ins().uextend(types::I64, index);
-        let initialized = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, index, length);
-        self.guard(initialized);
-        index
+        self.builder.ins().uextend(types::I64, index)
     }
 
     fn data_slot(&mut self, data: Value, index: Value) -> Value {

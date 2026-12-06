@@ -3683,19 +3683,13 @@ impl Emitter<'_, '_> {
                         self.guard_fast(not_ordinary, miss);
                         let storage =
                             JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
-                        let length = self.builder.ins().load(
-                            types::I64,
-                            MemFlags::trusted(),
-                            object,
-                            (storage + ObjectStorage::LENGTH_OFFSET) as i32,
-                        );
                         let data = self.builder.ins().load(
                             types::I64,
                             MemFlags::trusted(),
                             object,
                             (storage + ObjectStorage::DATA_OFFSET) as i32,
                         );
-                        ReadReceiver::known(shape, length, data, vtable)
+                        ReadReceiver::known(shape, data, vtable)
                     });
                     for entry in &inherited {
                         let hit = self.builder.create_block();
