@@ -365,18 +365,26 @@ impl ObjectStorage {
         let len = self.length;
         let data = self.data.as_ptr();
         // SAFETY: Caller guarantees `start_idx < len` and slot holds a non-object heap pointer.
-        unsafe { ptr::drop_in_place(data.add(start_idx)) };
+        let first = unsafe { &mut *data.add(start_idx) };
+        if first.is_string() {
+            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+            unsafe { first.drop_string_in_place() };
+        } else {
+            // SAFETY: Non-object heap pointer is dropped once before deallocating.
+            unsafe { ptr::drop_in_place(first) };
+        }
         for i in (start_idx + 1)..len {
             // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-            let slot = unsafe { data.add(i) };
-            // SAFETY: Reading the value's tag bits only.
-            let value = unsafe { &*slot };
+            let value = unsafe { &mut *data.add(i) };
             if value.has_pointer() {
                 if value.is_object() {
                     Trace::run_finalizer(value);
+                } else if value.is_string() {
+                    // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+                    unsafe { value.drop_string_in_place() };
                 } else {
                     // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                    unsafe { ptr::drop_in_place(slot) };
+                    unsafe { ptr::drop_in_place(value) };
                 }
             }
         }

@@ -269,6 +269,27 @@ impl JsValue {
         }
     }
 
+    /// Drops a known-string [`JsValue`] in place without dispatching through generic pointer drop.
+    ///
+    /// # Safety
+    ///
+    /// `self.is_string()` must be `true`, and `self` must not be accessed or dropped again.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn drop_string_in_place(&mut self) {
+        debug_assert!(self.is_string());
+        #[cfg(not(feature = "jsvalue-enum"))]
+        // SAFETY: Caller guarantees `self` holds a live `JsString` and will not drop it again.
+        unsafe {
+            self.0.drop_string_in_place();
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        // SAFETY: Caller guarantees `self` will not be dropped again.
+        unsafe {
+            std::ptr::drop_in_place(self);
+        }
+    }
+
     /// What `==` and `===` look at to tell the types of two values apart.
     #[cfg(not(feature = "trace"))]
     #[inline(always)]

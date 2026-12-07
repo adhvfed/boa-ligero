@@ -1,8 +1,17 @@
 use std::{cell::Cell, fmt};
 
-const MARK_MASK: u32 = 1 << (u32::BITS - 1);
-const NON_ROOTS_MASK: u32 = !MARK_MASK;
-const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
+pub(crate) const MARK_A: u32 = 1 << (u32::BITS - 1);
+pub(crate) const MARK_B: u32 = 1 << (u32::BITS - 2);
+pub(crate) const MARK_BITS: u32 = MARK_A | MARK_B;
+pub(crate) const NON_ROOTS_MASK: u32 = !MARK_BITS;
+
+/// Bit 30 of `ref_count`: set iff this box's vtable has `can_resurrect() == true`.
+///
+/// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
+/// increments (whose overflow guard triggers at `new_rc <= 0`, i.e., `0x7fff_ffff -> 0x8000_0000`),
+/// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()`.
+pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
+const REF_COUNT_MASK: u32 = CAN_RESURRECT_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,8 +24,9 @@ pub(crate) enum PreSweepState {
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
 /// Mark/Sweep as well as a pointer to the next node in the heap.
 ///
-/// `ref_count` is the number of Gc instances, and `non_root_count` is the number of
-/// Gc instances in the heap. `non_root_count` also includes Mark Flag bit.
+/// `ref_count` is the number of Gc instances in bits `0..30`, plus `CAN_RESURRECT_BIT` in bit 30.
+/// `non_root_count` is the number of Gc instances in the heap in bits `0..30`, plus the 2-bit
+/// alternating Mark Epoch flag in bits `30..32`.
 ///
 /// The next node is set by the `Allocator` during initialization and by the
 /// `Collector` during the sweep phase.
@@ -29,7 +39,7 @@ pub(crate) struct GcHeader {
 impl GcHeader {
     pub(crate) const REF_COUNT_OFFSET: usize = std::mem::offset_of!(Self, ref_count);
 
-    /// Creates a new [`GcHeader`] with a root of 1 and next set to None.
+    /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 1.
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
@@ -38,10 +48,42 @@ impl GcHeader {
         }
     }
 
+    /// Creates a new [`GcHeader`] with a ref count of 1 and `CAN_RESURRECT_BIT` set iff
+    /// `can_resurrect` is `true`.
+    #[inline]
+    pub(crate) const fn new_with_resurrect(can_resurrect: bool) -> Self {
+        Self {
+            ref_count: Cell::new(if can_resurrect {
+                CAN_RESURRECT_BIT | 1
+            } else {
+                1
+            }),
+            non_root_count: Cell::new(0),
+        }
+    }
+
+    /// Returns the raw `ref_count` word (including `CAN_RESURRECT_BIT`).
+    #[inline]
+    pub(crate) fn raw_ref_count(&self) -> u32 {
+        self.ref_count.get()
+    }
+
+    /// Returns whether this box's finalizer may resurrect dead allocations.
+    #[inline]
+    pub(crate) fn can_resurrect(&self) -> bool {
+        self.ref_count.get() & CAN_RESURRECT_BIT != 0
+    }
+
     /// Returns the [`GcHeader`]'s current ref count.
     #[inline]
     pub(crate) fn ref_count(&self) -> u32 {
-        self.ref_count.get()
+        self.ref_count.get() & REF_COUNT_MASK
+    }
+
+    /// Returns the raw `non_root_count` word (including the 2-bit mark epoch).
+    #[inline]
+    pub(crate) fn raw_non_root_count(&self) -> u32 {
+        self.non_root_count.get()
     }
 
     /// Returns the [`GcHeader`]'s current non-roots count
@@ -54,15 +96,17 @@ impl GcHeader {
     #[inline]
     pub(crate) fn inc_non_root_count(&self) {
         let non_root_count = self.non_root_count.get();
-        let ref_count = self.ref_count.get();
+        let ref_count = self.ref_count.get() & REF_COUNT_MASK;
 
-        // A marked object already lives through the collection. Its mark bit
-        // exceeds every valid reference count, so only unmarked targets are counted.
+        // A marked object already lives through the collection. Both mark bits
+        // (`MARK_A` and `MARK_B`) exceed every valid reference count (`<= REF_COUNT_MASK`),
+        // so only unmarked targets (which have `non_root_count` cleared to 0 before
+        // `trace_non_roots`) are counted.
         if non_root_count < ref_count {
             self.non_root_count.set(non_root_count + 1);
         } else {
             debug_assert!(
-                non_root_count & MARK_MASK != 0 || non_root_count == ref_count,
+                non_root_count & MARK_BITS != 0 || non_root_count == ref_count,
                 "non_root_count exceeded ref_count: state corruption detected \
                  (only reachable via direct field writes that bypass the saturation cap)"
             );
@@ -71,7 +115,6 @@ impl GcHeader {
 
     /// Decreases [`GcHeader`]'s current non-roots count.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reset_non_root_count(&self) {
         let val = self.non_root_count.get();
         let cleared = val & !NON_ROOTS_MASK;
@@ -80,30 +123,40 @@ impl GcHeader {
         }
     }
 
-    /// Returns a bool for whether [`GcHeader`]'s mark bit is 1.
+    /// Returns whether [`GcHeader`] is marked in the collection with `mark_bit`.
     #[inline]
-    pub(crate) fn is_marked(&self) -> bool {
-        self.non_root_count.get() & MARK_MASK != 0
+    pub(crate) fn is_marked_with(&self, mark_bit: u32) -> bool {
+        debug_assert!(mark_bit == MARK_A || mark_bit == MARK_B);
+        self.non_root_count.get() & mark_bit != 0
     }
 
-    /// Returns `true` if the header is unmarked and has `ref_count == 0`.
+    /// Returns whether [`GcHeader`] carries either mark epoch bit.
     ///
-    /// Must only be called before `trace_non_roots`.
+    /// Outside of a collection, a box carries a mark bit if and only if it is old.
     #[inline]
-    pub(crate) fn is_unmarked_zero_rc(&self) -> bool {
-        (self.ref_count.get() | self.non_root_count.get()) == 0
+    pub(crate) fn is_marked_any(&self) -> bool {
+        self.non_root_count.get() & MARK_BITS != 0
     }
 
-    /// Classifies a header during Phase 0.5 pre-sweep in a single check.
+    /// Classifies a header during Phase 0.5 pre-sweep in a single check, clearing any stale
+    /// previous-epoch mark bit on unmarked boxes kept for `trace_non_roots`.
+    ///
+    /// Because resurrecting boxes carry `CAN_RESURRECT_BIT` in `ref_count`, `self.ref_count.get() == 0`
+    /// holds if and only if `ref_count == 0 && !can_resurrect()`.
     ///
     /// Must only be called after Phase 0 marking and before `trace_non_roots`.
     #[inline]
-    pub(crate) fn pre_sweep_state(&self) -> PreSweepState {
-        if self.non_root_count.get().cast_signed() < 0 {
+    pub(crate) fn pre_sweep_state(&self, mark_bit: u32) -> PreSweepState {
+        debug_assert!(mark_bit == MARK_A || mark_bit == MARK_B);
+        let nrc = self.non_root_count.get();
+        if nrc == mark_bit {
             PreSweepState::Marked
         } else if self.ref_count.get() == 0 {
             PreSweepState::UnmarkedZeroRc
         } else {
+            if nrc != 0 {
+                self.non_root_count.set(0);
+            }
             PreSweepState::UnmarkedKeep
         }
     }
@@ -118,21 +171,21 @@ impl GcHeader {
             panic!("too many references to a gc allocation");
         }
 
-        let count = self.ref_count.get().wrapping_add(1);
+        let next = self.ref_count.get().wrapping_add(1);
 
-        // `non_root_count` shares storage with the mark bit (using 31 bits).
-        // A `ref_count` > `NON_ROOTS_MAX` would make `is_rooted()` always true,
-        // leaking memory. Treat this as a hard error identically to `u32` wrap.
-        // Check before writing to maintain a clean `ref_count` on `catch_unwind`.
-        if count == 0 || count > NON_ROOTS_MAX {
+        // `ref_count` uses bits `0..30` (matching `NON_ROOTS_MASK`), with `CAN_RESURRECT_BIT` in
+        // bit 30. Wrapping bits `0..30` from `REF_COUNT_MASK` to `0` would either corrupt
+        // `CAN_RESURRECT_BIT` or exceed `NON_ROOTS_MASK`, so panic before writing.
+        if (next & REF_COUNT_MASK) == 0 {
             overflow_panic();
         }
 
-        self.ref_count.set(count);
+        self.ref_count.set(next);
     }
 
     #[inline]
     pub(crate) fn dec_ref_count(&self) {
+        debug_assert_ne!(self.ref_count.get() & REF_COUNT_MASK, 0);
         self.ref_count.set(self.ref_count.get() - 1);
     }
 
@@ -140,36 +193,37 @@ impl GcHeader {
     ///
     /// # Note
     ///
-    /// This only gives valid result if the we have run through the
+    /// This only gives valid result if we have run through the
     /// tracing non roots phase.
     #[inline]
     pub(crate) fn is_rooted(&self) -> bool {
         self.non_root_count() < self.ref_count()
     }
 
-    /// Sets [`GcHeader`]'s mark bit to 1.
+    /// Sets [`GcHeader`]'s mark bit for `mark_bit` while preserving `non_root_count`.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn mark(&self) {
-        self.non_root_count
-            .set(self.non_root_count.get() | MARK_MASK);
+        self.non_root_count.set(self.non_root_count.get() | MARK_A);
     }
 
-    /// Sets [`GcHeader`]'s mark bit to 1 and resets its non-root count to 0 in a single store.
+    /// Sets [`GcHeader`]'s mark bit to `mark_bit` and resets its non-root count (and any previous
+    /// epoch bit) to 0 in a single store.
     #[inline]
-    pub(crate) fn mark_and_reset_non_root_count(&self) {
-        self.non_root_count.set(MARK_MASK);
+    pub(crate) fn mark_and_reset_with(&self, mark_bit: u32) {
+        debug_assert!(mark_bit == MARK_A || mark_bit == MARK_B);
+        self.non_root_count.set(mark_bit);
     }
 
-    /// Sets [`GcHeader`]'s mark bit to 0.
+    /// Clears all mark bits while preserving `non_root_count`.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn unmark(&self) {
         self.non_root_count
-            .set(self.non_root_count.get() & !MARK_MASK);
+            .set(self.non_root_count.get() & !MARK_BITS);
     }
 
-    /// Clears both the mark bit and the non-root count in a single zero store.
+    /// Clears both mark epoch bits and the non-root count in a single zero store.
     #[inline]
     pub(crate) fn clear_mark_and_non_root_count(&self) {
         debug_assert_eq!(self.non_root_count(), 0);
@@ -180,8 +234,9 @@ impl GcHeader {
 impl fmt::Debug for GcHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GcHeader")
-            .field("marked", &self.is_marked())
-            .field("ref_count", &self.ref_count.get())
+            .field("marked", &self.is_marked_any())
+            .field("can_resurrect", &self.can_resurrect())
+            .field("ref_count", &self.ref_count())
             .field("non_root_count", &self.non_root_count())
             .finish_non_exhaustive()
     }
@@ -197,7 +252,7 @@ mod tests {
         header.mark();
 
         header.inc_non_root_count();
-        assert!(header.is_marked());
+        assert!(header.is_marked_with(MARK_A));
         assert_eq!(header.non_root_count(), 0);
 
         header.unmark();
@@ -213,14 +268,23 @@ mod tests {
 
         header.reset_non_root_count();
         assert_eq!(header.non_root_count(), 0);
-        assert!(header.is_marked());
+        assert!(header.is_marked_with(MARK_A));
     }
 
     #[test]
     #[should_panic(expected = "too many references to a gc allocation")]
     fn inc_ref_panics() {
         let header = GcHeader::new();
-        header.ref_count.set(NON_ROOTS_MAX);
+        header.ref_count.set(REF_COUNT_MASK);
+
+        header.inc_ref_count();
+    }
+
+    #[test]
+    #[should_panic(expected = "too many references to a gc allocation")]
+    fn inc_ref_panics_resurrecting() {
+        let header = GcHeader::new_with_resurrect(true);
+        header.ref_count.set(CAN_RESURRECT_BIT | REF_COUNT_MASK);
 
         header.inc_ref_count();
     }

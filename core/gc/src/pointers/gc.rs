@@ -665,7 +665,10 @@ impl<T: Trace + ?Sized> Drop for Gc<T> {
     #[inline]
     fn drop(&mut self) {
         if finalizer_safe() {
-            Finalize::finalize(self);
+            // SAFETY: `inner_ptr` is alive while a live `Gc` handle is being dropped outside sweep.
+            unsafe {
+                self.inner_ptr.as_ref().dec_ref_count();
+            }
         }
     }
 }

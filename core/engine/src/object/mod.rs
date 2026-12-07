@@ -432,7 +432,6 @@ impl<T: ?Sized> Object<T> {
     where
         T: Trace,
     {
-        #[cold]
         #[inline(never)]
         unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
             this: &mut Object<T>,
@@ -496,7 +495,11 @@ impl<T: ?Sized> Object<T> {
         ) {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
-                indexed.finalize_and_drop_in_sweep();
+                if let IndexedProperties::DenseI32(vec) = indexed {
+                    std::ptr::drop_in_place(vec);
+                } else {
+                    indexed.finalize_and_drop_in_sweep();
+                }
                 if let Some(slots) = elements.as_deref() {
                     for slot in slots {
                         Trace::run_finalizer(slot);
@@ -514,12 +517,13 @@ impl<T: ?Sized> Object<T> {
             let data = self.properties.storage.as_mut_ptr();
             for i in 0..len {
                 // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let value = unsafe { &*data.add(i) };
+                let value = unsafe { &mut *data.add(i) };
                 if value.has_pointer() {
                     if value.is_object() {
                         Trace::run_finalizer(value);
                     } else {
-                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object.
+                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object,
+                        // keeping this hot path a leaf function with zero register spills.
                         unsafe { finalize_and_drop_from_slot(self, i) };
                         return;
                     }
@@ -578,7 +582,11 @@ impl<T: ?Sized> Object<T> {
         ) -> boa_gc::DropStorage {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
-                indexed.finalize_and_drop_in_sweep();
+                if let IndexedProperties::DenseI32(vec) = indexed {
+                    std::ptr::drop_in_place(vec);
+                } else {
+                    indexed.finalize_and_drop_in_sweep();
+                }
                 if let Some(slots) = elements.as_deref() {
                     for slot in slots {
                         Trace::run_finalizer(slot);
@@ -589,7 +597,6 @@ impl<T: ?Sized> Object<T> {
             boa_gc::DropStorage::Release
         }
 
-        #[cold]
         #[inline(never)]
         unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
             this: &mut Object<T>,
@@ -666,12 +673,13 @@ impl<T: ?Sized> Object<T> {
             let data = self.properties.storage.as_mut_ptr();
             for i in 0..len {
                 // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let value = unsafe { &*data.add(i) };
+                let value = unsafe { &mut *data.add(i) };
                 if value.has_pointer() {
                     if value.is_object() {
                         Trace::run_finalizer(value);
                     } else {
-                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object.
+                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object,
+                        // keeping this hot path a leaf function with zero register spills.
                         return unsafe { finalize_and_drop_from_slot(self, i, own_payload) };
                     }
                 }

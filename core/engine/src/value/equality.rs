@@ -29,47 +29,55 @@ impl JsValue {
     ///
     /// This method is executed when doing strict equality comparisons with the `===` operator.
     /// For more information, check <https://tc39.es/ecma262/#sec-strict-equality-comparison>.
+    #[inline]
     #[must_use]
     pub fn strict_equals(&self, other: &Self) -> bool {
-        // Object strict equality is pointer identity. Handle it through
-        // borrow-style object views before materializing `JsVariant`s: the
-        // generic path would otherwise clone both GC handles here and clone
-        // them again in `same_value_non_numeric` for every comparison.
-        if self.is_object() {
-            let Some(other) = other.as_object_borrowed() else {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.strict_equals(&other.0)
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            // Object strict equality is pointer identity. Handle it through
+            // borrow-style object views before materializing `JsVariant`s: the
+            // generic path would otherwise clone both GC handles here and clone
+            // them again in `same_value_non_numeric` for every comparison.
+            if self.is_object() {
+                let Some(other) = other.as_object_borrowed() else {
+                    return false;
+                };
+                let this = self
+                    .as_object_borrowed()
+                    .expect("is_object guaranteed an object value");
+                return JsObject::equals(&this, &other);
+            }
+            if other.is_object() {
                 return false;
-            };
-            let this = self
-                .as_object_borrowed()
-                .expect("is_object guaranteed an object value");
-            return JsObject::equals(&this, &other);
-        }
-        if other.is_object() {
-            return false;
-        }
+            }
 
-        // 1. If Type(x) is different from Type(y), return false.
-        if self.get_type() != other.get_type() {
-            return false;
-        }
+            // 1. If Type(x) is different from Type(y), return false.
+            if self.get_type() != other.get_type() {
+                return false;
+            }
 
-        match (self.variant(), other.variant()) {
-            // 2. If Type(x) is Number or BigInt, then
-            //    a. Return ! Type(x)::equal(x, y).
-            (JsVariant::BigInt(x), JsVariant::BigInt(y)) => JsBigInt::equal(&x, &y),
-            (JsVariant::Float64(x), JsVariant::Float64(y)) => Number::equal(x, y),
-            (JsVariant::Float64(x), JsVariant::Integer32(y)) => Number::equal(x, f64::from(y)),
-            (JsVariant::Integer32(x), JsVariant::Float64(y)) => Number::equal(f64::from(x), y),
-            (JsVariant::Integer32(x), JsVariant::Integer32(y)) => x == y,
+            match (self.variant(), other.variant()) {
+                // 2. If Type(x) is Number or BigInt, then
+                //    a. Return ! Type(x)::equal(x, y).
+                (JsVariant::BigInt(x), JsVariant::BigInt(y)) => JsBigInt::equal(&x, &y),
+                (JsVariant::Float64(x), JsVariant::Float64(y)) => Number::equal(x, y),
+                (JsVariant::Float64(x), JsVariant::Integer32(y)) => Number::equal(x, f64::from(y)),
+                (JsVariant::Integer32(x), JsVariant::Float64(y)) => Number::equal(f64::from(x), y),
+                (JsVariant::Integer32(x), JsVariant::Integer32(y)) => x == y,
 
-            //Null has to be handled specially because "typeof null" returns object and if we managed
-            //this without a special case we would compare self and other as if they were actually
-            //objects which unfortunately fails
-            //Specification Link: https://tc39.es/ecma262/#sec-typeof-operator
-            (JsVariant::Null, JsVariant::Null) => true,
+                //Null has to be handled specially because "typeof null" returns object and if we managed
+                //this without a special case we would compare self and other as if they were actually
+                //objects which unfortunately fails
+                //Specification Link: https://tc39.es/ecma262/#sec-typeof-operator
+                (JsVariant::Null, JsVariant::Null) => true,
 
-            // 3. Return ! SameValueNonNumeric(x, y).
-            (_, _) => Self::same_value_non_numeric(self, other),
+                // 3. Return ! SameValueNonNumeric(x, y).
+                (_, _) => Self::same_value_non_numeric(self, other),
+            }
         }
     }
 

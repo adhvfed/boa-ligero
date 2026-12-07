@@ -246,7 +246,11 @@ mod tests {
             }
         }
 
-        fn run_finalizer(&self) {}
+        fn run_finalizer(&self) {
+            if let Some(child) = &self.child {
+                Trace::run_finalizer(child);
+            }
+        }
     }
 
     impl Drop for DropCounter {

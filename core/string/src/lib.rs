@@ -645,7 +645,84 @@ impl JsString {
     #[inline]
     #[must_use]
     pub fn concat(x: JsStr<'_>, y: JsStr<'_>) -> Self {
-        Self::concat_array(&[x, y])
+        #[cold]
+        #[inline(never)]
+        fn concat_pair_slow(x: JsStr<'_>, y: JsStr<'_>) -> JsString {
+            JsString::concat_array_slow(&[x, y])
+        }
+
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        #[cold]
+        #[inline(never)]
+        fn concat_latin1_slow(a: &[u8], b: &[u8]) -> JsString {
+            let Some(len) = a.len().checked_add(b.len()) else {
+                alloc_overflow();
+            };
+            // SAFETY: Callers only invoke `concat_latin1_slow` when `len > MAX_STATIC_LENGTH > 0`,
+            // and the freshly allocated sequence does not overlap `a` or `b`.
+            unsafe {
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                let dst = SequenceString::data(ptr);
+                storage::copy_short_bytes(a.as_ptr(), dst, a.len());
+                storage::copy_short_bytes(b.as_ptr(), dst.add(a.len()), b.len());
+                JsString { ptr: ptr.cast() }
+            }
+        }
+
+        if let (JsStrVariant::Latin1(a), JsStrVariant::Latin1(b)) = (x.variant(), y.variant()) {
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            {
+                const { assert!(64 > common::MAX_STATIC_LENGTH) };
+                if (a.len() | b.len()) <= 64 {
+                    let len = a.len() + b.len();
+                    if len > common::MAX_STATIC_LENGTH {
+                        if let Some(ptr) = SequenceString::<Latin1>::try_allocate_cached(len) {
+                            // SAFETY: `a.len() <= 64`, `b.len() <= 64`, and the freshly allocated
+                            // sequence has capacity `len = a.len() + b.len()` disjoint from `a`/`b`.
+                            unsafe {
+                                let dst = SequenceString::data(ptr);
+                                storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+                                storage::copy_short_bytes_le64(
+                                    b.as_ptr(),
+                                    dst.add(a.len()),
+                                    b.len(),
+                                );
+                            }
+                            return Self { ptr: ptr.cast() };
+                        }
+                        return concat_latin1_slow(a, b);
+                    }
+                    if len == 0 {
+                        return StaticJsStrings::EMPTY_STRING;
+                    }
+                } else {
+                    return concat_latin1_slow(a, b);
+                }
+            }
+            #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+            {
+                let Some(len) = a.len().checked_add(b.len()) else {
+                    alloc_overflow();
+                };
+                if len > common::MAX_STATIC_LENGTH {
+                    // SAFETY: `len > MAX_STATIC_LENGTH > 0`, and the freshly allocated sequence
+                    // does not overlap `a` or `b`.
+                    unsafe {
+                        let ptr = SequenceString::<Latin1>::allocate(len);
+                        let dst = SequenceString::data(ptr);
+                        storage::copy_short_bytes(a.as_ptr(), dst, a.len());
+                        storage::copy_short_bytes(b.as_ptr(), dst.add(a.len()), b.len());
+                        return Self { ptr: ptr.cast() };
+                    }
+                }
+                if len == 0 {
+                    return StaticJsStrings::EMPTY_STRING;
+                }
+            }
+        } else if x.is_empty() && y.is_empty() {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        concat_pair_slow(x, y)
     }
 
     /// Creates a new [`JsString`] from this string followed by the decimal digits of `number`.
@@ -657,7 +734,7 @@ impl JsString {
     pub fn concat_number(&self, number: i32) -> Self {
         let mut buffer = itoa::Buffer::new();
         let digits = JsStr::latin1(buffer.format(number).as_bytes());
-        Self::concat_array(&[self.as_str(), digits])
+        Self::concat(self.as_str(), digits)
     }
 
     /// Creates a new [`JsString`] from the decimal digits of `number` followed by this string.
@@ -669,7 +746,27 @@ impl JsString {
     pub fn concat_after_number(&self, number: i32) -> Self {
         let mut buffer = itoa::Buffer::new();
         let digits = JsStr::latin1(buffer.format(number).as_bytes());
-        Self::concat_array(&[digits, self.as_str()])
+        Self::concat(digits, self.as_str())
+    }
+
+    /// Creates a new [`JsString`] from this string followed by the ECMAScript decimal
+    /// representation of `number`, with one allocation instead of two.
+    #[inline]
+    #[must_use]
+    pub fn concat_f64(&self, number: f64) -> Self {
+        let mut buffer = ryu_js::Buffer::new();
+        let digits = JsStr::latin1(buffer.format(number).as_bytes());
+        Self::concat(self.as_str(), digits)
+    }
+
+    /// Creates a new [`JsString`] from the ECMAScript decimal representation of `number`
+    /// followed by this string, with one allocation instead of two.
+    #[inline]
+    #[must_use]
+    pub fn concat_after_f64(&self, number: f64) -> Self {
+        let mut buffer = ryu_js::Buffer::new();
+        let digits = JsStr::latin1(buffer.format(number).as_bytes());
+        Self::concat(digits, self.as_str())
     }
 
     /// Creates a new [`JsString`] from the concatenation of every element of
@@ -678,11 +775,14 @@ impl JsString {
     #[must_use]
     pub fn concat_array(strings: &[JsStr<'_>]) -> Self {
         match strings {
-            [] => return StaticJsStrings::EMPTY_STRING,
-            [string] => return Self::from_js_str(*string),
-            _ => {}
+            [] => StaticJsStrings::EMPTY_STRING,
+            [string] => Self::from_js_str(*string),
+            [x, y] => Self::concat(*x, *y),
+            _ => Self::concat_array_slow(strings),
         }
+    }
 
+    fn concat_array_slow(strings: &[JsStr<'_>]) -> Self {
         let mut latin1 = true;
         let mut len = 0usize;
         for string in strings {
@@ -805,23 +905,33 @@ impl JsString {
 
     /// # Safety
     /// This handle must own the final reference to a heap string.
-    #[cold]
     #[inline(never)]
     unsafe fn drop_slow(&mut self) {
-        let header = self.header();
-        // SAFETY: The tag determines the allocation layout and the caller
-        // owns the final reference. Only slices have an owned field to drop.
-        unsafe {
-            match header.kind() {
-                JsStringKind::Latin1Sequence => {
-                    SequenceString::<Latin1>::deallocate(self.ptr.cast(), header.len());
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_slow_other(ptr: NonNull<StringHeader>, header: StringHeader) {
+            // SAFETY: The tag determines the allocation layout and the caller owns the final
+            // reference. Only slices have an owned field to drop.
+            unsafe {
+                match header.kind() {
+                    JsStringKind::Utf16Sequence => {
+                        SequenceString::<Utf16>::deallocate(ptr.cast(), header.len());
+                    }
+                    JsStringKind::Slice => drop(Box::from_raw(ptr.cast::<SliceString>().as_ptr())),
+                    JsStringKind::Latin1Sequence | JsStringKind::Static => {
+                        unreachable!("handled by fast path")
+                    }
                 }
-                JsStringKind::Utf16Sequence => {
-                    SequenceString::<Utf16>::deallocate(self.ptr.cast(), header.len());
-                }
-                JsStringKind::Slice => drop(Box::from_raw(self.ptr.cast::<SliceString>().as_ptr())),
-                JsStringKind::Static => unreachable!("a static string has no final reference"),
             }
+        }
+
+        let header = self.header();
+        if header.is_latin1_sequence() {
+            // SAFETY: Tag confirmed Latin1Sequence and caller owns the final reference.
+            unsafe { SequenceString::<Latin1>::deallocate(self.ptr.cast(), header.len()) };
+        } else {
+            // SAFETY: Non-Latin1Sequence heap string with final reference.
+            unsafe { drop_slow_other(self.ptr, header) };
         }
     }
 }

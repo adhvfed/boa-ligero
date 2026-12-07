@@ -31,7 +31,7 @@ impl<T: Trace> GcBox<T> {
     pub(crate) fn new(value: T) -> Self {
         let vtable = vtable_of::<T>();
         Self {
-            header: GcHeader::new(),
+            header: GcHeader::new_with_resurrect(vtable.can_resurrect()),
             vtable,
             value,
         }
@@ -55,10 +55,12 @@ impl<T: Trace> GcBox<T> {
     #[inline]
     pub(crate) unsafe fn write_in_arena(slot: std::ptr::NonNull<Self>, value: T) {
         let raw = slot.as_ptr();
+        let vtable = arena_vtable_of::<T>();
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
-            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
-            std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of::<T>());
+            std::ptr::addr_of_mut!((*raw).header)
+                .write(GcHeader::new_with_resurrect(vtable.can_resurrect()));
+            std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
             std::ptr::addr_of_mut!((*raw).value).write(value);
         }
     }
@@ -98,7 +100,8 @@ impl<T: Trace> GcBox<T> {
         };
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
-            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).header)
+                .write(GcHeader::new_with_resurrect(vtable.can_resurrect()));
             std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
             std::ptr::addr_of_mut!((*raw).value)
         }
@@ -123,7 +126,8 @@ impl<T: Trace> GcBox<T> {
         };
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
-            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).header)
+                .write(GcHeader::new_with_resurrect(vtable.can_resurrect()));
             std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
             std::ptr::addr_of_mut!((*raw).value)
         }
@@ -162,10 +166,17 @@ impl<T: Trace + ?Sized> GcBox<T> {
         unsafe { &raw mut (*this).value }
     }
 
-    /// Returns `true` if the header is marked.
+    /// Returns `true` if the header is marked in the collection with `mark_bit`.
     #[inline]
-    pub(crate) fn is_marked(&self) -> bool {
-        self.header.is_marked()
+    pub(crate) fn is_marked_with(&self, mark_bit: u32) -> bool {
+        self.header.is_marked_with(mark_bit)
+    }
+
+    /// Returns `true` if the header carries either mark epoch bit (old generation outside GC).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_marked_any(&self) -> bool {
+        self.header.is_marked_any()
     }
 
     #[inline]

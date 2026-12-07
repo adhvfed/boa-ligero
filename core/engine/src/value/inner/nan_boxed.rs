@@ -165,6 +165,7 @@ mod bits {
     pub(super) const BIGINT_SUBTYPE: u64 = TAG_BIGINT & POINTER_SUBTYPE;
 
     // The masks for the different kinds of tag bits.
+    pub(super) const MASK_QUIET_NAN: u64 = MASK_NAN | TAG_NAN;
     pub(super) const MASK_INT32: u64 = MASK_NAN | TAG_INT32;
     pub(super) const MASK_BOOLEAN: u64 = MASK_NAN | TAG_BOOLEAN;
     pub(super) const MASK_OTHER: u64 = MASK_NAN | TAG_OTHER;
@@ -950,6 +951,77 @@ impl NanBoxedValue {
 }
 
 impl NanBoxedValue {
+    /// Strict equality (`===`) operating directly on NaN-boxed bits without cloning handles.
+    #[inline]
+    pub(crate) fn strict_equals(&self, other: &Self) -> bool {
+        let a = self.value();
+        let b = other.value();
+        if a == b {
+            // All non-NaN bit patterns are strictly equal to themselves; canonical NaN is the
+            // only NaN representation stored in `NanBoxedValue`.
+            return (a & bits::MASK_KIND) != bits::MASK_QUIET_NAN;
+        }
+
+        let ka = a & bits::MASK_KIND;
+        let kb = b & bits::MASK_KIND;
+
+        // Numeric comparison: float64 (<= MASK_NAN) or integer32 (MASK_INT32).
+        if ka <= bits::MASK_INT32 {
+            if kb > bits::MASK_INT32 {
+                return false;
+            }
+            // Two distinct Integer32 values are never equal.
+            if ka == bits::MASK_INT32 && kb == bits::MASK_INT32 {
+                return false;
+            }
+            let x = if ka == bits::MASK_INT32 {
+                f64::from(bits::untag_i32(a))
+            } else {
+                f64::from_bits(a)
+            };
+            let y = if kb == bits::MASK_INT32 {
+                f64::from(bits::untag_i32(b))
+            } else {
+                f64::from_bits(b)
+            };
+            #[allow(clippy::float_cmp)]
+            return x == y;
+        }
+
+        // Non-numeric values with different kinds (or non-identical Object/Bool/Null/Undefined/Symbol)
+        // are never strictly equal.
+        if ka != kb {
+            return false;
+        }
+
+        match ka {
+            bits::MASK_STRING => {
+                // SAFETY: Both values have `MASK_STRING` tag.
+                unsafe { *self.as_string_unchecked() == *other.as_string_unchecked() }
+            }
+            bits::MASK_BIGINT => {
+                // SAFETY: Both values have `MASK_BIGINT` tag.
+                unsafe {
+                    JsBigInt::equal(&self.as_bigint_unchecked(), &other.as_bigint_unchecked())
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops a known-string `NanBoxedValue` directly without going through `drop_pointer`.
+    ///
+    /// # Safety
+    ///
+    /// `self.is_string()` must be `true`, and `self` must not be accessed or dropped again.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn drop_string_in_place(&mut self) {
+        debug_assert!(self.is_string());
+        // SAFETY: Caller guarantees `self` is a `JsString` and will not be dropped again.
+        unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
+    }
+
     // Passed by value intentionally so callers keep the 64-bit NaN-boxed word
     // in a register instead of spilling to a stack slot for a reference.
     #[cold]

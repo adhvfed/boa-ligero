@@ -39,7 +39,7 @@ fn probe(name: &'static str) -> (Gc<Probe>, Rc<Cell<bool>>) {
 
 fn is_old<T: Trace + ?Sized>(gc: &Gc<T>) -> bool {
     // SAFETY: The handle keeps the box allocated.
-    unsafe { gc.inner_ptr().as_ref() }.is_marked()
+    unsafe { gc.inner_ptr().as_ref() }.is_marked_any()
 }
 
 fn entries<K: Trace + ?Sized, V: Trace>(map: &WeakMap<K, V>) -> usize {
@@ -565,4 +565,188 @@ fn random_operations_match_a_model() {
             }
         });
     }
+}
+
+#[derive(Trace, Finalize)]
+struct TreeNode {
+    left: Option<Gc<TreeNode>>,
+    right: Option<Gc<TreeNode>>,
+    #[unsafe_ignore_trace]
+    _dropped: DropFlag,
+}
+
+fn make_payload_tree(depth: usize, flags: &mut Vec<Rc<Cell<bool>>>) -> Gc<TreeNode> {
+    let flag = Rc::new(Cell::new(false));
+    flags.push(flag.clone());
+    if depth == 0 {
+        Gc::new(TreeNode {
+            left: None,
+            right: None,
+            _dropped: DropFlag(flag),
+        })
+    } else {
+        // Parent allocated after children (bottom-up) vs wrapper around tree.
+        let left = make_payload_tree(depth - 1, flags);
+        let right = make_payload_tree(depth - 1, flags);
+        Gc::new(TreeNode {
+            left: Some(left),
+            right: Some(right),
+            _dropped: DropFlag(flag),
+        })
+    }
+}
+
+fn make_top_down_tree(depth: usize, flags: &mut Vec<Rc<Cell<bool>>>) -> Gc<GcRefCell<TreeNode>> {
+    let flag = Rc::new(Cell::new(false));
+    flags.push(flag.clone());
+    let node = Gc::new(GcRefCell::new(TreeNode {
+        left: None,
+        right: None,
+        _dropped: DropFlag(flag),
+    }));
+    if depth > 0 {
+        // Wrap children in separate TreeNodes allocated AFTER parent (top-down order).
+        let left_child = make_payload_tree(depth - 1, flags);
+        let right_child = make_payload_tree(depth - 1, flags);
+        let mut guard = node.borrow_mut();
+        guard.left = Some(left_child);
+        guard.right = Some(right_child);
+    }
+    node
+}
+
+#[test]
+fn forward_pre_sweep_with_tail_lookback_drops_wrapper_and_mixed_dags() {
+    run_test(|| {
+        without_stress();
+
+        let mut live_flags = Vec::new();
+        let live_tree = make_payload_tree(4, &mut live_flags);
+        let live_top = make_top_down_tree(3, &mut live_flags);
+
+        // Promote live structures across multiple alternating mark epochs.
+        let roots = [live_tree.clone()];
+        crate::with_roots(&roots, || {
+            force_collect();
+            force_collect_young();
+            force_collect();
+        });
+
+        // Build dead wrapper-over-payload trees (like splay: payload allocated before wrapper)
+        // and dead top-down trees, promote half to old gen and keep half in young gen.
+        let mut dead_old_flags = Vec::new();
+        let mut dead_old = Vec::new();
+        for _ in 0..8 {
+            dead_old.push(make_payload_tree(4, &mut dead_old_flags));
+        }
+        let mut dead_old_top = Vec::new();
+        for _ in 0..4 {
+            dead_old_top.push(make_top_down_tree(3, &mut dead_old_flags));
+        }
+
+        // Promote `dead_old` to old generation while rooted.
+        crate::with_roots(&roots, || {
+            force_collect_young();
+        });
+
+        // Allocate young dead DAGs as well.
+        let mut dead_young_flags = Vec::new();
+        let mut dead_young = Vec::new();
+        for _ in 0..8 {
+            dead_young.push(make_payload_tree(4, &mut dead_young_flags));
+        }
+
+        // Drop all handles to dead DAGs so their roots have ref_count == 0 while descendants
+        // have ref_count > 0 until pre-sweep cascades through lookback and residual passes.
+        drop(dead_old);
+        drop(dead_old_top);
+        drop(dead_young);
+
+        crate::with_roots(&roots, || {
+            force_collect();
+            // Run a second full GC to verify epoch flip leaves everything clean.
+            force_collect();
+        });
+
+        assert!(dead_old_flags.iter().all(|f| f.get()));
+        assert!(dead_young_flags.iter().all(|f| f.get()));
+        assert!(live_flags.iter().all(|f| !f.get()));
+        assert!(live_tree.left.is_some());
+        assert!(live_top.borrow().left.is_some());
+    });
+}
+
+#[derive(Trace, Finalize)]
+struct DeadWrapper {
+    child: Gc<Probe>,
+}
+
+#[derive(Trace)]
+struct ResurrectingTrigger {
+    weak_child: WeakGc<Probe>,
+    #[unsafe_ignore_trace]
+    slot: Rc<std::cell::RefCell<Option<Gc<Probe>>>>,
+    #[unsafe_ignore_trace]
+    finalized: Rc<Cell<bool>>,
+}
+
+impl Finalize for ResurrectingTrigger {
+    fn finalize(&self) {
+        self.finalized.set(true);
+        *self.slot.borrow_mut() = self.weak_child.upgrade();
+    }
+}
+
+#[test]
+fn resurrecting_finalizer_inside_dead_dag_survives_pre_sweep() {
+    run_test(|| {
+        without_stress();
+
+        let resurrected_slot: Rc<std::cell::RefCell<Option<Gc<Probe>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let finalized = Rc::new(Cell::new(false));
+        let (child, child_dropped) = probe("resurrected_child");
+        let weak_child = WeakGc::new(&child);
+        let wrapper = Gc::new(DeadWrapper { child });
+
+        // Allocate a resurrecting trigger (which has CAN_RESURRECT_BIT set) whose refcount
+        // drops to 0 before collection. Phase 0.5 pre-sweep MUST NOT drop it prematurely,
+        // and ephemeron key pinning MUST keep `child` alive even after `wrapper` drops.
+        let trigger = Gc::new(ResurrectingTrigger {
+            weak_child,
+            slot: resurrected_slot.clone(),
+            finalized: finalized.clone(),
+        });
+        let anchor = Gc::new(42_u32);
+        let roots = [anchor.clone()];
+
+        // Promote to old gen first, then drop handles so both are dead in old gen.
+        crate::with_roots(&roots, || {
+            force_collect_young();
+        });
+        drop(wrapper);
+        drop(trigger);
+
+        crate::with_roots(&roots, || {
+            force_collect();
+        });
+
+        assert!(finalized.get(), "resurrecting finalizer must have run");
+        assert!(
+            !child_dropped.get(),
+            "child resurrected by finalizer must stay alive"
+        );
+        assert_eq!(
+            resurrected_slot.borrow().as_ref().map(|p| p.name),
+            Some("resurrected_child")
+        );
+
+        // Now drop the resurrected handle and confirm full collection reclaims it cleanly.
+        resurrected_slot.borrow_mut().take();
+        crate::with_roots(&roots, || {
+            force_collect();
+        });
+        assert!(child_dropped.get());
+        drop(anchor);
+    });
 }

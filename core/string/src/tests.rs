@@ -765,3 +765,76 @@ fn concat_empty_single_and_mixed_encodings() {
     assert!(joined.as_str().starts_with(JsStr::latin1(&long)));
     assert!(joined.as_str().ends_with(input));
 }
+
+#[test]
+fn sequence_cache_and_concat_all_short_and_long_lengths() {
+    // Exercise every branch of `copy_short_bytes_le64` (0, 1..3, 4..7, 8..16, 17..32, 33..64),
+    // the `> 64` slow path, `<= MAX_STATIC_LENGTH`, `> MAX_STATIC_LENGTH`, and `SequenceCache`
+    // push/pop reuse across size classes.
+    let a_buf: Vec<u8> = (0..96u8).map(|i| b'a' + (i % 26)).collect();
+    let b_buf: Vec<u8> = (0..96u8).map(|i| b'A' + (i % 26)).collect();
+
+    for round in 0..3 {
+        let mut kept = Vec::new();
+        for a_len in [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 80,
+        ] {
+            for b_len in [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 32, 33, 64, 65, 72] {
+                let a = &a_buf[..a_len];
+                let b = &b_buf[..b_len];
+                let joined = JsString::concat(JsStr::latin1(a), JsStr::latin1(b));
+                let mut expected = Vec::with_capacity(a_len + b_len);
+                expected.extend_from_slice(a);
+                expected.extend_from_slice(b);
+                assert_eq!(
+                    joined.as_str(),
+                    JsStr::latin1(&expected),
+                    "round={round} a_len={a_len} b_len={b_len}"
+                );
+                if round == 1 {
+                    kept.push(joined);
+                }
+            }
+        }
+        drop(kept);
+    }
+}
+
+#[test]
+fn concat_f64_and_after_f64_match_concat() {
+    let numbers = [
+        0.0,
+        -0.0,
+        1.0,
+        -42.0,
+        0.123_456_789_012_345_68,
+        1e20,
+        1e21,
+        1e-7,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let prefixes = [
+        JsString::from(""),
+        JsString::from("k"),
+        JsString::from("String for key "),
+        JsString::from("a]".repeat(40).as_str()),
+        JsString::from("\u{03bb}="),
+    ];
+
+    for prefix in &prefixes {
+        for &n in &numbers {
+            let num_str = JsString::from(n);
+            let via_concat = JsString::concat(prefix.as_str(), num_str.as_str());
+            let direct = prefix.concat_f64(n);
+            assert_eq!(direct.as_str(), via_concat.as_str());
+
+            let via_concat_after = JsString::concat(num_str.as_str(), prefix.as_str());
+            let direct_after = prefix.concat_after_f64(n);
+            assert_eq!(direct_after.as_str(), via_concat_after.as_str());
+        }
+    }
+}

@@ -1697,3 +1697,84 @@ mod js_value_macro {
         );
     }
 }
+
+#[test]
+fn strict_equals_edge_cases() {
+    let nan = JsValue::new(f64::NAN);
+    let neg_nan = JsValue::new(-f64::NAN);
+    let pos_zero = JsValue::new(0.0_f64);
+    let neg_zero = JsValue::new(-0.0_f64);
+    let int_zero = JsValue::new(0_i32);
+    let int_42 = JsValue::new(42_i32);
+    let float_42 = JsValue::new(42.0_f64);
+    let float_42_5 = JsValue::new(42.5_f64);
+    let int_min = JsValue::new(i32::MIN);
+    let float_int_min = JsValue::new(f64::from(i32::MIN));
+    let inf = JsValue::new(f64::INFINITY);
+    let neg_inf = JsValue::new(f64::NEG_INFINITY);
+
+    assert!(!JsValue::strict_equals(&nan, &nan));
+    assert!(!JsValue::strict_equals(&nan, &neg_nan));
+    assert!(!JsValue::strict_equals(&nan, &int_zero));
+    assert!(JsValue::strict_equals(&pos_zero, &neg_zero));
+    assert!(JsValue::strict_equals(&neg_zero, &pos_zero));
+    assert!(JsValue::strict_equals(&int_zero, &pos_zero));
+    assert!(JsValue::strict_equals(&int_zero, &neg_zero));
+    assert!(JsValue::strict_equals(&neg_zero, &int_zero));
+    assert!(JsValue::strict_equals(&int_42, &float_42));
+    assert!(JsValue::strict_equals(&float_42, &int_42));
+    assert!(!JsValue::strict_equals(&int_42, &float_42_5));
+    assert!(JsValue::strict_equals(&int_min, &float_int_min));
+    assert!(JsValue::strict_equals(&inf, &inf));
+    assert!(JsValue::strict_equals(&neg_inf, &neg_inf));
+    assert!(!JsValue::strict_equals(&inf, &neg_inf));
+
+    // Equal strings with distinct heap pointers and mixed Latin1/UTF-16 encodings.
+    let s1 = JsValue::new(JsString::from("String for key 0.12345 in leaf node"));
+    let s2 = JsValue::new(JsString::from("String for key 0.12345 in leaf node"));
+    let s3 = JsValue::new(JsString::from("String for key 0.99999 in leaf node"));
+    let s_utf16 = JsValue::new(JsString::from(
+        &"String for key 0.12345 in leaf node"
+            .encode_utf16()
+            .collect::<Vec<u16>>()[..],
+    ));
+    assert!(JsValue::strict_equals(&s1, &s1));
+    assert!(JsValue::strict_equals(&s1, &s2));
+    assert!(JsValue::strict_equals(&s1, &s_utf16));
+    assert!(!JsValue::strict_equals(&s1, &s3));
+
+    // BigInts, objects, booleans, null, undefined.
+    let b1 = JsValue::new(JsBigInt::from(123_456_789_012_345_678_901_234_i128));
+    let b2 = JsValue::new(JsBigInt::from(123_456_789_012_345_678_901_234_i128));
+    let b3 = JsValue::new(JsBigInt::from(999_i32));
+    assert!(JsValue::strict_equals(&b1, &b2));
+    assert!(!JsValue::strict_equals(&b1, &b3));
+    assert!(!JsValue::strict_equals(&b3, &JsValue::new(999_i32)));
+
+    let o1 = JsValue::new(JsObject::with_null_proto());
+    let o2 = JsValue::new(JsObject::with_null_proto());
+    assert!(JsValue::strict_equals(&o1, &o1.clone()));
+    assert!(!JsValue::strict_equals(&o1, &o2));
+
+    assert!(JsValue::strict_equals(&JsValue::null(), &JsValue::null()));
+    assert!(JsValue::strict_equals(
+        &JsValue::undefined(),
+        &JsValue::undefined()
+    ));
+    assert!(!JsValue::strict_equals(
+        &JsValue::null(),
+        &JsValue::undefined()
+    ));
+    assert!(JsValue::strict_equals(
+        &JsValue::new(true),
+        &JsValue::new(true)
+    ));
+    assert!(!JsValue::strict_equals(
+        &JsValue::new(true),
+        &JsValue::new(false)
+    ));
+    assert!(!JsValue::strict_equals(
+        &JsValue::new(true),
+        &JsValue::new(1_i32)
+    ));
+}

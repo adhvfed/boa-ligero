@@ -2,8 +2,367 @@ use super::{HeapHeader, StringHeader};
 use crate::alloc_overflow;
 use crate::r#type::InternalStringType;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
+
+const ALIGN: usize = 8;
+const MIN_CACHED_SIZE: usize = 24;
+const MAX_CACHED_SIZE: usize = 256;
+const CLASS_STEP: usize = 8;
+const NUM_CLASSES: usize = (MAX_CACHED_SIZE - MIN_CACHED_SIZE) / CLASS_STEP + 1;
+const MAX_CACHED_BYTES: usize = 24 * 1024 * 1024;
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+#[inline]
+fn apple_thread_token() -> usize {
+    let raw: usize;
+    // SAFETY: `tpidrro_el0` is the read-only user thread-ID register on ARM64 Darwin.
+    // Masking the low 3 CPU-ID bits yields a non-zero, 8-byte-aligned (even) per-thread token.
+    unsafe {
+        std::arch::asm!(
+            "mrs {}, tpidrro_el0",
+            out(reg) raw,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    raw & !7
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+mod fast_cache {
+    use super::{SequenceCache, apple_thread_token};
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    // 0 = unclaimed, 1 = transitioning / multi-threaded, even non-zero = owning thread token.
+    #[repr(C)]
+    struct FastSlot {
+        owner: AtomicUsize,
+        ptr: AtomicPtr<UnsafeCell<SequenceCache>>,
+    }
+
+    static SLOT: FastSlot = FastSlot {
+        owner: AtomicUsize::new(0),
+        ptr: AtomicPtr::new(std::ptr::null_mut()),
+    };
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn try_get_fast() -> Option<*const UnsafeCell<SequenceCache>> {
+        let token = apple_thread_token();
+        if SLOT.owner.load(Ordering::Relaxed) == token {
+            return Some(SLOT.ptr.load(Ordering::Relaxed));
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn register(ptr: *const UnsafeCell<SequenceCache>) {
+        let token = apple_thread_token();
+        if SLOT
+            .owner
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            SLOT.ptr.store(ptr.cast_mut(), Ordering::Relaxed);
+            SLOT.owner.store(token, Ordering::Release);
+        }
+    }
+
+    pub(super) fn unregister() {
+        let token = apple_thread_token();
+        if SLOT
+            .owner
+            .compare_exchange(token, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            SLOT.ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+            SLOT.owner.store(0, Ordering::Release);
+        }
+    }
+}
+
+struct SequenceCache {
+    heads: [*mut u8; NUM_CLASSES],
+    cached_bytes: usize,
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    registered: bool,
+}
+
+impl SequenceCache {
+    const fn new() -> Self {
+        Self {
+            heads: [ptr::null_mut(); NUM_CLASSES],
+            cached_bytes: 0,
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            registered: false,
+        }
+    }
+
+    #[inline]
+    const fn class_index(size: usize) -> Option<usize> {
+        let delta = size.wrapping_sub(MIN_CACHED_SIZE);
+        if delta <= MAX_CACHED_SIZE - MIN_CACHED_SIZE {
+            Some(delta >> 3)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, idx: usize, size: usize) -> Option<NonNull<u8>> {
+        let head = self.heads[idx];
+        let ptr = NonNull::new(head)?;
+        // SAFETY: `head` is a non-null 8-byte aligned allocation of at least `MIN_CACHED_SIZE`
+        // bytes storing its next free-list pointer at offset 0.
+        #[allow(clippy::cast_ptr_alignment)]
+        let next = unsafe { *head.cast::<*mut u8>() };
+        self.heads[idx] = next;
+        self.cached_bytes -= size;
+        Some(ptr)
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize, ptr: *mut u8, size: usize) -> bool {
+        let new_bytes = self.cached_bytes + size;
+        if new_bytes > MAX_CACHED_BYTES {
+            return false;
+        }
+        // SAFETY: `ptr` is an owned 8-byte aligned allocation of `size >= MIN_CACHED_SIZE` bytes.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            ptr.cast::<*mut u8>().write(self.heads[idx]);
+        }
+        self.heads[idx] = ptr;
+        self.cached_bytes = new_bytes;
+        true
+    }
+}
+
+impl Drop for SequenceCache {
+    fn drop(&mut self) {
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        fast_cache::unregister();
+
+        for (idx, head_slot) in self.heads.iter_mut().enumerate() {
+            let size = MIN_CACHED_SIZE + idx * CLASS_STEP;
+            // SAFETY: `size` is a non-zero multiple of `ALIGN` (8) and `<= MAX_CACHED_SIZE`.
+            let layout = unsafe { Layout::from_size_align_unchecked(size, ALIGN) };
+            let mut cur = *head_slot;
+            *head_slot = ptr::null_mut();
+            while !cur.is_null() {
+                // SAFETY: Each node was allocated with `layout` via `std::alloc::alloc` and
+                // stores the next node pointer at offset 0.
+                #[allow(clippy::cast_ptr_alignment)]
+                let next = unsafe { *cur.cast::<*mut u8>() };
+                // SAFETY: `cur` was allocated by `std::alloc::alloc` with `layout` and is owned
+                // exclusively by this free list.
+                unsafe { dealloc(cur, layout) };
+                cur = next;
+            }
+        }
+        self.cached_bytes = 0;
+    }
+}
+
+thread_local! {
+    static SEQ_CACHE: UnsafeCell<SequenceCache> = const { UnsafeCell::new(SequenceCache::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn with_cache_tls<R>(f: impl FnOnce(&mut SequenceCache) -> R) -> Option<R> {
+    SEQ_CACHE
+        .try_with(|cell| {
+            // SAFETY: Thread-local and non-reentrant (`f` only manipulates intrusive pointers).
+            let cache = unsafe { &mut *cell.get() };
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            if !cache.registered {
+                cache.registered = true;
+                fast_cache::register(cell);
+            }
+            f(cache)
+        })
+        .ok()
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_sequence_raw_slow(layout: Layout) -> *mut u8 {
+    let size = layout.size();
+    if let Some(idx) = SequenceCache::class_index(size)
+        && let Some(Some(ptr)) = with_cache_tls(|cache| cache.pop(idx, size))
+    {
+        return ptr.as_ptr();
+    }
+    // SAFETY: Caller guarantees `layout.size() > 0`.
+    unsafe { alloc(layout) }
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_sequence_non_null_slow(layout: Layout) -> NonNull<u8> {
+    let ptr = alloc_sequence_raw_slow(layout);
+    NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout))
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn dealloc_sequence_slow(ptr: *mut u8, layout: Layout) {
+    let size = layout.size();
+    if let Some(idx) = SequenceCache::class_index(size)
+        && with_cache_tls(|cache| cache.push(idx, ptr, size)).unwrap_or(false)
+    {
+        return;
+    }
+    // SAFETY: Caller owns the allocation and supplies its exact original layout.
+    unsafe { dealloc(ptr, layout) };
+}
+
+/// Allocates a sequence-string backing block with `layout` (align 8), reusing a thread-local
+/// cached block of the exact same `Layout` when available.
+#[inline]
+pub(crate) fn alloc_sequence_raw(layout: Layout) -> *mut u8 {
+    debug_assert_eq!(layout.align(), ALIGN);
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && let Some(cell_ptr) = fast_cache::try_get_fast()
+        {
+            // SAFETY: `cell_ptr` belongs exclusively to this thread and is live.
+            let cache = unsafe { &mut *(*cell_ptr).get() };
+            if let Some(ptr) = cache.pop(idx, size) {
+                return ptr.as_ptr();
+            }
+            // SAFETY: Cache miss for this class; `layout.size() > 0`.
+            return unsafe { alloc(layout) };
+        }
+    }
+    alloc_sequence_raw_slow(layout)
+}
+
+/// Allocates a non-null sequence-string backing block with `layout` (align 8), handling OOM on the
+/// cold slow path so cache hits stay branchless and spill-free.
+#[inline]
+fn alloc_sequence_non_null(layout: Layout) -> NonNull<u8> {
+    debug_assert_eq!(layout.align(), ALIGN);
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && let Some(cell_ptr) = fast_cache::try_get_fast()
+        {
+            // SAFETY: `cell_ptr` belongs exclusively to this thread and is live.
+            let cache = unsafe { &mut *(*cell_ptr).get() };
+            if let Some(ptr) = cache.pop(idx, size) {
+                return ptr;
+            }
+        }
+    }
+    alloc_sequence_non_null_slow(layout)
+}
+
+/// Returns a sequence-string backing block of `layout` (align 8) to the thread-local cache, or
+/// frees it via `std::alloc::dealloc` if the size class is uncached or the cache is full.
+///
+/// # Safety
+/// `ptr` must point to a live allocation obtained from `std::alloc::alloc(layout)` (or
+/// `alloc_sequence_raw(layout)`), and the caller must own it exclusively.
+#[inline]
+pub(crate) unsafe fn dealloc_sequence_raw(ptr: *mut u8, layout: Layout) {
+    debug_assert_eq!(layout.align(), ALIGN);
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && let Some(cell_ptr) = fast_cache::try_get_fast()
+        {
+            // SAFETY: `cell_ptr` belongs exclusively to this thread and is live.
+            let cache = unsafe { &mut *(*cell_ptr).get() };
+            if cache.push(idx, ptr, size) {
+                return;
+            }
+        }
+    }
+    // SAFETY: Caller owns the allocation and supplies its exact original layout.
+    unsafe { dealloc_sequence_slow(ptr, layout) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_long_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `src` and `dst` are valid for `len` bytes and non-overlapping.
+    unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// Copies `len <= 64` non-overlapping bytes from `src` to `dst` inline with overlapping unaligned
+/// loads/stores and zero function calls.
+///
+/// # Safety
+/// `len <= 64`, `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of
+/// `len` bytes, and the two regions must not overlap.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) unsafe fn copy_short_bytes_le64(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!(len <= 64);
+    // SAFETY: Caller guarantees `len <= 64`, `src` and `dst` are valid for `len` bytes and
+    // non-overlapping.
+    unsafe {
+        if len <= 16 {
+            if len >= 8 {
+                let lo = src.cast::<u64>().read_unaligned();
+                let hi = src.add(len - 8).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(lo);
+                dst.add(len - 8).cast::<u64>().write_unaligned(hi);
+            } else if len >= 4 {
+                let lo = src.cast::<u32>().read_unaligned();
+                let hi = src.add(len - 4).cast::<u32>().read_unaligned();
+                dst.cast::<u32>().write_unaligned(lo);
+                dst.add(len - 4).cast::<u32>().write_unaligned(hi);
+            } else if len > 0 {
+                *dst = *src;
+                *dst.add(len >> 1) = *src.add(len >> 1);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
+        } else if len <= 32 {
+            let lo = src.cast::<u128>().read_unaligned();
+            let hi = src.add(len - 16).cast::<u128>().read_unaligned();
+            dst.cast::<u128>().write_unaligned(lo);
+            dst.add(len - 16).cast::<u128>().write_unaligned(hi);
+        } else {
+            let a = src.cast::<u128>().read_unaligned();
+            let b = src.add(16).cast::<u128>().read_unaligned();
+            let c = src.add(len - 32).cast::<u128>().read_unaligned();
+            let d = src.add(len - 16).cast::<u128>().read_unaligned();
+            dst.cast::<u128>().write_unaligned(a);
+            dst.add(16).cast::<u128>().write_unaligned(b);
+            dst.add(len - 32).cast::<u128>().write_unaligned(c);
+            dst.add(len - 16).cast::<u128>().write_unaligned(d);
+        }
+    }
+}
+
+/// Copies `len` non-overlapping bytes from `src` to `dst`, handling short lengths (`<= 64` bytes)
+/// inline with overlapping unaligned loads/stores to avoid PLT calls into libc `memcpy`.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes,
+/// and the two regions must not overlap.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) unsafe fn copy_short_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `src` and `dst` are valid for `len` bytes and non-overlapping.
+    unsafe {
+        if len <= 64 {
+            copy_short_bytes_le64(src, dst, len);
+        } else {
+            copy_long_bytes(src, dst, len);
+        }
+    }
+}
 
 /// An allocation header followed by contiguous `T::Byte` code units.
 #[repr(C, align(8))]
@@ -40,9 +399,32 @@ impl<T: InternalStringType> SequenceString<T> {
     /// The padded allocation size for `cap` must fit in an `isize`.
     #[inline]
     unsafe fn layout_unchecked(cap: usize) -> Layout {
-        let size = (size_of::<Self>() + cap * Self::UNIT_SIZE).next_multiple_of(Self::ALIGN);
+        // `Self::ALIGN` is a power of two (8) and the padded size fits in `isize`, so adding
+        // `Self::ALIGN - 1` cannot overflow `usize`.
+        let size =
+            (size_of::<Self>() + cap * Self::UNIT_SIZE + (Self::ALIGN - 1)) & !(Self::ALIGN - 1);
         // SAFETY: The caller bounds the size, and ALIGN is the alignment of Self.
         unsafe { Layout::from_size_align_unchecked(size, Self::ALIGN) }
+    }
+
+    /// Attempts to allocate a sequence with room for `len` code units from the lock-free
+    /// single-threaded fast cache without making any function calls.
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    #[inline]
+    pub(crate) fn try_allocate_cached(len: usize) -> Option<NonNull<Self>> {
+        if len > Self::MAX_CAP {
+            return None;
+        }
+        // SAFETY: `len <= Self::MAX_CAP`, so the padded size fits in `isize`.
+        let size = unsafe { Self::layout_unchecked(len) }.size();
+        let idx = SequenceCache::class_index(size)?;
+        let cell_ptr = fast_cache::try_get_fast()?;
+        // SAFETY: `cell_ptr` belongs exclusively to this thread and is live.
+        let cache = unsafe { &mut *(*cell_ptr).get() };
+        let ptr = cache.pop(idx, size)?.cast::<Self>();
+        // SAFETY: The cached allocation is aligned and large enough for the header.
+        unsafe { ptr.as_ptr().write(Self::new(len)) };
+        Some(ptr)
     }
 
     /// Allocates a sequence with room for `len` code units.
@@ -50,12 +432,7 @@ impl<T: InternalStringType> SequenceString<T> {
     pub(crate) fn allocate(len: usize) -> NonNull<Self> {
         let header = Self::new(len);
         let layout = Self::layout(len);
-        // SAFETY: The fixed header makes this layout non-zero.
-        let ptr = unsafe { alloc(layout) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            handle_alloc_error(layout);
-        };
-        let ptr = ptr.cast::<Self>();
+        let ptr = alloc_sequence_non_null(layout).cast::<Self>();
         // SAFETY: The allocation is aligned and large enough for the header.
         unsafe { ptr.as_ptr().write(header) };
         ptr
@@ -66,7 +443,13 @@ impl<T: InternalStringType> SequenceString<T> {
         let ptr = Self::allocate(units.len());
         // SAFETY: The new allocation is disjoint from units and has capacity
         // for every code unit in the slice.
-        unsafe { ptr::copy_nonoverlapping(units.as_ptr(), Self::data(ptr), units.len()) };
+        unsafe {
+            if Self::UNIT_SIZE == 1 {
+                copy_short_bytes(units.as_ptr().cast(), Self::data(ptr).cast(), units.len());
+            } else {
+                ptr::copy_nonoverlapping(units.as_ptr(), Self::data(ptr), units.len());
+            }
+        }
         ptr
     }
 
@@ -78,7 +461,7 @@ impl<T: InternalStringType> SequenceString<T> {
         // SAFETY: The caller provides the length used to allocate this sequence.
         let layout = unsafe { Self::layout_unchecked(len) };
         // SAFETY: The caller owns the allocation and supplies its original layout.
-        unsafe { dealloc(ptr.as_ptr().cast(), layout) };
+        unsafe { dealloc_sequence_raw(ptr.as_ptr().cast(), layout) };
     }
 
     /// # Safety

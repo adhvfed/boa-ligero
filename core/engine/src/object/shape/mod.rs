@@ -89,7 +89,8 @@ unsafe impl Trace for Inner {
         }
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn run_finalizer(&self) {
         match self {
             Self::Unique(shape) => Trace::run_finalizer(shape),
@@ -124,7 +125,8 @@ unsafe impl Trace for Shape {
         unsafe { Trace::trace_non_roots(&self.inner) };
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn run_finalizer(&self) {
         Trace::run_finalizer(&self.inner);
     }

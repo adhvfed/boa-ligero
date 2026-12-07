@@ -94,8 +94,8 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
     ///
     /// This doesn't mark the inner value of the ephemeron. [`ErasedEphemeronBox::trace`]
     /// does this, and it's called by the garbage collector on demand.
-    pub(crate) unsafe fn mark(&self) {
-        self.header.mark_and_reset_non_root_count();
+    pub(crate) unsafe fn mark(&self, mark_bit: u32) {
+        self.header.mark_and_reset_with(mark_bit);
     }
 
     /// Sets the inner data of the `EphemeronBox` to the specified key and value.
@@ -114,11 +114,11 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
         }
 
         // A collection of the young generation visits only young ephemerons and the ones in its
-        // remembered list. Outside a collection, an ephemeron is marked exactly when it is old.
-        // An old ephemeron can get a young key here and nowhere else, since `new` makes a young
-        // ephemeron. So recording every marked ephemeron that gets a key keeps the rule that a
-        // young key is never behind an ephemeron that the next young collection skips.
-        if self.header.is_marked() {
+        // remembered list. Outside a collection, an ephemeron carries a mark bit exactly when it
+        // is old. An old ephemeron can get a young key here and nowhere else, since `new` makes a
+        // young ephemeron. So recording every marked ephemeron that gets a key keeps the rule that
+        // a young key is never behind an ephemeron that the next young collection skips.
+        if self.header.is_marked_any() {
             let this: &dyn ErasedEphemeronBox = self;
             crate::remember_old_ephemeron(NonNull::from(this));
         }
@@ -179,7 +179,8 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
     }
 
     unsafe fn trace(&self, tracer: &mut Tracer) -> bool {
-        if !self.header.is_marked() {
+        let mark_bit = tracer.mark_bit();
+        if !self.header.is_marked_with(mark_bit) {
             return false;
         }
 
@@ -194,7 +195,7 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
         // `key` when it is unreachable, making `key` always valid.
         let key = unsafe { data.key.as_ref() };
 
-        let is_key_marked = key.is_marked();
+        let is_key_marked = key.is_marked_with(mark_bit);
 
         if is_key_marked {
             // SAFETY: this is safe to call, since we want to trace all reachable objects

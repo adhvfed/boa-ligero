@@ -24,19 +24,22 @@ use crate::GcErasedPointer;
 pub struct Tracer {
     stack: Vec<GcErasedPointer>,
     marked_count: usize,
+    mark_bit: u32,
 }
 
 /// Register-resident write cursor into [`Tracer`]'s mark stack.
 ///
-/// Keeps the backing buffer pointer and current length in local variables across a batch of
-/// unchecked enqueues so LLVM does not reload the buffer pointer or store `stack.len` after every
-/// pushed edge, writing the updated length back once when dropped or finished.
+/// Keeps the backing buffer pointer, current length, and active mark epoch bit in local variables
+/// across a batch of unchecked enqueues so LLVM does not reload the buffer pointer or store
+/// `stack.len` after every pushed edge, writing the updated length back once when dropped or
+/// finished.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct MarkCursor<'a> {
     stack: &'a mut Vec<GcErasedPointer>,
     ptr: *mut GcErasedPointer,
     len: usize,
+    mark_bit: u32,
 }
 
 impl MarkCursor<'_> {
@@ -51,8 +54,8 @@ impl MarkCursor<'_> {
         let node = gc.as_erased_pointer();
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if !node_ref.is_marked() {
-            node_ref.header.mark_and_reset_non_root_count();
+        if node_ref.header.raw_non_root_count() != self.mark_bit {
+            node_ref.header.mark_and_reset_with(self.mark_bit);
             debug_assert!(self.len < self.stack.capacity());
             // SAFETY: Caller guarantees `self.len < capacity`.
             unsafe {
@@ -77,15 +80,22 @@ impl Tracer {
         Self {
             stack: Vec::new(),
             marked_count: 0,
+            mark_bit: crate::internals::MARK_A,
         }
     }
 
-    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>) -> Self {
+    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
         stack.clear();
         Self {
             stack,
             marked_count: 0,
+            mark_bit,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn mark_bit(&self) -> u32 {
+        self.mark_bit
     }
 
     pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
@@ -131,10 +141,12 @@ impl Tracer {
     pub fn unchecked_cursor(&mut self) -> MarkCursor<'_> {
         let ptr = self.stack.as_mut_ptr();
         let len = self.stack.len();
+        let mark_bit = self.mark_bit;
         MarkCursor {
             stack: &mut self.stack,
             ptr,
             len,
+            mark_bit,
         }
     }
 
@@ -150,8 +162,8 @@ impl Tracer {
         let node = gc.as_erased_pointer();
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if !node_ref.is_marked() {
-            node_ref.header.mark_and_reset_non_root_count();
+        if node_ref.header.raw_non_root_count() != self.mark_bit {
+            node_ref.header.mark_and_reset_with(self.mark_bit);
             let len = self.stack.len();
             debug_assert!(len < self.stack.capacity());
             // SAFETY: Caller guarantees `len < capacity`.
@@ -166,8 +178,8 @@ impl Tracer {
     pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if !node_ref.is_marked() {
-            node_ref.header.mark_and_reset_non_root_count();
+        if node_ref.header.raw_non_root_count() != self.mark_bit {
+            node_ref.header.mark_and_reset_with(self.mark_bit);
             let len = self.stack.len();
             if len < self.stack.capacity() {
                 // SAFETY: `len < capacity`, so the slot is within the allocated buffer.
@@ -192,7 +204,7 @@ impl Tracer {
         debug_assert_eq!(self.stack.as_slice(), []);
         // SAFETY: Caller guarantees `node` is a valid, unmarked GC box.
         let node_ref = unsafe { node.as_ref() };
-        node_ref.header.mark_and_reset_non_root_count();
+        node_ref.header.mark_and_reset_with(self.mark_bit);
         self.marked_count += 1;
         let trace_fn = node_ref.trace_fn();
         // SAFETY: `trace_fn` comes from `node`'s own vtable.
@@ -212,7 +224,19 @@ impl Tracer {
     /// All the pointers inside of the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
         let mut count = 0usize;
-        while let Some(node) = self.stack.pop() {
+        let mut len = self.stack.len();
+        while len > 0 {
+            len -= 1;
+            // SAFETY: `len` is in bounds of `self.stack`, and all queued pointers are valid.
+            let node = unsafe {
+                let ptr = self.stack.as_ptr();
+                let node = *ptr.add(len);
+                self.stack.set_len(len);
+                if len > 0 {
+                    crate::prefetch_read((*ptr.add(len - 1)).as_ptr());
+                }
+                node
+            };
             count += 1;
             // SAFETY: The caller guarantees all queued pointers are valid.
             let trace_fn = unsafe { node.as_ref() }.trace_fn();
@@ -220,6 +244,7 @@ impl Tracer {
             // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
             // Additionally, the node pointer is valid per the caller's guarantee.
             unsafe { trace_fn(node, self) }
+            len = self.stack.len();
         }
         self.marked_count += count;
     }

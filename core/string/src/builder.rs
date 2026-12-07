@@ -1,7 +1,8 @@
+use crate::storage::{alloc_sequence_raw, dealloc_sequence_raw};
 use crate::r#type::{InternalStringType, Latin1, Utf16};
 use crate::{JsStr, JsStrVariant, JsString, SequenceString, alloc_overflow};
 use std::{
-    alloc::{Layout, alloc, dealloc, realloc},
+    alloc::{Layout, realloc},
     marker::PhantomData,
     ops::{Add, AddAssign},
     ptr::{self, NonNull},
@@ -83,10 +84,7 @@ impl<D: InternalStringType> JsStringBuilder<D> {
         }
         let layout = SequenceString::<D>::layout(cap);
         #[allow(clippy::cast_ptr_alignment)]
-        // SAFETY:
-        // The layout size of `RawJsString` is never zero, since it has to store
-        // the length of the string and the reference count.
-        let ptr = unsafe { alloc(layout) };
+        let ptr = alloc_sequence_raw(layout);
 
         let Some(ptr) = NonNull::new(ptr.cast()) else {
             std::alloc::handle_alloc_error(layout)
@@ -144,10 +142,7 @@ impl<D: InternalStringType> JsStringBuilder<D> {
             // the length of the string and the reference count.
             unsafe { realloc(old_ptr.cast(), old_layout, new_layout.size()) }
         } else {
-            // SAFETY:
-            // The layout size of the sequence string is never zero, since it has to store
-            // the length of the string and the reference count.
-            unsafe { alloc(new_layout) }
+            alloc_sequence_raw(new_layout)
         };
 
         let Some(new_ptr) = NonNull::new(new_ptr.cast::<SequenceString<D>>()) else {
@@ -375,7 +370,7 @@ impl<D: InternalStringType> Drop for JsStringBuilder<D> {
             // `NonNull` verified for us that the pointer returned by `alloc` is valid,
             // meaning we can free its pointed memory.
             unsafe {
-                dealloc(self.inner.as_ptr().cast(), layout);
+                dealloc_sequence_raw(self.inner.as_ptr().cast(), layout);
             }
         }
     }

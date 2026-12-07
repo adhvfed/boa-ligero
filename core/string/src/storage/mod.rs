@@ -4,7 +4,10 @@ use crate::{JsStr, JsStringKind};
 use std::cell::Cell;
 
 mod sequence;
-pub(crate) use sequence::SequenceString;
+pub(crate) use sequence::{
+    SequenceString, alloc_sequence_raw, copy_short_bytes, copy_short_bytes_le64,
+    dealloc_sequence_raw,
+};
 
 mod slice;
 pub(crate) use slice::SliceString;
@@ -48,6 +51,11 @@ impl StringHeader {
     #[inline]
     pub(crate) const fn is_static(self) -> bool {
         self.0 & Self::STATIC != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_latin1_sequence(self) -> bool {
+        self.0 & (Self::STATIC | Self::SLICE | Self::UTF16) == 0
     }
 
     #[inline]
