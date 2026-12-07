@@ -216,3 +216,77 @@ fn function_constructor_conditional_declaration_in_strict_context() {
         ),
     ]);
 }
+
+#[test]
+fn function_prototype_to_string_class() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class A { m() {} }
+            class B extends A {}
+            class C extends A {
+                constructor(x) { super(); this.x = x; }
+                get y() { return 1; }
+            }
+            class D {
+                static a = 1;
+                b = 2;
+                #c = 3;
+                static { this.e = 4; }
+            }
+            function outer() {
+                return class Inner extends A { static { } };
+            }
+        "#}),
+        TestAction::assert_eq("A.toString()", js_str!("class A { m() {} }")),
+        TestAction::assert_eq("B.toString()", js_str!("class B extends A {}")),
+        TestAction::assert_eq(
+            "C.toString()",
+            js_str!(
+                "class C extends A {\n    constructor(x) { super(); this.x = x; }\n    get y() { return 1; }\n}"
+            ),
+        ),
+        TestAction::assert_eq(
+            "D.toString()",
+            js_str!(
+                "class D {\n    static a = 1;\n    b = 2;\n    #c = 3;\n    static { this.e = 4; }\n}"
+            ),
+        ),
+        TestAction::assert_eq(
+            "outer().toString()",
+            js_str!("class Inner extends A { static { } }"),
+        ),
+        TestAction::assert_eq("(class {}).toString()", js_str!("class {}")),
+        TestAction::assert_eq(
+            "(class   Named  { constructor() {} }).toString()",
+            js_str!("class   Named  { constructor() {} }"),
+        ),
+        TestAction::assert_eq(
+            "Function.prototype.toString.call(class extends A { })",
+            js_str!("class extends A { }"),
+        ),
+        TestAction::assert_eq("String(A).startsWith('class ')", true),
+    ]);
+}
+
+#[test]
+fn function_prototype_to_string_class_methods() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class A {
+                constructor() {}
+                m(a, b) { return a + b; }
+                static s() {}
+                get g() { return 1; }
+            }
+        "#}),
+        TestAction::assert_eq(
+            "A.prototype.m.toString()",
+            js_str!("m(a, b) { return a + b; }"),
+        ),
+        TestAction::assert_eq("A.s.toString()", js_str!("s() {}")),
+        TestAction::assert_eq(
+            "Object.getOwnPropertyDescriptor(A.prototype, 'g').get.toString()",
+            js_str!("get g() { return 1; }"),
+        ),
+    ]);
+}

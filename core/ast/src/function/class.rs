@@ -31,6 +31,7 @@ pub struct ClassDeclaration {
 
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) name_scope: Scope,
+    linear_span: LinearSpanIgnoreEq,
 }
 
 impl ClassDeclaration {
@@ -42,6 +43,7 @@ impl ClassDeclaration {
         super_ref: Option<Expression>,
         constructor: Option<FunctionExpression>,
         elements: Box<[ClassElement]>,
+        linear_span: LinearSpan,
     ) -> Self {
         Self {
             name,
@@ -49,6 +51,7 @@ impl ClassDeclaration {
             constructor,
             elements,
             name_scope: Scope::default(),
+            linear_span: linear_span.into(),
         }
     }
 
@@ -102,6 +105,13 @@ impl ClassDeclaration {
     #[must_use]
     pub const fn name_scope(&self) -> &Scope {
         &self.name_scope
+    }
+
+    /// Gets the linear span of the class declaration, from `class` to the closing `}`.
+    #[inline]
+    #[must_use]
+    pub const fn linear_span(&self) -> LinearSpan {
+        self.linear_span.0
     }
 }
 
@@ -193,6 +203,7 @@ pub struct ClassExpression {
     pub(crate) elements: Box<[ClassElement]>,
 
     span: Span,
+    linear_span: LinearSpanIgnoreEq,
 
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) name_scope: Option<Scope>,
@@ -209,6 +220,7 @@ impl ClassExpression {
         elements: Box<[ClassElement]>,
         has_binding_identifier: bool,
         span: Span,
+        linear_span: LinearSpan,
     ) -> Self {
         let name_scope = if has_binding_identifier {
             Some(Scope::default())
@@ -221,6 +233,7 @@ impl ClassExpression {
             constructor,
             elements,
             span,
+            linear_span: linear_span.into(),
             name_scope,
         }
     }
@@ -275,6 +288,13 @@ impl ClassExpression {
     #[must_use]
     pub const fn name_scope(&self) -> Option<&Scope> {
         self.name_scope.as_ref()
+    }
+
+    /// Gets the linear span of the class expression, from `class` to the closing `}`.
+    #[inline]
+    #[must_use]
+    pub const fn linear_span(&self) -> LinearSpan {
+        self.linear_span.0
     }
 }
 
