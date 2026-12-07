@@ -443,14 +443,51 @@ pub(crate) struct ArenaUsage {
     pub(crate) free: usize,
 }
 
+/// Per-class fast allocation cursor for the current page.
+///
+/// A class is in one of two modes:
+/// - **Bump mode** (`end` non-null): slots `[ptr, end)` are uninitialized contiguous slots of
+///   the current fresh/retired page. Allocation advances `ptr` by `class * BOX_ALIGNMENT` with
+///   no dependent memory load.
+/// - **Free-list mode** (`end` null): `ptr` is the head of a linked list of recycled slots from
+///   a partial page or from slots released back into the current page, or null when empty.
+#[derive(Debug, Clone, Copy)]
+struct FastAlloc {
+    ptr: *mut u8,
+    end: *mut u8,
+}
+
+impl FastAlloc {
+    const EMPTY: Self = Self {
+        ptr: std::ptr::null_mut(),
+        end: std::ptr::null_mut(),
+    };
+
+    #[inline]
+    const fn bump(start: *mut u8, end: *mut u8) -> Self {
+        Self { ptr: start, end }
+    }
+
+    #[inline]
+    const fn freelist(head: Option<Slot>) -> Self {
+        Self {
+            ptr: match head {
+                Some(slot) => slot.as_ptr(),
+                None => std::ptr::null_mut(),
+            },
+            end: std::ptr::null_mut(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Arena {
-    /// Free slots of each box class's current page, separated from page metadata so hot
-    /// allocation indexes by `class << 3` instead of multiplying by 24.
-    box_free: [Option<Slot>; CLASSES],
+    /// Fast allocation cursors of each box class's current page, separated from page metadata so
+    /// hot allocation indexes by `class << 4` with no multiply.
+    box_alloc: [FastAlloc; CLASSES],
     box_pages: [PageList; CLASSES],
     /// The classes of raw slots (A10). Their pages hold no boxes.
-    raw_free: [Option<Slot>; CLASSES],
+    raw_alloc: [FastAlloc; CLASSES],
     raw_pages: [PageList; CLASSES],
     /// Raw slots that are reserved and not released.
     raw_live: usize,
@@ -474,9 +511,9 @@ pub(crate) struct Arena {
 impl Default for Arena {
     fn default() -> Self {
         Self {
-            box_free: [None; CLASSES],
+            box_alloc: [FastAlloc::EMPTY; CLASSES],
             box_pages: [PageList::default(); CLASSES],
-            raw_free: [None; CLASSES],
+            raw_alloc: [FastAlloc::EMPTY; CLASSES],
             raw_pages: [PageList::default(); CLASSES],
             raw_live: 0,
             deferred_boxes: 0,
@@ -517,29 +554,36 @@ impl Arena {
         self.deferred_boxes
     }
 
-    /// Takes a slot from the existing free list, without refilling or mapping pages.
+    /// Takes a slot from the current page's bump region or free list, without refilling or
+    /// mapping pages.
     #[inline]
     pub(crate) fn try_reserve_box_class(&mut self, class: usize) -> Option<Slot> {
         debug_assert!(class > 0 && class < CLASSES);
         // SAFETY: Callers only pass valid box size classes `1..CLASSES`.
-        let free = unsafe { self.box_free.get_unchecked_mut(class) };
-        let slot = (*free)?;
-        // SAFETY: The slot is the first of the class's free list (A2).
-        *free = unsafe { next_free(slot) };
-        Some(slot)
+        let alloc = unsafe { self.box_alloc.get_unchecked_mut(class) };
+        let ptr = alloc.ptr;
+        if ptr.addr() < alloc.end.addr() {
+            // SAFETY: `ptr < end` lies within the current bump page, aligned to
+            // `class * BOX_ALIGNMENT`, so `ptr` is non-null and advancing stays in bounds.
+            alloc.ptr = unsafe { ptr.add(class * BOX_ALIGNMENT) };
+            return Some(unsafe { NonNull::new_unchecked(ptr) });
+        }
+        if alloc.end.is_null() {
+            let slot = NonNull::new(ptr)?;
+            // SAFETY: The slot is the first of the class's free list (A2).
+            alloc.ptr = unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+            return Some(slot);
+        }
+        None
     }
 
     /// Returns an uninitialized slot for a box of size class `class`.
     #[inline]
     pub(crate) fn reserve_box_class(&mut self, class: usize) -> Slot {
-        debug_assert!(class > 0 && class < CLASSES);
-        let slot = match self.box_free[class] {
-            Some(slot) => slot,
-            None => self.refill(class, false),
-        };
-        // SAFETY: The slot is the first of the class's free list (A2).
-        self.box_free[class] = unsafe { next_free(slot) };
-        slot
+        if let Some(slot) = self.try_reserve_box_class(class) {
+            return slot;
+        }
+        self.refill(class, false)
     }
 
     /// The class of the raw slots that hold `bytes`. A free slot holds its link at
@@ -558,23 +602,34 @@ impl Arena {
     #[inline]
     pub(crate) fn reserve_raw(&mut self, class: usize) -> Slot {
         debug_assert!((MIN_RAW_CLASS..CLASSES).contains(&class));
-        let slot = match self.raw_free[class] {
-            Some(slot) => slot,
-            None => self.refill(class, true),
+        // SAFETY: Callers only pass valid raw size classes `MIN_RAW_CLASS..CLASSES`.
+        let alloc = unsafe { self.raw_alloc.get_unchecked_mut(class) };
+        let ptr = alloc.ptr;
+        let slot = if ptr.addr() < alloc.end.addr() {
+            // SAFETY: `ptr < end` lies within the current bump page, aligned to
+            // `class * BOX_ALIGNMENT`.
+            alloc.ptr = unsafe { ptr.add(class * BOX_ALIGNMENT) };
+            unsafe { NonNull::new_unchecked(ptr) }
+        } else if alloc.end.is_null()
+            && let Some(slot) = NonNull::new(ptr)
+        {
+            // SAFETY: The slot is the first of the class's free list (A2).
+            alloc.ptr = unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+            slot
+        } else {
+            self.refill(class, true)
         };
-        // SAFETY: The slot is the first of the class's free list (A2).
-        self.raw_free[class] = unsafe { next_free(slot) };
         self.raw_live += 1;
         slot
     }
 
-    /// The free-list heads of boxes or of raw slots.
+    /// The fast allocation cursors of boxes or of raw slots.
     #[inline]
-    fn free_table(&mut self, raw: bool) -> &mut [Option<Slot>; CLASSES] {
+    fn alloc_table(&mut self, raw: bool) -> &mut [FastAlloc; CLASSES] {
         if raw {
-            &mut self.raw_free
+            &mut self.raw_alloc
         } else {
-            &mut self.box_free
+            &mut self.box_alloc
         }
     }
 
@@ -588,7 +643,7 @@ impl Arena {
         }
     }
 
-    /// Fills the empty free list of a class and returns its first slot.
+    /// Refills an exhausted class and returns its first slot.
     #[cold]
     #[inline(never)]
     fn refill(&mut self, class: usize, raw: bool) -> Slot {
@@ -598,7 +653,9 @@ impl Arena {
             // Slots released by the last sweep come first, from the page the class already uses.
             if let Some(first) = page.free.take() {
                 page.released.set(0);
-                self.free_table(raw)[class] = Some(first);
+                // SAFETY: `first` is the head of `page.free` (A2).
+                let next = unsafe { next_free(first) };
+                self.alloc_table(raw)[class] = FastAlloc::freelist(next);
                 return first;
             }
             // Every slot of the page holds a box. A release makes it partial again.
@@ -606,7 +663,7 @@ impl Arena {
             self.page_table(raw)[class].current = None;
         }
 
-        let (page, first) = if let Some(partial) = self.page_table(raw)[class].partial {
+        if let Some(partial) = self.page_table(raw)[class].partial {
             self.unlink(partial);
             // SAFETY: The arena owns the pages in the lists of its classes.
             let page_ref = unsafe { partial.as_ref() };
@@ -615,35 +672,32 @@ impl Arena {
                 .take()
                 .expect("a partial page has a free slot");
             page_ref.released.set(0);
-            (partial, first)
-        } else {
-            self.fresh_page(class, raw)
-        };
+            page_ref.state.set(PageState::Current);
+            self.page_table(raw)[class].current = Some(partial);
+            // SAFETY: `first` is the head of `partial.free` (A2).
+            let next = unsafe { next_free(first) };
+            self.alloc_table(raw)[class] = FastAlloc::freelist(next);
+            return first;
+        }
+
+        let (page, first, rest_start, end) = self.fresh_page(class, raw);
         // SAFETY: The arena owns the page.
         unsafe { page.as_ref() }.state.set(PageState::Current);
         self.page_table(raw)[class].current = Some(page);
-        self.free_table(raw)[class] = Some(first);
+        self.alloc_table(raw)[class] = FastAlloc::bump(rest_start, end);
         first
     }
 
-    /// Takes an empty page for a class and links all its slots. Returns the page and its first
-    /// slot.
-    fn fresh_page(&mut self, class: usize, raw: bool) -> (NonNull<Page>, Slot) {
-        let page = self.take_page(class, raw);
+    /// Takes an empty page for a class in O(1) without eagerly linking its slots. Returns the
+    /// page, its first slot, and the bump range `[rest_start, end)` for its remaining slots.
+    fn fresh_page(&mut self, class: usize, raw: bool) -> (NonNull<Page>, Slot, *mut u8, *mut u8) {
+        let page = self.take_page();
         // SAFETY: The arena owns the page, and an empty page holds no box.
         let page_ref = unsafe { page.as_ref() };
-        // If this page was retired while already holding a complete linked list for the same
-        // `(class, raw)` without being released via `madvise`, reuse its free list in O(1).
-        if usize::from(page_ref.class.get()) == class
-            && page_ref.raw.get() == raw
-            && let Some(first) = page_ref.free.take()
-        {
-            debug_assert_eq!(page_ref.released.get(), 0);
-            return (page, first);
-        }
 
         let slot_size = class * BOX_ALIGNMENT;
         let capacity = (PAGE_SIZE - Page::FIRST_SLOT) / slot_size;
+        debug_assert!(capacity >= 1);
         page_ref
             .capacity
             .set(u32::try_from(capacity).expect("a page holds fewer than 2^32 slots"));
@@ -654,19 +708,12 @@ impl Arena {
         page_ref.free.set(None);
         page_ref.released.set(0);
 
-        let base = page.cast::<u8>();
-        let mut next = None;
-        for index in (0..capacity).rev() {
-            // SAFETY: The slot lies within the page, since `capacity` slots fit after the header.
-            let slot = unsafe { base.add(Page::FIRST_SLOT + index * slot_size) };
-            // SAFETY: The page is empty, so no box uses the slot.
-            unsafe { set_next_free(slot, next) };
-            next = Some(slot);
-        }
-        (
-            page,
-            next.expect("a page has room for a box of every class"),
-        )
+        let base = page.cast::<u8>().as_ptr();
+        // SAFETY: `capacity >= 1` slots fit after `Page::FIRST_SLOT` within `PAGE_SIZE`.
+        let first = unsafe { NonNull::new_unchecked(base.add(Page::FIRST_SLOT)) };
+        let rest_start = unsafe { base.add(Page::FIRST_SLOT + slot_size) };
+        let end = unsafe { base.add(Page::FIRST_SLOT + capacity * slot_size) };
+        (page, first, rest_start, end)
     }
 
     /// Splices a batch of `count` slots linked from `head` to `tail` back into `page`.
@@ -675,37 +722,46 @@ impl Arena {
     ///
     /// Every slot in the list from `head` to `tail` must belong to `page`, which must belong to
     /// this arena, and nothing may use those slots.
+    #[cold]
+    #[inline(never)]
     unsafe fn release_batch(&mut self, page: NonNull<Page>, head: Slot, tail: Slot, count: u32) {
         // SAFETY: The arena owns `page`.
         let page_ref = unsafe { page.as_ref() };
         let released = page_ref.released.get() + count;
-        // SAFETY: The caller ensures no live box uses `tail`.
-        unsafe { set_next_free(tail, page_ref.free.get()) };
-        page_ref.free.set(Some(head));
 
         match page_ref.state.get() {
             // A3: the class may still hold slots of its current page.
             PageState::Current => {
+                // SAFETY: The caller ensures no live box uses `tail`.
+                unsafe { set_next_free(tail, page_ref.free.get()) };
+                page_ref.free.set(Some(head));
                 page_ref.released.set(released);
             }
             PageState::Full => {
                 if released == page_ref.capacity.get() {
-                    // Page emptied in one batch: retire directly while keeping its complete
-                    // pre-linked free list for O(1) reuse by the same `(class, raw)`.
+                    // Page emptied in one batch: retire directly; `fresh_page` will bump it.
+                    page_ref.free.set(None);
                     page_ref.released.set(0);
                     self.retire(page);
                 } else {
+                    // SAFETY: The caller ensures no live box uses `tail`.
+                    unsafe { set_next_free(tail, page_ref.free.get()) };
+                    page_ref.free.set(Some(head));
                     page_ref.released.set(released);
                     self.link(page);
                 }
             }
             PageState::Partial => {
                 if released == page_ref.capacity.get() {
-                    // A3: the page holds no box; keep its complete pre-linked free list.
+                    // A3: the page holds no box; `fresh_page` will bump it on reuse.
+                    page_ref.free.set(None);
                     page_ref.released.set(0);
                     self.unlink(page);
                     self.retire(page);
                 } else {
+                    // SAFETY: The caller ensures no live box uses `tail`.
+                    unsafe { set_next_free(tail, page_ref.free.get()) };
+                    page_ref.free.set(Some(head));
                     page_ref.released.set(released);
                 }
             }
@@ -713,9 +769,8 @@ impl Arena {
         }
     }
 
-    /// Takes a free page from a chunk, preferring a recently retired page whose pre-linked free
-    /// list already matches `(class, raw)`.
-    fn take_page(&mut self, class: usize, raw: bool) -> NonNull<Page> {
+    /// Takes a free page from a chunk in O(1).
+    fn take_page(&mut self) -> NonNull<Page> {
         let chunk = self.chunks_with_free.unwrap_or_else(|| {
             let chunk = Chunk::new();
             self.chunks += 1;
@@ -729,40 +784,8 @@ impl Arena {
         let chunk_ref = unsafe { chunk.as_ref() };
         let page = if let Some(head) = chunk_ref.free.get() {
             // SAFETY: The arena owns the free pages of its chunks.
-            let head_ref = unsafe { head.as_ref() };
-            if usize::from(head_ref.class.get()) == class
-                && head_ref.raw.get() == raw
-                && head_ref.free.get().is_some()
-            {
-                chunk_ref.free.set(head_ref.next.take());
-                head
-            } else {
-                // Bounded O(1) lookahead to reuse a pre-linked page across alternating classes.
-                let mut prev = head_ref;
-                let mut found = None;
-                for _ in 0..4 {
-                    let Some(cand) = prev.next.get() else {
-                        break;
-                    };
-                    // SAFETY: The arena owns the free pages of its chunks.
-                    let cand_ref = unsafe { cand.as_ref() };
-                    if usize::from(cand_ref.class.get()) == class
-                        && cand_ref.raw.get() == raw
-                        && cand_ref.free.get().is_some()
-                    {
-                        prev.next.set(cand_ref.next.take());
-                        found = Some(cand);
-                        break;
-                    }
-                    prev = cand_ref;
-                }
-                if let Some(matched) = found {
-                    matched
-                } else {
-                    chunk_ref.free.set(head_ref.next.take());
-                    head
-                }
-            }
+            chunk_ref.free.set(unsafe { head.as_ref() }.next.take());
+            head
         } else {
             // A6: a chunk with free pages and an empty free list has clean pages.
             let clean = chunk_ref.clean.get();
@@ -1097,7 +1120,7 @@ impl Drop for Arena {
         // (A3).
         for raw in [false, true] {
             for class in 0..CLASSES {
-                self.free_table(raw)[class] = None;
+                self.alloc_table(raw)[class] = FastAlloc::EMPTY;
                 if let Some(page) = self.page_table(raw)[class].current.take() {
                     self.retire(page);
                 }
@@ -1117,6 +1140,13 @@ impl Drop for Arena {
     }
 }
 
+/// Number of direct-mapped page slots in [`ReleaseBatch`].
+///
+/// Sweep interleaves drops across multiple size classes (e.g. `OrdinaryObject`, `Array`,
+/// `DeclarativeEnvironment`, raw storage). Keeping a small direct-mapped table of active
+/// pages avoids flushing on every alternating size class.
+const RELEASE_BATCH_SLOTS: usize = 8;
+
 struct ActiveBatch {
     page: NonNull<Page>,
     head: Slot,
@@ -1124,16 +1154,18 @@ struct ActiveBatch {
     count: u32,
 }
 
-/// Batches consecutive slot releases that land on the same [`Page`], updating the page header
-/// and page state list once per contiguous run instead of once per slot.
+/// Batches slot releases per [`Page`] in a small direct-mapped cache, updating each page header
+/// and page state list once per batch instead of once per slot.
 pub(crate) struct ReleaseBatch {
-    active: Option<ActiveBatch>,
+    slots: [Option<ActiveBatch>; RELEASE_BATCH_SLOTS],
 }
 
 impl ReleaseBatch {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { active: None }
+        Self {
+            slots: [const { None }; RELEASE_BATCH_SLOTS],
+        }
     }
 
     /// Gives back the slot of a box whose value was dropped.
@@ -1185,7 +1217,9 @@ impl ReleaseBatch {
     #[inline(always)]
     unsafe fn push_slot(&mut self, arena: &mut Arena, slot: Slot) {
         let page = Page::of(slot);
-        if let Some(active) = &mut self.active
+        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        let entry = &mut self.slots[idx];
+        if let Some(active) = entry
             && active.page == page
         {
             // SAFETY: The caller ensures that no live box uses the slot.
@@ -1200,7 +1234,7 @@ impl ReleaseBatch {
             tail: slot,
             count: 1,
         };
-        if let Some(prev) = self.active.replace(next) {
+        if let Some(prev) = entry.replace(next) {
             // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `prev.page`.
             unsafe { arena.release_batch(prev.page, prev.head, prev.tail, prev.count) };
         }
@@ -1213,9 +1247,11 @@ impl ReleaseBatch {
     /// All buffered slots must belong to `arena`.
     #[inline]
     pub(crate) unsafe fn flush(&mut self, arena: &mut Arena) {
-        if let Some(prev) = self.active.take() {
-            // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `prev.page`.
-            unsafe { arena.release_batch(prev.page, prev.head, prev.tail, prev.count) };
+        for entry in &mut self.slots {
+            if let Some(prev) = entry.take() {
+                // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `prev.page`.
+                unsafe { arena.release_batch(prev.page, prev.head, prev.tail, prev.count) };
+            }
         }
     }
 }

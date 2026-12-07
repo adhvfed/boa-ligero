@@ -37,6 +37,19 @@ unsafe impl Trace for LexicalEnvironment {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe { (*this).bindings.finalize_and_drop_in_sweep() };
     }
+
+    #[inline]
+    unsafe fn finalize_and_drop_extended_in_sweep(
+        this: *mut Self,
+        own_payload: std::ptr::NonNull<u8>,
+    ) -> boa_gc::DropStorage {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe {
+            (*this)
+                .bindings
+                .finalize_and_drop_extended_in_sweep(own_payload)
+        }
+    }
 }
 
 impl LexicalEnvironment {
@@ -44,6 +57,11 @@ impl LexicalEnvironment {
     #[inline]
     pub(crate) const fn with_bindings(bindings: CompactBindings) -> Self {
         Self { bindings }
+    }
+
+    #[inline]
+    pub(super) const fn bindings(&self) -> &CompactBindings {
+        &self.bindings
     }
 
     /// The address of an initialized binding, for optimized code that reads

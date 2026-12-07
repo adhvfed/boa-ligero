@@ -6,7 +6,7 @@ use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, rc::R
 use crate::{Allocator, GcBox, GcErasedPointer, Trace, arena, internals::DropStorage, raw};
 
 /// Byte offset of the 8-byte-aligned trailing payload from the start of the arena slot.
-const fn payload_offset<T: Trace + 'static>() -> usize {
+pub(crate) const fn payload_offset<T: Trace + 'static>() -> usize {
     let min_end = size_of::<GcBox<T>>() + size_of::<Cell<usize>>();
     min_end.next_multiple_of(arena::BOX_ALIGNMENT)
 }
@@ -38,6 +38,35 @@ pub(crate) unsafe fn release_dropped_head(
         let owner = &*node
             .cast::<u8>()
             .byte_add(owner_offset)
+            .cast::<Cell<usize>>()
+            .as_ptr();
+        let state = owner.get();
+        if state == 0 {
+            return DropStorage::Release;
+        }
+        owner.set(state | 1);
+    }
+    DropStorage::Leased
+}
+
+/// Releases an extended box slot whose head value was already dropped, given its own trailing
+/// payload pointer (`own_payload`), or marks the head dropped if a trailing-storage lease is
+/// still alive.
+///
+/// # Safety
+///
+/// `own_payload` must be the exact trailing payload pointer of an extended arena box whose value
+/// has already been dropped once during GC sweep.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub unsafe fn release_dropped_head_from_payload(own_payload: NonNull<u8>) -> DropStorage {
+    // SAFETY: The owner word sits immediately before `own_payload` (`owner_offset =
+    // payload_offset - size_of::<Cell<usize>>()`), is still initialized, and is disjoint from any
+    // live trailing payload.
+    unsafe {
+        let owner = &*own_payload
+            .byte_sub(size_of::<Cell<usize>>())
             .cast::<Cell<usize>>()
             .as_ptr();
         let state = owner.get();

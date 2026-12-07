@@ -240,8 +240,10 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
         // SAFETY: `tracer.remaining_capacity() >= storage.len() + 1`, so enqueuing `shape`
         // plus at most `storage.len()` objects fits without reallocating.
         unsafe {
-            self.properties.shape.trace_unchecked(tracer);
-            self.properties.storage.trace_unchecked(tracer);
+            let mut cursor = tracer.unchecked_cursor();
+            self.properties.shape.trace_unchecked(&mut cursor);
+            self.properties.storage.trace_unchecked(&mut cursor);
+            cursor.finish();
             Trace::trace(&self.data, tracer);
             if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
                 trace_rare(
@@ -545,6 +547,157 @@ impl<T: ?Sized> Object<T> {
                 );
             }
         }
+    }
+
+    /// Finalizes GC references and drops non-GC resources for an extended arena `GcBox` whose own
+    /// trailing payload sits at `own_payload`, returning what remains of the slot.
+    ///
+    /// When this object still directly owns `own_payload`, it skips touching the trailing owner
+    /// header word and returns [`boa_gc::DropStorage::Release`] directly.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, `own_payload` must
+    /// be the enclosing extended `GcBox`'s trailing payload address, and `self` must not be used
+    /// or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn finalize_and_drop_extended_in_sweep(
+        &mut self,
+        own_payload: std::ptr::NonNull<u8>,
+    ) -> boa_gc::DropStorage
+    where
+        T: Trace,
+    {
+        #[cold]
+        #[inline(never)]
+        #[allow(clippy::box_collection)]
+        unsafe fn finalize_and_drop_rare(
+            indexed: &mut IndexedProperties,
+            elements: &mut Option<Box<Vec<PrivateSlot>>>,
+        ) -> boa_gc::DropStorage {
+            // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
+            unsafe {
+                indexed.finalize_and_drop_in_sweep();
+                if let Some(slots) = elements.as_deref() {
+                    for slot in slots {
+                        Trace::run_finalizer(slot);
+                    }
+                    std::ptr::drop_in_place(elements);
+                }
+            }
+            boa_gc::DropStorage::Release
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
+            this: &mut Object<T>,
+            start_idx: usize,
+            own_payload: std::ptr::NonNull<u8>,
+        ) -> boa_gc::DropStorage {
+            // SAFETY: Slots `0..start_idx` were already finalized and slot `start_idx` holds a
+            // non-object pointer; finish `start_idx..len`, release storage if not own inline,
+            // finalize/drop `data`, and handle `indexed`/`private_elements`.
+            unsafe {
+                this.properties
+                    .storage
+                    .finalize_and_drop_values_from(start_idx);
+                let own_inline = this.properties.storage.is_own_inline(own_payload);
+                if !own_inline
+                    && let Err(deferred_state) = this.properties.storage.try_deallocate_fast()
+                {
+                    this.properties
+                        .storage
+                        .finish_deallocate_slow(deferred_state);
+                }
+                Trace::run_finalizer(&this.data);
+                std::ptr::drop_in_place(&raw mut this.data);
+                if !this.properties.indexed_properties.is_empty_dense_i32()
+                    || this.private_elements.is_some()
+                {
+                    let _ = finalize_and_drop_rare(
+                        &mut this.properties.indexed_properties,
+                        &mut this.private_elements,
+                    );
+                }
+                if own_inline {
+                    boa_gc::DropStorage::Release
+                } else {
+                    boa_gc::release_dropped_head_from_payload(own_payload)
+                }
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn finalize_and_drop_non_own<T: Trace + ?Sized>(
+            this: &mut Object<T>,
+            own_payload: std::ptr::NonNull<u8>,
+        ) -> boa_gc::DropStorage {
+            // SAFETY: All storage slots are finalized and storage is not `own_payload`; release
+            // storage, finalize/drop `data`, handle `indexed`/`private_elements`, and release
+            // the enclosing box head.
+            unsafe {
+                if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
+                    this.properties
+                        .storage
+                        .finish_deallocate_slow(deferred_state);
+                }
+                Trace::run_finalizer(&this.data);
+                std::ptr::drop_in_place(&raw mut this.data);
+                if !this.properties.indexed_properties.is_empty_dense_i32()
+                    || this.private_elements.is_some()
+                {
+                    let _ = finalize_and_drop_rare(
+                        &mut this.properties.indexed_properties,
+                        &mut this.private_elements,
+                    );
+                }
+                boa_gc::release_dropped_head_from_payload(own_payload)
+            }
+        }
+
+        // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
+        Trace::run_finalizer(&self.properties.shape);
+
+        let len = self.properties.storage.len();
+        if len > 0 {
+            let data = self.properties.storage.as_mut_ptr();
+            for i in 0..len {
+                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
+                let value = unsafe { &*data.add(i) };
+                if value.has_pointer() {
+                    if value.is_object() {
+                        Trace::run_finalizer(value);
+                    } else {
+                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object.
+                        return unsafe { finalize_and_drop_from_slot(self, i, own_payload) };
+                    }
+                }
+            }
+        }
+        if !self.properties.storage.is_own_inline(own_payload) {
+            // SAFETY: Storage grew or was swapped away from `own_payload`; release it normally
+            // and inspect the trailing owner word in the cold tail-call helper.
+            return unsafe { finalize_and_drop_non_own(self, own_payload) };
+        }
+        Trace::run_finalizer(&self.data);
+        // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
+        // both finalization and drop compile away completely.
+        unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+        if !self.properties.indexed_properties.is_empty_dense_i32()
+            || self.private_elements.is_some()
+        {
+            // SAFETY: Tail-call continuation handles rare fields and returns `Release`.
+            return unsafe {
+                finalize_and_drop_rare(
+                    &mut self.properties.indexed_properties,
+                    &mut self.private_elements,
+                )
+            };
+        }
+        boa_gc::DropStorage::Release
     }
 
     /// Returns the shape of the object.

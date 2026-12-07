@@ -1,6 +1,6 @@
 use crate::{Context, JsNativeError, JsResult, JsString, JsSymbol, JsValue, object::JsObject};
 use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
-use boa_gc::{Finalize, Gc, Trace, Tracer};
+use boa_gc::{Finalize, Gc, MarkCursor, Trace, Tracer};
 
 mod declarative;
 mod private;
@@ -154,6 +154,32 @@ unsafe impl Trace for EnvironmentParent {
 }
 
 impl EnvironmentParent {
+    /// Marks this parent link without a mark-stack capacity check.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_unchecked(&self, cursor: &mut MarkCursor<'_>) {
+        match self {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => {
+                // SAFETY: Caller guarantees capacity for at least 1 entry.
+                unsafe { cursor.enqueue_gc_unchecked(env) };
+            }
+            Self::Declarative(Environment::Object(_)) => {
+                // SAFETY: `EnvironmentParent::Declarative` is only constructed with
+                // `Environment::Declarative(_)`.
+                unsafe { std::hint::unreachable_unchecked() }
+            }
+            Self::Object(node) => {
+                // SAFETY: Caller guarantees capacity for at least 1 entry.
+                unsafe { cursor.enqueue_gc_unchecked(node) };
+            }
+        }
+    }
+
     #[inline]
     fn env(&self) -> Option<&Environment> {
         match self {

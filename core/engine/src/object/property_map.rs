@@ -351,9 +351,19 @@ unsafe impl Trace for IndexedProperties {
         match self {
             Self::DenseI32(_) | Self::DenseF64(_) => {}
             Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
-                for value in vec {
-                    // SAFETY: Forwarding trace to each element.
-                    unsafe { Trace::trace(value, tracer) };
+                let len = vec.len();
+                if len > 0 {
+                    if tracer.remaining_capacity() < len {
+                        tracer.reserve(len);
+                    }
+                    let mut cursor = tracer.unchecked_cursor();
+                    for value in vec {
+                        if let Some(object) = value.as_object_borrowed() {
+                            // SAFETY: Mark stack has capacity for at least `len` entries.
+                            unsafe { object.trace_unchecked(&mut cursor) };
+                        }
+                    }
+                    cursor.finish();
                 }
             }
             _ => {
@@ -673,42 +683,10 @@ impl IndexedProperties {
                 }
 
                 if let Some(num) = value.as_number() {
-                    let mut vec = vec.iter().copied().map(f64::from).collect::<ThinVec<_>>();
-
-                    // If the key is pointing one past the last element, we push it!
-                    //
-                    // Since the previous key is the current key - 1. Meaning that the elements are continuous.
-                    if key == len {
-                        vec.push(num);
-                        *self = Self::DenseF64(vec);
-                        return Some(false);
-                    }
-
-                    // If the key points at an already taken index, set it.
-                    vec[key as usize] = num;
-                    *self = Self::DenseF64(vec);
-                    return Some(true);
+                    return Some(self.widen_i32_to_f64_insert(key, num));
                 }
 
-                let mut vec = vec
-                    .iter()
-                    .copied()
-                    .map(JsValue::from)
-                    .collect::<ThinVec<JsValue>>();
-
-                // If the key is pointing one past the last element, we push it!
-                //
-                // Since the previous key is the current key - 1. Meaning that the elements are continuous.
-                if key == len {
-                    vec.push(value.clone());
-                    *self = Self::DenseElement(vec);
-                    return Some(false);
-                }
-
-                // If the key points at an already taken index, set it.
-                vec[key as usize] = value.clone();
-                *self = Self::DenseElement(vec);
-                Some(true)
+                Some(self.widen_i32_to_element_insert(key, value))
             }
             Self::DenseF64(vec) if key <= vec.len() as u32 => {
                 let len = vec.len() as u32;
@@ -727,25 +705,7 @@ impl IndexedProperties {
                     return Some(true);
                 }
 
-                let mut vec = vec
-                    .iter()
-                    .copied()
-                    .map(JsValue::from)
-                    .collect::<ThinVec<JsValue>>();
-
-                // If the key is pointing one past the last element, we push it!
-                //
-                // Since the previous key is the current key - 1. Meaning that the elements are continuous.
-                if key == len {
-                    vec.push(value.clone());
-                    *self = Self::DenseElement(vec);
-                    return Some(false);
-                }
-
-                // If the key points at an already taken index, set it.
-                vec[key as usize] = value.clone();
-                *self = Self::DenseElement(vec);
-                Some(true)
+                Some(self.widen_f64_to_element_insert(key, value))
             }
             Self::DenseElement(vec) if key <= vec.len() as u32 => {
                 let len = vec.len() as u32;
@@ -985,6 +945,66 @@ impl IndexedProperties {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn widen_i32_to_f64_insert(&mut self, key: u32, num: f64) -> bool {
+        let Self::DenseI32(vec) = self else {
+            unreachable!("expected DenseI32");
+        };
+        let len = vec.len();
+        let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
+        new_vec.extend(vec.iter().copied().map(f64::from));
+        let replaced = if key as usize == len {
+            new_vec.push(num);
+            false
+        } else {
+            new_vec[key as usize] = num;
+            true
+        };
+        *self = Self::DenseF64(new_vec);
+        replaced
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen_i32_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
+        let Self::DenseI32(vec) = self else {
+            unreachable!("expected DenseI32");
+        };
+        let len = vec.len();
+        let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
+        new_vec.extend(vec.iter().copied().map(JsValue::from));
+        let replaced = if key as usize == len {
+            new_vec.push(value.clone());
+            false
+        } else {
+            new_vec[key as usize] = value.clone();
+            true
+        };
+        *self = Self::DenseElement(new_vec);
+        replaced
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen_f64_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
+        let Self::DenseF64(vec) = self else {
+            unreachable!("expected DenseF64");
+        };
+        let len = vec.len();
+        let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
+        new_vec.extend(vec.iter().copied().map(JsValue::from));
+        let replaced = if key as usize == len {
+            new_vec.push(value.clone());
+            false
+        } else {
+            new_vec[key as usize] = value.clone();
+            true
+        };
+        *self = Self::DenseElement(new_vec);
+        replaced
+    }
+
     /// Pushes a value to the end of the dense indexed properties.
     ///
     /// Returns `true` if the push succeeded (storage is dense), `false` if
@@ -997,14 +1017,11 @@ impl IndexedProperties {
                 if let Some(i) = value.as_i32() {
                     vec.push(i);
                 } else if let Some(n) = value.as_number() {
-                    let mut new_vec: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
-                    new_vec.push(n);
-                    *self = Self::DenseF64(new_vec);
+                    let len = vec.len() as u32;
+                    self.widen_i32_to_f64_insert(len, n);
                 } else {
-                    let mut new_vec: ThinVec<JsValue> =
-                        vec.iter().copied().map(JsValue::from).collect();
-                    new_vec.push(value.clone());
-                    *self = Self::DenseElement(new_vec);
+                    let len = vec.len() as u32;
+                    self.widen_i32_to_element_insert(len, value);
                 }
                 true
             }
@@ -1012,10 +1029,8 @@ impl IndexedProperties {
                 if let Some(n) = value.as_number() {
                     vec.push(n);
                 } else {
-                    let mut new_vec: ThinVec<JsValue> =
-                        vec.iter().copied().map(JsValue::from).collect();
-                    new_vec.push(value.clone());
-                    *self = Self::DenseElement(new_vec);
+                    let len = vec.len() as u32;
+                    self.widen_f64_to_element_insert(len, value);
                 }
                 true
             }

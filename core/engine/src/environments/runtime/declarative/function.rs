@@ -1,6 +1,6 @@
 use super::CompactBindings;
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Trace, Tracer};
+use boa_gc::{Finalize, MarkCursor, Trace, Tracer};
 use std::{cell::UnsafeCell, fmt, ptr};
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
@@ -11,6 +11,13 @@ pub(crate) struct FunctionEnvironment {
     binding_statuses: UnsafeCell<Option<Box<Vec<BindingStatus>>>>,
     slots: FunctionSlots,
     scope: Scope,
+}
+
+impl FunctionEnvironment {
+    #[inline]
+    pub(super) const fn bindings(&self) -> &CompactBindings {
+        &self.bindings
+    }
 }
 
 impl fmt::Debug for FunctionEnvironment {
@@ -69,6 +76,26 @@ unsafe impl Trace for FunctionEnvironment {
                 drop(statuses);
             }
             ptr::drop_in_place(&raw mut this.scope);
+        }
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_extended_in_sweep(
+        this: *mut Self,
+        own_payload: ptr::NonNull<u8>,
+    ) -> boa_gc::DropStorage {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe {
+            let this = &mut *this;
+            let storage = this
+                .bindings
+                .finalize_and_drop_extended_in_sweep(own_payload);
+            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots);
+            if let Some(statuses) = this.binding_statuses.get_mut().take() {
+                drop(statuses);
+            }
+            ptr::drop_in_place(&raw mut this.scope);
+            storage
         }
     }
 }
@@ -432,6 +459,30 @@ impl fmt::Debug for FunctionSlots {
     }
 }
 
+impl FunctionSlots {
+    /// Marks `this`, `function_object`, and `new_target` without mark-stack capacity checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `cursor` has capacity for at least 3 entries.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_unchecked(&self, cursor: &mut MarkCursor<'_>) {
+        // SAFETY: Tracing does not mutate `this`, and caller guarantees capacity for 3 entries.
+        unsafe {
+            if let ThisBindingStatus::Initialized(val) = &*self.this.get()
+                && let Some(object) = val.as_object_borrowed()
+            {
+                object.trace_unchecked(cursor);
+            }
+            self.function_object.trace_unchecked(cursor);
+            if let Some(new_target) = &self.new_target {
+                new_target.trace_unchecked(cursor);
+            }
+        }
+    }
+}
+
 // SAFETY: Traces and finalizes `this`, `function_object`, and `new_target`.
 unsafe impl Trace for FunctionSlots {
     #[inline]
@@ -441,14 +492,13 @@ unsafe impl Trace for FunctionSlots {
 
     #[inline]
     unsafe fn trace(&self, tracer: &mut Tracer) {
-        // SAFETY: Tracing does not mutate `this`.
-        unsafe {
-            Trace::trace(&*self.this.get(), tracer);
-            Trace::trace(&self.function_object, tracer);
-            if let Some(new_target) = &self.new_target {
-                Trace::trace(new_target, tracer);
-            }
+        if tracer.remaining_capacity() < 3 {
+            tracer.reserve(3);
         }
+        let mut cursor = tracer.unchecked_cursor();
+        // SAFETY: Mark stack has capacity for at least 3 entries.
+        unsafe { self.trace_unchecked(&mut cursor) };
+        cursor.finish();
     }
 
     #[inline]

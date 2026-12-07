@@ -345,8 +345,8 @@ impl ObjectStorage {
         } else {
             // SAFETY: Inline lease whose box head already dropped.
             unsafe {
-                RawTrailingStorage::finish_deferred_release(self.data.cast(), deferred_state)
-            };
+                RawTrailingStorage::finish_deferred_release(self.data.cast(), deferred_state);
+            }
         }
     }
 
@@ -382,18 +382,35 @@ impl ObjectStorage {
         }
     }
 
+    /// Returns `true` if this storage directly owns its enclosing extended `GcBox`'s trailing
+    /// payload at `own_payload`.
+    ///
+    /// When this returns `true` during sweep, dropping the enclosing `GcBox` releases both the
+    /// box head and the trailing lease together, so the caller can skip touching the trailing
+    /// owner header word completely.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn is_own_inline(&self, own_payload: NonNull<u8>) -> bool {
+        let own = self.data.cast::<u8>() == own_payload;
+        if own {
+            debug_assert!(Self::is_inline_capacity(self.capacity));
+        }
+        own
+    }
+
     /// Marks every object value in storage without per-slot mark-stack capacity checks.
     ///
     /// # Safety
     ///
-    /// Caller must ensure `tracer.remaining_capacity() >= self.len()`.
+    /// Caller must ensure `cursor` has capacity for at least `self.len()` entries.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(super) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+    pub(super) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
         for value in &**self {
             if let Some(object) = value.as_object_borrowed() {
-                // SAFETY: Caller guarantees sufficient capacity in `tracer`.
-                unsafe { object.trace_unchecked(tracer) };
+                // SAFETY: Caller guarantees sufficient capacity in `cursor`.
+                unsafe { object.trace_unchecked(cursor) };
             }
         }
     }

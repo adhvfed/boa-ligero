@@ -77,23 +77,66 @@ trait HasVTable: Trace + Sized + 'static {
         Self::run_finalizer(value);
     }
 
-    unsafe fn finalize_and_drop_fn(this: GcErasedPointer) {
-        // SAFETY: The caller ensures `this` is an unreachable `GcBox<Self>` being finalized and
-        // dropped during sweep (`!finalizer_safe()`), and its memory will be released separately
-        // without dropping `value` again.
+    unsafe fn finalize_and_drop_boxed_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable boxed `GcBox<Self>` being finalized
+        // and dropped during sweep (`!finalizer_safe()`), and its memory will be released via
+        // `dealloc_boxed_fn`.
         unsafe {
             let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
             Self::finalize_and_drop_in_sweep(value_ptr);
         }
+        DropStorage::Boxed
     }
 
-    unsafe fn drop_value_fn(this: GcErasedPointer) {
-        // SAFETY: The caller ensures `this` is an unreachable `GcBox<Self>` whose value has
-        // already been finalized while `!finalizer_safe()`, and whose box memory will be released
-        // separately without dropping `value` again.
+    unsafe fn finalize_and_drop_arena_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable plain arena `GcBox<Self>` being
+        // finalized and dropped during sweep (`!finalizer_safe()`).
+        unsafe {
+            let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
+            Self::finalize_and_drop_in_sweep(value_ptr);
+        }
+        DropStorage::Release
+    }
+
+    unsafe fn finalize_and_drop_extended_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable extended arena `GcBox<Self>` being
+        // finalized and dropped during sweep (`!finalizer_safe()`).
+        unsafe {
+            let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
+            let own_payload = this
+                .cast::<u8>()
+                .byte_add(crate::trailing::payload_offset::<Self>());
+            Self::finalize_and_drop_extended_in_sweep(value_ptr, own_payload)
+        }
+    }
+
+    unsafe fn drop_value_boxed_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable boxed `GcBox<Self>` whose value has
+        // already been finalized while `!finalizer_safe()`.
         unsafe {
             let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
             value_ptr.drop_in_place();
+        }
+        DropStorage::Boxed
+    }
+
+    unsafe fn drop_value_arena_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable plain arena `GcBox<Self>` whose value
+        // has already been finalized while `!finalizer_safe()`.
+        unsafe {
+            let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
+            value_ptr.drop_in_place();
+        }
+        DropStorage::Release
+    }
+
+    unsafe fn drop_value_extended_fn(this: GcErasedPointer) -> DropStorage {
+        // SAFETY: The caller ensures `this` is an unreachable extended arena `GcBox<Self>` whose
+        // value has already been finalized while `!finalizer_safe()`.
+        unsafe {
+            let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
+            value_ptr.drop_in_place();
+            crate::trailing::release_dropped_head(this, crate::trailing::owner_offset::<Self>())
         }
     }
 
@@ -112,12 +155,11 @@ impl<T: Trace + 'static> HasVTable for T {
         trace_fn: T::trace_fn,
         trace_non_roots_fn: T::trace_non_roots_fn,
         run_finalizer_fn: T::run_finalizer_fn,
-        finalize_and_drop_fn: T::finalize_and_drop_fn,
-        drop_value_fn: T::drop_value_fn,
+        finalize_and_drop_fn: T::finalize_and_drop_boxed_fn,
+        drop_value_fn: T::drop_value_boxed_fn,
         dealloc_boxed_fn: T::dealloc_boxed_fn,
         type_id: TypeId::of::<T>(),
         size: size_of::<GcBox<T>>(),
-        owner_offset: VTable::OWNER_BOXED,
         can_resurrect: true,
         #[cfg(test)]
         in_arena: false,
@@ -129,7 +171,8 @@ impl<T: Trace + 'static> HasVTable for T {
     };
 
     const ARENA_VTABLE: &'static VTable = &VTable {
-        owner_offset: VTable::OWNER_ARENA,
+        finalize_and_drop_fn: T::finalize_and_drop_arena_fn,
+        drop_value_fn: T::drop_value_arena_fn,
         #[cfg(test)]
         in_arena: true,
         ..*T::VTABLE
@@ -141,7 +184,8 @@ impl<T: Trace + 'static> HasVTable for T {
     };
 
     const EXTENDED_VTABLE: &'static VTable = &VTable {
-        owner_offset: crate::trailing::owner_offset::<T>(),
+        finalize_and_drop_fn: T::finalize_and_drop_extended_fn,
+        drop_value_fn: T::drop_value_extended_fn,
         ..*T::ARENA_VTABLE
     };
 
@@ -154,16 +198,20 @@ impl<T: Trace + 'static> HasVTable for T {
 pub(crate) type TraceFn = unsafe fn(this: GcErasedPointer, tracer: &mut Tracer);
 pub(crate) type TraceNonRootsFn = unsafe fn(this: GcErasedPointer);
 pub(crate) type RunFinalizerFn = unsafe fn(this: GcErasedPointer);
-pub(crate) type FinalizeAndDropFn = unsafe fn(this: GcErasedPointer);
-pub(crate) type DropValueFn = unsafe fn(this: GcErasedPointer);
+pub(crate) type FinalizeAndDropFn = unsafe fn(this: GcErasedPointer) -> DropStorage;
+pub(crate) type DropValueFn = unsafe fn(this: GcErasedPointer) -> DropStorage;
 pub(crate) type DeallocBoxedFn = unsafe fn(this: GcErasedPointer);
 
 /// What remains of an allocation after its GC value is dropped.
+#[doc(hidden)]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DropStorage {
+pub enum DropStorage {
+    /// Arena slot can be released immediately.
     Release = 0,
+    /// Trailing-storage lease is still alive; release is deferred until the lease ends.
     Leased = 1,
+    /// Heap-boxed allocation; free box memory via `dealloc_boxed_fn`.
     Boxed = 2,
 }
 
@@ -174,11 +222,6 @@ pub(crate) struct VTable {
     trace_fn: TraceFn,
     finalize_and_drop_fn: FinalizeAndDropFn,
     size: usize,
-    /// Encodes the backing storage release strategy in a single word:
-    /// - `0` (`OWNER_ARENA`): plain arena slot.
-    /// - `1` (`OWNER_BOXED`): heap-boxed `Box<GcBox<T>>` (freed via `dealloc_boxed_fn`).
-    /// - even `>= 2`: extended arena slot whose trailing lease owner word sits at this byte offset.
-    owner_offset: usize,
     /// Whether running `run_finalizer_fn` on this type may invoke custom finalizer code capable
     /// of resurrecting an unreachable allocation.
     can_resurrect: bool,
@@ -192,9 +235,6 @@ pub(crate) struct VTable {
 }
 
 impl VTable {
-    pub(crate) const OWNER_ARENA: usize = 0;
-    pub(crate) const OWNER_BOXED: usize = 1;
-
     pub(crate) fn trace_fn(&self) -> TraceFn {
         self.trace_fn
     }
@@ -229,11 +269,6 @@ impl VTable {
     #[inline]
     pub(crate) fn size(&self) -> usize {
         self.size
-    }
-
-    #[inline]
-    pub(crate) fn owner_offset(&self) -> usize {
-        self.owner_offset
     }
 
     #[inline]

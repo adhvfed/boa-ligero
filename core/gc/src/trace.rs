@@ -10,6 +10,7 @@ use std::{
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
     path::{Path, PathBuf},
+    ptr::NonNull,
     rc::Rc,
     sync::atomic,
     time::{Instant, SystemTime},
@@ -23,6 +24,51 @@ use crate::GcErasedPointer;
 pub struct Tracer {
     stack: Vec<GcErasedPointer>,
     marked_count: usize,
+}
+
+/// Register-resident write cursor into [`Tracer`]'s mark stack.
+///
+/// Keeps the backing buffer pointer and current length in local variables across a batch of
+/// unchecked enqueues so LLVM does not reload the buffer pointer or store `stack.len` after every
+/// pushed edge, writing the updated length back once when dropped or finished.
+#[doc(hidden)]
+#[allow(missing_debug_implementations)]
+pub struct MarkCursor<'a> {
+    stack: &'a mut Vec<GcErasedPointer>,
+    ptr: *mut GcErasedPointer,
+    len: usize,
+}
+
+impl MarkCursor<'_> {
+    /// Marks `gc`'s box if unmarked and pushes it onto the mark stack without a capacity check.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `self.len < self.stack.capacity()` before calling this method.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn enqueue_gc_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
+        let node = gc.as_erased_pointer();
+        // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
+        let node_ref = unsafe { node.as_ref() };
+        if !node_ref.is_marked() {
+            node_ref.header.mark_and_reset_non_root_count();
+            debug_assert!(self.len < self.stack.capacity());
+            // SAFETY: Caller guarantees `self.len < capacity`.
+            unsafe {
+                self.ptr.add(self.len).write(node);
+            }
+            self.len += 1;
+        }
+    }
+
+    /// Commits the updated mark-stack length back to the owning [`Tracer`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn finish(self) {
+        // SAFETY: Every slot in `..self.len` was initialized and `self.len <= capacity`.
+        unsafe { self.stack.set_len(self.len) };
+    }
 }
 
 impl Tracer {
@@ -76,6 +122,20 @@ impl Tracer {
     #[inline(never)]
     pub fn reserve(&mut self, additional: usize) {
         self.stack.reserve(additional);
+    }
+
+    /// Opens a register-resident write cursor into the mark stack for batch unchecked enqueues.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn unchecked_cursor(&mut self) -> MarkCursor<'_> {
+        let ptr = self.stack.as_mut_ptr();
+        let len = self.stack.len();
+        MarkCursor {
+            stack: &mut self.stack,
+            ptr,
+            len,
+        }
     }
 
     /// Marks `gc`'s box if unmarked and pushes it onto the mark stack without a capacity check.
@@ -151,8 +211,9 @@ impl Tracer {
     ///
     /// All the pointers inside of the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
+        let mut count = 0usize;
         while let Some(node) = self.stack.pop() {
-            self.marked_count += 1;
+            count += 1;
             // SAFETY: The caller guarantees all queued pointers are valid.
             let trace_fn = unsafe { node.as_ref() }.trace_fn();
 
@@ -160,6 +221,7 @@ impl Tracer {
             // Additionally, the node pointer is valid per the caller's guarantee.
             unsafe { trace_fn(node, self) }
         }
+        self.marked_count += count;
     }
 
     #[inline]
@@ -218,6 +280,34 @@ pub unsafe trait Trace: Finalize {
         unsafe {
             Self::run_finalizer(&*this);
             std::ptr::drop_in_place(this);
+        }
+    }
+
+    /// Finalizes and drops `*this` inside an extended arena `GcBox<Self>` whose trailing
+    /// payload sits at `own_payload`, returning what remains of the slot.
+    ///
+    /// When `*this` still exclusively owned the [`crate::RawTrailingStorage`] lease at
+    /// `own_payload`, an implementation can consume it without touching the trailing owner header
+    /// word and return [`crate::DropStorage::Release`] directly. Otherwise it must release its
+    /// own storage normally and return [`crate::release_dropped_head_from_payload`]`(own_payload)`.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::finalize_and_drop_in_sweep`]; additionally, `own_payload` must be the
+    /// exact trailing payload address of `this`'s owning extended `GcBox<Self>`.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn finalize_and_drop_extended_in_sweep(
+        this: *mut Self,
+        own_payload: NonNull<u8>,
+    ) -> crate::internals::DropStorage
+    where
+        Self: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            Self::finalize_and_drop_in_sweep(this);
+            crate::trailing::release_dropped_head_from_payload(own_payload)
         }
     }
 

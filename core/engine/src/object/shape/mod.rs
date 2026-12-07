@@ -135,13 +135,13 @@ impl Shape {
     ///
     /// # Safety
     ///
-    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+    pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
         match &self.inner {
-            Inner::Unique(shape) => unsafe { shape.trace_unchecked(tracer) },
-            Inner::Shared(shape) => unsafe { shape.trace_unchecked(tracer) },
+            Inner::Unique(shape) => unsafe { shape.trace_unchecked(cursor) },
+            Inner::Shared(shape) => unsafe { shape.trace_unchecked(cursor) },
         }
     }
 }

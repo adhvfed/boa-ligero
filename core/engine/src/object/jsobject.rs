@@ -39,7 +39,7 @@ use std::{
 #[cfg(not(feature = "jsvalue-enum"))]
 use boa_gc::GcBox;
 
-#[cfg(not(feature = "jsvalue-enum"))]
+#[cfg(any(not(feature = "jsvalue-enum"), not(feature = "trace")))]
 use std::ptr::NonNull;
 
 /// A wrapper type for an immutably borrowed type T.
@@ -142,6 +142,25 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
         // SAFETY: `this` is an unreachable `VTableObject<T>` being swept while
         // `!boa_gc::finalizer_safe()`, and its `ManuallyDrop` field will not be dropped again.
         unsafe { (*this).object.get_mut().finalize_and_drop_in_sweep() };
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    unsafe fn finalize_and_drop_extended_in_sweep(
+        this: *mut Self,
+        own_payload: NonNull<u8>,
+    ) -> boa_gc::DropStorage
+    where
+        Self: Sized,
+    {
+        // SAFETY: `this` is an unreachable extended `VTableObject<T>` being swept while
+        // `!boa_gc::finalizer_safe()`, and `own_payload` is its own trailing storage address.
+        unsafe {
+            (*this)
+                .object
+                .get_mut()
+                .finalize_and_drop_extended_in_sweep(own_payload)
+        }
     }
 }
 
@@ -679,12 +698,12 @@ impl JsObject {
     ///
     /// # Safety
     ///
-    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+    pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
         // SAFETY: Forwarded to caller's contract.
-        unsafe { tracer.enqueue_gc_unchecked(&self.inner) };
+        unsafe { cursor.enqueue_gc_unchecked(&self.inner) };
     }
 
     /// Creates a new object with the provided prototype and object data.

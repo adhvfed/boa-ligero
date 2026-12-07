@@ -170,12 +170,12 @@ impl SharedShape {
     ///
     /// # Safety
     ///
-    /// Caller must ensure `tracer.remaining_capacity() >= 1`.
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(super) unsafe fn trace_unchecked(&self, tracer: &mut boa_gc::Tracer) {
+    pub(super) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
         // SAFETY: Forwarded to caller's contract.
-        unsafe { tracer.enqueue_gc_unchecked(&self.inner) };
+        unsafe { cursor.enqueue_gc_unchecked(&self.inner) };
     }
 
     fn property_table(&self) -> &PropertyTable {
