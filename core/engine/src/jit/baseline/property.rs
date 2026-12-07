@@ -86,7 +86,11 @@ impl Access {
         miss: Block,
         next: Block,
     ) -> Gc<NativeOwnCache> {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let receiver = emitter.register(registers, self.object);
         let boxed = emitter.load(types::I64, receiver, 0);
         let object = emitter.shared_object(boxed);
@@ -202,7 +206,11 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Self {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
@@ -223,7 +231,11 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Self {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
@@ -244,7 +256,11 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> (Value, Value) {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
@@ -260,7 +276,11 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Value {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
@@ -309,7 +329,11 @@ impl ReadReceiver {
         miss: Block,
         cache: &NativeOwnCache,
     ) -> Value {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let (cached, expected) = emitter.cached_shape(cache);
         emitter.require_shape(self.shape, expected);
         let index = emitter.cached_index(cached);
@@ -358,7 +382,11 @@ impl ReadReceiver {
 
         builder.switch_to_block(validate);
         let slot_ptr = builder.block_params(validate)[0];
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let chain_valid_ptr = emitter.load(
             types::I64,
             slot_ptr,
@@ -460,7 +488,11 @@ impl WriteReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Self {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let object = emitter.object_checked(boxed, known_object, check_tag);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
@@ -488,7 +520,11 @@ impl WriteReceiver {
         miss: Block,
         cache: &NativeOwnCache,
     ) -> Value {
-        let mut emitter = Emitter { builder, miss };
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
         let (cached, expected) = emitter.cached_shape(cache);
         emitter.require_shape(self.shape, expected);
         let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
@@ -527,7 +563,11 @@ pub(super) fn unique_own_slot(
     version_offset: usize,
     index_offset: usize,
 ) -> Value {
-    let mut emitter = Emitter { builder, miss };
+    let mut emitter = Emitter {
+        builder,
+        miss,
+        cold: false,
+    };
     let kind = emitter
         .builder
         .ins()
@@ -602,6 +642,29 @@ pub(super) fn inherited_slot_cached(
         &entry.field,
         chain_valid_ptr,
         known,
+        false,
+    )
+}
+
+/// [`inherited_slot`] emitted inside an already-cold verification path so all
+/// intermediate guard blocks are also marked cold.
+pub(super) fn inherited_slot_cold(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    entry: &NativeInheritedSlot,
+) -> Value {
+    let chain_valid_ptr = entry
+        .chain_cell
+        .as_ref()
+        .map(|cell| cell.valid_ptr() as usize);
+    fixed_named_slot_cached_with_chain(
+        builder,
+        miss,
+        entry.prototype,
+        &entry.field,
+        chain_valid_ptr,
+        None,
+        true,
     )
 }
 
@@ -613,7 +676,18 @@ pub(super) fn fixed_named_slot(
     object: usize,
     field: &NativeNamedSlot,
 ) -> Value {
-    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, None)
+    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, None, false)
+}
+
+/// [`fixed_named_slot`] emitted inside an already-cold verification path so all
+/// intermediate guard blocks are also marked cold.
+pub(super) fn fixed_named_slot_cold(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    object: usize,
+    field: &NativeNamedSlot,
+) -> Value {
+    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, None, true)
 }
 
 /// [`fixed_named_slot`] that can skip the holder checks.
@@ -628,7 +702,7 @@ pub(super) fn fixed_named_slot_cached(
     field: &NativeNamedSlot,
     known: Option<StorageCache<'_>>,
 ) -> Value {
-    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, known)
+    fixed_named_slot_cached_with_chain(builder, miss, object, field, None, known, false)
 }
 
 fn fixed_named_slot_cached_with_chain(
@@ -638,17 +712,19 @@ fn fixed_named_slot_cached_with_chain(
     field: &NativeNamedSlot,
     chain_valid_ptr: Option<usize>,
     known: Option<StorageCache<'_>>,
+    cold: bool,
 ) -> Value {
     let data = if let Some(StorageCache { variable, nonzero }) = known {
         let cached = builder.use_var(variable);
         let verify = builder.create_block();
+        builder.set_cold_block(verify);
         let ready = builder.create_block();
         builder.append_block_param(ready, types::I64);
         builder
             .ins()
             .brif(cached, ready, &[cached.into()], verify, &[]);
         builder.switch_to_block(verify);
-        let data = verified_holder_storage(builder, miss, object, field, chain_valid_ptr);
+        let data = verified_holder_storage(builder, miss, object, field, chain_valid_ptr, true);
         nonzero.push(data);
         builder.def_var(variable, data);
         builder.ins().jump(ready, &[data.into()]);
@@ -658,7 +734,7 @@ fn fixed_named_slot_cached_with_chain(
         builder.def_var(variable, data);
         data
     } else {
-        verified_holder_storage(builder, miss, object, field, chain_valid_ptr)
+        verified_holder_storage(builder, miss, object, field, chain_valid_ptr, cold)
     };
     // The guarded layout fixes this slot's index and guarantees that
     // the current backing allocation contains it.
@@ -673,8 +749,13 @@ fn verified_holder_storage(
     object: usize,
     field: &NativeNamedSlot,
     chain_valid_ptr: Option<usize>,
+    cold: bool,
 ) -> Value {
-    let mut emitter = Emitter { builder, miss };
+    let mut emitter = Emitter {
+        builder,
+        miss,
+        cold,
+    };
     if let Some(valid_ptr) = chain_valid_ptr {
         let valid_ptr = emitter.builder.ins().iconst(types::I64, valid_ptr as i64);
         let valid = emitter.load(types::I8, valid_ptr, 0);
@@ -709,6 +790,7 @@ pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value
 struct Emitter<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     miss: Block,
+    cold: bool,
 }
 
 impl Emitter<'_, '_> {
@@ -818,6 +900,9 @@ impl Emitter<'_, '_> {
 
     fn guard(&mut self, condition: Value) {
         let hit = self.builder.create_block();
+        if self.cold {
+            self.builder.set_cold_block(hit);
+        }
         self.builder.ins().brif(condition, hit, &[], self.miss, &[]);
         self.builder.switch_to_block(hit);
     }
