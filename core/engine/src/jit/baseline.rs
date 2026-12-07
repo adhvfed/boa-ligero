@@ -1520,15 +1520,15 @@ fn register_is_dead_after(
     start_idx: usize,
     reg: u32,
 ) -> bool {
-    if !code.handlers.is_empty() || start_idx >= operations.len() {
-        return false;
-    }
-
     enum Effect {
         Reads,
         Overwrites,
         Unrelated,
         Unknown,
+    }
+
+    if !code.handlers.is_empty() || start_idx >= operations.len() {
+        return false;
     }
 
     let effect_of = |instruction: &Instruction| -> Effect {

@@ -8,6 +8,10 @@ use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::Ordi
 #[derive(Finalize)]
 pub(crate) struct FunctionEnvironment {
     bindings: CompactBindings,
+    #[allow(
+        clippy::box_collection,
+        reason = "the box keeps the field one word wide"
+    )]
     binding_statuses: UnsafeCell<Option<Box<Vec<BindingStatus>>>>,
     slots: FunctionSlots,
     scope: Scope,

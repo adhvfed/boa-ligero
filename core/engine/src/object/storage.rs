@@ -175,6 +175,7 @@ impl ObjectStorage {
     /// Writes `values` into empty storage, reusing the existing block when it already has enough
     /// capacity and otherwise allocating a fresh exact-sized block.
     #[inline]
+    #[cfg(not(feature = "trace"))]
     pub(crate) fn init_empty_from_slice_cloned(&mut self, values: &[&JsValue]) {
         #[cold]
         #[inline(never)]

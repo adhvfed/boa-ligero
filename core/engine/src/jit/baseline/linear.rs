@@ -327,6 +327,7 @@ impl LinearHelpers {
         not(feature = "jsvalue-enum"),
         not(feature = "trace")
     ))]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_regexp(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -1461,6 +1462,10 @@ extern "C" fn fused_discarded_replace(
     not(feature = "jsvalue-enum"),
     not(feature = "trace")
 ))]
+#[allow(
+    clippy::items_after_statements,
+    reason = "the loop's types sit beside the code that fills them"
+)]
 extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpLoop) -> u8 {
     use std::rc::Rc;
 

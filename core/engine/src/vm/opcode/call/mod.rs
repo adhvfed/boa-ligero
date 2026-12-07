@@ -416,24 +416,7 @@ impl Call {
         if context.check_runtime_limits().is_err() {
             return Ok(false);
         }
-        if !context.requires_execution_checkpoints() {
-            let stack = &context.vm.stack;
-            let Some(input) = stack
-                .calling_convention_get_argument(argument_count, 0)
-                .and_then(JsValue::as_string_borrowed)
-            else {
-                return Ok(false);
-            };
-            let Some(this) = stack
-                .calling_convention_get_this(argument_count)
-                .as_object_borrowed()
-            else {
-                return Ok(false);
-            };
-            if !RegExp::try_discarded_exec_unchecked(&this, &input, context.intrinsics()) {
-                return Ok(false);
-            }
-        } else {
+        if context.requires_execution_checkpoints() {
             let Some(input) = context
                 .vm
                 .stack
@@ -451,6 +434,23 @@ impl Call {
                 return Ok(false);
             };
             if !RegExp::try_discarded_exec_borrowed(&this, &input, context)? {
+                return Ok(false);
+            }
+        } else {
+            let stack = &context.vm.stack;
+            let Some(input) = stack
+                .calling_convention_get_argument(argument_count, 0)
+                .and_then(JsValue::as_string_borrowed)
+            else {
+                return Ok(false);
+            };
+            let Some(this) = stack
+                .calling_convention_get_this(argument_count)
+                .as_object_borrowed()
+            else {
+                return Ok(false);
+            };
+            if !RegExp::try_discarded_exec_unchecked(&this, &input, context.intrinsics()) {
                 return Ok(false);
             }
         }
@@ -927,6 +927,14 @@ impl Call {
         argument_count: usize,
         context: &mut Context,
     ) -> JsResult<CallOutcome> {
+        /// How a native function can complete without a native call.
+        enum NativeFastPath<L> {
+            None,
+            Leaf(L),
+            RegExpExec,
+            StringReplace,
+        }
+
         if !is_native_function_object(object) {
             return JsObject::clone(object)
                 .__call__(argument_count)
@@ -942,12 +950,6 @@ impl Call {
         // A built-in that runs on exact operand types, like `String.prototype.charCodeAt` or
         // `Math.imul`, completes here without a native call. The leaf runs after the read of
         // the function object ends, because it can borrow any object, this one among them.
-        enum NativeFastPath<L> {
-            None,
-            Leaf(L),
-            RegExpExec,
-            StringReplace,
-        }
         let fast_path = {
             let read = |native: &NativeFunctionObject| {
                 if let Some(leaf) = leaf_of(native) {

@@ -93,18 +93,28 @@ impl CompactBindingsInner {
         self.data.as_ptr().cast()
     }
 
+    /// The boxed `Vec` that non-inline, non-empty storage owns.
+    #[inline]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "non-inline storage holds a pointer from `Box::into_raw` of this type"
+    )]
+    const fn heap_ptr(&self) -> *mut Vec<Option<JsValue>> {
+        self.data.as_ptr().cast()
+    }
+
     #[inline]
     unsafe fn heap_ref(&self) -> &Vec<Option<JsValue>> {
         debug_assert!(!self.is_inline() && self.len_and_tag != 0);
         // SAFETY: Non-inline non-empty storage owns a `Box<Vec<Option<JsValue>>>` in `data`.
-        unsafe { &*self.data.as_ptr().cast::<Vec<Option<JsValue>>>() }
+        unsafe { &*self.heap_ptr() }
     }
 
     #[inline]
     unsafe fn heap_mut(&mut self) -> &mut Vec<Option<JsValue>> {
         debug_assert!(!self.is_inline() && self.len_and_tag != 0);
         // SAFETY: Non-inline non-empty storage owns a `Box<Vec<Option<JsValue>>>` in `data`.
-        unsafe { &mut *self.data.as_ptr().cast::<Vec<Option<JsValue>>>() }
+        unsafe { &mut *self.heap_ptr() }
     }
 
     #[cold]
@@ -215,7 +225,7 @@ impl CompactBindingsInner {
     #[inline(never)]
     unsafe fn finalize_and_drop_heap_in_sweep(&mut self) {
         // SAFETY: `self.len_and_tag != 0` and not inline. Take ownership of the boxed `Vec`.
-        let vec = unsafe { Box::from_raw(self.data.as_ptr().cast::<Vec<Option<JsValue>>>()) };
+        let vec = unsafe { Box::from_raw(self.heap_ptr()) };
         self.len_and_tag = 0;
         for value in vec.iter().flatten() {
             if let Some(object) = value.as_object_borrowed() {
@@ -229,7 +239,7 @@ impl CompactBindingsInner {
     #[inline(never)]
     fn drop_heap(&mut self) {
         // SAFETY: `self.len_and_tag != 0` and not inline.
-        let vec = unsafe { Box::from_raw(self.data.as_ptr().cast::<Vec<Option<JsValue>>>()) };
+        let vec = unsafe { Box::from_raw(self.heap_ptr()) };
         self.len_and_tag = 0;
         drop(vec);
     }

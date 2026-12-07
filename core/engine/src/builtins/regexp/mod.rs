@@ -538,9 +538,12 @@ fn parse_regexp_flags(f: &JsString) -> Result<RegExpFlags, String> {
     }
 }
 
+/// One slot of [`FAST_REGEXP_CACHE`]: the source text, the flag bits and the compiled pattern.
+type FastRegexpCacheSlot = Option<(JsString, u8, Rc<Regex>)>;
+
 thread_local! {
     /// Small direct-mapped L1 cache to avoid `JsString::clone` and full hashing on hot hits.
-    static FAST_REGEXP_CACHE: RefCell<Box<[Option<(JsString, u8, Rc<Regex>)>; FAST_REGEXP_CACHE_LEN]>> =
+    static FAST_REGEXP_CACHE: RefCell<Box<[FastRegexpCacheSlot; FAST_REGEXP_CACHE_LEN]>> =
         RefCell::new(Box::new([const { None }; FAST_REGEXP_CACHE_LEN]));
 
     /// Compiled patterns keyed by source text and flag bits.
@@ -1874,10 +1877,10 @@ impl RegExp {
                 None
             };
             let next = range.map_or(0, |range| range.end);
-            if object.properties().storage[0].as_i32() != i32::try_from(next).ok() {
-                Some(next)
-            } else {
+            if object.properties().storage[0].as_i32() == i32::try_from(next).ok() {
                 None
+            } else {
+                Some(next)
             }
         };
         #[cfg(not(feature = "trace"))]
@@ -2062,6 +2065,7 @@ impl RegExp {
     /// updating `last_index` in place for global/sticky regexes.
     #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn run_fused_exec_matcher(
         matcher: &Regex,
         flags: RegExpFlags,
@@ -2090,6 +2094,7 @@ impl RegExp {
     /// pre-validated non-sticky matcher, resetting `last_index` to 0 if global.
     #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn run_fused_replace_matcher(
         matcher: &Regex,
         flags: RegExpFlags,
@@ -2474,7 +2479,7 @@ impl RegExp {
                 }
                 Some(elems)
             }) {
-                Ok(matches) => matches,
+                Ok(found) => found,
                 Err(err) => return Some(Err(err)),
             }
         } else {
@@ -3073,9 +3078,7 @@ impl RegExp {
             let needs_reset = if flags.contains(RegExpFlags::GLOBAL) {
                 borrowed.properties().storage[0].as_i32() != Some(0)
             } else {
-                if borrowed.properties().storage[0].as_number().is_none() {
-                    return None;
-                }
+                borrowed.properties().storage[0].as_number()?;
                 false
             };
             let result = replace(&borrowed.data().matcher, flags, &input, &replacement);

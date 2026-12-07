@@ -157,6 +157,7 @@ impl IndexedProperties {
     /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
     /// ordinary objects without indexed properties).
     #[inline]
+    #[cfg(not(feature = "trace"))]
     pub(super) fn is_empty_dense_i32(&self) -> bool {
         // `ThinVec::new()` points at `thin_vec`'s static empty header, so comparing data pointers
         // avoids dereferencing the header on the hot sweep path for ordinary objects.
@@ -501,6 +502,10 @@ impl IndexedProperties {
     /// Returns `Some(Some(value))` when found as a simple data property, `Some(None)` when
     /// definitely absent, or `None` when stored in `SparseProperty` (which may hold an accessor).
     #[inline]
+    #[allow(
+        clippy::option_option,
+        reason = "found, absent and unknown are the three answers of this read"
+    )]
     pub(crate) fn get_simple_value(&self, key: u32) -> Option<Option<JsValue>> {
         let value = match self {
             Self::DenseI32(vec) => vec.get(key as usize).copied().map(JsValue::from),
@@ -2138,8 +2143,10 @@ mod tests {
 
     #[test]
     fn contiguous_i32_sum_requires_an_exact_dense_range_and_wraps() {
-        let mut properties = PropertyMap::default();
-        properties.indexed_properties = IndexedProperties::DenseI32(thin_vec![i32::MAX, 1, 7, -2]);
+        let properties = PropertyMap {
+            indexed_properties: IndexedProperties::DenseI32(thin_vec![i32::MAX, 1, 7, -2]),
+            ..PropertyMap::default()
+        };
 
         assert_eq!(
             properties.wrapping_sum_contiguous_i32(0, 2, 0),

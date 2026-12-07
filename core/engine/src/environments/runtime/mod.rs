@@ -1250,7 +1250,7 @@ impl Context {
     #[inline(never)]
     fn get_object_binding(
         &mut self,
-        obj: JsObject,
+        obj: &JsObject,
         locator: &BindingLocator,
     ) -> JsResult<Option<JsValue>> {
         let key = locator.name().clone();
@@ -1274,7 +1274,7 @@ impl Context {
     #[inline(never)]
     fn set_object_binding(
         &mut self,
-        obj: JsObject,
+        obj: &JsObject,
         locator: &BindingLocator,
         value: JsValue,
         strict: bool,
@@ -1301,7 +1301,7 @@ impl Context {
                 Environment::Declarative(env) => Ok(env.get(locator.binding_index())),
                 Environment::Object(obj) => {
                     let obj = obj.clone();
-                    self.get_object_binding(obj, locator)
+                    self.get_object_binding(&obj, locator)
                 }
             },
             BindingLocatorScope::GlobalDeclarative => {
@@ -1335,7 +1335,7 @@ impl Context {
                 }
                 Environment::Object(obj) => {
                     let obj = obj.clone();
-                    self.set_object_binding(obj, locator, value, strict)?;
+                    self.set_object_binding(&obj, locator, value, strict)?;
                 }
             },
             BindingLocatorScope::GlobalDeclarative => {

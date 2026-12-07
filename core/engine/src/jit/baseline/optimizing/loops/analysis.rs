@@ -230,8 +230,8 @@ impl Layout {
                 }
                 return Ok(());
             }
-            Step::Call(argc) => {
-                let needed = usize::from(argc) + 2;
+            Step::Call(argument_count) => {
+                let needed = usize::from(argument_count) + 2;
                 if operands.len() < needed {
                     return Err(Rejection::Unsupported);
                 }
@@ -362,9 +362,13 @@ impl Layout {
         let mut acc_states: Vec<Option<Kind>> = vec![None; op_count];
         let mut entry = [None; MAX_REGISTERS];
         let live0 = plan.operations[0].live;
-        for register in 0..usize::from(plan.register_count) {
+        for (register, held) in entry
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(plan.register_count))
+        {
             if live0 & bit(register) != 0 {
-                entry[register] = Some(Held {
+                *held = Some(Held {
                     kind: Kind::Undefined,
                     partial: false,
                     clean: false,
@@ -455,13 +459,12 @@ impl Layout {
         }
 
         let return_kind = return_kind.ok_or(Rejection::Unsupported)?;
-        let argc = args.len() as u8;
         self.inlined_calls.insert(
             op_index,
             InlinedCall {
                 callee_input,
                 code_index,
-                argc,
+                argc: args.len() as u8,
                 receiver,
                 args,
                 plan,

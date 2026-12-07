@@ -181,7 +181,7 @@ pub struct Object<T: ?Sized> {
     ///
     /// Stored as an optional boxed `Vec` so the common empty case is a single null word (`None`)
     /// with zero memory dereferences on trace and sweep hot paths.
-    private_elements: Option<Box<Vec<PrivateSlot>>>,
+    private_elements: PrivateElements,
     /// The inner object data
     data: ObjectData<T>,
 }
@@ -357,6 +357,13 @@ pub(crate) struct PrivateSlot {
     pub(crate) value: JsValue,
 }
 
+/// The private slots of an object, or `None` for an object without any.
+#[allow(
+    clippy::box_collection,
+    reason = "the box keeps the value one word wide"
+)]
+type PrivateElements = Option<Box<Vec<PrivateSlot>>>;
+
 impl<T> Object<T> {
     /// Writes all fields of `Object<T>` directly into uninitialized memory at `dst` without
     /// staging an intermediate `Object<T>` or `PropertyMap` on the stack.
@@ -399,7 +406,7 @@ impl<T: ?Sized> Object<T> {
     pub(super) unsafe fn drop_in_sweep(&mut self) {
         #[cold]
         #[inline(never)]
-        unsafe fn drop_private_elements(elements: &mut Option<Box<Vec<PrivateSlot>>>) {
+        unsafe fn drop_private_elements(elements: &mut PrivateElements) {
             // SAFETY: Caller guarantees `elements` will not be dropped again.
             unsafe { std::ptr::drop_in_place(elements) };
         }
@@ -491,7 +498,7 @@ impl<T: ?Sized> Object<T> {
         #[inline(never)]
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
-            elements: &mut Option<Box<Vec<PrivateSlot>>>,
+            elements: &mut PrivateElements,
         ) {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
@@ -578,7 +585,7 @@ impl<T: ?Sized> Object<T> {
         #[allow(clippy::box_collection)]
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
-            elements: &mut Option<Box<Vec<PrivateSlot>>>,
+            elements: &mut PrivateElements,
         ) -> boa_gc::DropStorage {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
