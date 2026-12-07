@@ -3894,3 +3894,316 @@ fn array_push_cached_proto_guard_invalidation() {
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 10, "{stats:?}");
 }
+
+#[test]
+fn const_receiver_property_chain_and_mutation_deopts() {
+    const SOURCE: &str = r#"
+        const NS = {
+            Inner: {
+                value: 7,
+                factor: 3,
+            },
+            Unique: {
+                a: 1,
+                b: 2,
+                dropMe: 3,
+            },
+        };
+        // Force NS.Unique into a UniqueShape (dictionary mode).
+        delete NS.Unique.dropMe;
+
+        function readChain(alias, writeAlias) {
+            let v = NS.Inner.value * NS.Inner.factor + NS.Unique.a;
+            if (writeAlias) {
+                alias.value = alias.value + 1;
+            }
+            return v + NS.Inner.value + NS.Unique.b;
+        }
+
+        let total = 0;
+        for (let i = 0; i < 120; ++i) {
+            if (i === 40) {
+                // Value mutation on constant-receiver chain.
+                NS.Inner.factor = 5;
+            }
+            if (i === 60) {
+                // UniqueShape property mutation.
+                NS.Unique.a = 11;
+                NS.Unique.b = 13;
+            }
+            if (i === 80) {
+                // Shape transition on Inner.
+                NS.Inner.extra = 100;
+            }
+            if (i === 100) {
+                // Rebind nested object on namespace.
+                NS.Inner = { value: 20, factor: 2 };
+            }
+            total += readChain(NS.Inner, i === 50 || i === 90);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn speculative_ic_deopt_refresh_and_polymorphic_dispatch() {
+    const SOURCE: &str = r#"
+        function A(x) { this.x = x; this.tag = 1; }
+        A.prototype.compute = function(k) { return this.x + k; };
+
+        function B(x) { this.pad = 0; this.x = x; this.tag = 2; }
+        B.prototype.compute = function(k) { return this.x * 2 + k; };
+
+        function C(x) { this.a = 1; this.b = 2; this.x = x; this.tag = 3; }
+        C.prototype.compute = function(k) { return this.x * 3 + k; };
+
+        function D(x) { this.p = 1; this.q = 2; this.r = 3; this.x = x; this.tag = 4; }
+        D.prototype.compute = function(k) { return this.x * 4 + k; };
+
+        function E(x) { this.u = 1; this.v = 2; this.w = 3; this.z = 4; this.x = x; }
+        E.prototype.compute = function(k) { return this.x * 5 + k; };
+
+        function step(obj, delta) {
+            obj.x = obj.x + delta;
+            return obj.compute(obj.x);
+        }
+
+        const objs = [new A(1), new B(2), new C(3), new D(4), new E(5)];
+        let sum = 0;
+        // Phase 1: monomorphic (A only) -> installs speculative IC.
+        for (let i = 0; i < 40; ++i) {
+            sum += step(objs[0], 1);
+        }
+        // Phase 2: polymorphic (A, B) -> triggers IC deopt & refresh.
+        for (let i = 0; i < 40; ++i) {
+            sum += step(objs[i & 1], 1);
+        }
+        // Phase 3: megamorphic (A..E) -> triggers fallback/retirement cleanly.
+        for (let i = 0; i < 60; ++i) {
+            sum += step(objs[i % objs.length], 1);
+        }
+        String(sum);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 40, "{stats:?}");
+}
+
+#[test]
+fn instanceof_rhs_valid_cache_invalidation_and_unique_shape() {
+    const SOURCE: &str = r#"
+        function Widget(v) {
+            this.v = v;
+        }
+        function Other(v) {
+            this.v = v;
+        }
+        function swapProto() {
+            Widget.prototype = { swapped: true };
+        }
+        function checkBatch(items, swapDirectAt, swapCallAt) {
+            let count = 0;
+            for (let i = 0; i < items.length; ++i) {
+                const item = items[i];
+                if (item instanceof Widget) {
+                    count += item.v;
+                }
+                if (i === swapDirectAt) {
+                    Widget.prototype = { direct: true };
+                }
+                if (i === swapCallAt) {
+                    swapProto();
+                }
+                if (item instanceof Widget) {
+                    count += 1;
+                }
+            }
+            return count;
+        }
+
+        const items = [];
+        for (let i = 0; i < 20; ++i) {
+            const w = new Widget(i + 1);
+            if ((i & 3) === 0) {
+                // Force UniqueShape on a subset of lhs instances.
+                w.tmp = i;
+                delete w.tmp;
+            }
+            items.push(i % 5 === 0 ? new Other(i + 1) : w);
+        }
+
+        let total = 0;
+        for (let iter = 0; iter < 40; ++iter) {
+            total += checkBatch(
+                items,
+                iter === 20 ? 10 : -1,
+                iter === 30 ? 5 : -1,
+            );
+            if (iter === 20 || iter === 30) {
+                // Re-anchor a few fresh instances to the new prototype.
+                items[0] = new Widget(7);
+                items[1] = new Widget(9);
+            }
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 10, "{stats:?}");
+}
+
+#[test]
+fn pinned_shape_tag_elision_mixed_shared_and_unique_shapes() {
+    const SOURCE: &str = r#"
+        function Node(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+        function readAndBump(obj, bump) {
+            const prev = obj.x + obj.y;
+            if (bump) {
+                obj.x = obj.x + 1;
+                obj.y = obj.y + 2;
+            }
+            return prev + obj.x + obj.y;
+        }
+
+        const shared = new Node(1, 2);
+        const unique = new Node(3, 4);
+        unique.extra = 99;
+        delete unique.extra;
+
+        let total = 0;
+        // Warm on SharedShape so receiver facts are established.
+        for (let i = 0; i < 50; ++i) {
+            total += readAndBump(shared, (i & 1) === 0);
+        }
+        // Interleave SharedShape and UniqueShape receivers.
+        for (let i = 0; i < 50; ++i) {
+            total += readAndBump((i & 1) === 0 ? shared : unique, true);
+        }
+        // Cold non-object primitive fallback must still respect tag checks.
+        let caught = 0;
+        try {
+            readAndBump(null, false);
+        } catch (_e) {
+            caught += 1;
+        }
+        total += readAndBump({ x: 10, y: 20 }, false);
+        String(total + caught * 1000);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn return_transient_chained_getters_array_push_and_gc_stress() {
+    const SOURCE: &str = r#"
+        function Payload(v) {
+            this.v = v;
+        }
+        Payload.prototype.value = function() {
+            return this.v;
+        };
+
+        function Box(p) {
+            this.item = p;
+        }
+        Box.prototype.getItem = function() {
+            return this.item;
+        };
+
+        function List() {
+            this.elms = [];
+        }
+        List.prototype.add = function(x) {
+            this.elms.push(x);
+        };
+        List.prototype.at = function(i) {
+            return this.elms[i];
+        };
+        List.prototype.size = function() {
+            return this.elms.length;
+        };
+        List.prototype.popLast = function() {
+            return this.elms.pop();
+        };
+
+        function runCycle(box, list, n) {
+            let sum = 0;
+            // Chained inlined getters returning transient object references.
+            for (let i = 0; i < n; ++i) {
+                const it = box.getItem();
+                sum += it.value();
+                // Push self-aliased array element across backing-store growth.
+                const first = list.at(0);
+                list.add(first);
+                // Overwrite box.item and allocate to exercise GC safety on chained loads.
+                const held = box.getItem();
+                const payloadVal = held.v;
+                box.item = new Payload(i + 1);
+                const garbage = { a: i, b: [i, i + 1, i + 2] };
+                sum += payloadVal + held.v + garbage.a;
+                // Indexed store + length check after push/pop.
+                const lenBefore = list.size();
+                list.elms[lenBefore - 1] = new Payload(i + 2);
+                const popped = list.popLast();
+                sum += popped.value() + list.size();
+            }
+            return sum;
+        }
+
+        const box = new Box(new Payload(5));
+        const list = new List();
+        list.add(new Payload(10));
+        list.add(new Payload(20));
+
+        let total = 0;
+        for (let iter = 0; iter < 30; ++iter) {
+            total += runCycle(box, list, 12);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 10, "{stats:?}");
+}

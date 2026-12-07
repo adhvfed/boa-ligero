@@ -137,6 +137,9 @@ struct Activation {
     loop_deopt: Option<LoopDeopt>,
     mutated_global_object: usize,
     mutated_global_index: usize,
+    deopted_ic_code: u64,
+    deopted_ic_pc: usize,
+    deopted_ic_allow_retry: u8,
     roots: RootSlots,
 }
 
@@ -351,20 +354,18 @@ extern "C" fn compact_loop_roots(
     if obj_prev >= threshold && obj_prev > object_base {
         let start = objects.slots[object_base].get().cast::<JsValue>() as usize;
         let end = start + (obj_prev - object_base) * size_of::<JsValue>();
-        let mut keep = [0usize; graph::MAX_LIVE_OWNERS];
-        let mut keep_len = 0usize;
+        let mut keep: ArrayVec<usize, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
         for &owner in owners.iter() {
             let addr = owner as usize;
             if addr >= start && addr < end {
                 let idx = object_base + (addr - start) / size_of::<JsValue>();
-                if !keep[..keep_len].contains(&idx) {
-                    keep[keep_len] = idx;
-                    keep_len += 1;
+                if !keep.contains(&idx) {
+                    keep.push(idx);
                 }
             }
         }
-        keep[..keep_len].sort_unstable();
-        for (offset, &src_idx) in keep[..keep_len].iter().enumerate() {
+        keep.sort_unstable();
+        for (offset, &src_idx) in keep.iter().enumerate() {
             let dst_idx = object_base + offset;
             if dst_idx != src_idx {
                 // SAFETY: `ObjectRoots` slots hold raw non-dropping object words.
@@ -374,12 +375,12 @@ extern "C" fn compact_loop_roots(
                 }
             }
         }
-        objects.len.set(object_base + keep_len);
+        objects.len.set(object_base + keep.len());
         for owner in owners.iter_mut() {
             let addr = *owner as usize;
             if addr >= start && addr < end {
                 let idx = object_base + (addr - start) / size_of::<JsValue>();
-                let offset = keep[..keep_len]
+                let offset = keep
                     .binary_search(&idx)
                     .expect("live object root was recorded");
                 *owner = objects.slots[object_base + offset].get().cast::<JsValue>();
@@ -392,23 +393,21 @@ extern "C" fn compact_loop_roots(
     if owned_prev >= threshold && owned_prev > owned_base {
         let start = roots.slots[owned_base].get().cast::<JsValue>() as usize;
         let end = start + (owned_prev - owned_base) * size_of::<JsValue>();
-        let mut keep = [0usize; graph::MAX_LIVE_OWNERS];
-        let mut keep_len = 0usize;
+        let mut keep: ArrayVec<usize, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
         for &owner in owners.iter() {
             let addr = owner as usize;
             if addr >= start && addr < end {
                 let idx = owned_base + (addr - start) / size_of::<JsValue>();
-                if !keep[..keep_len].contains(&idx) {
-                    keep[keep_len] = idx;
-                    keep_len += 1;
+                if !keep.contains(&idx) {
+                    keep.push(idx);
                 }
             }
         }
-        keep[..keep_len].sort_unstable();
+        keep.sort_unstable();
         let mut next_keep = 0usize;
         let mut write_idx = owned_base;
         for idx in owned_base..owned_prev {
-            if next_keep < keep_len && keep[next_keep] == idx {
+            if next_keep < keep.len() && keep[next_keep] == idx {
                 if write_idx != idx {
                     // SAFETY: `idx` is initialized and moved out; `write_idx < idx`
                     // has already been dropped or moved out in an earlier iteration.
@@ -424,13 +423,13 @@ extern "C" fn compact_loop_roots(
                 unsafe { (*roots.slots[idx].get()).assume_init_drop() };
             }
         }
-        debug_assert_eq!(write_idx, owned_base + keep_len);
-        roots.len.set(owned_base + keep_len);
+        debug_assert_eq!(write_idx, owned_base + keep.len());
+        roots.len.set(owned_base + keep.len());
         for owner in owners.iter_mut() {
             let addr = *owner as usize;
             if addr >= start && addr < end {
                 let idx = owned_base + (addr - start) / size_of::<JsValue>();
-                let offset = keep[..keep_len]
+                let offset = keep
                     .binary_search(&idx)
                     .expect("live owned root was recorded");
                 *owner = roots.slots[owned_base + offset].get().cast::<JsValue>();
@@ -603,14 +602,57 @@ impl Function {
         &self.code
     }
 
+    fn is_constant_namespace_object(obj: &JsObject) -> bool {
+        obj.uses_ordinary_property_reads()
+            && obj.is_ordinary()
+            && obj.try_borrow().is_ok_and(|borrowed| {
+                borrowed.properties().indexed_properties.is_known_empty()
+                    && borrowed.properties().storage.len() <= 64
+            })
+    }
+
     fn snapshot_constant_value(&self, value: &JsValue) -> Option<Box<JsValue>> {
         let keep = value.is_string()
             || value.is_symbol()
             || value.as_object_borrowed().is_some_and(|obj| {
                 obj.is_callable()
                     || JsObject::equals(&obj, &self.realm.intrinsics().objects().math())
+                    || Self::is_constant_namespace_object(&obj)
             });
         keep.then(|| Box::new(value.clone()))
+    }
+
+    fn const_object_slot(
+        &self,
+        object: &JsObject,
+        key: &PropertyKey,
+    ) -> Option<(GlobalSlot, ConstSlotValue)> {
+        if !matches!(key, PropertyKey::String(_)) || !object.uses_ordinary_property_reads() {
+            return None;
+        }
+        let object_bits = JsValue::from(object.clone()).jit_bits();
+        let borrowed = object.try_borrow().ok()?;
+        let slot = borrowed.shape().lookup(key)?;
+        if slot
+            .attributes
+            .intersects(SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET)
+        {
+            return None;
+        }
+        let current = borrowed.properties().storage.get(slot.index as usize)?;
+        let value = if current.is_null_or_undefined() || current.is_boolean() || current.is_number()
+        {
+            ConstSlotValue::Primitive(current.jit_bits())
+        } else {
+            ConstSlotValue::Snapshot(self.snapshot_constant_value(current)?)
+        };
+        Some((
+            GlobalSlot {
+                object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
+                field: NativeNamedSlot::new(borrowed.shape(), slot.index),
+            },
+            value,
+        ))
     }
 
     fn global_slot(&self, cache: usize) -> Option<GlobalSlot> {
@@ -773,6 +815,11 @@ struct GlobalSlot {
     field: NativeNamedSlot,
 }
 
+enum ConstSlotValue {
+    Primitive(u64),
+    Snapshot(Box<JsValue>),
+}
+
 /// Indirection cell for separately compiled native call targets.
 ///
 /// Storing the active entry pointer here instead of a `Gc<Artifact>` edge lets
@@ -860,31 +907,98 @@ impl WrittenGlobals {
     }
 }
 
+/// Summary of own property names written by speculative shared-shape stores in
+/// a shape-preserving function (and its callees). Used to keep `transient_shared`
+/// loads and `slot_cache` entries alive across calls that only mutate disjoint
+/// property names, and to clobber shared global/inherited caches when needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WrittenProperties {
+    Names(Vec<JsString>),
+    All,
+}
+
+impl WrittenProperties {
+    const MAX_TRACKED: usize = 16;
+
+    const fn empty() -> Self {
+        Self::Names(Vec::new())
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Names(names) if names.is_empty())
+    }
+
+    fn insert(&mut self, name: &JsString) {
+        if let Self::Names(names) = self
+            && !names.contains(name)
+        {
+            if names.len() >= Self::MAX_TRACKED {
+                *self = Self::All;
+            } else {
+                names.push(name.clone());
+            }
+        }
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        match other {
+            Self::All => *self = Self::All,
+            Self::Names(names) => {
+                for name in names {
+                    self.insert(name);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, name: &JsString) -> bool {
+        match self {
+            Self::All => true,
+            Self::Names(names) => names.contains(name),
+        }
+    }
+
+    fn is_subset_of(&self, superset: &Self) -> bool {
+        match (self, superset) {
+            (_, Self::All) => true,
+            (Self::All, Self::Names(_)) => false,
+            (Self::Names(sub), Self::Names(sup)) => sub.iter().all(|name| sup.contains(name)),
+        }
+    }
+}
+
 /// Indirection cell for a shape-preserving native callee with an immutable
-/// `written_globals` contract. If a callee ever loses `preserves_shapes` or
-/// expands its written global set, this cell is retired (`entry = 0`,
-/// `retired = true`) so any active caller immediately bails out safely and
-/// recompiles against the updated contract.
+/// `written_globals` / `written_properties` contract. If a callee ever loses
+/// `preserves_shapes` or expands its written set, this cell is retired
+/// (`entry = 0`, `retired = true`) so any active caller immediately bails out
+/// safely and recompiles against the updated contract.
 struct ShapeTarget {
     entry: Cell<usize>,
     retired: Cell<bool>,
     written_globals: WrittenGlobals,
+    written_properties: WrittenProperties,
 }
 
 impl ShapeTarget {
-    const fn new(written_globals: WrittenGlobals) -> Self {
+    const fn new(written_globals: WrittenGlobals, written_properties: WrittenProperties) -> Self {
         Self {
             entry: Cell::new(0),
             retired: Cell::new(false),
             written_globals,
+            written_properties,
         }
     }
 
-    const fn with_entry(entry: usize, written_globals: WrittenGlobals) -> Self {
+    const fn with_entry(
+        entry: usize,
+        written_globals: WrittenGlobals,
+        written_properties: WrittenProperties,
+    ) -> Self {
         Self {
             entry: Cell::new(entry),
             retired: Cell::new(false),
             written_globals,
+            written_properties,
         }
     }
 
@@ -924,6 +1038,8 @@ struct Artifact {
     preserves_shapes: bool,
     #[unsafe_ignore_trace]
     written_globals: WrittenGlobals,
+    #[unsafe_ignore_trace]
+    written_properties: WrittenProperties,
     reclaims_roots: bool,
     retains_frame: bool,
     #[unsafe_ignore_trace]
@@ -1353,6 +1469,7 @@ struct RunResult {
     loop_iterations: u64,
     loop_exits: u64,
     mutated_global: Option<(usize, u32)>,
+    deopted_ic: Option<(u64, u32, bool)>,
 }
 
 impl Execution {
@@ -2297,13 +2414,31 @@ fn try_fast_call(
                 None
             }
         };
+        let deopted_ic = unsafe {
+            let code = (*activation).deopted_ic_code;
+            if code != 0 {
+                let pc = (*activation).deopted_ic_pc as u32;
+                let allow_retry = (*activation).deopted_ic_allow_retry != 0;
+                (*activation).deopted_ic_code = 0;
+                (*activation).deopted_ic_allow_retry = 0;
+                Some((code, pc, allow_retry))
+            } else {
+                None
+            }
+        };
         let exit_frames = std::mem::take(unsafe { &mut (*activation).exit_frames });
         let construct_indices =
             std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
         let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
         with_native_backend(ctx, |_, backend| {
             if let Some(tier) = &mut backend.optimizing {
-                tier.record_fast_exit(key, &callee_artifact, call_exit.as_ref(), mutated_global);
+                tier.record_fast_exit(
+                    key,
+                    &callee_artifact,
+                    call_exit.as_ref(),
+                    mutated_global,
+                    deopted_ic,
+                );
             }
         });
         if exit_frames.is_empty() {
@@ -2949,6 +3084,9 @@ pub(in crate::jit) struct Tier {
     /// sites) and should fall back through `call_boundary` instead of deopting.
     boundary_calls: FxHashSet<(u64, u32)>,
     mutated_globals: FxHashSet<(usize, u32)>,
+    ic_deopt_refreshes: FxHashMap<(u64, u32), u8>,
+    ic_fallback_sites: FxHashSet<(u64, u32)>,
+    no_speculate_ic_hosts: FxHashSet<Key>,
     hot_loops: FxHashSet<u64>,
     loop_heat: FxHashMap<u64, (u32, u64)>,
     warm_loops: FxHashSet<u64>,
@@ -3026,6 +3164,9 @@ impl Tier {
             intrinsics: FxHashMap::default(),
             boundary_calls: FxHashSet::default(),
             mutated_globals: FxHashSet::default(),
+            ic_deopt_refreshes: FxHashMap::default(),
+            ic_fallback_sites: FxHashSet::default(),
+            no_speculate_ic_hosts: FxHashSet::default(),
             hot_loops: FxHashSet::default(),
             loop_heat: FxHashMap::default(),
             warm_loops: FxHashSet::default(),
@@ -4340,8 +4481,10 @@ impl Tier {
         }
         let target = Rc::clone(&candidate.target);
         let pre_created_shape_target = if candidate.shape_target.is_none() {
-            if let Some(written_globals) = graph::estimate_shape_target(self, function) {
-                let st = Rc::new(ShapeTarget::new(written_globals));
+            if let Some((written_globals, written_properties)) =
+                graph::estimate_shape_target(self, function)
+            {
+                let st = Rc::new(ShapeTarget::new(written_globals, written_properties));
                 if let Some(Some(candidate)) = self.functions.get_mut(&key) {
                     candidate.shape_target = Some(Rc::clone(&st));
                 }
@@ -4428,12 +4571,15 @@ impl Tier {
             candidate.target.materializes.set(true);
         }
         let mut shape_target_retired = false;
-        if !may_materialize && artifact.preserves_shapes {
+        if !may_materialize && artifact.preserves_shapes && artifact.written_properties.is_empty() {
             let reuse = candidate.shape_target.as_ref().is_some_and(|existing| {
                 !existing.retired.get()
                     && artifact
                         .written_globals
                         .is_subset_of(&existing.written_globals)
+                    && artifact
+                        .written_properties
+                        .is_subset_of(&existing.written_properties)
             });
             let published = if reuse {
                 let st = Rc::clone(candidate.shape_target.as_ref().expect("checked reuse"));
@@ -4447,6 +4593,7 @@ impl Tier {
                 let st = Rc::new(ShapeTarget::with_entry(
                     artifact.entry as usize,
                     artifact.written_globals.clone(),
+                    artifact.written_properties.clone(),
                 ));
                 candidate.shape_target = Some(Rc::clone(&st));
                 st
@@ -4668,16 +4815,12 @@ impl Tier {
             return;
         };
         if let Some(mutated) = run.mutated_global {
-            self.mutated_globals.insert(mutated);
-            self.stats.exits += 1;
-            artifact.refresh_call_targets();
-            if let Some(Some(candidate)) = self.functions.get_mut(&entry.key) {
-                candidate.allow_feedback_refresh();
-                candidate.next_compile = candidate.calls.saturating_add(1);
-                if from_loop {
-                    candidate.loop_refresh = true;
-                }
-            }
+            self.handle_mutated_global(mutated, entry.key, artifact, from_loop);
+            return;
+        }
+        if let Some((code_id, pc, is_store)) = run.deopted_ic
+            && self.handle_ic_deopt((code_id, pc), is_store, entry.key, artifact, from_loop)
+        {
             return;
         }
         let transient = call_exit
@@ -4702,23 +4845,171 @@ impl Tier {
         }
     }
 
+    fn handle_mutated_global(
+        &mut self,
+        mutated: (usize, u32),
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) {
+        self.mutated_globals.insert(mutated);
+        self.stats.exits += 1;
+        let mut hosts: Vec<Key> = self
+            .functions
+            .iter()
+            .filter_map(|(&host_key, slot)| {
+                let host = slot.as_ref()?;
+                let art = host.artifact.as_ref()?;
+                (art.enabled.get() != 0 && art.dependencies.has_const_global(mutated))
+                    .then_some(host_key)
+            })
+            .collect();
+        if !hosts.contains(&entry) {
+            hosts.push(entry);
+        }
+        for host_key in hosts {
+            if let Some(Some(candidate)) = self.functions.get_mut(&host_key) {
+                if let Some(art) = &candidate.artifact {
+                    art.refresh_call_targets();
+                }
+                if host_key == entry {
+                    artifact.refresh_call_targets();
+                }
+                candidate.allow_feedback_refresh();
+                candidate.next_compile = candidate.calls.saturating_add(1);
+                if from_loop || candidate.function.plan.has_loop_count {
+                    candidate.loop_refresh = true;
+                }
+            }
+        }
+    }
+
+    fn handle_ic_deopt(
+        &mut self,
+        site: (u64, u32),
+        allow_retry: bool,
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        const MAX_IC_SPECULATE_REFRESHES: u8 = 2;
+        const LARGE_ARTIFACT_IR_WORK: usize = 2_000;
+        let count = self.ic_deopt_refreshes.entry(site).or_insert(0);
+        *count = count.saturating_add(1);
+        let mut should_fallback = !allow_retry || *count >= MAX_IC_SPECULATE_REFRESHES;
+        let max_versions = MAX_VERSIONS + MAX_FEEDBACK_REFRESHES + u8::from(from_loop);
+
+        let entry_has_site = artifact.dependencies.has_speculative_ic(site);
+        let mut hosts: Vec<Key> = self
+            .functions
+            .iter()
+            .filter_map(|(&host_key, slot)| {
+                let host = slot.as_ref()?;
+                let art = host.artifact.as_ref()?;
+                (art.enabled.get() != 0 && art.dependencies.has_speculative_ic(site))
+                    .then_some(host_key)
+            })
+            .collect();
+        if entry_has_site && !hosts.contains(&entry) {
+            hosts.push(entry);
+        }
+        if hosts.is_empty() {
+            self.ic_fallback_sites.insert(site);
+            return false;
+        }
+        let mut large_host = entry_has_site && artifact.ir_work >= LARGE_ARTIFACT_IR_WORK;
+        if large_host && !allow_retry {
+            self.no_speculate_ic_hosts.insert(entry);
+        }
+        for &host_key in &hosts {
+            if let Some(Some(host)) = self.functions.get(&host_key) {
+                if host.versions + 1 >= max_versions {
+                    should_fallback = true;
+                }
+                if host
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|art| art.ir_work >= LARGE_ARTIFACT_IR_WORK)
+                {
+                    large_host = true;
+                    if !allow_retry {
+                        self.no_speculate_ic_hosts.insert(host_key);
+                    }
+                }
+            }
+        }
+        if should_fallback {
+            let code_id = site.0;
+            self.ic_fallback_sites.insert(site);
+            let fallbacks_in_code = self
+                .ic_fallback_sites
+                .iter()
+                .filter(|&&(c, _)| c == code_id)
+                .count();
+            if !allow_retry && (large_host || fallbacks_in_code >= 2) {
+                let mut bulk = Vec::new();
+                for &host_key in &hosts {
+                    if let Some(Some(host)) = self.functions.get(&host_key)
+                        && let Some(art) = &host.artifact
+                    {
+                        for &(c, p, site_retry) in art.dependencies.speculative_ic_sites() {
+                            if c == code_id && !site_retry {
+                                bulk.push((c, p));
+                            }
+                        }
+                    }
+                }
+                for &(c, p, site_retry) in artifact.dependencies.speculative_ic_sites() {
+                    if c == code_id && !site_retry {
+                        bulk.push((c, p));
+                    }
+                }
+                self.ic_fallback_sites.extend(bulk);
+            }
+        }
+        let mut refreshed_any = false;
+        for host_key in hosts {
+            if let Some(Some(host)) = self.functions.get_mut(&host_key)
+                && host.versions < max_versions
+            {
+                if let Some(art) = &host.artifact {
+                    art.refresh_call_targets();
+                }
+                if host_key == entry {
+                    artifact.refresh_call_targets();
+                }
+                host.allow_feedback_refresh();
+                host.next_compile = host.calls.saturating_add(1);
+                if from_loop || host.function.plan.has_loop_count {
+                    host.loop_refresh = true;
+                }
+                refreshed_any = true;
+            }
+        }
+        if refreshed_any {
+            self.stats.exits += 1;
+            return true;
+        }
+        false
+    }
+
     fn record_fast_exit(
         &mut self,
         key: Key,
         artifact: &Gc<Artifact>,
         call_exit: Option<&CallExit>,
         mutated_global: Option<(usize, u32)>,
+        deopted_ic: Option<(u64, u32, bool)>,
     ) {
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
         if let Some(mutated) = mutated_global {
-            self.mutated_globals.insert(mutated);
-            self.stats.exits += 1;
-            artifact.refresh_call_targets();
-            if let Some(Some(candidate)) = self.functions.get_mut(&key) {
-                candidate.allow_feedback_refresh();
-                candidate.next_compile = candidate.calls.saturating_add(1);
-            }
+            self.handle_mutated_global(mutated, key, artifact, false);
+            return;
+        }
+        if let Some((code_id, pc, is_store)) = deopted_ic
+            && self.handle_ic_deopt((code_id, pc), is_store, key, artifact, false)
+        {
             return;
         }
         let transient = call_exit.is_some_and(|call| self.observe_exit(call, key, artifact, false));
@@ -4876,6 +5167,9 @@ impl PreparedEntry {
             (&raw mut (*ptr).loop_deopt).write(None);
             (&raw mut (*ptr).mutated_global_object).write(0);
             (&raw mut (*ptr).mutated_global_index).write(0);
+            (&raw mut (*ptr).deopted_ic_code).write(0);
+            (&raw mut (*ptr).deopted_ic_pc).write(0);
+            (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
             (&raw mut (*ptr).roots.len).write(Cell::new(0));
             activation_slot.0.assume_init_mut()
         };
@@ -4929,6 +5223,11 @@ impl PreparedEntry {
             mutated_global: (activation.mutated_global_object != 0).then_some((
                 activation.mutated_global_object,
                 activation.mutated_global_index as u32,
+            )),
+            deopted_ic: (activation.deopted_ic_code != 0).then_some((
+                activation.deopted_ic_code,
+                activation.deopted_ic_pc as u32,
+                activation.deopted_ic_allow_retry != 0,
             )),
         };
         let mut resumed_nested = false;
@@ -5345,6 +5644,7 @@ fn try_function_prototype_call(
                         loop_iterations: 0,
                         loop_exits: 0,
                         mutated_global: None,
+                        deopted_ic: None,
                     }),
             )
         } else {
@@ -5460,6 +5760,7 @@ fn try_ordinary_call(
                         loop_iterations: 0,
                         loop_exits: 0,
                         mutated_global: None,
+                        deopted_ic: None,
                     })
             } else {
                 entry.run::<true, false>(ctx, argc, next, ptr::null_mut())?

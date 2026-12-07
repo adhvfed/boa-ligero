@@ -48,6 +48,7 @@ use super::super::primitive::{Binary, Primitive};
 use super::{
     Activation, ConstructFeedback, ConstructTarget, Feedback, Function, Key, MAX_ARGUMENTS,
     MAX_FRAMES, MAX_ROOTS, NativeTarget, ShapeTarget, Tier, Value, WrittenGlobals,
+    WrittenProperties,
 };
 
 mod emit;
@@ -74,7 +75,6 @@ struct InstanceOfSlot {
     lhs_hit_shape: usize,
     lhs_miss_shape: usize,
     lhs_miss_chain_valid_ptr: usize,
-    rhs_shape_tag: u8,
 }
 
 #[derive(Default, Trace, Finalize)]
@@ -236,7 +236,7 @@ impl ArrayProtoMeta {
         let object_proto_ptr = (JsValue::from(chain.object_proto.clone()).jit_bits()
             & JsValue::JIT_POINTER_MASK) as usize;
         Some((
-            self.array_shape_addr,
+            self.array_shape_addr - SharedShape::JIT_VALUE_OFFSET,
             chain.chain_cell.valid_ptr() as usize,
             array_proto_ptr,
             object_proto_ptr,
@@ -722,6 +722,10 @@ pub(super) struct Plan {
     pub(super) reads_this: bool,
     /// Whether this plan writes a named property directly to `this`.
     pub(super) writes_this: bool,
+    /// Bitmask of argument indices `0..8` whose named properties this plan reads.
+    pub(super) reads_args: u8,
+    /// Bitmask of argument indices `0..8` whose named properties this plan writes.
+    pub(super) writes_args: u8,
 }
 
 impl Finalize for Plan {}
@@ -866,6 +870,8 @@ impl Plan {
             can_return: Vec::new(),
             reads_this: false,
             writes_this: false,
+            reads_args: 0,
+            writes_args: 0,
         };
         while let Some((pc, depth, bindings)) = pending.pop() {
             let index = baseline
@@ -983,25 +989,48 @@ impl Plan {
         }
         plan.compute_transient_loads();
         plan.find_method_loads();
-        if plan
-            .operations
-            .iter()
-            .any(|op| matches!(op.step, Step::This(_)))
         {
             let mut this_regs: u64 = 0;
+            let mut arg_regs: [u64; 8] = [0; 8];
             for op in &plan.operations {
                 match op.step {
                     Step::This(dst) => this_regs |= 1_u64 << u32::from(dst),
+                    Step::Argument(dst, idx) if idx < 8 => {
+                        arg_regs[idx] |= 1_u64 << u32::from(dst);
+                    }
                     Step::Primitive(Primitive::Move(dst, src)) => {
-                        if this_regs & (1_u64 << u32::from(src)) != 0 {
-                            this_regs |= 1_u64 << u32::from(dst);
+                        let dst_bit = 1_u64 << u32::from(dst);
+                        let src_bit = 1_u64 << u32::from(src);
+                        if this_regs & src_bit != 0 {
+                            this_regs |= dst_bit;
+                        }
+                        for regs in &mut arg_regs {
+                            if *regs & src_bit != 0 {
+                                *regs |= dst_bit;
+                            }
                         }
                     }
-                    Step::Load(_, src, _) if this_regs & (1_u64 << u32::from(src)) != 0 => {
-                        plan.reads_this = true;
+                    Step::Load(_, src, _) => {
+                        let src_bit = 1_u64 << u32::from(src);
+                        if this_regs & src_bit != 0 {
+                            plan.reads_this = true;
+                        }
+                        for (idx, &regs) in arg_regs.iter().enumerate() {
+                            if regs & src_bit != 0 {
+                                plan.reads_args |= 1_u8 << idx;
+                            }
+                        }
                     }
-                    Step::Store(dst, _, _) if this_regs & (1_u64 << u32::from(dst)) != 0 => {
-                        plan.writes_this = true;
+                    Step::Store(dst, _, _) => {
+                        let dst_bit = 1_u64 << u32::from(dst);
+                        if this_regs & dst_bit != 0 {
+                            plan.writes_this = true;
+                        }
+                        for (idx, &regs) in arg_regs.iter().enumerate() {
+                            if regs & dst_bit != 0 {
+                                plan.writes_args |= 1_u8 << idx;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1621,8 +1650,10 @@ impl Plan {
         let mut worklist = Vec::new();
         for start_idx in 0..len {
             let is_indexed_load = matches!(self.operations[start_idx].step, Step::LoadIndexed(..));
-            let (Step::Load(dst, _, _) | Step::LoadIndexed(dst, _, _) | Step::Captured(dst, _)) =
-                self.operations[start_idx].step
+            let (Step::Load(dst, _, _)
+            | Step::LoadIndexed(dst, _, _)
+            | Step::Captured(dst, _)
+            | Step::Global(dst, _, _)) = self.operations[start_idx].step
             else {
                 continue;
             };
@@ -3057,7 +3088,10 @@ pub(super) struct Selected {
     pure_constructor: bool,
     preserves_shapes: bool,
     preserves_shapes_as_staged_ctor: bool,
+    may_allocate_gc: bool,
     written_globals: WrittenGlobals,
+    written_properties: WrittenProperties,
+    written_properties_as_staged_ctor: WrittenProperties,
 }
 
 impl Selected {
@@ -3739,16 +3773,34 @@ fn inline_budget(tier: &Tier, function: &Function, loop_root: bool) -> usize {
     base.max(function.plan.operations.len() + extra)
 }
 
+pub(super) fn is_speculative_store_ic(
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    function: &Function,
+    pc: u32,
+    index: usize,
+) -> bool {
+    if ic_fallback_sites.contains(&(function.code().debug_id, pc)) {
+        return false;
+    }
+    let ic = &function.code().ic[index];
+    if ic.megamorphic.get() {
+        return false;
+    }
+    let own = ic.native_own_snapshots();
+    !own.is_empty() && !own.is_full() && own.iter().all(|entry| entry.writable)
+}
+
 pub(super) fn estimate_shape_target(
     tier: &Tier,
     function: &Gc<Function>,
-) -> Option<WrittenGlobals> {
+) -> Option<(WrittenGlobals, WrittenProperties)> {
     fn visit(
         tier: &Tier,
         function: &Function,
         staged_ctor: bool,
         visited: &mut FxHashSet<(Key, bool)>,
         written: &mut WrittenGlobals,
+        written_props: &mut WrittenProperties,
     ) -> bool {
         if !visited.insert((function.key, staged_ctor)) {
             return true;
@@ -3776,8 +3828,10 @@ pub(super) fn estimate_shape_target(
                 continue;
             }
             match op.step {
-                Step::Store(..) => {
-                    if !staged_pcs.is_some_and(|pcs| pcs.contains_key(&op.pc)) {
+                Step::Store(_, _, _) => {
+                    if staged_pcs.is_some_and(|pcs| pcs.contains_key(&op.pc)) {
+                        // Writes only to the freshly staged `this` object.
+                    } else {
                         return false;
                     }
                 }
@@ -3808,7 +3862,14 @@ pub(super) fn estimate_shape_target(
                             let Some(Some(candidate)) = tier.functions.get(key) else {
                                 continue;
                             };
-                            if !visit(tier, &candidate.function, true, visited, written) {
+                            if !visit(
+                                tier,
+                                &candidate.function,
+                                true,
+                                visited,
+                                written,
+                                written_props,
+                            ) {
                                 return false;
                             }
                         }
@@ -3820,7 +3881,14 @@ pub(super) fn estimate_shape_target(
                             let Some(Some(candidate)) = tier.functions.get(target_key) else {
                                 continue;
                             };
-                            if !visit(tier, &candidate.function, true, visited, written) {
+                            if !visit(
+                                tier,
+                                &candidate.function,
+                                true,
+                                visited,
+                                written,
+                                written_props,
+                            ) {
                                 return false;
                             }
                         }
@@ -3857,6 +3925,7 @@ pub(super) fn estimate_shape_target(
                                 && !st.retired.get()
                             {
                                 written.union_with(&st.written_globals);
+                                written_props.union_with(&st.written_properties);
                                 continue;
                             }
                             if let Some(artifact) = &candidate.artifact
@@ -3864,7 +3933,14 @@ pub(super) fn estimate_shape_target(
                             {
                                 return false;
                             }
-                            if !visit(tier, &candidate.function, false, visited, written) {
+                            if !visit(
+                                tier,
+                                &candidate.function,
+                                false,
+                                visited,
+                                written,
+                                written_props,
+                            ) {
                                 return false;
                             }
                         }
@@ -3878,7 +3954,16 @@ pub(super) fn estimate_shape_target(
 
     let mut visited = FxHashSet::default();
     let mut written = WrittenGlobals::empty();
-    visit(tier, function, false, &mut visited, &mut written).then_some(written)
+    let mut written_props = WrittenProperties::empty();
+    visit(
+        tier,
+        function,
+        false,
+        &mut visited,
+        &mut written,
+        &mut written_props,
+    )
+    .then_some((written, written_props))
 }
 
 pub(super) fn select(tier: &Tier, function: &Gc<Function>, compiling: &[Key]) -> Option<Selected> {
@@ -3905,6 +3990,7 @@ fn choose(
     ancestors: &mut Vec<Key>,
     budget: &mut usize,
 ) -> Option<Selected> {
+    type ResolvedConstruct = (ConstructSite, usize, usize, usize, bool, bool, bool, bool);
     *budget = budget.checked_sub(function.plan.operations.len())?;
     let registers = function.code().register_count as usize;
     let mut selected = Selected {
@@ -3921,7 +4007,10 @@ fn choose(
         pure_constructor: false,
         preserves_shapes: false,
         preserves_shapes_as_staged_ctor: false,
+        may_allocate_gc: true,
         written_globals: WrittenGlobals::empty(),
+        written_properties: WrittenProperties::empty(),
+        written_properties_as_staged_ctor: WrittenProperties::empty(),
     };
     if function
         .plan
@@ -3939,15 +4028,17 @@ fn choose(
     let mut preserves_shapes = function.plan.loops.is_empty() && !function.plan.needs_vm_frame;
     let mut preserves_shapes_as_staged_ctor =
         function.plan.final_shape_init.is_some() && preserves_shapes;
+    let mut may_allocate_gc = !function.plan.loops.is_empty() || function.plan.needs_vm_frame;
     let mut written_globals = WrittenGlobals::empty();
+    let mut written_properties = WrittenProperties::empty();
+    let mut written_properties_as_staged_ctor = WrittenProperties::empty();
     for (op_index, op) in function.plan.operations.iter().enumerate() {
         if !function.plan.can_return[op_index] {
             continue;
         }
         match op.step {
             Step::Construct(argc) => {
-                type ResolvedConstruct =
-                    (ConstructSite, usize, usize, usize, bool, bool, bool, bool);
+                may_allocate_gc = true;
                 let resolved = (|| -> Option<ResolvedConstruct> {
                     let ConstructFeedback::Target(feedback) = tier
                         .construct_sites
@@ -4173,9 +4264,15 @@ fn choose(
                                 && ctor_sel.preserves_shapes_as_staged_ctor
                             {
                                 written_globals.union_with(&ctor_sel.written_globals);
+                                written_properties
+                                    .union_with(&ctor_sel.written_properties_as_staged_ctor);
+                                written_properties_as_staged_ctor
+                                    .union_with(&ctor_sel.written_properties_as_staged_ctor);
                             } else {
                                 preserves_shapes = false;
                                 preserves_shapes_as_staged_ctor = false;
+                                written_properties = WrittenProperties::All;
+                                written_properties_as_staged_ctor = WrittenProperties::All;
                             }
                         }
                     }
@@ -4199,6 +4296,8 @@ fn choose(
                         selected.materializes = true;
                         preserves_shapes = false;
                         preserves_shapes_as_staged_ctor = false;
+                        written_properties = WrittenProperties::All;
+                        written_properties_as_staged_ctor = WrittenProperties::All;
                         selected.boundary_calls.insert(op.pc);
                     }
                 }
@@ -4209,8 +4308,11 @@ fn choose(
                     && kind.arguments() == argc
                 {
                     if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
-                        preserves_shapes = false;
-                        preserves_shapes_as_staged_ctor = false;
+                        let length = StaticJsStrings::LENGTH;
+                        written_properties.insert(&length);
+                        written_properties_as_staged_ctor.insert(&length);
+                    } else if matches!(kind, Intrinsic::String) {
+                        may_allocate_gc = true;
                     }
                     selected
                         .intrinsics
@@ -4222,8 +4324,11 @@ fn choose(
                     .contains(&(function.code().debug_id, op.pc));
                 if boundary {
                     selected.materializes = true;
+                    may_allocate_gc = true;
                     preserves_shapes = false;
                     preserves_shapes_as_staged_ctor = false;
+                    written_properties = WrittenProperties::All;
+                    written_properties_as_staged_ctor = WrittenProperties::All;
                 }
                 let Some((fn_call, targets, call_argc)) =
                     (match tier.sites.get(&(function.code().debug_id, op.pc)) {
@@ -4238,6 +4343,7 @@ fn choose(
                         },
                     })
                 else {
+                    may_allocate_gc = true;
                     if boundary {
                         selected.boundary_calls.insert(op.pc);
                     }
@@ -4255,8 +4361,11 @@ fn choose(
                     if callee.plan.needs_vm_frame {
                         boundary = true;
                         selected.materializes = true;
+                        may_allocate_gc = true;
                         preserves_shapes = false;
                         preserves_shapes_as_staged_ctor = false;
+                        written_properties = WrittenProperties::All;
+                        written_properties_as_staged_ctor = WrittenProperties::All;
                         continue;
                     }
                     if !callee.same_origin(&function.realm, function.runnable.as_ref()) {
@@ -4268,11 +4377,13 @@ fn choose(
                     if key == root {
                         selected.recursive = true;
                         selected.has_self_recursion = true;
+                        may_allocate_gc = true;
                         selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
                         calls.push(Call::SelfRecursive(Gc::clone(callee)));
                         continue;
                     }
                     if is_ancestor {
+                        may_allocate_gc = true;
                         if let Some(artifact) = &candidate.artifact
                             && artifact.enabled.get() != 0
                         {
@@ -4288,9 +4399,14 @@ fn choose(
                                 .flatten();
                             if let Some(ref st) = shape_target {
                                 written_globals.union_with(&st.written_globals);
+                                written_properties.union_with(&st.written_properties);
+                                written_properties_as_staged_ctor
+                                    .union_with(&st.written_properties);
                             } else {
                                 preserves_shapes = false;
                                 preserves_shapes_as_staged_ctor = false;
+                                written_properties = WrittenProperties::All;
+                                written_properties_as_staged_ctor = WrittenProperties::All;
                             }
                             selected.recursive = true;
                             selected.materializes |= callee_materializes;
@@ -4316,9 +4432,14 @@ fn choose(
                                 .flatten();
                             if let Some(ref st) = shape_target {
                                 written_globals.union_with(&st.written_globals);
+                                written_properties.union_with(&st.written_properties);
+                                written_properties_as_staged_ctor
+                                    .union_with(&st.written_properties);
                             } else {
                                 preserves_shapes = false;
                                 preserves_shapes_as_staged_ctor = false;
+                                written_properties = WrittenProperties::All;
+                                written_properties_as_staged_ctor = WrittenProperties::All;
                             }
                             selected.recursive = true;
                             selected.materializes |= callee_materializes;
@@ -4400,7 +4521,10 @@ fn choose(
                         );
                         preserves_shapes &= inline.preserves_shapes;
                         preserves_shapes_as_staged_ctor &= inline.preserves_shapes;
+                        may_allocate_gc |= inline.may_allocate_gc;
                         written_globals.union_with(&inline.written_globals);
+                        written_properties.union_with(&inline.written_properties);
+                        written_properties_as_staged_ctor.union_with(&inline.written_properties);
                         (
                             Call::Inline(Gc::clone(callee), Box::new(inline)),
                             depth,
@@ -4413,6 +4537,7 @@ fn choose(
                     } else if let Some(artifact) = &candidate.artifact
                         && artifact.enabled.get() != 0
                     {
+                        may_allocate_gc = true;
                         let callee_materializes = artifact.may_materialize();
                         let shape_target = (!callee_materializes)
                             .then(|| {
@@ -4425,9 +4550,13 @@ fn choose(
                             .flatten();
                         if let Some(ref st) = shape_target {
                             written_globals.union_with(&st.written_globals);
+                            written_properties.union_with(&st.written_properties);
+                            written_properties_as_staged_ctor.union_with(&st.written_properties);
                         } else {
                             preserves_shapes = false;
                             preserves_shapes_as_staged_ctor = false;
+                            written_properties = WrittenProperties::All;
+                            written_properties_as_staged_ctor = WrittenProperties::All;
                         }
                         (
                             Call::Native(
@@ -4444,6 +4573,7 @@ fn choose(
                             callee_materializes,
                         )
                     } else if compiling.contains(&key) {
+                        may_allocate_gc = true;
                         let callee_materializes = tier.has_boundary_call(callee)
                             || tier.has_unresolved_construct(callee)
                             || candidate.target.materializes.get();
@@ -4458,9 +4588,13 @@ fn choose(
                             .flatten();
                         if let Some(ref st) = shape_target {
                             written_globals.union_with(&st.written_globals);
+                            written_properties.union_with(&st.written_properties);
+                            written_properties_as_staged_ctor.union_with(&st.written_properties);
                         } else {
                             preserves_shapes = false;
                             preserves_shapes_as_staged_ctor = false;
+                            written_properties = WrittenProperties::All;
+                            written_properties_as_staged_ctor = WrittenProperties::All;
                         }
                         (
                             Call::Native(
@@ -4491,7 +4625,12 @@ fn choose(
                     selected.materializes |= materializes;
                     calls.push(call);
                 }
-                if !calls.is_empty() {
+                if calls.is_empty() {
+                    may_allocate_gc = true;
+                    if boundary {
+                        selected.boundary_calls.insert(op.pc);
+                    }
+                } else {
                     let method = if fn_call.is_some() {
                         None
                     } else {
@@ -4522,28 +4661,54 @@ fn choose(
                             fn_call,
                         },
                     );
-                } else if boundary {
-                    selected.boundary_calls.insert(op.pc);
                 }
             }
-            Step::Store(..) => {
-                preserves_shapes = false;
-                if !function
+            Step::Store(_, _, index) => {
+                let is_staged_init = function
                     .plan
                     .final_shape_init
                     .as_ref()
-                    .is_some_and(|init| init.pc_to_slot.contains_key(&op.pc))
+                    .is_some_and(|init| init.pc_to_slot.contains_key(&op.pc));
+                if !tier.no_speculate_ic_hosts.contains(&root)
+                    && is_speculative_store_ic(&tier.ic_fallback_sites, function, op.pc, index)
                 {
-                    preserves_shapes_as_staged_ctor = false;
+                    let name = &function.code().ic[index].name;
+                    written_properties.insert(name);
+                    if !is_staged_init {
+                        written_properties_as_staged_ctor.insert(name);
+                    }
+                } else {
+                    may_allocate_gc = true;
+                    preserves_shapes = false;
+                    written_properties = WrittenProperties::All;
+                    if !is_staged_init {
+                        preserves_shapes_as_staged_ctor = false;
+                        written_properties_as_staged_ctor = WrittenProperties::All;
+                    }
                 }
+            }
+            Step::StoreIndexed(..) => {
+                let length = StaticJsStrings::LENGTH;
+                written_properties.insert(&length);
+                written_properties_as_staged_ctor.insert(&length);
+            }
+            Step::EmptyObject(..)
+            | Step::NewArray(..)
+            | Step::NewI32Array(..)
+            | Step::GetFunction(..)
+            | Step::Interpret => {
+                may_allocate_gc = true;
             }
             Step::DefineOwnProperty(..)
             | Step::PushArray(..)
             | Step::DefVar(..)
             | Step::DefInitVar(..)
             | Step::PutLexical(..) => {
+                may_allocate_gc = true;
                 preserves_shapes = false;
                 preserves_shapes_as_staged_ctor = false;
+                written_properties = WrittenProperties::All;
+                written_properties_as_staged_ctor = WrittenProperties::All;
             }
             Step::StoreGlobal(_, _, Some(cache)) => {
                 if let Some(access) = function.global_writable_slot(cache) {
@@ -4569,12 +4734,18 @@ fn choose(
         return None;
     }
     if selected.materializes {
+        may_allocate_gc = true;
         preserves_shapes = false;
         preserves_shapes_as_staged_ctor = false;
+        written_properties = WrittenProperties::All;
+        written_properties_as_staged_ctor = WrittenProperties::All;
     }
     selected.preserves_shapes = preserves_shapes;
     selected.preserves_shapes_as_staged_ctor = preserves_shapes_as_staged_ctor;
+    selected.may_allocate_gc = may_allocate_gc;
     selected.written_globals = written_globals;
+    selected.written_properties = written_properties;
+    selected.written_properties_as_staged_ctor = written_properties_as_staged_ctor;
     selected.pure_constructor = function.plan.pure_constructor
         || (function.plan.pure_constructor_with_construct
             && !selected.materializes
@@ -5537,7 +5708,7 @@ extern "C" fn instance_of(
         && let Some(proto_val) = proto_val
         && let Some(ref expected_obj) = expected
     {
-        let (tag, shape_id) = shape.jit_identity();
+        let (_, shape_id) = shape.jit_identity();
         let (version_ptr, version) = shape
             .jit_layout_version_ptr()
             .map_or((0, 0), |ptr| (ptr as usize, shape.layout_version()));
@@ -5554,7 +5725,6 @@ extern "C" fn instance_of(
             lhs_hit_shape: 0,
             lhs_miss_shape: 0,
             lhs_miss_chain_valid_ptr: 0,
-            rhs_shape_tag: tag as u8,
         });
     }
     // Check `lhs` is an object after confirming `rhs` uses the built-in
@@ -5580,7 +5750,7 @@ extern "C" fn instance_of(
         && let Some(lhs_shared) = lhs_borrow.shape().as_shared()
         && lhs_shared.prototype().as_ref() == Some(&expected)
     {
-        let lhs_shape_id = lhs_shared.to_addr_usize();
+        let lhs_shape_id = lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
         *cache.lhs_hit_owner.borrow_mut() = Some(lhs_shared.clone());
         cache.slot.set(InstanceOfSlot {
             lhs_hit_shape: lhs_shape_id,
@@ -5630,7 +5800,8 @@ extern "C" fn instance_of(
                         None => Some(ChainCell::empty()),
                     };
                     if let Some(cell) = chain {
-                        let lhs_shape_id = lhs_shared.to_addr_usize();
+                        let lhs_shape_id =
+                            lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
                         let valid_ptr = cell.valid_ptr() as usize;
                         *cache.lhs_miss_owner.borrow_mut() = Some(lhs_shared);
                         *cache.lhs_miss_chain.borrow_mut() = Some(cell);
@@ -6511,16 +6682,13 @@ extern "C" fn array_push(
     if !no_elements {
         return JsValue::null().jit_bits();
     }
-    let primitive;
-    // SAFETY: only non-owning primitives have a null owner.
-    let value = if let Some(owner) = unsafe { owner.as_ref() } {
-        owner
-    } else {
-        primitive = unsafe { JsValue::from_jit_primitive(bits) };
-        &primitive
-    };
+    // SAFETY: the source is live throughout the push. Clone before mutating
+    // `indexed_properties` so a transient owner pointing into the same array
+    // cannot dangle across reallocation, and never dereference `owner` for
+    // primitives whose bits are already unboxed.
+    let value = unsafe { Value { bits, owner }.clone_value() };
     let properties = array.properties_mut();
-    let pushed = properties.indexed_properties.push_dense(value);
+    let pushed = properties.indexed_properties.push_dense(&value);
     debug_assert!(pushed, "dense storage always accepts a push");
     properties.storage[0] = JsValue::new(new_length);
     JsValue::new(new_length).jit_bits()

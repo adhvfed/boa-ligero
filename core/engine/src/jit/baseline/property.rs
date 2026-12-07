@@ -192,11 +192,42 @@ pub(super) struct ReadReceiver {
 
 impl ReadReceiver {
     pub(super) fn emit(builder: &mut FunctionBuilder<'_>, miss: Block, boxed: Value) -> Self {
+        Self::emit_checked(builder, miss, boxed, false, true)
+    }
+
+    pub(super) fn emit_checked(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Self {
         let mut emitter = Emitter { builder, miss };
-        let object = emitter.shared_object(boxed);
+        let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         emitter.ordinary_reads(vtable);
+        Self {
+            shape,
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+            vtable,
+        }
+    }
+
+    /// Verify receiver uses ordinary internal methods (supporting both reads and
+    /// cached own-slot writes), avoiding a second vtable check on subsequent stores.
+    pub(super) fn emit_ordinary_writes(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Self {
+        let mut emitter = Emitter { builder, miss };
+        let object = emitter.object_checked(boxed, known_object, check_tag);
+        let shape = emitter.shape_identity(object);
+        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
         Self {
             shape,
             data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
@@ -210,13 +241,31 @@ impl ReadReceiver {
         builder: &mut FunctionBuilder<'_>,
         miss: Block,
         boxed: Value,
+        known_object: bool,
+        check_tag: bool,
     ) -> (Value, Value) {
         let mut emitter = Emitter { builder, miss };
-        let object = emitter.shared_object(boxed);
+        let object = emitter.object_checked(boxed, known_object, check_tag);
         let shape = emitter.shape_identity(object);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         emitter.ordinary_reads(vtable);
         (shape, vtable)
+    }
+
+    /// Verify receiver uses ordinary internal methods and load only its shared shape.
+    pub(super) fn emit_shape_only_ordinary_writes(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Value {
+        let mut emitter = Emitter { builder, miss };
+        let object = emitter.object_checked(boxed, known_object, check_tag);
+        let shape = emitter.shape_identity(object);
+        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
+        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
+        shape
     }
 
     /// A receiver that an earlier guard verified to have `shape`.
@@ -338,17 +387,10 @@ impl ReadReceiver {
             offset_of!(NativeInheritedCachedSlot, holder_object),
         );
         emitter.require_unborrowed(holder);
-        let expected_tag = emitter.load(
-            types::I8,
-            slot_ptr,
-            offset_of!(NativeInheritedCachedSlot, holder_shape_tag),
-        );
-        let actual_tag = emitter.load(types::I8, holder, Emitter::SHAPE_OFFSET);
-        let tag_ok = emitter
-            .builder
-            .ins()
-            .icmp(IntCC::Equal, actual_tag, expected_tag);
-        emitter.guard(tag_ok);
+        // `expected_shape` is a live `SharedShape` or `UniqueShape` `GcBox`
+        // pointer retained by `cache`. Both variants store their pointer at
+        // `Shape::JIT_SHARED_POINTER_OFFSET` and live allocations are disjoint,
+        // so matching the pointer proves the shape tag as well.
         let expected_shape = emitter.load(
             types::I64,
             slot_ptr,
@@ -411,9 +453,15 @@ pub(super) struct WriteReceiver {
 }
 
 impl WriteReceiver {
-    pub(super) fn emit(builder: &mut FunctionBuilder<'_>, miss: Block, boxed: Value) -> Self {
+    pub(super) fn emit(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Self {
         let mut emitter = Emitter { builder, miss };
-        let object = emitter.shared_object(boxed);
+        let object = emitter.object_checked(boxed, known_object, check_tag);
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
         let shape = emitter.shape_identity(object);
@@ -605,7 +653,10 @@ fn fixed_named_slot_cached_with_chain(
         builder.def_var(variable, data);
         builder.ins().jump(ready, &[data.into()]);
         builder.switch_to_block(ready);
-        builder.block_params(ready)[0]
+        let data = builder.block_params(ready)[0];
+        nonzero.push(data);
+        builder.def_var(variable, data);
+        data
     } else {
         verified_holder_storage(builder, miss, object, field, chain_valid_ptr)
     };
@@ -631,9 +682,11 @@ fn verified_holder_storage(
     }
     let holder = emitter.builder.ins().iconst(types::I64, object as i64);
     emitter.require_unborrowed(holder);
-    let (tag, identity) = field.shape.jit_identity();
-    let actual_tag = emitter.load(types::I8, holder, Emitter::SHAPE_OFFSET);
-    emitter.require(actual_tag, tag);
+    // `field.shape` is kept alive by the artifact's dependencies. Because
+    // `SharedShape` and `UniqueShape` place their `Gc` pointer at
+    // `Shape::JIT_SHARED_POINTER_OFFSET` and live allocations of the two types
+    // are disjoint, matching the pointer proves the tag as well.
+    let (_tag, identity) = field.shape.jit_identity();
     let shape = emitter.shape_identity(holder);
     emitter.require(shape, identity as i64);
     if let Some(version) = field.shape.jit_layout_version_ptr() {
@@ -662,23 +715,27 @@ impl Emitter<'_, '_> {
     const SHAPE_OFFSET: usize = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
 
     fn shared_object(&mut self, boxed: Value) -> Value {
-        let kind = self
-            .builder
-            .ins()
-            .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
-        self.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        self.object_checked(boxed, false, true)
+    }
+
+    fn object_checked(&mut self, boxed: Value, known_object: bool, check_tag: bool) -> Value {
+        if !known_object {
+            let kind = self
+                .builder
+                .ins()
+                .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
+            self.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        }
         let object = self
             .builder
             .ins()
             .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
-        self.require_shared(object);
-        object
-    }
-
-    fn require_shared(&mut self, object: Value) {
         self.require_unborrowed(object);
-        let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
-        self.require(tag, Shape::JIT_SHARED_TAG);
+        if check_tag {
+            let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
+            self.require(tag, Shape::JIT_SHARED_TAG);
+        }
+        object
     }
 
     fn require_unborrowed(&mut self, object: Value) {
