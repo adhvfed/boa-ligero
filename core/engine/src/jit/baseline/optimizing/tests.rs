@@ -4207,3 +4207,37 @@ fn return_transient_chained_getters_array_push_and_gc_stress() {
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 10, "{stats:?}");
 }
+
+#[test]
+fn fast_call_cache_finalizer_releases_cached_artifact() {
+    const SOURCE: &str = r#"
+        function leaf(x) {
+            return x + 1;
+        }
+        function caller(f, x) {
+            return f(x) + f(x + 1);
+        }
+        let sum = 0;
+        for (let i = 0; i < 64; ++i) {
+            sum += caller(leaf, i);
+        }
+        sum;
+    "#;
+
+    for _ in 0..3 {
+        let mut context = Context::builder().jit(true).build().expect("JIT context");
+        context
+            .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(8, true))
+            .expect("baseline");
+        context.set_jit_thresholds(JitThresholds {
+            function_entries: 1,
+            loop_backedges: 1,
+        });
+        let value = context.eval(Source::from_bytes(SOURCE)).expect("eval");
+        assert_eq!(value, JsValue::new(4224));
+        assert!(context.jit_stats().expect("stats").optimizing.compiled >= 2);
+        drop(context);
+        boa_gc::force_collect();
+        boa_gc::force_collect();
+    }
+}

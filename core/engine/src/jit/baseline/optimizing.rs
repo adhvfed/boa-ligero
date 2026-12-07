@@ -278,6 +278,9 @@ unsafe impl Trace for FastCallCache {
 
     fn run_finalizer(&self) {
         Finalize::finalize(self);
+        if let Some(entry) = unsafe { &*self.entry.get() } {
+            Trace::run_finalizer(&entry.artifact);
+        }
     }
 }
 
