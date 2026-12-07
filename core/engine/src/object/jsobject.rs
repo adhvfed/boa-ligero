@@ -445,6 +445,7 @@ impl<T: NativeObject> VTableObject<T> {
 ))]
 impl JsObject {
     pub(crate) const JIT_REF_COUNT_OFFSET: usize = GcBox::<ErasedVTableObject>::REF_COUNT_OFFSET;
+    pub(crate) const JIT_REF_COUNT_MASK: u32 = GcBox::<ErasedVTableObject>::REF_COUNT_MASK;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
     pub(crate) const JIT_VTABLE_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET

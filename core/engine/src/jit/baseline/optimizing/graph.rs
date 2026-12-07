@@ -176,6 +176,38 @@ pub(super) struct StoreCache {
     inner: GcRefCell<StoreCacheInner>,
 }
 
+/// Per-site cache of outer captured binding slot pointers for closures without
+/// a function scope (`!code.has_function_scope()`), keyed by `(callee_bits,
+/// Tier::const_gen)` and pinning the cached closure object across GC.
+#[repr(C)]
+#[derive(Trace, Finalize)]
+pub(super) struct CapturedSlotsCache {
+    #[unsafe_ignore_trace]
+    pub(super) callee_bits: Cell<u64>,
+    #[unsafe_ignore_trace]
+    pub(super) generation: Cell<u64>,
+    #[unsafe_ignore_trace]
+    slots: Box<[Cell<*const JsValue>]>,
+    callee_owner: GcRefCell<Option<JsObject>>,
+}
+
+impl CapturedSlotsCache {
+    pub(super) fn new(count: usize) -> Self {
+        let slots = (0..count).map(|_| Cell::new(ptr::null())).collect();
+        Self {
+            callee_bits: Cell::new(0),
+            generation: Cell::new(0),
+            slots,
+            callee_owner: GcRefCell::new(None),
+        }
+    }
+
+    pub(super) fn slots_ptr(&self) -> *mut *const JsValue {
+        // SAFETY: `Cell<*const JsValue>` is `#[repr(transparent)]` over `*const JsValue`.
+        self.slots.as_ptr().cast::<*const JsValue>().cast_mut()
+    }
+}
+
 #[derive(Trace, Finalize)]
 struct ArrayProtoChain {
     array_proto: JsObject,
@@ -746,6 +778,14 @@ impl Plan {
 
     pub(super) fn inlineable(&self) -> bool {
         !self.needs_vm_frame && self.bytecodes <= MAX_INLINE_BYTECODES
+    }
+
+    pub(super) fn is_tiny_leaf(&self) -> bool {
+        !self.needs_vm_frame
+            && !self.has_nested_calls
+            && !self.has_loop_count
+            && !self.materializes
+            && self.bytecodes <= MAX_INLINE_BYTECODES
     }
 
     pub(super) fn mono_inlineable(&self) -> bool {
@@ -2610,14 +2650,13 @@ impl Plan {
                     let result_type = if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
                         match kind {
                             Intrinsic::ArrayPush => KnownType::Int32,
-                            Intrinsic::Sqrt
-                            | Intrinsic::Floor
+                            Intrinsic::Sqrt | Intrinsic::MathRandom => KnownType::Float,
+                            Intrinsic::Floor
                             | Intrinsic::Ceil
                             | Intrinsic::Trunc
                             | Intrinsic::Abs
                             | Intrinsic::Min
                             | Intrinsic::Max
-                            | Intrinsic::MathRandom
                             | Intrinsic::MathPow
                             | Intrinsic::StringCharCodeAt => KnownType::Number,
                             Intrinsic::StringCharAt | Intrinsic::String => KnownType::String,
@@ -4032,7 +4071,34 @@ fn choose(
     let mut written_globals = WrittenGlobals::empty();
     let mut written_properties = WrittenProperties::empty();
     let mut written_properties_as_staged_ctor = WrittenProperties::empty();
-    for (op_index, op) in function.plan.operations.iter().enumerate() {
+    let loop_ranges: Vec<_> = function
+        .plan
+        .operations
+        .iter()
+        .filter_map(|op| {
+            op.target
+                .filter(|&target| target <= op.pc)
+                .map(|target| target..=op.pc)
+        })
+        .collect();
+    let op_order: Vec<usize> = if loop_ranges.is_empty() {
+        (0..function.plan.operations.len()).collect()
+    } else {
+        let mut order = Vec::with_capacity(function.plan.operations.len());
+        for (idx, op) in function.plan.operations.iter().enumerate() {
+            if loop_ranges.iter().any(|range| range.contains(&op.pc)) {
+                order.push(idx);
+            }
+        }
+        for (idx, op) in function.plan.operations.iter().enumerate() {
+            if !loop_ranges.iter().any(|range| range.contains(&op.pc)) {
+                order.push(idx);
+            }
+        }
+        order
+    };
+    for op_index in op_order {
+        let op = &function.plan.operations[op_index];
         if !function.plan.can_return[op_index] {
             continue;
         }
@@ -4469,7 +4535,7 @@ fn choose(
                         } else {
                             callee.plan.poly_inlineable()
                         };
-                    let max_depth = if loop_root {
+                    let max_depth = if loop_root || callee.plan.is_tiny_leaf() {
                         MAX_INLINE_DEPTH + 2
                     } else {
                         MAX_INLINE_DEPTH
@@ -6056,6 +6122,9 @@ extern "C" fn init_frame_bindings_batch(
     items: *mut FrameBindingInit,
     count: usize,
 ) -> u8 {
+    if count == 0 {
+        return 1;
+    }
     // SAFETY: activation, context, function metadata, items buffer, and source owners remain live.
     let function = unsafe { &*function };
     let ctx = unsafe { &*(*activation).context };
@@ -6068,6 +6137,59 @@ extern "C" fn init_frame_bindings_batch(
     }
     let bindings = &function.code().bindings;
     let slice = unsafe { std::slice::from_raw_parts_mut(items, count) };
+
+    // Fast path: all bindings in the batch target a single FunctionEnvironment
+    // (the overwhelmingly common case for function prologues). Avoids pass-2
+    // binding/environment re-lookups and per-item DeclarativeEnvironmentKind dispatch.
+    if count <= 32 {
+        let first_locator = &bindings[slice[0].binding & !FRAME_BINDING_INIT_FLAGS];
+        if let BindingLocatorScope::Stack(first_scope) = first_locator.scope()
+            && let Some(Environment::Declarative(env)) = environments.get(first_scope as usize)
+            && let Some(func_env) = env.kind().as_function()
+        {
+            if env.poisoned() {
+                return 0;
+            }
+            let mut bidxs = [0u32; 32];
+            let mut all_same_scope = true;
+            for (i, item) in slice.iter().enumerate() {
+                let locator = &bindings[item.binding & !FRAME_BINDING_INIT_FLAGS];
+                if locator.scope() != BindingLocatorScope::Stack(first_scope) {
+                    all_same_scope = false;
+                    break;
+                }
+                let bidx = locator.binding_index();
+                if func_env.is_absent_binding(bidx) {
+                    return 0;
+                }
+                bidxs[i] = bidx;
+            }
+            if all_same_scope {
+                for (item, &bidx) in slice.iter_mut().zip(&bidxs[..count]) {
+                    let is_def_var = (item.binding & FRAME_BINDING_INIT_DEF_VAR) != 0;
+                    let want_slot = (item.binding & FRAME_BINDING_INIT_WANT_SLOT) != 0;
+                    if is_def_var {
+                        func_env.set_if_uninitialized(bidx, JsValue::undefined());
+                    } else {
+                        let value = unsafe {
+                            Value {
+                                bits: item.bits,
+                                owner: item.owner,
+                            }
+                            .clone_value()
+                        };
+                        func_env.set(bidx, value);
+                    }
+                    if want_slot {
+                        item.owner = func_env.jit_slot(bidx).unwrap_or(ptr::null());
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+
+    // General path: multiple scopes, >32 items, or non-function declarative scope.
     // Pre-validate every binding before mutating any slot so failure leaves
     // zero side effects and cleanly deopts to the first op in the run.
     let mut cached_scope = usize::MAX;
@@ -6117,13 +6239,7 @@ extern "C" fn init_frame_bindings_batch(
         };
         let bidx = locator.binding_index();
         if is_def_var {
-            if let Some(slot) = environment.jit_slot(bidx) {
-                if want_slot {
-                    item.owner = slot;
-                }
-                continue;
-            }
-            environment.set(bidx, JsValue::undefined());
+            environment.set_if_uninitialized(bidx, JsValue::undefined());
         } else {
             let value = unsafe {
                 Value {
@@ -6141,6 +6257,73 @@ extern "C" fn init_frame_bindings_batch(
     1
 }
 
+fn fill_captured_slots_from(
+    code: &CodeBlock,
+    realm: &crate::realm::Realm,
+    environments: &crate::environments::EnvironmentStack,
+    binding_ids: &[u32],
+    out: &mut [*const JsValue],
+) -> bool {
+    if environments
+        .current_declarative_ref(realm.environment())
+        .is_none_or(|environment| environment.with() || environment.poisoned())
+    {
+        out.fill(ptr::null());
+        return false;
+    }
+    let mut cached_scope = usize::MAX;
+    let mut cached_env: Option<&DeclarativeEnvironment> = None;
+    let mut cached_func = None;
+    let mut all_non_null = true;
+    for (&binding, dst) in binding_ids.iter().zip(out.iter_mut()) {
+        let locator = &code.bindings[binding as usize];
+        let BindingLocatorScope::Stack(index) = locator.scope() else {
+            *dst = ptr::null();
+            all_non_null = false;
+            continue;
+        };
+        let scope_idx = index as usize;
+        if scope_idx != cached_scope {
+            cached_scope = scope_idx;
+            let Some(Environment::Declarative(env)) = environments.get(scope_idx) else {
+                cached_env = None;
+                cached_func = None;
+                *dst = ptr::null();
+                all_non_null = false;
+                continue;
+            };
+            if let Some(func_env) = env.kind().as_function() {
+                if env.poisoned() {
+                    cached_env = None;
+                    cached_func = None;
+                    *dst = ptr::null();
+                    all_non_null = false;
+                    continue;
+                }
+                cached_env = Some(env);
+                cached_func = Some(func_env);
+            } else {
+                cached_env = Some(env);
+                cached_func = None;
+            }
+        }
+        let slot = if let Some(func_env) = cached_func {
+            func_env
+                .jit_slot(locator.binding_index())
+                .unwrap_or(ptr::null())
+        } else if let Some(env) = cached_env {
+            env.jit_slot(locator.binding_index()).unwrap_or(ptr::null())
+        } else {
+            ptr::null()
+        };
+        if slot.is_null() {
+            all_non_null = false;
+        }
+        *dst = slot;
+    }
+    all_non_null
+}
+
 extern "C" fn fetch_captured_slots_batch(
     activation: *mut Activation,
     function: *const Function,
@@ -6154,54 +6337,10 @@ extern "C" fn fetch_captured_slots_batch(
     let function = unsafe { &*function };
     let code = function.code();
     let binding_ids = unsafe { std::slice::from_raw_parts(bindings_ptr, count) };
-    let fill_from = |environments: &crate::environments::EnvironmentStack,
-                     out: &mut [*const JsValue]| {
-        if environments
-            .current_declarative_ref(function.realm.environment())
-            .is_none_or(|environment| environment.with() || environment.poisoned())
-        {
-            out.fill(ptr::null());
-            return;
-        }
-        let mut cached_scope = usize::MAX;
-        let mut cached_env: Option<&DeclarativeEnvironment> = None;
-        for (&binding, dst) in binding_ids.iter().zip(out.iter_mut()) {
-            let locator = &code.bindings[binding as usize];
-            let BindingLocatorScope::Stack(index) = locator.scope() else {
-                *dst = ptr::null();
-                continue;
-            };
-            let scope_idx = index as usize;
-            let environment = if scope_idx == cached_scope {
-                let Some(env) = cached_env else {
-                    *dst = ptr::null();
-                    continue;
-                };
-                env
-            } else {
-                cached_scope = scope_idx;
-                let Some(Environment::Declarative(env)) = environments.get(scope_idx) else {
-                    cached_env = None;
-                    *dst = ptr::null();
-                    continue;
-                };
-                if env.is_function() && env.poisoned() {
-                    cached_env = None;
-                    *dst = ptr::null();
-                    continue;
-                }
-                cached_env = Some(env);
-                env
-            };
-            *dst = environment
-                .jit_slot(locator.binding_index())
-                .unwrap_or(ptr::null());
-        }
-    };
     if code.has_function_scope() {
         let ctx = unsafe { &*(*activation).context };
         let environments = unsafe { current_frame_environments(activation, ctx) };
-        fill_from(environments, out_slots);
+        fill_captured_slots_from(code, &function.realm, environments, binding_ids, out_slots);
     } else {
         let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed)
         else {
@@ -6231,7 +6370,78 @@ extern "C" fn fetch_captured_slots_batch(
             out_slots.fill(ptr::null());
             return;
         };
-        fill_from(&ordinary.environments, out_slots);
+        fill_captured_slots_from(
+            code,
+            &function.realm,
+            &ordinary.environments,
+            binding_ids,
+            out_slots,
+        );
+    }
+}
+
+extern "C" fn fetch_captured_slots_batch_cached(
+    activation: *mut Activation,
+    function: *const Function,
+    callee_bits: u64,
+    callee: *const JsValue,
+    bindings_ptr: *const u32,
+    cache_ptr: *const CapturedSlotsCache,
+) {
+    // SAFETY: activation, function, callee owner, bindings slice, and boxed cache stay live.
+    let cache = unsafe { &*cache_ptr };
+    let count = cache.slots.len();
+    let out_slots = unsafe { std::slice::from_raw_parts_mut(cache.slots_ptr(), count) };
+    let function = unsafe { &*function };
+    let code = function.code();
+    debug_assert!(!code.has_function_scope());
+    let binding_ids = unsafe { std::slice::from_raw_parts(bindings_ptr, count) };
+    let clear_and_null = |cache: &CapturedSlotsCache, out_slots: &mut [*const JsValue]| {
+        cache.callee_bits.set(0);
+        *cache.callee_owner.borrow_mut() = None;
+        out_slots.fill(ptr::null());
+    };
+    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+        clear_and_null(cache, out_slots);
+        return;
+    };
+    if !OrdinaryFunction::is_function_object(&object) {
+        clear_and_null(cache, out_slots);
+        return;
+    }
+    #[cfg(not(feature = "trace"))]
+    // SAFETY: `OrdinaryFunction::is_function_object` verified the concrete
+    // type, `callee` keeps it alive, and no JS runs while reading `environments`.
+    let Some(ordinary) = (unsafe { object.downcast_ref_unguarded::<OrdinaryFunction>() }) else {
+        clear_and_null(cache, out_slots);
+        return;
+    };
+    #[cfg(feature = "trace")]
+    let Some(ordinary) = ({
+        if object.try_borrow().is_err() {
+            clear_and_null(cache, out_slots);
+            return;
+        }
+        object.downcast_ref::<OrdinaryFunction>()
+    }) else {
+        clear_and_null(cache, out_slots);
+        return;
+    };
+    let all_non_null = fill_captured_slots_from(
+        code,
+        &function.realm,
+        &ordinary.environments,
+        binding_ids,
+        out_slots,
+    );
+    if all_non_null && callee_bits != 0 {
+        let generation = unsafe { *(*activation).const_gen };
+        *cache.callee_owner.borrow_mut() = Some(JsObject::clone(&object));
+        cache.callee_bits.set(callee_bits);
+        cache.generation.set(generation);
+    } else {
+        cache.callee_bits.set(0);
+        *cache.callee_owner.borrow_mut() = None;
     }
 }
 
@@ -6585,7 +6795,19 @@ extern "C" fn math_pow(base: f64, exponent: f64) -> f64 {
         return f64::NAN;
     }
     if base.is_finite() && (0.0..=1024.0).contains(&exponent) && exponent.fract() == 0.0 {
-        return base.powi(exponent as i32);
+        let mut exp = exponent as u32;
+        let mut acc = 1.0_f64;
+        let mut factor = base;
+        while exp != 0 {
+            if (exp & 1) != 0 {
+                acc *= factor;
+            }
+            exp >>= 1;
+            if exp != 0 {
+                factor *= factor;
+            }
+        }
+        return acc;
     }
     base.powf(exponent)
 }
@@ -7234,6 +7456,60 @@ unsafe fn alloc_initialized_ordinary(shape: Shape, values: *const Value, count: 
                     values.add(1).read().clone_value(),
                     values.add(2).read().clone_value(),
                     values.add(3).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            5 => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.read().clone_value(),
+                    values.add(1).read().clone_value(),
+                    values.add(2).read().clone_value(),
+                    values.add(3).read().clone_value(),
+                    values.add(4).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            6 => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.read().clone_value(),
+                    values.add(1).read().clone_value(),
+                    values.add(2).read().clone_value(),
+                    values.add(3).read().clone_value(),
+                    values.add(4).read().clone_value(),
+                    values.add(5).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            7 => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.read().clone_value(),
+                    values.add(1).read().clone_value(),
+                    values.add(2).read().clone_value(),
+                    values.add(3).read().clone_value(),
+                    values.add(4).read().clone_value(),
+                    values.add(5).read().clone_value(),
+                    values.add(6).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            8 => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.read().clone_value(),
+                    values.add(1).read().clone_value(),
+                    values.add(2).read().clone_value(),
+                    values.add(3).read().clone_value(),
+                    values.add(4).read().clone_value(),
+                    values.add(5).read().clone_value(),
+                    values.add(6).read().clone_value(),
+                    values.add(7).read().clone_value(),
                 ]
                 .into_iter(),
                 OrdinaryObject,
@@ -8222,14 +8498,109 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         return ptr::null();
     }
     let entry = unsafe { &(&*table).entries[state_id] };
-    let obj = JsObject::from_shape_and_values(
-        entry.final_shape.clone(),
-        entry
-            .slot_order
-            .iter()
-            .map(|&idx| unsafe { values.add(idx).read().clone_value() }),
-        OrdinaryObject,
-    );
+    let order = &*entry.slot_order;
+    let shape = entry.final_shape.clone();
+    // SAFETY: `order` indices are validated against `values` union slots.
+    let obj = unsafe {
+        match order {
+            [i0] => JsObject::from_shape_and_values(
+                shape,
+                [values.add(*i0).read().clone_value()].into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2, i3] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                    values.add(*i3).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2, i3, i4] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                    values.add(*i3).read().clone_value(),
+                    values.add(*i4).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2, i3, i4, i5] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                    values.add(*i3).read().clone_value(),
+                    values.add(*i4).read().clone_value(),
+                    values.add(*i5).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2, i3, i4, i5, i6] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                    values.add(*i3).read().clone_value(),
+                    values.add(*i4).read().clone_value(),
+                    values.add(*i5).read().clone_value(),
+                    values.add(*i6).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            [i0, i1, i2, i3, i4, i5, i6, i7] => JsObject::from_shape_and_values(
+                shape,
+                [
+                    values.add(*i0).read().clone_value(),
+                    values.add(*i1).read().clone_value(),
+                    values.add(*i2).read().clone_value(),
+                    values.add(*i3).read().clone_value(),
+                    values.add(*i4).read().clone_value(),
+                    values.add(*i5).read().clone_value(),
+                    values.add(*i6).read().clone_value(),
+                    values.add(*i7).read().clone_value(),
+                ]
+                .into_iter(),
+                OrdinaryObject,
+            ),
+            _ => JsObject::from_shape_and_values(
+                shape,
+                order
+                    .iter()
+                    .map(|&idx| values.add(idx).read().clone_value()),
+                OrdinaryObject,
+            ),
+        }
+    };
     activation_ref.push_object(obj)
 }
 

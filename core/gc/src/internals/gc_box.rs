@@ -24,6 +24,9 @@ impl<T: Trace> GcBox<T> {
         std::mem::offset_of!(Self, header) + GcHeader::REF_COUNT_OFFSET;
 
     #[doc(hidden)]
+    pub const REF_COUNT_MASK: u32 = crate::internals::gc_header::REF_COUNT_MASK;
+
+    #[doc(hidden)]
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
 
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.

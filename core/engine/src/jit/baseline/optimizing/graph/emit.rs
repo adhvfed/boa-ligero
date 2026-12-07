@@ -38,8 +38,9 @@ use crate::{
 use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic},
     property::{
-        ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, inherited_slot_cached,
-        is_owning, unique_own_slot, verified_storage_data,
+        ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, fixed_named_slot_cold,
+        inherited_slot_cached, inherited_slot_cold, is_owning, unique_own_slot,
+        verified_storage_data,
     },
 };
 use super::{
@@ -48,8 +49,8 @@ use super::{
         Function, GlobalSlot, NativeTarget, ObjectRoots, RootSlots, SavedFrame, ShapeTarget, Tier,
         Value as NativeValue, WrittenGlobals, WrittenProperties,
     },
-    ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, ClassOrigin, ConstructKind,
-    ConstructSite, DirectConstructMeta, DirectInitConstructMeta, Equality,
+    ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
+    ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta, Equality,
     FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FrameBindingInit, InstanceOfCache,
     InstanceOfSlot, Intrinsic, KnownType, MAX_LIVE_OWNERS, MAX_REGISTERS, ObjectLiteralMeta,
     Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache,
@@ -57,15 +58,16 @@ use super::{
     VirtualStateTable, array_pop, array_push, binding_env_poison_flag, captured_slot,
     concat_strings, construct_initialized_direct, construct_initialized_direct_2,
     construct_ordinary_receiver, def_var_binding, define_own_property, equal,
-    fetch_captured_slots_batch, float_rem, frame_binding_env_poison_flag, frame_captured_slot,
-    frame_write_captured, get_function, global, init_frame_binding, init_frame_bindings_batch,
-    instance_of, is_speculative_store_ic, length, materialize_live_virtual_object,
-    materialize_live_virtual_object_2, materialize_live_virtual_object_state,
-    materialize_virtual_arguments, materialize_virtual_object, materialize_virtual_object_state,
-    math_pow, math_random, new_array, new_array_one, new_empty_object, new_i32_array,
-    new_object_literal, push_array, read, read_indexed, read_unique, string_char_at,
-    string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, write,
-    write_captured, write_global, write_global_declarative, write_indexed, write_slot,
+    fetch_captured_slots_batch, fetch_captured_slots_batch_cached, float_rem,
+    frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function, global,
+    init_frame_binding, init_frame_bindings_batch, instance_of, is_speculative_store_ic, length,
+    materialize_live_virtual_object, materialize_live_virtual_object_2,
+    materialize_live_virtual_object_state, materialize_virtual_arguments,
+    materialize_virtual_object, materialize_virtual_object_state, math_pow, math_random, new_array,
+    new_array_one, new_empty_object, new_i32_array, new_object_literal, push_array, read,
+    read_indexed, read_unique, string_char_at, string_char_code_at, to_string_primitive, truthy,
+    type_name_index, type_of, write, write_captured, write_global, write_global_declarative,
+    write_indexed, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -77,6 +79,17 @@ const MAX_IR: usize = 131_072;
 /// Receiver classes with remembered facts, per frame.
 const MAX_RECEIVER_CLASSES: usize = 32;
 const WORD: Type = types::I64;
+
+/// Per-artifact cache of verified constant-global, inherited-prototype, and
+/// `instanceof` validity bitmasks keyed by `Tier::const_gen`.
+#[repr(C)]
+#[derive(Default)]
+struct ConstMaskCache {
+    generation: u64,
+    const_global_mask: u64,
+    inherited_mask: u64,
+    instanceof_mask: u64,
+}
 
 #[derive(Default, Trace, Finalize)]
 pub(in super::super) struct Dependencies {
@@ -106,6 +119,11 @@ pub(in super::super) struct Dependencies {
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     store_caches: Vec<Box<StoreCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    captured_slots_caches: Vec<Box<CapturedSlotsCache>>,
     #[allow(
         clippy::vec_box,
         reason = "each metadata address is embedded in generated code before the vec finishes growing"
@@ -175,6 +193,8 @@ pub(in super::super) struct Dependencies {
     speculative_ic_sites: Vec<(u64, u32, bool)>,
     #[unsafe_ignore_trace]
     const_globals: Vec<(usize, u32)>,
+    #[unsafe_ignore_trace]
+    const_mask_cache: Option<Box<ConstMaskCache>>,
 }
 
 impl Dependencies {
@@ -246,6 +266,25 @@ impl Dependencies {
     }
 }
 
+fn max_inline_depth(selected: &Selected) -> usize {
+    let mut depth = 1usize;
+    for site in selected.calls.values() {
+        for target in &site.targets {
+            if let Call::Inline(_, callee_selected) = target {
+                depth = depth.max(1 + max_inline_depth(callee_selected));
+            }
+        }
+    }
+    for site in selected.constructs.values() {
+        if let ConstructSite::Ordinary(ord) = site
+            && let Call::Inline(_, callee_selected) = &ord.target
+        {
+            depth = depth.max(1 + max_inline_depth(callee_selected));
+        }
+    }
+    depth
+}
+
 pub(in super::super) fn compile(
     tier: &mut Tier,
     function: &Gc<Function>,
@@ -255,6 +294,7 @@ pub(in super::super) fn compile(
     reclaims_roots: bool,
 ) -> Option<Gc<Artifact>> {
     let type_names = tier.type_names.as_ptr() as usize;
+    let const_gen_addr = tier.const_gen_ptr() as usize;
     let module = &mut *tier.module;
     let mut context = module.make_context();
     context.func.signature = module.make_signature();
@@ -329,6 +369,27 @@ pub(in super::super) fn compile(
     } else {
         0
     };
+    let inline_depth = max_inline_depth(selected);
+    if inline_depth > 1 {
+        let deepest = builder.ins().iadd_imm(depth, (inline_depth - 1) as i64);
+        let max_depth = builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            activation,
+            offset_of!(Activation, max_depth) as i32,
+        );
+        let overflow = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
+        let ok = builder.create_block();
+        let bail = builder.create_block();
+        builder.set_cold_block(bail);
+        builder.ins().brif(overflow, bail, &[], ok, &[]);
+        builder.switch_to_block(bail);
+        let zero = builder.ins().iconst(types::I8, 0);
+        builder.ins().return_(&[zero]);
+        builder.switch_to_block(ok);
+    }
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
     builder.append_block_param(returns, WORD);
@@ -339,6 +400,17 @@ pub(in super::super) fn compile(
         context: context_ptr,
         objects: objects_ptr,
         self_func,
+        const_gen_addr,
+        const_mask_cache_addr: 0,
+        const_global_cacheable_mask: 0,
+        inherited_cacheable_mask: 0,
+        const_mask_dirty: None,
+        const_mask_entry_gen: None,
+        const_shared_shapes: FxHashSet::default(),
+        spec_written_shapes: Vec::new(),
+        const_global_slots: FxHashSet::default(),
+        spec_written_global_slots: Vec::new(),
+        cold: false,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
         // A loop that runs longer than the root areas have room for would
@@ -358,6 +430,11 @@ pub(in super::super) fn compile(
         root_global_poison_addr,
         holders: FxHashMap::default(),
         global_values: FxHashMap::default(),
+        const_global_valid_mask: None,
+        const_global_bits: FxHashMap::default(),
+        const_global_shared_mask: 0,
+        const_global_shared_by_slot: FxHashMap::default(),
+        const_global_by_object_slot: FxHashMap::default(),
         inherited_valid_mask: None,
         inherited_values: FxHashMap::default(),
         inherited_shared_mask: 0,
@@ -366,6 +443,7 @@ pub(in super::super) fn compile(
         array_proto_clean: None,
         instanceof_valid_mask: None,
         next_instanceof_bit: 0,
+        const_instanceof_caches: FxHashMap::default(),
         skip_const_globals: tier.mutated_globals.clone(),
         self_stored_names: FxHashSet::default(),
         pinned_const_objects: FxHashSet::default(),
@@ -373,6 +451,7 @@ pub(in super::super) fn compile(
         next_virtual_id: 0,
         saved_frame_slot: None,
         exit_inputs_slot: None,
+        exit_virtual_slots: FxHashMap::default(),
         slot_cache: FxHashMap::default(),
         slot_cache_mutated: SlotCacheMutation::None,
         slot_cache_allocated: false,
@@ -381,6 +460,57 @@ pub(in super::super) fn compile(
     emitter.predeclare_inherited_values(function, selected);
     emitter.predeclare_array_proto_clean(function, selected);
     emitter.predeclare_instanceof_valid(function, selected);
+
+    let mut const_global_cacheable_mask = 0u64;
+    let mut inherited_cacheable_mask = 0u64;
+    let mut new_const_shared_shapes: Vec<usize> = Vec::new();
+    let mut new_const_global_slots: Vec<(usize, u32)> = Vec::new();
+    for (&(hkey, slot_index), &bit_mask) in &emitter.const_global_bits {
+        if (hkey.1 != Shape::JIT_SHARED_TAG || !tier.written_shared_shapes.contains(&hkey.2))
+            && !tier.written_global_slots.contains(&(hkey.0, slot_index))
+        {
+            const_global_cacheable_mask |= bit_mask;
+            new_const_global_slots.push((hkey.0, slot_index));
+            if hkey.1 == Shape::JIT_SHARED_TAG {
+                new_const_shared_shapes.push(hkey.2);
+            }
+        }
+    }
+    for (&(hkey, slot_index, _), &bit_mask) in &emitter.inherited_values {
+        if (hkey.1 != Shape::JIT_SHARED_TAG || !tier.written_shared_shapes.contains(&hkey.2))
+            && !tier.written_global_slots.contains(&(hkey.0, slot_index))
+        {
+            inherited_cacheable_mask |= bit_mask;
+            new_const_global_slots.push((hkey.0, slot_index));
+            if hkey.1 == Shape::JIT_SHARED_TAG {
+                new_const_shared_shapes.push(hkey.2);
+            }
+        }
+    }
+    emitter.const_global_cacheable_mask = const_global_cacheable_mask;
+    emitter.inherited_cacheable_mask = inherited_cacheable_mask;
+    let mut const_shared_shapes = tier.const_shared_shapes.clone();
+    const_shared_shapes.extend(new_const_shared_shapes.iter().copied());
+    emitter.const_shared_shapes = const_shared_shapes;
+    let mut const_global_slots = tier.const_global_slots.clone();
+    const_global_slots.extend(new_const_global_slots.iter().copied());
+    emitter.const_global_slots = const_global_slots;
+
+    if const_global_cacheable_mask != 0
+        || inherited_cacheable_mask != 0
+        || emitter.instanceof_valid_mask.is_some()
+    {
+        let cache = Box::new(ConstMaskCache::default());
+        let cache_addr = std::ptr::from_ref(&*cache) as usize;
+        emitter.dependencies.const_mask_cache = Some(cache);
+        emitter.const_mask_cache_addr = cache_addr;
+        let dirty = emitter.builder.declare_var(WORD);
+        let entry_gen = emitter.builder.declare_var(WORD);
+        emitter.const_mask_dirty = Some(dirty);
+        emitter.const_mask_entry_gen = Some(entry_gen);
+        emitter.load_const_masks_from_cache();
+    }
+
     let inputs = emitter.inputs(
         input_ptr,
         &[receiver, first, second],
@@ -408,9 +538,12 @@ pub(in super::super) fn compile(
             is_construct: false,
         },
     );
+    emitter.builder.switch_to_block(returns);
+    emitter.flush_const_mask_cache();
     let dependencies = emitter.dependencies;
     let nonzero = emitter.nonzero;
-    builder.switch_to_block(returns);
+    let spec_written_shapes = emitter.spec_written_shapes;
+    let spec_written_global_slots = emitter.spec_written_global_slots;
     let value = Pair::block_params(&builder, returns);
     value.store(&mut builder, result, 0);
     let done = builder.ins().iconst(types::I8, 1);
@@ -451,6 +584,10 @@ pub(in super::super) fn compile(
         return None;
     };
     tier.code_bytes += code_bytes;
+    tier.const_shared_shapes.extend(new_const_shared_shapes);
+    tier.written_shared_shapes.extend(spec_written_shapes);
+    tier.const_global_slots.extend(new_const_global_slots);
+    tier.written_global_slots.extend(spec_written_global_slots);
     // SAFETY: this address has the ABI declared above. Tier owns the module
     // and retains all referenced metadata and entries until it is dropped.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(address) };
@@ -1319,6 +1456,8 @@ enum CallClobber<'a> {
     TargetShapePreserving(&'a ShapeTarget),
 }
 
+type ConstInstanceOfCacheEntry = (usize, usize, Option<(Variable, u64)>);
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "emitter flags are independent compilation properties"
@@ -1330,6 +1469,33 @@ struct Emitter<'a, 'b> {
     context: Value,
     objects: Value,
     self_func: Option<FuncRef>,
+    /// Heap-pinned address of `Tier::const_gen` for cross-call cache validation.
+    const_gen_addr: usize,
+    /// Heap-pinned address of `Dependencies::const_mask_cache`, or `0` if unused.
+    const_mask_cache_addr: usize,
+    /// Subset of `const_global_valid_mask` bits safe to persist in `ConstMaskCache`.
+    const_global_cacheable_mask: u64,
+    /// Subset of `inherited_valid_mask` bits safe to persist in `ConstMaskCache`.
+    inherited_cacheable_mask: u64,
+    /// Non-zero once any const-global, inherited, or `instanceof` mask bit was
+    /// verified during this call and should be flushed into `ConstMaskCache`.
+    const_mask_dirty: Option<Variable>,
+    /// `Tier::const_gen` observed when the current local masks were loaded.
+    const_mask_entry_gen: Option<Variable>,
+    /// `SharedShape` pointers read by any `ConstMaskCache` in this tier (including
+    /// this artifact); speculative stores to these shapes bump `const_gen`.
+    const_shared_shapes: FxHashSet<usize>,
+    /// Disjoint `SharedShape` pointers written by speculative stores in this
+    /// artifact without bumping `const_gen`.
+    spec_written_shapes: Vec<usize>,
+    /// `(object_addr, slot_index)` pairs depended on by any `ConstMaskCache` in
+    /// this tier; fast-path `store_global` to these slots bumps `const_gen`.
+    const_global_slots: FxHashSet<(usize, u32)>,
+    /// Disjoint `(object_addr, slot_index)` pairs written by fast-path `store_global`
+    /// in this artifact without bumping `const_gen`.
+    spec_written_global_slots: Vec<(usize, u32)>,
+    /// True while emitting blocks inside a cold path so helper-created blocks stay cold.
+    cold: bool,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
@@ -1360,6 +1526,17 @@ struct Emitter<'a, 'b> {
     holders: FxHashMap<HolderKey, Variable>,
     /// Cached values loaded from fixed global slots, invalidated on clobber/writes/compaction.
     global_values: FxHashMap<GlobalValueKey, GlobalValueCache>,
+    /// Single 64-bit SSA bitmask tracking verified constant global and constant-object
+    /// slots, replacing 3 per-global SSA variables (`valid`, `bits`, `owner`) with 1 bit.
+    const_global_valid_mask: Option<Variable>,
+    /// Maps `(holder_key, slot_index)` to its single-bit mask in `const_global_valid_mask`.
+    const_global_bits: FxHashMap<GlobalValueKey, u64>,
+    /// Bitmask of all `const_global_bits` entries whose holder uses `Shape::JIT_SHARED_TAG`.
+    const_global_shared_mask: u64,
+    /// Bitmask of shared-shape `const_global_bits` entries keyed by `(shape_identity, slot_index)`.
+    const_global_shared_by_slot: FxHashMap<(usize, u32), u64>,
+    /// Bitmask of `const_global_bits` entries keyed by `(holder_object_addr, slot_index)`.
+    const_global_by_object_slot: FxHashMap<(usize, u32), u64>,
     /// Single 64-bit SSA bitmask tracking verified inherited prototype slots
     /// (chain + holder shape + slot value match), invalidated on clobber/writes.
     inherited_valid_mask: Option<Variable>,
@@ -1379,6 +1556,9 @@ struct Emitter<'a, 'b> {
     instanceof_valid_mask: Option<Variable>,
     /// Next bit index (0..64) in `instanceof_valid_mask`.
     next_instanceof_bit: u8,
+    /// Shared `InstanceOfCache` pointers and `instanceof_valid_mask` bits keyed by compile-time
+    /// constant RHS constructor `JsValue` bits.
+    const_instanceof_caches: FxHashMap<u64, ConstInstanceOfCacheEntry>,
     /// Global or constant-object `(object, slot_index)` pairs known to be mutated.
     skip_const_globals: FxHashSet<(usize, u32)>,
     /// Named properties directly written by `Step::Store` in this function or inlined callees.
@@ -1393,6 +1573,9 @@ struct Emitter<'a, 'b> {
     saved_frame_slot: Option<StackSlot>,
     /// Single reusable stack slot for spilling inlined frame inputs on exit.
     exit_inputs_slot: Option<StackSlot>,
+    /// Reusable scratch stack slots for materializing virtual objects on cold deopt exits,
+    /// keyed by field count.
+    exit_virtual_slots: FxHashMap<usize, StackSlot>,
     /// Straight-line / single-predecessor property value cache for the current
     /// frame, keyed by `(receiver_class, property_name)`.
     slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
@@ -1550,6 +1733,10 @@ struct CachedSlot {
     kind: SlotCacheKind,
     is_index_or_length: bool,
     source_facts: Option<ReceiverFacts>,
+    /// True if the slot currently holds a non-owning primitive (int32/f64/bool/null/undefined).
+    non_owning: bool,
+    /// Value class of the register holding this cached slot's value (or 0).
+    dst_class: u32,
 }
 
 fn transient_check_name<'a>(name: &'a JsString, length_name: &'a JsString) -> &'a JsString {
@@ -2340,10 +2527,12 @@ fn compute_frame_transient_shared_loads(
             transient_check_name(name, &length_name)
         });
         let can_cross_gc = (unrooted_mutable[start_idx].0 & src_m) == 0;
-        let can_cross_backedge = frame_preserves_shapes
-            && can_cross_gc
-            && !selected.written_properties.contains(check_name)
-            && (loop_local[start_idx].0 & src_m) == 0;
+        let rooted_across_backedge = can_cross_gc && (loop_local[start_idx].0 & src_m) == 0;
+        let stable_across_frame = frame_preserves_shapes
+            && rooted_across_backedge
+            && !selected.written_properties.contains(check_name);
+        let can_cross_backedge =
+            frame_preserves_shapes && (rooted_across_backedge || !selected.may_allocate_gc);
         let Ok(next_idx) = ops.binary_search_by_key(&ops[start_idx].next, |o| o.pc) else {
             continue;
         };
@@ -2504,7 +2693,7 @@ fn compute_frame_transient_shared_loads(
                     let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
                     if virtual_constructs.contains_key(&op.pc) && (stack_mask & pop_mask) != 0 {
                         let vclass = classes.result(idx, 0);
-                        if !can_cross_backedge
+                        if !stable_across_frame
                             || virtuals
                                 .get(&vclass)
                                 .is_none_or(|vobj| virtual_read_ids.contains(&vobj.id))
@@ -2519,7 +2708,7 @@ fn compute_frame_transient_shared_loads(
                 Step::Store(obj, val, store_index) => {
                     if let Some(vobj) = virtuals.get(&classes.register(idx, obj)) {
                         if (reg_mask & (1_u64 << u32::from(val))) != 0
-                            && (!can_cross_backedge || virtual_read_ids.contains(&vobj.id))
+                            && (!stable_across_frame || virtual_read_ids.contains(&vobj.id))
                         {
                             transient = false;
                             break;
@@ -2583,7 +2772,9 @@ fn compute_frame_transient_shared_loads(
                 }
                 Step::Return => {
                     if acc {
-                        if return_transient.is_some_and(|mutated| !mutated.contains(check_name)) {
+                        if rooted_across_backedge
+                            && return_transient.is_some_and(|mutated| !mutated.contains(check_name))
+                        {
                             continue;
                         }
                         transient = false;
@@ -2779,14 +2970,20 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
         return;
     };
 
-    let roots = nonzero
-        .iter()
-        .map(|&value| func.dfg.resolve_aliases(value))
-        .collect::<FxHashSet<_>>();
+    let num_values = func.dfg.num_values();
+    let num_blocks = func.dfg.num_blocks();
 
-    // Build use lists for instructions we can evaluate and all terminators.
-    let mut uses: FxHashMap<Value, Vec<(Block, cranelift_codegen::ir::Inst)>> =
-        FxHashMap::default();
+    let mut roots = vec![false; num_values];
+    for &value in nonzero {
+        let idx = func.dfg.resolve_aliases(value).as_u32() as usize;
+        if idx < num_values {
+            roots[idx] = true;
+        }
+    }
+
+    // Build flat CSR use lists for instructions we can evaluate and all terminators.
+    let mut raw_uses: Vec<(u32, Block, cranelift_codegen::ir::Inst)> = Vec::new();
+    let mut use_counts = vec![0u32; num_values];
     for block in func.layout.blocks() {
         let last = func.layout.last_inst(block);
         for inst in func.layout.block_insts(block) {
@@ -2812,8 +3009,9 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
                 continue;
             }
             for &arg in func.dfg.inst_args(inst) {
-                let resolved = func.dfg.resolve_aliases(arg);
-                uses.entry(resolved).or_default().push((block, inst));
+                let idx = func.dfg.resolve_aliases(arg).as_u32();
+                use_counts[idx as usize] += 1;
+                raw_uses.push((idx, block, inst));
             }
             if is_term {
                 for call in func.dfg.insts[inst]
@@ -2821,38 +3019,49 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
                 {
                     for arg in call.args(&func.dfg.value_lists) {
                         if let BlockArg::Value(v) = arg {
-                            let resolved = func.dfg.resolve_aliases(v);
-                            uses.entry(resolved).or_default().push((block, inst));
+                            let idx = func.dfg.resolve_aliases(v).as_u32();
+                            use_counts[idx as usize] += 1;
+                            raw_uses.push((idx, block, inst));
                         }
                     }
                 }
             }
         }
     }
+    let mut use_offsets = vec![0u32; num_values + 1];
+    let mut total_uses = 0u32;
+    for i in 0..num_values {
+        use_offsets[i] = total_uses;
+        total_uses += use_counts[i];
+    }
+    use_offsets[num_values] = total_uses;
+    let mut use_cursor = use_offsets[..num_values].to_vec();
+    let mut use_entries =
+        vec![(entry, cranelift_codegen::ir::Inst::from_u32(0)); total_uses as usize];
+    for (v_idx, block, inst) in raw_uses {
+        let pos = use_cursor[v_idx as usize] as usize;
+        use_cursor[v_idx as usize] += 1;
+        use_entries[pos] = (block, inst);
+    }
 
-    let mut vals: FxHashMap<Value, Lattice> = FxHashMap::default();
-    let mut reachable_blocks: FxHashSet<Block> = FxHashSet::default();
+    let mut vals = vec![Lattice::Top; num_values];
+    let mut reachable_blocks = vec![false; num_blocks];
     let mut block_worklist: Vec<Block> = Vec::new();
     let mut ssa_worklist: Vec<Value> = Vec::new();
 
-    let get_val = |vals: &FxHashMap<Value, Lattice>, v: Value| -> Lattice {
-        vals.get(&v).copied().unwrap_or(Lattice::Top)
-    };
+    let get_val = |vals: &[Lattice], v: Value| -> Lattice { vals[v.as_u32() as usize] };
 
-    let set_val = |vals: &mut FxHashMap<Value, Lattice>,
-                   ssa_worklist: &mut Vec<Value>,
-                   v: Value,
-                   lat: Lattice| {
-        let prev = vals.get(&v).copied().unwrap_or(Lattice::Top);
-        if prev != lat {
-            vals.insert(v, lat);
+    let set_val = |vals: &mut [Lattice], ssa_worklist: &mut Vec<Value>, v: Value, lat: Lattice| {
+        let slot = &mut vals[v.as_u32() as usize];
+        if *slot != lat {
+            *slot = lat;
             ssa_worklist.push(v);
         }
     };
 
     let eval_inst = |func: &cranelift_codegen::ir::Function,
                      inst: cranelift_codegen::ir::Inst,
-                     vals: &mut FxHashMap<Value, Lattice>,
+                     vals: &mut [Lattice],
                      ssa_worklist: &mut Vec<Value>| {
         let results = func.dfg.inst_results(inst);
         if results.is_empty() {
@@ -2959,13 +3168,13 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
                 }
                 _ => Lattice::Bottom,
             };
-            if matches!(lat, Lattice::Bottom) && roots.contains(&res) {
+            if matches!(lat, Lattice::Bottom) && roots[res.as_u32() as usize] {
                 lat = Lattice::NonZero;
             }
             set_val(vals, ssa_worklist, res, lat);
         } else {
             for &res in results {
-                let lat = if roots.contains(&res) {
+                let lat = if roots[res.as_u32() as usize] {
                     Lattice::NonZero
                 } else {
                     Lattice::Bottom
@@ -2977,12 +3186,14 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
 
     let visit_edge = |func: &cranelift_codegen::ir::Function,
                       call: cranelift_codegen::ir::BlockCall,
-                      reachable_blocks: &mut FxHashSet<Block>,
+                      reachable_blocks: &mut [bool],
                       block_worklist: &mut Vec<Block>,
-                      vals: &mut FxHashMap<Value, Lattice>,
+                      vals: &mut [Lattice],
                       ssa_worklist: &mut Vec<Value>| {
         let target = call.block(&func.dfg.value_lists);
-        if reachable_blocks.insert(target) {
+        let t_idx = target.as_u32() as usize;
+        if !reachable_blocks[t_idx] {
+            reachable_blocks[t_idx] = true;
             block_worklist.push(target);
         }
         let params = func.dfg.block_params(target);
@@ -2998,7 +3209,7 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
                 64
             };
             let mut merged = join(get_val(vals, param), arg_lat, bits);
-            if matches!(merged, Lattice::Bottom) && roots.contains(&param) {
+            if matches!(merged, Lattice::Bottom) && roots[param.as_u32() as usize] {
                 merged = Lattice::NonZero;
             }
             set_val(vals, ssa_worklist, param, merged);
@@ -3007,9 +3218,9 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
 
     let visit_term = |func: &cranelift_codegen::ir::Function,
                       block: Block,
-                      reachable_blocks: &mut FxHashSet<Block>,
+                      reachable_blocks: &mut [bool],
                       block_worklist: &mut Vec<Block>,
-                      vals: &mut FxHashMap<Value, Lattice>,
+                      vals: &mut [Lattice],
                       ssa_worklist: &mut Vec<Value>| {
         let Some(inst) = func.layout.last_inst(block) else {
             return;
@@ -3059,9 +3270,9 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
         }
     };
 
-    reachable_blocks.insert(entry);
+    reachable_blocks[entry.as_u32() as usize] = true;
     for &param in func.dfg.block_params(entry) {
-        let lat = if roots.contains(&param) {
+        let lat = if roots[param.as_u32() as usize] {
             Lattice::NonZero
         } else {
             Lattice::Bottom
@@ -3085,23 +3296,24 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
             );
         }
         while let Some(value) = ssa_worklist.pop() {
-            if let Some(use_list) = uses.get(&value) {
-                for &(use_block, use_inst) in use_list {
-                    if !reachable_blocks.contains(&use_block) {
-                        continue;
-                    }
-                    if func.layout.last_inst(use_block) == Some(use_inst) {
-                        visit_term(
-                            func,
-                            use_block,
-                            &mut reachable_blocks,
-                            &mut block_worklist,
-                            &mut vals,
-                            &mut ssa_worklist,
-                        );
-                    } else {
-                        eval_inst(func, use_inst, &mut vals, &mut ssa_worklist);
-                    }
+            let v_idx = value.as_u32() as usize;
+            let start = use_offsets[v_idx] as usize;
+            let end = use_offsets[v_idx + 1] as usize;
+            for &(use_block, use_inst) in &use_entries[start..end] {
+                if !reachable_blocks[use_block.as_u32() as usize] {
+                    continue;
+                }
+                if func.layout.last_inst(use_block) == Some(use_inst) {
+                    visit_term(
+                        func,
+                        use_block,
+                        &mut reachable_blocks,
+                        &mut block_worklist,
+                        &mut vals,
+                        &mut ssa_worklist,
+                    );
+                } else {
+                    eval_inst(func, use_inst, &mut vals, &mut ssa_worklist);
                 }
             }
         }
@@ -3109,7 +3321,7 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
 
     let blocks = func.layout.blocks().collect::<Vec<_>>();
     for &block in &blocks {
-        if !reachable_blocks.contains(&block) {
+        if !reachable_blocks[block.as_u32() as usize] {
             continue;
         }
         let Some(inst) = func.layout.last_inst(block) else {
@@ -3138,9 +3350,9 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
 
     // Prune blocks unreachable after folding so dead guards do not inflate
     // IR work budgets or compiled machine code size.
-    let mut live_blocks: FxHashSet<Block> = FxHashSet::default();
+    let mut live_blocks = vec![false; num_blocks];
     let mut dfs = vec![entry];
-    live_blocks.insert(entry);
+    live_blocks[entry.as_u32() as usize] = true;
     while let Some(block) = dfs.pop() {
         let Some(inst) = func.layout.last_inst(block) else {
             continue;
@@ -3149,13 +3361,15 @@ fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Va
             .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
         {
             let target = call.block(&func.dfg.value_lists);
-            if live_blocks.insert(target) {
+            let t_idx = target.as_u32() as usize;
+            if !live_blocks[t_idx] {
+                live_blocks[t_idx] = true;
                 dfs.push(target);
             }
         }
     }
     for block in blocks {
-        if !live_blocks.contains(&block) {
+        if !live_blocks[block.as_u32() as usize] {
             while let Some(inst) = func.layout.first_inst(block) {
                 func.layout.remove_inst(inst);
             }
@@ -3192,6 +3406,7 @@ fn forgets_facts(helper: usize) -> bool {
         captured_slot as *const () as usize,
         frame_captured_slot as *const () as usize,
         fetch_captured_slots_batch as *const () as usize,
+        fetch_captured_slots_batch_cached as *const () as usize,
         binding_env_poison_flag as *const () as usize,
         frame_binding_env_poison_flag as *const () as usize,
         def_var_binding as *const () as usize,
@@ -4701,6 +4916,7 @@ impl Emitter<'_, '_> {
     /// store / loop backedge sees and invalidates them uniformly.
     fn predeclare_global_values(&mut self, function: &Function, selected: &Selected) {
         const MAX_CACHED_GLOBALS: usize = 48;
+        const MAX_CACHED_CONST_GLOBALS: usize = 64;
         fn collect_writes(
             function: &Function,
             selected: &Selected,
@@ -4753,13 +4969,11 @@ impl Emitter<'_, '_> {
             function: &Function,
             selected: &Selected,
             in_loop: bool,
-            allow_speculate: bool,
-            ic_fallback_sites: &FxHashSet<(u64, u32)>,
             skip_const_globals: &FxHashSet<(usize, u32)>,
             self_written_globals: &WrittenGlobals,
             stored_names: &FxHashSet<JsString>,
             input_const_objects: &[Option<JsObject>],
-            counts: &mut FxHashMap<GlobalValueKey, (u32, bool)>,
+            counts: &mut FxHashMap<GlobalValueKey, (u32, bool, bool)>,
         ) {
             let loops: Vec<_> = function
                 .plan
@@ -4781,7 +4995,6 @@ impl Emitter<'_, '_> {
                     const_objs.insert(ValueClasses::input(idx), obj.clone());
                 }
             }
-            let code_id = function.code().debug_id;
             let is_self_written = |obj: usize, idx: u32| {
                 matches!(
                     self_written_globals,
@@ -4798,14 +5011,17 @@ impl Emitter<'_, '_> {
                                 holder_key(access.object, &access.field, 0),
                                 access.field.index,
                             );
-                            let entry = counts.entry(key).or_insert((0, false));
+                            let not_written = !skip_const_globals
+                                .contains(&(access.object, access.field.index))
+                                && !is_self_written(access.object, access.field.index);
+                            let is_const = not_written
+                                && (function.global_primitive_const(cache).is_some()
+                                    || snapshot.is_some());
+                            let entry = counts.entry(key).or_insert((0, false, true));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 |= op_in_loop;
-                            if allow_speculate
-                                && !ic_fallback_sites.contains(&(code_id, op.pc))
-                                && !skip_const_globals
-                                    .contains(&(access.object, access.field.index))
-                                && !is_self_written(access.object, access.field.index)
+                            entry.2 &= is_const;
+                            if not_written
                                 && let Some(val) = snapshot
                                 && let Some(obj) = val.as_object()
                             {
@@ -4822,38 +5038,37 @@ impl Emitter<'_, '_> {
                                 holder_key(access.object, &access.field, 0),
                                 access.field.index,
                             );
-                            let entry = counts.entry(key).or_insert((0, false));
+                            let entry = counts.entry(key).or_insert((0, false, true));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 |= op_in_loop;
+                            entry.2 = false;
                         }
                     }
                     Step::Load(_, src, index) => {
-                        if allow_speculate && !ic_fallback_sites.contains(&(code_id, op.pc)) {
-                            let src_class = classes.register(op_index, src);
-                            if let Some(recv_obj) = const_objs.get(&src_class).cloned() {
-                                let name = &function.code().ic[index].name;
-                                let prop_key: PropertyKey = name.clone().into();
-                                if !stored_names.contains(name)
-                                    && let Some((access, const_val)) =
-                                        function.const_object_slot(&recv_obj, &prop_key)
-                                    && !skip_const_globals
-                                        .contains(&(access.object, access.field.index))
-                                    && !is_self_written(access.object, access.field.index)
+                        let src_class = classes.register(op_index, src);
+                        if let Some(recv_obj) = const_objs.get(&src_class).cloned() {
+                            let name = &function.code().ic[index].name;
+                            let prop_key: PropertyKey = name.clone().into();
+                            if !stored_names.contains(name)
+                                && let Some((access, const_val)) =
+                                    function.const_object_slot(&recv_obj, &prop_key)
+                                && !skip_const_globals
+                                    .contains(&(access.object, access.field.index))
+                                && !is_self_written(access.object, access.field.index)
+                            {
+                                let key = (
+                                    holder_key(access.object, &access.field, 0),
+                                    access.field.index,
+                                );
+                                let entry = counts.entry(key).or_insert((0, false, true));
+                                entry.0 = entry.0.saturating_add(1);
+                                entry.1 |= op_in_loop;
+                                if let ConstSlotValue::Snapshot(val) = const_val
+                                    && let Some(val_obj) = val.as_object()
                                 {
-                                    let key = (
-                                        holder_key(access.object, &access.field, 0),
-                                        access.field.index,
-                                    );
-                                    let entry = counts.entry(key).or_insert((0, false));
-                                    entry.0 = entry.0.saturating_add(1);
-                                    entry.1 |= op_in_loop;
-                                    if let ConstSlotValue::Snapshot(val) = const_val
-                                        && let Some(val_obj) = val.as_object()
-                                    {
-                                        let dst_class = classes.result(op_index, 0);
-                                        if dst_class != 0 {
-                                            const_objs.insert(dst_class, val_obj);
-                                        }
+                                    let dst_class = classes.result(op_index, 0);
+                                    if dst_class != 0 {
+                                        const_objs.insert(dst_class, val_obj);
                                     }
                                 }
                             }
@@ -4892,8 +5107,6 @@ impl Emitter<'_, '_> {
                                         callee,
                                         callee_selected,
                                         op_in_loop,
-                                        allow_speculate,
-                                        ic_fallback_sites,
                                         skip_const_globals,
                                         self_written_globals,
                                         stored_names,
@@ -4912,8 +5125,6 @@ impl Emitter<'_, '_> {
                                 callee,
                                 callee_selected,
                                 op_in_loop,
-                                allow_speculate,
-                                ic_fallback_sites,
                                 skip_const_globals,
                                 self_written_globals,
                                 stored_names,
@@ -4938,27 +5149,58 @@ impl Emitter<'_, '_> {
             function,
             selected,
             false,
-            self.allow_speculate_ic,
-            &self.ic_fallback_sites,
             &self.skip_const_globals,
             &self.self_written_globals,
             &self.self_stored_names,
             &[],
             &mut counts,
         );
-        let mut chosen: Vec<_> = counts
-            .into_iter()
-            .filter(|&(_, (count, in_loop))| in_loop || count >= 2)
-            .collect();
-        chosen.sort_unstable_by_key(|&(key, (count, in_loop))| {
+        let mut const_chosen: Vec<_> = Vec::new();
+        let mut mut_chosen: Vec<_> = Vec::new();
+        for (key, (count, in_loop, always_const)) in counts {
+            if !(in_loop || count >= 2 || always_const) {
+                continue;
+            }
+            if always_const {
+                const_chosen.push((key, count, in_loop));
+            } else {
+                mut_chosen.push((key, count, in_loop));
+            }
+        }
+        const_chosen.sort_unstable_by_key(|&(key, count, in_loop)| {
             (std::cmp::Reverse(in_loop), std::cmp::Reverse(count), key)
         });
-        chosen.truncate(MAX_CACHED_GLOBALS);
-        if chosen.is_empty() {
+        const_chosen.truncate(MAX_CACHED_CONST_GLOBALS);
+        mut_chosen.sort_unstable_by_key(|&(key, count, in_loop)| {
+            (std::cmp::Reverse(in_loop), std::cmp::Reverse(count), key)
+        });
+        mut_chosen.truncate(MAX_CACHED_GLOBALS);
+        if const_chosen.is_empty() && mut_chosen.is_empty() {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
-        for (key, _) in chosen {
+        if !const_chosen.is_empty() {
+            let mask_var = self.builder.declare_var(WORD);
+            self.builder.def_var(mask_var, zero);
+            self.const_global_valid_mask = Some(mask_var);
+            for (bit_idx, (key, _, _)) in const_chosen.into_iter().enumerate() {
+                let (hkey, slot_index) = key;
+                let bit_mask = 1u64 << bit_idx;
+                self.const_global_bits.insert(key, bit_mask);
+                if hkey.1 == Shape::JIT_SHARED_TAG {
+                    self.const_global_shared_mask |= bit_mask;
+                    *self
+                        .const_global_shared_by_slot
+                        .entry((hkey.2, slot_index))
+                        .or_default() |= bit_mask;
+                }
+                *self
+                    .const_global_by_object_slot
+                    .entry((hkey.0, slot_index))
+                    .or_default() |= bit_mask;
+            }
+        }
+        for (key, _, _) in mut_chosen {
             let (hkey, _) = key;
             let holder = *self.holders.entry(hkey).or_insert_with(|| {
                 let var = self.builder.declare_var(WORD);
@@ -5051,10 +5293,7 @@ impl Emitter<'_, '_> {
 
         let mut counts = FxHashMap::default();
         collect(function, selected, false, &mut counts);
-        let mut chosen: Vec<_> = counts
-            .into_iter()
-            .filter(|&(_, (count, in_loop))| in_loop || count >= 2)
-            .collect();
+        let mut chosen: Vec<_> = counts.into_iter().collect();
         chosen.sort_unstable_by_key(|&(key, (count, in_loop))| {
             (std::cmp::Reverse(in_loop), std::cmp::Reverse(count), key)
         });
@@ -5082,6 +5321,272 @@ impl Emitter<'_, '_> {
                 .entry((hkey.0, slot_index))
                 .or_default() |= bit_mask;
         }
+    }
+
+    fn create_block(&mut self) -> Block {
+        let block = self.builder.create_block();
+        if self.cold {
+            self.builder.set_cold_block(block);
+        }
+        block
+    }
+
+    fn bump_const_gen(&mut self) {
+        let gen_ptr = self.word(self.const_gen_addr);
+        let cur_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let next_gen = self.builder.ins().iadd_imm(cur_gen, 1);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), next_gen, gen_ptr, 0);
+    }
+
+    /// Loads cached validity bitmasks from `ConstMaskCache` if `Tier::const_gen`
+    /// matches `cache.generation`, otherwise zeroes them branchlessly.
+    /// Returns the loaded `Tier::const_gen` value when `const_mask_cache_addr != 0`.
+    fn load_const_masks_from_cache(&mut self) -> Option<Value> {
+        let zero = self.word(0);
+        if let Some(dirty) = self.const_mask_dirty {
+            self.builder.def_var(dirty, zero);
+        }
+        if self.const_mask_cache_addr == 0 {
+            for mask_var in [
+                self.const_global_valid_mask,
+                self.inherited_valid_mask,
+                self.instanceof_valid_mask,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.builder.def_var(mask_var, zero);
+            }
+            return None;
+        }
+        let gen_ptr = self.word(self.const_gen_addr);
+        let act_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        if let Some(entry_gen) = self.const_mask_entry_gen {
+            self.builder.def_var(entry_gen, act_gen);
+        }
+        let cache_ptr = self.word(self.const_mask_cache_addr);
+        let cache_gen = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cache_ptr,
+            offset_of!(ConstMaskCache, generation) as i32,
+        );
+        let same = self.builder.ins().icmp(IntCC::Equal, act_gen, cache_gen);
+        if let Some(mask_var) = self.const_global_valid_mask {
+            if self.const_global_cacheable_mask != 0 {
+                let cached = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(ConstMaskCache, const_global_mask) as i32,
+                );
+                let mask = self.builder.ins().select(same, cached, zero);
+                self.builder.def_var(mask_var, mask);
+            } else {
+                self.builder.def_var(mask_var, zero);
+            }
+        }
+        if let Some(mask_var) = self.inherited_valid_mask {
+            if self.inherited_cacheable_mask != 0 {
+                let cached = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(ConstMaskCache, inherited_mask) as i32,
+                );
+                let mask = self.builder.ins().select(same, cached, zero);
+                self.builder.def_var(mask_var, mask);
+            } else {
+                self.builder.def_var(mask_var, zero);
+            }
+        }
+        if let Some(mask_var) = self.instanceof_valid_mask {
+            let cached = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache_ptr,
+                offset_of!(ConstMaskCache, instanceof_mask) as i32,
+            );
+            let mask = self.builder.ins().select(same, cached, zero);
+            self.builder.def_var(mask_var, mask);
+        }
+        Some(act_gen)
+    }
+
+    fn mark_const_mask_dirty(&mut self) {
+        if let Some(dirty) = self.const_mask_dirty {
+            let one = self.word(1);
+            self.builder.def_var(dirty, one);
+        }
+    }
+
+    fn masked_const_var(
+        &mut self,
+        mask_var: Option<Variable>,
+        cacheable_mask: u64,
+        zero: Value,
+    ) -> Value {
+        let Some(var) = mask_var else {
+            return zero;
+        };
+        if cacheable_mask == 0 {
+            return zero;
+        }
+        let val = self.builder.use_var(var);
+        if cacheable_mask == u64::MAX {
+            val
+        } else {
+            self.builder.ins().band_imm(val, cacheable_mask as i64)
+        }
+    }
+
+    /// Flushes newly verified local mask bits into `ConstMaskCache` once (at
+    /// return or before self-recursion) if `dirty != 0` and `Tier::const_gen`
+    /// has not changed since `const_mask_entry_gen`.
+    fn flush_const_mask_cache(&mut self) {
+        let (Some(dirty_var), Some(entry_gen_var)) =
+            (self.const_mask_dirty, self.const_mask_entry_gen)
+        else {
+            return;
+        };
+        let dirty = self.builder.use_var(dirty_var);
+        let flush = self.builder.create_block();
+        self.builder.set_cold_block(flush);
+        let done = self.create_block();
+        self.builder.ins().brif(dirty, flush, &[], done, &[]);
+
+        self.builder.switch_to_block(flush);
+        let gen_ptr = self.word(self.const_gen_addr);
+        let act_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let entry_gen = self.builder.use_var(entry_gen_var);
+        let unchanged = self.builder.ins().icmp(IntCC::Equal, act_gen, entry_gen);
+        let do_flush = self.builder.create_block();
+        self.builder.set_cold_block(do_flush);
+        self.builder.ins().brif(unchanged, do_flush, &[], done, &[]);
+
+        self.builder.switch_to_block(do_flush);
+        let zero = self.word(0);
+        let cache_ptr = self.word(self.const_mask_cache_addr);
+        let cache_gen = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cache_ptr,
+            offset_of!(ConstMaskCache, generation) as i32,
+        );
+        let same = self.builder.ins().icmp(IntCC::Equal, act_gen, cache_gen);
+        let merge = self.builder.create_block();
+        self.builder.set_cold_block(merge);
+        let reset = self.builder.create_block();
+        self.builder.set_cold_block(reset);
+        self.builder.ins().brif(same, merge, &[], reset, &[]);
+
+        self.builder.switch_to_block(reset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            act_gen,
+            cache_ptr,
+            offset_of!(ConstMaskCache, generation) as i32,
+        );
+        let cg = self.masked_const_var(
+            self.const_global_valid_mask,
+            self.const_global_cacheable_mask,
+            zero,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            cg,
+            cache_ptr,
+            offset_of!(ConstMaskCache, const_global_mask) as i32,
+        );
+        let inh = self.masked_const_var(
+            self.inherited_valid_mask,
+            self.inherited_cacheable_mask,
+            zero,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            inh,
+            cache_ptr,
+            offset_of!(ConstMaskCache, inherited_mask) as i32,
+        );
+        let io = self.masked_const_var(self.instanceof_valid_mask, u64::MAX, zero);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            io,
+            cache_ptr,
+            offset_of!(ConstMaskCache, instanceof_mask) as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(merge);
+        if let Some(mask_var) = self.const_global_valid_mask
+            && self.const_global_cacheable_mask != 0
+        {
+            let prev = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache_ptr,
+                offset_of!(ConstMaskCache, const_global_mask) as i32,
+            );
+            let cur = self.masked_const_var(Some(mask_var), self.const_global_cacheable_mask, zero);
+            let merged = self.builder.ins().bor(prev, cur);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                merged,
+                cache_ptr,
+                offset_of!(ConstMaskCache, const_global_mask) as i32,
+            );
+        }
+        if let Some(mask_var) = self.inherited_valid_mask
+            && self.inherited_cacheable_mask != 0
+        {
+            let prev = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache_ptr,
+                offset_of!(ConstMaskCache, inherited_mask) as i32,
+            );
+            let cur = self.masked_const_var(Some(mask_var), self.inherited_cacheable_mask, zero);
+            let merged = self.builder.ins().bor(prev, cur);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                merged,
+                cache_ptr,
+                offset_of!(ConstMaskCache, inherited_mask) as i32,
+            );
+        }
+        if let Some(mask_var) = self.instanceof_valid_mask {
+            let prev = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache_ptr,
+                offset_of!(ConstMaskCache, instanceof_mask) as i32,
+            );
+            let cur = self.builder.use_var(mask_var);
+            let merged = self.builder.ins().bor(prev, cur);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                merged,
+                cache_ptr,
+                offset_of!(ConstMaskCache, instanceof_mask) as i32,
+            );
+        }
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(done);
+        let zero_dirty = self.word(0);
+        self.builder.def_var(dirty_var, zero_dirty);
     }
 
     fn predeclare_array_proto_clean(&mut self, function: &Function, selected: &Selected) {
@@ -5164,11 +5669,16 @@ impl Emitter<'_, '_> {
         self.instanceof_valid_mask = Some(mask_var);
     }
 
-    fn clobber_instanceof_valid(&mut self) {
+    fn clobber_local_instanceof_valid(&mut self) {
         if let Some(mask_var) = self.instanceof_valid_mask {
             let zero = self.builder.ins().iconst(WORD, 0);
             self.builder.def_var(mask_var, zero);
         }
+    }
+
+    fn clobber_instanceof_valid(&mut self) {
+        self.bump_const_gen();
+        self.clobber_local_instanceof_valid();
     }
 
     fn copy_receiver_facts(&mut self, src: ReceiverFacts, dst: ReceiverFacts) {
@@ -5189,11 +5699,16 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn clobber_inherited_values(&mut self) {
+    fn clobber_local_inherited_values(&mut self) {
         if let Some(mask_var) = self.inherited_valid_mask {
             let zero = self.builder.ins().iconst(WORD, 0);
             self.builder.def_var(mask_var, zero);
         }
+    }
+
+    fn clobber_inherited_values(&mut self) {
+        self.bump_const_gen();
+        self.clobber_local_inherited_values();
     }
 
     fn clear_inherited_bits(&mut self, clear_mask: u64) {
@@ -5204,6 +5719,34 @@ impl Emitter<'_, '_> {
             let cur = self.builder.use_var(mask_var);
             let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
             self.builder.def_var(mask_var, cleared);
+        }
+    }
+
+    fn const_global_bit(&self, hkey: HolderKey, slot_index: u32) -> Option<(Variable, u64)> {
+        let mask_var = self.const_global_valid_mask?;
+        let &bit_mask = self.const_global_bits.get(&(hkey, slot_index))?;
+        Some((mask_var, bit_mask))
+    }
+
+    fn clear_const_global_bits(&mut self, clear_mask: u64) {
+        if clear_mask == 0 {
+            return;
+        }
+        if let Some(mask_var) = self.const_global_valid_mask {
+            let cur = self.builder.use_var(mask_var);
+            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
+            self.builder.def_var(mask_var, cleared);
+        }
+    }
+
+    fn mark_slot_cache_non_owning(&mut self, class: u32) {
+        if class == 0 || self.slot_cache.is_empty() {
+            return;
+        }
+        for entry in self.slot_cache.values_mut() {
+            if entry.dst_class == class {
+                entry.non_owning = true;
+            }
         }
     }
 
@@ -5271,12 +5814,14 @@ impl Emitter<'_, '_> {
     /// Forgets every fact about objects. Called after any code that can run
     /// JavaScript or change an object's layout.
     fn clobber(&mut self) {
+        self.bump_const_gen();
         self.clobber_epoch = self.clobber_epoch.wrapping_add(1);
         self.invalidate_slot_cache_all();
         if self.facts.is_empty()
             && self.captured_slots.is_empty()
             && self.holders.is_empty()
             && self.global_values.is_empty()
+            && self.const_global_valid_mask.is_none()
             && self.inherited_valid_mask.is_none()
             && self.array_proto_clean.is_none()
             && self.instanceof_valid_mask.is_none()
@@ -5295,6 +5840,91 @@ impl Emitter<'_, '_> {
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
         }
+        if let Some(mask_var) = self.const_global_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
+        if let Some(mask_var) = self.inherited_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
+        if let Some((_, flag)) = self.array_proto_clean {
+            self.builder.def_var(flag, zero);
+        }
+        if let Some(mask_var) = self.instanceof_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
+        if let Some(dirty) = self.const_mask_dirty {
+            self.builder.def_var(dirty, zero);
+        }
+    }
+
+    /// Clobbers local object facts after a `Call::Native` / `Call::SelfRecursive`
+    /// with `CallClobber::Full`, preserving `const_global_valid_mask`,
+    /// `inherited_valid_mask`, `instanceof_valid_mask`, and cached captured
+    /// slot addresses (`self.captured_slots`) if the callee did not bump
+    /// `Tier::const_gen`.
+    fn clobber_after_native_call_full(&mut self, pre_call_gen: Option<Value>) {
+        self.clobber_epoch = self.clobber_epoch.wrapping_add(1);
+        self.invalidate_slot_cache_all();
+        let zero = if !self.facts.is_empty()
+            || !self.captured_slots.is_empty()
+            || !self.holders.is_empty()
+            || !self.global_values.is_empty()
+            || self.array_proto_clean.is_some()
+        {
+            let zero = self.builder.ins().iconst(WORD, 0);
+            for &variable in self.facts.iter().chain(self.holders.values()) {
+                self.builder.def_var(variable, zero);
+            }
+            for cache in self.global_values.values() {
+                self.builder.def_var(cache.valid, zero);
+            }
+            if let Some((_, flag)) = self.array_proto_clean {
+                self.builder.def_var(flag, zero);
+            }
+            Some(zero)
+        } else {
+            None
+        };
+        let post_gen = self.load_const_masks_from_cache();
+        if !self.captured_slots.is_empty() {
+            let zero = zero.unwrap_or_else(|| self.builder.ins().iconst(WORD, 0));
+            if let Some(pre_gen) = pre_call_gen {
+                let post_gen = post_gen.unwrap_or_else(|| {
+                    let gen_ptr = self.word(self.const_gen_addr);
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), gen_ptr, 0)
+                });
+                let same_gen = self.builder.ins().icmp(IntCC::Equal, post_gen, pre_gen);
+                for &variable in &self.captured_slots {
+                    let cur = self.builder.use_var(variable);
+                    let kept = self.builder.ins().select(same_gen, cur, zero);
+                    self.builder.def_var(variable, kept);
+                }
+            } else {
+                for &variable in &self.captured_slots {
+                    self.builder.def_var(variable, zero);
+                }
+            }
+        }
+    }
+
+    fn clobber_local_global_values(&mut self) {
+        if self.global_values.is_empty()
+            && self.const_global_valid_mask.is_none()
+            && self.inherited_valid_mask.is_none()
+            && self.array_proto_clean.is_none()
+            && self.instanceof_valid_mask.is_none()
+        {
+            return;
+        }
+        let zero = self.builder.ins().iconst(WORD, 0);
+        for cache in self.global_values.values() {
+            self.builder.def_var(cache.valid, zero);
+        }
+        if let Some(mask_var) = self.const_global_valid_mask {
+            self.builder.def_var(mask_var, zero);
+        }
         if let Some(mask_var) = self.inherited_valid_mask {
             self.builder.def_var(mask_var, zero);
         }
@@ -5307,45 +5937,33 @@ impl Emitter<'_, '_> {
     }
 
     fn clobber_global_values(&mut self) {
-        if self.global_values.is_empty()
-            && self.inherited_valid_mask.is_none()
-            && self.array_proto_clean.is_none()
-            && self.instanceof_valid_mask.is_none()
-        {
-            return;
-        }
-        let zero = self.builder.ins().iconst(WORD, 0);
-        for cache in self.global_values.values() {
-            self.builder.def_var(cache.valid, zero);
-        }
-        if let Some(mask_var) = self.inherited_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
-        if let Some((_, flag)) = self.array_proto_clean {
-            self.builder.def_var(flag, zero);
-        }
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
+        self.bump_const_gen();
+        self.clobber_local_global_values();
     }
 
     fn clobber_global_value_slots(&mut self) {
-        if self.global_values.is_empty() {
+        if self.global_values.is_empty() && self.const_global_valid_mask.is_none() {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
+        }
+        if let Some(mask_var) = self.const_global_valid_mask {
+            self.builder.def_var(mask_var, zero);
         }
     }
 
     fn clobber_written_globals(&mut self, written: &WrittenGlobals) {
         self.clobber_array_proto_clean();
-        if self.global_values.is_empty() && self.inherited_valid_mask.is_none() {
+        if self.global_values.is_empty()
+            && self.const_global_valid_mask.is_none()
+            && self.inherited_valid_mask.is_none()
+        {
             return;
         }
         match written {
-            WrittenGlobals::All => self.clobber_global_values(),
+            WrittenGlobals::All => self.clobber_local_global_values(),
             WrittenGlobals::Slots(slots) => {
                 if slots.is_empty() {
                     return;
@@ -5356,6 +5974,15 @@ impl Emitter<'_, '_> {
                         let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
                         self.builder.def_var(cache.valid, z);
                     }
+                }
+                if !self.const_global_by_object_slot.is_empty() {
+                    let mut clear_mask = 0u64;
+                    for slot in slots {
+                        if let Some(&bits) = self.const_global_by_object_slot.get(slot) {
+                            clear_mask |= bits;
+                        }
+                    }
+                    self.clear_const_global_bits(clear_mask);
                 }
                 if !self.inherited_by_object_slot.is_empty() {
                     let mut clear_mask = 0u64;
@@ -5378,6 +6005,7 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(cache.valid, z);
             }
         }
+        self.clear_const_global_bits(self.const_global_shared_mask);
         self.clear_inherited_bits(self.inherited_shared_mask);
     }
 
@@ -5388,6 +6016,9 @@ impl Emitter<'_, '_> {
                 let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
                 self.builder.def_var(cache.valid, z);
             }
+        }
+        if let Some(&clear_mask) = self.const_global_shared_by_slot.get(&(shape, index)) {
+            self.clear_const_global_bits(clear_mask);
         }
         if let Some(&clear_mask) = self.inherited_shared_by_slot.get(&(shape, index)) {
             self.clear_inherited_bits(clear_mask);
@@ -5792,6 +6423,17 @@ impl Emitter<'_, '_> {
         self.builder.ins().stack_addr(WORD, slot, 0)
     }
 
+    fn exit_virtual_values_ptr(&mut self, count: usize) -> Value {
+        let slot = if let Some(&slot) = self.exit_virtual_slots.get(&count) {
+            slot
+        } else {
+            let slot = self.stack(count * size_of::<NativeValue>());
+            self.exit_virtual_slots.insert(count, slot);
+            slot
+        };
+        self.builder.ins().stack_addr(WORD, slot, 0)
+    }
+
     fn spill_values(&mut self, values: &[Pair]) -> Value {
         let address = self.values(values.len());
         for (index, value) in values.iter().copied().enumerate() {
@@ -6163,7 +6805,9 @@ impl Emitter<'_, '_> {
             };
             (scope, binding)
         });
-        let batch_outer = outer_candidates.len() >= 2;
+        let batch_outer_cached =
+            !function.code().has_function_scope() && !outer_candidates.is_empty();
+        let batch_outer = batch_outer_cached || outer_candidates.len() >= 2;
         let mut captured_slots = FxHashMap::default();
         if !captured_counts.is_empty() {
             let has_loop = !backward_targets.is_empty() || function.plan.has_loop_count;
@@ -6297,27 +6941,80 @@ impl Emitter<'_, '_> {
             let count = binding_list.len();
             let list_ptr = self.word(binding_list.as_ptr() as usize);
             self.dependencies.captured_binding_lists.push(binding_list);
-            let out_slot = self.stack(count * size_of::<*const JsValue>());
-            let out_ptr = self.builder.ins().stack_addr(WORD, out_slot, 0);
             let function_word = self.word(std::ptr::from_ref(&**function) as usize);
-            let count_word = self.word(count);
-            self.invoke(
-                self.signatures.fetch_captured_batch,
-                fetch_captured_slots_batch as *const () as usize,
-                &[
-                    self.activation,
-                    function_word,
-                    frame.inputs[1].owner,
-                    list_ptr,
-                    out_ptr,
-                    count_word,
-                ],
-            );
+            let slots_base = if batch_outer_cached {
+                let cache = Box::new(CapturedSlotsCache::new(count));
+                let cache_addr = self.word(std::ptr::from_ref(&*cache) as usize);
+                let slots_addr = self.word(cache.slots_ptr() as usize);
+                self.dependencies.captured_slots_caches.push(cache);
+                let gen_ptr = self.word(self.const_gen_addr);
+                let act_gen = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+                let cached_callee = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_addr,
+                    offset_of!(CapturedSlotsCache, callee_bits) as i32,
+                );
+                let cached_gen = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_addr,
+                    offset_of!(CapturedSlotsCache, generation) as i32,
+                );
+                let same_callee =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::Equal, frame.inputs[1].bits, cached_callee);
+                let same_gen = self.builder.ins().icmp(IntCC::Equal, act_gen, cached_gen);
+                let cache_hit = self.builder.ins().band(same_callee, same_gen);
+                let fetch_miss = self.builder.create_block();
+                self.builder.set_cold_block(fetch_miss);
+                let fetch_done = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(cache_hit, fetch_done, &[], fetch_miss, &[]);
+                self.builder.switch_to_block(fetch_miss);
+                self.invoke(
+                    self.signatures.fetch_captured_batch,
+                    fetch_captured_slots_batch_cached as *const () as usize,
+                    &[
+                        self.activation,
+                        function_word,
+                        frame.inputs[1].bits,
+                        frame.inputs[1].owner,
+                        list_ptr,
+                        cache_addr,
+                    ],
+                );
+                self.builder.ins().jump(fetch_done, &[]);
+                self.builder.switch_to_block(fetch_done);
+                slots_addr
+            } else {
+                let out_slot = self.stack(count * size_of::<*const JsValue>());
+                let out_ptr = self.builder.ins().stack_addr(WORD, out_slot, 0);
+                let count_word = self.word(count);
+                self.invoke(
+                    self.signatures.fetch_captured_batch,
+                    fetch_captured_slots_batch as *const () as usize,
+                    &[
+                        self.activation,
+                        function_word,
+                        frame.inputs[1].owner,
+                        list_ptr,
+                        out_ptr,
+                        count_word,
+                    ],
+                );
+                out_ptr
+            };
             for (idx, &(binding, _)) in outer_candidates.iter().enumerate() {
                 let slot = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
-                    out_ptr,
+                    slots_base,
                     (idx * size_of::<*const JsValue>()) as i32,
                 );
                 if let Some(&var) = frame.captured_slots.get(&binding) {
@@ -7795,6 +8492,7 @@ impl Emitter<'_, '_> {
                         let checked = self.builder.use_var(checked_var);
                         let ok = self.builder.create_block();
                         let verify = self.builder.create_block();
+                        self.builder.set_cold_block(verify);
                         self.builder.ins().brif(checked, ok, &[], verify, &[]);
                         self.builder.switch_to_block(verify);
                         let kind = self.kind(this.bits);
@@ -7803,11 +8501,14 @@ impl Emitter<'_, '_> {
                             kind,
                             JsValue::JIT_FIRST_POINTER_TAG as i64,
                         );
-                        self.check(invalid, miss);
-                        self.builder.ins().jump(ok, &[]);
-                        self.builder.switch_to_block(ok);
+                        let pass = self.builder.create_block();
+                        self.builder.set_cold_block(pass);
+                        self.builder.ins().brif(invalid, miss, &[], pass, &[]);
+                        self.builder.switch_to_block(pass);
                         let one = self.word(1);
                         self.builder.def_var(checked_var, one);
+                        self.builder.ins().jump(ok, &[]);
+                        self.builder.switch_to_block(ok);
                     } else {
                         let kind = self.kind(this.bits);
                         let invalid = self.builder.ins().icmp_imm(
@@ -7886,12 +8587,7 @@ impl Emitter<'_, '_> {
                         .flatten();
                     const_obj.and_then(|obj| {
                         let name = &frame.function.code().ic[index].name;
-                        if !self.allow_speculate_ic
-                            || self
-                                .ic_fallback_sites
-                                .contains(&(frame.function.code().debug_id, op.pc))
-                            || self.self_stored_names.contains(name)
-                        {
+                        if self.self_stored_names.contains(name) {
                             return None;
                         }
                         let key: PropertyKey = name.clone().into();
@@ -7910,10 +8606,13 @@ impl Emitter<'_, '_> {
                         Some((obj, access, const_val))
                     })
                 } {
+                    let receiver = reg(src).get_pair(self.builder);
                     let method = frame.methods.get(&op.pc);
                     let (value, next_const_obj) = self.load_const_property(
                         frame.function,
                         op.pc,
+                        index,
+                        receiver,
                         &const_obj,
                         access,
                         const_val,
@@ -7974,6 +8673,7 @@ impl Emitter<'_, '_> {
                         } else {
                             let upgraded = self.retain_cached_pair(cached.value, miss);
                             reg(dst).set_pair(self.builder, upgraded);
+                            let dst_class = frame.classes.result(op_index, 0);
                             self.slot_cache.insert(
                                 (src_class, name.clone()),
                                 CachedSlot {
@@ -7981,6 +8681,8 @@ impl Emitter<'_, '_> {
                                     kind: SlotCacheKind::Rooted,
                                     is_index_or_length: cached.is_index_or_length,
                                     source_facts: next_source_facts,
+                                    non_owning: cached.non_owning || is_unboxed_primitive,
+                                    dst_class,
                                 },
                             );
                         }
@@ -8031,6 +8733,7 @@ impl Emitter<'_, '_> {
                             };
                             let is_index_or_length = *name == StaticJsStrings::LENGTH
                                 || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                            let dst_class = frame.classes.result(op_index, 0);
                             self.slot_cache.insert(
                                 (src_class, name.clone()),
                                 CachedSlot {
@@ -8038,6 +8741,8 @@ impl Emitter<'_, '_> {
                                     kind,
                                     is_index_or_length,
                                     source_facts: dst_facts,
+                                    non_owning: is_unboxed_primitive,
+                                    dst_class,
                                 },
                             );
                         }
@@ -8068,6 +8773,7 @@ impl Emitter<'_, '_> {
                     );
                     reg(dst).set_pair(self.builder, value);
                     if src_class != 0 {
+                        let dst_class = frame.classes.result(op_index, 0);
                         self.slot_cache.insert(
                             (src_class, StaticJsStrings::LENGTH),
                             CachedSlot {
@@ -8075,6 +8781,8 @@ impl Emitter<'_, '_> {
                                 kind: SlotCacheKind::Rooted,
                                 is_index_or_length: true,
                                 source_facts: None,
+                                non_owning: true,
+                                dst_class,
                             },
                         );
                     }
@@ -8180,6 +8888,12 @@ impl Emitter<'_, '_> {
                             op.pc,
                             index,
                         );
+                    let name = &frame.function.code().ic[index].name;
+                    let prev_non_owning = target_class != 0
+                        && self
+                            .slot_cache
+                            .get(&(target_class, name.clone()))
+                            .is_some_and(|entry| entry.non_owning);
                     self.store(
                         frame.function,
                         op.pc,
@@ -8188,10 +8902,10 @@ impl Emitter<'_, '_> {
                         target_known_object,
                         src_pair,
                         src_kind,
+                        prev_non_owning,
                         facts,
                         miss,
                     );
-                    let name = &frame.function.code().ic[index].name;
                     self.slot_cache_mutated.record_key(name);
                     if !speculate_ic {
                         self.slot_cache_allocated = true;
@@ -8217,10 +8931,8 @@ impl Emitter<'_, '_> {
                         };
                         let is_index_or_length = is_len
                             || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
-                        let source_facts = frame
-                            .class_facts
-                            .get(&frame.classes.register(op_index, src))
-                            .copied();
+                        let src_class = frame.classes.register(op_index, src);
+                        let source_facts = frame.class_facts.get(&src_class).copied();
                         self.slot_cache.insert(
                             (target_class, name.clone()),
                             CachedSlot {
@@ -8228,6 +8940,8 @@ impl Emitter<'_, '_> {
                                 kind: SlotCacheKind::Rooted,
                                 is_index_or_length,
                                 source_facts,
+                                non_owning: src_non_owning,
+                                dst_class: src_class,
                             },
                         );
                     }
@@ -8277,7 +8991,7 @@ impl Emitter<'_, '_> {
                             .store(MemFlags::trusted(), src.bits, slot, 0);
                     } else {
                         let done = self.builder.create_block();
-                        self.emit_write_slot(slot, src, src_kind, done);
+                        self.emit_write_slot(slot, src, src_kind, true, done);
                         self.builder.switch_to_block(done);
                     }
                 } else {
@@ -8678,10 +9392,26 @@ impl Emitter<'_, '_> {
             S::InstanceOf(dst, left, right) => {
                 let lhs_facts = frame.receivers.get(&op.pc).copied();
                 let lhs_known_object = reg_ty(left).is_object();
+                let rhs_class = frame.classes.register(op_index, right);
+                let rhs_const_bits = (rhs_class != 0)
+                    .then(|| {
+                        frame
+                            .const_objects
+                            .borrow()
+                            .get(&rhs_class)
+                            .map(|obj| JsValue::from(obj.clone()).jit_bits())
+                    })
+                    .flatten();
                 let left = reg(left).get_pair(self.builder);
                 let right = reg(right).get_pair(self.builder);
-                let result =
-                    self.emit_instance_of_bool(left, lhs_known_object, right, lhs_facts, miss);
+                let result = self.emit_instance_of_bool(
+                    left,
+                    lhs_known_object,
+                    right,
+                    rhs_const_bits,
+                    lhs_facts,
+                    miss,
+                );
                 reg(dst).set_bool(self.builder, result);
             }
             S::Remainder(dst, left, right) => {
@@ -9335,6 +10065,13 @@ impl Emitter<'_, '_> {
             0
         };
         let record = self.spill_frame(&snapshot, false, &mut materialized, fast_cache);
+        let next_pc = self.word(op.next as usize);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_pc,
+            record,
+            offset_of!(SavedFrame, next_pc) as i32,
+        );
         let first = op.depth - argc - 2;
         let callee = frame.operands[first + 1].get(self.builder);
         let argc = self.word(argc);
@@ -9526,8 +10263,11 @@ impl Emitter<'_, '_> {
                 let deferred_override = v.deferred.as_ref().map(|def| {
                     let is_active = self.builder.use_var(def.active);
                     let mat_block = self.builder.create_block();
+                    self.builder.set_cold_block(mat_block);
                     let keep_block = self.builder.create_block();
+                    self.builder.set_cold_block(keep_block);
                     let merge_block = self.builder.create_block();
+                    self.builder.set_cold_block(merge_block);
                     self.builder.append_block_param(merge_block, WORD);
                     self.builder.append_block_param(merge_block, WORD);
                     self.builder
@@ -9536,7 +10276,7 @@ impl Emitter<'_, '_> {
 
                     self.builder.switch_to_block(mat_block);
                     let child_count = def.fields.len();
-                    let child_values_ptr = self.values(child_count);
+                    let child_values_ptr = self.exit_virtual_values_ptr(child_count);
                     for (idx, slot) in def.fields.iter().enumerate() {
                         let fv = slot.get(self.builder);
                         fv.store(self.builder, child_values_ptr, idx);
@@ -9569,7 +10309,7 @@ impl Emitter<'_, '_> {
                     (def.field_idx, Pair::block_params(self.builder, merge_block))
                 });
                 let count = v.fields.len();
-                let values_ptr = self.values(count);
+                let values_ptr = self.exit_virtual_values_ptr(count);
                 for (index, slot) in v.fields.iter().enumerate() {
                     let field_val = if let Some((def_idx, pair)) = deferred_override
                         && index == def_idx
@@ -9668,12 +10408,14 @@ impl Emitter<'_, '_> {
         let record = self.builder.ins().stack_addr(WORD, slot, 0);
         let function = self.word(snapshot.function as usize);
         let pc = self.word(snapshot.pc as usize);
+        let next_pc = self.word(0);
         let operands = self.word(snapshot.operands);
         let fast_cache = self.word(fast_cache);
         for (offset, value) in [
             (offset_of!(SavedFrame, function), function),
             (offset_of!(SavedFrame, inputs), inputs),
             (offset_of!(SavedFrame, pc), pc),
+            (offset_of!(SavedFrame, next_pc), next_pc),
             (offset_of!(SavedFrame, state), state),
             (offset_of!(SavedFrame, operands), operands),
             (offset_of!(SavedFrame, fast_cache), fast_cache),
@@ -10101,24 +10843,51 @@ impl Emitter<'_, '_> {
             if targets.len() > 1 {
                 self.event(4);
             }
+            let arm_facts_base = self.facts.len();
+            let mut arm_input_facts_override = None;
+            let mut arm_input_types_override = None;
             if all_paths_selected
                 && let Some(method) = method_dispatch
                 && method.load_epoch.get() == Some(call_epoch)
                 && let Some(arm_shape) = method.arm_shapes[index]
-                && let Some(this_facts) = input_facts.first().copied().flatten()
             {
                 let shape_const = self.word(arm_shape);
                 self.nonzero.push(shape_const);
-                self.builder.def_var(this_facts.shape, shape_const);
-                if method.verified_ordinary_writes.get()
-                    && let Some(ws) = this_facts.write_shape
-                {
-                    self.builder.def_var(ws, shape_const);
+                let ordinary_writes = method.verified_ordinary_writes.get();
+                if let Some(this_facts) = input_facts.first().copied().flatten() {
+                    self.builder.def_var(this_facts.shape, shape_const);
+                    if ordinary_writes && let Some(ws) = this_facts.write_shape {
+                        self.builder.def_var(ws, shape_const);
+                    }
+                } else if !input_facts.is_empty() && matches!(target, Call::Inline(..)) {
+                    let synth = ReceiverFacts::new(self.builder, ordinary_writes);
+                    let zero = self.word(0);
+                    self.builder.def_var(synth.shape, shape_const);
+                    self.builder.def_var(synth.data, zero);
+                    if let Some(ws) = synth.write_shape {
+                        self.builder.def_var(ws, shape_const);
+                    }
+                    for var in synth.variables() {
+                        self.facts.push(var);
+                    }
+                    let mut facts = input_facts.clone();
+                    facts[0] = Some(synth);
+                    arm_input_facts_override = Some(facts);
+                }
+                if !input_types.is_empty() && input_types[0] != KnownType::Object {
+                    let mut types = input_types.clone();
+                    types[0] = KnownType::Object;
+                    arm_input_types_override = Some(types);
                 }
             }
             self.slot_cache.clear();
             self.slot_cache_mutated = SlotCacheMutation::None;
             self.slot_cache_allocated = false;
+            let arm_base_entry = FrameEntry {
+                input_facts: arm_input_facts_override.as_deref().unwrap_or(&input_facts),
+                input_types: arm_input_types_override.as_deref().unwrap_or(&input_types),
+                ..entry
+            };
             if let Some((entry_bits, owner_ptr)) = method_dispatch.and_then(|m| m.elided[index]) {
                 let mut arm_inputs = inputs.clone();
                 arm_inputs[1] = Pair {
@@ -10129,7 +10898,7 @@ impl Emitter<'_, '_> {
                 self.builder.set_cold_block(arm_miss);
                 let arm_entry = FrameEntry {
                     inputs: &arm_inputs,
-                    ..entry
+                    ..arm_base_entry
                 };
                 self.one_call(target, arm_entry, &saved, arm_miss);
                 self.builder.switch_to_block(arm_miss);
@@ -10141,8 +10910,9 @@ impl Emitter<'_, '_> {
                     }));
                 self.capture_exit(&arm_miss_snap, frame.caller_exit);
             } else {
-                self.one_call(target, entry, &saved, miss);
+                self.one_call(target, arm_base_entry, &saved, miss);
             }
+            self.facts.truncate(arm_facts_base);
             any_mutated.merge(&self.slot_cache_mutated);
             any_allocated |= self.slot_cache_allocated;
         }
@@ -10269,17 +11039,6 @@ impl Emitter<'_, '_> {
             }
             self.emit_virtual_construct_guard(child_meta_idx, miss);
             let depth = self.builder.ins().iadd_imm(frame.depth, 1);
-            let max_depth = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                self.activation,
-                offset_of!(Activation, max_depth) as i32,
-            );
-            let overflow = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
-            self.check(overflow, miss);
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
             for slot in def.fields.iter() {
@@ -10384,17 +11143,6 @@ impl Emitter<'_, '_> {
             }
             self.emit_virtual_construct_guard(meta_idx, miss);
             let depth = self.builder.ins().iadd_imm(frame.depth, 1);
-            let max_depth = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                self.activation,
-                offset_of!(Activation, max_depth) as i32,
-            );
-            let overflow = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
-            self.check(overflow, miss);
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
             for slot in vobj.fields.iter() {
@@ -10600,17 +11348,19 @@ impl Emitter<'_, '_> {
         }
 
         let depth = self.builder.ins().iadd_imm(frame.depth, 1);
-        let max_depth = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            offset_of!(Activation, max_depth) as i32,
-        );
-        let overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
-        self.check(overflow, miss);
+        if !matches!(target, Call::Inline(..)) {
+            let max_depth = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, max_depth) as i32,
+            );
+            let overflow = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+            self.check(overflow, miss);
+        }
 
         // Single-call final-shape construction for pure property initializers:
         // evaluate the staged property values inline in SSA registers first,
@@ -11160,7 +11910,10 @@ impl Emitter<'_, '_> {
                     math_random as *const () as usize,
                     &[],
                 );
-                self.number_value(value)
+                Pair {
+                    bits: self.float_bits(value),
+                    owner: self.word(0),
+                }
             }
             Intrinsic::MathPow => {
                 let base = frame.operands[first + 2].get(self.builder);
@@ -11168,28 +11921,62 @@ impl Emitter<'_, '_> {
                 let base_ty = frame.types.operand(op_index, first + 2);
                 let exp_ty = frame.types.operand(op_index, first + 3);
                 let base = self.number_typed(base, base_ty, miss);
-                let value = if exp_ty == KnownType::Const(JsValue::new(0.5).jit_bits()) {
-                    // A positive half exponent uses the principal square root.
-                    // JavaScript maps both signed zeros to +0 and -∞ to +∞.
-                    let zero = self.builder.ins().f64const(0.0);
-                    let negative_infinity = self.builder.ins().f64const(f64::NEG_INFINITY);
-                    let positive_infinity = self.builder.ins().f64const(f64::INFINITY);
-                    let is_negative_infinity =
+                let const_exp = match exp_ty {
+                    KnownType::Const(bits) => {
+                        let kind = bits & JsValue::JIT_KIND_MASK;
+                        match kind.cmp(&JsValue::JIT_INT32_TAG) {
+                            std::cmp::Ordering::Equal => Some(f64::from(bits as i32)),
+                            std::cmp::Ordering::Less => Some(f64::from_bits(bits)),
+                            std::cmp::Ordering::Greater => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let value = match const_exp {
+                    Some(0.0) => self.builder.ins().f64const(1.0),
+                    Some(1.0) => base,
+                    Some(2.0) => self.builder.ins().fmul(base, base),
+                    Some(0.5) => {
+                        // A positive half exponent uses the principal square root.
+                        // JavaScript maps both signed zeros to +0 and -∞ to +∞.
+                        let zero = self.builder.ins().f64const(0.0);
+                        let negative_infinity = self.builder.ins().f64const(f64::NEG_INFINITY);
+                        let positive_infinity = self.builder.ins().f64const(f64::INFINITY);
+                        let is_negative_infinity =
+                            self.builder
+                                .ins()
+                                .fcmp(FloatCC::Equal, base, negative_infinity);
+                        let unsigned_zero = self.builder.ins().fadd(base, zero);
+                        let root = self.builder.ins().sqrt(unsigned_zero);
                         self.builder
                             .ins()
-                            .fcmp(FloatCC::Equal, base, negative_infinity);
-                    let unsigned_zero = self.builder.ins().fadd(base, zero);
-                    let root = self.builder.ins().sqrt(unsigned_zero);
-                    self.builder
-                        .ins()
-                        .select(is_negative_infinity, positive_infinity, root)
-                } else {
-                    let exponent = self.number_typed(exponent, exp_ty, miss);
-                    self.helper(
-                        self.signatures.math_pow,
-                        math_pow as *const () as usize,
-                        &[base, exponent],
-                    )
+                            .select(is_negative_infinity, positive_infinity, root)
+                    }
+                    _ => {
+                        let exponent = self.number_typed(exponent, exp_ty, miss);
+                        let two = self.builder.ins().f64const(2.0);
+                        let is_two = self.builder.ins().fcmp(FloatCC::Equal, exponent, two);
+                        let sq_block = self.builder.create_block();
+                        let slow_block = self.builder.create_block();
+                        self.builder.set_cold_block(slow_block);
+                        let done_block = self.builder.create_block();
+                        self.builder.append_block_param(done_block, types::F64);
+                        self.builder
+                            .ins()
+                            .brif(is_two, sq_block, &[], slow_block, &[]);
+                        self.builder.switch_to_block(sq_block);
+                        let squared = self.builder.ins().fmul(base, base);
+                        self.builder.ins().jump(done_block, &[squared.into()]);
+                        self.builder.switch_to_block(slow_block);
+                        let slow_val = self.helper(
+                            self.signatures.math_pow,
+                            math_pow as *const () as usize,
+                            &[base, exponent],
+                        );
+                        self.builder.ins().jump(done_block, &[slow_val.into()]);
+                        self.builder.switch_to_block(done_block);
+                        self.builder.block_params(done_block)[0]
+                    }
                 };
                 self.number_value(value)
             }
@@ -11307,7 +12094,14 @@ impl Emitter<'_, '_> {
                     Intrinsic::Max => self.builder.ins().fmax(numbers[0], numbers[1]),
                     _ => unreachable!(),
                 };
-                self.number_value(value)
+                if kind == Intrinsic::Sqrt {
+                    Pair {
+                        bits: self.float_bits(value),
+                        owner: self.word(0),
+                    }
+                } else {
+                    self.number_value(value)
+                }
             }
         };
         frame.operands[first].set(self.builder, result);
@@ -11342,17 +12136,19 @@ impl Emitter<'_, '_> {
             ..
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
-        let max_depth = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            offset_of!(Activation, max_depth) as i32,
-        );
-        let overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
-        self.check(overflow, miss);
+        if !matches!(target, Call::Inline(..)) {
+            let max_depth = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, max_depth) as i32,
+            );
+            let overflow = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+            self.check(overflow, miss);
+        }
         #[cfg(test)]
         {
             let marker = self.builder.ins().iconst(types::I8, 0);
@@ -11612,6 +12408,16 @@ impl Emitter<'_, '_> {
             result,
             depth,
         ];
+        if indirect_entry.is_none() {
+            self.flush_const_mask_cache();
+        }
+        let pre_call_gen =
+            (matches!(clobber, CallClobber::Full) && !self.captured_slots.is_empty()).then(|| {
+                let gen_ptr = self.word(self.const_gen_addr);
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), gen_ptr, 0)
+            });
         let call = if let Some(address) = indirect_entry {
             self.builder
                 .ins()
@@ -11622,21 +12428,26 @@ impl Emitter<'_, '_> {
         };
         match clobber {
             CallClobber::Full => {
-                self.clobber();
+                self.clobber_after_native_call_full(pre_call_gen);
             }
             CallClobber::SelfShapePreserving => {
-                let written = self.self_written_globals.clone();
-                self.clobber_written_globals(&written);
-                if !self.self_written_properties.is_empty() {
-                    self.clobber_shared_global_values();
-                    if self.self_written_properties.contains(&PROTOTYPE) {
-                        self.clobber_instanceof_valid();
-                    }
-                    if self
-                        .self_written_properties
-                        .contains(&StaticJsStrings::LENGTH)
-                    {
-                        self.clobber_inherited_values();
+                if self.const_mask_cache_addr != 0 {
+                    self.clobber_array_proto_clean();
+                    self.load_const_masks_from_cache();
+                } else {
+                    let written = self.self_written_globals.clone();
+                    self.clobber_written_globals(&written);
+                    if !self.self_written_properties.is_empty() {
+                        self.clobber_shared_global_values();
+                        if self.self_written_properties.contains(&PROTOTYPE) {
+                            self.clobber_local_instanceof_valid();
+                        }
+                        if self
+                            .self_written_properties
+                            .contains(&StaticJsStrings::LENGTH)
+                        {
+                            self.clobber_local_inherited_values();
+                        }
                     }
                 }
             }
@@ -11645,13 +12456,13 @@ impl Emitter<'_, '_> {
                 if !shape_target.written_properties.is_empty() {
                     self.clobber_shared_global_values();
                     if shape_target.written_properties.contains(&PROTOTYPE) {
-                        self.clobber_instanceof_valid();
+                        self.clobber_local_instanceof_valid();
                     }
                     if shape_target
                         .written_properties
                         .contains(&StaticJsStrings::LENGTH)
                     {
-                        self.clobber_inherited_values();
+                        self.clobber_local_inherited_values();
                     }
                 }
             }
@@ -11875,7 +12686,7 @@ impl Emitter<'_, '_> {
     }
 
     fn check(&mut self, failed: Value, miss: Block) {
-        let passed = self.builder.create_block();
+        let passed = self.create_block();
         self.builder.ins().brif(failed, miss, &[], passed, &[]);
         self.builder.switch_to_block(passed);
     }
@@ -11890,12 +12701,18 @@ impl Emitter<'_, '_> {
         &mut self,
         function: &Gc<Function>,
         pc: u32,
+        index: usize,
+        receiver: Pair,
         const_obj: &JsObject,
         access: GlobalSlot,
         const_val: ConstSlotValue,
         method: Option<&MethodDispatch<'_>>,
         miss: Block,
     ) -> (Pair, Option<JsObject>) {
+        let speculate_ic = (method.is_some() || self.allow_speculate_ic)
+            && !self
+                .ic_fallback_sites
+                .contains(&(function.code().debug_id, pc));
         let obj_addr = access.object;
         let slot_idx = access.field.index;
         if self.pinned_const_objects.insert(obj_addr) {
@@ -11928,10 +12745,23 @@ impl Emitter<'_, '_> {
             }
         };
         let hkey = holder_key(obj_addr, &access.field, 0);
-        let cached = self.global_values.get(&(hkey, slot_idx)).copied();
+        let const_bit = self.const_global_bit(hkey, slot_idx);
+        let cached = if const_bit.is_none() {
+            self.global_values.get(&(hkey, slot_idx)).copied()
+        } else {
+            None
+        };
         let done = self.builder.create_block();
-        if let Some(cached) = cached {
+        if let Some((mask_var, bit_mask)) = const_bit {
             let miss_cache = self.builder.create_block();
+            self.builder.set_cold_block(miss_cache);
+            let cur_mask = self.builder.use_var(mask_var);
+            let valid = self.builder.ins().band_imm(cur_mask, bit_mask as i64);
+            self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
+            self.builder.switch_to_block(miss_cache);
+        } else if let Some(cached) = cached {
+            let miss_cache = self.builder.create_block();
+            self.builder.set_cold_block(miss_cache);
             let valid = self.builder.use_var(cached.valid);
             self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
             self.builder.switch_to_block(miss_cache);
@@ -11940,17 +12770,21 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let mutated = self.builder.create_block();
         self.builder.set_cold_block(mutated);
-        let holder = self.holder(obj_addr, &access.field);
-        let slot = fixed_named_slot_cached(
-            self.builder,
-            fallback,
-            obj_addr,
-            &access.field,
-            Some(StorageCache {
-                variable: holder,
-                nonzero: &mut self.nonzero,
-            }),
-        );
+        let slot = if const_bit.is_some() {
+            fixed_named_slot_cold(self.builder, fallback, obj_addr, &access.field)
+        } else {
+            let holder = self.holder(obj_addr, &access.field);
+            fixed_named_slot_cached(
+                self.builder,
+                fallback,
+                obj_addr,
+                &access.field,
+                Some(StorageCache {
+                    variable: holder,
+                    nonzero: &mut self.nonzero,
+                }),
+            )
+        };
         self.dependencies.global_slots.push(access.field);
         self.dependencies.const_globals.push((obj_addr, slot_idx));
         self.event(8);
@@ -11960,10 +12794,28 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
         let ok = self.builder.create_block();
+        if const_bit.is_some() || cached.is_some() {
+            self.builder.set_cold_block(ok);
+        }
         self.builder.ins().brif(changed, mutated, &[], ok, &[]);
 
         self.builder.switch_to_block(fallback);
-        self.emit_ic_deopt(function, pc, method.is_some(), miss);
+        if speculate_ic {
+            self.emit_ic_deopt(function, pc, method.is_some(), miss);
+        } else {
+            let prev_cold = std::mem::replace(&mut self.cold, true);
+            let slow_val = self.load(
+                function, None, index, receiver, false, None, None, false, false, miss,
+            );
+            self.cold = prev_cold;
+            let slow_changed =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, slow_val.bits, expected_bits as i64);
+            self.builder
+                .ins()
+                .brif(slow_changed, mutated, &[], done, &[]);
+        }
 
         self.builder.switch_to_block(mutated);
         let obj_val = self.word(obj_addr);
@@ -11983,7 +12835,12 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(miss, &[]);
 
         self.builder.switch_to_block(ok);
-        if let Some(cached) = cached {
+        if let Some((mask_var, bit_mask)) = const_bit {
+            let cur_mask = self.builder.use_var(mask_var);
+            let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
+            self.builder.def_var(mask_var, next_mask);
+            self.mark_const_mask_dirty();
+        } else if let Some(cached) = cached {
             let one = self.word(1);
             let bits_const = self.word(expected_bits as usize);
             let owner_const = self.word(owner_ptr);
@@ -12036,22 +12893,39 @@ impl Emitter<'_, '_> {
         }
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
-        let joined = self.builder.create_block();
+        let joined = self.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
         let ic = &function.code().ic[index];
         let cache = ic.native_own_slot();
         let inherited = ic.native_inherited_slots();
-        let slots = self.builder.create_block();
+        let slots = self.create_block();
         self.builder.append_block_param(slots, WORD);
         let own_slots = if transient_shared && !transient {
-            let block = self.builder.create_block();
+            let block = self.create_block();
             self.builder.append_block_param(block, WORD);
             block
         } else {
             slots
         };
-        let string_proto = function.string_prototype_slot(index);
+        let own = ic.native_own_snapshots();
+        let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
+        let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
+        let speculate_ic = (method.is_some()
+            || (self.allow_speculate_ic
+                && (own.len() + inherited.len() == 1
+                    || (!own.is_empty() && !own.is_full() && inherited.is_empty()))))
+            && pc.is_some_and(|pc| {
+                has_ic_snapshot
+                    && !ic.megamorphic.get()
+                    && inherited_ready
+                    && !self
+                        .ic_fallback_sites
+                        .contains(&(function.code().debug_id, pc))
+            });
+        let string_proto = (!known_object && !speculate_ic)
+            .then(|| function.string_prototype_slot(index))
+            .flatten();
         let has_string_proto = string_proto.is_some();
         if let Some((proto_slot, snapshot)) = string_proto {
             let kind = self.kind(receiver.bits);
@@ -12059,23 +12933,31 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .icmp_imm(IntCC::Equal, kind, JsValue::JIT_STRING_TAG as i64);
-            let string_hit = self.builder.create_block();
-            let object_path = self.builder.create_block();
+            let string_hit = self.create_block();
+            let string_cold = has_ic_snapshot;
+            if string_cold {
+                self.builder.set_cold_block(string_hit);
+            }
+            let object_path = self.create_block();
             self.builder
                 .ins()
                 .brif(is_string, string_hit, &[], object_path, &[]);
             self.builder.switch_to_block(string_hit);
-            let holder = self.holder(proto_slot.object, &proto_slot.field);
-            let slot = fixed_named_slot_cached(
-                self.builder,
-                fallback,
-                proto_slot.object,
-                &proto_slot.field,
-                Some(StorageCache {
-                    variable: holder,
-                    nonzero: &mut self.nonzero,
-                }),
-            );
+            let slot = if string_cold {
+                fixed_named_slot_cold(self.builder, fallback, proto_slot.object, &proto_slot.field)
+            } else {
+                let holder = self.holder(proto_slot.object, &proto_slot.field);
+                fixed_named_slot_cached(
+                    self.builder,
+                    fallback,
+                    proto_slot.object,
+                    &proto_slot.field,
+                    Some(StorageCache {
+                        variable: holder,
+                        nonzero: &mut self.nonzero,
+                    }),
+                )
+            };
             self.dependencies.global_slots.push(proto_slot.field);
             self.event(6);
             if let Some(snapshot) = snapshot {
@@ -12102,19 +12984,6 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(object_path);
         }
-        let own = ic.native_own_snapshots();
-        let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
-        let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
-        let speculate_ic = (method.is_some()
-            || (self.allow_speculate_ic && own.len() + inherited.len() == 1))
-            && pc.is_some_and(|pc| {
-                has_ic_snapshot
-                    && !ic.megamorphic.get()
-                    && inherited_ready
-                    && !self
-                        .ic_fallback_sites
-                        .contains(&(function.code().debug_id, pc))
-            });
         let method_all_selected = method.is_some_and(|method| {
             speculate_ic
                 && own.is_empty()
@@ -12155,7 +13024,7 @@ impl Emitter<'_, '_> {
             let cache_ptr = std::ptr::from_ref(&*cache) as usize;
             let slot_ptr = cache.slot_ptr() as usize;
             self.dependencies.unique_own_caches.push(cache);
-            let block = self.builder.create_block();
+            let block = self.create_block();
             (cache_ptr, slot_ptr, block)
         });
         let check_tag = unique_cache.is_some();
@@ -12185,8 +13054,8 @@ impl Emitter<'_, '_> {
             (prepared.shape, Some(prepared))
         };
         for entry in &inherited {
-            let hit = self.builder.create_block();
-            let other = self.builder.create_block();
+            let hit = self.create_block();
+            let other = self.create_block();
             let matches =
                 self.builder
                     .ins()
@@ -12217,7 +13086,7 @@ impl Emitter<'_, '_> {
                 None
             };
             if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
-                let verified = self.builder.create_block();
+                let verified = self.create_block();
                 let verify = self.builder.create_block();
                 self.builder.set_cold_block(verify);
                 let mask = self.builder.use_var(mask_var);
@@ -12225,16 +13094,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
                 self.builder.switch_to_block(verify);
-                let holder = self.inherited_holder(entry);
-                let slot = inherited_slot_cached(
-                    self.builder,
-                    inherited_miss,
-                    entry,
-                    Some(StorageCache {
-                        variable: holder,
-                        nonzero: &mut self.nonzero,
-                    }),
-                );
+                let slot = inherited_slot_cold(self.builder, inherited_miss, entry);
                 self.event(6);
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
                 let changed = self
@@ -12243,10 +13103,14 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
                 let replaced = self.builder.create_block();
                 self.builder.set_cold_block(replaced);
-                self.check(changed, replaced);
+                let ok = self.builder.create_block();
+                self.builder.set_cold_block(ok);
+                self.builder.ins().brif(changed, replaced, &[], ok, &[]);
+                self.builder.switch_to_block(ok);
                 let cur_mask = self.builder.use_var(mask_var);
                 let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
                 self.builder.def_var(mask_var, updated_mask);
+                self.mark_const_mask_dirty();
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(replaced);
@@ -12339,8 +13203,8 @@ impl Emitter<'_, '_> {
             });
             // A site that read from several layouts keeps one slot guard for each.
             for (idx, entry) in own.iter().enumerate() {
-                let hit = self.builder.create_block();
-                let other = self.builder.create_block();
+                let hit = self.create_block();
+                let other = self.create_block();
                 if idx + 1 == own.len() {
                     self.builder.set_cold_block(other);
                 }
@@ -12706,16 +13570,7 @@ impl Emitter<'_, '_> {
             self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
             self.builder.switch_to_block(verify);
-            let holder = self.inherited_holder(&entry);
-            let slot = inherited_slot_cached(
-                self.builder,
-                miss,
-                &entry,
-                Some(StorageCache {
-                    variable: holder,
-                    nonzero: &mut self.nonzero,
-                }),
-            );
+            let slot = inherited_slot_cold(self.builder, miss, &entry);
             self.event(6);
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
             let changed = self
@@ -12724,10 +13579,14 @@ impl Emitter<'_, '_> {
                 .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
             let replaced = self.builder.create_block();
             self.builder.set_cold_block(replaced);
-            self.check(changed, replaced);
+            let ok = self.builder.create_block();
+            self.builder.set_cold_block(ok);
+            self.builder.ins().brif(changed, replaced, &[], ok, &[]);
+            self.builder.switch_to_block(ok);
             let cur_mask = self.builder.use_var(mask_var);
             let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
             self.builder.def_var(mask_var, updated_mask);
+            self.mark_const_mask_dirty();
             self.builder.ins().jump(verified, &[]);
 
             self.builder.switch_to_block(replaced);
@@ -12801,7 +13660,145 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
-    fn emit_write_slot(&mut self, slot: Value, src: Pair, src_kind: WriteSrcKind, done: Block) {
+    fn emit_write_slot(
+        &mut self,
+        slot: Value,
+        src: Pair,
+        src_kind: WriteSrcKind,
+        prev_non_owning: bool,
+        done: Block,
+    ) {
+        if prev_non_owning {
+            match src_kind {
+                WriteSrcKind::NonOwning => {
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), src.bits, slot, 0);
+                    self.builder.ins().jump(done, &[]);
+                    return;
+                }
+                WriteSrcKind::Object => {
+                    let slow_owned = self.builder.create_block();
+                    self.builder.set_cold_block(slow_owned);
+                    let src_ptr = self
+                        .builder
+                        .ins()
+                        .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
+                    let rc = self.builder.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        src_ptr,
+                        JsObject::JIT_REF_COUNT_OFFSET as i32,
+                    );
+                    let new_rc = self.builder.ins().iadd_imm(rc, 1);
+                    let masked_rc = self
+                        .builder
+                        .ins()
+                        .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+                    let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
+                    let store_rc = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(overflow, slow_owned, &[], store_rc, &[]);
+
+                    self.builder.switch_to_block(store_rc);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        new_rc,
+                        src_ptr,
+                        JsObject::JIT_REF_COUNT_OFFSET as i32,
+                    );
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), src.bits, slot, 0);
+                    self.builder.ins().jump(done, &[]);
+
+                    self.builder.switch_to_block(slow_owned);
+                    self.invoke(
+                        self.signatures.write_slot,
+                        write_slot as *const () as usize,
+                        &[slot, src.bits, src.owner],
+                    );
+                    self.builder.ins().jump(done, &[]);
+                    return;
+                }
+                WriteSrcKind::Any => {
+                    let src_kind_tag = self.kind(src.bits);
+                    let src_prim = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedLessThan,
+                        src_kind_tag,
+                        JsValue::JIT_FIRST_POINTER_TAG as i64,
+                    );
+                    let primitive = self.builder.create_block();
+                    let owned = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(src_prim, primitive, &[], owned, &[]);
+
+                    self.builder.switch_to_block(primitive);
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), src.bits, slot, 0);
+                    self.builder.ins().jump(done, &[]);
+
+                    self.builder.switch_to_block(owned);
+                    let src_is_obj = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        src_kind_tag,
+                        JsValue::JIT_FIRST_POINTER_TAG as i64,
+                    );
+                    let inc_src = self.builder.create_block();
+                    let slow_owned = self.builder.create_block();
+                    self.builder.set_cold_block(slow_owned);
+                    self.builder
+                        .ins()
+                        .brif(src_is_obj, inc_src, &[], slow_owned, &[]);
+
+                    self.builder.switch_to_block(inc_src);
+                    let src_ptr = self
+                        .builder
+                        .ins()
+                        .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
+                    let rc = self.builder.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        src_ptr,
+                        JsObject::JIT_REF_COUNT_OFFSET as i32,
+                    );
+                    let new_rc = self.builder.ins().iadd_imm(rc, 1);
+                    let masked_rc = self
+                        .builder
+                        .ins()
+                        .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+                    let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
+                    let store_rc = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(overflow, slow_owned, &[], store_rc, &[]);
+
+                    self.builder.switch_to_block(store_rc);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        new_rc,
+                        src_ptr,
+                        JsObject::JIT_REF_COUNT_OFFSET as i32,
+                    );
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), src.bits, slot, 0);
+                    self.builder.ins().jump(done, &[]);
+
+                    self.builder.switch_to_block(slow_owned);
+                    self.invoke(
+                        self.signatures.write_slot,
+                        write_slot as *const () as usize,
+                        &[slot, src.bits, src.owner],
+                    );
+                    self.builder.ins().jump(done, &[]);
+                    return;
+                }
+            }
+        }
         let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
         let replace = self.builder.create_block();
@@ -12835,10 +13832,11 @@ impl Emitter<'_, '_> {
                     JsObject::JIT_REF_COUNT_OFFSET as i32,
                 );
                 let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                let overflow = self
+                let masked_rc = self
                     .builder
                     .ins()
-                    .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+                    .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+                let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
                 let store_rc = self.builder.create_block();
                 self.builder
                     .ins()
@@ -12900,6 +13898,7 @@ impl Emitter<'_, '_> {
                     JsValue::JIT_FIRST_POINTER_TAG as i64,
                 );
                 let owned = self.builder.create_block();
+                self.builder.set_cold_block(owned);
                 let primitive = self.builder.create_block();
                 self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
                 self.builder.switch_to_block(primitive);
@@ -12917,6 +13916,7 @@ impl Emitter<'_, '_> {
                     JsValue::JIT_FIRST_POINTER_TAG as i64,
                 );
                 let fast_object = self.builder.create_block();
+                self.builder.set_cold_block(fast_object);
                 let slow_owned = self.builder.create_block();
                 self.builder.set_cold_block(slow_owned);
                 self.builder
@@ -12955,36 +13955,44 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(done, &[]);
             }
             WriteSrcKind::Any => {
-                let combined = self.builder.ins().bor(src.bits, previous);
-                let may_own = is_owning(self.builder, combined);
-                let owned = self.builder.create_block();
+                // `max_kind = umax(src_kind_tag, prev_kind)` partitions all cases in one
+                // comparison without `bor` false positives or dual `<= FIRST_POINTER_TAG` checks:
+                // - `< FIRST_POINTER_TAG`: both non-owning primitives (plain store).
+                // - `== FIRST_POINTER_TAG`: neither is String/BigInt/Symbol, and at least one is
+                //   `JsObject` (so if `src` is not an object, `previous` is guaranteed `JsObject`).
+                // - `> FIRST_POINTER_TAG`: at least one is String/BigInt/Symbol (`slow_owned`).
+                let src_kind_tag = self.kind(src.bits);
+                let prev_kind = self.kind(previous);
+                let max_kind = self.builder.ins().umax(src_kind_tag, prev_kind);
+                let both_prim = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThan,
+                    max_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
                 let primitive = self.builder.create_block();
-                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
+                let owned = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(both_prim, primitive, &[], owned, &[]);
+
                 self.builder.switch_to_block(primitive);
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
                 self.builder.ins().jump(done, &[]);
+
                 self.builder.switch_to_block(owned);
-                let prev_kind = self.kind(previous);
-                let prev_fast = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThanOrEqual,
-                    prev_kind,
+                let fast_ok = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    max_kind,
                     JsValue::JIT_FIRST_POINTER_TAG as i64,
                 );
-                let src_kind_tag = self.kind(src.bits);
-                let src_fast = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThanOrEqual,
-                    src_kind_tag,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
-                let both_fast = self.builder.ins().band(src_fast, prev_fast);
                 let fast_object = self.builder.create_block();
                 let slow_owned = self.builder.create_block();
                 self.builder.set_cold_block(slow_owned);
                 self.builder
                     .ins()
-                    .brif(both_fast, fast_object, &[], slow_owned, &[]);
+                    .brif(fast_ok, fast_object, &[], slow_owned, &[]);
 
                 self.builder.switch_to_block(fast_object);
                 let src_is_obj = self.builder.ins().icmp_imm(
@@ -12993,10 +14001,17 @@ impl Emitter<'_, '_> {
                     JsValue::JIT_FIRST_POINTER_TAG as i64,
                 );
                 let inc_src = self.builder.create_block();
-                let do_store = self.builder.create_block();
+                let store_prim_over_obj = self.builder.create_block();
                 self.builder
                     .ins()
-                    .brif(src_is_obj, inc_src, &[], do_store, &[]);
+                    .brif(src_is_obj, inc_src, &[], store_prim_over_obj, &[]);
+
+                let dec_prev = self.builder.create_block();
+                self.builder.switch_to_block(store_prim_over_obj);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                self.builder.ins().jump(dec_prev, &[]);
 
                 self.builder.switch_to_block(inc_src);
                 let src_ptr = self
@@ -13010,10 +14025,11 @@ impl Emitter<'_, '_> {
                     JsObject::JIT_REF_COUNT_OFFSET as i32,
                 );
                 let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                let overflow = self
+                let masked_rc = self
                     .builder
                     .ins()
-                    .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+                    .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+                let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
                 let store_rc = self.builder.create_block();
                 self.builder
                     .ins()
@@ -13026,9 +14042,6 @@ impl Emitter<'_, '_> {
                     src_ptr,
                     JsObject::JIT_REF_COUNT_OFFSET as i32,
                 );
-                self.builder.ins().jump(do_store, &[]);
-
-                self.builder.switch_to_block(do_store);
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
@@ -13037,7 +14050,6 @@ impl Emitter<'_, '_> {
                     prev_kind,
                     JsValue::JIT_FIRST_POINTER_TAG as i64,
                 );
-                let dec_prev = self.builder.create_block();
                 self.builder
                     .ins()
                     .brif(prev_is_obj, dec_prev, &[], done, &[]);
@@ -13083,6 +14095,7 @@ impl Emitter<'_, '_> {
         known_object: bool,
         src: Pair,
         src_kind: WriteSrcKind,
+        prev_non_owning: bool,
         facts: Option<ReceiverFacts>,
         miss: Block,
     ) {
@@ -13116,6 +14129,11 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(hit);
             let slot = prepared.indexed_slot(self.builder, entry.index);
             self.clobber_shared_global_values_for(entry.shape(), entry.index);
+            if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
+                self.bump_const_gen();
+            } else {
+                self.spec_written_shapes.push(entry.shape());
+            }
             self.builder.ins().jump(slots, &[slot.into()]);
             self.builder.switch_to_block(other);
         }
@@ -13124,6 +14142,7 @@ impl Emitter<'_, '_> {
         } else {
             let slot = prepared.slot(self.builder, fallback, &cache);
             self.clobber_shared_global_values();
+            self.bump_const_gen();
             self.builder.ins().jump(slots, &[slot.into()]);
             self.dependencies.caches.push(cache);
         }
@@ -13131,7 +14150,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
         self.event(9);
-        self.emit_write_slot(slot, src, src_kind, done);
+        self.emit_write_slot(slot, src, src_kind, prev_non_owning, done);
         self.builder.switch_to_block(fallback);
         if speculate_ic {
             self.emit_ic_deopt(function, pc, false, miss);
@@ -13325,32 +14344,49 @@ impl Emitter<'_, '_> {
             })
         {
             let hkey = holder_key(access.object, &access.field, 0);
-            let cached = self.global_values.get(&(hkey, access.field.index)).copied();
+            let const_bit = self.const_global_bit(hkey, access.field.index);
+            let cached = if const_bit.is_none() {
+                self.global_values.get(&(hkey, access.field.index)).copied()
+            } else {
+                None
+            };
+            if let Some(poison_flag) = poison_flag {
+                self.guard_binding_env(poison_flag, miss);
+            }
             let done = self.builder.create_block();
-            if let Some(cached) = cached {
+            if let Some((mask_var, bit_mask)) = const_bit {
                 let miss_cache = self.builder.create_block();
+                self.builder.set_cold_block(miss_cache);
+                let cur_mask = self.builder.use_var(mask_var);
+                let valid = self.builder.ins().band_imm(cur_mask, bit_mask as i64);
+                self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
+                self.builder.switch_to_block(miss_cache);
+            } else if let Some(cached) = cached {
+                let miss_cache = self.builder.create_block();
+                self.builder.set_cold_block(miss_cache);
                 let valid = self.builder.use_var(cached.valid);
                 self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
                 self.builder.switch_to_block(miss_cache);
-            }
-            if let Some(poison_flag) = poison_flag {
-                self.guard_binding_env(poison_flag, miss);
             }
             let fallback = self.builder.create_block();
             self.builder.set_cold_block(fallback);
             let mutated = self.builder.create_block();
             self.builder.set_cold_block(mutated);
-            let holder = self.holder(access.object, &access.field);
-            let slot = fixed_named_slot_cached(
-                self.builder,
-                fallback,
-                access.object,
-                &access.field,
-                Some(StorageCache {
-                    variable: holder,
-                    nonzero: &mut self.nonzero,
-                }),
-            );
+            let slot = if const_bit.is_some() {
+                fixed_named_slot_cold(self.builder, fallback, access.object, &access.field)
+            } else {
+                let holder = self.holder(access.object, &access.field);
+                fixed_named_slot_cached(
+                    self.builder,
+                    fallback,
+                    access.object,
+                    &access.field,
+                    Some(StorageCache {
+                        variable: holder,
+                        nonzero: &mut self.nonzero,
+                    }),
+                )
+            };
             let obj_addr = access.object;
             let slot_idx = access.field.index;
             self.dependencies.global_slots.push(access.field);
@@ -13362,13 +14398,18 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
             let ok = self.builder.create_block();
+            if const_bit.is_some() || cached.is_some() {
+                self.builder.set_cold_block(ok);
+            }
             self.builder.ins().brif(changed, mutated, &[], ok, &[]);
 
             self.builder.switch_to_block(fallback);
             if speculate_ic {
                 self.emit_ic_deopt(function, pc, false, miss);
             } else {
+                let prev_cold = std::mem::replace(&mut self.cold, true);
                 let slow_val = self.load_global_slow(function, callee, binding, cache, miss);
+                self.cold = prev_cold;
                 let slow_changed = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
                     slow_val.bits,
@@ -13397,7 +14438,12 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(miss, &[]);
 
             self.builder.switch_to_block(ok);
-            if let Some(cached) = cached {
+            if let Some((mask_var, bit_mask)) = const_bit {
+                let cur_mask = self.builder.use_var(mask_var);
+                let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
+                self.builder.def_var(mask_var, next_mask);
+                self.mark_const_mask_dirty();
+            } else if let Some(cached) = cached {
                 let one = self.word(1);
                 let val = self.immediate(expected_bits);
                 self.builder.def_var(cached.valid, one);
@@ -13415,9 +14461,9 @@ impl Emitter<'_, '_> {
             let obj_addr = access.object;
             let slot_idx = access.field.index;
             let hkey = holder_key(obj_addr, &access.field, 0);
+            let const_bit = self.const_global_bit(hkey, slot_idx);
             let cached = self.global_values.get(&(hkey, slot_idx)).copied();
-            if speculate_ic
-                && !self.skip_const_globals.contains(&(obj_addr, slot_idx))
+            if !self.skip_const_globals.contains(&(obj_addr, slot_idx))
                 && !is_self_written(obj_addr, slot_idx)
                 && let Some(snapshot) = snapshot
             {
@@ -13426,31 +14472,43 @@ impl Emitter<'_, '_> {
                 let const_obj = snapshot.as_object();
                 self.dependencies.global_values.push(snapshot);
                 self.dependencies.const_globals.push((obj_addr, slot_idx));
+                if let Some(poison_flag) = poison_flag {
+                    self.guard_binding_env(poison_flag, miss);
+                }
                 let done = self.builder.create_block();
-                if let Some(cached) = cached {
+                if let Some((mask_var, bit_mask)) = const_bit {
                     let miss_cache = self.builder.create_block();
+                    self.builder.set_cold_block(miss_cache);
+                    let cur_mask = self.builder.use_var(mask_var);
+                    let valid = self.builder.ins().band_imm(cur_mask, bit_mask as i64);
+                    self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
+                    self.builder.switch_to_block(miss_cache);
+                } else if let Some(cached) = cached {
+                    let miss_cache = self.builder.create_block();
+                    self.builder.set_cold_block(miss_cache);
                     let valid = self.builder.use_var(cached.valid);
                     self.builder.ins().brif(valid, done, &[], miss_cache, &[]);
                     self.builder.switch_to_block(miss_cache);
-                }
-                if let Some(poison_flag) = poison_flag {
-                    self.guard_binding_env(poison_flag, miss);
                 }
                 let fallback = self.builder.create_block();
                 self.builder.set_cold_block(fallback);
                 let mutated = self.builder.create_block();
                 self.builder.set_cold_block(mutated);
-                let holder = self.holder(obj_addr, &access.field);
-                let slot = fixed_named_slot_cached(
-                    self.builder,
-                    fallback,
-                    obj_addr,
-                    &access.field,
-                    Some(StorageCache {
-                        variable: holder,
-                        nonzero: &mut self.nonzero,
-                    }),
-                );
+                let slot = if const_bit.is_some() {
+                    fixed_named_slot_cold(self.builder, fallback, obj_addr, &access.field)
+                } else {
+                    let holder = self.holder(obj_addr, &access.field);
+                    fixed_named_slot_cached(
+                        self.builder,
+                        fallback,
+                        obj_addr,
+                        &access.field,
+                        Some(StorageCache {
+                            variable: holder,
+                            nonzero: &mut self.nonzero,
+                        }),
+                    )
+                };
                 self.dependencies.global_slots.push(access.field);
                 self.event(8);
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
@@ -13459,10 +14517,27 @@ impl Emitter<'_, '_> {
                         .ins()
                         .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
                 let ok = self.builder.create_block();
+                if const_bit.is_some() || cached.is_some() {
+                    self.builder.set_cold_block(ok);
+                }
                 self.builder.ins().brif(changed, mutated, &[], ok, &[]);
 
                 self.builder.switch_to_block(fallback);
-                self.emit_ic_deopt(function, pc, false, miss);
+                if speculate_ic {
+                    self.emit_ic_deopt(function, pc, false, miss);
+                } else {
+                    let prev_cold = std::mem::replace(&mut self.cold, true);
+                    let slow_val = self.load_global_slow(function, callee, binding, cache, miss);
+                    self.cold = prev_cold;
+                    let slow_changed = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        slow_val.bits,
+                        expected_bits as i64,
+                    );
+                    self.builder
+                        .ins()
+                        .brif(slow_changed, mutated, &[], done, &[]);
+                }
 
                 self.builder.switch_to_block(mutated);
                 let obj_val = self.word(obj_addr);
@@ -13482,7 +14557,12 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(miss, &[]);
 
                 self.builder.switch_to_block(ok);
-                if let Some(cached) = cached {
+                if let Some((mask_var, bit_mask)) = const_bit {
+                    let cur_mask = self.builder.use_var(mask_var);
+                    let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
+                    self.builder.def_var(mask_var, next_mask);
+                    self.mark_const_mask_dirty();
+                } else if let Some(cached) = cached {
                     let one = self.word(1);
                     let bits_const = self.word(expected_bits as usize);
                     let owner_const = self.word(owner_ptr);
@@ -13544,6 +14624,7 @@ impl Emitter<'_, '_> {
                 joined
             };
             let skip_retain = transient && snapshot.is_none() && cached.is_none();
+            let retain_cold = snapshot.is_some();
             if let Some(snapshot) = snapshot {
                 let expected_bits = snapshot.jit_bits();
                 let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
@@ -13570,6 +14651,8 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .jump(retain_target, &[bits.into(), slot.into()]);
+            } else if retain_cold {
+                self.retain_slot_cold(slot, retain_target, miss);
             } else {
                 self.retain_slot(slot, retain_target, miss);
             }
@@ -13648,12 +14731,27 @@ impl Emitter<'_, '_> {
                     }
                 }
                 if let Some(&clear_mask) = self
+                    .const_global_by_object_slot
+                    .get(&(access.object, field_index))
+                {
+                    self.clear_const_global_bits(clear_mask);
+                }
+                if let Some(&clear_mask) = self
                     .inherited_by_object_slot
                     .get(&(access.object, field_index))
                 {
                     self.clear_inherited_bits(clear_mask);
                 }
-                self.emit_write_slot(slot, src, src_kind, done);
+                if self
+                    .const_global_slots
+                    .contains(&(access.object, field_index))
+                {
+                    self.bump_const_gen();
+                } else {
+                    self.spec_written_global_slots
+                        .push((access.object, field_index));
+                }
+                self.emit_write_slot(slot, src, src_kind, false, done);
                 self.builder.switch_to_block(fallback);
                 if speculate_ic {
                     self.emit_ic_deopt(function, pc, false, miss);
@@ -13699,6 +14797,7 @@ impl Emitter<'_, '_> {
         lhs: Pair,
         lhs_known_object: bool,
         rhs: Pair,
+        rhs_const_bits: Option<u64>,
         lhs_facts: Option<ReceiverFacts>,
         miss: Block,
     ) -> Value {
@@ -13707,10 +14806,28 @@ impl Emitter<'_, '_> {
         const STORAGE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
 
-        let cache = Box::new(InstanceOfCache::default());
-        let cache_ptr = std::ptr::from_ref(&*cache) as usize;
-        let slot_ptr = cache.slot_ptr() as usize;
-        self.dependencies.instanceof_caches.push(cache);
+        let (cache_ptr, slot_ptr, bit_entry) = if let Some(const_bits) = rhs_const_bits
+            && let Some(&cached) = self.const_instanceof_caches.get(&const_bits)
+        {
+            cached
+        } else {
+            let cache = Box::new(InstanceOfCache::default());
+            let cache_ptr = std::ptr::from_ref(&*cache) as usize;
+            let slot_ptr = cache.slot_ptr() as usize;
+            self.dependencies.instanceof_caches.push(cache);
+            let bit_entry = self.instanceof_valid_mask.and_then(|mask_var| {
+                (self.next_instanceof_bit < 64).then(|| {
+                    let bit = self.next_instanceof_bit;
+                    self.next_instanceof_bit += 1;
+                    (mask_var, 1u64 << bit)
+                })
+            });
+            if let Some(const_bits) = rhs_const_bits {
+                self.const_instanceof_caches
+                    .insert(const_bits, (cache_ptr, slot_ptr, bit_entry));
+            }
+            (cache_ptr, slot_ptr, bit_entry)
+        };
 
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
@@ -13718,33 +14835,30 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(done, types::I8);
 
         let slot_addr = self.word(slot_ptr);
-        let cached_rhs_bits = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            slot_addr,
-            offset_of!(InstanceOfSlot, rhs_bits) as i32,
-        );
-        // `cached_rhs_bits` is 0 until initialized; a live object value always
-        // has nonzero tag bits, so one comparison checks both initialization
-        // and constructor identity (including its immutable vtable).
-        let wrong_rhs = self
-            .builder
-            .ins()
-            .icmp(IntCC::NotEqual, rhs.bits, cached_rhs_bits);
-        self.check(wrong_rhs, fallback);
+        let const_rhs_guarded = rhs_const_bits.is_some() && bit_entry.is_some();
+        if !const_rhs_guarded {
+            let cached_rhs_bits = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                slot_addr,
+                offset_of!(InstanceOfSlot, rhs_bits) as i32,
+            );
+            // `cached_rhs_bits` is 0 until initialized; a live object value always
+            // has nonzero tag bits, so one comparison checks both initialization
+            // and constructor identity (including its immutable vtable).
+            let wrong_rhs = self
+                .builder
+                .ins()
+                .icmp(IntCC::NotEqual, rhs.bits, cached_rhs_bits);
+            self.check(wrong_rhs, fallback);
+        }
 
         let after_rhs_proto = self.builder.create_block();
-        let bit_entry = self.instanceof_valid_mask.and_then(|mask_var| {
-            (self.next_instanceof_bit < 64).then(|| {
-                let bit = self.next_instanceof_bit;
-                self.next_instanceof_bit += 1;
-                (mask_var, 1u64 << bit)
-            })
-        });
         if let Some((mask_var, bit_mask)) = bit_entry {
             let cur_mask = self.builder.use_var(mask_var);
             let is_valid = self.builder.ins().band_imm(cur_mask, bit_mask as i64);
             let verify_rhs = self.builder.create_block();
+            self.builder.set_cold_block(verify_rhs);
             if lhs_known_object {
                 self.builder
                     .ins()
@@ -13772,6 +14886,19 @@ impl Emitter<'_, '_> {
                 );
             }
             self.builder.switch_to_block(verify_rhs);
+            if const_rhs_guarded {
+                let cached_rhs_bits = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    slot_addr,
+                    offset_of!(InstanceOfSlot, rhs_bits) as i32,
+                );
+                let wrong_rhs = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::NotEqual, rhs.bits, cached_rhs_bits);
+                self.check(wrong_rhs, fallback);
+            }
         }
 
         let rhs_obj = self
@@ -13819,6 +14946,10 @@ impl Emitter<'_, '_> {
         );
         let check_rhs_version = self.builder.create_block();
         let rhs_shape_ok = self.builder.create_block();
+        if bit_entry.is_some() {
+            self.builder.set_cold_block(check_rhs_version);
+            self.builder.set_cold_block(rhs_shape_ok);
+        }
         self.builder
             .ins()
             .brif(rhs_version_ptr, check_rhs_version, &[], rhs_shape_ok, &[]);
@@ -13849,6 +14980,9 @@ impl Emitter<'_, '_> {
                 JsValue::JIT_FIRST_POINTER_TAG as i64,
             );
             let check_proto = self.builder.create_block();
+            if bit_entry.is_some() {
+                self.builder.set_cold_block(check_proto);
+            }
             let zero = self.builder.ins().iconst(types::I8, 0);
             self.builder
                 .ins()
@@ -13887,9 +15021,39 @@ impl Emitter<'_, '_> {
                 .icmp(IntCC::NotEqual, proto_bits, expected_proto_bits);
         self.check(proto_changed, fallback);
         if let Some((mask_var, bit_mask)) = bit_entry {
+            // Also validate any cached `lhs_miss_chain_valid_ptr` once here so
+            // hot miss-shape hits skip the double-indirection chain check while
+            // `bit_mask` remains valid under `Tier::const_gen`.
+            let verify_miss_chain_ptr = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                slot_addr,
+                offset_of!(InstanceOfSlot, lhs_miss_chain_valid_ptr) as i32,
+            );
+            let verify_miss_chain = self.builder.create_block();
+            self.builder.set_cold_block(verify_miss_chain);
+            let set_valid_bit = self.builder.create_block();
+            self.builder.set_cold_block(set_valid_bit);
+            self.builder.ins().brif(
+                verify_miss_chain_ptr,
+                verify_miss_chain,
+                &[],
+                set_valid_bit,
+                &[],
+            );
+            self.builder.switch_to_block(verify_miss_chain);
+            let verify_miss_valid =
+                self.builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), verify_miss_chain_ptr, 0);
+            self.builder
+                .ins()
+                .brif(verify_miss_valid, set_valid_bit, &[], fallback, &[]);
+            self.builder.switch_to_block(set_valid_bit);
             let cur_mask = self.builder.use_var(mask_var);
             let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
             self.builder.def_var(mask_var, next_mask);
+            self.mark_const_mask_dirty();
         }
         self.builder.ins().jump(after_rhs_proto, &[]);
 
@@ -13935,6 +15099,66 @@ impl Emitter<'_, '_> {
             lhs_obj,
             JsObject::JIT_VTABLE_OFFSET as i32,
         );
+        let is_ordinary_vtable = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            lhs_vtable,
+            (&raw const ORDINARY_INTERNAL_METHODS) as usize as i64,
+        );
+        let check_lhs_shape_ordinary = self.builder.create_block();
+        let non_ordinary_vtable = self.builder.create_block();
+        self.builder.set_cold_block(non_ordinary_vtable);
+        if lhs_facts.is_some() {
+            let check_array_vtable = self.builder.create_block();
+            let check_lhs_shape_array = self.builder.create_block();
+            self.builder.ins().brif(
+                is_ordinary_vtable,
+                check_lhs_shape_ordinary,
+                &[],
+                check_array_vtable,
+                &[],
+            );
+            self.builder.switch_to_block(check_array_vtable);
+            let is_array_vtable = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                lhs_vtable,
+                JsObject::jit_array_vtable() as usize as i64,
+            );
+            self.builder.ins().brif(
+                is_array_vtable,
+                check_lhs_shape_array,
+                &[],
+                non_ordinary_vtable,
+                &[],
+            );
+            self.builder.switch_to_block(check_lhs_shape_array);
+            let lhs_shape_array = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                lhs_obj,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            );
+            self.builder
+                .ins()
+                .jump(have_lhs_shape, &[lhs_shape_array.into()]);
+        } else {
+            // Both `ORDINARY_INTERNAL_METHODS` and `ARRAY_INTERNAL_METHODS`
+            // use `ordinary_get_prototype_of`.
+            let is_array_vtable = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                lhs_vtable,
+                JsObject::jit_array_vtable() as usize as i64,
+            );
+            let is_fast_vtable = self.builder.ins().bor(is_ordinary_vtable, is_array_vtable);
+            self.builder.ins().brif(
+                is_fast_vtable,
+                check_lhs_shape_ordinary,
+                &[],
+                non_ordinary_vtable,
+                &[],
+            );
+        }
+
+        self.builder.switch_to_block(non_ordinary_vtable);
         let lhs_get_proto = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -13946,16 +15170,28 @@ impl Emitter<'_, '_> {
             lhs_get_proto,
             ordinary_get_prototype_of as *const () as usize as i64,
         );
-        let check_lhs_shape = self.builder.create_block();
+        let check_lhs_shape_other = self.builder.create_block();
+        self.builder.set_cold_block(check_lhs_shape_other);
         self.builder.ins().brif(
             is_ordinary_proto_lhs,
-            check_lhs_shape,
+            check_lhs_shape_other,
             &[],
             loop_head,
             &[lhs_obj.into()],
         );
 
-        self.builder.switch_to_block(check_lhs_shape);
+        self.builder.switch_to_block(check_lhs_shape_other);
+        let lhs_shape_other = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_obj,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .jump(have_lhs_shape, &[lhs_shape_other.into()]);
+
+        self.builder.switch_to_block(check_lhs_shape_ordinary);
         // Load the shape pointer directly without checking `JIT_SHARED_TAG`:
         // `cached_hit_shape` and `cached_miss_shape` are pinned `SharedShape`
         // pointers, so a `UniqueShape` pointer is disjoint and always misses
@@ -13968,18 +15204,9 @@ impl Emitter<'_, '_> {
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
         if let Some(facts) = lhs_facts {
-            let is_ordinary = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                lhs_vtable,
-                (&raw const ORDINARY_INTERNAL_METHODS) as usize as i64,
-            );
-            let cur_shape = self.builder.use_var(facts.shape);
-            let next_shape = self.builder.ins().select(is_ordinary, lhs_shape, cur_shape);
-            self.builder.def_var(facts.shape, next_shape);
+            self.builder.def_var(facts.shape, lhs_shape);
             if let Some(write_shape) = facts.write_shape {
-                let cur_write = self.builder.use_var(write_shape);
-                let next_write = self.builder.ins().select(is_ordinary, lhs_shape, cur_write);
-                self.builder.def_var(write_shape, next_write);
+                self.builder.def_var(write_shape, lhs_shape);
             }
         }
         self.builder.ins().jump(have_lhs_shape, &[lhs_shape.into()]);
@@ -14013,28 +15240,35 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .icmp(IntCC::Equal, lhs_shape, cached_miss_shape);
-        let check_miss_chain = self.builder.create_block();
         let slow_walk = self.builder.create_block();
         self.builder.set_cold_block(slow_walk);
-        self.builder
-            .ins()
-            .brif(hit_miss_shape, check_miss_chain, &[], slow_walk, &[]);
-
-        self.builder.switch_to_block(check_miss_chain);
-        let miss_chain_ptr = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            slot_addr,
-            offset_of!(InstanceOfSlot, lhs_miss_chain_valid_ptr) as i32,
-        );
-        let miss_chain_valid =
+        if bit_entry.is_some() {
+            let zero_miss = self.builder.ins().iconst(types::I8, 0);
             self.builder
                 .ins()
-                .load(types::I8, MemFlags::trusted(), miss_chain_ptr, 0);
-        let zero_miss = self.builder.ins().iconst(types::I8, 0);
-        self.builder
-            .ins()
-            .brif(miss_chain_valid, done, &[zero_miss.into()], fallback, &[]);
+                .brif(hit_miss_shape, done, &[zero_miss.into()], slow_walk, &[]);
+        } else {
+            let check_miss_chain = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(hit_miss_shape, check_miss_chain, &[], slow_walk, &[]);
+
+            self.builder.switch_to_block(check_miss_chain);
+            let miss_chain_ptr = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                slot_addr,
+                offset_of!(InstanceOfSlot, lhs_miss_chain_valid_ptr) as i32,
+            );
+            let miss_chain_valid =
+                self.builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), miss_chain_ptr, 0);
+            let zero_miss = self.builder.ins().iconst(types::I8, 0);
+            self.builder
+                .ins()
+                .brif(miss_chain_valid, done, &[zero_miss.into()], fallback, &[]);
+        }
 
         self.builder.switch_to_block(slow_walk);
         let slow_lhs_tag =
@@ -14211,8 +15445,12 @@ impl Emitter<'_, '_> {
             instance_of as *const () as usize,
             &[cache_word, lhs.owner, rhs.owner],
         );
+        if bit_entry.is_some() {
+            self.bump_const_gen();
+        }
         let deopt = self.builder.ins().icmp_imm(IntCC::Equal, status, 2);
         let ok = self.builder.create_block();
+        self.builder.set_cold_block(ok);
         self.builder.ins().brif(deopt, miss, &[], ok, &[]);
         self.builder.switch_to_block(ok);
         if let Some((mask_var, bit_mask)) = bit_entry {
@@ -14321,6 +15559,7 @@ impl Emitter<'_, '_> {
             &[bits.into(), no_owner.into()],
         );
         self.builder.switch_to_block(fallback);
+        let prev_cold = std::mem::replace(&mut self.cold, true);
         let value = self.load(
             function,
             None,
@@ -14333,6 +15572,7 @@ impl Emitter<'_, '_> {
             false,
             miss,
         );
+        self.cold = prev_cold;
         self.builder
             .ins()
             .jump(joined, &[value.bits.into(), value.owner.into()]);
@@ -14600,7 +15840,11 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(dense_el);
         let arg_known_prim = matches!(
             arg_ty,
-            KnownType::Int32 | KnownType::Number | KnownType::Bool | KnownType::Nullish
+            KnownType::Int32
+                | KnownType::Float
+                | KnownType::Number
+                | KnownType::Bool
+                | KnownType::Nullish
         ) || matches!(
             arg_ty,
             KnownType::Const(c) if (c & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
@@ -14634,10 +15878,11 @@ impl Emitter<'_, '_> {
                 JsObject::JIT_REF_COUNT_OFFSET as i32,
             );
             let new_rc = self.builder.ins().iadd_imm(rc, 1);
-            let rc_overflow = self
+            let masked_rc = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, new_rc, 0);
+                .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+            let rc_overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
             self.check(rc_overflow, fallback);
             self.builder.ins().store(
                 MemFlags::trusted(),
@@ -15304,7 +16549,13 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
-        self.emit_write_slot(slot, src_pair, WriteSrcKind::from_reg_type(src_ty), done);
+        self.emit_write_slot(
+            slot,
+            src_pair,
+            WriteSrcKind::from_reg_type(src_ty),
+            false,
+            done,
+        );
 
         self.builder.switch_to_block(dense_float);
         let val = self.read_f64(src_slot, src_ty, fallback);
@@ -15418,7 +16669,7 @@ impl Emitter<'_, '_> {
         if frame.captured_slots.contains_key(&binding) {
             let slot = self.resolve_captured_slot(frame, binding, miss);
             let done = self.builder.create_block();
-            self.emit_write_slot(slot, src, src_kind, done);
+            self.emit_write_slot(slot, src, src_kind, false, done);
             self.builder.switch_to_block(done);
             return;
         }
@@ -15468,9 +16719,20 @@ impl Emitter<'_, '_> {
     }
 
     fn retain_slot(&mut self, slot: Value, joined: Block, miss: Block) {
+        self.retain_slot_impl(slot, joined, miss, self.cold);
+    }
+
+    fn retain_slot_cold(&mut self, slot: Value, joined: Block, miss: Block) {
+        self.retain_slot_impl(slot, joined, miss, true);
+    }
+
+    fn retain_slot_impl(&mut self, slot: Value, joined: Block, miss: Block, cold: bool) {
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         let owns = is_owning(self.builder, bits);
         let root = self.builder.create_block();
+        if cold {
+            self.builder.set_cold_block(root);
+        }
         let none = self.word(0);
         self.builder
             .ins()
@@ -15482,6 +16744,9 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
         let borrowed = self.builder.create_block();
+        if cold {
+            self.builder.set_cold_block(borrowed);
+        }
         let clone = self.builder.create_block();
         self.builder.set_cold_block(clone);
         self.builder
@@ -15983,6 +17248,7 @@ impl Emitter<'_, '_> {
             .brif(is_integer, joined, &[integer.into()], double, &[]);
 
         self.builder.switch_to_block(double);
+        let prev_cold = std::mem::replace(&mut self.cold, true);
         let non_number = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThan,
             kind,
@@ -16004,6 +17270,7 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .brif(exact, joined, &[converted.into()], miss, &[]);
+        self.cold = prev_cold;
 
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
@@ -16017,12 +17284,14 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
         let double = self.builder.create_block();
+        self.builder.set_cold_block(double);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I32);
         self.builder
             .ins()
             .brif(is_integer, joined, &[integer.into()], double, &[]);
         self.builder.switch_to_block(double);
+        let prev_cold = std::mem::replace(&mut self.cold, true);
         let non_number = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThan,
             kind,
@@ -16042,6 +17311,7 @@ impl Emitter<'_, '_> {
         self.check(saturated, miss);
         let integer = self.builder.ins().ireduce(types::I32, wide);
         self.builder.ins().jump(joined, &[integer.into()]);
+        self.cold = prev_cold;
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }
@@ -16664,7 +17934,9 @@ impl Emitter<'_, '_> {
         result: Value,
     ) -> Value {
         let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let num_block = self.builder.create_block();
+        self.builder.set_cold_block(num_block);
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
         let joined = self.builder.create_block();
@@ -16751,13 +18023,17 @@ impl Emitter<'_, '_> {
                 reg(dst).move_from(self.builder, reg(src));
             }
             Primitive::Update(dst, src, delta) => {
+                let src_class = frame.classes.register(op_index, src);
                 let src = self.read_i32(reg(src), reg_ty(src), miss);
+                self.mark_slot_cache_non_owning(src_class);
                 let delta = self.builder.ins().iconst(types::I32, i64::from(delta));
                 let (result, failed) = self.builder.ins().sadd_overflow(src, delta);
                 self.check(failed, miss);
                 reg(dst).set_i32(self.builder, result);
             }
             Primitive::Binary(dst, lhs, rhs, operation) => {
+                let lhs_class = frame.classes.register(op_index, lhs);
+                let rhs_class = frame.classes.register(op_index, rhs);
                 let lhs_slot = reg(lhs);
                 let rhs_slot = reg(rhs);
                 let lhs_ty = reg_ty(lhs);
@@ -16771,6 +18047,8 @@ impl Emitter<'_, '_> {
                     | Binary::UnsignedShiftRight => {
                         let lhs = self.read_numeric_int32(lhs_slot, lhs_ty, miss);
                         let rhs = self.read_numeric_int32(rhs_slot, rhs_ty, miss);
+                        self.mark_slot_cache_non_owning(lhs_class);
+                        self.mark_slot_cache_non_owning(rhs_class);
                         let result = self.bitwise_i32(operation, lhs, rhs, miss);
                         reg(dst).set_i32(self.builder, result);
                     }
@@ -16778,10 +18056,16 @@ impl Emitter<'_, '_> {
                         let result = self.compare_numbers_typed(
                             lhs_slot, lhs_ty, rhs_slot, rhs_ty, condition, false, miss,
                         );
+                        self.mark_slot_cache_non_owning(lhs_class);
+                        self.mark_slot_cache_non_owning(rhs_class);
                         reg(dst).set_bool(self.builder, result);
                     }
                     Binary::Add => {
                         self.add_typed(reg(dst), lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
+                        if lhs_ty.is_number() && rhs_ty.is_number() {
+                            self.mark_slot_cache_non_owning(lhs_class);
+                            self.mark_slot_cache_non_owning(rhs_class);
+                        }
                     }
                     _ => {
                         self.arithmetic_typed(
@@ -16793,6 +18077,8 @@ impl Emitter<'_, '_> {
                             rhs_ty,
                             miss,
                         );
+                        self.mark_slot_cache_non_owning(lhs_class);
+                        self.mark_slot_cache_non_owning(rhs_class);
                     }
                 }
             }
@@ -16808,7 +18094,9 @@ impl Emitter<'_, '_> {
                     );
                     return Some(self.builder.ins().bxor_imm(equal, 1));
                 }
-                return Some(self.compare_numbers_typed(
+                let lhs_class = frame.classes.register(op_index, lhs);
+                let rhs_class = frame.classes.register(op_index, rhs);
+                let result = self.compare_numbers_typed(
                     reg(lhs),
                     reg_ty(lhs),
                     reg(rhs),
@@ -16816,7 +18104,10 @@ impl Emitter<'_, '_> {
                     condition,
                     true,
                     miss,
-                ));
+                );
+                self.mark_slot_cache_non_owning(lhs_class);
+                self.mark_slot_cache_non_owning(rhs_class);
+                return Some(result);
             }
             Primitive::BooleanBranch(src, sense) => {
                 if frame
@@ -16904,6 +18195,123 @@ impl Emitter<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn read_boxed_f64_pair_fast(
+        &mut self,
+        lhs: Pair,
+        lhs_kind: Value,
+        lhs_ty: KnownType,
+        rhs: Pair,
+        rhs_kind: Value,
+        rhs_ty: KnownType,
+        non_number: Block,
+    ) -> (Value, Value) {
+        let lhs_is_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            lhs_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let rhs_is_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            rhs_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let both_float = self.builder.ins().band(lhs_is_float, rhs_is_float);
+        let fast = self.builder.create_block();
+        let mixed = self.builder.create_block();
+        self.builder.set_cold_block(mixed);
+        let ready = self.builder.create_block();
+        self.builder.append_block_param(ready, types::F64);
+        self.builder.append_block_param(ready, types::F64);
+        self.builder.ins().brif(both_float, fast, &[], mixed, &[]);
+
+        self.builder.switch_to_block(fast);
+        let lf = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), lhs.bits);
+        let rf = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), rhs.bits);
+        self.builder.ins().jump(ready, &[lf.into(), rf.into()]);
+
+        self.builder.switch_to_block(mixed);
+        if !lhs_ty.is_number() {
+            let lhs_bad = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                lhs_kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(lhs_bad, non_number);
+        }
+        if !rhs_ty.is_number() {
+            let rhs_bad = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                rhs_kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(rhs_bad, non_number);
+        }
+        let l_low = self.builder.ins().ireduce(types::I32, lhs.bits);
+        let l_conv = self.builder.ins().fcvt_from_sint(types::F64, l_low);
+        let l_orig = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), lhs.bits);
+        let l_val = self.builder.ins().select(lhs_is_float, l_orig, l_conv);
+        let r_low = self.builder.ins().ireduce(types::I32, rhs.bits);
+        let r_conv = self.builder.ins().fcvt_from_sint(types::F64, r_low);
+        let r_orig = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), rhs.bits);
+        let r_val = self.builder.ins().select(rhs_is_float, r_orig, r_conv);
+        self.builder
+            .ins()
+            .jump(ready, &[l_val.into(), r_val.into()]);
+
+        self.builder.switch_to_block(ready);
+        let &[left, right] = self.builder.block_params(ready) else {
+            unreachable!()
+        };
+        (left, right)
+    }
+
+    fn read_non_int32_boxed_f64(
+        &mut self,
+        pair: Pair,
+        kind: Value,
+        ty: KnownType,
+        non_number: Block,
+    ) -> Value {
+        // Caller proved `kind != JIT_INT32_TAG`, so any numeric value here is
+        // already an unboxed IEEE-754 f64 with no int32 conversion needed.
+        if !ty.is_number() {
+            let bad = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(bad, non_number);
+        }
+        self.builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), pair.bits)
+    }
+
+    fn is_boxed_unknown_or_number(slot: RegSlot, ty: KnownType) -> bool {
+        matches!(slot, RegSlot::Boxed(_))
+            && !ty.is_int32()
+            && !ty.is_float()
+            && ty.as_const_i32().is_none()
+            && ty.as_const_f64().is_none()
+    }
+
+    fn is_known_int32_operand(slot: RegSlot, ty: KnownType) -> bool {
+        matches!(slot, RegSlot::I32(_)) || ty.is_int32() || ty.as_const_i32().is_some()
+    }
+
     fn add_typed(
         &mut self,
         dst: RegSlot,
@@ -16918,6 +18326,40 @@ impl Emitter<'_, '_> {
             let right = self.read_f64(rhs_slot, rhs_ty, miss);
             let result = self.builder.ins().fadd(left, right);
             dst.set_f64(self.builder, result);
+            return;
+        }
+        if lhs_ty.is_float() || rhs_ty.is_float() {
+            let string = self.builder.create_block();
+            self.builder.set_cold_block(string);
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, WORD);
+            self.builder.append_block_param(joined, WORD);
+            let zero = self.word(0);
+
+            let left = self.read_f64(lhs_slot, lhs_ty, string);
+            let right = self.read_f64(rhs_slot, rhs_ty, string);
+            let result = self.builder.ins().fadd(left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(string);
+            let lhs = lhs_slot.get_pair(self.builder);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let owner = self.helper(
+                self.signatures.global,
+                concat_strings as *const () as usize,
+                &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
+            );
+            self.require_nonzero(owner, miss);
+            self.invalidate_slot_cache_gc();
+            let value = self.root_value(owner);
+            self.builder
+                .ins()
+                .jump(joined, &[value.bits.into(), value.owner.into()]);
+
+            self.builder.switch_to_block(joined);
+            let pair = Pair::block_params(self.builder, joined);
+            dst.set_pair(self.builder, pair);
             return;
         }
         if lhs_ty.is_int32() && rhs_ty.is_int32() {
@@ -16951,20 +18393,69 @@ impl Emitter<'_, '_> {
             let joined = self.builder.create_block();
             self.builder.append_block_param(joined, WORD);
 
-            let left = self.read_i32(lhs_slot, lhs_ty, float);
-            let right = self.read_i32(rhs_slot, rhs_ty, float);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, float);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into()]);
+            if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+                && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+            {
+                let int_block = self.builder.create_block();
+                let int_ovf = self.builder.create_block();
+                self.builder.set_cold_block(int_ovf);
+                let lhs = lhs_slot.get_pair(self.builder);
+                let rhs = rhs_slot.get_pair(self.builder);
+                let lhs_kind = self.kind(lhs.bits);
+                let rhs_kind = self.kind(rhs.bits);
+                let lhs_int = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    lhs_kind,
+                    JsValue::JIT_INT32_TAG as i64,
+                );
+                let rhs_int = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    rhs_kind,
+                    JsValue::JIT_INT32_TAG as i64,
+                );
+                let both_int = self.builder.ins().band(lhs_int, rhs_int);
+                self.builder
+                    .ins()
+                    .brif(both_int, int_block, &[], float, &[]);
 
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
-            let sum = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(sum);
-            self.builder.ins().jump(joined, &[bits.into()]);
+                self.builder.switch_to_block(int_block);
+                let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+                let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+                let (result, needs_float) =
+                    checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+                self.check(needs_float, int_ovf);
+                let bits = self.integer_value(result).bits;
+                self.builder.ins().jump(joined, &[bits.into()]);
+
+                self.builder.switch_to_block(int_ovf);
+                let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+                let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+                let sum = self.builder.ins().fadd(lf, rf);
+                let bits = self.float_bits(sum);
+                self.builder.ins().jump(joined, &[bits.into()]);
+
+                self.builder.switch_to_block(float);
+                let (left, right) = self
+                    .read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
+                let sum = self.builder.ins().fadd(left, right);
+                let bits = self.float_bits(sum);
+                self.builder.ins().jump(joined, &[bits.into()]);
+            } else {
+                let left = self.read_i32(lhs_slot, lhs_ty, float);
+                let right = self.read_i32(rhs_slot, rhs_ty, float);
+                let (result, needs_float) =
+                    checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+                self.check(needs_float, float);
+                let bits = self.integer_value(result).bits;
+                self.builder.ins().jump(joined, &[bits.into()]);
+
+                self.builder.switch_to_block(float);
+                let left = self.read_f64(lhs_slot, lhs_ty, miss);
+                let right = self.read_f64(rhs_slot, rhs_ty, miss);
+                let sum = self.builder.ins().fadd(left, right);
+                let bits = self.float_bits(sum);
+                self.builder.ins().jump(joined, &[bits.into()]);
+            }
 
             self.builder.switch_to_block(joined);
             let pair = Pair::block_params_with_primitive(self.builder, joined);
@@ -16979,20 +18470,139 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         let zero = self.word(0);
 
-        let left = self.read_i32(lhs_slot, lhs_ty, float);
-        let right = self.read_i32(rhs_slot, rhs_ty, float);
-        let (result, needs_float) =
-            checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-        self.check(needs_float, float);
-        let bits = self.integer_value(result).bits;
-        self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let lhs = lhs_slot.get_pair(self.builder);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let rhs_kind = self.kind(rhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let both_int = self.builder.ins().band(lhs_int, rhs_int);
+            self.builder
+                .ins()
+                .brif(both_int, int_block, &[], float, &[]);
 
-        self.builder.switch_to_block(float);
-        let left = self.read_f64(lhs_slot, lhs_ty, string);
-        let right = self.read_f64(rhs_slot, rhs_ty, string);
-        let result = self.builder.ins().fadd(left, right);
-        let bits = self.float_bits(result);
-        self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+            self.check(needs_float, int_ovf);
+            let bits = self.integer_value(result).bits;
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.builder.ins().fadd(lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(float);
+            let (left, right) =
+                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, string);
+            let result = self.builder.ins().fadd(left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let lhs = lhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
+
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.read_i32(rhs_slot, rhs_ty, miss);
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+            self.check(needs_float, int_ovf);
+            let bits = self.integer_value(result).bits;
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.builder.ins().fadd(lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(float);
+            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, string);
+            let right = self.read_f64(rhs_slot, rhs_ty, string);
+            let result = self.builder.ins().fadd(left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let rhs_kind = self.kind(rhs.bits);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
+
+            self.builder.switch_to_block(int_block);
+            let left = self.read_i32(lhs_slot, lhs_ty, miss);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+            self.check(needs_float, int_ovf);
+            let bits = self.integer_value(result).bits;
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.builder.ins().fadd(lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, string);
+            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, string);
+            let result = self.builder.ins().fadd(left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+        } else {
+            let left = self.read_i32(lhs_slot, lhs_ty, float);
+            let right = self.read_i32(rhs_slot, rhs_ty, float);
+            let (result, needs_float) =
+                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
+            self.check(needs_float, float);
+            let bits = self.integer_value(result).bits;
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, string);
+            let right = self.read_f64(rhs_slot, rhs_ty, string);
+            let result = self.builder.ins().fadd(left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+        }
 
         self.builder.switch_to_block(string);
         let lhs = lhs_slot.get_pair(self.builder);
@@ -17014,34 +18624,14 @@ impl Emitter<'_, '_> {
         dst.set_pair(self.builder, pair);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn arithmetic_typed(
+    fn emit_int32_arithmetic_body(
         &mut self,
         operation: Binary,
-        dst: RegSlot,
-        lhs_slot: RegSlot,
-        lhs_ty: KnownType,
-        rhs_slot: RegSlot,
-        rhs_ty: KnownType,
-        miss: Block,
+        left: Value,
+        right: Value,
+        joined: Block,
+        overflow_float: Block,
     ) {
-        if lhs_ty.is_float() || rhs_ty.is_float() {
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
-            let result = match operation {
-                Binary::Sub => self.builder.ins().fsub(left, right),
-                Binary::Mul => self.builder.ins().fmul(left, right),
-                Binary::Div => self.builder.ins().fdiv(left, right),
-                _ => unreachable!("arithmetic operation"),
-            };
-            dst.set_f64(self.builder, result);
-            return;
-        }
-        let float = self.builder.create_block();
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, WORD);
-        let left = self.read_i32(lhs_slot, lhs_ty, float);
-        let right = self.read_i32(rhs_slot, rhs_ty, float);
         if matches!(operation, Binary::Div) {
             // An exact int32 quotient stays an int32, as in the VM. A zero
             // dividend with a negative divisor gives `-0`, so it divides as
@@ -17060,31 +18650,168 @@ impl Emitter<'_, '_> {
             let negative_zero = self.builder.ins().band(dividend_zero, divisor_negative);
             let traps = self.builder.ins().bor(divisor_zero, overflow);
             let traps = self.builder.ins().bor(traps, negative_zero);
-            self.check(traps, float);
+            self.check(traps, overflow_float);
             let quotient = self.builder.ins().sdiv(left, right);
             let product = self.builder.ins().imul(quotient, right);
             let inexact = self.builder.ins().icmp(IntCC::NotEqual, product, left);
-            self.check(inexact, float);
+            self.check(inexact, overflow_float);
             let bits = self.integer_value(quotient).bits;
             self.builder.ins().jump(joined, &[bits.into()]);
         } else {
             let (result, needs_float) =
                 checked_integer_arithmetic(self.builder, operation, left, right);
-            self.check(needs_float, float);
+            self.check(needs_float, overflow_float);
             let bits = self.integer_value(result).bits;
             self.builder.ins().jump(joined, &[bits.into()]);
         }
-        self.builder.switch_to_block(float);
-        let left = self.read_f64(lhs_slot, lhs_ty, miss);
-        let right = self.read_f64(rhs_slot, rhs_ty, miss);
-        let result = match operation {
+    }
+
+    fn emit_f64_arithmetic_op(&mut self, operation: Binary, left: Value, right: Value) -> Value {
+        match operation {
             Binary::Sub => self.builder.ins().fsub(left, right),
             Binary::Mul => self.builder.ins().fmul(left, right),
             Binary::Div => self.builder.ins().fdiv(left, right),
             _ => unreachable!("arithmetic operation"),
-        };
-        let bits = self.float_bits(result);
-        self.builder.ins().jump(joined, &[bits.into()]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arithmetic_typed(
+        &mut self,
+        operation: Binary,
+        dst: RegSlot,
+        lhs_slot: RegSlot,
+        lhs_ty: KnownType,
+        rhs_slot: RegSlot,
+        rhs_ty: KnownType,
+        miss: Block,
+    ) {
+        if lhs_ty.is_float() || rhs_ty.is_float() {
+            let left = self.read_f64(lhs_slot, lhs_ty, miss);
+            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let result = self.emit_f64_arithmetic_op(operation, left, right);
+            dst.set_f64(self.builder, result);
+            return;
+        }
+        let float = self.builder.create_block();
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let lhs = lhs_slot.get_pair(self.builder);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let rhs_kind = self.kind(rhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let both_int = self.builder.ins().band(lhs_int, rhs_int);
+            self.builder
+                .ins()
+                .brif(both_int, int_block, &[], float, &[]);
+
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+
+            self.builder.switch_to_block(float);
+            let (left, right) =
+                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
+            let result = self.emit_f64_arithmetic_op(operation, left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let lhs = lhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
+
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.read_i32(rhs_slot, rhs_ty, miss);
+            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+
+            self.builder.switch_to_block(float);
+            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, miss);
+            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let result = self.emit_f64_arithmetic_op(operation, left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let int_ovf = self.builder.create_block();
+            self.builder.set_cold_block(int_ovf);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let rhs_kind = self.kind(rhs.bits);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
+
+            self.builder.switch_to_block(int_block);
+            let left = self.read_i32(lhs_slot, lhs_ty, miss);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
+
+            self.builder.switch_to_block(int_ovf);
+            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
+            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
+            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, miss);
+            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, miss);
+            let result = self.emit_f64_arithmetic_op(operation, left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+        } else {
+            let left = self.read_i32(lhs_slot, lhs_ty, float);
+            let right = self.read_i32(rhs_slot, rhs_ty, float);
+            self.emit_int32_arithmetic_body(operation, left, right, joined, float);
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, miss);
+            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let result = self.emit_f64_arithmetic_op(operation, left, right);
+            let bits = self.float_bits(result);
+            self.builder.ins().jump(joined, &[bits.into()]);
+        }
         self.builder.switch_to_block(joined);
         let pair = Pair::block_params_with_primitive(self.builder, joined);
         dst.set_pair(self.builder, pair);
@@ -17179,15 +18906,89 @@ impl Emitter<'_, '_> {
         let float = self.builder.create_block();
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I8);
-        let left = self.read_i32(lhs_slot, lhs_ty, float);
-        let right = self.read_i32(rhs_slot, rhs_ty, float);
-        let result = self.builder.ins().icmp(condition, left, right);
-        self.builder.ins().jump(joined, &[result.into()]);
-        self.builder.switch_to_block(float);
-        let left = self.read_f64(lhs_slot, lhs_ty, miss);
-        let right = self.read_f64(rhs_slot, rhs_ty, miss);
-        let result = self.builder.ins().fcmp(float_cc, left, right);
-        self.builder.ins().jump(joined, &[result.into()]);
+        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let lhs = lhs_slot.get_pair(self.builder);
+            let rhs = rhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let rhs_kind = self.kind(rhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            let both_int = self.builder.ins().band(lhs_int, rhs_int);
+            self.builder
+                .ins()
+                .brif(both_int, int_block, &[], float, &[]);
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            let result = self.builder.ins().icmp(condition, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+            self.builder.switch_to_block(float);
+            let (left, right) =
+                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
+            let result = self.builder.ins().fcmp(float_cc, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
+            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let lhs = lhs_slot.get_pair(self.builder);
+            let lhs_kind = self.kind(lhs.bits);
+            let lhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
+            self.builder.switch_to_block(int_block);
+            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
+            let right = self.read_i32(rhs_slot, rhs_ty, miss);
+            let result = self.builder.ins().icmp(condition, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+            self.builder.switch_to_block(float);
+            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, miss);
+            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let result = self.builder.ins().fcmp(float_cc, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
+            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
+        {
+            let int_block = self.builder.create_block();
+            let rhs = rhs_slot.get_pair(self.builder);
+            let rhs_kind = self.kind(rhs.bits);
+            let rhs_int =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
+            self.builder.switch_to_block(int_block);
+            let left = self.read_i32(lhs_slot, lhs_ty, miss);
+            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
+            let result = self.builder.ins().icmp(condition, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, miss);
+            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, miss);
+            let result = self.builder.ins().fcmp(float_cc, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+        } else {
+            let left = self.read_i32(lhs_slot, lhs_ty, float);
+            let right = self.read_i32(rhs_slot, rhs_ty, float);
+            let result = self.builder.ins().icmp(condition, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+            self.builder.switch_to_block(float);
+            let left = self.read_f64(lhs_slot, lhs_ty, miss);
+            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let result = self.builder.ins().fcmp(float_cc, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+        }
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }

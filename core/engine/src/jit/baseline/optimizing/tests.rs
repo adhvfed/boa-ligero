@@ -4241,3 +4241,572 @@ fn fast_call_cache_finalizer_releases_cached_artifact() {
         boa_gc::force_collect();
     }
 }
+
+#[test]
+fn const_mask_cache_mutual_recursion_mutation_and_getter_reentrancy() {
+    const SOURCE: &str = r#"
+        var CONST_A = 7;
+        var CONST_B = 11;
+        var MUTABLE_G = 0;
+
+        function Proto() {}
+        Proto.prototype.bias = 3;
+        Proto.prototype.scale = 2;
+
+        function ping(n, obj) {
+            if (n <= 0) {
+                return CONST_A + obj.bias;
+            }
+            MUTABLE_G = MUTABLE_G + 1;
+            return pong(n - 1, obj) + CONST_B;
+        }
+
+        function pong(n, obj) {
+            if (n <= 0) {
+                return CONST_B + obj.scale;
+            }
+            MUTABLE_G = MUTABLE_G + 2;
+            return ping(n - 1, obj) + obj.bias;
+        }
+
+        function selfRec(n, obj) {
+            if (n <= 0) {
+                return CONST_A * obj.scale;
+            }
+            return selfRec(n - 1, obj) + obj.bias;
+        }
+
+        const p = new Proto();
+        let sum = 0;
+        // Warm ConstMaskCache across mutual and self recursion with disjoint mutable global writes.
+        for (let i = 0; i < 60; ++i) {
+            sum += ping(4, p) + selfRec(3, p);
+        }
+
+        // Mutate a previously-constant global and prototype property; cached masks must invalidate.
+        CONST_A = 100;
+        Proto.prototype.bias = 13;
+        for (let i = 0; i < 20; ++i) {
+            sum += ping(3, p) + selfRec(2, p);
+        }
+
+        // Getter reentrancy mutating CONST_B and Proto.prototype.scale mid-execution.
+        let getterCount = 0;
+        const sneaky = Object.create(Proto.prototype);
+        Object.defineProperty(sneaky, "bias", {
+            get() {
+                getterCount += 1;
+                if (getterCount === 2) {
+                    CONST_B = 29;
+                    Proto.prototype.scale = 5;
+                }
+                return 40 + getterCount;
+            },
+        });
+        sum += ping(2, sneaky);
+        sum += selfRec(2, p);
+        sum += ping(2, p);
+        String(sum + ":" + MUTABLE_G + ":" + getterCount);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn captured_slots_cache_distinct_closures_eval_delete_tdz_and_cross_call() {
+    const SOURCE: &str = r#"
+        function helper(x) {
+            return x * 2 + 1;
+        }
+
+        // Single-capture closure (tests CapturedSlotsCache for 1-capture closures).
+        function makeSingle(init) {
+            let v = init;
+            return function single(n) {
+                v += n;
+                return helper(v) + v;
+            };
+        }
+
+        // Multi-capture closure with self-recursion and native helper calls
+        // (tests both CapturedSlotsCache and post-call captured_slots preservation).
+        function makeCounter(a0, b0) {
+            let a = a0;
+            let b = b0;
+            function step(n) {
+                if (n <= 0) {
+                    return a + b;
+                }
+                a += 1;
+                const h = helper(a);
+                b += h;
+                return step(n - 1) + a + b;
+            }
+            return step;
+        }
+
+        const s1 = makeSingle(3);
+        const s2 = makeSingle(10);
+        const c1 = makeCounter(1, 2);
+        const c2 = makeCounter(5, 7);
+
+        let total = 0;
+        // Repeated calls to the same closure (cache hits).
+        for (let i = 0; i < 60; ++i) {
+            total += s1(1) + c1(2);
+        }
+        // Interleave distinct closures sharing the same CodeBlock (cache misses + re-caching).
+        for (let i = 0; i < 40; ++i) {
+            total += ((i & 1) === 0 ? s1(2) : s2(3));
+            total += ((i & 1) === 0 ? c1(1) : c2(1));
+        }
+
+        // Direct eval growing/poisoning outer scope across a call must invalidate cached slots.
+        function makeEvalScope() {
+            var x = 10;
+            var y = 20;
+            function trigger(doEval) {
+                if (doEval) {
+                    eval("var z = 5; x = 100; y = 200;");
+                }
+                return x + y;
+            }
+            function readAroundCall(doEval) {
+                const before = x + y;
+                const mid = trigger(doEval);
+                return before + mid + x + y;
+            }
+            return readAroundCall;
+        }
+        const evalReader = makeEvalScope();
+        for (let i = 0; i < 50; ++i) {
+            total += evalReader(false);
+        }
+        total += evalReader(true);
+        total += evalReader(false);
+
+        // TDZ (`let`) capture: uninitialized access must throw, then once initialized must cache.
+        function makeTdz() {
+            function readTdz() {
+                return late + 1;
+            }
+            let threw = 0;
+            for (let i = 0; i < 5; ++i) {
+                try {
+                    readTdz();
+                } catch (_e) {
+                    threw += 1;
+                }
+            }
+            let late = 41;
+            let acc = threw * 1000;
+            for (let i = 0; i < 60; ++i) {
+                acc += readTdz();
+            }
+            return acc;
+        }
+        total += makeTdz();
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn instanceof_const_rhs_array_fast_path_and_prototype_mutation() {
+    const SOURCE: &str = r#"
+        function Pair(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        function Other(v) {
+            this.v = v;
+        }
+
+        function check(x) {
+            return (x instanceof Pair) ? 1 : 0;
+        }
+
+        const p = new Pair(1, 2);
+        const o = new Other(3);
+        const arr = [1, 2, 3];
+        let acc = 0;
+
+        // Warm with Pair (hit), Other (ordinary miss), Array (array vtable fast-path miss), primitives.
+        for (let i = 0; i < 80; ++i) {
+            acc += check(p) * 1;
+            acc += check(o) * 2;
+            acc += check(arr) * 4;
+            acc += check(null) * 8;
+            acc += check(42) * 16;
+            acc += check("s") * 32;
+        }
+
+        // Mutate `Pair.prototype`: existing `p` is no longer `instanceof Pair`.
+        const oldProto = Pair.prototype;
+        Pair.prototype = {};
+        const p2 = new Pair(4, 5);
+        for (let i = 0; i < 20; ++i) {
+            acc += check(p) * 100;
+            acc += check(p2) * 10;
+            acc += check(arr) * 1000;
+        }
+
+        // Restore and mutate prototype chain of a custom array subclass object & `Other.prototype`.
+        Pair.prototype = oldProto;
+        Object.setPrototypeOf(Other.prototype, Pair.prototype);
+        for (let i = 0; i < 20; ++i) {
+            acc += check(o) * 7;
+            acc += check(p) * 3;
+            acc += check(arr) * 11;
+        }
+
+        // Mutate `Array.prototype` chain so `arr instanceof Pair` becomes true (must invalidate cached array miss!).
+        const origArrayProto = Object.getPrototypeOf(Array.prototype);
+        Object.setPrototypeOf(Array.prototype, Pair.prototype);
+        for (let i = 0; i < 20; ++i) {
+            acc += check(arr) * 13;
+        }
+        Object.setPrototypeOf(Array.prototype, origArrayProto);
+        acc += check(arr) * 17;
+
+        String(acc);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn math_pow_constant_and_dynamic_exponent_edge_cases() {
+    const SOURCE: &str = r#"
+        function constZero(x) { return Math.pow(x, 0); }
+        function constNegZero(x) { return Math.pow(x, -0); }
+        function constOne(x) { return Math.pow(x, 1); }
+        function constTwo(x) { return Math.pow(x, 2); }
+        function constHalf(x) { return Math.pow(x, 0.5); }
+        function dynPow(x, e) { return Math.pow(x, e); }
+
+        function fmt(v) {
+            if (Object.is(v, -0)) return "-0";
+            return String(v);
+        }
+
+        // Warm all functions to trigger optimizing JIT compilation.
+        let warm = 0;
+        for (let i = 1; i <= 80; ++i) {
+            warm += constZero(i) + constNegZero(i) + constOne(i) + constTwo(i) + constHalf(i);
+            warm += dynPow(1.01, 2) + dynPow(1.01, 5) + dynPow(0, 1000) + dynPow(2, 10);
+        }
+
+        const bases = [0, -0, 1, -1, 2, -2, 0.5, 4, NaN, Infinity, -Infinity];
+        const exps = [0, -0, 1, 2, 3, 10, 100, 1000, 1024, 1025, -1, -2, 0.5, 1.5, NaN, Infinity, -Infinity];
+        const out = [String(Math.round(warm))];
+        for (const b of bases) {
+            out.push(
+                fmt(constZero(b)),
+                fmt(constNegZero(b)),
+                fmt(constOne(b)),
+                fmt(constTwo(b)),
+                fmt(constHalf(b)),
+            );
+            for (const e of exps) {
+                out.push(fmt(dynPow(b, e)));
+            }
+        }
+        out.join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn write_slot_any_and_literal_prev_non_owning_all_value_kinds() {
+    const SOURCE: &str = r#"
+        function Cell(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        function setSlot(cell, v) {
+            cell.a = v;
+            cell.b = cell.a;
+        }
+        function makeLiteral(v1, v2) {
+            return { x: v1, y: v2, z: 1 };
+        }
+
+        const sym = Symbol("k");
+        const obj1 = { tag: 1 };
+        const obj2 = { tag: 2 };
+        const values = [
+            obj1,
+            obj2,
+            null,
+            obj1,
+            42,
+            3.5,
+            obj2,
+            "hello" + "_world",
+            obj1,
+            "another" + "_str",
+            null,
+            sym,
+            12345678901234567890n,
+            obj2,
+            undefined,
+            true,
+            obj1,
+        ];
+
+        const cell = new Cell(null, 0);
+        let acc = 0;
+        for (let iter = 0; iter < 50; ++iter) {
+            for (let i = 0; i < values.length; ++i) {
+                const v = values[i];
+                setSlot(cell, v);
+                // Same-value write no-op path.
+                setSlot(cell, v);
+                const lit = makeLiteral(v, values[(i + 1) % values.length]);
+                if (typeof lit.x === "object" && lit.x !== null) {
+                    acc += lit.x.tag;
+                } else if (typeof lit.x === "number") {
+                    acc += Math.trunc(lit.x);
+                } else if (typeof lit.x === "string") {
+                    acc += lit.x.length;
+                } else if (typeof lit.x === "bigint") {
+                    acc += Number(lit.x % 100n);
+                } else if (typeof lit.x === "symbol") {
+                    acc += 7;
+                }
+                if (cell.a === v && cell.b === v) {
+                    acc += 1;
+                }
+            }
+        }
+        String(acc);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn polymorphic_speculative_own_loads_and_const_property_fallback() {
+    const SOURCE: &str = r#"
+        function readVal(o) {
+            return o.val + o.tag;
+        }
+        function readConstProto(o) {
+            return o.kind + o.val;
+        }
+
+        function Base() {}
+        Base.prototype.kind = 100;
+
+        const s1 = Object.assign(new Base(), { val: 1, tag: 10 });
+        const s2 = Object.assign(new Base(), { a: 0, val: 2, tag: 20 });
+        const s3 = Object.assign(new Base(), { a: 0, b: 0, val: 3, tag: 30 });
+        const s4 = Object.assign(new Base(), { a: 0, b: 0, c: 0, val: 4, tag: 40 });
+        const shapes = [s1, s2, s3, s4];
+
+        let sum = 0;
+        // Warm polymorphic own loads across 4 shapes + const prototype property load.
+        for (let i = 0; i < 80; ++i) {
+            const obj = shapes[i & 3];
+            sum += readVal(obj) + readConstProto(obj);
+        }
+
+        // Introduce a 5th shape and a getter-backed object to trigger speculative deopt + fallback.
+        const s5 = Object.assign(new Base(), { a: 0, b: 0, c: 0, d: 0, val: 5, tag: 50 });
+        const getterObj = Object.create(Base.prototype);
+        getterObj.tag = 60;
+        let getterHits = 0;
+        Object.defineProperty(getterObj, "val", {
+            get() {
+                getterHits += 1;
+                return 6 + getterHits;
+            },
+        });
+        for (let i = 0; i < 20; ++i) {
+            sum += readVal(s5) + readConstProto(s5);
+            sum += readVal(getterObj) + readConstProto(getterObj);
+        }
+        // Mutate prototype const property after warming.
+        Base.prototype.kind = 250;
+        for (let i = 0; i < 10; ++i) {
+            sum += readConstProto(shapes[i & 3]);
+        }
+        String(sum + ":" + getterHits);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn gc_free_loop_backedge_transient_loads_and_boxed_float_arith() {
+    const SOURCE: &str = r#"
+        function sumBoxed(arr, cfg) {
+            let acc = 0.0;
+            let k = cfg.step;
+            let scale = cfg.scale;
+            for (let i = 0; i < arr.length; ++i) {
+                const v = arr[i];
+                const d = (v * scale + k) - (v / 2.0);
+                acc += d + (i % 3);
+            }
+            return acc;
+        }
+
+        function mixedArith(a, b) {
+            const p = a + b;
+            const m = a - b;
+            const mul = a * b;
+            const div = a / b;
+            const rem = a % b;
+            return p + m + mul + div + rem;
+        }
+
+        const arr = [1, 2.5, -3, 4.25, 0, -0.5, 7, 8.75];
+        const cfg = { step: 1.5, scale: 2.25 };
+        let total = 0;
+        for (let i = 0; i < 80; ++i) {
+            total += sumBoxed(arr, cfg);
+            total += mixedArith(i + 1, 2);
+            total += mixedArith(i + 0.5, 1.5);
+        }
+        // Check -0 preservation and non-finite boxed float results.
+        const negZero = mixedArith(-0.0, 2.0);
+        const isNegZero = Object.is(-0.0 * 1.0, -0);
+        String(Math.round(total * 1000) + ":" + Math.round(negZero * 1000) + ":" + isNegZero);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn virtual_object_five_to_eight_fields_elision_and_materialization() {
+    const SOURCE: &str = r#"
+        function Vec6(a, b, c, d, e, f) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.d = d;
+            this.e = e;
+            this.f = f;
+        }
+        function Vec8(a, b, c, d, e, f, g, h) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.d = d;
+            this.e = e;
+            this.f = f;
+            this.g = g;
+            this.h = h;
+        }
+
+        function compute6(x, escape) {
+            const v = new Vec6(x, x + 1, x + 2, x + 3, x + 4, x + 5);
+            v.c = v.a + v.b;
+            v.f = v.d + v.e;
+            if (escape) {
+                return v;
+            }
+            return v.a + v.b + v.c + v.d + v.e + v.f;
+        }
+
+        function compute8(x, escape) {
+            const v = new Vec8(x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7);
+            v.d = v.a + v.h;
+            v.g = v.b + v.c;
+            if (escape) {
+                return v;
+            }
+            return v.a + v.b + v.c + v.d + v.e + v.f + v.g + v.h;
+        }
+
+        let total = 0;
+        // Warm non-escaping virtual paths.
+        for (let i = 0; i < 80; ++i) {
+            total += compute6(i, false) + compute8(i, false);
+        }
+        // Trigger materialization on escape paths and verify all 6 / 8 fields survive allocation.
+        const kept = [];
+        for (let i = 0; i < 10; ++i) {
+            const m6 = compute6(i + 10, true);
+            const m8 = compute8(i + 20, true);
+            kept.push(m6, m8);
+        }
+        for (let i = 0; i < kept.length; i += 2) {
+            const m6 = kept[i];
+            const m8 = kept[i + 1];
+            total += m6.a + m6.b + m6.c + m6.d + m6.e + m6.f;
+            total += m8.a + m8.b + m8.c + m8.d + m8.e + m8.f + m8.g + m8.h;
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}

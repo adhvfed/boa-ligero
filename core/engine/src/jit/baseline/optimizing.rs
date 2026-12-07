@@ -140,6 +140,7 @@ struct Activation {
     deopted_ic_code: u64,
     deopted_ic_pc: usize,
     deopted_ic_allow_retry: u8,
+    const_gen: *mut u64,
     roots: RootSlots,
 }
 
@@ -192,6 +193,16 @@ impl ObjectRoots {
 }
 
 impl Activation {
+    #[inline]
+    pub(super) fn bump_const_gen(&self) {
+        // SAFETY: `const_gen` points to `Tier::const_gen`'s heap-allocated `Cell<u64>`,
+        // which stays live and single-threaded for the entire activation.
+        unsafe {
+            let next = (*self.const_gen).wrapping_add(1);
+            *self.const_gen = if next == 0 { 1 } else { next };
+        }
+    }
+
     fn objects_is_full(&self) -> bool {
         // SAFETY: `objects` remains valid for the duration of the activation.
         unsafe { (*self.objects).is_full() }
@@ -289,6 +300,7 @@ struct SavedFrame {
     function: *const Function,
     inputs: *const Value,
     pc: usize,
+    next_pc: usize,
     state: *const MaybeUninit<Value>,
     operands: usize,
     loop_iterations: MaybeUninit<u64>,
@@ -1455,6 +1467,7 @@ struct PreparedEntry {
     artifact: Gc<Artifact>,
     max_frame_stack: Rc<Cell<usize>>,
     profile: *const Profile,
+    const_gen: *mut u64,
     #[cfg(test)]
     collect: bool,
 }
@@ -2346,7 +2359,11 @@ fn try_fast_call(
     let may_materialize = callee_artifact.may_materialize() || vm_environments.is_some();
     let prev_active = unsafe { (*activation).active_frame };
     let prev_environments = unsafe { (*activation).active_environments };
-    let (_, next_pc) = caller_fn.code().bytecode.next_instruction(frame.pc);
+    let next_pc = if frame.next_pc != 0 {
+        frame.next_pc
+    } else {
+        caller_fn.code().bytecode.next_instruction(frame.pc).1
+    };
     let active = ActiveFrame {
         parent: prev_active,
         function: frame.function,
@@ -2474,7 +2491,10 @@ fn try_fast_call(
                 environments,
             );
         }
+        // SAFETY: `activation` stays live for the duration of `call_boundary`.
+        unsafe { (&*activation).bump_const_gen() };
         let exec_result = ctx.run_interpreter_until_frame_depth(depth);
+        unsafe { (&*activation).bump_const_gen() };
         let status = ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result);
         if status > u64::from(u32::MAX) {
             boundary.outcome = Some(Outcome::Status(status));
@@ -3095,6 +3115,20 @@ pub(in crate::jit) struct Tier {
     warm_loops: FxHashSet<u64>,
     warm_loop_heat: FxHashMap<u64, (u32, u64)>,
     max_frame_stack: Rc<Cell<usize>>,
+    /// Monotonic generation bumped on every top-level optimizing-JIT entry,
+    /// boundary exit, and mutation that could invalidate cached const globals,
+    /// inherited prototype slots, or `instanceof` prototype chains.
+    const_gen: Box<Cell<u64>>,
+    /// `SharedShape` pointers depended on by any compiled artifact's `ConstMaskCache`.
+    const_shared_shapes: FxHashSet<usize>,
+    /// `SharedShape` pointers written by fast-path speculative `Step::Store`
+    /// in compiled artifacts that omit `const_gen` bumps on those writes.
+    written_shared_shapes: FxHashSet<usize>,
+    /// `(object_addr, slot_index)` pairs depended on by any compiled artifact's `ConstMaskCache`.
+    const_global_slots: FxHashSet<(usize, u32)>,
+    /// `(object_addr, slot_index)` pairs written by fast-path `store_global`
+    /// in compiled artifacts that omit `const_gen` bumps on those writes.
+    written_global_slots: FxHashSet<(usize, u32)>,
     work: usize,
     code_bytes: usize,
     serial: usize,
@@ -3144,6 +3178,11 @@ impl Drop for Tier {
 }
 
 impl Tier {
+    #[inline]
+    pub(super) fn const_gen_ptr(&self) -> *mut u64 {
+        self.const_gen.as_ptr()
+    }
+
     pub(in crate::jit) fn from_env() -> Option<Box<Self>> {
         if cfg!(feature = "trace") {
             return None;
@@ -3175,6 +3214,11 @@ impl Tier {
             warm_loops: FxHashSet::default(),
             warm_loop_heat: FxHashMap::default(),
             max_frame_stack: Rc::new(Cell::new(1)),
+            const_gen: Box::new(Cell::new(1)),
+            const_shared_shapes: FxHashSet::default(),
+            written_shared_shapes: FxHashSet::default(),
+            const_global_slots: FxHashSet::default(),
+            written_global_slots: FxHashSet::default(),
             work: 0,
             code_bytes: 0,
             serial: 0,
@@ -4312,6 +4356,7 @@ impl Tier {
                         artifact: Gc::clone(artifact),
                         max_frame_stack: Rc::clone(&self.max_frame_stack),
                         profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+                        const_gen: self.const_gen_ptr(),
                         #[cfg(test)]
                         collect: self.collect,
                     });
@@ -4440,6 +4485,7 @@ impl Tier {
             artifact,
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            const_gen: self.const_gen_ptr(),
             #[cfg(test)]
             collect: self.collect,
         })
@@ -4657,6 +4703,7 @@ impl Tier {
             artifact,
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            const_gen: self.const_gen_ptr(),
             #[cfg(test)]
             collect: self.collect,
         };
@@ -4789,6 +4836,7 @@ impl Tier {
             artifact,
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            const_gen: self.const_gen_ptr(),
             #[cfg(test)]
             collect: self.collect,
         };
@@ -5173,6 +5221,9 @@ impl PreparedEntry {
             (&raw mut (*ptr).deopted_ic_code).write(0);
             (&raw mut (*ptr).deopted_ic_pc).write(0);
             (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
+            let next_gen = (*self.const_gen).wrapping_add(1);
+            *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
+            (&raw mut (*ptr).const_gen).write(self.const_gen);
             (&raw mut (*ptr).roots.len).write(Cell::new(0));
             activation_slot.0.assume_init_mut()
         };

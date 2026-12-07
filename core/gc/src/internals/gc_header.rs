@@ -11,7 +11,7 @@ pub(crate) const NON_ROOTS_MASK: u32 = !MARK_BITS;
 /// increments (whose overflow guard triggers at `new_rc <= 0`, i.e., `0x7fff_ffff -> 0x8000_0000`),
 /// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()`.
 pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
-const REF_COUNT_MASK: u32 = CAN_RESURRECT_BIT - 1;
+pub(crate) const REF_COUNT_MASK: u32 = CAN_RESURRECT_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
