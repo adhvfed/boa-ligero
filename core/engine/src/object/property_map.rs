@@ -233,66 +233,48 @@ impl IndexedProperties {
         }
     }
 
-    /// Finalizes GC references and drops non-GC resources in a single pass during fused
-    /// non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`).
-    ///
-    /// # Safety
-    ///
-    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
-    /// must not be used or dropped afterwards.
     #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self, cascade: &boa_gc::CascadeSink) {
-        if self.is_empty_dense_i32() {
-            return;
+    #[inline(never)]
+    unsafe fn finalize_and_drop_dense_elements(
+        vec: &mut ThinVec<JsValue>,
+        cascade: &boa_gc::CascadeSink,
+    ) {
+        let len = vec.len();
+        if len > 0 {
+            let data = vec.as_mut_ptr();
+            // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
+            // `ThinVec::drop` frees it without re-dropping elements.
+            unsafe { vec.set_len(0) };
+            let mut cursor = cascade.cursor();
+            let mut slot = data;
+            // SAFETY: `data..end` spans all `len` initialized `JsValue` elements.
+            let end = unsafe { data.add(len) };
+            while slot < end {
+                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
+                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
+                    let value = unsafe { &mut *slot };
+                    if value.is_string() {
+                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+                        unsafe { value.drop_string_in_place() };
+                    } else {
+                        // SAFETY: Non-object heap pointer is dropped once before buffer free.
+                        unsafe { std::ptr::drop_in_place(value) };
+                    }
+                }
+                // SAFETY: `slot < end`, advancing within `data..=end`.
+                slot = unsafe { slot.add(1) };
+            }
+            cursor.finish();
         }
-        // SAFETY: Forwarded to caller's contract.
-        unsafe { self.finalize_and_drop_in_sweep_non_empty(cascade) };
+        // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
+        unsafe { std::ptr::drop_in_place(vec) };
     }
 
     #[cfg(not(feature = "trace"))]
+    #[cold]
     #[inline(never)]
-    unsafe fn finalize_and_drop_in_sweep_non_empty(&mut self, cascade: &boa_gc::CascadeSink) {
+    unsafe fn finalize_and_drop_sparse(&mut self) {
         match self {
-            Self::DenseI32(vec) => {
-                // SAFETY: `DenseI32` holds no GC references; free buffer once.
-                unsafe { std::ptr::drop_in_place(vec) };
-            }
-            Self::DenseF64(vec) => {
-                // SAFETY: `DenseF64` holds no GC references; free buffer once.
-                unsafe { std::ptr::drop_in_place(vec) };
-            }
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
-                let len = vec.len();
-                if len > 0 {
-                    let data = vec.as_mut_ptr();
-                    // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
-                    // `ThinVec::drop` frees it without re-dropping elements.
-                    unsafe { vec.set_len(0) };
-                    let mut cursor = cascade.cursor();
-                    let mut slot = data;
-                    // SAFETY: `data..end` spans all `len` initialized `JsValue` elements.
-                    let end = unsafe { data.add(len) };
-                    while slot < end {
-                        // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-                        if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
-                            let value = unsafe { &mut *slot };
-                            if value.is_string() {
-                                // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                                unsafe { value.drop_string_in_place() };
-                            } else {
-                                // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                                unsafe { std::ptr::drop_in_place(value) };
-                            }
-                        }
-                        // SAFETY: `slot < end`, advancing within `data..=end`.
-                        slot = unsafe { slot.add(1) };
-                    }
-                    cursor.finish();
-                }
-                // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
-                unsafe { std::ptr::drop_in_place(vec) };
-            }
             Self::HoleyElement(elements) => {
                 Trace::run_finalizer(&**elements);
                 // SAFETY: Caller guarantees `self` will not be dropped again.
@@ -311,6 +293,40 @@ impl IndexedProperties {
                 }
                 // SAFETY: Caller guarantees `self` will not be dropped again.
                 unsafe { std::ptr::drop_in_place(map) };
+            }
+            _ => unreachable!("expected sparse indexed properties"),
+        }
+    }
+
+    /// Finalizes GC references and drops non-GC resources in a single pass during fused
+    /// non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`) for non-empty storage.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
+    /// must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    pub(super) unsafe fn finalize_and_drop_in_sweep_non_empty(
+        &mut self,
+        cascade: &boa_gc::CascadeSink,
+    ) {
+        match self {
+            Self::DenseI32(vec) => {
+                // SAFETY: `DenseI32` holds no GC references; free buffer once.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseF64(vec) => {
+                // SAFETY: `DenseF64` holds no GC references; free buffer once.
+                unsafe { std::ptr::drop_in_place(vec) };
+            }
+            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+                // SAFETY: Forwarded to caller's contract.
+                unsafe { Self::finalize_and_drop_dense_elements(vec, cascade) };
+            }
+            Self::HoleyElement(_) | Self::SparseElement(_) | Self::SparseProperty(_) => {
+                // SAFETY: Forwarded to caller's contract.
+                unsafe { self.finalize_and_drop_sparse() };
             }
         }
     }
@@ -964,19 +980,28 @@ impl IndexedProperties {
         };
         let len = vec.len();
         let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
-        new_vec.extend(vec.iter().copied().map(f64::from));
-        let replaced = if key as usize == len {
+        let replaced = if len == 0 {
             new_vec.push(num);
             false
         } else {
-            new_vec[key as usize] = num;
-            true
+            new_vec.extend(vec.iter().copied().map(f64::from));
+            if key as usize == len {
+                new_vec.push(num);
+                false
+            } else {
+                new_vec[key as usize] = num;
+                true
+            }
         };
-        *self = Self::DenseF64(new_vec);
+        // SAFETY: `ThinVec<i32>::drop` cannot unwind; dropping `vec` directly and writing the
+        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
+        unsafe {
+            std::ptr::drop_in_place(vec);
+            std::ptr::write(self, Self::DenseF64(new_vec));
+        }
         replaced
     }
 
-    #[cold]
     #[inline(never)]
     fn widen_i32_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
         let Self::DenseI32(vec) = self else {
@@ -984,15 +1009,25 @@ impl IndexedProperties {
         };
         let len = vec.len();
         let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
-        new_vec.extend(vec.iter().copied().map(JsValue::from));
-        let replaced = if key as usize == len {
+        let replaced = if len == 0 {
             new_vec.push(value.clone());
             false
         } else {
-            new_vec[key as usize] = value.clone();
-            true
+            new_vec.extend(vec.iter().copied().map(JsValue::from));
+            if key as usize == len {
+                new_vec.push(value.clone());
+                false
+            } else {
+                new_vec[key as usize] = value.clone();
+                true
+            }
         };
-        *self = Self::DenseElement(new_vec);
+        // SAFETY: `ThinVec<i32>::drop` cannot unwind; dropping `vec` directly and writing the
+        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
+        unsafe {
+            std::ptr::drop_in_place(vec);
+            std::ptr::write(self, Self::DenseElement(new_vec));
+        }
         replaced
     }
 
@@ -1004,15 +1039,25 @@ impl IndexedProperties {
         };
         let len = vec.len();
         let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
-        new_vec.extend(vec.iter().copied().map(JsValue::from));
-        let replaced = if key as usize == len {
+        let replaced = if len == 0 {
             new_vec.push(value.clone());
             false
         } else {
-            new_vec[key as usize] = value.clone();
-            true
+            new_vec.extend(vec.iter().copied().map(JsValue::from));
+            if key as usize == len {
+                new_vec.push(value.clone());
+                false
+            } else {
+                new_vec[key as usize] = value.clone();
+                true
+            }
         };
-        *self = Self::DenseElement(new_vec);
+        // SAFETY: `ThinVec<f64>::drop` cannot unwind; dropping `vec` directly and writing the
+        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
+        unsafe {
+            std::ptr::drop_in_place(vec);
+            std::ptr::write(self, Self::DenseElement(new_vec));
+        }
         replaced
     }
 

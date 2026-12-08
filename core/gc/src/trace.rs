@@ -21,23 +21,25 @@ use crate::GcErasedPointer;
 /// A stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
+#[repr(C)]
 pub struct Tracer {
-    stack: Vec<GcErasedPointer>,
-    marked_count: usize,
+    cur: *mut GcErasedPointer,
+    end: *mut GcErasedPointer,
     mark_bit: u32,
+    base: *mut GcErasedPointer,
+    marked_count: usize,
 }
 
 /// Register-resident write cursor into [`Tracer`]'s mark stack.
 ///
-/// Keeps the backing buffer pointer, current length, and active mark epoch bit in local variables
-/// across a batch of unchecked enqueues so LLVM does not reload the buffer pointer or store
-/// `stack.len` after every pushed edge, writing `stack.len` back once when finished.
+/// Keeps the current write pointer and active mark epoch bit in local variables across a batch
+/// of unchecked enqueues so LLVM does not reload or store `Tracer::cur` after every pushed edge,
+/// writing `cur` back once when finished.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct MarkCursor<'a> {
     tracer: &'a mut Tracer,
-    ptr: *mut GcErasedPointer,
-    len: usize,
+    cur: *mut GcErasedPointer,
     mark_bit: u32,
 }
 
@@ -46,49 +48,81 @@ impl MarkCursor<'_> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `self.len < self.tracer.stack.capacity()` before calling this method.
+    /// The caller must ensure `self.cur < self.tracer.end` before calling this method.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub unsafe fn enqueue_gc_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
-        let node = gc.as_erased_pointer();
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.enqueue_erased_ptr_unchecked(gc.as_erased_pointer()) };
+    }
+
+    /// Marks `gc`'s box if unmarked and pushes it onto the mark stack without a capacity check.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `self.cur < self.tracer.end` before calling this method.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn enqueue_gc_erased_unchecked(&mut self, gc: &crate::GcErased) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.enqueue_erased_ptr_unchecked(gc.as_erased_pointer()) };
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn enqueue_erased_ptr_unchecked(&mut self, node: GcErasedPointer) {
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            debug_assert!(self.len < self.tracer.stack.capacity());
-            // SAFETY: Caller guarantees `self.len < capacity`.
+            // SAFETY: Caller guarantees `self.cur < self.tracer.end`.
             unsafe {
-                self.ptr.add(self.len).write(node);
+                debug_assert!(self.cur < self.tracer.end);
+                self.cur.write(node);
+                self.cur = self.cur.add(1);
             }
-            self.len += 1;
         }
     }
 
-    /// Commits the updated mark-stack length back to the owning [`Tracer`].
+    /// Commits the updated mark-stack cursor back to the owning [`Tracer`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finish(self) {
-        // SAFETY: Every slot in `..self.len` was initialized and `self.len <= capacity`.
-        unsafe { self.tracer.stack.set_len(self.len) };
+        self.tracer.cur = self.cur;
+    }
+}
+
+impl Drop for Tracer {
+    fn drop(&mut self) {
+        // SAFETY: `base <= cur <= end` within the same `Vec` allocation (or all equal dangling).
+        let cap = unsafe { self.end.offset_from(self.base).cast_unsigned() };
+        if cap != 0 {
+            let len = unsafe { self.cur.offset_from(self.base).cast_unsigned() };
+            // SAFETY: `base`, `len`, `cap` originated from `Vec<GcErasedPointer>`.
+            drop(unsafe { Vec::from_raw_parts(self.base, len, cap) });
+        }
     }
 }
 
 impl Tracer {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            stack: Vec::new(),
-            marked_count: 0,
-            mark_bit: crate::internals::MARK_A,
-        }
+        Self::from_vec(Vec::new(), crate::internals::MARK_A)
     }
 
     pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
         stack.clear();
+        let mut stack = std::mem::ManuallyDrop::new(stack);
+        let base = stack.as_mut_ptr();
+        let cap = stack.capacity();
+        // SAFETY: `base.add(cap)` is the one-past-the-end pointer of `stack`.
+        let end = unsafe { base.add(cap) };
         Self {
-            stack,
-            marked_count: 0,
+            cur: base,
+            end,
             mark_bit,
+            base,
+            marked_count: 0,
         }
     }
 
@@ -97,18 +131,49 @@ impl Tracer {
         self.mark_bit
     }
 
-    pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
-        self.stack
+    fn take_raw_vec(&mut self) -> Vec<GcErasedPointer> {
+        // SAFETY: `base <= cur <= end` within the same `Vec` allocation (or all equal dangling).
+        let cap = unsafe { self.end.offset_from(self.base).cast_unsigned() };
+        let len = unsafe { self.cur.offset_from(self.base).cast_unsigned() };
+        let base = self.base;
+        let dangling = NonNull::dangling().as_ptr();
+        self.base = dangling;
+        self.cur = dangling;
+        self.end = dangling;
+        if cap == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `base`, `len`, `cap` originated from `Vec<GcErasedPointer>`.
+            unsafe { Vec::from_raw_parts(base, len, cap) }
+        }
+    }
+
+    fn store_raw_vec(&mut self, stack: Vec<GcErasedPointer>) {
+        let mut stack = std::mem::ManuallyDrop::new(stack);
+        let base = stack.as_mut_ptr();
+        let len = stack.len();
+        let cap = stack.capacity();
+        self.base = base;
+        // SAFETY: `len <= cap` for a valid `Vec`.
+        self.cur = unsafe { base.add(len) };
+        self.end = unsafe { base.add(cap) };
+    }
+
+    pub(crate) fn into_vec(mut self) -> Vec<GcErasedPointer> {
+        let vec = self.take_raw_vec();
+        std::mem::forget(self);
+        vec
     }
 
     pub(crate) fn take_stack(&mut self) -> Vec<GcErasedPointer> {
-        debug_assert_eq!(self.stack.len(), 0);
-        std::mem::take(&mut self.stack)
+        debug_assert_eq!(self.cur, self.base);
+        self.take_raw_vec()
     }
 
     pub(crate) fn restore_stack(&mut self, mut stack: Vec<GcErasedPointer>) {
+        drop(self.take_raw_vec());
         stack.clear();
-        self.stack = stack;
+        self.store_raw_vec(stack);
     }
 
     #[inline]
@@ -124,15 +189,19 @@ impl Tracer {
     #[cold]
     #[inline(never)]
     fn push_slow(&mut self, node: GcErasedPointer) {
-        self.stack.push(node);
+        let mut vec = self.take_raw_vec();
+        vec.push(node);
+        self.store_raw_vec(vec);
     }
 
     /// Returns how many additional nodes can be enqueued without reallocating the mark stack.
     #[doc(hidden)]
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     #[must_use]
     pub fn remaining_capacity(&self) -> usize {
-        self.stack.capacity() - self.stack.len()
+        // SAFETY: `self.cur <= self.end` within the same backing allocation.
+        unsafe { self.end.offset_from(self.cur).cast_unsigned() }
     }
 
     /// Ensures the mark stack can hold at least `additional` more nodes without reallocating.
@@ -140,7 +209,9 @@ impl Tracer {
     #[cold]
     #[inline(never)]
     pub fn reserve(&mut self, additional: usize) {
-        self.stack.reserve(additional);
+        let mut vec = self.take_raw_vec();
+        vec.reserve(additional);
+        self.store_raw_vec(vec);
     }
 
     /// Opens a register-resident write cursor into the mark stack for batch unchecked enqueues.
@@ -148,13 +219,11 @@ impl Tracer {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn unchecked_cursor(&mut self) -> MarkCursor<'_> {
-        let ptr = self.stack.as_mut_ptr();
-        let len = self.stack.len();
+        let cur = self.cur;
         let mark_bit = self.mark_bit;
         MarkCursor {
             tracer: self,
-            ptr,
-            len,
+            cur,
             mark_bit,
         }
     }
@@ -173,12 +242,11 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            let len = self.stack.len();
-            debug_assert!(len < self.stack.capacity());
-            // SAFETY: Caller guarantees `len < capacity`.
+            debug_assert!(self.cur < self.end);
+            // SAFETY: Caller guarantees `self.cur < self.end`.
             unsafe {
-                self.stack.as_mut_ptr().add(len).write(node);
-                self.stack.set_len(len + 1);
+                self.cur.write(node);
+                self.cur = self.cur.add(1);
             }
         }
     }
@@ -189,12 +257,11 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            let len = self.stack.len();
-            if len < self.stack.capacity() {
-                // SAFETY: `len < capacity`, so the slot is within the allocated buffer.
+            if self.cur < self.end {
+                // SAFETY: `self.cur < self.end`, so the slot is within the allocated buffer.
                 unsafe {
-                    self.stack.as_mut_ptr().add(len).write(node);
-                    self.stack.set_len(len + 1);
+                    self.cur.write(node);
+                    self.cur = self.cur.add(1);
                 }
             } else {
                 self.push_slow(node);
@@ -234,20 +301,21 @@ impl Tracer {
     /// All pointers inside the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
         let mut count = 0usize;
-        let mut len = self.stack.len();
-        while len > 0 {
-            len -= 1;
-            // SAFETY: `len` is in bounds of `self.stack`, and all queued pointers are valid.
+        let mut cur = self.cur;
+        let mut base = self.base;
+        while cur > base {
+            // SAFETY: `cur > base`, so `cur.sub(1)` holds an initialized queued pointer.
             let node = unsafe {
-                let ptr = self.stack.as_ptr();
-                let node = *ptr.add(len);
-                self.stack.set_len(len);
-                if len > 0 {
-                    let next = (*ptr.add(len - 1)).as_ptr().cast::<u8>();
+                cur = cur.sub(1);
+                let node = *cur;
+                self.cur = cur;
+                if cur > base {
+                    let next = (*cur.sub(1)).as_ptr().cast::<u8>();
                     crate::prefetch_read(next);
+                    #[cfg(not(target_vendor = "apple"))]
                     crate::prefetch_read(next.wrapping_add(64));
-                    if len >= 3 {
-                        crate::prefetch_read((*ptr.add(len - 3)).as_ptr());
+                    if cur.offset_from(base) >= 3 {
+                        crate::prefetch_read((*cur.sub(3)).as_ptr());
                     }
                 }
                 node
@@ -258,15 +326,16 @@ impl Tracer {
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
             // Additionally, the node pointer is valid per the caller's guarantee.
-            unsafe { trace_fn(node, self) }
-            len = self.stack.len();
+            unsafe { trace_fn(node, self) };
+            cur = self.cur;
+            base = self.base;
         }
         self.marked_count += count;
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.stack.is_empty()
+        self.cur == self.base
     }
 }
 

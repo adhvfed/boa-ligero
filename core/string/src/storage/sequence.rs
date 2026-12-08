@@ -54,8 +54,10 @@ mod fast_cache {
     #[inline(always)]
     pub(super) fn try_get_fast() -> Option<*const UnsafeCell<SequenceCache>> {
         let token = apple_thread_token();
-        if SLOT.owner.load(Ordering::Relaxed) == token {
-            return Some(SLOT.ptr.load(Ordering::Relaxed));
+        let owner = SLOT.owner.load(Ordering::Relaxed);
+        let ptr = SLOT.ptr.load(Ordering::Relaxed);
+        if owner == token {
+            return Some(ptr);
         }
         None
     }
@@ -597,7 +599,14 @@ impl SequenceString<crate::Latin1> {
                     eq_short_bytes_le64(data, a.as_ptr(), a.len())
                         && eq_short_bytes_le64(data.add(a.len()), b.as_ptr(), b.len())
                 } {
-                    return cached.clone();
+                    // SAFETY: `cache.concat` only stores heap `SequenceString<Latin1>` entries
+                    // (`HeapHeader` prefix), never static strings.
+                    let refcount = unsafe { &cached.ptr.cast::<HeapHeader>().as_ref().refcount };
+                    let Some(count) = refcount.get().checked_add(1) else {
+                        std::process::abort();
+                    };
+                    refcount.set(count);
+                    return crate::JsString { ptr: cached.ptr };
                 }
             }
         }

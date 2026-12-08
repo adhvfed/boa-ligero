@@ -78,20 +78,30 @@ impl ObjectStorage {
         Self::is_inline_capacity(self.capacity)
     }
 
-    /// Creates an empty inline storage leasing `inline` with capacity `capacity`.
+    /// Creates an empty inline storage leasing `inline` with capacity `capacity`, also returning
+    /// its raw slot pointer so immediate initialization does not have to reload `self.data`.
     ///
     /// # Safety
     ///
     /// `inline` must lease at least `capacity * size_of::<JsValue>()` 8-byte-aligned bytes,
     /// with `1 <= capacity <= Self::MAX_INLINE_VALUES`.
-    #[inline]
-    pub(super) unsafe fn from_inline_empty(inline: RawTrailingStorage, capacity: usize) -> Self {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn from_inline_empty_with_ptr(
+        inline: RawTrailingStorage,
+        capacity: usize,
+    ) -> (Self, *mut JsValue) {
         debug_assert!((1..=Self::MAX_INLINE_VALUES).contains(&capacity));
-        Self {
-            data: inline.into_raw().cast(),
-            length: 0,
-            capacity: Self::inline_capacity(capacity),
-        }
+        let data: NonNull<JsValue> = inline.into_raw().cast();
+        let ptr = data.as_ptr();
+        (
+            Self {
+                data,
+                length: 0,
+                capacity: Self::inline_capacity(capacity),
+            },
+            ptr,
+        )
     }
 
     #[cold]
@@ -107,16 +117,14 @@ impl ObjectStorage {
     /// # Safety
     ///
     /// - `storage` must point to a freshly initialized empty inline [`ObjectStorage`] with
-    ///   `capacity` slots that no other code mutates concurrently.
+    ///   `capacity` slots at `dst` that no other code mutates concurrently.
     #[inline]
     pub(super) unsafe fn populate_inline_raw(
         storage: *mut Self,
+        dst: *mut JsValue,
         capacity: usize,
         mut values: impl Iterator<Item = JsValue>,
     ) {
-        // SAFETY: `storage` points to an initialized `ObjectStorage` with inline `data` of
-        // `capacity` uninitialized slots and `length == 0`.
-        let dst = unsafe { (*storage).data.as_ptr() };
         let mut len = 0usize;
         while len < capacity {
             let Some(value) = values.next() else {
@@ -143,31 +151,38 @@ impl ObjectStorage {
         }
     }
 
-    /// Populates a freshly-bound empty inline [`ObjectStorage`] from an exact-size iterator of
-    /// length `capacity` without an overflow branch.
+    /// Populates a freshly-bound empty inline [`ObjectStorage`] from an iterator known to yield
+    /// at most `capacity` values, without an overflow branch.
     ///
     /// # Safety
     ///
     /// - `storage` must point to a freshly initialized empty inline [`ObjectStorage`] with
-    ///   `capacity` slots that no other code mutates concurrently.
+    ///   `capacity <= Self::MAX_INLINE_VALUES` slots at `dst` that no other code mutates concurrently.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) unsafe fn populate_inline_exact_raw(
         storage: *mut Self,
+        dst: *mut JsValue,
         capacity: usize,
-        mut values: impl ExactSizeIterator<Item = JsValue>,
+        values: impl Iterator<Item = JsValue>,
     ) {
-        // SAFETY: `storage` points to an initialized `ObjectStorage` with inline `data` of
-        // `capacity` uninitialized slots and `length == 0`.
-        let dst = unsafe { (*storage).data.as_ptr() };
-        for len in 0..capacity {
-            let Some(value) = values.next() else {
+        debug_assert!(capacity <= Self::MAX_INLINE_VALUES);
+        if capacity > Self::MAX_INLINE_VALUES {
+            // SAFETY: Inline `ObjectStorage` capacity never exceeds `MAX_INLINE_VALUES`.
+            unsafe { std::hint::unreachable_unchecked() };
+        }
+        let mut len = 0usize;
+        for value in values {
+            if len == capacity {
                 break;
-            };
+            }
             // SAFETY: `len < capacity`, and `dst` owns `capacity` uninitialized slots.
+            // Updating `(*storage).length` on each write keeps GC tracing and unwind drop sound
+            // if `values.next()` collects or panics.
             unsafe {
                 dst.add(len).write(value);
-                (*storage).length = len + 1;
+                len += 1;
+                (*storage).length = len;
             }
         }
     }
@@ -358,27 +373,26 @@ impl ObjectStorage {
         }
     }
 
-    /// Finishes finalizing and dropping storage slots starting at `start_idx` during GC sweep
-    /// (`!boa_gc::finalizer_safe()`), where `start_idx` is already known to hold a non-object
-    /// pointer value.
+    /// Finishes finalizing and dropping storage slots in `slot..end` during GC sweep
+    /// (`!boa_gc::finalizer_safe()`), where `slot` is already known to hold a non-object
+    /// pointer value (or a `JsString` with refcount 1).
     ///
     /// # Safety
     ///
-    /// - `start_idx < self.length`, and slot `start_idx` must hold a non-object pointer `JsValue`.
-    /// - Slots `0..start_idx` must already be finalized/dropped; the caller must deallocate the
+    /// - `slot < end`, and `slot..end` must point to initialized `JsValue`s in `self`.
+    /// - Preceding slots must already be finalized/dropped; the caller must deallocate the
     ///   backing block afterwards and must not drop `self` again.
     #[cfg(not(feature = "trace"))]
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(super) unsafe fn finalize_and_drop_values_from(
-        &mut self,
-        start_idx: usize,
+    pub(super) unsafe fn finalize_and_drop_values_range(
+        mut slot: *mut JsValue,
+        end: *mut JsValue,
         cascade: &boa_gc::CascadeSink,
     ) {
-        let len = self.length;
-        let data = self.data.as_ptr();
-        // SAFETY: Caller guarantees `start_idx < len` and slot holds a non-object heap pointer.
-        let first = unsafe { &mut *data.add(start_idx) };
+        // SAFETY: Caller guarantees `slot < end` and `*slot` holds a non-object heap pointer
+        // or final-ref string.
+        let first = unsafe { &mut *slot };
         if first.is_string() {
             // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
             unsafe { first.drop_string_in_place() };
@@ -386,23 +400,28 @@ impl ObjectStorage {
             // SAFETY: Non-object heap pointer is dropped once before deallocating.
             unsafe { ptr::drop_in_place(first) };
         }
-        for i in (start_idx + 1)..len {
-            // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-            let value = unsafe { &mut *data.add(i) };
-            if value.has_pointer() {
-                if let Some(object) = value.as_object_borrowed() {
-                    object.finalize_with_cascade(cascade);
-                } else if value.is_string() {
+        // SAFETY: `slot < end`, advancing within `slot..=end`.
+        slot = unsafe { slot.add(1) };
+        if slot == end {
+            return;
+        }
+        let mut cursor = cascade.cursor();
+        while slot < end {
+            // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
+            let value = unsafe { &mut *slot };
+            if !unsafe { value.try_finalize_in_sweep_fast(&mut cursor) } {
+                if value.is_string() {
                     // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                    if !unsafe { value.try_drop_string_fast() } {
-                        unsafe { value.drop_string_in_place() };
-                    }
+                    unsafe { value.drop_string_in_place() };
                 } else {
                     // SAFETY: Non-object heap pointer is dropped once before deallocating.
                     unsafe { ptr::drop_in_place(value) };
                 }
             }
+            // SAFETY: `slot < end`, advancing within `slot..=end`.
+            slot = unsafe { slot.add(1) };
         }
+        cursor.finish();
     }
 
     /// Returns `true` if this storage directly owns its enclosing extended `GcBox`'s trailing

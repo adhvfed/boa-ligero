@@ -64,10 +64,22 @@ impl StaticJsStrings {
     #[inline]
     #[must_use]
     pub fn get_string(string: &JsStr<'_>) -> Option<JsString> {
-        if string.len() > MAX_STATIC_LENGTH {
+        if string.is_empty() {
+            return Some(Self::EMPTY_STRING);
+        }
+        if !may_be_static_str(string) {
             return None;
         }
 
+        let static_str = *RAW_STATICS_CACHE.get(string)?;
+        Some(JsString::from_static(static_str))
+    }
+
+    /// Gets the `JsString` corresponding to `string` assuming the caller already passed
+    /// `may_be_static_bytes` and checked `!string.is_empty()`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_string_cached(string: &JsStr<'_>) -> Option<JsString> {
         let static_str = *RAW_STATICS_CACHE.get(string)?;
         Some(JsString::from_static(static_str))
     }
@@ -77,7 +89,10 @@ impl StaticJsStrings {
     #[inline]
     #[must_use]
     pub fn get_js_str(string: &JsStr<'_>) -> Option<JsStr<'static>> {
-        if string.len() > MAX_STATIC_LENGTH {
+        if string.is_empty() {
+            return Some(RAW_STATICS[0].str);
+        }
+        if !may_be_static_str(string) {
             return None;
         }
 
@@ -230,6 +245,87 @@ pub(crate) const MAX_STATIC_LENGTH: usize = {
     }
     max
 };
+
+const _: () = assert!(
+    MAX_STATIC_LENGTH < u32::BITS as usize,
+    "MAX_STATIC_LENGTH must fit in a u32 bitmask"
+);
+
+/// Per-ASCII-byte bitmasks of valid static string lengths (bit `len` set iff a static string of
+/// length `len` starts with that byte).
+const STATIC_FIRST_LEN_MASK: [u32; 128] = {
+    let mut masks = [0u32; 128];
+    let mut i = 0;
+    while i < RAW_STATICS.len() {
+        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
+            panic!("all static strings must be Latin1");
+        };
+        let len = bytes.len();
+        if len > 0 {
+            let first = bytes[0];
+            assert!(first < 128, "all static strings must be ASCII");
+            masks[first as usize] |= 1u32 << len;
+        }
+        i += 1;
+    }
+    masks
+};
+
+/// Per-ASCII-byte bitmasks of valid static string lengths (bit `len` set iff a static string of
+/// length `len` ends with that byte).
+const STATIC_LAST_LEN_MASK: [u32; 128] = {
+    let mut masks = [0u32; 128];
+    let mut i = 0;
+    while i < RAW_STATICS.len() {
+        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
+            panic!("all static strings must be Latin1");
+        };
+        let len = bytes.len();
+        if len > 0 {
+            let last = bytes[len - 1];
+            assert!(last < 128, "all static strings must be ASCII");
+            masks[last as usize] |= 1u32 << len;
+        }
+        i += 1;
+    }
+    masks
+};
+
+/// Returns `false` if no static string of length `len` can start with `first` and end with `last`.
+#[inline]
+pub(crate) const fn may_be_static_bytes(len: usize, first: u8, last: u8) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len > MAX_STATIC_LENGTH || (first | last) >= 128 {
+        return false;
+    }
+    let mask = STATIC_FIRST_LEN_MASK[first as usize] & STATIC_LAST_LEN_MASK[last as usize];
+    ((mask >> len) & 1) != 0
+}
+
+#[inline]
+fn may_be_static_str(string: &JsStr<'_>) -> bool {
+    match string.variant() {
+        crate::JsStrVariant::Latin1(bytes) => {
+            let len = bytes.len();
+            len == 0 || may_be_static_bytes(len, bytes[0], bytes[len - 1])
+        }
+        crate::JsStrVariant::Utf16(units) => {
+            let len = units.len();
+            if len == 0 {
+                return true;
+            }
+            let Ok(first) = u8::try_from(units[0]) else {
+                return false;
+            };
+            let Ok(last) = u8::try_from(units[len - 1]) else {
+                return false;
+            };
+            may_be_static_bytes(len, first, last)
+        }
+    }
+}
 
 /// Map from a `JsStr` to its corresponding `StaticJsString`.
 static RAW_STATICS_CACHE: LazyLock<FxHashMap<JsStr<'static>, &'static StaticString>> =

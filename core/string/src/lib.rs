@@ -669,6 +669,46 @@ impl JsString {
             }
         }
 
+        #[inline(never)]
+        fn concat_latin1_short(a: &[u8], b: &[u8]) -> JsString {
+            let len = a.len() + b.len();
+            if len == 0 {
+                return StaticJsStrings::EMPTY_STRING;
+            }
+            debug_assert!(len <= common::MAX_STATIC_LENGTH);
+            let first = if a.is_empty() { b[0] } else { a[0] };
+            let last = if b.is_empty() {
+                a[a.len() - 1]
+            } else {
+                b[b.len() - 1]
+            };
+            if common::may_be_static_bytes(len, first, last) {
+                let mut buffer = MaybeUninit::<[u8; common::MAX_STATIC_LENGTH]>::uninit();
+                let dst = buffer.as_mut_ptr().cast::<u8>();
+                // SAFETY: `len <= MAX_STATIC_LENGTH <= 64`, and `a`/`b` are disjoint from `buffer`.
+                unsafe {
+                    storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+                    storage::copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+                    let slice = std::slice::from_raw_parts(dst, len);
+                    if let Some(s) = StaticJsStrings::get_string_cached(&JsStr::latin1(slice)) {
+                        return s;
+                    }
+                    let ptr = SequenceString::<Latin1>::allocate(len);
+                    storage::copy_short_bytes_le64(dst, SequenceString::data(ptr), len);
+                    return JsString { ptr: ptr.cast() };
+                }
+            }
+            // SAFETY: `1 <= len <= MAX_STATIC_LENGTH <= 64`, and the freshly allocated
+            // sequence does not overlap `a` or `b`.
+            unsafe {
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                let dst = SequenceString::data(ptr);
+                storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+                storage::copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+                JsString { ptr: ptr.cast() }
+            }
+        }
+
         if let (JsStrVariant::Latin1(a), JsStrVariant::Latin1(b)) = (x.variant(), y.variant()) {
             #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
             {
@@ -678,12 +718,9 @@ impl JsString {
                     if len > common::MAX_STATIC_LENGTH {
                         return SequenceString::<Latin1>::concat_short_cached(a, b);
                     }
-                    if len == 0 {
-                        return StaticJsStrings::EMPTY_STRING;
-                    }
-                } else {
-                    return concat_latin1_slow(a, b);
+                    return concat_latin1_short(a, b);
                 }
+                return concat_latin1_slow(a, b);
             }
             #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
             {
@@ -701,9 +738,7 @@ impl JsString {
                         return Self { ptr: ptr.cast() };
                     }
                 }
-                if len == 0 {
-                    return StaticJsStrings::EMPTY_STRING;
-                }
+                return concat_latin1_short(a, b);
             }
         } else if x.is_empty() && y.is_empty() {
             return StaticJsStrings::EMPTY_STRING;
@@ -804,21 +839,70 @@ impl JsString {
     }
 
     /// # Safety
-    /// The total length must be `len <= MAX_STATIC_LENGTH`. If `latin1` is
+    /// The total length must be `1 <= len <= MAX_STATIC_LENGTH`. If `latin1` is
     /// true, every input must use Latin1.
     #[inline(never)]
     unsafe fn concat_short(strings: &[JsStr<'_>], len: usize, latin1: bool) -> Self {
+        debug_assert!((1..=common::MAX_STATIC_LENGTH).contains(&len));
+        if latin1 {
+            let mut first = 0u8;
+            let mut last = 0u8;
+            let mut saw_first = false;
+            for &string in strings {
+                if let JsStrVariant::Latin1(bytes) = string.variant()
+                    && !bytes.is_empty()
+                {
+                    if !saw_first {
+                        first = bytes[0];
+                        saw_first = true;
+                    }
+                    last = bytes[bytes.len() - 1];
+                }
+            }
+            if !common::may_be_static_bytes(len, first, last) {
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                // SAFETY: Total length is `len <= MAX_STATIC_LENGTH <= 64`, so every slice
+                // has `bytes.len() <= 64`, and the freshly allocated sequence is disjoint.
+                unsafe {
+                    let mut dst = SequenceString::data(ptr);
+                    for &string in strings {
+                        if let JsStrVariant::Latin1(bytes) = string.variant() {
+                            storage::copy_short_bytes_le64(bytes.as_ptr(), dst, bytes.len());
+                            dst = dst.add(bytes.len());
+                        }
+                    }
+                }
+                return Self { ptr: ptr.cast() };
+            }
+
+            let mut buffer = MaybeUninit::<[u8; common::MAX_STATIC_LENGTH]>::uninit();
+            let data = buffer.as_mut_ptr().cast::<u8>();
+            // SAFETY: Total length is `len <= MAX_STATIC_LENGTH <= 64`, and `buffer` is disjoint.
+            unsafe {
+                let mut dst = data;
+                for &string in strings {
+                    if let JsStrVariant::Latin1(bytes) = string.variant() {
+                        storage::copy_short_bytes_le64(bytes.as_ptr(), dst, bytes.len());
+                        dst = dst.add(bytes.len());
+                    }
+                }
+                let slice = std::slice::from_raw_parts(data, len);
+                if let Some(s) = StaticJsStrings::get_string_cached(&JsStr::latin1(slice)) {
+                    return s;
+                }
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                storage::copy_short_bytes_le64(data, SequenceString::data(ptr), len);
+                return Self { ptr: ptr.cast() };
+            }
+        }
+
         let mut buffer = MaybeUninit::<[u16; common::MAX_STATIC_LENGTH]>::uninit();
         let data = buffer.as_mut_ptr();
         // SAFETY: The caller supplies the total length, bounded by the capacity
         // of this aligned buffer. The copy initializes all units in the view.
         let view = unsafe {
-            Self::copy_concat(strings, data.cast(), latin1);
-            if latin1 {
-                JsStr::latin1(std::slice::from_raw_parts(data.cast(), len))
-            } else {
-                JsStr::utf16(std::slice::from_raw_parts(data.cast(), len))
-            }
+            Self::copy_concat(strings, data.cast(), false);
+            JsStr::utf16(std::slice::from_raw_parts(data.cast(), len))
         };
         Self::from_js_str(view)
     }
@@ -836,7 +920,7 @@ impl JsString {
             unsafe {
                 match (latin1, string.variant()) {
                     (true, JsStrVariant::Latin1(bytes)) => {
-                        ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                        storage::copy_short_bytes(bytes.as_ptr(), data, bytes.len());
                         data = data.add(bytes.len());
                     }
                     (false, JsStrVariant::Latin1(bytes)) => {

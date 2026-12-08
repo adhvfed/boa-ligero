@@ -321,6 +321,7 @@ impl<T: NativeObject> VTableObject<T> {
     /// Allocates a `VTableObject<T>` with exact inline trailing slots for `inline_slots` property
     /// values, writing all fields directly into the arena slot without staging an `Object<T>` on
     /// the stack or capturing fields in a closure across allocation.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn allocate_parts_with_inline_values(
         vtable: &'static InternalObjectMethods,
@@ -329,6 +330,7 @@ impl<T: NativeObject> VTableObject<T> {
         extensible: bool,
         data: T,
         inline_slots: usize,
+        exact: bool,
         values: impl Iterator<Item = JsValue>,
     ) -> Gc<Self> {
         debug_assert!((1..=ObjectStorage::MAX_INLINE_VALUES).contains(&inline_slots));
@@ -337,10 +339,11 @@ impl<T: NativeObject> VTableObject<T> {
             Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
         };
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
+            let shape: Shape = shape.clone().into();
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
             // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
-            // Cloning `shape` after allocation keeps it out of the unwind landing pad across GC.
-            let inner = unsafe {
+            // Cloning `shape` before allocation eliminates any `ObjectStorage` unwind landing pad.
+            let (inner, slots_ptr) = unsafe {
                 let (gc_box, dst, slots) = if Self::is_plain_zst() {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
                         bytes,
@@ -348,24 +351,34 @@ impl<T: NativeObject> VTableObject<T> {
                 } else {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
                 };
-                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                let (storage, slots_ptr) =
+                    ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
                     vtable,
-                    shape.clone().into(),
+                    shape,
                     storage,
                     indexed_properties,
                     extensible,
                     data,
                 );
-                Gc::from_raw_box(gc_box)
+                (Gc::from_raw_box(gc_box), slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
             // Populating via raw pointer avoids `GcRefCell::borrow_mut()` overhead and avoids
             // holding a Rust `&mut` across `values.next()`.
             unsafe {
                 let storage = &raw mut (*inner.object.as_ptr()).properties.storage;
-                ObjectStorage::populate_inline_raw(storage, inline_slots, values);
+                if exact {
+                    ObjectStorage::populate_inline_exact_raw(
+                        storage,
+                        slots_ptr,
+                        inline_slots,
+                        values,
+                    );
+                } else {
+                    ObjectStorage::populate_inline_raw(storage, slots_ptr, inline_slots, values);
+                }
             }
             inner
         } else {
@@ -401,7 +414,7 @@ impl<T: NativeObject> VTableObject<T> {
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
             // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
-            let inner = unsafe {
+            let (inner, slots_ptr) = unsafe {
                 let (gc_box, dst, slots) = if Self::is_plain_zst() {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
                         bytes,
@@ -409,7 +422,8 @@ impl<T: NativeObject> VTableObject<T> {
                 } else {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
                 };
-                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                let (storage, slots_ptr) =
+                    ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
                     vtable,
@@ -419,12 +433,12 @@ impl<T: NativeObject> VTableObject<T> {
                     extensible,
                     data,
                 );
-                Gc::from_raw_box(gc_box)
+                (Gc::from_raw_box(gc_box), slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
             unsafe {
                 let storage = &raw mut (*inner.object.as_ptr()).properties.storage;
-                ObjectStorage::populate_inline_exact_raw(storage, inline_slots, values);
+                ObjectStorage::populate_inline_exact_raw(storage, slots_ptr, inline_slots, values);
             }
             inner
         } else {
@@ -467,7 +481,7 @@ impl<T: NativeObject> VTableObject<T> {
                 } else {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
                 };
-                let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
+                let (storage, _) = ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
                     vtable,
@@ -653,9 +667,10 @@ impl JsObject {
             && high <= ObjectStorage::MAX_INLINE_VALUES
             && (size_of::<T>() == 0 || (low == high && high > 0))
         {
+            let exact = low == high && high > 0;
             let inline_slots = if high == 0 {
                 ObjectStorage::DEFAULT_INLINE_VALUES
-            } else if low == high {
+            } else if exact {
                 high
             } else {
                 high.clamp(
@@ -670,6 +685,7 @@ impl JsObject {
                 true,
                 data,
                 inline_slots,
+                exact,
                 values,
             );
             return JsObject { inner }.upcast();

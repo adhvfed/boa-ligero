@@ -312,7 +312,12 @@ struct Page {
 }
 
 impl Page {
-    const FIRST_SLOT: usize = size_of::<Self>().next_multiple_of(BOX_ALIGNMENT);
+    #[cfg(target_vendor = "apple")]
+    const SLOT_START_ALIGN: usize = 128;
+    #[cfg(not(target_vendor = "apple"))]
+    const SLOT_START_ALIGN: usize = 64;
+
+    const FIRST_SLOT: usize = size_of::<Self>().next_multiple_of(Self::SLOT_START_ALIGN);
 
     /// Writes the header of a page that was never used.
     ///
@@ -1235,26 +1240,37 @@ impl Drop for Arena {
 /// Sweep interleaves drops across multiple size classes (e.g. `OrdinaryObject`, `Array`,
 /// `DeclarativeEnvironment`, raw storage). Keeping a small direct-mapped table of active
 /// pages avoids flushing on every alternating size class.
-const RELEASE_BATCH_SLOTS: usize = 32;
+const RELEASE_BATCH_SLOTS: usize = 64;
 
-struct ActiveBatch {
-    page: NonNull<Page>,
-    head: Slot,
-    tail: Slot,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReleaseSlot {
+    page: *mut Page,
+    head: *mut u8,
+    tail: *mut u8,
     count: u32,
+}
+
+impl ReleaseSlot {
+    const EMPTY: Self = Self {
+        page: std::ptr::null_mut(),
+        head: std::ptr::null_mut(),
+        tail: std::ptr::null_mut(),
+        count: 0,
+    };
 }
 
 /// Batches slot releases per [`Page`] in a small direct-mapped cache, updating each page header
 /// and page state list once per batch instead of once per slot.
 pub(crate) struct ReleaseBatch {
-    slots: [Option<ActiveBatch>; RELEASE_BATCH_SLOTS],
+    slots: [ReleaseSlot; RELEASE_BATCH_SLOTS],
 }
 
 impl ReleaseBatch {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            slots: [const { None }; RELEASE_BATCH_SLOTS],
+            slots: [ReleaseSlot::EMPTY; RELEASE_BATCH_SLOTS],
         }
     }
 
@@ -1272,6 +1288,50 @@ impl ReleaseBatch {
         debug_assert!(!unsafe { Page::of(slot).as_ref() }.raw.get());
         // SAFETY: The caller ensures that no live box uses the slot.
         unsafe { self.push_slot(arena, slot) };
+    }
+
+    /// Attempts to batch-release a box slot into its direct-mapped page entry without touching
+    /// `Arena`; returns `false` on a slot miss so the caller can load `Arena` only on the cold path.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::release`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_release_fast(&mut self, node: GcErasedPointer) -> bool {
+        let slot = node.cast::<u8>();
+        let page = Page::of(slot);
+        // SAFETY: The caller ensures the box is in a page of this arena.
+        debug_assert!(!unsafe { page.as_ref() }.raw.get());
+        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        let entry = &mut self.slots[idx];
+        let entry_page = entry.page;
+        let entry_head = entry.head;
+        if entry_page == page.as_ptr() {
+            // SAFETY: Non-null matching `entry_page` guarantees `entry_head` is a valid `Slot`.
+            let head = unsafe { NonNull::new_unchecked(entry_head) };
+            // SAFETY: The caller ensures that no live box uses the slot.
+            unsafe { set_next_free(slot, Some(head)) };
+            entry.head = slot.as_ptr();
+            entry.count += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Handles a miss from [`Self::try_release_fast`], flushing any evicted page batch into `arena`.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::release`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn release_miss(&mut self, arena: &mut Arena, node: GcErasedPointer) {
+        let slot = node.cast::<u8>();
+        let page = Page::of(slot);
+        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { Self::replace_slot(&mut self.slots[idx], arena, page, slot) };
     }
 
     /// Gives back a box slot whose last trailing-storage lease has ended.
@@ -1303,31 +1363,54 @@ impl ReleaseBatch {
         unsafe { self.push_slot(arena, slot) };
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn replace_slot(
+        entry: &mut ReleaseSlot,
+        arena: &mut Arena,
+        page: NonNull<Page>,
+        slot: Slot,
+    ) {
+        let prev = *entry;
+        *entry = ReleaseSlot {
+            page: page.as_ptr(),
+            head: slot.as_ptr(),
+            tail: slot.as_ptr(),
+            count: 1,
+        };
+        if let Some(prev_page) = NonNull::new(prev.page) {
+            // SAFETY: Non-null `prev.page` guarantees `prev.head` and `prev.tail` are non-null
+            // slots linked from `head` to `tail` belonging to `prev_page`.
+            unsafe {
+                arena.release_batch(
+                    prev_page,
+                    NonNull::new_unchecked(prev.head),
+                    NonNull::new_unchecked(prev.tail),
+                    prev.count,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::inline_always)]
     #[inline(always)]
     unsafe fn push_slot(&mut self, arena: &mut Arena, slot: Slot) {
         let page = Page::of(slot);
         let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
         let entry = &mut self.slots[idx];
-        if let Some(active) = entry
-            && active.page == page
-        {
+        let entry_page = entry.page;
+        let entry_head = entry.head;
+        if entry_page == page.as_ptr() {
+            // SAFETY: Non-null matching `entry_page` guarantees `entry_head` is a valid `Slot`.
+            let head = unsafe { NonNull::new_unchecked(entry_head) };
             // SAFETY: The caller ensures that no live box uses the slot.
-            unsafe { set_next_free(slot, Some(active.head)) };
-            active.head = slot;
-            active.count += 1;
+            unsafe { set_next_free(slot, Some(head)) };
+            entry.head = slot.as_ptr();
+            entry.count += 1;
             return;
         }
-        let next = ActiveBatch {
-            page,
-            head: slot,
-            tail: slot,
-            count: 1,
-        };
-        if let Some(prev) = entry.replace(next) {
-            // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `prev.page`.
-            unsafe { arena.release_batch(prev.page, prev.head, prev.tail, prev.count) };
-        }
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { Self::replace_slot(entry, arena, page, slot) };
     }
 
     /// Flushes any buffered slots into `arena`.
@@ -1338,9 +1421,20 @@ impl ReleaseBatch {
     #[inline]
     pub(crate) unsafe fn flush(&mut self, arena: &mut Arena) {
         for entry in &mut self.slots {
-            if let Some(prev) = entry.take() {
-                // SAFETY: Buffered slots are linked from `head` to `tail` and belong to `prev.page`.
-                unsafe { arena.release_batch(prev.page, prev.head, prev.tail, prev.count) };
+            if let Some(prev_page) = NonNull::new(entry.page) {
+                let head = entry.head;
+                let tail = entry.tail;
+                let count = entry.count;
+                *entry = ReleaseSlot::EMPTY;
+                // SAFETY: Non-null `prev_page` guarantees `head` and `tail` are valid linked slots.
+                unsafe {
+                    arena.release_batch(
+                        prev_page,
+                        NonNull::new_unchecked(head),
+                        NonNull::new_unchecked(tail),
+                        count,
+                    );
+                }
             }
         }
     }

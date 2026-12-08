@@ -89,6 +89,12 @@ impl GcErased {
         Gc::is::<T>(&self.inner)
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) const fn as_erased_pointer(&self) -> GcErasedPointer {
+        self.inner.inner_ptr
+    }
+
     /// Returns [`Some`] `Gc<T>` if it is of type `T`, or [`None`] if it isn’t.
     #[inline]
     #[must_use]

@@ -66,7 +66,8 @@ enum Inner {
 
 impl Finalize for Inner {}
 
-// SAFETY: Traces and finalizes the active shape variant.
+// SAFETY: Both `Inner::Unique` and `Inner::Shared` store a `#[repr(transparent)]` `Gc<...>` at
+// `Shape::GC_POINTER_OFFSET`, and GC trace/non-root/finalizer operations only touch `GcBox::header`.
 unsafe impl Trace for Inner {
     #[inline]
     fn needs_finalize_resurrection_check() -> bool {
@@ -75,26 +76,64 @@ unsafe impl Trace for Inner {
 
     #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        match self {
-            Self::Unique(shape) => unsafe { Trace::trace(shape, tracer) },
-            Self::Shared(shape) => unsafe { Trace::trace(shape, tracer) },
-        }
+        // SAFETY: `as_gc_erased` points to the active variant's `Gc<...>` header pointer.
+        unsafe { Trace::trace(Self::as_gc_erased(self), tracer) };
     }
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        match self {
-            Self::Unique(shape) => unsafe { Trace::trace_non_roots(shape) },
-            Self::Shared(shape) => unsafe { Trace::trace_non_roots(shape) },
-        }
+        // SAFETY: `as_gc_erased` points to the active variant's `Gc<...>` header pointer.
+        unsafe { Trace::trace_non_roots(Self::as_gc_erased(self)) };
     }
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn run_finalizer(&self) {
-        match self {
-            Self::Unique(shape) => Trace::run_finalizer(shape),
-            Self::Shared(shape) => Trace::run_finalizer(shape),
+        Trace::run_finalizer(Self::as_gc_erased(self));
+    }
+}
+
+impl Inner {
+    const GC_POINTER_OFFSET: usize = {
+        #[repr(C)]
+        struct TaggedShared {
+            tag: u8,
+            shape: SharedShape,
+        }
+        #[repr(C)]
+        struct TaggedUnique {
+            tag: u8,
+            shape: UniqueShape,
+        }
+        #[repr(C)]
+        struct TaggedErased {
+            tag: u8,
+            gc: boa_gc::GcErased,
+        }
+
+        assert!(size_of::<TaggedShared>() == size_of::<Self>());
+        assert!(align_of::<TaggedShared>() == align_of::<Self>());
+        assert!(size_of::<TaggedUnique>() == size_of::<Self>());
+        assert!(align_of::<TaggedUnique>() == align_of::<Self>());
+        assert!(size_of::<TaggedErased>() == size_of::<Self>());
+        assert!(align_of::<TaggedErased>() == align_of::<Self>());
+        let offset = std::mem::offset_of!(TaggedShared, shape);
+        assert!(std::mem::offset_of!(TaggedUnique, shape) == offset);
+        assert!(std::mem::offset_of!(TaggedErased, gc) == offset);
+        offset
+    };
+
+    /// Borrows the active variant's `Gc` handle as `&GcErased` without branching on the enum tag.
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    #[inline(always)]
+    const fn as_gc_erased(&self) -> &boa_gc::GcErased {
+        // SAFETY: `Inner` is `#[repr(C, u8)]` and both variants wrap a `#[repr(transparent)]`
+        // `Gc<...>` at `Self::GC_POINTER_OFFSET`, matching `GcErased`'s transparent `NonNull<GcBox<_>>`.
+        unsafe {
+            &*std::ptr::from_ref(self)
+                .cast::<u8>()
+                .add(Self::GC_POINTER_OFFSET)
+                .cast::<boa_gc::GcErased>()
         }
     }
 }
@@ -141,10 +180,8 @@ impl Shape {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
-        match &self.inner {
-            Inner::Unique(shape) => unsafe { shape.trace_unchecked(cursor) },
-            Inner::Shared(shape) => unsafe { shape.trace_unchecked(cursor) },
-        }
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { cursor.enqueue_gc_erased_unchecked(self.inner.as_gc_erased()) };
     }
 
     /// Finalizes this shape's underlying GC handle directly through `cursor`.
@@ -152,10 +189,7 @@ impl Shape {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
-        match &self.inner {
-            Inner::Unique(shape) => shape.finalize_with_cascade_cursor(cursor),
-            Inner::Shared(shape) => shape.finalize_with_cascade_cursor(cursor),
-        }
+        cursor.finalize_likely_shared_erased(self.inner.as_gc_erased());
     }
 }
 

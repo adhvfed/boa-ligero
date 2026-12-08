@@ -166,25 +166,6 @@ impl SharedShape {
         boa_gc::GcBox::<Inner>::VALUE_OFFSET + std::mem::offset_of!(Inner, prototype)
     };
 
-    /// Marks this shape's inner GC box without checking mark-stack capacity.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `cursor` has capacity for at least 1 entry.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
-        // SAFETY: Forwarded to caller's contract.
-        unsafe { cursor.enqueue_gc_unchecked(&self.inner) };
-    }
-
-    #[cfg(not(feature = "trace"))]
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
-        cursor.finalize_gc(&self.inner);
-    }
-
     fn property_table(&self) -> &PropertyTable {
         &self.inner.property_table
     }

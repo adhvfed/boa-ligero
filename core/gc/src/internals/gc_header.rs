@@ -153,6 +153,7 @@ impl GcHeader {
     #[inline]
     pub(crate) fn pre_sweep_state(&self, mark_bit: u32) -> PreSweepState {
         debug_assert!(mark_bit == MARK_A || mark_bit == MARK_B);
+        let rc = self.ref_count.get();
         let nrc = self.non_root_count.get();
         if nrc == mark_bit {
             PreSweepState::Marked
@@ -162,7 +163,7 @@ impl GcHeader {
             } else {
                 PreSweepState::AlreadyDroppedBoxed
             }
-        } else if self.ref_count.get() == 0 {
+        } else if rc == 0 {
             PreSweepState::UnmarkedZeroRc
         } else {
             if nrc != 0 {
@@ -232,6 +233,19 @@ impl GcHeader {
         let next = self.ref_count.get() - 1;
         self.ref_count.set(next);
         next == 0
+    }
+
+    /// Decrements the reference count and returns `(is_zero, raw_non_root_count)` using adjacent
+    /// header reads so codegen can pair them into a single load-pair instruction.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn dec_ref_count_with_non_root_count(&self) -> (bool, u32) {
+        let rc = self.ref_count.get();
+        let nrc = self.non_root_count.get();
+        debug_assert_ne!(rc & REF_COUNT_MASK, 0);
+        let next = rc - 1;
+        self.ref_count.set(next);
+        (next == 0, nrc)
     }
 
     /// Check if the gc object is rooted.

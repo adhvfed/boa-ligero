@@ -5,7 +5,8 @@ use std::cell::Cell;
 
 mod sequence;
 pub(crate) use sequence::{
-    SequenceString, alloc_sequence_raw, copy_short_bytes, dealloc_sequence_raw,
+    SequenceString, alloc_sequence_raw, copy_short_bytes, copy_short_bytes_le64,
+    dealloc_sequence_raw,
 };
 
 mod slice;
