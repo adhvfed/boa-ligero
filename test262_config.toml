@@ -12,12 +12,6 @@ features = [
 
     ### Pending proposals
 
-    # https://github.com/tc39/proposal-regexp-legacy-features
-    "legacy-regexp",
-
-    # https://github.com/tc39/proposal-realms
-    "ShadowRealm",
-
     # https://github.com/tc39/proposal-decorators
     "decorators",
 

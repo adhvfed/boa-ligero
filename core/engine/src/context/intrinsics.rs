@@ -7,7 +7,9 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsSymbol,
     builtins::{
-        Array, OrdinaryObject, iterable::IteratorPrototypes, regexp::RegExpPrototypeSlots,
+        Array, OrdinaryObject,
+        iterable::IteratorPrototypes,
+        regexp::{LegacyRegExpStatics, RegExpPrototypeSlots},
         uri::UriFunctions,
     },
     js_string,
@@ -35,6 +37,12 @@ pub struct Intrinsics {
     /// Cached object templates.
     pub(super) templates: ObjectTemplates,
     pub(crate) regexp_prototype_slots: OnceCell<RegExpPrototypeSlots>,
+    /// Unique non-zero identifier of the owning `Realm`.
+    #[unsafe_ignore_trace]
+    pub(crate) realm_id: u64,
+    /// Per-realm legacy `RegExp` static match state (`RegExp.input`, `RegExp.$1..$9`, etc.).
+    #[unsafe_ignore_trace]
+    pub(crate) legacy_regexp_statics: LegacyRegExpStatics,
 }
 
 impl Intrinsics {
@@ -45,7 +53,7 @@ impl Intrinsics {
     /// To initialize all the intrinsics with their spec properties, see [`Realm::initialize`].
     ///
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
-    pub(crate) fn uninit(root_shape: &RootShape) -> Option<Self> {
+    pub(crate) fn uninit(root_shape: &RootShape, realm_id: u64) -> Option<Self> {
         let constructors = StandardConstructors::default();
         let templates = ObjectTemplates::new(root_shape, &constructors);
 
@@ -54,7 +62,23 @@ impl Intrinsics {
             objects: IntrinsicObjects::uninit()?,
             templates,
             regexp_prototype_slots: OnceCell::new(),
+            realm_id,
+            legacy_regexp_statics: LegacyRegExpStatics::default(),
         })
+    }
+
+    /// Return the unique identifier of the realm owning these intrinsics.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn realm_id(&self) -> u64 {
+        self.realm_id
+    }
+
+    /// Return the per-realm legacy `RegExp` static match state.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn legacy_regexp_statics(&self) -> &LegacyRegExpStatics {
+        &self.legacy_regexp_statics
     }
 
     /// Return the cached intrinsic objects.
@@ -189,6 +213,7 @@ pub struct StandardConstructors {
     iterator: StandardConstructor,
     finalization_registry: StandardConstructor,
     abstract_module_source: StandardConstructor,
+    shadow_realm: StandardConstructor,
     #[cfg(feature = "intl")]
     collator: StandardConstructor,
     #[cfg(feature = "intl")]
@@ -293,6 +318,7 @@ impl Default for StandardConstructors {
             iterator: StandardConstructor::default(),
             finalization_registry: StandardConstructor::default(),
             abstract_module_source: StandardConstructor::default(),
+            shadow_realm: StandardConstructor::default(),
             #[cfg(feature = "intl")]
             collator: StandardConstructor::default(),
             #[cfg(feature = "intl")]
@@ -880,6 +906,18 @@ impl StandardConstructors {
     #[must_use]
     pub const fn abstract_module_source(&self) -> &StandardConstructor {
         &self.abstract_module_source
+    }
+
+    /// Returns the `ShadowRealm` constructor.
+    ///
+    /// More information:
+    ///  - [TC39 ShadowRealm specification][spec]
+    ///
+    /// [spec]: https://tc39.es/proposal-shadowrealm/#sec-shadowrealm-constructor
+    #[inline]
+    #[must_use]
+    pub const fn shadow_realm(&self) -> &StandardConstructor {
+        &self.shadow_realm
     }
 
     /// Returns the `WeakRef` constructor.

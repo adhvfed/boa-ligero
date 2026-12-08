@@ -7,6 +7,13 @@
 //! A realm is represented in this implementation as a Realm struct with the fields specified from the spec.
 
 use std::any::TypeId;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_realm_id() -> u64 {
+    NEXT_REALM_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::{
     Context, HostDefined, JsNativeError, JsObject, JsResult, JsString,
@@ -87,6 +94,14 @@ unsafe impl Trace for RealmJitState {
 
 #[derive(Trace, Finalize)]
 struct Inner {
+    /// Monotonically increasing unique identifier for this realm (always >= 1).
+    #[unsafe_ignore_trace]
+    id: u64,
+
+    /// Whether this realm was created by `new ShadowRealm()`.
+    #[unsafe_ignore_trace]
+    is_shadow_realm: bool,
+
     intrinsics: Intrinsics,
 
     /// The global declarative environment of this realm.
@@ -124,7 +139,8 @@ impl Realm {
     /// Create a new [`Realm`].
     #[inline]
     pub fn create(hooks: &dyn HostHooks, root_shape: &RootShape) -> JsResult<Self> {
-        let intrinsics = Intrinsics::uninit(root_shape).ok_or_else(|| {
+        let id = next_realm_id();
+        let intrinsics = Intrinsics::uninit(root_shape, id).ok_or_else(|| {
             JsNativeError::typ().with_message("failed to create the realm intrinsics")
         })?;
 
@@ -137,6 +153,8 @@ impl Realm {
 
         let realm = Self {
             inner: Gc::new(Inner {
+                id,
+                is_shadow_realm: false,
                 intrinsics,
                 environment,
                 scope,
@@ -156,6 +174,60 @@ impl Realm {
         realm.initialize();
 
         Ok(realm)
+    }
+
+    /// Create a new [`Realm`] for a `ShadowRealm` with an ordinary global object.
+    pub(crate) fn create_shadow_realm(root_shape: &RootShape) -> JsResult<Self> {
+        let id = next_realm_id();
+        let intrinsics = Intrinsics::uninit(root_shape, id).ok_or_else(|| {
+            JsNativeError::typ().with_message("failed to create the shadow realm intrinsics")
+        })?;
+
+        // SetRealmGlobalObject(realmRec, undefined, undefined):
+        // globalObj is OrdinaryObjectCreate(intrinsics.[[%Object.prototype%]])
+        // and thisValue is globalObj.
+        let global_object = JsObject::with_object_proto(&intrinsics);
+        let global_this = global_object.clone();
+        let environment = Gc::new(DeclarativeEnvironment::global());
+        let scope = Scope::new_global();
+
+        let realm = Self {
+            inner: Gc::new(Inner {
+                id,
+                is_shadow_realm: true,
+                intrinsics,
+                environment,
+                scope,
+                global_object,
+                global_this,
+                template_map: GcRefCell::default(),
+                loaded_modules: GcRefCell::default(),
+                host_classes: GcRefCell::default(),
+                host_defined: GcRefCell::default(),
+                has_evaluated_script: std::cell::Cell::new(false),
+                has_late_global_lex: std::cell::Cell::new(false),
+                #[cfg(feature = "jit")]
+                jit_backend: GcRefCell::default(),
+            }),
+        };
+
+        realm.initialize();
+
+        Ok(realm)
+    }
+
+    /// Returns the unique non-zero identifier of this [`Realm`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Returns whether this [`Realm`] was created for a `ShadowRealm`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_shadow_realm(&self) -> bool {
+        self.inner.is_shadow_realm
     }
 
     /// Gets the intrinsics of this `Realm`.

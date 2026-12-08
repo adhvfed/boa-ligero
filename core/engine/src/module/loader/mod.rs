@@ -464,16 +464,60 @@ impl ModuleLoader for SimpleModuleLoader {
     ) -> impl Future<Output = JsResult<Module>> {
         let result = (|| {
             let short_path = request.specifier().to_std_string_escaped();
+            let realm_fallback_path;
+            let referrer_path = match referrer.path() {
+                Some(path) => Some(path),
+                None if matches!(referrer, Referrer::Realm(_)) => {
+                    realm_fallback_path = self.root.join("__realm__");
+                    Some(realm_fallback_path.as_path())
+                }
+                None => None,
+            };
             let path = resolve_module_specifier(
                 Some(&self.root),
                 request.specifier(),
-                referrer.path(),
+                referrer_path,
                 &mut context.borrow_mut(),
             )?;
 
-            if let Some(module) = self.get_with_attributes(&path, request.attributes()) {
-                return Ok(module);
-            }
+            let (current_realm_id, is_shadow_realm) = {
+                let ctx = context.borrow();
+                let realm = ctx.realm();
+                (realm.id(), realm.is_shadow_realm())
+            };
+
+            let shadow_cache_key = if is_shadow_realm {
+                let mut key = path.to_string_lossy().into_owned();
+                if !request.attributes().is_empty() {
+                    let mut attrs = request.attributes().to_vec();
+                    attrs.sort_unstable_by(|left, right| left.key().cmp(right.key()));
+                    for attr in attrs {
+                        key.push('\0');
+                        key.push_str(&attr.key().to_std_string_escaped());
+                        key.push('=');
+                        key.push_str(&attr.value().to_std_string_escaped());
+                    }
+                }
+                let key = JsString::from(key);
+                if let Some(module) = context
+                    .borrow()
+                    .realm()
+                    .loaded_modules()
+                    .borrow()
+                    .get(&key)
+                    .cloned()
+                {
+                    return Ok(module);
+                }
+                Some(key)
+            } else {
+                if let Some(module) = self.get_with_attributes(&path, request.attributes())
+                    && module.realm().id() == current_realm_id
+                {
+                    return Ok(module);
+                }
+                None
+            };
 
             // Check for import attribute type
             let mut module_type = None;
@@ -570,7 +614,16 @@ impl ModuleLoader for SimpleModuleLoader {
                 })?
             };
 
-            self.insert_with_attributes(path, request.attributes(), module.clone());
+            if let Some(key) = shadow_cache_key {
+                context
+                    .borrow()
+                    .realm()
+                    .loaded_modules()
+                    .borrow_mut()
+                    .insert(key, module.clone());
+            } else {
+                self.insert_with_attributes(path, request.attributes(), module.clone());
+            }
             Ok(module)
         })();
 

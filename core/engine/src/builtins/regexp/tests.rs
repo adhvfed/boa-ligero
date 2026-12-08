@@ -973,3 +973,59 @@ fn fused_regexp_loop_respects_loop_iteration_limit() {
         .expect_err("JIT should abort fused regexp loop at loop limit");
     assert_eq!(jit_err.to_string(), interp_err.to_string());
 }
+
+#[test]
+fn legacy_regexp_static_properties() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            // Initial empty state
+            if (RegExp.input !== "" || RegExp.$_ !== "" || RegExp.lastMatch !== "" || RegExp.$1 !== "") {
+                throw new Error("unexpected initial state");
+            }
+
+            // Captures, aliases, left/right context, and lastParen
+            const re = /(a)(b)(?:c)(d)?(e)/;
+            re.exec("xxabceyy");
+            if (RegExp.input !== "xxabceyy" || RegExp.$_ !== "xxabceyy") throw new Error("input mismatch");
+            if (RegExp.lastMatch !== "abce" || RegExp["$&"] !== "abce") throw new Error("lastMatch mismatch");
+            if (RegExp.lastParen !== "e" || RegExp["$+"] !== "e") throw new Error("lastParen mismatch");
+            if (RegExp.leftContext !== "xx" || RegExp["$`"] !== "xx") throw new Error("leftContext mismatch");
+            if (RegExp.rightContext !== "yy" || RegExp["$'"] !== "yy") throw new Error("rightContext mismatch");
+            if (RegExp.$1 !== "a" || RegExp.$2 !== "b" || RegExp.$3 !== "" || RegExp.$4 !== "e" || RegExp.$5 !== "") {
+                throw new Error("capture mismatch");
+            }
+
+            // Failed match must not clobber legacy statics
+            /zzz/.test("nothing");
+            if (RegExp.lastMatch !== "abce" || RegExp.$1 !== "a") throw new Error("failed match clobbered statics");
+
+            // Subclass match must not update legacy statics
+            class SubRegExp extends RegExp {}
+            const sub = new SubRegExp("(q)");
+            sub.exec("qqq");
+            if (RegExp.lastMatch !== "abce" || RegExp.$1 !== "a") throw new Error("subclass updated statics");
+
+            // Discarded replace updates statics lazily
+            "foo123bar".replace(/(\d+)/, "X");
+            if (RegExp.input !== "foo123bar" || RegExp.lastMatch !== "123" || RegExp.$1 !== "123" || RegExp.leftContext !== "foo" || RegExp.rightContext !== "bar") {
+                throw new Error("replace statics mismatch");
+            }
+
+            // RegExp.input / RegExp.$_ setter overrides only input
+            RegExp.input = 42;
+            if (RegExp.input !== "42" || RegExp.$_ !== "42" || RegExp.lastMatch !== "123") {
+                throw new Error("input setter mismatch");
+            }
+
+            // Strict receiver check: getter throws TypeError when called with non-RegExp receiver
+            let threw = false;
+            try {
+                Object.getOwnPropertyDescriptor(RegExp, "$1").get.call({});
+            } catch (e) {
+                threw = e instanceof TypeError;
+            }
+            if (!threw) throw new Error("receiver check did not throw TypeError");
+        "#}),
+        TestAction::assert("true"),
+    ]);
+}

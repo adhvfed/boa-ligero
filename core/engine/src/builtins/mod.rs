@@ -32,6 +32,7 @@ pub mod reflect;
 pub mod regexp;
 pub(crate) mod resource_management;
 pub mod set;
+pub mod shadow_realm;
 pub mod string;
 pub mod symbol;
 pub mod typed_array;
@@ -83,6 +84,7 @@ pub(crate) use self::{
     reflect::Reflect,
     regexp::RegExp,
     set::Set,
+    shadow_realm::ShadowRealm,
     string::String,
     symbol::Symbol,
     typed_array::{
@@ -337,6 +339,7 @@ impl Realm {
         WeakSet::init(self);
         Atomics::init(self);
         FinalizationRegistry::init(self);
+        ShadowRealm::init(self);
 
         #[cfg(feature = "annex-b")]
         {
@@ -470,6 +473,7 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
     global_binding::<IteratorConstructor>(context)?;
     global_binding::<Atomics>(context)?;
     global_binding::<FinalizationRegistry>(context)?;
+    global_binding::<ShadowRealm>(context)?;
 
     #[cfg(feature = "annex-b")]
     {
