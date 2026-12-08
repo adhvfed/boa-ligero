@@ -1,5 +1,7 @@
+use boa_gc::{Finalize, Trace};
+
 use crate::{
-    Context, JsNativeError, JsResult, JsValue,
+    Context, JsData, JsNativeError, JsResult, JsValue,
     builtins::{
         Array,
         intl::{
@@ -13,7 +15,6 @@ use crate::{
     object::JsObject,
 };
 
-use icu_locale::extensions::unicode::value;
 use icu_locale::{LanguageIdentifier, Locale, LocaleCanonicalizer, locale};
 use icu_provider::{
     DataIdentifierBorrowed, DataLocale, DataMarker, DataMarkerAttributes, DataRequest,
@@ -59,8 +60,131 @@ fn canonicalize_default_language_alias(locale: &mut Locale) {
     }
 }
 
-/// Gets the `Locale` struct from a `JsValue`.
-pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResult<Locale> {
+/// Applies UTS #35 Annex C Unicode (`-u-`) and Transformed (`-t-`) extension value
+/// canonicalization rules not yet implemented by ICU4X (`unicode-org/icu4x#3483`).
+pub(super) fn canonicalize_locale_extensions(tag: &mut Locale) {
+    use icu_locale::extensions::{transform, unicode};
+
+    // Canonicalize Unicode (`-u-`) extension keyword values.
+    if !tag.extensions.unicode.keywords.is_empty() {
+        let keys: Vec<_> = tag
+            .extensions
+            .unicode
+            .keywords
+            .iter()
+            .map(|(k, _)| *k)
+            .collect();
+
+        for k in keys {
+            let Some(v) = tag.extensions.unicode.keywords.get_mut(&k) else {
+                continue;
+            };
+            let current = v.to_string();
+            let replacement: Option<&str> = match k.as_str() {
+                "ca" => match current.as_str() {
+                    "islamicc" => Some("islamic-civil"),
+                    "ethiopic-amete-alem" => Some("ethioaa"),
+                    _ => None,
+                },
+                "kb" | "kc" | "kh" | "kk" | "kn" => {
+                    if current == "yes" {
+                        Some("true")
+                    } else {
+                        None
+                    }
+                }
+                "ks" => match current.as_str() {
+                    "primary" => Some("level1"),
+                    "tertiary" => Some("level3"),
+                    _ => None,
+                },
+                "ms" => match current.as_str() {
+                    "imperial" => Some("uksystem"),
+                    _ => None,
+                },
+                "tz" => match current.as_str() {
+                    "cnckg" | "cnhrb" => Some("cnsha"),
+                    "cnkhg" => Some("cnurc"),
+                    "eire" => Some("iedub"),
+                    "est" => Some("papty"),
+                    "gmt0" => Some("gmt"),
+                    "uct" | "zulu" => Some("utc"),
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            if let Some(canon) = replacement
+                && let Ok(parsed) = unicode::Value::try_from_str(canon)
+            {
+                *v = parsed;
+            }
+        }
+    }
+
+    // Canonicalize Transformed (`-t-`) extension field values.
+    if !tag.extensions.transform.fields.is_empty() {
+        let m0 = transform::key!("m0");
+        if let Some(v) = tag.extensions.transform.fields.get(&m0)
+            && v.to_string() == "names"
+            && let Ok(parsed) = transform::Value::try_from_str("prprname")
+        {
+            tag.extensions.transform.fields.set(m0, parsed);
+        }
+    }
+}
+
+/// Internal data stored on an `Intl.Locale` object.
+///
+/// Wraps [`icu_locale::Locale`] and preserves UTS #35 5–8 letter `unicode_language_subtag`
+/// values (such as `"posix"`) that ICU4X's narrow 2–3 letter `Language` type cannot store.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize, JsData)]
+#[boa_gc(unsafe_empty_trace)]
+pub(crate) struct LocaleData {
+    pub(crate) locale: Locale,
+    pub(crate) extended_language: Option<String>,
+}
+
+impl LocaleData {
+    pub(crate) fn language_string(&self) -> String {
+        self.extended_language
+            .clone()
+            .unwrap_or_else(|| self.locale.id.language.to_string())
+    }
+
+    pub(crate) fn base_name_string(&self) -> String {
+        let base = self.locale.id.to_string();
+        if let Some(lang) = &self.extended_language
+            && let Some(rest) = base.strip_prefix("und")
+        {
+            return format!("{lang}{rest}");
+        }
+        base
+    }
+
+    pub(crate) fn to_canonical_string(&self) -> String {
+        let full = self.locale.to_string();
+        if let Some(lang) = &self.extended_language
+            && let Some(rest) = full.strip_prefix("und")
+        {
+            return format!("{lang}{rest}");
+        }
+        full
+    }
+
+    /// Converts to an ICU4X `Locale` suitable for CLDR service matching.
+    /// Extended 5–8 letter language subtags never match any CLDR service, so they are
+    /// mapped to `zxx` rather than `und` (which would falsely match as default).
+    pub(crate) fn into_service_locale(mut self) -> Locale {
+        if self.extended_language.is_some() {
+            self.locale.id.language = icu_locale::subtags::language!("zxx");
+        }
+        self.locale
+    }
+}
+
+/// Gets a canonicalized [`LocaleData`] from a `JsValue` (String or `Intl.Locale` object).
+pub(crate) fn locale_data_from_value(tag: &JsValue, context: &mut Context) -> JsResult<LocaleData> {
     // ii. If Type(kValue) is not String or Object, throw a TypeError exception.
     if !(tag.is_object() || tag.is_string()) {
         return Err(JsNativeError::typ()
@@ -69,59 +193,91 @@ pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResul
     }
     // iii. If Type(kValue) is Object and kValue has an [[InitializedLocale]] internal slot, then
     let object = tag.as_object();
-    if let Some(tag) = object.as_ref().and_then(|obj| obj.downcast_ref::<Locale>()) {
+    if let Some(data) = object
+        .as_ref()
+        .and_then(|obj| obj.downcast_ref::<LocaleData>())
+    {
         // 1. Let tag be kValue.[[Locale]].
         // No need to canonicalize since all `Locale` objects should already be canonicalized.
-        return Ok(tag.clone());
+        return Ok(data.clone());
     }
 
     // iv. Else,
     // 1. Let tag be ? ToString(kValue).
-    let tag = tag.to_string(context)?.to_std_string_escaped();
-    if tag.contains('_') {
+    let raw = tag.to_string(context)?.to_std_string_escaped();
+    if raw.contains('_') {
         return Err(JsNativeError::range()
             .with_message("locale is not a structurally valid language tag")
             .into());
     }
 
-    let mut tag = tag
-        .parse()
-        // v. If IsStructurallyValidLanguageTag(tag) is false, throw a RangeError exception.
-        .map_err(|_| {
+    // Check for UTS #35 5–8 letter `unicode_language_subtag` (not supported by ICU4X's 2–3 letter `Language`).
+    let first = raw.split('-').next().unwrap_or("");
+    let (mut parsed, extended_language) = if (5..=8).contains(&first.len())
+        && first.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        let rewritten = format!("und{}", &raw[first.len()..]);
+        let parsed = rewritten.parse::<Locale>().map_err(|_| {
             JsNativeError::range().with_message("locale is not a structurally valid language tag")
         })?;
+        (
+            parsed,
+            Some(cow_utils::CowUtils::cow_to_ascii_lowercase(first).into_owned()),
+        )
+    } else {
+        let parsed = raw
+            .parse::<Locale>()
+            // v. If IsStructurallyValidLanguageTag(tag) is false, throw a RangeError exception.
+            .map_err(|_| {
+                JsNativeError::range()
+                    .with_message("locale is not a structurally valid language tag")
+            })?;
+        (parsed, None)
+    };
 
-    // All callers of `locale_from_value` canonicalize the result immediately after, so
+    // All callers of `locale_data_from_value` canonicalize the result immediately after, so
     // we canonicalize here instead.
     context
         .intl_provider()
         .locale_canonicalizer()?
-        .canonicalize(&mut tag);
+        .canonicalize(&mut parsed);
+    canonicalize_locale_extensions(&mut parsed);
+    Ok(LocaleData {
+        locale: parsed,
+        extended_language,
+    })
+}
 
-    // TODO: Remove this workaround once ICU4X supports canonicalization of
-    // Unicode extension value aliases (unicode-org/icu4x#3483).
-    // Currently ICU4X does not canonicalize "yes" → "true" for certain keys.
-    let keys: Vec<_> = tag
-        .extensions
-        .unicode
-        .keywords
-        .iter()
-        .map(|(k, _)| *k)
-        .collect();
+/// Abstract operation `CanonicalizeLocaleList ( locales )`, returning canonical tag strings
+/// (preserving 5–8 letter UTS #35 language subtags for `Intl.getCanonicalLocales`).
+pub(crate) fn canonicalize_locale_strings(
+    locales: &JsValue,
+    context: &mut Context,
+) -> JsResult<Vec<String>> {
+    if locales.is_undefined() {
+        return Ok(Vec::default());
+    }
 
-    for k in keys {
-        match k.as_str() {
-            "kb" | "kc" | "kh" | "kk" | "kn" => {
-                if let Some(v) = tag.extensions.unicode.keywords.get_mut(&k)
-                    && *v == value!("yes")
-                {
-                    *v = value!("true");
-                }
-            }
-            _ => {}
+    let mut seen = IndexSet::new();
+
+    let o = if locales.is_string() || locales.as_object().is_some_and(|o| o.is::<LocaleData>()) {
+        Array::create_array_from_list([locales.clone()], context)
+    } else {
+        locales.to_object(context)?
+    };
+
+    let len = o.length_of_array_like(context)?;
+
+    for k in 0..len {
+        context.consume_native_loop_iterations(1)?;
+
+        if let Some(k_value) = o.try_get(k, context)? {
+            let data = locale_data_from_value(&k_value, context)?;
+            seen.insert(data.to_canonical_string());
         }
     }
-    Ok(tag)
+
+    Ok(seen.into_iter().collect())
 }
 
 /// Abstract operation `CanonicalizeLocaleList ( locales )`
@@ -153,7 +309,7 @@ pub(crate) fn canonicalize_locale_list(
     let mut seen = IndexSet::new();
 
     // 3. If Type(locales) is String or Type(locales) is Object and locales has an [[InitializedLocale]] internal slot, then
-    let o = if locales.is_string() || locales.as_object().is_some_and(|o| o.is::<Locale>()) {
+    let o = if locales.is_string() || locales.as_object().is_some_and(|o| o.is::<LocaleData>()) {
         // a. Let O be CreateArrayFromList(« locales »).
         Array::create_array_from_list([locales.clone()], context)
     } else {
@@ -175,7 +331,7 @@ pub(crate) fn canonicalize_locale_list(
         // c. If kPresent is true, then
         // c.i. Let kValue be ? Get(O, Pk).
         if let Some(k_value) = o.try_get(k, context)? {
-            let tag = locale_from_value(&k_value, context)?;
+            let tag = locale_data_from_value(&k_value, context)?.into_service_locale();
 
             // vii. If canonicalizedTag is not an element of seen, append canonicalizedTag as the last element of seen.
             seen.insert(tag);
@@ -253,16 +409,25 @@ where
                 // this will return `Some(locale)`, where the locale is the used locale after applying
                 // the fallback algorithm, even if the used locale is exactly the same as the required
                 // locale.
-                match metadata.locale {
-                    Some(loc) if loc.into_locale().id == prefix.into_locale().id => {
-                        locale.id = prefix.into_locale().id;
+                if let Some(loc) = metadata.locale {
+                    let mut loc_id = loc.into_locale().id;
+                    let prefix_id = prefix.into_locale().id;
+                    // ICU4X stores shared Norwegian collation data under macrolanguage `no`
+                    // while ECMA-402 canonicalizes Norwegian Bokmål as `nb`.
+                    let matched = loc_id == prefix_id
+                        || (loc_id.language == locale!("no").id.language
+                            && prefix_id.language == locale!("nb").id.language
+                            && {
+                                loc_id.language = prefix_id.language;
+                                loc_id == prefix_id
+                            });
+                    if matched {
+                        locale.id = prefix_id;
                         return Some(locale);
                     }
-                    None => {
-                        locale.id = prefix.into_locale().id;
-                        return Some(locale);
-                    }
-                    _ => {}
+                } else {
+                    locale.id = prefix.into_locale().id;
+                    return Some(locale);
                 }
             }
 
@@ -329,13 +494,19 @@ where
             return Some(locale);
         }
 
-        if let Some(id) = response
+        let requested_lang = id.language;
+        if let Some(mut resolved_id) = response
             .locale
             .map(|dl| dl.into_locale().id)
             .or(Some(id))
             .filter(|loc| loc != &LanguageIdentifier::UNKNOWN)
         {
-            locale.id = id;
+            if requested_lang == locale!("nb").id.language
+                && resolved_id.language == locale!("no").id.language
+            {
+                resolved_id.language = requested_lang;
+            }
+            locale.id = resolved_id;
             return Some(locale);
         }
     }

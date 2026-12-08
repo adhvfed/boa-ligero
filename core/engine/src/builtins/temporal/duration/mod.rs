@@ -1123,10 +1123,9 @@ impl Duration {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/Duration/toLocaleString
     pub(crate) fn to_locale_string(
         this: &JsValue,
-        _: &[JsValue],
-        _: &mut Context,
+        args: &[JsValue],
+        context: &mut Context,
     ) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
         let object = this.as_object();
         let duration = object
             .as_ref()
@@ -1135,11 +1134,27 @@ impl Duration {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
 
-        let result = duration
-            .inner
-            .as_temporal_string(ToStringRoundingOptions::default())?;
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::duration_format::{DurationFormat, DurationRecord};
 
-        Ok(JsString::from(result).into())
+            let record = DurationRecord::from_temporal(&duration.inner);
+            let locales = args.get_or_undefined(0);
+            let options = args.get_or_undefined(1);
+            let formatter = DurationFormat::new(locales, options, context)?;
+            let output = formatter.format_duration_record(&record, context.intl_provider())?;
+            Ok(js_string!(output).into())
+        }
+
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = (args, context);
+            let result = duration
+                .inner
+                .as_temporal_string(ToStringRoundingOptions::default())?;
+
+            Ok(JsString::from(result).into())
+        }
     }
 
     /// 7.3.25 `Temporal.Duration.prototype.valueOf ( )`

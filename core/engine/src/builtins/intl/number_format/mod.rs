@@ -503,12 +503,149 @@ impl NumberFormat {
         }
     }
 
-    fn collect_parts(&self, value: &mut IntlMathematicalValue) -> JsResult<PartsCollector> {
+    pub(crate) fn collect_parts(
+        &self,
+        value: &mut IntlMathematicalValue,
+    ) -> JsResult<PartsCollector> {
         let mut parts = PartsCollector::new(self.unmarked_style());
         self.format(value)
             .write_to_parts(&mut parts)
             .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
         Ok(parts)
+    }
+
+    /// Resolves the effective numbering system for the given decimal preferences.
+    pub(crate) fn resolve_numbering_system(
+        provider: &crate::context::icu::IntlProvider,
+        preferences: DecimalFormatterPreferences,
+    ) -> JsResult<NumberingSystem> {
+        struct RequestInspector<'a> {
+            inner: &'a dyn DynamicDataProvider<BufferMarker>,
+            nu: Cell<Option<Box<DataMarkerAttributes>>>,
+        }
+        impl DynamicDataProvider<BufferMarker> for RequestInspector<'_> {
+            fn load_data(
+                &self,
+                marker: icu_provider::DataMarkerInfo,
+                req: icu_provider::DataRequest<'_>,
+            ) -> Result<icu_provider::DataResponse<BufferMarker>, icu_provider::DataError>
+            {
+                if marker.id == DecimalDigitsV1::INFO.id {
+                    self.nu.set(Some(req.id.marker_attributes.to_owned()));
+                }
+                self.inner.load_data(marker, req)
+            }
+        }
+
+        let inspector = RequestInspector {
+            inner: provider.erased_provider(),
+            nu: Cell::new(None),
+        };
+        let _formatter = DecimalFormatter::try_new_with_buffer_provider(
+            &inspector,
+            preferences,
+            DecimalFormatterOptions::default(),
+        )
+        .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
+
+        (|| {
+            let nu = inspector.nu.into_inner()?;
+            let nu = Value::try_from_str(&nu).ok()?;
+            NumberingSystem::try_from(nu).ok()
+        })()
+        .ok_or_else(|| {
+            js_error!(
+                TypeError: "could not obtain resolved numbering system from Intl provider"
+            )
+        })
+    }
+
+    /// Constructs a `NumberFormat` tailored for formatting a single duration unit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_duration_unit(
+        locale: Locale,
+        numbering_system: NumberingSystem,
+        unit: Option<(&'static str, UnitDisplay)>,
+        minimum_integer_digits: u8,
+        fractional: Option<(u8, u8)>,
+        use_grouping: GroupingStrategy,
+        sign_display: SignDisplay,
+        provider: &crate::context::icu::IntlProvider,
+    ) -> JsResult<Self> {
+        let (unit_options, style_data) = if let Some((unit_name, display)) = unit {
+            let parsed_unit: Unit = unit_name
+                .parse()
+                .map_err(|_| js_error!(TypeError: "invalid duration unit"))?;
+            let data = UnitData::try_new(provider, &locale, &parsed_unit, display)
+                .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
+            (
+                UnitFormatOptions::Unit {
+                    unit: parsed_unit,
+                    display,
+                },
+                StyleData::Unit(data),
+            )
+        } else {
+            (UnitFormatOptions::Decimal, StyleData::Plain)
+        };
+
+        let (min_frac, max_frac, rounding_mode) = if let Some((min_f, max_f)) = fractional {
+            (
+                min_f,
+                max_f,
+                fixed_decimal::SignedRoundingMode::Unsigned(
+                    fixed_decimal::UnsignedRoundingMode::Trunc,
+                ),
+            )
+        } else {
+            (
+                0,
+                3,
+                fixed_decimal::SignedRoundingMode::Unsigned(
+                    fixed_decimal::UnsignedRoundingMode::HalfExpand,
+                ),
+            )
+        };
+
+        let digit_options = DigitFormatOptions {
+            minimum_integer_digits,
+            rounding_increment: RoundingIncrement::from_u16(1).expect("1 is a valid increment"),
+            rounding_mode,
+            trailing_zero_display: TrailingZeroDisplay::Auto,
+            rounding_type: RoundingType::FractionDigits(Extrema {
+                minimum: min_frac,
+                maximum: max_frac,
+            }),
+            rounding_priority: RoundingPriority::Auto,
+        };
+
+        let mut preferences = DecimalFormatterPreferences::from(&locale);
+        preferences.numbering_system = Some(numbering_system);
+
+        let mut decimal_options = DecimalFormatterOptions::default();
+        decimal_options.grouping_strategy = Some(use_grouping);
+
+        let formatter = Formatter::Standard(
+            DecimalFormatter::try_new_with_buffer_provider(
+                provider.erased_provider(),
+                preferences,
+                decimal_options,
+            )
+            .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
+        );
+
+        Ok(Self {
+            locale,
+            formatter,
+            style_data,
+            special_symbols: None,
+            numbering_system,
+            unit_options,
+            digit_options,
+            use_grouping,
+            sign_display,
+            bound_format: None,
+        })
     }
 
     fn partition_range(

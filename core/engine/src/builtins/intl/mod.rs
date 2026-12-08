@@ -33,6 +33,7 @@ use static_assertions::const_assert;
 pub(crate) use self::{
     collator::Collator,
     date_time_format::DateTimeFormat,
+    duration_format::DurationFormat,
     list_format::ListFormat,
     locale::Locale,
     number_format::{IntlMathematicalValue, NumberFormat},
@@ -86,6 +87,7 @@ macro_rules! impl_service_preferences {
 
 pub(crate) mod collator;
 pub(crate) mod date_time_format;
+pub(crate) mod duration_format;
 pub(crate) mod list_format;
 pub(crate) mod locale;
 pub(crate) mod number_format;
@@ -100,6 +102,7 @@ mod parts;
 // Hopefully, we'll be able to migrate this to the definition of `Service` in the future
 // (https://github.com/rust-lang/rust/issues/76560)
 const_assert! {!<Collator as Service>::LangMarker::INFO.is_singleton}
+const_assert! {!<DurationFormat as Service>::LangMarker::INFO.is_singleton}
 const_assert! {!<ListFormat as Service>::LangMarker::INFO.is_singleton}
 const_assert! {!<NumberFormat as Service>::LangMarker::INFO.is_singleton}
 const_assert! {!<PluralRules as Service>::LangMarker::INFO.is_singleton}
@@ -129,6 +132,8 @@ impl Intl {
 
 impl IntrinsicObject for Intl {
     fn init(realm: &Realm) {
+        DurationFormat::init(realm);
+
         BuiltInBuilder::with_intrinsic::<Self>(realm)
             .static_property(
                 JsSymbol::to_string_tag(),
@@ -139,6 +144,15 @@ impl IntrinsicObject for Intl {
                 Collator::NAME,
                 realm.intrinsics().constructors().collator().constructor(),
                 Collator::ATTRIBUTE,
+            )
+            .static_property(
+                DurationFormat::NAME,
+                realm
+                    .intrinsics()
+                    .constructors()
+                    .duration_format()
+                    .constructor(),
+                DurationFormat::ATTRIBUTE,
             )
             .static_property(
                 ListFormat::NAME,
@@ -236,11 +250,11 @@ impl Intl {
         let locales = args.get_or_undefined(0);
 
         // 1. Let ll be ? CanonicalizeLocaleList(locales).
-        let ll = locale::canonicalize_locale_list(locales, context)?;
+        let ll = locale::canonicalize_locale_strings(locales, context)?;
 
         // 2. Return CreateArrayFromList(ll).
         Ok(JsValue::new(Array::create_array_from_list(
-            ll.into_iter().map(|loc| js_string!(loc.to_string()).into()),
+            ll.into_iter().map(|loc| js_string!(loc).into()),
             context,
         )))
     }
