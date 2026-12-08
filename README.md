@@ -86,16 +86,16 @@ node tools/bench-compare/v8-suite.mjs crypto --rounds 3
 
 ## ECMAScript Conformance (`test262`)
 
-Verified on commit `b1731e833` across all 6 execution modes (**97.98%** — `+51` newly passing tests in Conformance Sprint 1):
+Verified on commit `1a530fa16` across all 6 execution modes (**98.35%** — `+252` newly passing tests across Conformance Sprints 1 & 2, cutting failures from `365` to `113`):
 
 | Mode | Passed | Ignored | Failed | Panics / Segfaults |
 | :--- | ---: | ---: | ---: | ---: |
-| `nojit` (interpreter) | 52,050 | 761 | 314 | 0 |
-| `jit` (default tier-up) | 52,050 | 761 | 314 | 0 |
-| `jit1` (threshold = 1) | 52,050 | 761 | 314 | 0 |
-| `nojit` + `GC_STRESS` | 52,050 | 761 | 314 | 0 |
-| `jit` + `GC_STRESS` | 52,050 | 761 | 314 | 0 |
-| `jit1` + `GC_STRESS` | 52,050 | 761 | 314 | 0 |
+| `nojit` (interpreter) | 52,251 | 761 | 113 | 0 |
+| `jit` (default tier-up) | 52,251 | 761 | 113 | 0 |
+| `jit1` (threshold = 1) | 52,251 | 761 | 113 | 0 |
+| `nojit` + `GC_STRESS` | 52,251 | 761 | 113 | 0 |
+| `jit` + `GC_STRESS` | 52,251 | 761 | 113 | 0 |
+| `jit1` + `GC_STRESS` | 52,251 | 761 | 113 | 0 |
 
 ---
 
