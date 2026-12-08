@@ -776,6 +776,11 @@ pub(super) fn parse_date(date: &JsString, hooks: &dyn HostHooks) -> Option<i64> 
         return Some(dt);
     }
 
+    // Non-ISO space-separated date-time format: 'YYYY-M-D H:M[:S[.f]][Z|+-HH[[:]MM]]'
+    if let Some(dt) = DateParser::new(&date, hooks).parse_non_iso() {
+        return Some(dt);
+    }
+
     // `toString` format: `Thu Jan 01 1970 00:00:00 GMT+0000`
     if let Ok(t) = OffsetDateTime::parse(
         &date,
@@ -871,6 +876,34 @@ impl<'a> DateParser<'a> {
             *digit = self.next_ascii_digit()?;
         }
         Some(digits)
+    }
+
+    fn parse_1_or_2_ascii_digits(&mut self) -> Option<u32> {
+        let first = u32::from(self.next_ascii_digit()? - b'0');
+        if let Some(&&next) = self.input.peek()
+            && next.is_ascii_digit()
+        {
+            self.input.next();
+            Some(first * 10 + u32::from(next - b'0'))
+        } else {
+            Some(first)
+        }
+    }
+
+    fn parse_fractional_seconds(&mut self) -> Option<u32> {
+        let first = u32::from(self.next_ascii_digit()? - b'0');
+        let mut ms = first * 100;
+        let mut scale = 10u32;
+        while let Some(&&next) = self.input.peek()
+            && next.is_ascii_digit()
+        {
+            self.input.next();
+            if scale > 0 {
+                ms += u32::from(next - b'0') * scale;
+                scale /= 10;
+            }
+        }
+        Some(ms)
     }
 
     fn parse_n_ascii_digits<const N: usize>(&mut self) -> Option<u64> {
@@ -985,6 +1018,58 @@ impl<'a> DateParser<'a> {
     }
 
     #[allow(clippy::as_conversions)]
+    fn parse_non_iso(&mut self) -> Option<i64> {
+        self.parse_year()?;
+        self.next_expect(b'-')?;
+        self.month = self.parse_1_or_2_ascii_digits()?;
+        if self.month < 1 || self.month > 12 {
+            return None;
+        }
+        self.next_expect(b'-')?;
+        self.day = self.parse_1_or_2_ascii_digits()?;
+        if self.day < 1 || self.day > 31 {
+            return None;
+        }
+        self.next_expect(b' ')?;
+        self.hour = self.parse_1_or_2_ascii_digits()?;
+        if self.hour > 24 {
+            return None;
+        }
+        self.next_expect(b':')?;
+        self.minute = self.parse_1_or_2_ascii_digits()?;
+        if self.minute > 59 {
+            return None;
+        }
+        match self.input.peek() {
+            Some(b':') => self.input.next(),
+            None => return self.finish_local(),
+            _ => {
+                self.parse_timezone(false)?;
+                return self.finish();
+            }
+        };
+        self.second = self.parse_1_or_2_ascii_digits()?;
+        if self.second > 59 {
+            return None;
+        }
+        match self.input.peek() {
+            Some(b'.') => self.input.next(),
+            None => return self.finish_local(),
+            _ => {
+                self.parse_timezone(false)?;
+                return self.finish();
+            }
+        };
+        self.millisecond = self.parse_fractional_seconds()?;
+        if self.input.peek().is_some() {
+            self.parse_timezone(false)?;
+            self.finish()
+        } else {
+            self.finish_local()
+        }
+    }
+
+    #[allow(clippy::as_conversions)]
     fn parse_year(&mut self) -> Option<()> {
         if let &&sign @ (b'+' | b'-') = self.input.peek()? {
             // Consume the sign.
@@ -1017,7 +1102,7 @@ impl<'a> DateParser<'a> {
             Some(b':') => self.input.next(),
             None => return self.finish_local(),
             _ => {
-                self.parse_timezone()?;
+                self.parse_timezone(true)?;
                 return self.finish();
             }
         };
@@ -1029,13 +1114,13 @@ impl<'a> DateParser<'a> {
             Some(b'.') => self.input.next(),
             None => return self.finish_local(),
             _ => {
-                self.parse_timezone()?;
+                self.parse_timezone(true)?;
                 return self.finish();
             }
         };
-        self.millisecond = self.parse_n_ascii_digits::<3>()? as u32;
+        self.millisecond = self.parse_fractional_seconds()?;
         if self.input.peek().is_some() {
-            self.parse_timezone()?;
+            self.parse_timezone(true)?;
             self.finish()
         } else {
             self.finish_local()
@@ -1043,7 +1128,7 @@ impl<'a> DateParser<'a> {
     }
 
     #[allow(clippy::as_conversions)]
-    fn parse_timezone(&mut self) -> Option<()> {
+    fn parse_timezone(&mut self, strict_iso: bool) -> Option<()> {
         match self.input.next() {
             Some(b'Z') => return Some(()),
             Some(sign @ (b'+' | b'-')) => {
@@ -1054,9 +1139,11 @@ impl<'a> DateParser<'a> {
                 }
                 self.offset = if neg { offset_hour } else { -offset_hour } * 60;
                 if self.input.peek().is_none() {
-                    return Some(());
+                    return if strict_iso { None } else { Some(()) };
                 }
-                self.next_expect(b':')?;
+                if strict_iso || self.input.peek() == Some(&&b':') {
+                    self.next_expect(b':')?;
+                }
                 let offset_minute = self.parse_n_ascii_digits::<2>()? as i64;
                 if offset_minute > 59 {
                     return None;

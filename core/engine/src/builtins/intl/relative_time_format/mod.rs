@@ -343,7 +343,10 @@ impl RelativeTimeFormat {
         let relative_time = object
             .downcast_ref::<Self>()
             .expect("relative time format type was checked");
-        let value = finite_decimal(args.get_or_undefined(0), context)?;
+        let mut value = finite_decimal(args.get_or_undefined(0), context)?;
+        if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
+            value.set_sign(Sign::None);
+        }
         let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
         let formatter = relative_time.formatter(unit, context)?;
         Ok(js_string!(formatter.format(value).write_to_string()).into())
@@ -358,7 +361,10 @@ impl RelativeTimeFormat {
         let relative_time = object
             .downcast_ref::<Self>()
             .expect("relative time format type was checked");
-        let value = finite_decimal(args.get_or_undefined(0), context)?;
+        let mut value = finite_decimal(args.get_or_undefined(0), context)?;
+        if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
+            value.set_sign(Sign::None);
+        }
         let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
         let formatter = relative_time.formatter(unit, context)?;
         let relative_time_text = formatter

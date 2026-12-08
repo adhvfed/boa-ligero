@@ -54,7 +54,10 @@ fn dtf_basic() {
             });
             let result = formatter.format(date);
         "}),
-        TestAction::assert_eq("result === 'Sunday, 20 December 2020 at 03:23:16'", true),
+        TestAction::assert_eq(
+            "result === 'Sunday, 20 December 2020 at 03:23:16 UTC'",
+            true,
+        ),
     ]);
     run_test_actions([
         TestAction::run(indoc! {"
@@ -68,7 +71,10 @@ fn dtf_basic() {
             });
             let result = formatter.format(date);
         "}),
-        TestAction::assert_eq("result === 'Sunday, 20 December 2020 at 14:23:16'", true),
+        TestAction::assert_eq(
+            "result === 'Sunday, 20 December 2020 at 14:23:16 GMT+11'",
+            true,
+        ),
     ]);
 }
 
@@ -330,5 +336,42 @@ fn bundled_calendar_data_formats_non_gregorian_years() {
             }).formatToParts(new Date(Date.UTC(2020, 11, 20))).find(part => part.type === "year").value"#,
             js_string!("20"),
         ),
+    ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn dtf_collapses_same_month_and_year_ranges() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const d1 = new Date("2019-01-03T00:00:00Z");
+            const d2 = new Date("2019-01-05T00:00:00Z");
+            const d3 = new Date("2019-03-04T00:00:00Z");
+            const dtf = new Intl.DateTimeFormat("en-US", {
+                year: "numeric",
+                month: "short",
+                day: "numeric",
+                timeZone: "UTC",
+            });
+            const sameMonth = dtf.formatRange(d1, d2);
+            const sameYear = dtf.formatRange(d1, d3);
+        "#}),
+        TestAction::assert_eq("sameMonth", js_string!("Jan 3\u{2009}–\u{2009}5, 2019")),
+        TestAction::assert_eq("sameYear", js_string!("Jan 3\u{2009}–\u{2009}Mar 4, 2019")),
+    ]);
+}
+
+#[cfg(all(feature = "intl_bundled", feature = "temporal"))]
+#[test]
+fn offset_time_zone_zero_formats_as_gmt() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const z0 = new Temporal.ZonedDateTime(0n, "+00:00").toLocaleString("en");
+            const zp = new Temporal.ZonedDateTime(0n, "+01:00").toLocaleString("en");
+            const zm = new Temporal.ZonedDateTime(0n, "-01:00").toLocaleString("en");
+        "#}),
+        TestAction::assert("z0.includes('GMT') && !z0.includes('+') && !z0.includes('-')"),
+        TestAction::assert("zp.includes('GMT+1')"),
+        TestAction::assert("zm.includes('GMT-1')"),
     ]);
 }

@@ -258,9 +258,11 @@ impl Formatter {
                     exponent_formatter,
                     special_symbols.map_or("E", |symbols| &*symbols.exponential),
                 )),
-                Formatter::Compact { inner, .. } => {
-                    FormattedNumeric::Compact(inner.format(decimal))
-                }
+                Formatter::Compact { inner, .. } => FormattedNumeric::Compact(
+                    inner
+                        .format_with_exponent(decimal, u8::try_from(exponent).unwrap_or(0))
+                        .expect("compact exponent matches decimal magnitude"),
+                ),
             },
             IntlMathematicalValue::Infinity { .. } => {
                 let sign = special_value_sign(value, sign_display);
@@ -340,10 +342,19 @@ unsafe impl Trace for NumberFormat {
 
 impl NumberFormat {
     fn exponent_for_magnitude(&self, magnitude: i16) -> i16 {
-        match self.formatter.notation() {
-            NotationKind::Scientific => magnitude,
-            NotationKind::Engineering => magnitude.div_euclid(3) * 3,
-            NotationKind::Standard | NotationKind::Compact => 0,
+        match &self.formatter {
+            Formatter::Scientific {
+                notation: NotationKind::Scientific,
+                ..
+            } => magnitude,
+            Formatter::Scientific {
+                notation: NotationKind::Engineering,
+                ..
+            } => magnitude.div_euclid(3) * 3,
+            Formatter::Compact { inner, .. } => {
+                i16::from(inner.compact_exponent_for_magnitude(magnitude))
+            }
+            Formatter::Standard(_) | Formatter::Scientific { .. } => 0,
         }
     }
 
@@ -400,9 +411,9 @@ impl NumberFormat {
             if is_percent {
                 value.multiply_pow10(2);
             }
-            let exponent = if matches!(
+            let mut exponent = if matches!(
                 self.formatter.notation(),
-                NotationKind::Scientific | NotationKind::Engineering
+                NotationKind::Scientific | NotationKind::Engineering | NotationKind::Compact
             ) {
                 self.compute_exponent(value)
             } else {
@@ -412,6 +423,15 @@ impl NumberFormat {
                 value.multiply_pow10(scale);
             }
             self.digit_options.format_fixed_decimal(value);
+            if let Formatter::Compact { inner, .. } = &self.formatter {
+                let expected = i16::from(inner.compact_exponent_for_magnitude(
+                    value.nonzero_magnitude_start().saturating_add(exponent),
+                ));
+                if expected != exponent {
+                    value.multiply_pow10(exponent - expected);
+                    exponent = expected;
+                }
+            }
             value.apply_sign_display(self.sign_display);
             if matches!(self.style_data, StyleData::Unit(_)) {
                 unit_operands = Some(PluralOperands::from(&*value));

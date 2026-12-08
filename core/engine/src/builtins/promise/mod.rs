@@ -354,7 +354,7 @@ impl IntrinsicObject for Promise {
             .static_method(Self::with_resolvers, js_string!("withResolvers"), 0)
             .static_accessor(
                 JsSymbol::species(),
-                Some(get_species),
+                Some(get_species.clone()),
                 None,
                 Attribute::CONFIGURABLE,
             )
@@ -374,6 +374,21 @@ impl IntrinsicObject for Promise {
             .static_method(Self::all_settled_keyed, js_string!("allSettledKeyed"), 1);
 
         builder.build();
+
+        realm
+            .intrinsics()
+            .constructors()
+            .promise()
+            .constructor()
+            .insert(
+                JsSymbol::species(),
+                crate::property::PropertyDescriptor::builder()
+                    .get(get_species)
+                    .set(JsValue::undefined())
+                    .enumerable(false)
+                    .configurable(true)
+                    .build(),
+            );
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {

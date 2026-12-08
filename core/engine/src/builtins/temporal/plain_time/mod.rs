@@ -48,7 +48,7 @@ mod tests;
 #[derive(Debug, Clone, Copy, Trace, Finalize, JsData)]
 #[boa_gc(unsafe_empty_trace)] // Safety: PlainTimeInner does not contain any traceable types.
 pub struct PlainTime {
-    inner: PlainTimeInner,
+    pub(crate) inner: PlainTimeInner,
 }
 
 impl BuiltInObject for PlainTime {
@@ -778,8 +778,11 @@ impl PlainTime {
     ///
     /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.tolocalestring
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainTime/toLocaleString
-    fn to_locale_string(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
+    fn to_locale_string(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         let object = this.as_object();
         let time = object
             .as_ref()
@@ -788,10 +791,28 @@ impl PlainTime {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
 
-        let ixdtf = time
-            .inner
-            .to_ixdtf_string(ToStringRoundingOptions::default())?;
-        Ok(JsString::from(ixdtf).into())
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::date_time_format::{
+                DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
+            };
+            format_temporal_to_locale_string(
+                DateTimeFormattable::PlainTime(time.inner),
+                args.get_or_undefined(0),
+                args.get_or_undefined(1),
+                FormatType::Time,
+                FormatDefaults::Time,
+                context,
+            )
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = (args, context);
+            let ixdtf = time
+                .inner
+                .to_ixdtf_string(ToStringRoundingOptions::default())?;
+            Ok(JsString::from(ixdtf).into())
+        }
     }
 
     /// 4.3.18 `Temporal.PlainTime.prototype.toJSON ( )`

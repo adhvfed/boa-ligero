@@ -200,6 +200,11 @@ impl IntrinsicObject for Intl {
                 js_string!("getCanonicalLocales"),
                 1,
             )
+            .static_method(
+                Self::supported_values_of,
+                js_string!("supportedValuesOf"),
+                1,
+            )
             .build();
     }
 
@@ -238,6 +243,183 @@ impl Intl {
             ll.into_iter().map(|loc| js_string!(loc.to_string()).into()),
             context,
         )))
+    }
+
+    /// `Intl.supportedValuesOf ( key )`
+    ///
+    /// Returns an array containing the supported values for the given key.
+    ///
+    /// More information:
+    ///  - [ECMAScript reference][spec]
+    ///  - [MDN docs][mdn]
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.supportedvaluesof
+    /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/supportedValuesOf
+    pub(crate) fn supported_values_of(
+        _: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        // 1. Let key be ? ToString(key).
+        let key = args
+            .get_or_undefined(0)
+            .to_string(context)?
+            .to_std_string_escaped();
+
+        // 2-8. Match key and return sorted list of supported values.
+        let values: Vec<JsValue> = match key.as_str() {
+            "calendar" => [
+                "buddhist",
+                "chinese",
+                "coptic",
+                "dangi",
+                "ethioaa",
+                "ethiopic",
+                "gregory",
+                "hebrew",
+                "indian",
+                "islamic-civil",
+                "islamic-tbla",
+                "islamic-umalqura",
+                "iso8601",
+                "japanese",
+                "persian",
+                "roc",
+            ]
+            .into_iter()
+            .map(|s| js_string!(s).into())
+            .collect(),
+            "collation" => [
+                "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "reformed",
+                "searchjl", "stroke", "trad", "unihan", "zhuyin",
+            ]
+            .into_iter()
+            .map(|s| js_string!(s).into())
+            .collect(),
+            "currency" => [
+                "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
+                "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN",
+                "BZD", "CAD", "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUC", "CUP", "CVE", "CZK",
+                "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL",
+                "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR",
+                "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KMF",
+                "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD",
+                "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MYR",
+                "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP",
+                "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG",
+                "SEK", "SGD", "SHP", "SLE", "SLL", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL",
+                "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD",
+                "UYU", "UZS", "VED", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XDR", "XOF", "XPF",
+                "YER", "ZAR", "ZMW",
+            ]
+            .into_iter()
+            .map(|s| js_string!(s).into())
+            .collect(),
+            "numberingSystem" => [
+                "arab", "arabext", "bali", "beng", "deva", "fullwide", "gujr", "guru", "hanidec",
+                "khmr", "knda", "laoo", "latn", "limb", "mlym", "mong", "mymr", "orya", "tamldec",
+                "telu", "thai", "tibt",
+            ]
+            .into_iter()
+            .filter(|nu| {
+                let attr = DataMarkerAttributes::from_str_or_panic(nu);
+                locale::validate_extension_attribute::<icu_decimal::provider::DecimalDigitsV1>(
+                    attr,
+                    context.intl_provider(),
+                )
+            })
+            .map(|s| js_string!(s).into())
+            .collect(),
+            "timeZone" => {
+                let normalizer = timezone_provider::SINGLETON_IANA_NORMALIZER;
+                let provider = context.timezone_provider();
+                let mut zones: Vec<&str> = normalizer
+                    .normalized_identifiers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, ident)| {
+                        let u32_idx = u32::try_from(idx).ok()?;
+                        if normalizer
+                            .non_canonical_identifiers
+                            .binary_search_by(|probe| probe.0.cmp(&u32_idx))
+                            .is_ok()
+                        {
+                            return None;
+                        }
+                        let canonical = if matches!(ident, "Etc/UTC" | "Etc/GMT" | "GMT") {
+                            "UTC"
+                        } else {
+                            ident
+                        };
+                        provider.get(canonical.as_bytes()).ok()?;
+                        Some(canonical)
+                    })
+                    .collect();
+                zones.sort_unstable();
+                zones.dedup();
+                zones.into_iter().map(|s| js_string!(s).into()).collect()
+            }
+            "unit" => [
+                "acre",
+                "bit",
+                "byte",
+                "celsius",
+                "centimeter",
+                "day",
+                "degree",
+                "fahrenheit",
+                "fluid-ounce",
+                "foot",
+                "gallon",
+                "gigabit",
+                "gigabyte",
+                "gram",
+                "hectare",
+                "hour",
+                "inch",
+                "kilobit",
+                "kilobyte",
+                "kilogram",
+                "kilometer",
+                "liter",
+                "megabit",
+                "megabyte",
+                "meter",
+                "microsecond",
+                "mile",
+                "mile-scandinavian",
+                "milliliter",
+                "millimeter",
+                "millisecond",
+                "minute",
+                "month",
+                "nanosecond",
+                "ounce",
+                "percent",
+                "petabyte",
+                "pound",
+                "second",
+                "stone",
+                "terabit",
+                "terabyte",
+                "week",
+                "yard",
+                "year",
+            ]
+            .into_iter()
+            .map(|s| js_string!(s).into())
+            .collect(),
+            _ => {
+                return Err(crate::JsNativeError::range()
+                    .with_message(format!(
+                        "unsupported key '{key}' for Intl.supportedValuesOf"
+                    ))
+                    .into());
+            }
+        };
+
+        // 9. Return CreateArrayFromList(list).
+        Ok(JsValue::new(Array::create_array_from_list(values, context)))
     }
 }
 

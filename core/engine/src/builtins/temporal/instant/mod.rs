@@ -660,8 +660,11 @@ impl Instant {
     ///
     /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal.instant.tolocalestring
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/Instant/toLocaleString
-    fn to_locale_string(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
+    fn to_locale_string(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         let object = this.as_object();
         let instant = object
             .as_ref()
@@ -671,12 +674,30 @@ impl Instant {
                     .with_message("the this object must be a Temporal.Instant object.")
             })?;
 
-        let ixdtf = instant.inner.to_ixdtf_string_with_provider(
-            None,
-            ToStringRoundingOptions::default(),
-            context.timezone_provider(),
-        )?;
-        Ok(JsString::from(ixdtf).into())
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::date_time_format::{
+                DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
+            };
+            format_temporal_to_locale_string(
+                DateTimeFormattable::Instant(*instant.inner),
+                args.get_or_undefined(0),
+                args.get_or_undefined(1),
+                FormatType::Any,
+                FormatDefaults::All,
+                context,
+            )
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = args;
+            let ixdtf = instant.inner.to_ixdtf_string_with_provider(
+                None,
+                ToStringRoundingOptions::default(),
+                context.timezone_provider(),
+            )?;
+            Ok(JsString::from(ixdtf).into())
+        }
     }
 
     /// 8.3.13 `Temporal.Instant.prototype.toJSON ( )`

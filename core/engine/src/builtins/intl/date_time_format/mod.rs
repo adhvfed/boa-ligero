@@ -11,13 +11,12 @@ use crate::{
     Context, JsArgs, JsData, JsExpect, JsResult, JsString, JsValue, NativeFunction,
     builtins::{
         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
-        date::utils::{
-            date_from_time, hour_from_time, min_from_time, month_from_time, ms_from_time,
-            sec_from_time, time_clip, year_from_time,
-        },
+        date::utils::time_clip,
         intl::{
             Service,
-            date_time_format::options::{DateStyle, FormatMatcher, FormatOptions, TimeStyle},
+            date_time_format::options::{
+                DateStyle, DtfServicePreferences, FormatMatcher, FormatOptions, TimeStyle,
+            },
             locale::{canonicalize_locale_list, filter_locales, resolve_locale},
             options::{IntlOptions, coerce_options_to_object},
         },
@@ -36,21 +35,27 @@ use crate::{
 };
 
 use boa_gc::{Finalize, Trace};
-use icu_calendar::{Iso, preferences::CalendarAlgorithm};
+use icu_calendar::{
+    Gregorian, Iso,
+    preferences::{CalendarAlgorithm, HijriCalendarAlgorithm},
+    types::RataDie,
+};
 use icu_datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences,
     fieldsets::{
-        builder::{DateFields, FieldSetBuilder},
-        enums::CompositeFieldSet,
+        builder::{DateFields, FieldSetBuilder, ZoneStyle},
+        enums::{CompositeFieldSet, TimeFieldSet},
     },
     input::{Date, DateTime, Time, TimeZone, UtcOffset},
     options::{Length, TimePrecision},
+    pattern::{DateTimePattern, FixedCalendarDateTimeNames},
     preferences::HourCycle as IcuHourCycle,
     range::DateRangeFormatter,
 };
 use icu_decimal::preferences::NumberingSystem;
 use icu_decimal::provider::DecimalSymbolsV1;
 use icu_locale::{Locale, extensions::unicode::Value};
+use icu_provider::buf::AsDeserializingBufferProvider;
 use icu_time::{
     TimeZoneInfo, ZonedDateTime,
     zone::{IanaParser, models::Base},
@@ -69,11 +74,16 @@ pub(crate) enum FormatTimeZone {
 }
 
 impl FormatTimeZone {
-    pub(crate) fn to_time_zone_info(&self) -> TimeZoneInfo<Base> {
+    pub(crate) fn to_time_zone_info(&self, offset_seconds: i32) -> TimeZoneInfo<Base> {
+        let offset = UtcOffset::try_from_seconds(offset_seconds).ok();
         match self {
-            Self::Identifier((tz, _)) => tz.without_offset(),
+            Self::Identifier((tz, _)) => tz.with_offset(offset),
             Self::UtcOffset(utc_offset) => TimeZone::UNKNOWN.with_offset(Some(*utc_offset)),
         }
+    }
+
+    pub(crate) const fn is_offset(&self) -> bool {
+        matches!(self, Self::UtcOffset(_))
     }
 }
 
@@ -88,19 +98,23 @@ pub(crate) struct DateTimeFormat {
     hour_cycle: Option<options::HourCycle>,
     date_style: Option<DateStyle>,
     time_style: Option<TimeStyle>,
+    explicit_format_options: FormatOptions,
     format_options: FormatOptions,
     time_zone: FormatTimeZone,
     fieldset: CompositeFieldSet,
     formatter_preferences: DateTimeFormatterPreferences,
     formatter: DateTimeFormatter<CompositeFieldSet>,
     range_formatter: Option<DateRangeFormatter<CompositeFieldSet>>,
+    day_period_names: Option<FixedCalendarDateTimeNames<Gregorian, TimeFieldSet>>,
+    short_two_digit_year: bool,
+    expanded_date_fields: bool,
     bound_format: Option<JsFunction>,
 }
 
 impl Service for DateTimeFormat {
     type LangMarker = DecimalSymbolsV1;
 
-    type Preferences = DateTimeFormatterPreferences;
+    type Preferences = DtfServicePreferences;
 }
 
 impl IntrinsicObject for DateTimeFormat {
@@ -124,6 +138,11 @@ impl IntrinsicObject for DateTimeFormat {
             )
             .method(Self::format_to_parts, js_string!("formatToParts"), 1)
             .method(Self::format_range, js_string!("formatRange"), 2)
+            .method(
+                Self::format_range_to_parts,
+                js_string!("formatRangeToParts"),
+                2,
+            )
             .method(Self::resolved_options, js_string!("resolvedOptions"), 0)
             .property(
                 JsSymbol::to_string_tag(),
@@ -144,7 +163,7 @@ impl BuiltInObject for DateTimeFormat {
 
 impl BuiltInConstructor for DateTimeFormat {
     const CONSTRUCTOR_ARGUMENTS: usize = 0;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 6;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 7;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 1;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -269,15 +288,15 @@ impl DateTimeFormat {
 
         let date = args.get_or_undefined(0);
         // 3. If date is undefined, then let x be ! Call(%Date.now%, undefined).
-        // 4. Else, let x be ? ToNumber(date).
+        // 4. Else, let x be ? ToDateTimeFormattable(date).
         let x = if date.is_undefined() {
-            context.clock().system_time_millis() as f64
+            DateTimeFormattable::Number(context.clock().system_time_millis() as f64)
         } else {
-            date.to_number(context)?
+            to_date_time_formattable(date, context)?
         };
 
         // 5. Return ? FormatDateTimeToParts(dtf, x).
-        format_timestamp_to_parts_with_dtf(dtf_object.borrow().data(), x, context)
+        format_formattable_to_parts_with_dtf(dtf_object.borrow().data(), x, context)
     }
 
     /// [`Intl.DateTimeFormat.prototype.formatRange ( startDate, endDate )`][spec].
@@ -291,26 +310,49 @@ impl DateTimeFormat {
             return Err(js_error!(TypeError: "both date range endpoints are required"));
         }
 
-        let start = start.to_number(context)?;
-        let end = end.to_number(context)?;
+        let x = to_date_time_formattable(start, context)?;
+        let y = to_date_time_formattable(end, context)?;
         let mut dtf = dtf.borrow_mut();
-        let dtf = dtf.data_mut();
-        let start = zoned_date_time_for_timestamp(dtf, start, context)?;
-        let end = zoned_date_time_for_timestamp(dtf, end, context)?;
+        let parts = partition_formattable_range_parts(dtf.data_mut(), x, y, context)?;
+        let mut result = String::new();
+        for (_, _, value) in parts {
+            result.push_str(&value);
+        }
+        Ok(JsString::from(result).into())
+    }
 
-        // Range data is loaded only when the range method is called.
-        let formatter = match &mut dtf.range_formatter {
-            Some(formatter) => formatter,
-            slot @ None => slot.insert(
-                DateRangeFormatter::try_new_with_buffer_provider(
-                    context.intl_provider().erased_provider(),
-                    dtf.formatter_preferences,
-                    dtf.fieldset,
-                )
-                .map_err(|e| js_error!(RangeError: "failed to load date range formatter: {}", e))?,
-            ),
-        };
-        Ok(JsString::from(formatter.format(&start, &end).to_string()).into())
+    /// [`Intl.DateTimeFormat.prototype.formatRangeToParts ( startDate, endDate )`][spec].
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.datetimeformat.prototype.formatrangetoparts
+    fn format_range_to_parts(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let dtf = require_date_time_format(this)?;
+        let start = args.get_or_undefined(0);
+        let end = args.get_or_undefined(1);
+        if start.is_undefined() || end.is_undefined() {
+            return Err(js_error!(TypeError: "both date range endpoints are required"));
+        }
+
+        let x = to_date_time_formattable(start, context)?;
+        let y = to_date_time_formattable(end, context)?;
+        let mut dtf = dtf.borrow_mut();
+        let parts = partition_formattable_range_parts(dtf.data_mut(), x, y, context)?;
+        let array = crate::builtins::Array::array_create(0, None, context)?;
+        for (index, (kind, source, value)) in parts.into_iter().enumerate() {
+            let part = JsObject::with_object_proto(context.intrinsics());
+            part.create_data_property_or_throw(js_string!("type"), js_string!(kind), context)?;
+            part.create_data_property_or_throw(
+                js_string!("value"),
+                JsString::from(value),
+                context,
+            )?;
+            part.create_data_property_or_throw(js_string!("source"), js_string!(source), context)?;
+            array.create_data_property_or_throw(index, part, context)?;
+        }
+        Ok(array.into())
     }
 
     fn get_format(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -337,19 +379,14 @@ impl DateTimeFormat {
                         let date = args.get_or_undefined(0);
                         // 3. If date is not provided or is undefined, then
                         let x = if date.is_undefined() {
-                            // NOTE (nekevss) i64 should be sufficient for a millisecond
-                            // representation.
-                            // a. Let x be ! Call(%Date.now%, undefined).
-                            context.clock().system_time_millis() as f64
+                            DateTimeFormattable::Number(context.clock().system_time_millis() as f64)
                         // 4. Else,
                         } else {
-                            // NOTE (nekevss) The i64 covers all MAX_SAFE_INTEGER values.
-                            // a. Let x be ? ToNumber(date).
-                            date.to_number(context)?
+                            to_date_time_formattable(date, context)?
                         };
 
                         // 5. Return ? FormatDateTime(dtf, x).
-                        format_timestamp_with_dtf(dtf.borrow().data(), x, context)
+                        format_formattable_with_dtf(dtf.borrow().data(), x, context)
                     },
                     dtf_clone,
                 ),
@@ -525,76 +562,6 @@ impl DateTimeFormat {
     }
 }
 
-// Represents a ISO8601 ToLocalTime Record
-//
-// https://tc39.es/ecma402/#sec-datetimeformat-tolocaltime-records
-struct ToLocalTime {
-    year: i32,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    subsecond: u32,
-}
-
-impl ToLocalTime {
-    // NOTE (nekevss): we may need to adjust the below steps.
-    //
-    // The core problem is how to adopt the spec steps while also
-    // acting as a proper intermediate between built-ins and ICU4X.
-    /// The below steps are adapted from 11.5.6 and 11.5.12
-    pub(crate) fn from_local_epoch_milliseconds(local_millis: f64) -> JsResult<Self> {
-        // 11.5.6, 1. Let x be TimeClip(x).
-        let x = time_clip(local_millis);
-        // 11.5.6, 2. If x is NaN, throw a RangeError exception.
-        if x.is_nan() {
-            return Err(js_error!(RangeError: "formattable time value cannot be NaN"));
-        }
-        // NOTE: The switch to BigInt just for the value to be reverted to float
-        // during ToLocalTime calculations
-        // 11.5.6, 3. Let epochNanoseconds be ℤ(ℝ(x) × 10**6).
-        let epoch_nanoseconds = (x * 1_000_000f64) as i128;
-
-        // We convert back to milliseconds: 𝔽(floor(tz / 10**6))
-        let t = epoch_nanoseconds.div_euclid(1_000_000) as f64;
-
-        // 11.5.5, Step 12. Return ToLocalTime record values
-        // Also see, 11.5.12
-        let year = year_from_time(t);
-        let month = month_from_time(t);
-        let day = date_from_time(t);
-        let hour = hour_from_time(t);
-        let minute = min_from_time(t);
-        let second = sec_from_time(t);
-        let ms = u32::from(ms_from_time(t));
-
-        // 11.5.5, Step 15.f.v. If p is "month", set v to v + 1.
-        let month = month + 1; // This month is zero based (0-11)
-
-        Ok(Self {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            subsecond: ms * 1_000_000,
-        })
-    }
-
-    pub(crate) fn to_formattable_datetime(&self) -> JsResult<DateTime<Iso>> {
-        Ok(DateTime {
-            date: Date::try_new_iso(self.year, self.month, self.day)
-                .ok()
-                .js_expect("TimeClip ensures valid range.")?,
-            time: Time::try_new(self.hour, self.minute, self.second, self.subsecond)
-                .ok()
-                .js_expect("valid values")?,
-        })
-    }
-}
-
 // ==== Abstract Operations ====
 
 /// Creates a [`DateTimeFormat`] struct (internal slots only). The constructor wraps this in a
@@ -607,57 +574,53 @@ pub(crate) fn create_date_time_format(
     defaults: FormatDefaults,
     context: &mut Context,
 ) -> JsResult<DateTimeFormat> {
-    // NOTE: The below step's code was moved out into constructor to prevent unnecessary JsObject allocation when we create dtf internally
-    // (e.g. toLocaleString methods of Date and Temporal objects)
-    // 1. Let dateTimeFormat be ? OrdinaryCreateFromConstructor(newTarget, "%Intl.DateTimeFormat.prototype%",
-    // « [[InitializedDateTimeFormat]], [[Locale]], [[Calendar]], [[NumberingSystem]], [[TimeZone]],
-    // [[HourCycle]], [[DateStyle]], [[TimeStyle]], [[DateTimeFormat]], [[BoundFormat]] »).
-    // 2. Let hour12 be undefined. <- TODO
-    // 3. Let modifyResolutionOptions be a new Abstract Closure with parameters (options) that captures hour12 and performs the following steps when called:
-    //        a. Set hour12 to options.[[hour12]].
-    //        b. Remove field [[hour12]] from options.
-    //        c. If hour12 is not undefined, set options.[[hc]] to null.
-    // 4. Let optionsResolution be ? ResolveOptions(%Intl.DateTimeFormat%, %Intl.DateTimeFormat%.[[LocaleData]],
-    // locales, options, « coerce-options », modifyResolutionOptions).
-    //
-    // NOTE: We inline ResolveOptions here. (Could be worked into an abstract operation util function)
+    create_date_time_format_with_tz(
+        locales,
+        options,
+        date_time_format_type,
+        defaults,
+        None,
+        context,
+    )
+}
+
+/// Core `CreateDateTimeFormat` abstract operation with optional `toLocaleStringTimeZone`
+/// for `Temporal.ZonedDateTime.prototype.toLocaleString`.
+pub(crate) fn create_date_time_format_with_tz(
+    locales: &JsValue,
+    options: &JsValue,
+    date_time_format_type: FormatType,
+    defaults: FormatDefaults,
+    to_locale_string_time_zone: Option<&str>,
+    context: &mut Context,
+) -> JsResult<DateTimeFormat> {
     // ResolveOptions 1. Let requestedLocales be ? CanonicalizeLocaleList(locales).
     let requested_locales = canonicalize_locale_list(locales, context)?;
-    // NOTE: skip ResolveOptions 2, which is based on `REQUIRE-OPTIONS` vs `COERCE-OPTIONS`
-    // ResolveOptions 3. If specialBehaviours is present and contains coerce-options,
-    // set options to ? CoerceOptionsToObject(options). Otherwise, set options to ? GetOptionsObject(options).
+    // ResolveOptions 3. Set options to ? CoerceOptionsToObject(options).
     let options = coerce_options_to_object(options, context)?;
     // ResolveOptions 4. Let matcher be ? GetOption(options, "localeMatcher", string, « "lookup", "best fit" », "best fit").
     let matcher = get_option(&options, js_string!("localeMatcher"), context)?.unwrap_or_default();
 
-    // NOTE: We unroll the below const loop in step 6 using the
-    // ResolutionOptionDescriptors from the internal slots
-    // https://tc39.es/ecma402/#sec-intl.datetimeformat-internal-slots
-    let mut preferences = DateTimeFormatterPreferences::default();
-
-    // 6. For each Resolution Option Descriptor desc of constructor.[[ResolutionOptionDescriptors]], do
-    // a. If desc has a [[Type]] field, let type be desc.[[Type]]. Otherwise, let type be string.
-    // b. If desc has a [[Values]] field, let values be desc.[[Values]]. Otherwise, let values be empty.
-    // c. Let value be ? GetOption(options, desc.[[Property]], type, values, undefined).
-    // d. If value is not undefined, then
-    // i. Set value to ! ToString(value).
-    // ii. If value cannot be matched by the type Unicode locale nonterminal, throw a RangeError exception.
-    // e. Let key be desc.[[Key]].
-    // f. Set opt.[[<key>]] to value.
+    let mut preferences = DtfServicePreferences::default();
 
     // Handle { [[Key]]: "ca", [[Property]]: "calendar" }
-    preferences.calendar_algorithm =
-        get_option::<Value>(&options, js_string!("calendar"), context)?
-            .map(|ca| CalendarAlgorithm::try_from(&ca))
-            .transpose()
-            .map_err(|_icu4x_error| js_error!(RangeError: "unknown calendar algorithm"))?;
+    // `get_option::<Value>` validates the Unicode `type` nonterminal and lowercases ASCII.
+    // Unknown calendars with valid syntax fall back to the locale's default calendar in `resolve_locale`.
+    preferences.inner.calendar_algorithm =
+        get_option::<Value>(&options, js_string!("calendar"), context)?.and_then(|ca| {
+            match ca.to_string().as_str() {
+                "islamicc" => Some(CalendarAlgorithm::Hijri(Some(
+                    HijriCalendarAlgorithm::Civil,
+                ))),
+                "ethiopic-amete-alem" => Some(CalendarAlgorithm::Ethioaa),
+                _ => CalendarAlgorithm::try_from(&ca).ok(),
+            }
+        });
 
     // { [[Key]]: "nu", [[Property]]: "numberingSystem" }
-    preferences.numbering_system =
+    preferences.inner.numbering_system =
         get_option::<Value>(&options, js_string!("numberingSystem"), context)?
-            .map(NumberingSystem::try_from)
-            .transpose()
-            .map_err(|_icu4x_error| js_error!(RangeError: "unknown numbering system"))?;
+            .and_then(|nu| NumberingSystem::try_from(nu).ok());
 
     // { [[Key]]: "hour12", [[Property]]: "hour12", [[Type]]: boolean }
     let hour_12 = get_option::<bool>(&options, js_string!("hour12"), context)?;
@@ -665,113 +628,80 @@ pub(crate) fn create_date_time_format(
     // { [[Key]]: "hc", [[Property]]: "hourCycle", [[Values]]: « "h11", "h12", "h23", "h24" » }
     let requested_hour_cycle =
         get_option::<options::HourCycle>(&options, js_string!("hourCycle"), context)?;
-    preferences.hour_cycle = match hour_12 {
-        Some(true) => Some(IcuHourCycle::H12),
-        Some(false) => Some(IcuHourCycle::H23),
-        None => requested_hour_cycle.map(options::HourCycle::to_icu),
-    };
+    if hour_12.is_some() {
+        // modifyResolutionOptions step 3.c: If hour12 is not undefined, set options.[[hc]] to null.
+        preferences.ignore_locale_hc = true;
+    } else {
+        preferences.hour_cycle = requested_hour_cycle;
+        preferences.inner.hour_cycle = requested_hour_cycle.map(options::HourCycle::to_icu);
+    }
 
     let mut intl_options = IntlOptions {
         matcher,
         preferences,
     };
 
-    // ResolveOptions 8. Let resolution be ResolveLocale(constructor.[[AvailableLocales]], requestedLocales,
-    // opt, constructor.[[RelevantExtensionKeys]], localeData).
+    // ResolveOptions 8. Let resolution be ResolveLocale(...).
     let resolved_locale = resolve_locale::<DateTimeFormat>(
         requested_locales,
         &mut intl_options,
         context.intl_provider(),
     )?;
 
+    // CreateDateTimeFormat step 9:
+    // If resolvedCalendar is "islamic" or "islamic-rgsa", fall back to a supported calendar.
+    if matches!(
+        intl_options.preferences.inner.calendar_algorithm,
+        Some(CalendarAlgorithm::Hijri(
+            None | Some(HijriCalendarAlgorithm::Rgsa)
+        ))
+    ) {
+        intl_options.preferences.inner.calendar_algorithm =
+            Some(CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Tbla)));
+    }
+
     // Pass the resolved preferences to ICU before the legacy reporting defaults
     // below fill absent values. Explicit options must reach the formatter, while
     // absent options must retain ICU's locale-specific defaults.
-    let formatter_preferences = intl_options.preferences;
+    let mut formatter_preferences = intl_options.preferences.inner;
 
-    // TODO: The resolved calendar, numbering system, and hour cycle should come from
-    // the ICU4X locale resolution result, not hardcoded defaults. However, ICU4X does
-    // not yet expose getters for these computed values on DateTimeFormatter.
-    // This means e.g. `new Intl.DateTimeFormat("ar").resolvedOptions().numberingSystem`
-    // incorrectly returns "latn" instead of "arab".
-    // Tracked at: unicode-org/icu4x#5868
-    if intl_options.preferences.calendar_algorithm.is_none() {
-        intl_options.preferences.calendar_algorithm = CalendarAlgorithm::try_from(
-            &Value::try_from_str("gregory").expect("'gregory' is a valid BCP 47 value"),
-        )
-        .ok();
+    if intl_options.preferences.inner.calendar_algorithm.is_none() {
+        intl_options.preferences.inner.calendar_algorithm = Some(CalendarAlgorithm::Gregory);
     }
 
-    if intl_options.preferences.numbering_system.is_none() {
-        intl_options.preferences.numbering_system = NumberingSystem::try_from(
+    if intl_options.preferences.inner.numbering_system.is_none() {
+        intl_options.preferences.inner.numbering_system = NumberingSystem::try_from(
             Value::try_from_str("latn").expect("'latn' is a valid BCP 47 value"),
         )
         .ok();
     }
 
-    if intl_options.preferences.hour_cycle.is_none() {
-        intl_options.preferences.hour_cycle = IcuHourCycle::try_from(
-            &Value::try_from_str("h12").expect("'h12' is a valid BCP 47 value"),
-        )
-        .ok();
-    }
-    let resolved_hour_cycle = match hour_12 {
-        Some(true) => Some(options::HourCycle::H12),
-        Some(false) => Some(options::HourCycle::H23),
-        None => requested_hour_cycle.or_else(|| {
-            intl_options
-                .preferences
-                .hour_cycle
-                .map(options::HourCycle::from_icu)
-        }),
-    };
-    // 5. Set options to optionsResolution.[[Options]].
-    // 6. Let r be optionsResolution.[[ResolvedLocale]].
-    // 7. Set (deferred) dateTimeFormat.[[Locale]] to r.[[Locale]].
-    // 8. Let (deferred) resolvedCalendar be r.[[ca]].
-    // 9. Set (deferred) dateTimeFormat.[[Calendar]] to resolvedCalendar.
-    // 10. Set (deferred) dateTimeFormat.[[NumberingSystem]] to r.[[nu]].
-    // 11. Let (deferred) resolvedLocaleData be r.[[LocaleData]].
-
-    // TODO: Handle hour12 and hc
-    // 12. If hour12 is true, then
-    // a. Let hc be resolvedLocaleData.[[hourCycle12]].
-    // 13. Else if hour12 is false, then
-    // a. Let hc be resolvedLocaleData.[[hourCycle24]].
-    // 14. Else,
-    // a. Assert: hour12 is undefined.
-    // b. Let hc be r.[[hc]].
-    // c. If hc is null, set hc to resolvedLocaleData.[[hourCycle]].
-
     // 15. Let timeZone be ? Get(options, "timeZone").
-    let time_zone = options.get(js_string!("timeZone"), context)?;
+    let time_zone_opt = options.get(js_string!("timeZone"), context)?;
 
-    // 16. If timeZone is undefined, then
-    let time_zone = if time_zone.is_undefined() {
-        // a. Set timeZone to SystemTimeZoneIdentifier().
-        context.host_hooks().local_timezone_identifier()
-    // 17. Else,
+    // 16-17. Handle toLocaleStringTimeZone (ZonedDateTime.prototype.toLocaleString) or normal timeZone.
+    let time_zone_string = if let Some(forced_tz) = to_locale_string_time_zone {
+        if !time_zone_opt.is_undefined() {
+            return Err(js_error!(
+                TypeError: "timeZone option is not allowed when formatting Temporal.ZonedDateTime"
+            ));
+        }
+        forced_tz.to_string()
+    } else if time_zone_opt.is_undefined() {
+        let local_tz = context.host_hooks().local_timezone_identifier();
+        if local_tz == js_string!("Etc/UTC") {
+            "UTC".to_string()
+        } else {
+            local_tz.to_std_string_escaped()
+        }
     } else {
-        // a. Set timeZone to ? ToString(timeZone).
-        time_zone.to_string(context)?
+        time_zone_opt.to_string(context)?.to_std_string_escaped()
     };
-    // 18. If IsTimeZoneOffsetString(timeZone) is true, then
-    let time_zone_string = time_zone.to_std_string_escaped();
-    // Note: Should a timezone enum be part of temporal_rs, icu_time, or an ECMA402 wrapper lib
+
+    // 18-19. Parse offset or named IANA time zone.
     let time_zone = if let Some(utc_offset) = parse_offset_time_zone_identifier(&time_zone_string) {
-        //  a. Let parseResult be ParseText(StringToCodePoints(timeZone), UTCOffset).
-        //  b. Assert: parseResult is a Parse Node.
-        //  c. If parseResult contains more than one MinuteSecond Parse Node, throw a RangeError exception.
-        //  d. Let offsetNanoseconds be ParseTimeZoneOffsetString(timeZone).
-        //  e. Let offsetMinutes be offsetNanoseconds / (6 × 10**10).
-        //  f. Assert: offsetMinutes is an integer.
-        //  g. Set timeZone to FormatOffsetTimeZoneIdentifier(offsetMinutes).
         FormatTimeZone::UtcOffset(utc_offset)
     } else {
-        // 19. Else,
-        //  a. Let timeZoneIdentifierRecord be GetAvailableNamedTimeZoneIdentifier(timeZone).
-        //  b. If timeZoneIdentifierRecord is empty, throw a RangeError exception.
-        //  c. Set timeZone to timeZoneIdentifierRecord.[[PrimaryIdentifier]].
         let parser =
             IanaParser::try_new_with_buffer_provider(context.intl_provider().erased_provider())
                 .map_err(|_| {
@@ -787,106 +717,96 @@ pub(crate) fn create_date_time_format(
             })?;
         FormatTimeZone::Identifier((time_zone, time_zone_id))
     };
-    // 20. (deferred) Set dateTimeFormat.[[TimeZone]] to timeZone.
 
-    // 21. Let formatOptions be a new Record.
-    // 22. Set formatOptions.[[hourCycle]] to hc.
-    // 23. Let hasExplicitFormatComponents be false.
-
-    // NOTE (nekevss): Step 24 is adopted in the `FormatOptions`
-    // 24. For each row of Table 16, except the header row, in table order, do
-    //         a. Let prop be the name given in the Property column of the current row.
-    //         b. If prop is "fractionalSecondDigits", then
-    //                i. Let value be ? GetNumberOption(options, "fractionalSecondDigits", 1, 3, undefined).
-    //         c. Else,
-    //                i. Let values be a List whose elements are the strings given in the Values column of the current row.
-    //                ii. Let value be ? GetOption(options, prop, string, values, undefined).
-    //         d. Set formatOptions.[[<prop>]] to value.
-    //         e. If value is not undefined, then
-    //                i. Set hasExplicitFormatComponents to true.
+    // 24. Read component options.
     let mut format_options = FormatOptions::try_init(&options, context)?;
+    let explicit_format_options = format_options.clone();
 
-    // TODO: how should formatMatcher be used?
     // 25. Let formatMatcher be ? GetOption(options, "formatMatcher", string, « "basic", "best fit" », "best fit").
     let format_matcher =
         get_option::<FormatMatcher>(&options, js_string!("formatMatcher"), context)?
             .unwrap_or(FormatMatcher::BestFit);
     // 26. Let dateStyle be ? GetOption(options, "dateStyle", string, « "full", "long", "medium", "short" », undefined).
     let date_style = get_option::<DateStyle>(&options, js_string!("dateStyle"), context)?;
-    // 27. Set dateTimeFormat.[[DateStyle]] to dateStyle.
     // 28. Let timeStyle be ? GetOption(options, "timeStyle", string, « "full", "long", "medium", "short" », undefined).
     let time_style = get_option::<TimeStyle>(&options, js_string!("timeStyle"), context)?;
-    // 29. (deferred) Set dateTimeFormat.[[TimeStyle]] to timeStyle.
+
     // 30. If dateStyle is not undefined or timeStyle is not undefined, then
-    let fieldset = if date_style.is_some() || time_style.is_some() {
-        // a. If hasExplicitFormatComponents is true, then
+    let is_offset_tz = time_zone.is_offset();
+    let (fieldset, expanded_date_fields) = if date_style.is_some() || time_style.is_some() {
         if format_options.has_explicit_format_components() {
-            // i. Throw a TypeError exception.
             return Err(
                 js_error!(TypeError: "cannot have explicit format components when timeStyle or dateStyle is defined"),
             );
         }
-        // b. If required is date and timeStyle is not undefined, then
         if date_time_format_type == FormatType::Date && time_style.is_some() {
-            // i. Throw a TypeError exception.
             return Err(
                 js_error!(TypeError: "timeStyle cannot be defined for a date DateTimeFormat"),
             );
         }
-        // c. If required is time and dateStyle is not undefined, then
         if date_time_format_type == FormatType::Time && date_style.is_some() {
-            // i. Throw a TypeError exception.
             return Err(
                 js_error!(TypeError: "dateStyle cannot be defined for a time DateTimeFormat"),
             );
         }
-        // TODO (nekevss): implement d-e
-        // TODO (nekevss): Do we have access to the styles?
-        // d. Let styles be resolvedLocaleData.[[styles]].[[<resolvedCalendar>]].
-        // e. Let bestFormat be DateTimeStyleFormat(dateStyle, timeStyle, styles).
-        date_time_style_format(date_style, time_style)?
+        (
+            date_time_style_format(date_style, time_style, true, is_offset_tz)?,
+            false,
+        )
     // 31. Else,
     } else {
-        // a. Let needDefaults be true.
-        // b. If required is date or any, then
-        // i. For each property name prop of « "weekday", "year", "month", "day" », do
-        // 1. Let value be formatOptions.[[<prop>]].
-        // 2. If value is not undefined, set needDefaults to false.
-        // c. If required is time or any, then
-        // i. For each property name prop of « "dayPeriod", "hour", "minute", "second", "fractionalSecondDigits" », do
-        // 1. Let value be formatOptions.[[<prop>]].
-        // 2. If value is not undefined, set needDefaults to false.
         let needs_defaults = format_options.check_dtf_type(date_time_format_type);
-        // d. If needDefaults is true and defaults is either date or all, then
         if needs_defaults && defaults != FormatDefaults::Time {
-            // i. For each property name prop of « "year", "month", "day" », do
-            // 1. Set formatOptions.[[<prop>]] to "numeric".
             format_options.set_date_defaults();
         }
-        // e. If needDefaults is true and defaults is either time or all, then
         if needs_defaults && defaults != FormatDefaults::Date {
-            // i. For each property name prop of « "hour", "minute", "second" », do
-            // 1. Set formatOptions.[[<prop>]] to "numeric".
             format_options.set_time_defaults();
         }
-        // TODO (nekevss): Do we have access to the localized formats via `icu_datetime`. Is there
-        // a specific API by which this is accessed.
-        //
-        // f. Let formats be resolvedLocaleData.[[formats]].[[<resolvedCalendar>]].
-        // g. If formatMatcher is "basic", then
-        // i. Let bestFormat be BasicFormatMatcher(formatOptions, formats).
-        // h. Else,
-        // i. Let bestFormat be BestFitFormatMatcher(formatOptions, formats).
+        if needs_defaults
+            && defaults == FormatDefaults::ZonedDateTime
+            && format_options.time_zone_name.is_none()
+        {
+            format_options.time_zone_name = Some(options::TimeZoneName::Short);
+        }
         match format_matcher {
             FormatMatcher::Basic | FormatMatcher::BestFit => {
-                best_fit_date_time_format(&format_options)?
+                best_fit_date_time_format(&format_options, is_offset_tz)?
             }
         }
     };
-    // 32. Set dateTimeFormat.[[DateTimeFormat]] to bestFormat.
-    // 33. If bestFormat has a field [[hour]], then
-    // a. Set dateTimeFormat.[[HourCycle]] to hc.
-    // 34. Return dateTimeFormat.
+
+    // Steps 12-14 & 33: Resolve hourCycle when hour is formatted (and preserve explicit hour12/hc
+    // so Temporal time formatting can also respect it).
+    let has_hour = format_options.has_hour() || time_style.is_some();
+    let resolved_hour_cycle = match hour_12 {
+        Some(true) => {
+            let hc = if resolved_locale.id.language == icu_locale::subtags::language!("ja") {
+                options::HourCycle::H11
+            } else {
+                options::HourCycle::H12
+            };
+            formatter_preferences.hour_cycle = Some(hc.to_icu());
+            Some(hc)
+        }
+        Some(false) => {
+            formatter_preferences.hour_cycle = Some(IcuHourCycle::H23);
+            Some(options::HourCycle::H23)
+        }
+        None => {
+            if let Some(hc) = intl_options.preferences.hour_cycle {
+                formatter_preferences.hour_cycle = Some(hc.to_icu());
+                Some(hc)
+            } else if has_hour {
+                Some(detect_locale_default_hour_cycle(
+                    formatter_preferences,
+                    context,
+                ))
+            } else {
+                None
+            }
+        }
+    };
+
     let formatter = DateTimeFormatter::try_new_with_buffer_provider(
         context.intl_provider().erased_provider(),
         formatter_preferences,
@@ -894,21 +814,139 @@ pub(crate) fn create_date_time_format(
     )
     .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
 
+    let day_period_names =
+        load_day_period_names(format_options.day_period, formatter_preferences, context)?;
+
+    let short_two_digit_year = if date_style == Some(DateStyle::Short) {
+        detect_short_two_digit_year(&formatter, &time_zone)
+    } else {
+        false
+    };
+
     Ok(DateTimeFormat {
         locale: resolved_locale,
-        calendar_algorithm: intl_options.preferences.calendar_algorithm,
-        numbering_system: intl_options.preferences.numbering_system,
+        calendar_algorithm: intl_options.preferences.inner.calendar_algorithm,
+        numbering_system: intl_options.preferences.inner.numbering_system,
         hour_cycle: resolved_hour_cycle,
         date_style,
         time_style,
+        explicit_format_options,
         format_options,
         time_zone,
         fieldset,
         formatter_preferences,
         formatter,
         range_formatter: None,
+        day_period_names,
+        short_two_digit_year,
+        expanded_date_fields,
         bound_format: None,
     })
+}
+
+fn load_day_period_names(
+    day_period: Option<options::DayPeriod>,
+    prefs: DateTimeFormatterPreferences,
+    context: &Context,
+) -> JsResult<Option<FixedCalendarDateTimeNames<Gregorian, TimeFieldSet>>> {
+    let Some(dp) = day_period else {
+        return Ok(None);
+    };
+    let mut names =
+        FixedCalendarDateTimeNames::<Gregorian, TimeFieldSet>::new_without_number_formatting(prefs);
+    names
+        .load_day_period_names(
+            &context.intl_provider().erased_provider().as_deserializing(),
+            dp.to_name_length(),
+        )
+        .map_err(|e| {
+            JsNativeError::range().with_message(format!("failed to load dayPeriod names: {e}"))
+        })?;
+    Ok(Some(names))
+}
+
+/// Detect the locale's default hour cycle by probing how ICU4X formats `00:00`.
+fn detect_locale_default_hour_cycle(
+    mut prefs: DateTimeFormatterPreferences,
+    context: &Context,
+) -> options::HourCycle {
+    use writeable::Writeable;
+
+    prefs.hour_cycle = None;
+    prefs.numbering_system = NumberingSystem::try_from(
+        Value::try_from_str("latn").expect("'latn' is a valid BCP 47 value"),
+    )
+    .ok();
+
+    let fieldset = icu_datetime::fieldsets::T::short().with_time_precision(TimePrecision::Hour);
+    let Ok(probe) = DateTimeFormatter::try_new_with_buffer_provider(
+        context.intl_provider().erased_provider(),
+        prefs,
+        fieldset,
+    ) else {
+        return options::HourCycle::H12;
+    };
+
+    let Ok(midnight) = Time::try_new(0, 0, 0, 0) else {
+        return options::HourCycle::H12;
+    };
+    let mut recorder = DateTimePartsRecorder::new();
+    if probe
+        .format(&midnight)
+        .write_to_parts(&mut recorder)
+        .is_err()
+    {
+        return options::HourCycle::H12;
+    }
+
+    let parts = recorder.parts();
+    let has_day_period = parts.iter().any(|(kind, _, _)| *kind == "dayPeriod");
+    if !has_day_period {
+        return options::HourCycle::H23;
+    }
+    if parts
+        .iter()
+        .any(|(kind, _, value)| *kind == "hour" && (*value == "0" || *value == "00"))
+    {
+        options::HourCycle::H11
+    } else {
+        options::HourCycle::H12
+    }
+}
+
+/// Check whether a `dateStyle: "short"` formatter uses a 2-digit year pattern (e.g. `en-US` `"1/1/20"`).
+fn detect_short_two_digit_year(
+    formatter: &DateTimeFormatter<CompositeFieldSet>,
+    time_zone: &FormatTimeZone,
+) -> bool {
+    use writeable::Writeable;
+
+    let Ok(date) = Date::try_new_iso(2020, 1, 1) else {
+        return false;
+    };
+    let Ok(time) = Time::try_new(0, 0, 0, 0) else {
+        return false;
+    };
+    let dt = DateTime { date, time };
+    let zdt = ZonedDateTime {
+        date,
+        time,
+        zone: time_zone.to_time_zone_info(0).at_date_time(dt),
+    };
+    let mut recorder = DateTimePartsRecorder::new();
+    if formatter
+        .format(&zdt)
+        .write_to_parts(&mut recorder)
+        .is_err()
+    {
+        return false;
+    }
+    let parts = recorder.parts();
+    let has_era = parts.iter().any(|(kind, _, _)| *kind == "era");
+    !has_era
+        && parts
+            .iter()
+            .any(|(kind, _, value)| *kind == "year" && value.chars().count() == 2)
 }
 
 /// Parses an ECMA-402 offset time-zone identifier.
@@ -946,23 +984,16 @@ fn parse_offset_time_zone_identifier(identifier: &str) -> Option<UtcOffset> {
     ))
 }
 
-// ── formatToParts ────────────────────────────────────────────────────
-//
-// ECMA-402's `FormatDateTimeToParts` needs the formatted string *split* by the
-// field each run came from. ICU4X already annotates its output with those
-// fields through `writeable`'s part mechanism; the formatter just discarded
-// them by going straight to a `String`.
+// ── formatToParts / formatRangeToParts ───────────────────────────────
 
-/// Records the text ICU4X writes together with the field each run belongs to.
-///
-/// Adjacent runs carrying the same field are merged, which is what turns
-/// `writeable`'s per-write annotations into ECMA-402's one entry per field.
+/// Records the text ICU4X writes together with the field and range source each run belongs to.
 #[derive(Default)]
 struct DateTimePartsRecorder {
     text: String,
-    /// `(ECMA-402 type, end offset)` per run, in order and contiguous from 0.
-    runs: Vec<(&'static str, usize)>,
+    /// `(ECMA-402 type, range source, end offset)` per run, in order and contiguous from 0.
+    runs: Vec<(&'static str, &'static str, usize)>,
     current: &'static str,
+    current_source: &'static str,
 }
 
 impl DateTimePartsRecorder {
@@ -970,18 +1001,27 @@ impl DateTimePartsRecorder {
         Self {
             text: String::new(),
             runs: Vec::new(),
-            // Anything ICU4X does not annotate is a literal: separators,
-            // spaces, and punctuation between fields.
             current: LITERAL,
+            current_source: SOURCE_SHARED,
         }
     }
 
-    /// `(type, value)` per run, in order.
-    fn parts(&self) -> Vec<(&'static str, &str)> {
+    /// `(type, source, value)` per run, in order.
+    fn parts(&self) -> Vec<(&'static str, &'static str, &str)> {
         let mut parts = Vec::with_capacity(self.runs.len());
         let mut start = 0;
-        for &(kind, end) in &self.runs {
-            parts.push((kind, &self.text[start..end]));
+        for &(kind, source, end) in &self.runs {
+            parts.push((kind, source, &self.text[start..end]));
+            start = end;
+        }
+        parts
+    }
+
+    fn into_owned_parts(self) -> Vec<(&'static str, &'static str, String)> {
+        let mut parts = Vec::with_capacity(self.runs.len());
+        let mut start = 0;
+        for (kind, source, end) in self.runs {
+            parts.push((kind, source, self.text[start..end].to_string()));
             start = end;
         }
         parts
@@ -996,8 +1036,12 @@ impl core::fmt::Write for DateTimePartsRecorder {
         self.text.push_str(s);
         let end = self.text.len();
         match self.runs.last_mut() {
-            Some((kind, last_end)) if *kind == self.current => *last_end = end,
-            _ => self.runs.push((self.current, end)),
+            Some((kind, source, last_end))
+                if *kind == self.current && *source == self.current_source =>
+            {
+                *last_end = end;
+            }
+            _ => self.runs.push((self.current, self.current_source, end)),
         }
         Ok(())
     }
@@ -1011,13 +1055,32 @@ impl writeable::PartsWrite for DateTimePartsRecorder {
         part: writeable::Part,
         mut f: impl FnMut(&mut Self::SubPartsWrite) -> core::fmt::Result,
     ) -> core::fmt::Result {
-        // Keep the *outermost* recognised field. ICU4X writes numeric fields
-        // through a decimal formatter, which adds its own inner annotations —
-        // taking the innermost would report a year as `literal` because the
-        // digits themselves are only marked as an integer.
+        if part == icu_datetime::parts::RANGE_START {
+            let outer_source = self.current_source;
+            self.current_source = SOURCE_START_RANGE;
+            let result = f(self);
+            self.current_source = outer_source;
+            return result;
+        }
+        if part == icu_datetime::parts::RANGE_END {
+            let outer_source = self.current_source;
+            self.current_source = SOURCE_END_RANGE;
+            let result = f(self);
+            self.current_source = outer_source;
+            return result;
+        }
+
+        // Keep the outermost recognised datetime field, except inside `second` where
+        // decimal separator maps to `literal` and fractional digits map to `fractionalSecond`.
         let outer = self.current;
         if outer == LITERAL {
             self.current = ecma_part_type(part);
+        } else if outer == "second" {
+            if part == icu_decimal::parts::DECIMAL {
+                self.current = LITERAL;
+            } else if part == icu_decimal::parts::FRACTION {
+                self.current = "fractionalSecond";
+            }
         }
         let result = f(self);
         self.current = outer;
@@ -1026,9 +1089,6 @@ impl writeable::PartsWrite for DateTimePartsRecorder {
 }
 
 /// Map an ICU4X datetime field to its ECMA-402 part type.
-///
-/// Anything unrecognised is a literal rather than an invented type name: a new
-/// ICU field must not leak a nonstandard `type` into script.
 fn ecma_part_type(part: writeable::Part) -> &'static str {
     use icu_datetime::parts;
     if part == parts::ERA {
@@ -1062,55 +1122,32 @@ fn ecma_part_type(part: writeable::Part) -> &'static str {
 
 /// ECMA-402's type for text that belongs to no field.
 const LITERAL: &str = "literal";
+const SOURCE_SHARED: &str = "shared";
+const SOURCE_START_RANGE: &str = "startRange";
+const SOURCE_END_RANGE: &str = "endRange";
 
-/// The zoned datetime [`PartitionDateTimePattern`][11.5.6] formats, for a
-/// timestamp in epoch milliseconds.
-///
-/// It corresponds the logic from [`PartitionDateTimePattern`][11.5.6] and [`ToLocalTime`][11.5.12].
-///
-/// [11.5.6]: https://tc39.es/ecma402/#sec-partitiondatetimepattern
-/// [11.5.12]: https://tc39.es/ecma402/#sec-tolocaltime
-///
-/// This helper implements:
-///
-/// 11.5.6 `PartitionDateTimePattern` ( dtf, x )
-/// 1. Let x be TimeClip(x).
-/// 2. If x is `NaN`, throw a `RangeError` exception.
-/// 3. Let epochNanoseconds be ℤ(ℝ(x) × 10^6).
-/// 4. Let timeZone be dtf.[[`TimeZone`]].
-/// 5. Let offsetNs be GetOffsetNanosecondsFor(timeZone, epochNanoseconds).
-/// 6. Let tz be 𝔽(ℝ(x) + ℝ(offsetNs) / 10^6).
-///
-/// `ToLocalTime::from_local_epoch_milliseconds` then supplies the calendar
-/// fields. Both `format` and `formatToParts` share every step up to here and
-/// differ only in how they render the result.
+/// Epoch day offset for 1970-01-01 in Rata Die (`0001-01-01` = 1).
+const UNIX_EPOCH_RATA_DIE: i64 = 719_163;
+const MS_PER_DAY: i128 = 86_400_000;
+
+/// Compute the ICU4X `ZonedDateTime` for an epoch-millisecond timestamp using integer math
+/// and `RataDie` so full ECMAScript `TimeClip` bounds (±8.64e15 ms) and sub-second precision
+/// are preserved without float rounding or ±9999 year limits.
 fn zoned_date_time_for_timestamp(
     dtf: &DateTimeFormat,
     timestamp: f64,
     context: &mut Context,
 ) -> JsResult<ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>> {
-    // PartitionDateTimePattern ( dtf, x ) step 1:
-    // 1. Let x be TimeClip(x).
+    // PartitionDateTimePattern ( dtf, x ) step 1-2:
     let x = time_clip(timestamp);
-
-    // PartitionDateTimePattern ( dtf, x ) step 2:
-    // 2. If x is `NaN`, throw a `RangeError` exception.
     if x.is_nan() {
         return Err(js_error!(RangeError: "formatted date cannot be NaN"));
     }
-    // PartitionDateTimePattern ( dtf, x ) step 3:
-    // Let epochNanoseconds be ℤ(ℝ(x) × 10^6).
-    let epoch_ns = x as i128 * 1_000_000;
 
-    // PartitionDateTimePattern ( dtf, x ) step 4:
-    // Let timeZone be dtf.[[`TimeZone`]].
+    let x_ms = x as i128;
+    let epoch_ns = x_ms * 1_000_000;
+
     let time_zone = &dtf.time_zone;
-
-    // PartitionDateTimePattern ( dtf, x ) step 5:
-    // Let offsetNs be GetOffsetNanosecondsFor(timeZone, epochNanoseconds).
-    //
-    // NOTE: the spec describes the offset in *nanoseconds*. Internally, we obtain/normalize it to
-    // seconds (and then milliseconds) for use with `ToLocalTime::from_local_epoch_milliseconds`.
     let time_zone_offset_seconds = match time_zone {
         FormatTimeZone::UtcOffset(offset) => offset.to_seconds(),
         FormatTimeZone::Identifier((_, time_zone_id)) => {
@@ -1124,63 +1161,1184 @@ fn zoned_date_time_for_timestamp(
         }
     };
 
-    // PartitionDateTimePattern ( dtf, x ) step 6:
-    // Let tz be 𝔽(ℝ(x) + ℝ(offsetNs) / 10^6).
-    let tz = x + f64::from(time_zone_offset_seconds * 1_000);
-    let fields = ToLocalTime::from_local_epoch_milliseconds(tz)?;
-    let dt = fields.to_formattable_datetime()?;
-    let tz_info = time_zone.to_time_zone_info();
-    let tz_info_at_time = tz_info.at_date_time(dt);
+    let local_ms = x_ms + i128::from(time_zone_offset_seconds) * 1_000;
+    let local_days = local_ms.div_euclid(MS_PER_DAY) as i64;
+    let ms_of_day = local_ms.rem_euclid(MS_PER_DAY) as u32;
+
+    let hour = (ms_of_day / 3_600_000) as u8;
+    let minute = ((ms_of_day % 3_600_000) / 60_000) as u8;
+    let second = ((ms_of_day % 60_000) / 1_000) as u8;
+    let subsecond = (ms_of_day % 1_000) * 1_000_000;
+
+    let date = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE + local_days), Iso);
+    let time = Time::try_new(hour, minute, second, subsecond)
+        .ok()
+        .js_expect("valid time components")?;
+    let dt = DateTime { date, time };
+    let tz_info_at_time = time_zone
+        .to_time_zone_info(time_zone_offset_seconds)
+        .at_date_time(dt);
     Ok(ZonedDateTime {
-        date: dt.date,
-        time: dt.time,
+        date,
+        time,
         zone: tz_info_at_time,
     })
 }
 
-/// `FormatDateTime` — the formatted string for a timestamp.
-pub(crate) fn format_timestamp_with_dtf(
+impl DateTimeFormat {
+    fn is_day_period_only(&self) -> bool {
+        self.date_style.is_none()
+            && self.time_style.is_none()
+            && self.format_options.day_period.is_some()
+            && self.format_options.to_date_fields().is_none()
+            && self.format_options.to_time_fields().is_none()
+            && self.format_options.to_zone_style().is_none()
+    }
+
+    fn format_day_period_text(&self, time: Time) -> Option<String> {
+        use writeable::TryWriteable;
+        let dp = self.format_options.day_period?;
+        let names = self.day_period_names.as_ref()?;
+        let pattern = DateTimePattern::try_from_pattern_str(dp.flexible_pattern()).ok()?;
+        let formatted = names.with_pattern_unchecked(&pattern);
+        let text = formatted
+            .format(&time)
+            .try_write_to_string()
+            .ok()
+            .map(std::borrow::Cow::into_owned);
+
+        // If the bundled `DayPeriodNamesV1` lacks CLDR flexible dayPeriod rules, ICU4X falls
+        // back to AM/PM. Provide standard CLDR English flexible day periods in that case.
+        if self.locale.id.language == icu_locale::subtags::language!("en")
+            && matches!(
+                text.as_deref(),
+                None | Some("AM" | "PM" | "am" | "pm" | "a" | "p")
+            )
+        {
+            let h = time.hour.number();
+            let is_exact_noon = h == 12
+                && time.minute.number() == 0
+                && time.second.number() == 0
+                && time.subsecond.number() == 0;
+            let en_dp = if is_exact_noon {
+                match dp {
+                    options::DayPeriod::Narrow => "n",
+                    options::DayPeriod::Short | options::DayPeriod::Long => "noon",
+                }
+            } else if !(6..21).contains(&h) {
+                "at night"
+            } else if h < 12 {
+                "in the morning"
+            } else if h < 18 {
+                "in the afternoon"
+            } else {
+                "in the evening"
+            };
+            return Some(en_dp.to_string());
+        }
+
+        text
+    }
+}
+
+/// Remove a specific field type and its adjacent separator literal from a part list.
+fn strip_part_with_separator(parts: &mut Vec<(&'static str, &'static str, String)>, target: &str) {
+    while let Some(idx) = parts.iter().position(|(k, _, _)| *k == target) {
+        parts.remove(idx);
+        if target == "dayPeriod" {
+            // Day period usually follows a space/NBSP separator before it, or precedes one at start.
+            if idx > 0 && parts[idx - 1].0 == LITERAL {
+                parts.remove(idx - 1);
+            } else if idx < parts.len() && parts[idx].0 == LITERAL {
+                parts.remove(idx);
+            }
+        } else {
+            // Hour/minute/second or date components usually precede a separator literal (`:`, `/`, `.`).
+            if idx < parts.len() && parts[idx].0 == LITERAL {
+                let is_date_time_glue = parts[idx].2.contains(',');
+                if !is_date_time_glue {
+                    parts.remove(idx);
+                } else if idx > 0 && parts[idx - 1].0 == LITERAL {
+                    parts.remove(idx - 1);
+                }
+            } else if idx > 0 && parts[idx - 1].0 == LITERAL {
+                parts.remove(idx - 1);
+            }
+        }
+    }
+}
+
+fn is_date_part_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "era" | "year" | "relatedYear" | "yearName" | "month" | "day" | "weekday"
+    )
+}
+
+fn is_time_part_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "dayPeriod" | "hour" | "minute" | "second" | "fractionalSecond"
+    )
+}
+
+/// Normalize the decimal separator before `fractionalSecond` for Arabic numbering systems
+/// (`arab` / `arabext`) when ICU4X falls back to the Latin decimal point `.`.
+fn normalize_fractional_second_separator(
     dtf: &DateTimeFormat,
-    timestamp: f64,
+    parts: &mut [(&'static str, &'static str, String)],
+) {
+    let uses_arabic_decimal = dtf
+        .numbering_system
+        .as_ref()
+        .is_some_and(|nu| matches!(nu.as_str(), "arab" | "arabext"));
+    if !uses_arabic_decimal {
+        return;
+    }
+    for i in 1..parts.len() {
+        if parts[i].0 == "fractionalSecond" && parts[i - 1].0 == LITERAL && parts[i - 1].2 == "." {
+            parts[i - 1].2 = "\u{066B}".to_string();
+        }
+    }
+}
+
+/// Normalize `"GMT+0"` to `"GMT"` for zero-offset localized GMT short format (`gmtZeroFormat`).
+fn normalize_zero_offset_gmt(
+    dtf: &DateTimeFormat,
+    parts: &mut [(&'static str, &'static str, String)],
+) {
+    if !matches!(dtf.time_zone, FormatTimeZone::UtcOffset(offset) if offset.to_seconds() == 0) {
+        return;
+    }
+    for (kind, _, value) in parts {
+        if *kind == "timeZoneName" && value == "GMT+0" {
+            *value = "GMT".to_string();
+        }
+    }
+}
+
+/// Apply post-processing to single-datetime parts for ECMA-402 features that ICU4X's
+/// composite field sets don't express directly (flexible `dayPeriod`, partial time
+/// options without `hour`, expanded partial date+time options, 2-digit years, `h24` midnight).
+fn postprocess_single_parts(
+    dtf: &DateTimeFormat,
+    time: Time,
+    mut parts: Vec<(&'static str, &'static str, String)>,
+) -> Vec<(&'static str, &'static str, String)> {
+    // 1. Flexible dayPeriod replacement / insertion.
+    if let Some(dp_text) = dtf.format_day_period_text(time) {
+        let mut replaced = false;
+        for i in 0..parts.len() {
+            if parts[i].0 == "dayPeriod" {
+                parts[i].2.clone_from(&dp_text);
+                if i > 0
+                    && parts[i - 1].0 == LITERAL
+                    && (parts[i - 1].2 == "\u{202f}" || parts[i - 1].2 == "\u{00a0}")
+                {
+                    parts[i - 1].2 = " ".to_string();
+                }
+                replaced = true;
+            }
+        }
+        if !replaced {
+            if !parts.is_empty() {
+                parts.push((LITERAL, SOURCE_SHARED, " ".to_string()));
+            }
+            parts.push(("dayPeriod", SOURCE_SHARED, dp_text));
+        }
+    }
+
+    // 2. Partial date+time combinations expanded to an ICU4X-supported date fieldset.
+    if dtf.expanded_date_fields && dtf.date_style.is_none() {
+        if dtf.format_options.year.is_none() {
+            strip_part_with_separator(&mut parts, "year");
+        }
+        if dtf.format_options.month.is_none() {
+            strip_part_with_separator(&mut parts, "month");
+        }
+        if dtf.format_options.day.is_none() {
+            strip_part_with_separator(&mut parts, "day");
+        }
+        if dtf.format_options.week_day.is_none() {
+            strip_part_with_separator(&mut parts, "weekday");
+        }
+    }
+
+    // 3. Partial time options without `hour` (e.g., `{ minute, second }`, `{ second }`,
+    //    `{ fractionalSecondDigits }`).
+    if dtf.time_style.is_none()
+        && dtf.format_options.hour.is_none()
+        && dtf.format_options.to_time_fields().is_some()
+    {
+        strip_part_with_separator(&mut parts, "hour");
+        if dtf.format_options.day_period.is_none() {
+            strip_part_with_separator(&mut parts, "dayPeriod");
+        }
+        if dtf.format_options.minute.is_none() {
+            strip_part_with_separator(&mut parts, "minute");
+        }
+        if dtf.format_options.second.is_none()
+            && dtf.format_options.fractional_second_digits.is_some()
+        {
+            strip_part_with_separator(&mut parts, "second");
+        }
+    }
+
+    // 4. `dateStyle: "short"` 2-digit year & `year: "2-digit"` truncation.
+    let truncate_year =
+        dtf.short_two_digit_year || dtf.format_options.year == Some(options::Year::TwoDigit);
+    if truncate_year {
+        let has_era = parts.iter().any(|(k, _, _)| *k == "era");
+        if !has_era {
+            for (kind, _, value) in &mut parts {
+                if *kind == "year" && !value.starts_with('-') {
+                    let chars: Vec<char> = value.chars().collect();
+                    if chars.len() > 2 {
+                        *value = chars[chars.len() - 2..].iter().collect();
+                    } else if chars.len() == 1
+                        && dtf.format_options.year == Some(options::Year::TwoDigit)
+                        && chars[0].is_ascii_digit()
+                    {
+                        *value = format!("0{}", chars[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. `hourCycle: "h24"` formats midnight hour 0 as 24.
+    if dtf.hour_cycle == Some(options::HourCycle::H24) && time.hour.number() == 0 {
+        for (kind, _, value) in &mut parts {
+            if *kind == "hour" && (*value == "0" || *value == "00") {
+                *value = "24".to_string();
+            }
+        }
+    }
+
+    // 6. Arabic numbering system decimal separator before fractionalSecond.
+    normalize_fractional_second_separator(dtf, &mut parts);
+
+    // 7. CLDR gmtZeroFormat ("GMT" instead of "GMT+0") for zero-offset localized GMT short.
+    normalize_zero_offset_gmt(dtf, &mut parts);
+
+    parts
+}
+
+/// Produce formatted `(type, source, value)` parts for a single `ZonedDateTime`.
+fn partition_date_time_parts(
+    dtf: &DateTimeFormat,
+    zdt: &ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>,
+) -> JsResult<Vec<(&'static str, &'static str, String)>> {
+    use writeable::Writeable;
+
+    if dtf.is_day_period_only() {
+        let text = dtf.format_day_period_text(zdt.time).unwrap_or_default();
+        return Ok(vec![("dayPeriod", SOURCE_SHARED, text)]);
+    }
+
+    let mut recorder = DateTimePartsRecorder::new();
+    dtf.formatter
+        .format(zdt)
+        .write_to_parts(&mut recorder)
+        .map_err(|_| js_error!(RangeError: "could not format date"))?;
+    Ok(postprocess_single_parts(
+        dtf,
+        zdt.time,
+        recorder.into_owned_parts(),
+    ))
+}
+
+/// Produce formatted `(type, source, value)` parts for a range between two `ZonedDateTime`s.
+fn partition_date_time_range_parts(
+    dtf: &mut DateTimeFormat,
+    start: &ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>,
+    end: &ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>,
+    context: &Context,
+) -> JsResult<Vec<(&'static str, &'static str, String)>> {
+    use writeable::Writeable;
+
+    // Step 13 of PartitionDateTimeRangePattern: if all formatted fields are practically equal,
+    // return the single formatted pattern with every part's source set to "shared".
+    let start_parts = partition_date_time_parts(dtf, start)?;
+    let end_parts = partition_date_time_parts(dtf, end)?;
+    if start_parts == end_parts {
+        return Ok(start_parts);
+    }
+
+    // For options requiring custom post-processing that ICU4X's DateRangeFormatter doesn't
+    // directly model (dayPeriod-only, partial time without hour, flexible dayPeriod,
+    // expanded partial date+time), compose startRange + locale range separator + endRange directly.
+    let needs_custom_range = dtf.is_day_period_only()
+        || dtf.expanded_date_fields
+        || dtf.format_options.day_period.is_some()
+        || (dtf.time_style.is_none()
+            && dtf.format_options.hour.is_none()
+            && dtf.format_options.to_time_fields().is_some());
+
+    if needs_custom_range {
+        let sep = detect_locale_range_separator(dtf.formatter_preferences, context);
+        let mut out = Vec::with_capacity(start_parts.len() + 1 + end_parts.len());
+        for (kind, _, val) in start_parts {
+            out.push((kind, SOURCE_START_RANGE, val));
+        }
+        out.push((LITERAL, SOURCE_SHARED, sep));
+        for (kind, _, val) in end_parts {
+            out.push((kind, SOURCE_END_RANGE, val));
+        }
+        return Ok(out);
+    }
+
+    // Load range formatter lazily.
+    let range_formatter = match &mut dtf.range_formatter {
+        Some(formatter) => formatter,
+        slot @ None => {
+            if let Ok(rf) = DateRangeFormatter::try_new_with_buffer_provider(
+                context.intl_provider().erased_provider(),
+                dtf.formatter_preferences,
+                dtf.fieldset,
+            ) {
+                slot.insert(rf)
+            } else {
+                // Fallback if ICU4X lacks range data for this fieldset combination.
+                let sep = detect_locale_range_separator(dtf.formatter_preferences, context);
+                let mut out = Vec::with_capacity(start_parts.len() + 1 + end_parts.len());
+                for (kind, _, val) in start_parts {
+                    out.push((kind, SOURCE_START_RANGE, val));
+                }
+                out.push((LITERAL, SOURCE_SHARED, sep));
+                for (kind, _, val) in end_parts {
+                    out.push((kind, SOURCE_END_RANGE, val));
+                }
+                return Ok(out);
+            }
+        }
+    };
+
+    let mut recorder = DateTimePartsRecorder::new();
+    range_formatter
+        .format(start, end)
+        .write_to_parts(&mut recorder)
+        .map_err(|_| js_error!(RangeError: "could not format date range"))?;
+    let mut parts = recorder.into_owned_parts();
+
+    // If ICU4X fell back to full `start + sep + end` (no shared non-literal parts),
+    // collapse shared fields cleanly with accurate `startRange`/`endRange`/`shared` sources:
+    // 1. Mixed date+time formatter with identical calendar dates (CLDR `TimeRangeMixed`).
+    // 2. Date-only Gregorian formatter with non-numeric month (e.g. `Jan 3 – 5, 2019`,
+    //    `Jan 3 – Mar 4, 2019`), sharing only fields coarser than the greatest difference.
+    let has_shared_field = parts
+        .iter()
+        .any(|(kind, source, _)| *source == SOURCE_SHARED && *kind != LITERAL);
+    if !has_shared_field {
+        let sep = || {
+            parts
+                .iter()
+                .find(|(k, s, _)| *k == LITERAL && *s == SOURCE_SHARED)
+                .map_or_else(
+                    || detect_locale_range_separator(dtf.formatter_preferences, context),
+                    |(_, _, v)| v.clone(),
+                )
+        };
+
+        if start.date == end.date
+            && let Some(first_time_start) = start_parts
+                .iter()
+                .position(|(k, _, _)| is_time_part_kind(k))
+            && let Some(first_time_end) =
+                end_parts.iter().position(|(k, _, _)| is_time_part_kind(k))
+            && first_time_start == first_time_end
+            && first_time_start > 0
+            && start_parts[..first_time_start] == end_parts[..first_time_end]
+            && start_parts[..first_time_start]
+                .iter()
+                .any(|(k, _, _)| is_date_part_kind(k))
+            && start_parts[..first_time_start]
+                .iter()
+                .all(|(k, _, _)| *k == LITERAL || is_date_part_kind(k))
+        {
+            let mut collapsed = Vec::with_capacity(start_parts.len() + 1 + end_parts.len());
+            for (kind, _, val) in &start_parts[..first_time_start] {
+                collapsed.push((*kind, SOURCE_SHARED, val.clone()));
+            }
+            for (kind, _, val) in &start_parts[first_time_start..] {
+                collapsed.push((*kind, SOURCE_START_RANGE, val.clone()));
+            }
+            collapsed.push((LITERAL, SOURCE_SHARED, sep()));
+            for (kind, _, val) in &end_parts[first_time_end..] {
+                collapsed.push((*kind, SOURCE_END_RANGE, val.clone()));
+            }
+            return Ok(collapsed);
+        }
+
+        let is_gregorian = matches!(
+            dtf.calendar_algorithm,
+            None | Some(CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601)
+        );
+        let has_named_month = matches!(
+            dtf.format_options.month,
+            Some(options::Month::Short | options::Month::Long)
+        ) || (dtf.time_style.is_none()
+            && matches!(dtf.date_style, Some(DateStyle::Medium | DateStyle::Long)));
+        let pure_ymd_parts = start_parts.len() == end_parts.len()
+            && start_parts
+                .iter()
+                .zip(end_parts.iter())
+                .all(|((k1, _, _), (k2, _, _))| {
+                    k1 == k2 && matches!(*k1, "year" | "month" | "day" | LITERAL)
+                });
+
+        if is_gregorian && has_named_month && pure_ymd_parts && start.date.year() == end.date.year()
+        {
+            let same_month = start.date.month() == end.date.month();
+            let is_shareable_field = |k: &str| k == "year" || (same_month && k == "month");
+            let len = start_parts.len();
+
+            // Shared prefix: identical parts containing only shareable fields + literals,
+            // bounded by the last shareable field and its immediately following literal.
+            let mut prefix = 0;
+            let mut last_shared_prefix_field = None;
+            while prefix < len && start_parts[prefix] == end_parts[prefix] {
+                let k = start_parts[prefix].0;
+                if is_shareable_field(k) {
+                    last_shared_prefix_field = Some(prefix);
+                    prefix += 1;
+                } else if k == LITERAL && last_shared_prefix_field.is_some() {
+                    prefix += 1;
+                } else {
+                    break;
+                }
+            }
+            if last_shared_prefix_field.is_none() {
+                prefix = 0;
+            }
+
+            // Shared suffix: identical parts from the end containing only shareable fields + literals,
+            // bounded by the first shareable field and its immediately preceding literal.
+            let mut suffix = 0;
+            let mut first_shared_suffix_field = None;
+            while suffix < len - prefix {
+                let idx = len - 1 - suffix;
+                if start_parts[idx] != end_parts[idx] {
+                    break;
+                }
+                let k = start_parts[idx].0;
+                if is_shareable_field(k) {
+                    first_shared_suffix_field = Some(idx);
+                    suffix += 1;
+                } else if k == LITERAL && first_shared_suffix_field.is_some() {
+                    suffix += 1;
+                } else {
+                    break;
+                }
+            }
+            if first_shared_suffix_field.is_none() {
+                suffix = 0;
+            }
+
+            let mid_end = len - suffix;
+            let has_shared = prefix > 0 || suffix > 0;
+            let has_mid_field = start_parts[prefix..mid_end]
+                .iter()
+                .any(|(k, _, _)| *k != LITERAL);
+            if has_shared && has_mid_field {
+                let mut collapsed = Vec::with_capacity(len * 2 + 1);
+                for (kind, _, val) in &start_parts[..prefix] {
+                    collapsed.push((*kind, SOURCE_SHARED, val.clone()));
+                }
+                for (kind, _, val) in &start_parts[prefix..mid_end] {
+                    collapsed.push((*kind, SOURCE_START_RANGE, val.clone()));
+                }
+                collapsed.push((LITERAL, SOURCE_SHARED, sep()));
+                for (kind, _, val) in &end_parts[prefix..mid_end] {
+                    collapsed.push((*kind, SOURCE_END_RANGE, val.clone()));
+                }
+                for (kind, _, val) in &start_parts[mid_end..] {
+                    collapsed.push((*kind, SOURCE_SHARED, val.clone()));
+                }
+                return Ok(collapsed);
+            }
+        }
+    }
+
+    // Apply 2-digit year truncation and h24 midnight adjustment to range parts too.
+    let truncate_year =
+        dtf.short_two_digit_year || dtf.format_options.year == Some(options::Year::TwoDigit);
+    if truncate_year {
+        let has_era = parts.iter().any(|(k, _, _)| *k == "era");
+        if !has_era {
+            for (kind, _, value) in &mut parts {
+                if *kind == "year" && !value.starts_with('-') {
+                    let chars: Vec<char> = value.chars().collect();
+                    if chars.len() > 2 {
+                        *value = chars[chars.len() - 2..].iter().collect();
+                    } else if chars.len() == 1
+                        && dtf.format_options.year == Some(options::Year::TwoDigit)
+                        && chars[0].is_ascii_digit()
+                    {
+                        *value = format!("0{}", chars[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    if dtf.hour_cycle == Some(options::HourCycle::H24) {
+        for (kind, source, value) in &mut parts {
+            if *kind == "hour" && (*value == "0" || *value == "00") {
+                let is_midnight = (*source == SOURCE_START_RANGE && start.time.hour.number() == 0)
+                    || (*source == SOURCE_END_RANGE && end.time.hour.number() == 0)
+                    || (*source == SOURCE_SHARED
+                        && start.time.hour.number() == 0
+                        && end.time.hour.number() == 0);
+                if is_midnight {
+                    *value = "24".to_string();
+                }
+            }
+        }
+    }
+
+    normalize_fractional_second_separator(dtf, &mut parts);
+    normalize_zero_offset_gmt(dtf, &mut parts);
+
+    Ok(parts)
+}
+
+/// Probe the locale's standard range separator literal (e.g. `" – "` in `en-US`).
+fn detect_locale_range_separator(prefs: DateTimeFormatterPreferences, context: &Context) -> String {
+    use writeable::Writeable;
+
+    let Ok(rf) = DateRangeFormatter::try_new_with_buffer_provider(
+        context.intl_provider().erased_provider(),
+        prefs,
+        icu_datetime::fieldsets::YMD::short(),
+    ) else {
+        return " – ".to_string();
+    };
+    let (Ok(d1), Ok(d2)) = (Date::try_new_iso(1970, 1, 2), Date::try_new_iso(1971, 1, 2)) else {
+        return " – ".to_string();
+    };
+    let mut recorder = DateTimePartsRecorder::new();
+    if rf.format(&d1, &d2).write_to_parts(&mut recorder).is_err() {
+        return " – ".to_string();
+    }
+    recorder
+        .parts()
+        .into_iter()
+        .find(|(kind, source, _)| *kind == LITERAL && *source == SOURCE_SHARED)
+        .map_or_else(|| " – ".to_string(), |(_, _, val)| val.to_string())
+}
+
+#[cfg(feature = "temporal")]
+const NS_PER_DAY: i128 = 86_400_000_000_000;
+
+/// Value accepted by `Intl.DateTimeFormat` formatting methods (`ToDateTimeFormattable`).
+pub(crate) enum DateTimeFormattable {
+    Number(f64),
+    #[cfg(feature = "temporal")]
+    PlainDate(temporal_rs::PlainDate),
+    #[cfg(feature = "temporal")]
+    PlainTime(temporal_rs::PlainTime),
+    #[cfg(feature = "temporal")]
+    PlainDateTime(temporal_rs::PlainDateTime),
+    #[cfg(feature = "temporal")]
+    PlainYearMonth(temporal_rs::PlainYearMonth),
+    #[cfg(feature = "temporal")]
+    PlainMonthDay(temporal_rs::PlainMonthDay),
+    #[cfg(feature = "temporal")]
+    Instant(temporal_rs::Instant),
+    #[cfg(feature = "temporal")]
+    ZonedDateTime,
+}
+
+#[cfg(feature = "temporal")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalKind {
+    PlainDate,
+    PlainTime,
+    PlainDateTime,
+    PlainYearMonth,
+    PlainMonthDay,
+    Instant,
+}
+
+fn to_date_time_formattable(
+    value: &JsValue,
+    context: &mut Context,
+) -> JsResult<DateTimeFormattable> {
+    #[cfg(feature = "temporal")]
+    if let Some(obj) = value.as_object() {
+        use crate::builtins::temporal::{
+            Instant, PlainDate, PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth,
+            ZonedDateTime as TemporalZonedDateTime,
+        };
+        if let Some(d) = obj.downcast_ref::<PlainDate>() {
+            return Ok(DateTimeFormattable::PlainDate(d.inner.clone()));
+        }
+        if let Some(t) = obj.downcast_ref::<PlainTime>() {
+            return Ok(DateTimeFormattable::PlainTime(t.inner));
+        }
+        if let Some(dt) = obj.downcast_ref::<PlainDateTime>() {
+            return Ok(DateTimeFormattable::PlainDateTime(dt.inner.clone()));
+        }
+        if let Some(ym) = obj.downcast_ref::<PlainYearMonth>() {
+            return Ok(DateTimeFormattable::PlainYearMonth(ym.inner.clone()));
+        }
+        if let Some(md) = obj.downcast_ref::<PlainMonthDay>() {
+            return Ok(DateTimeFormattable::PlainMonthDay(md.inner.clone()));
+        }
+        if let Some(i) = obj.downcast_ref::<Instant>() {
+            return Ok(DateTimeFormattable::Instant(*i.inner));
+        }
+        if obj.downcast_ref::<TemporalZonedDateTime>().is_some() {
+            return Ok(DateTimeFormattable::ZonedDateTime);
+        }
+    }
+
+    Ok(DateTimeFormattable::Number(value.to_number(context)?))
+}
+
+fn same_formattable_kind(x: &DateTimeFormattable, y: &DateTimeFormattable) -> bool {
+    core::mem::discriminant(x) == core::mem::discriminant(y)
+}
+
+#[cfg(feature = "temporal")]
+fn zoned_date_time_for_epoch_nanoseconds(
+    epoch_ns: i128,
+    time_zone: &FormatTimeZone,
+    is_plain: bool,
+    context: &Context,
+) -> JsResult<ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>> {
+    let time_zone_offset_seconds = if is_plain {
+        0
+    } else {
+        match time_zone {
+            FormatTimeZone::UtcOffset(offset) => offset.to_seconds(),
+            FormatTimeZone::Identifier((_, time_zone_id)) => {
+                let offset_seconds = context
+                    .timezone_provider()
+                    .transition_nanoseconds_for_utc_epoch_nanoseconds(*time_zone_id, epoch_ns)
+                    .map_err(
+                        |_e| js_error!(RangeError: "unable to determine transition nanoseconds"),
+                    )?;
+                offset_seconds.0 as i32
+            }
+        }
+    };
+
+    let local_ns = epoch_ns + i128::from(time_zone_offset_seconds) * 1_000_000_000;
+    let local_days = local_ns.div_euclid(NS_PER_DAY) as i64;
+    let ns_of_day = local_ns.rem_euclid(NS_PER_DAY) as u64;
+
+    let hour = (ns_of_day / 3_600_000_000_000) as u8;
+    let minute = ((ns_of_day % 3_600_000_000_000) / 60_000_000_000) as u8;
+    let second = ((ns_of_day % 60_000_000_000) / 1_000_000_000) as u8;
+    let subsecond = (ns_of_day % 1_000_000_000) as u32;
+
+    let date = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE + local_days), Iso);
+    let time = Time::try_new(hour, minute, second, subsecond)
+        .ok()
+        .js_expect("valid time components")?;
+    let dt = DateTime { date, time };
+    let tz_info_at_time = if is_plain {
+        TimeZone::UNKNOWN
+            .with_offset(Some(UtcOffset::zero()))
+            .at_date_time(dt)
+    } else {
+        time_zone
+            .to_time_zone_info(time_zone_offset_seconds)
+            .at_date_time(dt)
+    };
+    Ok(ZonedDateTime {
+        date,
+        time,
+        zone: tz_info_at_time,
+    })
+}
+
+#[cfg(feature = "temporal")]
+fn check_temporal_calendar(
+    dtf: &DateTimeFormat,
+    temporal_cal: &str,
+    allow_iso_wildcard: bool,
+) -> JsResult<()> {
+    let dtf_cal = dtf
+        .calendar_algorithm
+        .as_ref()
+        .map_or("gregory", CalendarAlgorithm::as_str);
+    if temporal_cal == dtf_cal || (allow_iso_wildcard && temporal_cal == "iso8601") {
+        Ok(())
+    } else {
+        Err(js_error!(
+            RangeError: "Temporal object calendar '{}' does not match DateTimeFormat calendar '{}'",
+            temporal_cal,
+            dtf_cal
+        ))
+    }
+}
+
+#[cfg(feature = "temporal")]
+fn build_temporal_dtf(
+    dtf: &DateTimeFormat,
+    kind: TemporalKind,
+    context: &Context,
+) -> JsResult<DateTimeFormat> {
+    let explicit = &dtf.explicit_format_options;
+    let explicit_has_dt = explicit.has_date_defaults() || explicit.has_time_defaults();
+    let is_offset_tz = dtf.time_zone.is_offset();
+
+    let (eff_date_style, eff_time_style, eff_options, fieldset, expanded_date_fields) = if dtf
+        .date_style
+        .is_some()
+        || dtf.time_style.is_some()
+    {
+        match kind {
+            TemporalKind::Instant => (
+                dtf.date_style,
+                dtf.time_style,
+                FormatOptions::default(),
+                dtf.fieldset,
+                false,
+            ),
+            TemporalKind::PlainDateTime => {
+                let fs = date_time_style_format(dtf.date_style, dtf.time_style, false, false)?;
+                (
+                    dtf.date_style,
+                    dtf.time_style,
+                    FormatOptions::default(),
+                    fs,
+                    false,
+                )
+            }
+            TemporalKind::PlainDate => {
+                let Some(ds) = dtf.date_style else {
+                    return Err(js_error!(
+                        TypeError: "cannot format Temporal.PlainDate with timeStyle only"
+                    ));
+                };
+                let fs = date_time_style_format(Some(ds), None, false, false)?;
+                (Some(ds), None, FormatOptions::default(), fs, false)
+            }
+            TemporalKind::PlainTime => {
+                let Some(ts) = dtf.time_style else {
+                    return Err(js_error!(
+                        TypeError: "cannot format Temporal.PlainTime with dateStyle only"
+                    ));
+                };
+                let fs = date_time_style_format(None, Some(ts), false, false)?;
+                (None, Some(ts), FormatOptions::default(), fs, false)
+            }
+            TemporalKind::PlainYearMonth => {
+                let Some(ds) = dtf.date_style else {
+                    return Err(js_error!(
+                        TypeError: "cannot format Temporal.PlainYearMonth with timeStyle only"
+                    ));
+                };
+                let mut builder = FieldSetBuilder::default();
+                builder.length = Some(match ds {
+                    DateStyle::Full | DateStyle::Long => Length::Long,
+                    DateStyle::Medium => Length::Medium,
+                    DateStyle::Short => Length::Short,
+                });
+                builder.date_fields = Some(DateFields::YM);
+                let fs = builder
+                    .build_composite()
+                    .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
+                (Some(ds), None, FormatOptions::default(), fs, false)
+            }
+            TemporalKind::PlainMonthDay => {
+                let Some(ds) = dtf.date_style else {
+                    return Err(js_error!(
+                        TypeError: "cannot format Temporal.PlainMonthDay with timeStyle only"
+                    ));
+                };
+                let mut builder = FieldSetBuilder::default();
+                builder.length = Some(match ds {
+                    DateStyle::Full | DateStyle::Long => Length::Long,
+                    DateStyle::Medium => Length::Medium,
+                    DateStyle::Short => Length::Short,
+                });
+                builder.date_fields = Some(DateFields::MD);
+                let fs = builder
+                    .build_composite()
+                    .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
+                (Some(ds), None, FormatOptions::default(), fs, false)
+            }
+        }
+    } else {
+        let opts = if explicit_has_dt {
+            match kind {
+                TemporalKind::Instant => dtf.format_options.clone(),
+                TemporalKind::PlainDateTime => {
+                    let mut opts = explicit.clone();
+                    opts.time_zone_name = None;
+                    opts
+                }
+                TemporalKind::PlainDate => {
+                    let opts = FormatOptions {
+                        week_day: explicit.week_day,
+                        era: explicit.era,
+                        year: explicit.year,
+                        month: explicit.month,
+                        day: explicit.day,
+                        ..FormatOptions::default()
+                    };
+                    if !opts.has_date_defaults() {
+                        return Err(js_error!(
+                            TypeError: "no overlapping date options for Temporal.PlainDate"
+                        ));
+                    }
+                    opts
+                }
+                TemporalKind::PlainYearMonth => {
+                    let opts = FormatOptions {
+                        era: explicit.era,
+                        year: explicit.year,
+                        month: explicit.month,
+                        ..FormatOptions::default()
+                    };
+                    if opts.year.is_none() && opts.month.is_none() {
+                        return Err(js_error!(
+                            TypeError: "no overlapping year/month options for Temporal.PlainYearMonth"
+                        ));
+                    }
+                    opts
+                }
+                TemporalKind::PlainMonthDay => {
+                    let opts = FormatOptions {
+                        month: explicit.month,
+                        day: explicit.day,
+                        ..FormatOptions::default()
+                    };
+                    if opts.month.is_none() && opts.day.is_none() {
+                        return Err(js_error!(
+                            TypeError: "no overlapping month/day options for Temporal.PlainMonthDay"
+                        ));
+                    }
+                    opts
+                }
+                TemporalKind::PlainTime => {
+                    let opts = FormatOptions {
+                        day_period: explicit.day_period,
+                        hour: explicit.hour,
+                        minute: explicit.minute,
+                        second: explicit.second,
+                        fractional_second_digits: explicit.fractional_second_digits,
+                        ..FormatOptions::default()
+                    };
+                    if !opts.has_time_defaults() {
+                        return Err(js_error!(
+                            TypeError: "no overlapping time options for Temporal.PlainTime"
+                        ));
+                    }
+                    opts
+                }
+            }
+        } else {
+            let mut opts = FormatOptions::default();
+            match kind {
+                TemporalKind::PlainDate => {
+                    opts.era = explicit.era;
+                    opts.set_date_defaults();
+                }
+                TemporalKind::PlainYearMonth => {
+                    opts.era = explicit.era;
+                    opts.year = Some(options::Year::Numeric);
+                    opts.month = Some(options::Month::Numeric);
+                }
+                TemporalKind::PlainMonthDay => {
+                    opts.month = Some(options::Month::Numeric);
+                    opts.day = Some(options::Day::Numeric);
+                }
+                TemporalKind::PlainTime => {
+                    opts.set_time_defaults();
+                }
+                TemporalKind::PlainDateTime => {
+                    opts.era = explicit.era;
+                    opts.set_date_defaults();
+                    opts.set_time_defaults();
+                }
+                TemporalKind::Instant => {
+                    opts.era = explicit.era;
+                    opts.time_zone_name = dtf.format_options.time_zone_name;
+                    opts.set_date_defaults();
+                    opts.set_time_defaults();
+                }
+            }
+            opts
+        };
+        let (fs, expanded) = best_fit_date_time_format(&opts, is_offset_tz)?;
+        (None, None, opts, fs, expanded)
+    };
+
+    let formatter = DateTimeFormatter::try_new_with_buffer_provider(
+        context.intl_provider().erased_provider(),
+        dtf.formatter_preferences,
+        fieldset,
+    )
+    .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
+
+    let day_period_names =
+        load_day_period_names(eff_options.day_period, dtf.formatter_preferences, context)?;
+
+    let short_two_digit_year = if eff_date_style == Some(DateStyle::Short) {
+        detect_short_two_digit_year(&formatter, &dtf.time_zone)
+    } else {
+        false
+    };
+
+    Ok(DateTimeFormat {
+        locale: dtf.locale.clone(),
+        calendar_algorithm: dtf.calendar_algorithm,
+        numbering_system: dtf.numbering_system,
+        hour_cycle: dtf.hour_cycle,
+        date_style: eff_date_style,
+        time_style: eff_time_style,
+        explicit_format_options: eff_options.clone(),
+        format_options: eff_options,
+        time_zone: dtf.time_zone.clone(),
+        fieldset,
+        formatter_preferences: dtf.formatter_preferences,
+        formatter,
+        range_formatter: None,
+        day_period_names,
+        short_two_digit_year,
+        expanded_date_fields,
+        bound_format: None,
+    })
+}
+
+#[cfg(feature = "temporal")]
+fn temporal_value_to_zdt(
+    dtf: &DateTimeFormat,
+    val: &DateTimeFormattable,
+    context: &Context,
+) -> JsResult<(
+    TemporalKind,
+    ZonedDateTime<Iso, TimeZoneInfo<icu_time::zone::models::AtTime>>,
+)> {
+    match val {
+        DateTimeFormattable::PlainDate(pd) => {
+            check_temporal_calendar(dtf, pd.calendar().identifier(), true)?;
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                pd.epoch_ns_for_utc().as_i128(),
+                &dtf.time_zone,
+                true,
+                context,
+            )?;
+            Ok((TemporalKind::PlainDate, zdt))
+        }
+        DateTimeFormattable::PlainTime(pt) => {
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                pt.epoch_ns_for_utc().as_i128(),
+                &dtf.time_zone,
+                true,
+                context,
+            )?;
+            Ok((TemporalKind::PlainTime, zdt))
+        }
+        DateTimeFormattable::PlainDateTime(pdt) => {
+            check_temporal_calendar(dtf, pdt.calendar().identifier(), true)?;
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                pdt.epoch_ns_for_utc().as_i128(),
+                &dtf.time_zone,
+                true,
+                context,
+            )?;
+            Ok((TemporalKind::PlainDateTime, zdt))
+        }
+        DateTimeFormattable::PlainYearMonth(ym) => {
+            check_temporal_calendar(dtf, ym.calendar().identifier(), false)?;
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                ym.epoch_ns_for_utc().as_i128(),
+                &dtf.time_zone,
+                true,
+                context,
+            )?;
+            Ok((TemporalKind::PlainYearMonth, zdt))
+        }
+        DateTimeFormattable::PlainMonthDay(md) => {
+            check_temporal_calendar(dtf, md.calendar().identifier(), false)?;
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                md.epoch_ns_for_utc().as_i128(),
+                &dtf.time_zone,
+                true,
+                context,
+            )?;
+            Ok((TemporalKind::PlainMonthDay, zdt))
+        }
+        DateTimeFormattable::Instant(inst) => {
+            let zdt = zoned_date_time_for_epoch_nanoseconds(
+                inst.epoch_nanoseconds().as_i128(),
+                &dtf.time_zone,
+                false,
+                context,
+            )?;
+            Ok((TemporalKind::Instant, zdt))
+        }
+        DateTimeFormattable::ZonedDateTime => Err(js_error!(
+            TypeError: "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat; use ZonedDateTime.prototype.toLocaleString"
+        )),
+        DateTimeFormattable::Number(_) => unreachable!("Number handled separately"),
+    }
+}
+
+fn partition_formattable_parts(
+    dtf: &DateTimeFormat,
+    value: DateTimeFormattable,
+    context: &mut Context,
+) -> JsResult<Vec<(&'static str, &'static str, String)>> {
+    match value {
+        DateTimeFormattable::Number(timestamp) => {
+            let zdt = zoned_date_time_for_timestamp(dtf, timestamp, context)?;
+            partition_date_time_parts(dtf, &zdt)
+        }
+        #[cfg(feature = "temporal")]
+        other => {
+            let (kind, zdt) = temporal_value_to_zdt(dtf, &other, context)?;
+            let temp_dtf = build_temporal_dtf(dtf, kind, context)?;
+            partition_date_time_parts(&temp_dtf, &zdt)
+        }
+    }
+}
+
+fn partition_formattable_range_parts(
+    dtf: &mut DateTimeFormat,
+    x: DateTimeFormattable,
+    y: DateTimeFormattable,
+    context: &mut Context,
+) -> JsResult<Vec<(&'static str, &'static str, String)>> {
+    if !same_formattable_kind(&x, &y) {
+        return Err(js_error!(
+            TypeError: "formatRange arguments must be of the same Temporal type or both numeric"
+        ));
+    }
+    match (x, y) {
+        (DateTimeFormattable::Number(start), DateTimeFormattable::Number(end)) => {
+            let start_zdt = zoned_date_time_for_timestamp(dtf, start, context)?;
+            let end_zdt = zoned_date_time_for_timestamp(dtf, end, context)?;
+            partition_date_time_range_parts(dtf, &start_zdt, &end_zdt, context)
+        }
+        #[cfg(feature = "temporal")]
+        (x_val, y_val) => {
+            let (kind, start_zdt) = temporal_value_to_zdt(dtf, &x_val, context)?;
+            let (_, end_zdt) = temporal_value_to_zdt(dtf, &y_val, context)?;
+            let mut temp_dtf = build_temporal_dtf(dtf, kind, context)?;
+            partition_date_time_range_parts(&mut temp_dtf, &start_zdt, &end_zdt, context)
+        }
+        #[cfg(not(feature = "temporal"))]
+        _ => unreachable!(),
+    }
+}
+
+fn format_formattable_with_dtf(
+    dtf: &DateTimeFormat,
+    value: DateTimeFormattable,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let zdt = zoned_date_time_for_timestamp(dtf, timestamp, context)?;
-    let result = dtf.formatter.format(&zdt).to_string();
+    let parts = partition_formattable_parts(dtf, value, context)?;
+    let mut result = String::new();
+    for (_, _, val) in parts {
+        result.push_str(&val);
+    }
     Ok(JsString::from(result).into())
 }
 
-/// `PartitionDateTimePattern`, keeping ICU4X's field annotations.
-///
-/// Shares every step with [`format_timestamp_with_dtf`] except the last: the
-/// formatted output is written through a parts sink instead of straight to a
-/// `String`.
-pub(crate) fn format_timestamp_to_parts_with_dtf(
+fn format_formattable_to_parts_with_dtf(
     dtf: &DateTimeFormat,
-    timestamp: f64,
+    value: DateTimeFormattable,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    use writeable::Writeable;
-
-    let zdt = zoned_date_time_for_timestamp(dtf, timestamp, context)?;
-    let mut recorder = DateTimePartsRecorder::new();
-    dtf.formatter
-        .format(&zdt)
-        .write_to_parts(&mut recorder)
-        .map_err(|_| js_error!(RangeError: "could not format date"))?;
-
+    let owned_parts = partition_formattable_parts(dtf, value, context)?;
     let parts = crate::builtins::Array::array_create(0, None, context)?;
-    for (index, (kind, value)) in recorder.parts().into_iter().enumerate() {
+    for (index, (kind, _, val)) in owned_parts.into_iter().enumerate() {
         let part = JsObject::with_object_proto(context.intrinsics());
         part.create_data_property_or_throw(js_string!("type"), js_string!(kind), context)?;
-        part.create_data_property_or_throw(js_string!("value"), JsString::from(value), context)?;
+        part.create_data_property_or_throw(js_string!("value"), JsString::from(val), context)?;
         parts.create_data_property_or_throw(index, part, context)?;
     }
     Ok(parts.into())
 }
 
+/// `FormatDateTime` — the formatted string for a numeric timestamp (used by `Date.prototype.toLocale*String`).
+pub(crate) fn format_timestamp_with_dtf(
+    dtf: &DateTimeFormat,
+    timestamp: f64,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    format_formattable_with_dtf(dtf, DateTimeFormattable::Number(timestamp), context)
+}
+
+/// Helper for `Temporal.{PlainDate,PlainTime,PlainDateTime,PlainYearMonth,PlainMonthDay,Instant}.prototype.toLocaleString`.
+#[cfg(feature = "temporal")]
+pub(crate) fn format_temporal_to_locale_string(
+    value: DateTimeFormattable,
+    locales: &JsValue,
+    options: &JsValue,
+    required: FormatType,
+    defaults: FormatDefaults,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let dtf = create_date_time_format(locales, options, required, defaults, context)?;
+    format_formattable_with_dtf(&dtf, value, context)
+}
+
+/// Helper for `Temporal.ZonedDateTime.prototype.toLocaleString`.
+#[cfg(feature = "temporal")]
+pub(crate) fn format_zoned_date_time_to_locale_string(
+    zdt: &temporal_rs::ZonedDateTime,
+    locales: &JsValue,
+    options: &JsValue,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let tz_id = zdt
+        .time_zone()
+        .identifier_with_provider(context.timezone_provider())?;
+    let dtf = create_date_time_format_with_tz(
+        locales,
+        options,
+        FormatType::Any,
+        FormatDefaults::ZonedDateTime,
+        Some(&tz_id),
+        context,
+    )?;
+    check_temporal_calendar(&dtf, zdt.calendar().identifier(), true)?;
+    let icu_zdt = zoned_date_time_for_epoch_nanoseconds(
+        zdt.epoch_nanoseconds().as_i128(),
+        &dtf.time_zone,
+        false,
+        context,
+    )?;
+    let parts = partition_date_time_parts(&dtf, &icu_zdt)?;
+    let mut result = String::new();
+    for (_, _, val) in parts {
+        result.push_str(&val);
+    }
+    Ok(JsString::from(result).into())
+}
+
+fn adjust_zone_style_for_offset(
+    zone_style: Option<ZoneStyle>,
+    is_offset_tz: bool,
+) -> Option<ZoneStyle> {
+    if !is_offset_tz {
+        return zone_style;
+    }
+    match zone_style {
+        Some(ZoneStyle::SpecificShort | ZoneStyle::GenericShort) => {
+            Some(ZoneStyle::LocalizedOffsetShort)
+        }
+        Some(ZoneStyle::SpecificLong | ZoneStyle::GenericLong) => {
+            Some(ZoneStyle::LocalizedOffsetLong)
+        }
+        other => other,
+    }
+}
+
 fn date_time_style_format(
     date_style: Option<DateStyle>,
     time_style: Option<TimeStyle>,
+    include_zone: bool,
+    is_offset_tz: bool,
 ) -> JsResult<CompositeFieldSet> {
     let mut builder = FieldSetBuilder::default();
     builder.length = match date_style {
@@ -1197,27 +2355,77 @@ fn date_time_style_format(
     builder.date_fields = match date_style {
         Some(DateStyle::Full) => Some(DateFields::YMDE),
         Some(DateStyle::Long | DateStyle::Medium | DateStyle::Short) => Some(DateFields::YMD),
-        None => None, // NOTE: timeStyle being undefined is checked when setting length
+        None => None,
     };
     builder.time_precision = match time_style {
         Some(TimeStyle::Full | TimeStyle::Long | TimeStyle::Medium) => Some(TimePrecision::Second),
         Some(TimeStyle::Short) => Some(TimePrecision::Minute),
-        None => None, // NOTE: dateStyle being undefined is checked when setting length
+        None => None,
+    };
+    builder.zone_style = if include_zone {
+        adjust_zone_style_for_offset(
+            match time_style {
+                Some(TimeStyle::Full) => Some(ZoneStyle::SpecificLong),
+                Some(TimeStyle::Long) => Some(ZoneStyle::SpecificShort),
+                _ => None,
+            },
+            is_offset_tz,
+        )
+    } else {
+        None
     };
     builder
         .build_composite()
         .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
 }
 
-fn best_fit_date_time_format(format_options: &FormatOptions) -> JsResult<CompositeFieldSet> {
+fn best_fit_date_time_format(
+    format_options: &FormatOptions,
+    is_offset_tz: bool,
+) -> JsResult<(CompositeFieldSet, bool)> {
     let mut builder = FieldSetBuilder::default();
     builder.length = format_options.to_length();
     builder.date_fields = format_options.to_date_fields();
     builder.year_style = format_options.to_year_style();
     builder.time_precision = format_options.to_time_fields();
-    builder.zone_style = format_options.to_zone_style();
+    builder.zone_style = adjust_zone_style_for_offset(format_options.to_zone_style(), is_offset_tz);
+    builder.alignment = format_options.to_alignment();
+
+    // `dayPeriod`-only options are formatted via `FixedCalendarDateTimeNames`;
+    // supply a minimal placeholder fieldset so `DateTimeFormatter` construction succeeds.
+    if builder.date_fields.is_none()
+        && builder.time_precision.is_none()
+        && builder.zone_style.is_none()
+        && format_options.day_period.is_some()
+    {
+        builder.time_precision = Some(TimePrecision::Hour);
+    }
+
+    if let Ok(fs) = builder.clone().build_composite() {
+        return Ok((fs, false));
+    }
+
+    // Some valid ECMA-402 date+time combinations (such as `{ month, hour }` or `{ year, hour }`)
+    // aren't directly represented by ICU4X's `CompositeFieldSet`. Expand to the smallest
+    // supported date+time fieldset and strip the unrequested date components in postprocessing.
+    if let Some(df) = builder.date_fields {
+        let expanded = match df {
+            DateFields::M | DateFields::D => Some(DateFields::MD),
+            DateFields::Y | DateFields::YM => Some(DateFields::YMD),
+            DateFields::E => Some(DateFields::DE),
+            _ => None,
+        };
+        if let Some(expanded_df) = expanded {
+            builder.date_fields = Some(expanded_df);
+            if let Ok(fs) = builder.clone().build_composite() {
+                return Ok((fs, true));
+            }
+        }
+    }
+
     builder
         .build_composite()
+        .map(|fs| (fs, false))
         .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
 }
 
@@ -1235,6 +2443,7 @@ pub(crate) enum FormatDefaults {
     Date,
     Time,
     All,
+    ZonedDateTime,
 }
 
 fn require_date_time_format(value: &JsValue) -> JsResult<JsObject<DateTimeFormat>> {

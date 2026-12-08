@@ -66,5 +66,33 @@ pub(crate) fn to_temporal_calendar_identifier(calendar_like: &JsValue) -> JsResu
     };
     // 3. Let identifier be ? ParseTemporalCalendarString(temporalCalendarLike).
     // 4. Return ? CanonicalizeCalendar(identifier).
-    Ok(Calendar::from_str(&calendar_id.to_std_string_escaped())?)
+    let calendar_str = calendar_id.to_std_string_escaped();
+    let calendar = Calendar::from_str(&calendar_str)?;
+    if is_unsupported_islamic_calendar(&calendar_str) {
+        return Err(JsNativeError::range()
+            .with_message("Calendar identifier is not supported in Temporal.")
+            .into());
+    }
+    Ok(calendar)
+}
+
+fn is_unsupported_islamic_calendar(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("islamic") || s.eq_ignore_ascii_case("islamic-rgsa") {
+        return true;
+    }
+    let mut rest = s;
+    while let Some(start) = rest.find('[') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find(']') else {
+            break;
+        };
+        let annotation = rest[..end].strip_prefix('!').unwrap_or(&rest[..end]);
+        if let Some(cal) = annotation.strip_prefix("u-ca=")
+            && (cal.eq_ignore_ascii_case("islamic") || cal.eq_ignore_ascii_case("islamic-rgsa"))
+        {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
 }

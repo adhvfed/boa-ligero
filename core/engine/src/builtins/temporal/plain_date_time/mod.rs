@@ -1455,8 +1455,11 @@ impl PlainDateTime {
     ///
     /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime.prototype.with
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainDateTime/with
-    fn to_locale_string(this: &JsValue, _args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
+    fn to_locale_string(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         let object = this.as_object();
         let dt = object
             .as_ref()
@@ -1465,10 +1468,28 @@ impl PlainDateTime {
                 JsNativeError::typ().with_message("the this object must be a PlainDateTime object.")
             })?;
 
-        let ixdtf = dt
-            .inner
-            .to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto)?;
-        Ok(JsString::from(ixdtf).into())
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::date_time_format::{
+                DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
+            };
+            format_temporal_to_locale_string(
+                DateTimeFormattable::PlainDateTime(dt.inner.clone()),
+                args.get_or_undefined(0),
+                args.get_or_undefined(1),
+                FormatType::Any,
+                FormatDefaults::All,
+                context,
+            )
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = (args, context);
+            let ixdtf = dt
+                .inner
+                .to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto)?;
+            Ok(JsString::from(ixdtf).into())
+        }
     }
 
     /// 5.3.36 `Temporal.PlainDateTime.prototype.toJSON ( )`

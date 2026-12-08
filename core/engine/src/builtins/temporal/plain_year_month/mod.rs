@@ -594,9 +594,9 @@ impl PlainYearMonth {
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.add
     fn add(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
+        let options = args.get_or_undefined(1);
 
-        add_or_subtract_duration(true, this, duration_like, &options, context)
+        add_or_subtract_duration(true, this, duration_like, options, context)
     }
 
     /// 9.3.15 `Temporal.PlainYearMonth.prototype.subtract ( temporalDurationLike [ , options ] )`
@@ -612,9 +612,9 @@ impl PlainYearMonth {
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.subtract
     fn subtract(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
+        let options = args.get_or_undefined(1);
 
-        add_or_subtract_duration(false, this, duration_like, &options, context)
+        add_or_subtract_duration(false, this, duration_like, options, context)
     }
 
     /// 9.3.16 `Temporal.PlainYearMonth.prototype.until ( other [ , options ] )`
@@ -757,10 +757,9 @@ impl PlainYearMonth {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainYearMonth/toLocaleString
     pub(crate) fn to_locale_string(
         this: &JsValue,
-        _: &[JsValue],
-        _: &mut Context,
+        args: &[JsValue],
+        context: &mut Context,
     ) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
         let object = this.as_object();
         let year_month = object
             .as_ref()
@@ -769,7 +768,25 @@ impl PlainYearMonth {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
 
-        Ok(JsString::from(year_month.inner.to_string()).into())
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::date_time_format::{
+                DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
+            };
+            format_temporal_to_locale_string(
+                DateTimeFormattable::PlainYearMonth(year_month.inner.clone()),
+                args.get_or_undefined(0),
+                args.get_or_undefined(1),
+                FormatType::Date,
+                FormatDefaults::Date,
+                context,
+            )
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = (args, context);
+            Ok(JsString::from(year_month.inner.to_string()).into())
+        }
     }
 
     /// 9.3.21 `Temporal.PlainYearMonth.prototype.toJSON ( )`
@@ -967,9 +984,17 @@ fn add_or_subtract_duration(
     is_addition: bool,
     this: &JsValue,
     duration_like: &JsValue,
-    options: &JsObject,
+    options: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let object = this.as_object();
+    let year_month = object
+        .as_ref()
+        .and_then(JsObject::downcast_ref::<PlainYearMonth>)
+        .ok_or_else(|| {
+            JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
+        })?;
+
     let duration: Duration = if duration_like.is_object() {
         to_temporal_duration(duration_like, context)?
     } else if let Some(duration_string) = duration_like.as_string() {
@@ -980,16 +1005,9 @@ fn add_or_subtract_duration(
             .into());
     };
 
+    let options = get_options_object(options)?;
     let overflow =
-        get_option(options, js_string!("overflow"), context)?.unwrap_or(Overflow::Constrain);
-
-    let object = this.as_object();
-    let year_month = object
-        .as_ref()
-        .and_then(JsObject::downcast_ref::<PlainYearMonth>)
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
-        })?;
+        get_option(&options, js_string!("overflow"), context)?.unwrap_or(Overflow::Constrain);
 
     let inner = &year_month.inner;
     let year_month_result = if is_addition {

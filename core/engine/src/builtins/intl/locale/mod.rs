@@ -359,12 +359,19 @@ impl Locale {
             .clone();
 
         // 3. Let maximal be the result of the Add Likely Subtags algorithm applied to loc.[[Locale]]. If an error is signaled, set maximal to loc.[[Locale]].
-        context
-            .intl_provider()
-            .locale_expander()?
-            .maximize(&mut loc.id);
+        let expander = context.intl_provider().locale_expander()?;
+        expander.maximize(&mut loc.id);
+        if loc.id.language.is_unknown() {
+            loc.id.language = icu_locale::subtags::language!("en");
+            if loc.id.script.is_none() {
+                loc.id.script = Some(icu_locale::subtags::script!("Latn"));
+            }
+            if loc.id.region.is_none() {
+                loc.id.region = Some(icu_locale::subtags::region!("US"));
+            }
+        }
 
-        // 4. Return ! Construct(%Locale%, maximal).
+        // 4. Return ! Construct(%Locale%, maximal).
         let prototype = context.intrinsics().constructors().locale().prototype();
         Ok(
             JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, loc)
@@ -385,7 +392,7 @@ impl Locale {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let loc be the this value.
-        // 2. Perform ? RequireInternalSlot(loc, [[InitializedLocale]]).
+        // 2. Perform ? RequireInternalSlot(loc, [[InitializedLocale]]).
         let object = this.as_object();
         let mut loc = object
             .as_ref()
@@ -398,12 +405,21 @@ impl Locale {
             .clone();
 
         // 3. Let minimal be the result of the Remove Likely Subtags algorithm applied to loc.[[Locale]]. If an error is signaled, set minimal to loc.[[Locale]].
-        context
-            .intl_provider()
-            .locale_expander()?
-            .minimize(&mut loc.id);
+        // Per UTS #35 §4.3, Remove Likely Subtags first applies Add Likely Subtags (including the CLDR 44+ `und` -> `en-Latn-US` fallback).
+        let expander = context.intl_provider().locale_expander()?;
+        expander.maximize(&mut loc.id);
+        if loc.id.language.is_unknown() {
+            loc.id.language = icu_locale::subtags::language!("en");
+            if loc.id.script.is_none() {
+                loc.id.script = Some(icu_locale::subtags::script!("Latn"));
+            }
+            if loc.id.region.is_none() {
+                loc.id.region = Some(icu_locale::subtags::region!("US"));
+            }
+        }
+        expander.minimize(&mut loc.id);
 
-        // 4. Return ! Construct(%Locale%, minimal).
+        // 4. Return ! Construct(%Locale%, minimal).
         let prototype = context.intrinsics().constructors().locale().prototype();
         Ok(
             JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, loc)

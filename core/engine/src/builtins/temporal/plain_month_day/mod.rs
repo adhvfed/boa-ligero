@@ -17,9 +17,10 @@ use crate::{
     string::StaticJsStrings,
 };
 use boa_gc::{Finalize, Trace};
+use icu_calendar::AnyCalendarKind;
 
 use temporal_rs::{
-    Calendar, MonthCode, PlainMonthDay as InnerMonthDay,
+    Calendar, MonthCode, PlainMonthDay as InnerMonthDay, TinyAsciiStr,
     fields::CalendarFields,
     options::{DisplayCalendar, Overflow},
     parsed_intermediates::ParsedDate,
@@ -376,10 +377,9 @@ impl PlainMonthDay {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainMonthDay/toLocaleString
     pub(crate) fn to_locale_string(
         this: &JsValue,
-        _: &[JsValue],
-        _: &mut Context,
+        args: &[JsValue],
+        context: &mut Context,
     ) -> JsResult<JsValue> {
-        // TODO: Update for ECMA-402 compliance
         let object = this.as_object();
         let month_day = object
             .as_ref()
@@ -388,7 +388,25 @@ impl PlainMonthDay {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
 
-        Ok(JsString::from(month_day.inner.to_string()).into())
+        #[cfg(feature = "intl")]
+        {
+            use crate::builtins::intl::date_time_format::{
+                DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
+            };
+            format_temporal_to_locale_string(
+                DateTimeFormattable::PlainMonthDay(month_day.inner.clone()),
+                args.get_or_undefined(0),
+                args.get_or_undefined(1),
+                FormatType::Date,
+                FormatDefaults::Date,
+                context,
+            )
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            let _ = (args, context);
+            Ok(JsString::from(month_day.inner.to_string()).into())
+        }
     }
 
     /// 10.3.10 `Temporal.PlainMonthDay.prototype.toJSON ( )`
@@ -457,10 +475,42 @@ impl PlainMonthDay {
                 .into());
         };
 
-        // TODO: Handle and implement the below
         // 4. Let calendar be monthDay.[[Calendar]].
+        let calendar = month_day.inner.calendar();
+        let has_no_era = matches!(
+            calendar.kind(),
+            AnyCalendarKind::Iso | AnyCalendarKind::Chinese | AnyCalendarKind::Dangi
+        );
         // 5. Let fields be ISODateToFields(calendar, monthDay.[[ISODate]], month-day).
         // 6. Let inputFields be ? PrepareCalendarFields(calendar, item, « year », « », « »).
+        let (era, era_year) = if has_no_era {
+            (None, None)
+        } else {
+            let era = item
+                .get(js_string!("era"), context)?
+                .map(|v| {
+                    let v = v.to_primitive(context, crate::value::PreferredType::String)?;
+                    let Some(era) = v.as_string() else {
+                        return Err(JsError::from(
+                            JsNativeError::typ()
+                                .with_message("The era field value must be a string."),
+                        ));
+                    };
+                    TinyAsciiStr::<19>::try_from_str(&era.to_std_string_escaped()).map_err(|e| {
+                        JsError::from(JsNativeError::range().with_message(e.to_string()))
+                    })
+                })
+                .transpose()?;
+            let era_year = item
+                .get(js_string!("eraYear"), context)?
+                .map(|v| {
+                    let finite = v.to_finitef64(context)?;
+                    Ok::<i32, JsError>(finite.as_integer_with_truncation::<i32>())
+                })
+                .transpose()?;
+            (era, era_year)
+        };
+
         let year = item
             .get(js_string!("year"), context)?
             .map(|v| {
@@ -469,7 +519,10 @@ impl PlainMonthDay {
             })
             .transpose()?;
 
-        let fields = CalendarFields::new().with_optional_year(year);
+        let fields = CalendarFields::new()
+            .with_optional_year(year)
+            .with_era(era)
+            .with_era_year(era_year);
 
         // 7. Let mergedFields be CalendarMergeFields(calendar, fields, inputFields).
         // 8. Let isoDate be ? CalendarDateFromFields(calendar, mergedFields, constrain).
@@ -552,6 +605,38 @@ fn to_temporal_month_day(
             })
             .transpose()?;
 
+        let has_no_era = matches!(
+            calendar.kind(),
+            AnyCalendarKind::Iso | AnyCalendarKind::Chinese | AnyCalendarKind::Dangi
+        );
+        let (era, era_year) = if has_no_era {
+            (None, None)
+        } else {
+            let era = obj
+                .get(js_string!("era"), context)?
+                .map(|v| {
+                    let v = v.to_primitive(context, crate::value::PreferredType::String)?;
+                    let Some(era) = v.as_string() else {
+                        return Err(JsError::from(
+                            JsNativeError::typ()
+                                .with_message("The era field value must be a string."),
+                        ));
+                    };
+                    TinyAsciiStr::<19>::try_from_str(&era.to_std_string_escaped()).map_err(|e| {
+                        JsError::from(JsNativeError::range().with_message(e.to_string()))
+                    })
+                })
+                .transpose()?;
+            let era_year = obj
+                .get(js_string!("eraYear"), context)?
+                .map(|v| {
+                    let finite = v.to_finitef64(context)?;
+                    Ok::<i32, JsError>(finite.as_integer_with_truncation::<i32>())
+                })
+                .transpose()?;
+            (era, era_year)
+        };
+
         let month = obj
             .get(js_string!("month"), context)?
             .map(|v| {
@@ -587,6 +672,8 @@ fn to_temporal_month_day(
             .with_month(month)
             .with_day(day)
             .with_year(year)
+            .with_era(era)
+            .with_era_year(era_year)
             .with_month_code(month_code)
             .with_calendar(calendar);
 

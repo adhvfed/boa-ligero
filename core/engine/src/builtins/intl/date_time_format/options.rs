@@ -19,7 +19,7 @@ use icu_calendar::cal::{
 use icu_datetime::{
     DateTimeFormatterPreferences,
     fieldsets::builder::{DateFields, ZoneStyle},
-    options::{Length, SubsecondDigits as IcuSubsecondDigits, TimePrecision, YearStyle},
+    options::{Alignment, Length, SubsecondDigits as IcuSubsecondDigits, TimePrecision, YearStyle},
     preferences::{CalendarAlgorithm, HijriCalendarAlgorithm, HourCycle as IcuHourCycle},
     scaffold::CldrCalendar,
 };
@@ -33,7 +33,7 @@ use icu_provider::{
     },
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HourCycle {
     H11,
     H12,
@@ -74,14 +74,6 @@ impl HourCycle {
             Self::H23 | Self::H24 => IcuHourCycle::H23,
         }
     }
-
-    pub(super) const fn from_icu(value: IcuHourCycle) -> Self {
-        match value {
-            IcuHourCycle::H11 => Self::H11,
-            IcuHourCycle::H12 => Self::H12,
-            _ => Self::H23,
-        }
-    }
 }
 
 pub(super) enum FormatMatcher {
@@ -99,7 +91,7 @@ impl OptionType for FormatMatcher {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DateStyle {
     Full,
     Long,
@@ -119,7 +111,7 @@ impl OptionType for DateStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TimeStyle {
     Full,
     Long,
@@ -172,19 +164,19 @@ impl OptionType for IcuHourCycle {
 // This section includes formatting options that act as an intermediary between
 // user space and ICU4X's datetimeformat composite fields.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FormatOptions {
-    week_day: Option<WeekDay>,                         // e -> Maps to DateField
-    era: Option<Era>,                                  // G -> Maps to YearStyle
-    year: Option<Year>,                                // Y -> Maps to DateField
-    month: Option<Month>,                              // M -> Maps to DateField
-    day: Option<Day>,                                  // D -> Maps to DateField
-    day_period: Option<DayPeriod>,                     // a -> ???
-    hour: Option<Hour>,                                // Maps to TimePrecision
-    minute: Option<Minute>,                            // Maps to TimePrecision
-    second: Option<Second>,                            // Maps to TimePrecision
-    fractional_second_digits: Option<SubsecondDigits>, // Maps to TimePrecision
-    time_zone_name: Option<TimeZoneName>,              // Maps to ZoneStyle
+    pub(super) week_day: Option<WeekDay>, // e -> Maps to DateField
+    pub(super) era: Option<Era>,          // G -> Maps to YearStyle
+    pub(super) year: Option<Year>,        // Y -> Maps to DateField
+    pub(super) month: Option<Month>,      // M -> Maps to DateField
+    pub(super) day: Option<Day>,          // D -> Maps to DateField
+    pub(super) day_period: Option<DayPeriod>, // B -> Flexible day period
+    pub(super) hour: Option<Hour>,        // Maps to TimePrecision
+    pub(super) minute: Option<Minute>,    // Maps to TimePrecision
+    pub(super) second: Option<Second>,    // Maps to TimePrecision
+    pub(super) fractional_second_digits: Option<SubsecondDigits>, // Maps to TimePrecision
+    pub(super) time_zone_name: Option<TimeZoneName>, // Maps to ZoneStyle
 }
 
 impl FormatOptions {
@@ -323,12 +315,47 @@ impl FormatOptions {
         }
     }
 
-    /// Keep numeric years complete even when the locale uses a short date pattern.
+    /// Keep numeric years complete even when the locale uses a short date pattern,
+    /// and show eras whenever requested alongside a year.
     pub(super) fn to_year_style(&self) -> Option<YearStyle> {
+        if self.year.is_some() && self.era.is_some() {
+            return Some(YearStyle::WithEra);
+        }
         match self.year {
-            Some(Year::Numeric) => Some(YearStyle::Full),
-            Some(Year::TwoDigit) => Some(YearStyle::Auto),
+            Some(Year::Numeric) if matches!(self.to_length(), Some(Length::Short) | None) => {
+                Some(YearStyle::Full)
+            }
+            Some(Year::Numeric | Year::TwoDigit) => Some(YearStyle::Auto),
             None => None,
+        }
+    }
+
+    /// Request column alignment (zero-padding) when a numeric field is explicitly `2-digit`.
+    pub(super) fn to_alignment(&self) -> Option<Alignment> {
+        let wants_two_digit = matches!(self.month, Some(Month::TwoDigit))
+            || matches!(self.day, Some(Day::TwoDigit))
+            || matches!(self.hour, Some(Hour::TwoDigit))
+            || matches!(self.minute, Some(Minute::TwoDigit))
+            || matches!(self.second, Some(Second::TwoDigit));
+        if !wants_two_digit {
+            return None;
+        }
+        let has_alignable_date = matches!(
+            self.to_date_fields(),
+            Some(
+                DateFields::D
+                    | DateFields::MD
+                    | DateFields::YMD
+                    | DateFields::DE
+                    | DateFields::MDE
+                    | DateFields::YMDE
+                    | DateFields::YM
+            )
+        );
+        if has_alignable_date || self.to_time_fields().is_some() {
+            Some(Alignment::Column)
+        } else {
+            None
         }
     }
 
@@ -445,7 +472,7 @@ impl OptionType for Era {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Year {
     TwoDigit,
     Numeric,
@@ -470,7 +497,7 @@ impl OptionType for Year {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Month {
     TwoDigit,
     Numeric,
@@ -514,7 +541,7 @@ impl OptionType for Month {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Day {
     TwoDigit,
     Numeric,
@@ -539,7 +566,7 @@ impl OptionType for Day {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DayPeriod {
     Narrow,
     Short,
@@ -562,6 +589,22 @@ impl DayPeriod {
             Self::Narrow => Length::Short,
         }
     }
+
+    pub(super) fn to_name_length(self) -> icu_datetime::pattern::DayPeriodNameLength {
+        match self {
+            Self::Long => icu_datetime::pattern::DayPeriodNameLength::Wide,
+            Self::Short => icu_datetime::pattern::DayPeriodNameLength::Abbreviated,
+            Self::Narrow => icu_datetime::pattern::DayPeriodNameLength::Narrow,
+        }
+    }
+
+    pub(super) const fn flexible_pattern(self) -> &'static str {
+        match self {
+            Self::Long => "BBBB",
+            Self::Short => "B",
+            Self::Narrow => "BBBBB",
+        }
+    }
 }
 
 impl OptionType for DayPeriod {
@@ -575,7 +618,7 @@ impl OptionType for DayPeriod {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hour {
     TwoDigit,
     Numeric,
@@ -600,7 +643,7 @@ impl OptionType for Hour {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Minute {
     TwoDigit,
     Numeric,
@@ -625,7 +668,7 @@ impl OptionType for Minute {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Second {
     TwoDigit,
     Numeric,
@@ -734,55 +777,149 @@ impl TimeZoneName {
     }
 }
 
+/// Service preferences wrapper for `Intl.DateTimeFormat` that preserves `h24`
+/// (which ICU4X's `HourCycle` does not yet represent) and `hour12` override semantics.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DtfServicePreferences {
+    pub(super) inner: DateTimeFormatterPreferences,
+    pub(super) hour_cycle: Option<HourCycle>,
+    pub(super) ignore_locale_hc: bool,
+}
+
+impl From<&icu_locale::Locale> for DtfServicePreferences {
+    fn from(locale: &icu_locale::Locale) -> Self {
+        let inner = DateTimeFormatterPreferences::from(locale);
+        let hour_cycle = locale
+            .extensions
+            .unicode
+            .keywords
+            .get(&unicode::key!("hc"))
+            .and_then(|val| match val.to_string().as_str() {
+                "h11" => Some(HourCycle::H11),
+                "h12" => Some(HourCycle::H12),
+                "h23" => Some(HourCycle::H23),
+                "h24" => Some(HourCycle::H24),
+                _ => None,
+            });
+        Self {
+            inner,
+            hour_cycle,
+            ignore_locale_hc: false,
+        }
+    }
+}
+
 // The below handles the [[RelevantExtensionKeys]] of DateTimeFormatters
 // internal slots.
 //
 // See https://tc39.es/ecma402/#sec-intl.datetimeformat-internal-slots
-impl ServicePreferences for DateTimeFormatterPreferences {
+impl ServicePreferences for DtfServicePreferences {
     fn validate(&mut self, id: &LanguageIdentifier, provider: &IntlProvider) {
         // Handle LDML unicode key "nu", Numbering system
-        self.numbering_system = self.numbering_system.take().filter(|nu| {
+        self.inner.numbering_system = self.inner.numbering_system.take().filter(|nu| {
             let attr = DataMarkerAttributes::from_str_or_panic(nu.as_str());
             validate_extension_attribute::<DecimalDigitsV1>(attr, provider)
         });
 
         // Handle LDML unicode key "ca", Calendar algorithm
-        self.calendar_algorithm = self.calendar_algorithm.take().filter(|ca| match ca {
-            CalendarAlgorithm::Buddhist => has_calendar_data_for_locale::<Buddhist>(id, provider),
-            CalendarAlgorithm::Chinese => {
-                has_calendar_data_for_locale::<ChineseTraditional>(id, provider)
-            }
-            CalendarAlgorithm::Coptic => has_calendar_data_for_locale::<Coptic>(id, provider),
-            CalendarAlgorithm::Dangi => {
-                has_calendar_data_for_locale::<KoreanTraditional>(id, provider)
-            }
-            CalendarAlgorithm::Ethiopic => has_calendar_data_for_locale::<Ethiopian>(id, provider),
-            CalendarAlgorithm::Gregory => has_calendar_data_for_locale::<Gregorian>(id, provider),
-            CalendarAlgorithm::Hebrew => has_calendar_data_for_locale::<Hebrew>(id, provider),
-            CalendarAlgorithm::Indian => has_calendar_data_for_locale::<Indian>(id, provider),
-            CalendarAlgorithm::Japanese => has_calendar_data_for_locale::<Japanese>(id, provider),
-            CalendarAlgorithm::Persian => has_calendar_data_for_locale::<Persian>(id, provider),
-            CalendarAlgorithm::Roc => has_calendar_data_for_locale::<Roc>(id, provider),
-            CalendarAlgorithm::Hijri(Some(
-                HijriCalendarAlgorithm::Civil | HijriCalendarAlgorithm::Tbla,
-            )) => has_calendar_data_for_locale::<Hijri<hijri::TabularAlgorithm>>(id, provider),
-            CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Umalqura)) => {
-                has_calendar_data_for_locale::<Hijri<hijri::UmmAlQura>>(id, provider)
-            }
-            CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Rgsa) | None) => true,
-            _ => false,
-        });
+        self.inner.calendar_algorithm =
+            self.inner.calendar_algorithm.take().filter(|ca| match ca {
+                CalendarAlgorithm::Buddhist => {
+                    has_calendar_data_for_locale::<Buddhist>(id, provider)
+                }
+                CalendarAlgorithm::Chinese => {
+                    has_calendar_data_for_locale::<ChineseTraditional>(id, provider)
+                }
+                CalendarAlgorithm::Coptic => has_calendar_data_for_locale::<Coptic>(id, provider),
+                CalendarAlgorithm::Dangi => {
+                    has_calendar_data_for_locale::<KoreanTraditional>(id, provider)
+                }
+                CalendarAlgorithm::Ethiopic | CalendarAlgorithm::Ethioaa => {
+                    has_calendar_data_for_locale::<Ethiopian>(id, provider)
+                }
+                CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601 => {
+                    has_calendar_data_for_locale::<Gregorian>(id, provider)
+                }
+                CalendarAlgorithm::Hebrew => has_calendar_data_for_locale::<Hebrew>(id, provider),
+                CalendarAlgorithm::Indian => has_calendar_data_for_locale::<Indian>(id, provider),
+                CalendarAlgorithm::Japanese => {
+                    has_calendar_data_for_locale::<Japanese>(id, provider)
+                }
+                CalendarAlgorithm::Persian => has_calendar_data_for_locale::<Persian>(id, provider),
+                CalendarAlgorithm::Roc => has_calendar_data_for_locale::<Roc>(id, provider),
+                CalendarAlgorithm::Hijri(Some(
+                    HijriCalendarAlgorithm::Civil | HijriCalendarAlgorithm::Tbla,
+                )) => has_calendar_data_for_locale::<Hijri<hijri::TabularAlgorithm>>(id, provider),
+                CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Umalqura)) => {
+                    has_calendar_data_for_locale::<Hijri<hijri::UmmAlQura>>(id, provider)
+                }
+                CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Rgsa) | None) => true,
+                _ => false,
+            });
 
-        // NOTE (nekevss): issue: this will not support `H24` as ICU4X does
-        // not currently support it.
-        //
-        // track: https://github.com/unicode-org/icu4x/issues/6597
-        // Handle LDML unicode key "hc", Hour cycle
-        // No need to validate hour_cycle since it only affects formatting
-        // behaviour.
+        // Keep ICU4X's inner hour_cycle synced with our full HourCycle.
+        self.inner.hour_cycle = self.hour_cycle.map(HourCycle::to_icu);
     }
 
-    impl_service_preferences!(numbering_system, calendar_algorithm, hour_cycle);
+    fn extended(&self, other: &Self) -> Self {
+        let mut inner = self.inner;
+        inner.extend(other.inner);
+        let hour_cycle = if other.ignore_locale_hc {
+            None
+        } else {
+            other.hour_cycle.or(self.hour_cycle)
+        };
+        inner.hour_cycle = hour_cycle.map(HourCycle::to_icu);
+        Self {
+            inner,
+            hour_cycle,
+            ignore_locale_hc: other.ignore_locale_hc,
+        }
+    }
+
+    fn as_unicode(&self) -> unicode::Unicode {
+        let mut exts = unicode::Unicode::new();
+        if let Some(key) = &self.inner.numbering_system
+            && let Some((k, v)) = crate::builtins::intl::get_kv_from_pref(key)
+        {
+            exts.keywords.set(k, v);
+        }
+        if let Some(key) = &self.inner.calendar_algorithm
+            && let Some((k, v)) = crate::builtins::intl::get_kv_from_pref(key)
+        {
+            exts.keywords.set(k, v);
+        }
+        if let Some(hc) = self.hour_cycle
+            && let Ok(v) = Value::try_from_str(hc.as_str())
+        {
+            exts.keywords.set(unicode::key!("hc"), v);
+        }
+        exts
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        let mut inner = self.inner;
+        if inner.locale_preferences != other.inner.locale_preferences {
+            inner.locale_preferences = LocalePreferences::default();
+        }
+        if inner.numbering_system != other.inner.numbering_system {
+            inner.numbering_system.take();
+        }
+        if inner.calendar_algorithm != other.inner.calendar_algorithm {
+            inner.calendar_algorithm.take();
+        }
+        let hour_cycle = if self.hour_cycle == other.hour_cycle {
+            self.hour_cycle
+        } else {
+            None
+        };
+        inner.hour_cycle = hour_cycle.map(HourCycle::to_icu);
+        Self {
+            inner,
+            hour_cycle,
+            ignore_locale_hc: false,
+        }
+    }
 }
 
 fn has_calendar_data_for_locale<C: CldrCalendar>(
