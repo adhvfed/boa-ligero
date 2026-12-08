@@ -4810,3 +4810,335 @@ fn virtual_object_five_to_eight_fields_elision_and_materialization() {
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 20, "{stats:?}");
 }
+
+#[test]
+fn lazy_vm_env_fast_path_and_conditional_materialization() {
+    const SOURCE: &str = r#"
+        function maybeCapture(x, flag, bump) {
+            var acc = x * 2;
+            if (flag) {
+                var fn = function () {
+                    acc += bump;
+                    return acc + x;
+                };
+                acc += 1;
+                return fn;
+            }
+            return acc + bump;
+        }
+
+        function sloppyThisLazy(v, makeFn) {
+            var local = v + 3;
+            var self = this;
+            if (makeFn) {
+                return function () {
+                    return typeof self + ":" + local;
+                };
+            }
+            return local * 2;
+        }
+
+        var sum = 0;
+        var closures = [];
+        for (var i = 0; i < 60; ++i) {
+            sum += maybeCapture(i, false, 5);
+            sum += sloppyThisLazy(i, false);
+        }
+        for (var i = 0; i < 12; ++i) {
+            var c = maybeCapture(i + 10, true, 7);
+            closures.push(c);
+            sum += c() + c();
+        }
+        var f1 = sloppyThisLazy.call(42, 10, true);
+        var f2 = sloppyThisLazy.call({ tag: 1 }, 20, true);
+        // Trigger a deopt on non-numeric input inside the lazy-env function.
+        var deoptRes = maybeCapture("hi", false, "!");
+        var out = [];
+        for (var i = 0; i < closures.length; ++i) {
+            out.push(closures[i]());
+        }
+        String(sum) + "|" + out.join(",") + "|" + f1() + "|" + f2() + "|" + deoptRes;
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn native_vm_frame_direct_call_and_captured_slots_cache() {
+    const SOURCE: &str = r#"
+        function makeCounter(base, step) {
+            let count = base;
+            let ticks = 0;
+            function add(n) {
+                let s = 0;
+                for (let i = 0; i < n; ++i) {
+                    count += step;
+                    ticks += 1;
+                    s += count + ticks;
+                }
+                return s;
+            }
+            function outer(reps, n) {
+                let total = 0;
+                for (let i = 0; i < reps; ++i) {
+                    total += add(n);
+                }
+                return total + count * 10 + ticks;
+            }
+            return outer;
+        }
+
+        const runA = makeCounter(1, 2);
+        const runB = makeCounter(10, 3);
+        let out = 0;
+        for (let i = 0; i < 40; ++i) {
+            out += runA(4, 3) + runB(3, 2);
+        }
+        String(out);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.captured_loads > 0, "{stats:?}");
+}
+
+#[test]
+fn intersect_slot_caches_across_if_else_diamonds() {
+    const SOURCE: &str = r#"
+        function diamond(obj, mode) {
+            const beforeA = obj.a;
+            const beforeB = obj.b;
+            if (mode === 0) {
+                obj.a = beforeA + 1;
+            } else if (mode === 1) {
+                // Leave obj.a untouched; obj.b untouched on both arms.
+                obj.c = beforeB + 2;
+            } else {
+                // Reshape object on cold arm: must invalidate cached slots after merge.
+                delete obj.a;
+                obj.a = beforeA + 100;
+            }
+            return obj.a + obj.b * 3 + obj.c;
+        }
+
+        let total = 0;
+        for (let i = 0; i < 60; ++i) {
+            const o = { a: i, b: i + 1, c: i + 2 };
+            total += diamond(o, i & 1);
+        }
+        const reshaped = { a: 5, b: 6, c: 7 };
+        total += diamond(reshaped, 2);
+        String(total) + ":" + reshaped.a + ":" + reshaped.b;
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn literal_slot_fusion_i32_array_and_concat_strings_3() {
+    const SOURCE: &str = r#"
+        function makeNode(prefix, mid, suffix, n) {
+            return {
+                array: [n, n + 1, n + 2, n - 1],
+                str3: prefix + mid + suffix,
+                strInt: "node-" + n + "-end",
+            };
+        }
+
+        const out = [];
+        for (let i = 0; i < 40; ++i) {
+            const node = makeNode("p", "m", "s", i);
+            if (i === 0 || i === 39) {
+                out.push(node.array.join(",") + ":" + node.str3 + ":" + node.strInt);
+            }
+        }
+        // Long Latin1 (> 64 bytes), UTF-16, negative i32 / INT32_MIN, and float/object fallback.
+        const longStr = "a".repeat(40);
+        const nLong = makeNode(longStr, "-", longStr, -2147483648);
+        const nUtf16 = makeNode("\u03B1", "\u2603", "\u03B2", -42);
+        const nObj = makeNode({ toString() { return "OBJ"; } }, ":", 3.5, 0);
+        out.push(nLong.str3.length + ":" + nLong.strInt + ":" + nLong.array[0]);
+        out.push(nUtf16.str3 + ":" + nUtf16.strInt + ":" + nUtf16.array.join(","));
+        out.push(nObj.str3 + ":" + nObj.strInt);
+        // Symbol operand must still throw TypeError.
+        let threw = false;
+        try {
+            makeNode("a", Symbol("x"), "c", 1);
+        } catch (e) {
+            threw = e instanceof TypeError;
+        }
+        out.push("threw=" + threw);
+        out.join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn array_push_dense_grow_widening_and_proto_setter_invalidation() {
+    const SOURCE: &str = r#"
+        function fillInts(n) {
+            const arr = [];
+            for (let i = 0; i < n; ++i) {
+                arr.push(i * 3 - 1);
+            }
+            return arr;
+        }
+
+        function fillMixed(n, tail) {
+            const arr = [];
+            for (let i = 0; i < n; ++i) {
+                arr.push(i);
+            }
+            arr.push(tail);
+            return arr;
+        }
+
+        let sum = 0;
+        for (let i = 0; i < 40; ++i) {
+            const a = fillInts(20);
+            sum += a.length + a[0] + a[19];
+            const b = fillMixed(12, i % 2 === 0 ? 1.5 : { v: i });
+            sum += b.length + (typeof b[12] === "number" ? b[12] : b[12].v);
+        }
+
+        // Install an indexed setter on Array.prototype and verify push observes it.
+        let setterCalls = 0;
+        Object.defineProperty(Array.prototype, 2, {
+            configurable: true,
+            set(v) {
+                setterCalls += v;
+            },
+            get() {
+                return 999;
+            },
+        });
+        const guarded = fillInts(4);
+        delete Array.prototype[2];
+        String(sum) + ":" + setterCalls + ":" + guarded.length + ":" + guarded[3];
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn global_slot_prev_non_owning_and_inherited_speculate_ic() {
+    const SOURCE: &str = r#"
+        var gCounter = 0;
+        function bumpGlobal(delta) {
+            gCounter = gCounter + delta;
+            return gCounter;
+        }
+
+        const protoA = { tag: 10 };
+        const protoB = { tag: 20 };
+        const protoC = { tag: 30 };
+        function readTag(o) {
+            return o.tag;
+        }
+
+        let total = 0;
+        const a = Object.create(protoA);
+        const b = Object.create(protoB);
+        for (let i = 0; i < 50; ++i) {
+            total += bumpGlobal(1);
+            total += readTag(i % 2 === 0 ? a : b);
+        }
+        // Transition global from primitive to string (owning) and back to integer.
+        gCounter = "prefix:";
+        const s = bumpGlobal("ok");
+        gCounter = 100;
+        total += bumpGlobal(5);
+        // Introduce a 3rd prototype on the inherited-only speculative IC site.
+        const c = Object.create(protoC);
+        for (let i = 0; i < 10; ++i) {
+            total += readTag(c);
+        }
+        String(total) + "|" + s + "|" + gCounter;
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn deep_mutual_recursion_exact_inline_stack_and_depth_cap_refresh() {
+    const SOURCE: &str = r#"
+        function leafA(x) { return x + 1; }
+        function leafB(x) { return x * 2; }
+        function stepA(n, useB) {
+            if (n <= 0) {
+                return useB ? leafB(3) : leafA(3);
+            }
+            return stepB(n - 1, useB) + 1;
+        }
+        function stepB(n, useB) {
+            if (n <= 0) {
+                return useB ? leafB(5) : leafA(5);
+            }
+            return stepA(n - 1, useB) + 2;
+        }
+
+        let total = 0;
+        for (let i = 0; i < 30; ++i) {
+            // Warm with depth > MAX_NATIVE_CALL_DEPTH (16) and switch leaf branch mid-run.
+            total += stepA(24, i >= 15);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}

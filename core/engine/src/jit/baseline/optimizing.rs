@@ -1046,9 +1046,11 @@ struct Artifact {
     depth: usize,
     stack: usize,
     frame_stack: usize,
+    inline_stack: usize,
     recursive: bool,
     materializes: bool,
     needs_vm_frame: bool,
+    lazy_vm_env: bool,
     pure_constructor: bool,
     preserves_shapes: bool,
     #[unsafe_ignore_trace]
@@ -1074,6 +1076,10 @@ struct Artifact {
 impl Artifact {
     fn may_materialize(&self) -> bool {
         self.materializes || self.needs_vm_frame
+    }
+
+    const fn eager_vm_frame(&self) -> bool {
+        self.needs_vm_frame && !self.lazy_vm_env
     }
 
     fn disable(&self) {
@@ -1193,6 +1199,7 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     }
     let idx = activation.exit_frames.len();
     if function.plan.needs_vm_frame
+        && !(function.plan.lazy_vm_env && snapshot.pc == 0)
         && let Some(environments) = unsafe { activation.active_environments.as_ref() }
     {
         activation
@@ -1749,31 +1756,16 @@ struct SavedBudget {
 }
 
 #[inline]
-unsafe fn refresh_dynamic_budget(activation: *mut Activation) {
-    if !unsafe { (*activation).has_dynamic_target } {
-        return;
-    }
-    let tier_max = unsafe { (*(*activation).tier_max_frame_stack).get() };
-    let prev_cost = unsafe { (*activation).frame_stack_cost };
-    if tier_max > prev_cost {
-        let new_max = unsafe {
-            (*activation).recursion_budget.min(
-                (*activation)
-                    .stack_base_depth
-                    .saturating_add((*activation).remaining_stack / tier_max.max(1)),
-            )
-        };
-        unsafe {
-            (*activation).frame_stack_cost = tier_max;
-            (*activation).max_depth = (*activation).max_depth.min(new_max);
-        }
-    }
+unsafe fn refresh_dynamic_budget(_activation: *mut Activation) {
+    // Exact per-call `remaining_stack` accounting ensures each native entry
+    // checks its own `inline_stack` directly, so `max_depth` stays bound only
+    // by `recursion_budget` and does not shrink when larger functions compile.
 }
 
 #[inline]
 unsafe fn enter_nested_budget(
     activation: *mut Activation,
-    caller_fn: &Function,
+    _caller_fn: &Function,
     native_depth: usize,
     callee: &Artifact,
     callee_per_frame: usize,
@@ -1786,53 +1778,28 @@ unsafe fn enter_nested_budget(
         has_dynamic_target: unsafe { (*activation).has_dynamic_target },
     };
     let recursion_budget = unsafe { (*activation).recursion_budget };
-    if native_depth >= recursion_budget {
+    if native_depth >= recursion_budget
+        || (!callee.recursive && native_depth.saturating_add(callee.depth) > recursion_budget)
+    {
         return None;
     }
-    let frames_since_base = native_depth.saturating_sub(prev.stack_base_depth);
-    let used_stack = if frames_since_base <= 1 {
-        caller_fn.frame_stack()
-    } else {
-        let mut total = caller_fn.frame_stack();
-        let mut cursor = unsafe { (*activation).active_frame };
-        let mut remaining_links = frames_since_base - 1;
-        while remaining_links > 0 {
-            if let Some(af) = unsafe { cursor.as_ref() } {
-                total = total.saturating_add(unsafe { (*af.function).frame_stack() });
-                cursor = af.parent;
-                remaining_links -= 1;
-            } else {
-                total = total.saturating_add(remaining_links.saturating_mul(prev.frame_stack_cost));
-                break;
-            }
-        }
-        total
-    };
-    let new_remaining_stack = prev.remaining_stack.checked_sub(used_stack)?;
+    // The caller (`runtime_call`) already subtracted its `frame_stack` from
+    // `activation.remaining_stack` before invoking `call_boundary`.
+    let remaining_stack = prev.remaining_stack;
     let callee_has_dynamic = callee.dependencies.has_dynamic_target();
-    let new_max_depth = if callee.may_materialize() || callee.recursive || callee_has_dynamic {
-        let extra_frames = new_remaining_stack / callee_per_frame.max(1);
-        if extra_frames == 0 || (!callee.recursive && callee.depth > extra_frames) {
-            return None;
-        }
-        let limit = recursion_budget.min(native_depth.saturating_add(extra_frames));
-        if native_depth >= limit
-            || (!callee.recursive && native_depth.saturating_add(callee.depth) > limit)
-        {
-            return None;
-        }
-        limit
-    } else {
-        if callee.stack > new_remaining_stack
-            || native_depth.saturating_add(callee.depth) > recursion_budget
-        {
-            return None;
-        }
-        recursion_budget
-    };
+    if remaining_stack < callee.inline_stack {
+        return None;
+    }
+    if !callee.may_materialize()
+        && !callee.recursive
+        && !callee_has_dynamic
+        && callee.stack > remaining_stack
+    {
+        return None;
+    }
     unsafe {
-        (*activation).max_depth = new_max_depth;
-        (*activation).remaining_stack = new_remaining_stack;
+        (*activation).max_depth = recursion_budget;
+        (*activation).remaining_stack = remaining_stack;
         (*activation).stack_base_depth = native_depth;
         (*activation).frame_stack_cost = callee_per_frame;
         (*activation).has_dynamic_target = callee_has_dynamic;
@@ -2190,6 +2157,84 @@ fn build_fast_vm_environments(target_val: &JsValue, this_input: Value) -> Option
     Some(environments)
 }
 
+/// Invokes a compiled `needs_vm_frame` optimizing-JIT callee directly from
+/// another native frame, bypassing `SavedFrame` spilling and `call_boundary`.
+///
+/// Returns `1` on normal completion, `0` when the callee exited/unwound/preempted
+/// after running (caller must propagate via `finish_exit`), or `2` when the
+/// callee could not be entered with zero side effects (caller jumps to `miss`).
+extern "C" fn call_native_vm_frame(
+    activation: *mut Activation,
+    inputs: *const Value,
+    argc: usize,
+    entry: usize,
+    depth: usize,
+    result: *mut Value,
+) -> u8 {
+    if entry == 0 {
+        return 2;
+    }
+    // SAFETY: caller spilled `inputs[0..argc+2]` and kept `activation` and `result` live.
+    let callee_owner = unsafe { (*inputs.add(1)).owner };
+    let Some(callee_val) = (unsafe { callee_owner.as_ref() }) else {
+        return 2;
+    };
+    let this_input = unsafe { *inputs };
+    let ctx = unsafe { &mut *(*activation).context };
+    let object_base = unsafe { (*(*activation).objects).len.get() };
+    let root_base = unsafe { (*activation).roots.len.get() };
+    if ctx.preemption_countdown <= 0 || object_base + 64 >= MAX_ROOTS || root_base + 64 >= MAX_ROOTS
+    {
+        return 2;
+    }
+    let Some(vm_envs) = build_fast_vm_environments(callee_val, this_input) else {
+        return 2;
+    };
+    if let Some(boundary) = unsafe { (*activation).boundary.as_mut() }
+        && boundary.caller.is_some()
+    {
+        boundary.remove_frame(ctx);
+    }
+    let prev_envs = unsafe { (*activation).active_environments };
+    let exit_before = unsafe { (*activation).exit_frames.len() };
+    unsafe { (*activation).active_environments = &raw const vm_envs };
+    let undefined = JsValue::undefined().jit_bits();
+    let first = if argc >= 1 {
+        unsafe { (*inputs.add(2)).bits }
+    } else {
+        undefined
+    };
+    let second = if argc >= 2 {
+        unsafe { (*inputs.add(3)).bits }
+    } else {
+        undefined
+    };
+    // SAFETY: `entry` is a live `Entry` pointer loaded from `NativeTarget`.
+    let entry_fn: Entry = unsafe { std::mem::transmute(entry) };
+    let completed = entry_fn(
+        activation,
+        inputs,
+        this_input.bits,
+        first,
+        second,
+        result,
+        depth,
+    );
+    unsafe { (*activation).active_environments = prev_envs };
+    if completed != 0 {
+        return 1;
+    }
+    let unwound = unsafe { (*activation).boundary.as_ref() }
+        .is_some_and(|boundary| boundary.outcome.is_some());
+    let preempted = unsafe { (*activation).preempted };
+    let captured = unsafe { (*activation).exit_frames.len() > exit_before };
+    if captured || unwound || preempted {
+        0
+    } else {
+        2
+    }
+}
+
 fn try_fast_call(
     activation: *mut Activation,
     ctx: &mut Context,
@@ -2335,7 +2380,7 @@ fn try_fast_call(
         )
     }?;
 
-    let vm_environments = if callee_artifact.needs_vm_frame {
+    let vm_environments = if callee_artifact.eager_vm_frame() {
         let object_base = unsafe { (*(*activation).objects).len.get() };
         let root_base = unsafe { (*activation).roots.len.get() };
         if ctx.preemption_countdown <= 0
@@ -4162,6 +4207,29 @@ impl Tier {
         if promote_target && let Some(Some(target)) = self.functions.get_mut(&key) {
             target.dependency_refresh = true;
         }
+        if exit.caller != entry
+            && !artifact.dependencies.inlined_caller(exit.caller)
+            && self.work < MAX_WORK
+            && self.code_bytes < MAX_CODE_BYTES
+        {
+            let immediate = self
+                .functions
+                .get(&exit.caller)
+                .and_then(Option::as_ref)
+                .filter(|caller| {
+                    caller.depth_capped
+                        && !caller.target.is_active()
+                        && caller.versions < caller.version_limit()
+                })
+                .map(|caller| Gc::clone(&caller.function));
+            if let Some(caller_fn) = immediate
+                && self.compile(&caller_fn, false).is_none()
+                && let Some(Some(caller)) = self.functions.get_mut(&exit.caller)
+                && let Some(caller_artifact) = &caller.artifact
+            {
+                caller_artifact.retry.set(false);
+            }
+        }
         true
     }
 
@@ -4190,7 +4258,7 @@ impl Tier {
                 return None;
             }
             Self::observe(&mut self.sites, caller_code, pc, key);
-            if (candidate.function.plan.needs_vm_frame
+            if ((candidate.function.plan.needs_vm_frame && !candidate.function.plan.lazy_vm_env)
                 || matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full)))
                 && self.boundary_calls.len() < MAX_SITES
             {
@@ -4232,7 +4300,7 @@ impl Tier {
                 return None;
             }
             Self::observe(&mut self.sites, caller_code, pc, key);
-            if (candidate.function.plan.needs_vm_frame
+            if ((candidate.function.plan.needs_vm_frame && !candidate.function.plan.lazy_vm_env)
                 || matches!(self.sites.get(&(caller_code, pc)), Some(Feedback::Full)))
                 && self.boundary_calls.len() < MAX_SITES
             {
@@ -4243,11 +4311,16 @@ impl Tier {
         if function.plan.has_loop_count
             && !self.hot_loops.is_empty()
             && self.hot_loops.contains(&function.code().debug_id)
-            && !self.has_unresolved_construct(&function)
-            && let Some(artifact) = self.loop_artifact(key)
         {
-            *viable = true;
-            return Some((key, artifact));
+            if self.has_unresolved_construct(&function) {
+                graph::seed_feedback(self, &function);
+            }
+            if !self.has_unresolved_construct(&function)
+                && let Some(artifact) = self.loop_artifact(key)
+            {
+                *viable = true;
+                return Some((key, artifact));
+            }
         }
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         if let Some(artifact) = &candidate.artifact {
@@ -4333,7 +4406,7 @@ impl Tier {
                 return None;
             }
             Self::observe_fn_call_site(&mut self.fn_call_sites, caller_code, pc, fn_call_val, key);
-            if (candidate.function.plan.needs_vm_frame
+            if ((candidate.function.plan.needs_vm_frame && !candidate.function.plan.lazy_vm_env)
                 || matches!(
                     self.fn_call_sites.get(&(caller_code, pc)),
                     Some((_, Feedback::Full))
@@ -4388,7 +4461,7 @@ impl Tier {
                 return None;
             }
             Self::observe_fn_call_site(&mut self.fn_call_sites, caller_code, pc, fn_call_val, key);
-            if (candidate.function.plan.needs_vm_frame
+            if ((candidate.function.plan.needs_vm_frame && !candidate.function.plan.lazy_vm_env)
                 || matches!(
                     self.fn_call_sites.get(&(caller_code, pc)),
                     Some((_, Feedback::Full))
@@ -4399,12 +4472,22 @@ impl Tier {
             }
             Gc::clone(&candidate.function)
         };
-        let artifact = if function.plan.has_loop_count
+        let loop_artifact = if function.plan.has_loop_count
             && !self.hot_loops.is_empty()
             && self.hot_loops.contains(&function.code().debug_id)
-            && !self.has_unresolved_construct(&function)
-            && let Some(artifact) = self.loop_artifact(key)
         {
+            if self.has_unresolved_construct(&function) {
+                graph::seed_feedback(self, &function);
+            }
+            if self.has_unresolved_construct(&function) {
+                None
+            } else {
+                self.loop_artifact(key)
+            }
+        } else {
+            None
+        };
+        let artifact = if let Some(artifact) = loop_artifact {
             *viable = true;
             artifact
         } else {
@@ -5113,11 +5196,12 @@ impl PreparedEntry {
                 .host_call_depth
                 .saturating_mul(limits.host_frame_cost()),
         );
-        let mut max_depth = limits.recursion_limit().saturating_sub(depth);
+        let max_depth = limits.recursion_limit().saturating_sub(depth);
         let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
-        let per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
-        max_depth = max_depth.min(headroom.saturating_sub(per_frame + 1) / per_frame.max(1));
-        if max_depth == 0 || (!artifact.recursive && artifact.depth > max_depth) {
+        if max_depth == 0
+            || (!artifact.recursive && artifact.depth > max_depth)
+            || headroom.saturating_sub(artifact.frame_stack + 1) < artifact.inline_stack
+        {
             return false;
         }
         let marker = 0_u8;
@@ -5152,14 +5236,17 @@ impl PreparedEntry {
         let remaining_stack = headroom.saturating_sub(1);
         let entry_has_dynamic = artifact.dependencies.has_dynamic_target();
         let entry_per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
-        let mut max_depth = recursion_budget;
-        if MATERIALIZES || artifact.recursive || entry_has_dynamic {
-            max_depth = max_depth.min(remaining_stack / entry_per_frame.max(1));
-            if max_depth == 0 || (!artifact.recursive && artifact.depth > max_depth) {
-                return None;
-            }
-        } else if artifact.depth > max_depth
-            || ctx.vm.stack.len().saturating_add(artifact.stack) >= limits.stack_size_limit()
+        let max_depth = recursion_budget;
+        if max_depth == 0
+            || (!artifact.recursive && artifact.depth > max_depth)
+            || remaining_stack < artifact.inline_stack
+        {
+            return None;
+        }
+        if !MATERIALIZES
+            && !artifact.recursive
+            && !entry_has_dynamic
+            && ctx.vm.stack.len().saturating_add(artifact.stack) >= limits.stack_size_limit()
         {
             return None;
         }
@@ -5518,7 +5605,9 @@ pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
                 if let Some((calls, total)) = tier.loop_heat.get_mut(&id) {
                     *calls = calls.saturating_add(1);
                     *total = total.saturating_add(count);
-                    if *calls >= 4 && *total >= CUMULATIVE_LOOP_ITERATIONS {
+                    if (*calls >= 4 && *total >= CUMULATIVE_LOOP_ITERATIONS)
+                        || (*calls >= 8 && *total >= WARM_LOOP_ITERATIONS)
+                    {
                         tier.loop_heat.remove(&id);
                         tier.warm_loop_heat.remove(&id);
                         tier.hot_loops.insert(id);
@@ -5673,8 +5762,8 @@ fn try_function_prototype_call(
         ctx.vm.stack.push(arg);
     }
     let may_materialize = entry.artifact.may_materialize();
-    let needs_vm_frame = entry.artifact.needs_vm_frame;
-    let run = if needs_vm_frame {
+    let eager_vm_frame = entry.artifact.eager_vm_frame();
+    let run = if eager_vm_frame {
         if entry.can_prepare_materializing(ctx) {
             let callee_obj = ctx
                 .vm
@@ -5736,7 +5825,7 @@ fn try_function_prototype_call(
     });
     match run.execution.into_outcome() {
         Outcome::Return(value) => {
-            if needs_vm_frame {
+            if eager_vm_frame {
                 let popped = ctx.vm.pop_frame().expect("prepared optimizing frame");
                 ctx.vm.stack.truncate_to_frame(&popped);
                 ctx.vm.frame_mut().pc = next;
@@ -5793,7 +5882,7 @@ fn try_ordinary_call(
         Dispatch::Materialize(entry) => {
             // The constructor or function-scoped callee runs with a live
             // context/frame, so the backend must be accessible while paused.
-            let run = if entry.artifact.needs_vm_frame {
+            let run = if entry.artifact.eager_vm_frame() {
                 if !entry.can_prepare_materializing(ctx) {
                     return None;
                 }

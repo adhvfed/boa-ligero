@@ -17,7 +17,7 @@ use crate::builtins::function::BuiltInFunctionObject;
 #[cfg(not(feature = "trace"))]
 use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
 use crate::{
-    JsObject, JsString, JsSymbol, JsValue, JsVariant,
+    JsObject, JsStr, JsString, JsSymbol, JsValue, JsVariant,
     builtins::{
         Array, BuiltInConstructor, OrdinaryObject,
         function::{BoundFunction, OrdinaryFunction, ThisMode, try_construct_ordinary_receiver},
@@ -323,6 +323,12 @@ const LARGE_FUNCTION_INLINE_BUDGET: usize = 640;
 const APPLY_FORWARD_INLINE_BUDGET: usize = 1600;
 
 #[derive(Clone, Copy)]
+enum ConcatThird {
+    Register(RegisterOperand),
+    Literal(RegisterOperand, usize),
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     This(RegisterOperand),
     Argument(RegisterOperand, usize),
@@ -337,6 +343,12 @@ enum Step {
     DefineOwnProperty(RegisterOperand, RegisterOperand, usize),
     NewArray(RegisterOperand),
     NewI32Array(RegisterOperand, usize, (RegisterOperand, i32)),
+    Concat3(
+        RegisterOperand,
+        RegisterOperand,
+        RegisterOperand,
+        ConcatThird,
+    ),
     PushArray(RegisterOperand, RegisterOperand),
     LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
     StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
@@ -635,6 +647,10 @@ impl Step {
             | Self::Literal(dst, _)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::NewI32Array(dst, _, (tmp, _)) => (0, bit(dst) | bit(tmp)),
+            Self::Concat3(dst, a, b, third) => match third {
+                ConcatThird::Register(c) => (bit(a) | bit(b) | bit(c), bit(dst)),
+                ConcatThird::Literal(c, _) => (bit(a) | bit(b), bit(dst) | bit(c)),
+            },
             Self::Accumulator(src)
             | Self::Push(src)
             | Self::StoreGlobal(src, ..)
@@ -726,6 +742,9 @@ pub(super) struct Plan {
     pub(super) has_nested_calls: bool,
     pub(super) materializes: bool,
     pub(super) needs_vm_frame: bool,
+    pub(super) lazy_vm_env: bool,
+    pub(super) own_scope_stack_idx: Option<u32>,
+    pub(super) own_scope_bindings: u32,
     pub(super) pure_constructor: bool,
     pub(super) pure_constructor_with_construct: bool,
     pub(super) final_shape_init: Option<FinalShapeInit>,
@@ -772,6 +791,32 @@ unsafe impl Trace for Plan {
 }
 
 impl Plan {
+    pub(super) fn is_outer_captured(&self, code: &CodeBlock, binding: usize) -> bool {
+        let Some(locator) = code.bindings.get(binding) else {
+            return false;
+        };
+        let BindingLocatorScope::Stack(scope_idx) = locator.scope() else {
+            return false;
+        };
+        match self.own_scope_stack_idx {
+            Some(own_idx) => scope_idx < own_idx,
+            None => !code.has_function_scope(),
+        }
+    }
+
+    pub(super) fn own_binding_index(&self, code: &CodeBlock, binding: usize) -> Option<u32> {
+        let own_idx = self.own_scope_stack_idx?;
+        let locator = code.bindings.get(binding)?;
+        match locator.scope() {
+            BindingLocatorScope::Stack(scope_idx)
+                if scope_idx == own_idx && locator.binding_index() < self.own_scope_bindings =>
+            {
+                Some(locator.binding_index())
+            }
+            _ => None,
+        }
+    }
+
     pub(super) const fn is_pure_constructor_candidate(&self) -> bool {
         !self.needs_vm_frame && (self.pure_constructor || self.pure_constructor_with_construct)
     }
@@ -887,6 +932,15 @@ impl Plan {
         let mut pending = vec![(0, 0, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
         let mut operations: Vec<Option<Operation>> =
             (0..baseline.operations.len()).map(|_| None).collect();
+        let (own_scope_stack_idx, own_scope_bindings) = if code.has_function_scope() {
+            let own_scope = code.constant_scope(0);
+            (
+                own_scope.scope_index().checked_sub(1),
+                own_scope.num_bindings_non_local(),
+            )
+        } else {
+            (None, 0)
+        };
         let mut plan = Self {
             operations: Vec::new(),
             loops: Box::default(),
@@ -896,6 +950,9 @@ impl Plan {
             has_nested_calls: false,
             materializes: code.has_function_scope(),
             needs_vm_frame: code.has_function_scope(),
+            lazy_vm_env: false,
+            own_scope_stack_idx,
+            own_scope_bindings,
             pure_constructor: false,
             pure_constructor_with_construct: false,
             final_shape_init: None,
@@ -1016,6 +1073,66 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .any(|(i, op)| plan.can_return[i] && matches!(op.step, Step::Construct(_)));
+        if code.has_function_scope()
+            && plan.own_scope_stack_idx.is_some()
+            && plan.own_scope_bindings <= 32
+            && !plan.operations.iter().any(|op| op.target == Some(0))
+        {
+            let bindings_ok = plan.operations.iter().all(|op| match op.step {
+                Step::PutLexical(_, b) | Step::DefInitVar(_, b) | Step::DefVar(b) => {
+                    plan.own_binding_index(code, b).is_some()
+                }
+                Step::Captured(_, b)
+                | Step::StoreCaptured(_, b)
+                | Step::CaptureCapturedLocator(_, b) => {
+                    plan.own_binding_index(code, b).is_some() || plan.is_outer_captured(code, b)
+                }
+                Step::StoreCapturedGlobal(_, BindingRef::Captured { binding_index }) => {
+                    let b = binding_index as usize;
+                    plan.own_binding_index(code, b).is_some() || plan.is_outer_captured(code, b)
+                }
+                _ => true,
+            });
+            if bindings_ok {
+                // Enable lazy FunctionEnvironment materialization only when at
+                // least one `Step::Return` is reachable without `GetFunction`.
+                let len = plan.operations.len();
+                let mut seen = vec![false; len];
+                let mut stack = Vec::new();
+                let mut has_fast_return = false;
+                if len > 0 {
+                    seen[0] = true;
+                    stack.push(0usize);
+                }
+                while let Some(idx) = stack.pop() {
+                    let op = &plan.operations[idx];
+                    match op.step {
+                        Step::Return => {
+                            has_fast_return = true;
+                            break;
+                        }
+                        Step::GetFunction(..) | Step::Construct(_) | Step::Interpret => continue,
+                        _ => {}
+                    }
+                    if let Some(target_pc) = op.target
+                        && let Ok(t_idx) =
+                            plan.operations.binary_search_by_key(&target_pc, |o| o.pc)
+                        && !seen[t_idx]
+                    {
+                        seen[t_idx] = true;
+                        stack.push(t_idx);
+                    }
+                    if op.step.falls_through()
+                        && let Ok(n_idx) = plan.operations.binary_search_by_key(&op.next, |o| o.pc)
+                        && !seen[n_idx]
+                    {
+                        seen[n_idx] = true;
+                        stack.push(n_idx);
+                    }
+                }
+                plan.lazy_vm_env = has_fast_return;
+            }
+        }
         if !plan.needs_vm_frame {
             plan.pure_constructor = plan.compute_pure_constructor(false);
             plan.pure_constructor_with_construct =
@@ -1024,6 +1141,10 @@ impl Plan {
         }
         plan.find_object_literals(code);
         plan.compute_liveness(code.register_count as usize);
+        if plan.fuse_string_concats() {
+            plan.can_return = plan.can_return_flags();
+            plan.compute_liveness(code.register_count as usize);
+        }
         if !plan.validate_virtual_arguments(code) {
             return None;
         }
@@ -1324,6 +1445,142 @@ impl Plan {
         self.operations = fused;
     }
 
+    /// Fuses straight-line 3-way string concatenations (`(a + b) + c`, with an
+    /// optional intervening `Step::Literal` loading `c`) into a single
+    /// `Step::Concat3` allocation when at least one of `a`/`b` is statically
+    /// known to be a string and the intermediate sum register is dead after the
+    /// second addition.
+    fn fuse_string_concats(&mut self) -> bool {
+        let mut jump_targets = FxHashSet::default();
+        for op in &self.operations {
+            if let Some(target) = op.target {
+                jump_targets.insert(target);
+            }
+        }
+        let mut fused = Vec::with_capacity(self.operations.len());
+        let mut fused_any = false;
+        let mut known_string: u64 = 0;
+        let mut i = 0;
+        while i < self.operations.len() {
+            let op = &self.operations[i];
+            if jump_targets.contains(&op.pc) {
+                known_string = 0;
+            }
+            if let Step::Primitive(Primitive::Binary(t, a, b, Binary::Add)) = op.step
+                && op.target.is_none()
+                && (known_string & ((1_u64 << u32::from(a)) | (1_u64 << u32::from(b)))) != 0
+            {
+                let t_bit = 1_u64 << u32::from(t);
+                // Case A: Add(t, a, b); Literal(c, lit_idx); Add(dst, t, c)
+                if i + 2 < self.operations.len() {
+                    let mid = &self.operations[i + 1];
+                    let op2 = &self.operations[i + 2];
+                    if let Step::Literal(c, lit_idx) = mid.step
+                        && let Step::Primitive(Primitive::Binary(dst, lhs2, rhs2, Binary::Add)) =
+                            op2.step
+                        && !jump_targets.contains(&mid.pc)
+                        && !jump_targets.contains(&op2.pc)
+                        && mid.pc == op.next
+                        && op2.pc == mid.next
+                        && op2.target.is_none()
+                        && u32::from(c) != u32::from(t)
+                        && u32::from(lhs2) == u32::from(t)
+                        && u32::from(rhs2) == u32::from(c)
+                        && (u32::from(t) == u32::from(dst)
+                            || self.operations.get(i + 3).is_some_and(|next| {
+                                next.pc == op2.next && (next.live & t_bit) == 0
+                            }))
+                    {
+                        let reads = (1_u64 << u32::from(a)) | (1_u64 << u32::from(b));
+                        let writes = (1_u64 << u32::from(dst)) | (1_u64 << u32::from(c));
+                        fused.push(Operation {
+                            pc: op.pc,
+                            next: op2.next,
+                            target: None,
+                            depth: op.depth,
+                            bindings: op.bindings.clone(),
+                            step: Step::Concat3(dst, a, b, ConcatThird::Literal(c, lit_idx)),
+                            reads,
+                            writes,
+                            live: 0,
+                        });
+                        known_string |= writes;
+                        fused_any = true;
+                        i += 3;
+                        continue;
+                    }
+                }
+                // Case B: Add(t, a, b); Add(dst, t, c)
+                if i + 1 < self.operations.len() {
+                    let op2 = &self.operations[i + 1];
+                    if let Step::Primitive(Primitive::Binary(dst, lhs2, rhs2, Binary::Add)) =
+                        op2.step
+                        && !jump_targets.contains(&op2.pc)
+                        && op2.pc == op.next
+                        && op2.target.is_none()
+                        && u32::from(lhs2) == u32::from(t)
+                        && u32::from(rhs2) != u32::from(t)
+                        && (u32::from(t) == u32::from(dst)
+                            || self.operations.get(i + 2).is_some_and(|next| {
+                                next.pc == op2.next && (next.live & t_bit) == 0
+                            }))
+                    {
+                        let reads = (1_u64 << u32::from(a))
+                            | (1_u64 << u32::from(b))
+                            | (1_u64 << u32::from(rhs2));
+                        let writes = 1_u64 << u32::from(dst);
+                        fused.push(Operation {
+                            pc: op.pc,
+                            next: op2.next,
+                            target: None,
+                            depth: op.depth,
+                            bindings: op.bindings.clone(),
+                            step: Step::Concat3(dst, a, b, ConcatThird::Register(rhs2)),
+                            reads,
+                            writes,
+                            live: 0,
+                        });
+                        known_string |= writes;
+                        fused_any = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            match op.step {
+                Step::Literal(dst, _) | Step::TypeOf(dst) => {
+                    known_string |= 1_u64 << u32::from(dst);
+                }
+                Step::Primitive(Primitive::Move(dst, src)) => {
+                    let dst_bit = 1_u64 << u32::from(dst);
+                    if (known_string & (1_u64 << u32::from(src))) != 0 {
+                        known_string |= dst_bit;
+                    } else {
+                        known_string &= !dst_bit;
+                    }
+                }
+                Step::Primitive(Primitive::Binary(dst, lhs, rhs, Binary::Add))
+                    if (known_string & ((1_u64 << u32::from(lhs)) | (1_u64 << u32::from(rhs))))
+                        != 0 =>
+                {
+                    known_string |= 1_u64 << u32::from(dst);
+                }
+                _ => {
+                    known_string &= !op.writes;
+                }
+            }
+            if !op.step.falls_through() || op.target.is_some() {
+                known_string = 0;
+            }
+            fused.push(op.clone());
+            i += 1;
+        }
+        if fused_any {
+            self.operations = fused;
+        }
+        fused_any
+    }
+
     /// Whether the function is a loop-free leaf that only mutates own
     /// properties of its freshly constructed `this` receiver (and when
     /// `allow_construct` is set, nested `Step::Construct` sites that must
@@ -1598,7 +1855,9 @@ impl Plan {
     /// The constant pool entries that the plan loads as literals.
     pub(super) fn literal_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.operations.iter().filter_map(|op| match op.step {
-            Step::Literal(_, index) => Some(index),
+            Step::Literal(_, index) | Step::Concat3(_, _, _, ConcatThird::Literal(_, index)) => {
+                Some(index)
+            }
             _ => None,
         })
     }
@@ -1693,7 +1952,8 @@ impl Plan {
             let (Step::Load(dst, _, _)
             | Step::LoadIndexed(dst, _, _)
             | Step::Captured(dst, _)
-            | Step::Global(dst, _, _)) = self.operations[start_idx].step
+            | Step::Global(dst, _, _)
+            | Step::CaptureGlobalLocator(Some(dst), _, _)) = self.operations[start_idx].step
             else {
                 continue;
             };
@@ -2420,6 +2680,7 @@ impl ValueTypes {
                 let _ = last_val;
                 KnownType::Any
             }
+            Step::Concat3(..) => KnownType::String,
             _ => KnownType::Any,
         }
     }
@@ -2518,6 +2779,18 @@ impl Plan {
                 Step::NewI32Array(dst, _, (tmp, last_val)) => {
                     state[reg(dst)] = KnownType::Object;
                     state[reg(tmp)] = KnownType::Const(JsValue::new(last_val).jit_bits());
+                }
+                Step::Concat3(dst, _, _, third) => {
+                    if let ConcatThird::Literal(c, index) = third
+                        && u32::from(c) != u32::from(dst)
+                    {
+                        state[reg(c)] = if type_name_index(&function.literals[&index]).is_some() {
+                            KnownType::TypeName
+                        } else {
+                            KnownType::String
+                        };
+                    }
+                    state[reg(dst)] = KnownType::String;
                 }
                 Step::Literal(dst, index) => {
                     state[reg(dst)] = if type_name_index(&function.literals[&index]).is_some() {
@@ -2769,6 +3042,7 @@ enum Call {
         bool,
         Option<Rc<ShapeTarget>>,
     ),
+    NativeVmFrame(Gc<Function>, Rc<NativeTarget>),
     SelfRecursive(Gc<Function>),
 }
 
@@ -2777,6 +3051,7 @@ impl Call {
         match self {
             Self::Inline(function, _)
             | Self::Native(function, ..)
+            | Self::NativeVmFrame(function, _)
             | Self::SelfRecursive(function) => function,
         }
     }
@@ -3466,7 +3741,7 @@ fn collect_dependencies(
                     }
                     let callee = &candidate.function;
                     if key.arguments != call_argc
-                        || callee.plan.needs_vm_frame
+                        || (callee.plan.needs_vm_frame && !callee.plan.lazy_vm_env)
                         || !callee.same_origin(&function.realm, function.runnable.as_ref())
                     {
                         continue;
@@ -4424,14 +4699,49 @@ fn choose(
                         continue;
                     };
                     let callee = &candidate.function;
-                    if callee.plan.needs_vm_frame {
-                        boundary = true;
+                    if callee.plan.needs_vm_frame && !callee.plan.lazy_vm_env {
                         selected.materializes = true;
                         may_allocate_gc = true;
                         preserves_shapes = false;
                         preserves_shapes_as_staged_ctor = false;
+                        written_globals = WrittenGlobals::All;
                         written_properties = WrittenProperties::All;
                         written_properties_as_staged_ctor = WrittenProperties::All;
+                        if callee.same_origin(&function.realm, function.runnable.as_ref()) {
+                            let is_ancestor = ancestors.iter().any(|ancestor| {
+                                ancestor.code == key.code && ancestor.realm == key.realm
+                            });
+                            if let Some(artifact) = &candidate.artifact
+                                && artifact.enabled.get() != 0
+                            {
+                                if is_ancestor {
+                                    selected.recursive = true;
+                                } else {
+                                    selected.depth = selected.depth.max(artifact.depth + 1);
+                                    selected.stack =
+                                        selected.stack.max(artifact.stack + function.frame_stack());
+                                    selected.recursive |= artifact.recursive;
+                                }
+                                selected.frame_stack =
+                                    selected.frame_stack.max(artifact.frame_stack);
+                                calls.push(Call::NativeVmFrame(
+                                    Gc::clone(callee),
+                                    Rc::clone(&candidate.target),
+                                ));
+                                continue;
+                            }
+                            if compiling.contains(&key) {
+                                selected.recursive = true;
+                                selected.frame_stack =
+                                    selected.frame_stack.max(callee.frame_stack());
+                                calls.push(Call::NativeVmFrame(
+                                    Gc::clone(callee),
+                                    Rc::clone(&candidate.target),
+                                ));
+                                continue;
+                            }
+                        }
+                        boundary = true;
                         continue;
                     }
                     if !callee.same_origin(&function.realm, function.runnable.as_ref()) {
@@ -4486,7 +4796,8 @@ fn choose(
                         } else if compiling.contains(&key) {
                             let callee_materializes = tier.has_boundary_call(callee)
                                 || tier.has_unresolved_construct(callee)
-                                || candidate.target.materializes.get();
+                                || candidate.target.materializes.get()
+                                || callee.plan.needs_vm_frame;
                             let shape_target = (!callee_materializes)
                                 .then(|| {
                                     candidate
@@ -4642,7 +4953,8 @@ fn choose(
                         may_allocate_gc = true;
                         let callee_materializes = tier.has_boundary_call(callee)
                             || tier.has_unresolved_construct(callee)
-                            || candidate.target.materializes.get();
+                            || candidate.target.materializes.get()
+                            || callee.plan.needs_vm_frame;
                         let shape_target = (!callee_materializes)
                             .then(|| {
                                 candidate
@@ -4761,6 +5073,7 @@ fn choose(
             Step::EmptyObject(..)
             | Step::NewArray(..)
             | Step::NewI32Array(..)
+            | Step::Concat3(..)
             | Step::GetFunction(..)
             | Step::Interpret => {
                 may_allocate_gc = true;
@@ -4975,7 +5288,7 @@ extern "C" fn write(
     // The fast path runs no JS and does not allocate on the GC heap.
     let cache = unsafe { &*cache };
     let (object_ref, value) = unsafe {
-        let Some(object) = receiver.as_ref().and_then(JsValue::as_object) else {
+        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
             return 0;
         };
         if !object.uses_ordinary_named_writes() {
@@ -5234,7 +5547,7 @@ extern "C" fn new_object_literal(
         };
         Some(JsObject::from_shape_and_values(
             shape,
-            meta.keys.iter().map(|_| JsValue::undefined()),
+            std::iter::repeat_n(JsValue::undefined(), meta.keys.len()),
             OrdinaryObject,
         ))
     })();
@@ -5371,15 +5684,45 @@ extern "C" fn new_i32_array(
         return ptr::null();
     }
     let slice = unsafe { std::slice::from_raw_parts(values, len) };
-    let dense: ThinVec<i32> = slice.iter().copied().collect();
+    let dense = ThinVec::from(slice);
     let array = unsafe { &*function }
         .realm
         .intrinsics()
         .templates()
         .array()
-        .create(Array, [JsValue::new(slice.len() as u32)]);
-    array.borrow_mut().properties_mut().indexed_properties = IndexedProperties::DenseI32(dense);
+        .create_with_indexed_properties(
+            Array,
+            [JsValue::new(slice.len() as u32)],
+            IndexedProperties::DenseI32(dense),
+        );
     unsafe { (&*activation).push_object(array) }
+}
+
+extern "C" fn new_i32_array_into_slot(
+    function: *const Function,
+    slot: *mut JsValue,
+    values: *const i32,
+    len: usize,
+) {
+    // SAFETY: function metadata and static i32 slice stay live; `slot` points
+    // into an unescaped object literal rooted by the activation whose storage
+    // is never reallocated and currently holds `undefined`.
+    let slice = unsafe { std::slice::from_raw_parts(values, len) };
+    let dense = ThinVec::from(slice);
+    let array = unsafe { &*function }
+        .realm
+        .intrinsics()
+        .templates()
+        .array()
+        .create_with_indexed_properties(
+            Array,
+            [JsValue::new(slice.len() as u32)],
+            IndexedProperties::DenseI32(dense),
+        );
+    unsafe {
+        debug_assert!((*slot).is_undefined());
+        ptr::write(slot, JsValue::from(array));
+    }
 }
 
 extern "C" fn new_array_one(
@@ -5478,26 +5821,192 @@ extern "C" fn concat_strings(
         return ptr::null();
     }
     let result = unsafe {
-        if let Some(left) = lhs_owner.as_ref().and_then(JsValue::as_string) {
-            if let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string) {
+        if let Some(left) = lhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
+            if let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
                 JsString::concat(left.as_str(), right.as_str())
-            } else if rhs_owner.is_null()
-                && let Some(right) = JsValue::from_jit_primitive(rhs_bits).as_i32()
-            {
-                left.concat_number(right)
+            } else if rhs_owner.is_null() {
+                match JsValue::from_jit_primitive(rhs_bits).variant() {
+                    JsVariant::Integer32(right) => left.concat_number(right),
+                    JsVariant::Float64(right) => left.concat_f64(right),
+                    _ => return ptr::null(),
+                }
             } else {
                 return ptr::null();
             }
         } else if lhs_owner.is_null()
-            && let Some(left) = JsValue::from_jit_primitive(lhs_bits).as_i32()
-            && let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string)
+            && let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed)
         {
-            right.concat_after_number(left)
+            match JsValue::from_jit_primitive(lhs_bits).variant() {
+                JsVariant::Integer32(left) => right.concat_after_number(left),
+                JsVariant::Float64(left) => right.concat_after_f64(left),
+                _ => return ptr::null(),
+            }
         } else {
             return ptr::null();
         }
     };
     unsafe { (&*activation).roots.push(JsValue::from(result)) }
+}
+
+#[inline]
+fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+#[inline]
+fn concat_3_js_strs(sa: JsStr<'_>, sb: JsStr<'_>, sc: JsStr<'_>) -> JsString {
+    if let (
+        boa_string::JsStrVariant::Latin1(a),
+        boa_string::JsStrVariant::Latin1(b),
+        boa_string::JsStrVariant::Latin1(c),
+    ) = (sa.variant(), sb.variant(), sc.variant())
+    {
+        if a.len() + b.len() <= 64 && c.len() <= 64 {
+            let mut ab = std::mem::MaybeUninit::<[u8; 64]>::uninit();
+            let dst = ab.as_mut_ptr().cast::<u8>();
+            // SAFETY: `a.len() + b.len() <= 64`, `dst` is 64-byte stack storage,
+            // and we only read the initialized prefix `..a.len() + b.len()`.
+            let prefix = unsafe {
+                ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+                ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+                std::slice::from_raw_parts(dst.cast_const(), a.len() + b.len())
+            };
+            JsString::concat(JsStr::latin1(prefix), JsStr::latin1(c))
+        } else if a.len() <= 64 && b.len() + c.len() <= 64 {
+            let mut bc = std::mem::MaybeUninit::<[u8; 64]>::uninit();
+            let dst = bc.as_mut_ptr().cast::<u8>();
+            // SAFETY: `b.len() + c.len() <= 64`, `dst` is 64-byte stack storage,
+            // and we only read the initialized prefix `..b.len() + c.len()`.
+            let suffix = unsafe {
+                ptr::copy_nonoverlapping(b.as_ptr(), dst, b.len());
+                ptr::copy_nonoverlapping(c.as_ptr(), dst.add(b.len()), c.len());
+                std::slice::from_raw_parts(dst.cast_const(), b.len() + c.len())
+            };
+            JsString::concat(JsStr::latin1(a), JsStr::latin1(suffix))
+        } else {
+            JsString::concat_array(&[sa, sb, sc])
+        }
+    } else {
+        JsString::concat_array(&[sa, sb, sc])
+    }
+}
+
+#[inline]
+unsafe fn build_concat_strings_3(
+    a_bits: u64,
+    a_owner: *const JsValue,
+    b_bits: u64,
+    b_owner: *const JsValue,
+    c_bits: u64,
+    c_owner: *const JsValue,
+) -> Option<JsString> {
+    // SAFETY: caller guarantees non-null owners stay live and null owners hold
+    // valid non-owning primitives.
+    unsafe {
+        let a_str = a_owner.as_ref().and_then(JsValue::as_string_borrowed);
+        let b_str = b_owner.as_ref().and_then(JsValue::as_string_borrowed);
+        let c_str = c_owner.as_ref().and_then(JsValue::as_string_borrowed);
+        if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
+            return Some(concat_3_js_strs(sa.as_str(), sb.as_str(), sc.as_str()));
+        }
+        let mut buf_a = [0u8; 16];
+        let mut buf_b = [0u8; 16];
+        let mut buf_c = [0u8; 16];
+        let mut a_or_b_string = false;
+        let sa = if let Some(s) = &a_str {
+            a_or_b_string = true;
+            s.as_str()
+        } else if a_owner.is_null()
+            && let Some(n) = JsValue::from_jit_primitive(a_bits).as_i32()
+        {
+            JsStr::latin1(format_i32_latin1(n, &mut buf_a))
+        } else {
+            return None;
+        };
+        let sb = if let Some(s) = &b_str {
+            a_or_b_string = true;
+            s.as_str()
+        } else if b_owner.is_null()
+            && let Some(n) = JsValue::from_jit_primitive(b_bits).as_i32()
+        {
+            JsStr::latin1(format_i32_latin1(n, &mut buf_b))
+        } else {
+            return None;
+        };
+        if !a_or_b_string {
+            return None;
+        }
+        let sc = if let Some(s) = &c_str {
+            s.as_str()
+        } else if c_owner.is_null()
+            && let Some(n) = JsValue::from_jit_primitive(c_bits).as_i32()
+        {
+            JsStr::latin1(format_i32_latin1(n, &mut buf_c))
+        } else {
+            return None;
+        };
+        Some(concat_3_js_strs(sa, sb, sc))
+    }
+}
+
+extern "C" fn concat_strings_3(
+    activation: *mut Activation,
+    a_bits: u64,
+    a_owner: *const JsValue,
+    b_bits: u64,
+    b_owner: *const JsValue,
+    c_bits: u64,
+    c_owner: *const JsValue,
+) -> *const JsValue {
+    // SAFETY: non-null owners stay live for the activation; null owners hold
+    // valid non-owning primitives.
+    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+        return ptr::null();
+    }
+    let Some(result) =
+        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
+    else {
+        return ptr::null();
+    };
+    unsafe { (&*activation).roots.push(JsValue::from(result)) }
+}
+
+extern "C" fn concat_strings_3_into_slot(
+    slot: *mut JsValue,
+    a_bits: u64,
+    a_owner: *const JsValue,
+    b_bits: u64,
+    b_owner: *const JsValue,
+    c_bits: u64,
+    c_owner: *const JsValue,
+) -> u8 {
+    // SAFETY: non-null owners stay live for the activation; null owners hold
+    // valid non-owning primitives; `slot` points into an unescaped object
+    // literal rooted by the activation.
+    let Some(result) =
+        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
+    else {
+        return 0;
+    };
+    unsafe {
+        debug_assert!((*slot).is_undefined());
+        ptr::write(slot, JsValue::from(result));
+    }
+    1
 }
 
 extern "C" fn to_string_primitive(
@@ -5621,7 +6130,7 @@ extern "C" fn global(
 ) -> *const JsValue {
     // SAFETY: metadata and callee owner remain live for the activation.
     let function = unsafe { &*function };
-    let unpoisoned = if function.code().has_function_scope() {
+    let unpoisoned = if function.code().has_function_scope() && !function.plan.lazy_vm_env {
         let ctx = unsafe { &*(*activation).context };
         unsafe { current_frame_environments(activation, ctx) }
             .current_declarative_ref(function.realm.environment())
@@ -6394,8 +6903,12 @@ extern "C" fn fetch_captured_slots_batch_cached(
     let out_slots = unsafe { std::slice::from_raw_parts_mut(cache.slots_ptr(), count) };
     let function = unsafe { &*function };
     let code = function.code();
-    debug_assert!(!code.has_function_scope());
     let binding_ids = unsafe { std::slice::from_raw_parts(bindings_ptr, count) };
+    debug_assert!(
+        binding_ids
+            .iter()
+            .all(|&b| function.plan.is_outer_captured(code, b as usize))
+    );
     let clear_and_null = |cache: &CapturedSlotsCache, out_slots: &mut [*const JsValue]| {
         cache.callee_bits.set(0);
         *cache.callee_owner.borrow_mut() = None;
@@ -6445,6 +6958,101 @@ extern "C" fn fetch_captured_slots_batch_cached(
     }
 }
 
+/// Stack-allocated storage for a lazily materialized `EnvironmentStack` inside
+/// a `lazy_vm_env` JIT frame.
+#[repr(C)]
+pub(super) struct LazyVmEnv {
+    pub(super) active: u8,
+    prev_env: *const crate::environments::EnvironmentStack,
+    env: std::mem::MaybeUninit<crate::environments::EnvironmentStack>,
+}
+
+/// Arguments passed on the stack from JIT code to [`materialize_lazy_vm_env`].
+#[repr(C)]
+pub(super) struct LazyEnvArgs {
+    pub(super) this_val: Value,
+    pub(super) callee_val: Value,
+    pub(super) init_mask: u64,
+    pub(super) values: *mut Value,
+    pub(super) out_slots: *mut *const JsValue,
+}
+
+const _: () = assert!(align_of::<LazyVmEnv>() <= 8 && align_of::<LazyEnvArgs>() <= 8);
+
+extern "C" fn materialize_lazy_vm_env(
+    activation: *mut Activation,
+    function: *const Function,
+    lazy: *mut LazyVmEnv,
+    args: *const LazyEnvArgs,
+) {
+    // SAFETY: `activation`, `function`, `lazy`, `args`, `values[..num_bindings]`,
+    // and `out_slots[..num_bindings]` remain live for the duration of the call.
+    // The caller initialized `lazy.active = 0` at entry and verified at `pc == 0`
+    // that `this_val` is valid for `build_fast_vm_environments` and `callee_val`
+    // is an ordinary function with `has_function_scope()`.
+    if unsafe { (*lazy).active } != 0 {
+        return;
+    }
+    let function = unsafe { &*function };
+    let args = unsafe { &*args };
+    let own_idx = function
+        .plan
+        .own_scope_stack_idx
+        .expect("lazy vm env own scope") as usize;
+    let num_bindings = function.plan.own_scope_bindings as usize;
+    let callee_ref = unsafe { args.callee_val.owner.as_ref() }.expect("lazy env callee owner");
+    let env = super::build_fast_vm_environments(callee_ref, args.this_val)
+        .expect("lazy vm env build after entry this guard");
+    let values = unsafe { std::slice::from_raw_parts_mut(args.values, num_bindings) };
+    let out_slots = unsafe { std::slice::from_raw_parts_mut(args.out_slots, num_bindings) };
+    let unpoisoned = env
+        .current_declarative_ref(function.realm.environment())
+        .is_some_and(|e| !e.with() && !e.poisoned());
+    let undef_bits = JsValue::undefined().jit_bits();
+    if let Some(Environment::Declarative(decl)) = env.get(own_idx) {
+        for (idx, (val, slot_out)) in values.iter_mut().zip(out_slots.iter_mut()).enumerate() {
+            if (args.init_mask >> idx) & 1 != 0 {
+                let js_val = unsafe { val.clone_value() };
+                decl.set(idx as u32, js_val);
+                *slot_out = if unpoisoned {
+                    decl.jit_slot(idx as u32).unwrap_or(ptr::null())
+                } else {
+                    ptr::null()
+                };
+            } else {
+                *slot_out = ptr::null();
+            }
+            val.bits = undef_bits;
+            val.owner = ptr::null();
+        }
+    } else {
+        for val in values.iter_mut() {
+            val.bits = undef_bits;
+            val.owner = ptr::null();
+        }
+        out_slots.fill(ptr::null());
+    }
+    unsafe {
+        (*lazy).prev_env = (*activation).active_environments;
+        (*lazy).env.write(env);
+        (*lazy).active = 1;
+        (*activation).active_environments = (*lazy).env.as_ptr();
+    }
+}
+
+extern "C" fn drop_lazy_vm_env(activation: *mut Activation, lazy: *mut LazyVmEnv) {
+    // SAFETY: `lazy.active` is initialized to 0 in the prologue and set to 1
+    // iff `materialize_lazy_vm_env` initialized `lazy.env`.
+    unsafe {
+        if (*lazy).active == 0 {
+            return;
+        }
+        (*lazy).active = 0;
+        (*activation).active_environments = (*lazy).prev_env;
+        (*lazy).env.assume_init_drop();
+    }
+}
+
 extern "C" fn get_function(
     activation: *mut Activation,
     function: *const Function,
@@ -6476,24 +7084,18 @@ extern "C" fn get_function(
             script_or_module,
             function.realm.clone(),
         );
+        let templates = function.realm.intrinsics().templates();
         if has_prototype_property {
-            let prototype = ctx
-                .intrinsics()
-                .templates()
+            let prototype = templates
                 .function_prototype()
                 .create(OrdinaryObject, [JsValue::undefined()]);
-            let constructor = ctx
-                .intrinsics()
-                .templates()
+            let constructor = templates
                 .function_with_prototype()
                 .create(ordinary, [length, name, prototype.clone().into()]);
             prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
             constructor
         } else {
-            ctx.intrinsics()
-                .templates()
-                .function()
-                .create(ordinary, [length, name])
+            templates.function().create(ordinary, [length, name])
         }
     } else {
         create_function_object_fast(code, ctx)
@@ -6914,6 +7516,32 @@ extern "C" fn array_push(
     debug_assert!(pushed, "dense storage always accepts a push");
     properties.storage[0] = JsValue::new(new_length);
     JsValue::new(new_length).jit_bits()
+}
+
+extern "C" fn array_push_dense_grow(
+    receiver_owner: *const JsValue,
+    bits: u64,
+    owner: *const JsValue,
+    new_len_bits: u64,
+) -> u64 {
+    // SAFETY: Caller already verified receiver is an unborrowed extensible plain
+    // dense array with clean prototype chain and `len == dense_len < i32::MAX`.
+    // Clone before mutating `indexed_properties` so a transient owner pointing
+    // into the same array cannot dangle across reallocation.
+    let value = unsafe { Value { bits, owner }.clone_value() };
+    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    else {
+        return JsValue::null().jit_bits();
+    };
+    let Ok(mut array) = object.try_borrow_mut() else {
+        return JsValue::null().jit_bits();
+    };
+    let properties = array.properties_mut();
+    let pushed = properties.indexed_properties.push_dense(&value);
+    debug_assert!(pushed, "dense storage always accepts a push");
+    // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
+    properties.storage[0] = unsafe { JsValue::from_jit_primitive(new_len_bits) };
+    new_len_bits
 }
 
 extern "C" fn array_pop(
