@@ -86,16 +86,16 @@ node tools/bench-compare/v8-suite.mjs crypto --rounds 3
 
 ## ECMAScript Conformance (`test262`)
 
-Verified on commit `6213db9cf` across all 6 execution modes (**99.36%** — `+786` newly passing tests across Conformance Sprints 1–5, cutting failures from `365` to `55` and ignored tests from `761` to `285`, shipping ES2023 `symbols-as-weakmap-keys`, `Intl-enumeration`, ES2025 `Intl.DurationFormat`, ES2025 `Intl.Locale-info`, UTS #35 locale canonicalization, exact portable `Float16`, `immutable-arraybuffer`, `import-bytes`, `AbstractModuleSource`, and Stage 3 `import-defer`):
+Verified on commit `64e03182a` across all 6 execution modes (**99.53%** — `+877` newly passing tests across Conformance Sprints 1–6, cutting failures from `365` to `54` and ignored tests from `761` to `195`, shipping ES2023 `symbols-as-weakmap-keys`, `Intl-enumeration`, ES2025 `Intl.DurationFormat`, ES2025 `Intl.Locale-info`, UTS #35 locale canonicalization, exact portable `Float16`, `immutable-arraybuffer`, `import-bytes`, `AbstractModuleSource`, Stage 3 `import-defer`, `ShadowRealm`, and zero-allocation `legacy-regexp`):
 
 | Mode | Passed | Ignored | Failed | Panics / Segfaults |
 | :--- | ---: | ---: | ---: | ---: |
-| `nojit` (interpreter) | 52,785 | 285 | 55 | 0 |
-| `jit` (default tier-up) | 52,785 | 285 | 55 | 0 |
-| `jit1` (threshold = 1) | 52,785 | 285 | 55 | 0 |
-| `nojit` + `GC_STRESS` | 52,785 | 285 | 55 | 0 |
-| `jit` + `GC_STRESS` | 52,785 | 285 | 55 | 0 |
-| `jit1` + `GC_STRESS` | 52,785 | 285 | 55 | 0 |
+| `nojit` (interpreter) | 52,876 | 195 | 54 | 0 |
+| `jit` (default tier-up) | 52,876 | 195 | 54 | 0 |
+| `jit1` (threshold = 1) | 52,876 | 195 | 54 | 0 |
+| `nojit` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
+| `jit` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
+| `jit1` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
 
 ---
 
