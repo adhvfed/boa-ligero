@@ -442,7 +442,7 @@ fn an_error_from_a_name_shows_the_name() {
         ("function f(a = b, b) {\n  return a;\n}", "f case.js:1:16"),
         (
             "function f(a = () => b, b = a()) {\n  return b;\n}",
-            " case.js:1:22",
+            "a case.js:1:22",
         ),
         // `typeof` throws only for a name before its declaration.
         (
