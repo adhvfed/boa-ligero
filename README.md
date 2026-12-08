@@ -27,43 +27,43 @@
 
 ## Performance (V8 Benchmark Suite)
 
-Measured on **Apple M4 (macOS arm64)** with `--release` at commit `8f993365a` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
+Measured on **Apple M4 (macOS arm64)** with `--release` at commit `4b012abf0` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
 
 ### CPU Instructions Retired (Millions / iter — lower is faster)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `boa-jit / v8` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,575.7 | **34.1** | 1,383.0 | 48.0 | **0.71×** |
-| `deltablue` | 148.1 | 14.5 | 54.7 | 4.0 | 3.63× |
-| `earley-boyer` | 1,787.0 | 289.0 | 611.1 | 58.4 | 4.95× |
-| `navier-stokes` | 1,390.9 | **23.9** | 1,244.7 | 43.0 | **0.56×** |
-| `raytrace` | 404.8 | 34.6 | 215.0 | 19.9 | 1.74× |
-| `regexp` | 224.1 | **79.0** | 336.2 | 110.6 | **0.71×** |
-| `richards` | 86.1 | 5.7 | 30.7 | 2.9 | 1.97× |
-| `splay` | 32.2 | 8.4 | 16.1 | 2.0 | 4.20× |
-| **Geomean** | — | — | — | — | **1.72×** |
+| `crypto` | 1,574.7 | **33.8** | 1,382.8 | 47.7 | **0.71×** |
+| `deltablue` | 146.9 | 14.6 | 54.8 | 3.8 | 3.84× |
+| `earley-boyer` | 1,774.9 | 288.8 | 611.5 | 58.4 | 4.95× |
+| `navier-stokes` | 1,384.6 | **23.9** | 1,244.9 | 42.0 | **0.57×** |
+| `raytrace` | 402.9 | 34.9 | 215.4 | 19.9 | 1.75× |
+| `regexp` | 222.9 | **78.7** | 336.4 | 110.2 | **0.71×** |
+| `richards` | 85.0 | 5.7 | 30.5 | 3.0 | 1.90× |
+| `splay` | 31.3 | 8.3 | 15.2 | 1.8 | 4.61× |
+| **Geomean** | — | — | — | — | **1.73×** |
 
 - **`boa-jit` vs `boa` interpreter:** **0.09×** instructions (~11× fewer instructions retired)
 - **`boa-jit` vs `v8-jitless` (Ignition):** **0.15×** instructions (~6.7× fewer instructions retired)
-- **`boa-jit` vs full `v8`:** **1.72×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
+- **`boa-jit` vs full `v8`:** **1.73×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
 
 ### Wall-Clock Score (Higher is faster, 2-round median)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `v8 / boa-jit` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,771 | **146,431** | 2,571 | 87,546 | **0.60×** |
-| `deltablue` | 1,083 | 17,422 | 2,788 | 198,804 | 11.41× |
-| `earley-boyer` | 2,987 | 12,615 | 11,812 | 143,816 | 11.40× |
-| `navier-stokes` | 2,595 | **68,715** | 3,461 | 68,190 | **0.99×** |
-| `raytrace` | 3,916 | 49,875 | 6,932 | 112,664 | 2.26× |
-| `regexp` | 8,484 | **21,695** | 4,726 | 19,020 | **0.88×** |
-| `richards` | 827 | 19,840 | 2,231 | 59,542 | 3.00× |
-| `splay` | 3,573 | 9,172 | 12,603 | 74,613 | 8.14× |
-| **Geomean** | — | **11.47× vs interp** | — | — | **2.80×** |
+| `crypto` | 1,808 | **145,915** | 2,578 | 86,805 | **0.59×** |
+| `deltablue` | 1,039 | 16,864 | 2,695 | 188,668 | 11.19× |
+| `earley-boyer` | 2,854 | 13,499 | 12,367 | 149,089 | 11.04× |
+| `navier-stokes` | 2,684 | **65,593** | 3,147 | 65,187 | **0.99×** |
+| `raytrace` | 3,707 | 50,060 | 7,423 | 131,311 | 2.62× |
+| `regexp` | 9,134 | **23,009** | 4,982 | 19,997 | **0.87×** |
+| `richards` | 869 | 23,847 | 2,524 | 67,979 | 2.85× |
+| `splay` | 4,368 | 9,842 | 11,592 | 70,363 | 7.15× |
+| **Geomean** | — | **11.56× vs interp** | — | — | **2.76×** |
 
-- **`boa-jit` vs `boa` interpreter:** **11.47×** faster wall-clock geomean
-- **`boa-jit` vs `v8-jitless` (Ignition):** **5.9×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.17×`), ahead of Ignition on **7 of 8** benchmarks
-- **Ahead of full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.67×` faster), `regexp` (`1.14×` faster), and `navier-stokes` (`1.01×` faster).
+- **`boa-jit` vs `boa` interpreter:** **11.56×** faster wall-clock geomean
+- **`boa-jit` vs `v8-jitless` (Ignition):** **6.3×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.16×`), ahead of Ignition on **7 of 8** benchmarks
+- **Ahead of full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.68×` faster), `regexp` (`1.15×` faster), and `navier-stokes` (`1.01×` faster).
 
 ### Reproducing Benchmarks
 
