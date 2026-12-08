@@ -70,7 +70,7 @@ pub enum Node {
     },
 
     /// Word boundary (\b or \B).
-    WordBoundary { invert: bool },
+    WordBoundary { invert: bool, icase: bool },
 
     /// A capturing group.
     /// If the name is set, it is guaranteed nonempty.
@@ -84,11 +84,11 @@ pub enum Node {
     /// A backreference.
     /// Indices are 1-based. That is, it matches JS syntax: \1 is the first capture group,
     /// not everything.
-    BackRef(u32),
+    BackRef { group: u32, icase: bool },
 
     /// A backreference to the participating group among captures with the
     /// same name. Group IDs are zero-based.
-    DuplicateNamedBackRef(Box<[u32]>),
+    DuplicateNamedBackRef { groups: Box<[u32]>, icase: bool },
 
     /// A bracket.
     Bracket(BracketContents),
@@ -232,9 +232,12 @@ impl Node {
             Node::CaptureGroup { .. } => {
                 panic!("Refusing to duplicate a capture group");
             }
-            &Node::WordBoundary { invert } => Node::WordBoundary { invert },
-            &Node::BackRef(idx) => Node::BackRef(idx),
-            Node::DuplicateNamedBackRef(groups) => Node::DuplicateNamedBackRef(groups.clone()),
+            &Node::WordBoundary { invert, icase } => Node::WordBoundary { invert, icase },
+            &Node::BackRef { group, icase } => Node::BackRef { group, icase },
+            Node::DuplicateNamedBackRef { groups, icase } => Node::DuplicateNamedBackRef {
+                groups: groups.clone(),
+                icase: *icase,
+            },
             Node::Bracket(bc) => Node::Bracket(bc.clone()),
             // Do not reverse into lookarounds, they already have the right sense.
             Node::LookaroundAssertion {
@@ -311,7 +314,7 @@ where
             | Node::CharSet(..)
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
-            | Node::DuplicateNamedBackRef(..)
+            | Node::DuplicateNamedBackRef { .. }
             | Node::Bracket { .. }
             | Node::MatchAny
             | Node::MatchAnyExceptLineTerminator
@@ -385,7 +388,7 @@ where
             | Node::Anchor { .. }
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
-            | Node::DuplicateNamedBackRef(..)
+            | Node::DuplicateNamedBackRef { .. }
             | Node::Bracket { .. } => {}
             Node::Cat(nodes) => {
                 nodes.iter_mut().for_each(|node| self.process(node));
@@ -546,15 +549,15 @@ fn display_node(node: &Node, depth: usize, f: &mut fmt::Formatter) -> fmt::Resul
                 writeln!(f, "CaptureGroup {:?}", id)?;
             }
         }
-        &Node::WordBoundary { invert } => {
+        &Node::WordBoundary { invert, icase } => {
             let kind = if invert { "\\B" } else { "\\b" };
-            writeln!(f, "WordBoundary {:?} ", kind)?;
+            writeln!(f, "WordBoundary {:?} (icase={}) ", kind, icase)?;
         }
-        &Node::BackRef(group) => {
-            writeln!(f, "BackRef {:?} ", group)?;
+        &Node::BackRef { group, icase } => {
+            writeln!(f, "BackRef {:?} (icase={}) ", group, icase)?;
         }
-        Node::DuplicateNamedBackRef(groups) => {
-            writeln!(f, "DuplicateNamedBackRef {groups:?}")?;
+        Node::DuplicateNamedBackRef { groups, icase } => {
+            writeln!(f, "DuplicateNamedBackRef {groups:?} (icase={icase})")?;
         }
         Node::Bracket(contents) => {
             writeln!(f, "Bracket {:?}", contents)?;

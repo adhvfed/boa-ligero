@@ -328,22 +328,28 @@ impl Emitter {
                         });
                         stack.push(Emitter::Node(contents));
                     }
-                    &Node::WordBoundary { invert } => {
-                        if self.result.flags.unicode && self.result.flags.icase {
+                    &Node::WordBoundary { invert, icase } => {
+                        if (self.result.flags.unicode || self.result.flags.unicode_sets) && icase {
                             self.emit_insn(Insn::WordBoundaryUnicodeICase { invert })
                         } else {
                             self.emit_insn(Insn::WordBoundary { invert })
                         }
                     }
-                    &Node::BackRef(group) => {
+                    &Node::BackRef { group, icase } => {
                         self.result.has_backreference = true;
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
-                        self.emit_insn(Insn::BackRef(group - 1))
+                        self.emit_insn(Insn::BackRef {
+                            group: group - 1,
+                            icase,
+                        })
                     }
-                    Node::DuplicateNamedBackRef(groups) => {
+                    Node::DuplicateNamedBackRef { groups, icase } => {
                         self.result.has_backreference = true;
-                        self.emit_insn(Insn::DuplicateNamedBackRef(groups.clone()))
+                        self.emit_insn(Insn::DuplicateNamedBackRef {
+                            groups: groups.clone(),
+                            icase: *icase,
+                        })
                     }
 
                     Node::ByteSet(bytes) => self.emit_byte_set_insn(bytes),

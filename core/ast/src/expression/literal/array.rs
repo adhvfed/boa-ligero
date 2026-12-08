@@ -68,7 +68,7 @@ impl ArrayLiteral {
             };
             match expr {
                 Expression::Identifier(ident) => {
-                    if strict && *ident == Sym::ARGUMENTS {
+                    if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
                         return None;
                     }
 
@@ -77,15 +77,56 @@ impl ArrayLiteral {
                         default_init: None,
                     });
                 }
+                Expression::Parenthesized(parenthesized) => {
+                    match parenthesized.expression().flatten() {
+                        Expression::Identifier(ident) => {
+                            if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                return None;
+                            }
+                            bindings.push(ArrayPatternElement::SingleName {
+                                ident: *ident,
+                                default_init: None,
+                            });
+                        }
+                        Expression::PropertyAccess(access) => {
+                            bindings.push(ArrayPatternElement::PropertyAccess {
+                                access: access.clone(),
+                                default_init: None,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
                 Expression::Spread(spread) => {
                     match spread.target() {
                         Expression::Identifier(ident) => {
+                            if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                return None;
+                            }
                             bindings.push(ArrayPatternElement::SingleNameRest { ident: *ident });
                         }
                         Expression::PropertyAccess(access) => {
                             bindings.push(ArrayPatternElement::PropertyAccessRest {
                                 access: access.clone(),
                             });
+                        }
+                        Expression::Parenthesized(parenthesized) => {
+                            match parenthesized.expression().flatten() {
+                                Expression::Identifier(ident) => {
+                                    if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                        return None;
+                                    }
+                                    bindings.push(ArrayPatternElement::SingleNameRest {
+                                        ident: *ident,
+                                    });
+                                }
+                                Expression::PropertyAccess(access) => {
+                                    bindings.push(ArrayPatternElement::PropertyAccessRest {
+                                        access: access.clone(),
+                                    });
+                                }
+                                _ => return None,
+                            }
                         }
                         Expression::ArrayLiteral(array) => {
                             let pattern = array.to_pattern(strict)?.into();

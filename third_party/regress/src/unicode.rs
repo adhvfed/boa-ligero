@@ -1,9 +1,10 @@
 use crate::codepointset::{CodePointSet, Interval};
 use crate::unicodetables::{
-    FOLDS, TO_UPPERCASE, binary_property_ranges, general_category_property_value_ranges,
-    script_extensions_value_ranges, script_value_ranges, string_property_sets,
-    unicode_property_binary_from_str, unicode_property_value_general_category_from_str,
-    unicode_property_value_script_from_str, unicode_string_property_from_str,
+    ALL_KNOWN_SCRIPT_RANGES, FOLDS, TO_UPPERCASE, binary_property_ranges,
+    general_category_property_value_ranges, script_extensions_value_ranges, script_value_ranges,
+    string_property_sets, unicode_property_binary_from_str,
+    unicode_property_value_general_category_from_str, unicode_property_value_script_from_str,
+    unicode_string_property_from_str,
 };
 use crate::util::SliceHelp;
 #[cfg(not(feature = "std"))]
@@ -185,7 +186,9 @@ fn uppercase(cu: u32) -> u32 {
         } else {
             TO_UPPERCASE.get(index).expect("Invalid index")
         };
-        fr.apply(cu)
+        let res = fr.apply(cu);
+        // ES262 Canonicalize (non-Unicode): If ch >= 128 and cu < 128, return ch.
+        if cu >= 128 && res < 128 { cu } else { res }
     } else {
         cu
     }
@@ -193,8 +196,13 @@ fn uppercase(cu: u32) -> u32 {
 
 // Add all folded characters in the given interval to the given code point set.
 // This skips characters which fold to themselves.
-fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
-    let overlaps = FOLDS.equal_range_by(|tr| {
+fn fold_interval_with(
+    iv: Interval,
+    recv: &mut CodePointSet,
+    table: &[FoldRange],
+    forbid_non_ascii_to_ascii: bool,
+) {
+    let overlaps = table.equal_range_by(|tr| {
         if tr.first() > iv.last {
             Ordering::Greater
         } else if tr.last() < iv.first {
@@ -203,7 +211,7 @@ fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
             Ordering::Equal
         }
     });
-    for fr in &FOLDS[overlaps] {
+    for fr in &table[overlaps] {
         debug_assert!(
             fr.transformed_from().overlaps(iv),
             "Interval does not overlap transform"
@@ -217,7 +225,7 @@ fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
             // Optimization: when modulo is 1, every character in range gets transformed
             for cu in first_trans..(last_trans + 1) {
                 let cs = fr.add_delta(cu);
-                if cs != cu {
+                if cs != cu && !(forbid_non_ascii_to_ascii && cu >= 128 && cs < 128) {
                     recv.add_one(cs);
                 }
             }
@@ -229,7 +237,9 @@ fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
             let mut cu = start_aligned;
             while cu <= last_trans {
                 let cs = fr.add_delta(cu);
-                recv.add_one(cs);
+                if !(forbid_non_ascii_to_ascii && cu >= 128 && cs < 128) {
+                    recv.add_one(cs);
+                }
                 cu += modulo;
             }
         }
@@ -238,10 +248,15 @@ fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
 
 /// Find all characters that fold into the given interval and add them to the given code point set.
 /// This skips characters which fold to themselves.
-fn unfold_interval(iv: Interval, recv: &mut CodePointSet) {
+fn unfold_interval_with(
+    iv: Interval,
+    recv: &mut CodePointSet,
+    table: &[FoldRange],
+    forbid_non_ascii_to_ascii: bool,
+) {
     // Note: We still need to check all ranges because the relationship between
     // transformed_from and transformed_to intervals can be complex
-    for tr in FOLDS.iter() {
+    for tr in table.iter() {
         if !iv.overlaps(tr.transformed_to()) {
             continue;
         }
@@ -252,7 +267,10 @@ fn unfold_interval(iv: Interval, recv: &mut CodePointSet) {
 
         let mut process_cp = |cp| {
             let tcp = tr.apply(cp);
-            if tcp != cp && iv.contains(tcp) {
+            if tcp != cp
+                && !(forbid_non_ascii_to_ascii && cp >= 128 && tcp < 128)
+                && iv.contains(tcp)
+            {
                 recv.add_one(cp);
             }
         };
@@ -311,7 +329,7 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
             continue;
         }
         for cp in tr.transformed_from().codepoints() {
-            let tcp = tr.apply(cp);
+            let tcp = uppercase(cp);
             if tcp == fcp {
                 res.push(cp);
             }
@@ -322,23 +340,74 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
     res
 }
 
-// Fold every character in \p input, then find all the prefolds.
+// Fold every character in \p input, then find all the prefolds (Unicode mode).
 pub fn add_icase_code_points(mut input: CodePointSet) -> CodePointSet {
     let mut folded = input.clone();
     for iv in input.intervals() {
-        fold_interval(*iv, &mut folded)
+        fold_interval_with(*iv, &mut folded, &FOLDS, false);
     }
 
     // Reuse input storage.
     input.clone_from(&folded);
     for iv in folded.intervals() {
-        unfold_interval(*iv, &mut input);
+        unfold_interval_with(*iv, &mut input, &FOLDS, false);
     }
     input
 }
 
+// Fold every character in \p input, then find all the prefolds (non-Unicode mode).
+pub(crate) fn add_icase_code_points_non_unicode(mut input: CodePointSet) -> CodePointSet {
+    let mut folded = input.clone();
+    for iv in input.intervals() {
+        fold_interval_with(*iv, &mut folded, &TO_UPPERCASE, true);
+    }
+
+    // Reuse input storage.
+    input.clone_from(&folded);
+    for iv in folded.intervals() {
+        unfold_interval_with(*iv, &mut input, &TO_UPPERCASE, true);
+    }
+    input
+}
+
+fn compute_unknown_script_code_point_set() -> CodePointSet {
+    let total_len: usize = ALL_KNOWN_SCRIPT_RANGES.iter().map(|s| s.len()).sum();
+    let mut all = Vec::with_capacity(total_len);
+    for slice in ALL_KNOWN_SCRIPT_RANGES {
+        all.extend_from_slice(slice);
+    }
+    all.sort_unstable_by_key(|iv| (iv.first, iv.last));
+    let mut merged: Vec<Interval> = Vec::with_capacity(all.len());
+    for iv in all {
+        if let Some(last) = merged.last_mut()
+            && iv.first <= last.last.saturating_add(1)
+        {
+            if iv.last > last.last {
+                last.last = iv.last;
+            }
+            continue;
+        }
+        merged.push(iv);
+    }
+    CodePointSet::from_sorted_disjoint_intervals(merged).inverted()
+}
+
+fn unknown_script_code_point_set() -> CodePointSet {
+    #[cfg(feature = "std")]
+    {
+        static CACHE: std::sync::OnceLock<CodePointSet> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(compute_unknown_script_code_point_set)
+            .clone()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        compute_unknown_script_code_point_set()
+    }
+}
+
 pub(crate) enum PropertyEscapeKind {
-    CharacterClass(&'static [Interval]),
+    CharacterClass(CodePointSet),
     StringSet(&'static [&'static [u32]]),
 }
 
@@ -367,28 +436,55 @@ pub(crate) fn unicode_property_from_str(
 ) -> Option<PropertyEscapeKind> {
     match name {
         Some(UnicodePropertyName::GeneralCategory) => Some(PropertyEscapeKind::CharacterClass(
-            general_category_property_value_ranges(
-                &unicode_property_value_general_category_from_str(s)?,
+            CodePointSet::from_sorted_disjoint_intervals(
+                general_category_property_value_ranges(
+                    &unicode_property_value_general_category_from_str(s)?,
+                )
+                .to_vec(),
             ),
         )),
-        Some(UnicodePropertyName::Script) => Some(PropertyEscapeKind::CharacterClass(
-            script_value_ranges(&unicode_property_value_script_from_str(s)?),
-        )),
-        Some(UnicodePropertyName::ScriptExtensions) => Some(PropertyEscapeKind::CharacterClass(
-            script_extensions_value_ranges(&unicode_property_value_script_from_str(s)?),
-        )),
+        Some(UnicodePropertyName::Script) => {
+            if matches!(s, "Unknown" | "Zzzz") {
+                return Some(PropertyEscapeKind::CharacterClass(
+                    unknown_script_code_point_set(),
+                ));
+            }
+            Some(PropertyEscapeKind::CharacterClass(
+                CodePointSet::from_sorted_disjoint_intervals(
+                    script_value_ranges(&unicode_property_value_script_from_str(s)?).to_vec(),
+                ),
+            ))
+        }
+        Some(UnicodePropertyName::ScriptExtensions) => {
+            if matches!(s, "Unknown" | "Zzzz") {
+                return Some(PropertyEscapeKind::CharacterClass(
+                    unknown_script_code_point_set(),
+                ));
+            }
+            Some(PropertyEscapeKind::CharacterClass(
+                CodePointSet::from_sorted_disjoint_intervals(
+                    script_extensions_value_ranges(&unicode_property_value_script_from_str(s)?)
+                        .to_vec(),
+                ),
+            ))
+        }
         None => {
             if let Some(value) = unicode_property_binary_from_str(s) {
-                return Some(PropertyEscapeKind::CharacterClass(binary_property_ranges(
-                    &value,
-                )));
+                return Some(PropertyEscapeKind::CharacterClass(
+                    CodePointSet::from_sorted_disjoint_intervals(
+                        binary_property_ranges(&value).to_vec(),
+                    ),
+                ));
             }
             if unicode_sets && let Some(value) = unicode_string_property_from_str(s) {
                 return Some(PropertyEscapeKind::StringSet(string_property_sets(&value)));
             }
             Some(PropertyEscapeKind::CharacterClass(
-                general_category_property_value_ranges(
-                    &unicode_property_value_general_category_from_str(s)?,
+                CodePointSet::from_sorted_disjoint_intervals(
+                    general_category_property_value_ranges(
+                        &unicode_property_value_general_category_from_str(s)?,
+                    )
+                    .to_vec(),
                 ),
             ))
         }
@@ -571,7 +667,7 @@ mod tests {
                     }
                 }
                 let mut cps = CodePointSet::default();
-                fold_interval(Interval { first, last }, &mut cps);
+                fold_interval_with(Interval { first, last }, &mut cps, &FOLDS, false);
                 assert_eq!(cps.intervals(), expected.intervals());
 
                 from = last;

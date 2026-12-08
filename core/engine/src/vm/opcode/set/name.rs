@@ -290,6 +290,12 @@ impl SetNameByLocator {
 
                 Ok(())
             }
+            BindingReference::Unresolvable(name) => Err(JsNativeError::reference()
+                .with_message(format!(
+                    "cannot assign to uninitialized global property `{}`",
+                    name.to_std_string_escaped()
+                ))
+                .into()),
         }
     }
 }

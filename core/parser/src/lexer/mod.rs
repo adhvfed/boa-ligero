@@ -237,6 +237,23 @@ impl<R> Lexer<R> {
         Ok(())
     }
 
+    /// Skips a leading hashbang comment (`#!`) when the goal is `HashbangOrRegExp`
+    /// and transitions the goal to `RegExp`.
+    pub(crate) fn skip_hashbang(&mut self, interner: &mut Interner) -> Result<(), Error>
+    where
+        R: ReadChar,
+    {
+        if self.get_goal() == InputElement::HashbangOrRegExp {
+            self.set_goal(InputElement::RegExp);
+            if self.cursor.peek_n(2)?[..2] == [Some(0x23), Some(0x21)] {
+                let start = self.cursor.pos_group();
+                let _next = self.cursor.next_char();
+                let _token = HashbangComment.lex(&mut self.cursor, start, interner)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Lexes the next token into `out`, or sets `out` to `None` at the end of
     /// the input.
     ///

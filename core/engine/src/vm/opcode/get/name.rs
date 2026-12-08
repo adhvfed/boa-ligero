@@ -303,6 +303,17 @@ impl GetLocator {
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
         context.find_runtime_binding(&mut binding_locator)?;
 
+        if context.vm.frame().code_block.strict() && binding_locator.is_global() {
+            let name = binding_locator.name().clone();
+            let object = context.global_object();
+            if !object.has_property(PropertyKey::from(name.clone()), context)? {
+                context
+                    .vm
+                    .push_binding_reference(BindingReference::Unresolvable(name));
+                return Ok(());
+            }
+        }
+
         context
             .vm
             .push_binding_reference(BindingReference::Locator(binding_locator));
@@ -328,6 +339,20 @@ impl GetLocatorGlobal {
         if context.binding_locator_stable()
             && context.vm.frame().code_block.bindings[binding_index].is_global()
         {
+            if context.vm.frame().code_block.strict() {
+                let object = context.global_object();
+                let ic = &context.vm.frame().code_block.ic[ic_index as usize];
+                let found_in_ic = ic.get(object.borrow().shape()).is_some();
+                if !found_in_ic {
+                    let name = ic.name.clone();
+                    if !object.has_property(PropertyKey::from(name.clone()), context)? {
+                        context
+                            .vm
+                            .push_binding_reference(BindingReference::Unresolvable(name));
+                        return Ok(());
+                    }
+                }
+            }
             context
                 .vm
                 .push_binding_reference(BindingReference::Global { ic_index });
@@ -336,6 +361,16 @@ impl GetLocatorGlobal {
 
         let mut binding_locator = context.vm.frame().code_block.bindings[binding_index].clone();
         context.find_runtime_binding(&mut binding_locator)?;
+        if context.vm.frame().code_block.strict() && binding_locator.is_global() {
+            let name = binding_locator.name().clone();
+            let object = context.global_object();
+            if !object.has_property(PropertyKey::from(name.clone()), context)? {
+                context
+                    .vm
+                    .push_binding_reference(BindingReference::Unresolvable(name));
+                return Ok(());
+            }
+        }
         context
             .vm
             .push_binding_reference(BindingReference::Locator(binding_locator));

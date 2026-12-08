@@ -17,7 +17,7 @@ use boa_ast::{
     function::AsyncFunctionExpression as AsyncFunctionExpressionNode,
     operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
 };
-use boa_interner::{Interner, Sym};
+use boa_interner::Interner;
 
 /// Async Function expression parsing.
 ///
@@ -108,25 +108,16 @@ where
             )));
         }
 
-        // Early Error: If BindingIdentifier is present and the source code matching BindingIdentifier is strict mode code,
-        // it is a Syntax Error if the StringValue of BindingIdentifier is "eval" or "arguments".
         if let Some(name) = name
             && (cursor.strict() || body.strict())
-            && [Sym::EVAL, Sym::ARGUMENTS].contains(&name.sym())
         {
-            return Err(Error::lex(LexError::Syntax(
-                "unexpected identifier 'eval' or 'arguments' in strict mode".into(),
-                name_span.start(),
-            )));
+            crate::parser::check_strict_binding_identifier(name.sym(), name_span.start())?;
         }
 
         // Catch early error for BindingIdentifier, because strictness of the functions body is also
         // relevant for the function parameters.
-        if body.strict() && contains(&params, ContainsSymbol::EvalOrArguments) {
-            return Err(Error::lex(LexError::Syntax(
-                "unexpected identifier 'eval' or 'arguments' in strict mode".into(),
-                params_start_position,
-            )));
+        if body.strict() {
+            crate::parser::check_strict_params(&params, params_start_position)?;
         }
 
         // It is a Syntax Error if any element of the BoundNames of FormalParameters

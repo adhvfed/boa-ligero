@@ -290,6 +290,11 @@ where
         self.buffered_lexer.set_strict(strict);
     }
 
+    /// Validates buffered lookahead tokens against strict-mode lexical restrictions.
+    pub(super) fn check_strict_buffered_tokens(&self) -> ParseResult<()> {
+        self.buffered_lexer.check_strict_buffered_tokens()
+    }
+
     /// Returns if the cursor is currently in an arrow function declaration.
     pub(super) const fn arrow(&self) -> bool {
         self.arrow

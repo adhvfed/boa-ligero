@@ -48,7 +48,7 @@ impl ByteCompiler<'_> {
                 self.compile_block(block, use_expr);
             }
             Statement::Labelled(labelled) => {
-                self.compile_labelled(labelled, use_expr);
+                self.compile_labelled(labelled, use_expr, false);
             }
             Statement::Continue(node) => {
                 if root_statement && (use_expr || self.jump_control_info_has_use_expr()) {

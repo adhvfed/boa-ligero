@@ -1171,7 +1171,6 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
         );
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
-        let re = self.re;
         let insns = self.insns;
         // These are not really loops, they are just labels that we effectively 'goto'
         // to.
@@ -1415,7 +1414,10 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         next_or_bt!(true)
                     }
 
-                    &Insn::BackRef(cg_idx) => {
+                    &Insn::BackRef {
+                        group: cg_idx,
+                        icase,
+                    } => {
                         let cg = self.scratch.groups.mat(cg_idx as usize);
                         // Backreferences to a capture group that did not match always succeed (ES5
                         // 15.10.2.9).
@@ -1424,7 +1426,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         if let Some(orig_range) = cg.as_range() {
                             self.steps
                                 .add(Self::distance(input, orig_range.start, orig_range.end));
-                            if re.flags.icase {
+                            if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
                                 matched = matchers::backref(input, dir, orig_range, &mut pos);
@@ -1436,7 +1438,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         }
                         next_or_bt!(matched)
                     }
-                    Insn::DuplicateNamedBackRef(groups) => {
+                    Insn::DuplicateNamedBackRef { groups, icase } => {
                         // At most one capture with this name participates. An
                         // unmatched group is ignored unless all are unmatched.
                         let range = groups
@@ -1447,7 +1449,7 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                                 .add(Self::distance(input, range.start, range.end));
                         }
                         let matched = range.is_none_or(|range| {
-                            if re.flags.icase {
+                            if *icase {
                                 matchers::backref_icase(input, dir, range, &mut pos)
                             } else {
                                 matchers::backref(input, dir, range, &mut pos)

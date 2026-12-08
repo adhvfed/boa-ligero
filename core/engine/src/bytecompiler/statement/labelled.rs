@@ -1,4 +1,4 @@
-use crate::bytecompiler::{ByteCompiler, NodeKind};
+use crate::bytecompiler::ByteCompiler;
 use boa_ast::{
     Statement,
     statement::{Labelled, LabelledItem},
@@ -6,7 +6,7 @@ use boa_ast::{
 
 impl ByteCompiler<'_> {
     /// Compile a [`Labelled`] `boa_ast` node
-    pub(crate) fn compile_labelled(&mut self, labelled: &Labelled, use_expr: bool) {
+    pub(crate) fn compile_labelled(&mut self, labelled: &Labelled, use_expr: bool, block: bool) {
         let labelled_loc = self.next_opcode_location();
         self.push_labelled_control_info(labelled.label(), labelled_loc, use_expr);
 
@@ -27,12 +27,20 @@ impl ByteCompiler<'_> {
                 Statement::DoWhileLoop(do_while_loop) => {
                     self.compile_do_while_loop(do_while_loop, Some(labelled.label()), use_expr);
                 }
+                Statement::Labelled(inner) => {
+                    self.compile_labelled(inner, use_expr, block);
+                }
                 stmt => self.compile_stmt(stmt, use_expr, true),
             },
+            #[cfg(feature = "annex-b")]
             LabelledItem::FunctionDeclaration(f) => {
-                let dst = self.register_allocator.alloc();
-                self.function_with_binding(f.into(), NodeKind::Declaration, &dst);
-                self.register_allocator.dealloc(dst);
+                if block {
+                    self.compile_annex_b_function_decl(f.name());
+                }
+            }
+            #[cfg(not(feature = "annex-b"))]
+            LabelledItem::FunctionDeclaration(_) => {
+                let _ = block;
             }
         }
 

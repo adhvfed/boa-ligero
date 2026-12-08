@@ -140,7 +140,9 @@ impl IteratorNext {
             .pop_iterator()
             .js_expect("iterator stack should have at least an iterator")?;
 
-        iterator.step(context)?;
+        if !iterator.done() {
+            iterator.step(context)?;
+        }
 
         context.vm.push_iterator(iterator);
 
@@ -354,24 +356,26 @@ impl IteratorToArray {
 
         let mut values = Vec::new();
 
-        loop {
-            let done = match iterator.step(context) {
-                Ok(done) => done,
-                Err(err) => {
-                    context.vm.push_iterator(iterator);
-                    return Err(err);
+        if !iterator.done() {
+            loop {
+                let done = match iterator.step(context) {
+                    Ok(done) => done,
+                    Err(err) => {
+                        context.vm.push_iterator(iterator);
+                        return Err(err);
+                    }
+                };
+
+                if done {
+                    break;
                 }
-            };
 
-            if done {
-                break;
-            }
-
-            match iterator.value(context) {
-                Ok(value) => values.push(value),
-                Err(err) => {
-                    context.vm.push_iterator(iterator);
-                    return Err(err);
+                match iterator.value(context) {
+                    Ok(value) => values.push(value),
+                    Err(err) => {
+                        context.vm.push_iterator(iterator);
+                        return Err(err);
+                    }
                 }
             }
         }

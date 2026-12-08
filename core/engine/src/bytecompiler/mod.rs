@@ -1744,8 +1744,12 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     fn super_(&mut self, this: &Register, super_: &Register) {
-        // Reuse super to avoid allocating a register just to get the function object.
         self.bytecode.emit_this(this.variable());
+        self.super_base(this, super_);
+    }
+
+    fn super_base(&mut self, this: &Register, super_: &Register) {
+        // Reuse super to avoid allocating a register just to get the function object.
         self.bytecode.emit_get_function_object(super_.variable());
         self.bytecode.emit_get_home_object(super_.variable());
 
@@ -1848,10 +1852,10 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                     let value = compiler.register_allocator.alloc();
                     let receiver = compiler.register_allocator.alloc();
-                    compiler.super_(&receiver, &value);
 
                     match access.field() {
                         PropertyAccessField::Const(ident) => {
+                            compiler.super_(&receiver, &value);
                             compiler.emit_get_property_by_name(
                                 dst,
                                 Some(&receiver),
@@ -1860,8 +1864,10 @@ impl<'ctx> ByteCompiler<'ctx> {
                             );
                         }
                         PropertyAccessField::Expr(expr) => {
+                            compiler.bytecode.emit_this(receiver.variable());
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
+                            compiler.super_base(&receiver, &value);
                             compiler.emit_get_property_by_value_ic(
                                 dst.variable(),
                                 key.variable(),
@@ -1994,10 +2000,12 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(expr) => {
                         let object = self.register_allocator.alloc();
                         let receiver = self.register_allocator.alloc();
-                        self.super_(&receiver, &object);
+                        self.bytecode.emit_this(receiver.variable());
 
                         let key = self.register_allocator.alloc();
                         self.compile_expr(expr, &key);
+
+                        self.super_base(&receiver, &object);
 
                         let value = expr_fn(self);
 
@@ -2041,7 +2049,20 @@ impl<'ctx> ByteCompiler<'ctx> {
                         self.register_allocator.dealloc(key);
                     }
                 },
-                PropertyAccess::Super(_) => self.bytecode.emit_delete_super_throw(),
+                PropertyAccess::Super(access) => {
+                    let receiver = self.register_allocator.alloc();
+                    let object = self.register_allocator.alloc();
+                    self.bytecode.emit_this(receiver.variable());
+                    if let PropertyAccessField::Expr(expr) = access.field() {
+                        let key = self.register_allocator.alloc();
+                        self.compile_expr(expr, &key);
+                        self.register_allocator.dealloc(key);
+                    }
+                    self.super_base(&receiver, &object);
+                    self.register_allocator.dealloc(receiver);
+                    self.register_allocator.dealloc(object);
+                    self.bytecode.emit_delete_super_throw();
+                }
                 PropertyAccess::Private(_) => {
                     unreachable!("deleting private properties should always throw early errors.")
                 }
@@ -2440,15 +2461,17 @@ impl<'ctx> ByteCompiler<'ctx> {
             }
             PropertyAccess::Super(access) => {
                 let object = self.register_allocator.alloc();
-                self.super_(this, &object);
 
                 match access.field() {
                     PropertyAccessField::Const(ident) => {
+                        self.super_(this, &object);
                         self.emit_get_property_by_name(dst, Some(this), &object, ident.sym());
                     }
                     PropertyAccessField::Expr(expr) => {
+                        self.bytecode.emit_this(this.variable());
                         let key = self.register_allocator.alloc();
                         self.compile_expr(expr, &key);
+                        self.super_base(this, &object);
                         self.emit_get_property_by_value_ic(
                             dst.variable(),
                             key.variable(),
@@ -2973,10 +2996,71 @@ impl<'ctx> ByteCompiler<'ctx> {
     fn compile_stmt_list_item(&mut self, item: &StatementListItem, use_expr: bool, block: bool) {
         match item {
             StatementListItem::Statement(stmt) => {
-                self.compile_stmt(stmt, use_expr, false);
+                if block && let Statement::Labelled(labelled) = stmt.as_ref() {
+                    self.compile_labelled(labelled, use_expr, true);
+                } else {
+                    self.compile_stmt(stmt, use_expr, false);
+                }
             }
             StatementListItem::Declaration(decl) => self.compile_decl(decl, block),
         }
+    }
+
+    /// Emit the Annex B.3.3 assignment from a block-scoped function binding to the
+    /// enclosing variable environment, bypassing any intervening `with` scopes and
+    /// skipping when an enclosing block between `lexical_scope` and `variable_scope`
+    /// has a blocking lexical binding of the same name.
+    #[cfg(feature = "annex-b")]
+    pub(crate) fn compile_annex_b_function_decl(&mut self, name: Identifier) {
+        if !self.annex_b_function_names.contains(&name.sym()) {
+            return;
+        }
+        let name = name.to_js_string(self.interner());
+        let mut blocked = false;
+        if self.lexical_scope.unique_id() != self.variable_scope.unique_id()
+            && !self.lexical_scope.is_function()
+            && !self.lexical_scope.is_global()
+        {
+            let mut outer = self.lexical_scope.outer();
+            while let Some(scope) = outer {
+                if scope.unique_id() == self.variable_scope.unique_id()
+                    || scope.is_function()
+                    || scope.is_global()
+                {
+                    break;
+                }
+                if scope.has_annex_b_blocking_lex_binding(&name) {
+                    blocked = true;
+                    break;
+                }
+                outer = scope.outer();
+            }
+        }
+        if blocked {
+            return;
+        }
+        let binding = self.lexical_scope.get_identifier_reference(name.clone());
+        let index = self.get_binding(&binding);
+
+        let value = self.register_allocator.alloc();
+        self.emit_binding_access(BindingAccessOpcode::GetName, &index, &value);
+        match self.variable_scope.set_mutable_binding_var(name.clone()) {
+            Ok(binding) => {
+                let index = self.get_binding(&binding);
+                let op = if self.in_with {
+                    BindingAccessOpcode::PutLexicalValue
+                } else {
+                    BindingAccessOpcode::SetName
+                };
+                self.emit_binding_access(op, &index, &value);
+            }
+            Err(BindingLocatorError::MutateImmutable) => {
+                let index = self.get_or_insert_string(name);
+                self.bytecode.emit_throw_mutate_immutable(index.into());
+            }
+            Err(BindingLocatorError::Silent) => {}
+        }
+        self.register_allocator.dealloc(value);
     }
 
     /// Compile a [`Declaration`].
@@ -2985,27 +3069,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         match decl {
             #[cfg(feature = "annex-b")]
             Declaration::FunctionDeclaration(function) if block => {
-                let name = function.name();
-                if self.annex_b_function_names.contains(&name.sym()) {
-                    let name = name.to_js_string(self.interner());
-                    let binding = self.lexical_scope.get_identifier_reference(name.clone());
-                    let index = self.get_binding(&binding);
-
-                    let value = self.register_allocator.alloc();
-                    self.emit_binding_access(BindingAccessOpcode::GetName, &index, &value);
-                    match self.variable_scope.set_mutable_binding_var(name.clone()) {
-                        Ok(binding) => {
-                            let index = self.get_binding(&binding);
-                            self.emit_binding_access(BindingAccessOpcode::SetName, &index, &value);
-                        }
-                        Err(BindingLocatorError::MutateImmutable) => {
-                            let index = self.get_or_insert_string(name);
-                            self.bytecode.emit_throw_mutate_immutable(index.into());
-                        }
-                        Err(BindingLocatorError::Silent) => {}
-                    }
-                    self.register_allocator.dealloc(value);
-                }
+                self.compile_annex_b_function_decl(function.name());
             }
             Declaration::ClassDeclaration(class) => self.compile_class(class.as_ref().into(), None),
             Declaration::Lexical(lexical) => self.compile_lexical_decl(lexical),

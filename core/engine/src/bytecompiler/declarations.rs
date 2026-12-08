@@ -143,7 +143,7 @@ pub(crate) fn global_declaration_instantiation_context(
                 // a. If env.HasLexicalDeclaration(F) is false, then
                 if !env.has_lex_binding(&f_string) {
                     // i. Let fnDefinable be ? env.CanDeclareGlobalVar(F).
-                    let fn_definable = context.can_declare_global_function(&f_string)?;
+                    let fn_definable = context.can_declare_global_var(&f_string)?;
 
                     // ii. If fnDefinable is true, then
                     if fn_definable {
@@ -283,7 +283,7 @@ pub(crate) fn prepare_eval_declaration_instantiation(
 
                 // 3. Assert: The following loop will terminate.
                 // 4. Repeat, while thisEnv is not varEnv,
-                while this_env.scope_index() != lex_env.scope_index() {
+                while this_env.scope_index() != var_env.scope_index() {
                     let f = f.to_js_string(&context.interner());
 
                     // a. If thisEnv is not an Object Environment Record, then
@@ -891,7 +891,7 @@ impl ByteCompiler<'_> {
         // 4. Let formals be func.[[FormalParameters]].
 
         // 5. Let parameterNames be the BoundNames of formals.
-        let mut parameter_names = bound_names(formals);
+        let parameter_names = bound_names(formals);
 
         // 6. If parameterNames has any duplicate entries, let hasDuplicates be true. Otherwise, let hasDuplicates be false.
         // let has_duplicates = formals.has_duplicates();
@@ -1012,18 +1012,13 @@ impl ByteCompiler<'_> {
         }
 
         // 22. If argumentsObjectNeeded is true, then
-        if arguments_object_needed {
-            // MOVED: a-e.
-            //
-            // NOTE(HalidOdat): Has been moved up, see comment above.
-
-            // f. Let parameterBindings be the list-concatenation of parameterNames and « "arguments" ».
-            parameter_names.push(arguments);
-        }
-
+        //     f. Let parameterBindings be the list-concatenation of parameterNames and « "arguments" ».
         // 23. Else,
         //     a. Let parameterBindings be parameterNames.
-        let parameter_bindings: FxHashSet<Sym> = parameter_names.iter().copied().collect();
+        let mut parameter_bindings: FxHashSet<Sym> = parameter_names.iter().copied().collect();
+        if arguments_object_needed {
+            parameter_bindings.insert(arguments);
+        }
 
         // 24. Let iteratorRecord be CreateListIteratorRecord(argumentsList).
         // 25. If hasDuplicates is true, then
@@ -1185,7 +1180,7 @@ impl ByteCompiler<'_> {
                 // ii. If replacing the FunctionDeclaration f with a VariableStatement that has F
                 //     as a BindingIdentifier would not produce any Early Errors
                 //     for func and parameterNames does not contain F, then
-                if !lexical_names.contains(&f) && !parameter_names.contains(&f) {
+                if !lexical_names.contains(&f) && !parameter_bindings.contains(&f) {
                     // 1. NOTE: A var binding for F is only instantiated here if it is neither a
                     //    VarDeclaredName, the name of a formal parameter, or another FunctionDeclaration.
 

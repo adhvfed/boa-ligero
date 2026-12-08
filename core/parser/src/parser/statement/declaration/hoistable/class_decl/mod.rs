@@ -606,7 +606,10 @@ where
 
         let position = token.span().start();
         let element = match token.kind() {
-            TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) if !r#static => {
+            TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+            | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                if !r#static =>
+            {
                 cursor.advance(interner);
                 let strict = cursor.strict();
                 cursor.set_strict(true);
@@ -729,7 +732,12 @@ where
             TokenKind::Punctuator(Punctuator::Mul) => {
                 let token = cursor.peek(1, interner).or_abrupt()?;
                 let name_position = token.span().start();
-                if !r#static && let TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) = token.kind()
+                if !r#static
+                    && matches!(
+                        token.kind(),
+                        TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+                            | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                    )
                 {
                     return Err(Error::general(
                         "class constructor may not be a generator method",
@@ -793,7 +801,10 @@ where
                                     token.span().start(),
                                 ));
                             }
-                            TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) if !r#static => {
+                            TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+                            | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                                if !r#static =>
+                            {
                                 return Err(Error::general(
                                     "class constructor may not be a generator method",
                                     token.span().start(),
@@ -834,7 +845,10 @@ where
                             start_linear_pos,
                         ))
                     }
-                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) if !r#static => {
+                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+                    | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                        if !r#static =>
+                    {
                         return Err(Error::general(
                             "class constructor may not be an async method",
                             token.span().start(),
@@ -931,7 +945,10 @@ where
                             start_linear_pos,
                         ))
                     }
-                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) if !r#static => {
+                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+                    | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                        if !r#static =>
+                    {
                         return Err(Error::general(
                             "class constructor may not be a getter method",
                             token.span().start(),
@@ -1034,7 +1051,10 @@ where
                             start_linear_pos,
                         ))
                     }
-                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _)) if !r#static => {
+                    TokenKind::IdentifierName((Sym::CONSTRUCTOR, _))
+                    | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
+                        if !r#static =>
+                    {
                         return Err(Error::general(
                             "class constructor may not be a setter method",
                             start,
@@ -1111,9 +1131,8 @@ where
                         cursor.advance(interner);
                         let strict = cursor.strict();
                         cursor.set_strict(true);
-                        let mut rhs =
-                            AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                                .parse(cursor, interner)?;
+                        let mut rhs = AssignmentExpression::new(true, false, false)
+                            .parse(cursor, interner)?;
                         cursor.expect_semicolon("expected semicolon", interner)?;
                         cursor.set_strict(strict);
                         let function_name = interner.get_or_intern(
@@ -1204,9 +1223,8 @@ where
                         cursor.advance(interner);
                         let strict = cursor.strict();
                         cursor.set_strict(true);
-                        let mut rhs =
-                            AssignmentExpression::new(true, self.allow_yield, self.allow_await)
-                                .parse(cursor, interner)?;
+                        let mut rhs = AssignmentExpression::new(true, false, false)
+                            .parse(cursor, interner)?;
                         cursor.expect_semicolon("expected semicolon", interner)?;
                         cursor.set_strict(strict);
                         if let Some(name) = name.literal() {

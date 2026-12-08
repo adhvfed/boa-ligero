@@ -374,8 +374,13 @@ impl ByteCompiler<'_> {
         let exit = self.jump();
         self.patch_handler(handler_index);
 
+        let has_exception = self.register_allocator.alloc();
         let error = self.register_allocator.alloc();
-        self.bytecode.emit_exception(error.variable());
+        self.bytecode
+            .emit_maybe_exception(has_exception.variable(), error.variable());
+
+        let is_return = self.jump_if_false(&has_exception);
+        self.register_allocator.dealloc(has_exception);
 
         // Resource disposal precedes IteratorClose. Ignore a close failure so
         // the completion produced by the iteration remains observable.
@@ -385,6 +390,13 @@ impl ByteCompiler<'_> {
 
         self.bytecode.emit_throw(error.variable());
         self.register_allocator.dealloc(error);
+
+        // Abrupt Return completion (e.g. Generator.prototype.return): if IteratorClose
+        // throws, that exception must override the return completion.
+        self.patch_jump(is_return);
+        self.iterator_close(for_of_loop.r#await());
+        self.bytecode.emit_re_throw();
+
         self.patch_jump(exit);
     }
 

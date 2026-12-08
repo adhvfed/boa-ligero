@@ -103,24 +103,27 @@ impl ObjectLiteral {
                         });
                     }
                     (PropertyName::Literal(name), Expression::Identifier(ident)) => {
+                        if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                            return None;
+                        }
                         bindings.push(ObjectPatternElement::SingleName {
                             ident: *ident,
                             name: PropertyName::Literal(*name),
                             default_init: None,
                         });
                     }
-                    (PropertyName::Literal(name), Expression::ObjectLiteral(object)) => {
+                    (_, Expression::ObjectLiteral(object)) => {
                         let pattern = object.to_pattern(strict)?.into();
                         bindings.push(ObjectPatternElement::Pattern {
-                            name: PropertyName::Literal(*name),
+                            name: name.clone(),
                             pattern,
                             default_init: None,
                         });
                     }
-                    (PropertyName::Literal(name), Expression::ArrayLiteral(array)) => {
+                    (_, Expression::ArrayLiteral(array)) => {
                         let pattern = array.to_pattern(strict)?.into();
                         bindings.push(ObjectPatternElement::Pattern {
-                            name: PropertyName::Literal(*name),
+                            name: name.clone(),
                             pattern,
                             default_init: None,
                         });
@@ -176,7 +179,32 @@ impl ObjectLiteral {
                             default_init: None,
                         });
                     }
+                    (_, Expression::Parenthesized(parenthesized)) => {
+                        match parenthesized.expression().flatten() {
+                            Expression::Identifier(ident) => {
+                                if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                    return None;
+                                }
+                                bindings.push(ObjectPatternElement::SingleName {
+                                    ident: *ident,
+                                    name: name.clone(),
+                                    default_init: None,
+                                });
+                            }
+                            Expression::PropertyAccess(access) => {
+                                bindings.push(ObjectPatternElement::AssignmentPropertyAccess {
+                                    name: name.clone(),
+                                    access: access.clone(),
+                                    default_init: None,
+                                });
+                            }
+                            _ => return None,
+                        }
+                    }
                     (PropertyName::Computed(name), Expression::Identifier(ident)) => {
+                        if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                            return None;
+                        }
                         bindings.push(ObjectPatternElement::SingleName {
                             ident: *ident,
                             name: PropertyName::Computed(name.clone()),
@@ -188,12 +216,34 @@ impl ObjectLiteral {
                 PropertyDefinition::SpreadObject(spread) => {
                     match spread {
                         Expression::Identifier(ident) => {
+                            if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                return None;
+                            }
                             bindings.push(ObjectPatternElement::RestProperty { ident: *ident });
                         }
                         Expression::PropertyAccess(access) => {
                             bindings.push(ObjectPatternElement::AssignmentRestPropertyAccess {
                                 access: access.clone(),
                             });
+                        }
+                        Expression::Parenthesized(parenthesized) => {
+                            match parenthesized.expression().flatten() {
+                                Expression::Identifier(ident) => {
+                                    if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
+                                        return None;
+                                    }
+                                    bindings
+                                        .push(ObjectPatternElement::RestProperty { ident: *ident });
+                                }
+                                Expression::PropertyAccess(access) => {
+                                    bindings.push(
+                                        ObjectPatternElement::AssignmentRestPropertyAccess {
+                                            access: access.clone(),
+                                        },
+                                    );
+                                }
+                                _ => return None,
+                            }
                         }
                         _ => return None,
                     }

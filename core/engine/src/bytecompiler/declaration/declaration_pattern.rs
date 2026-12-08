@@ -39,44 +39,111 @@ impl ByteCompiler<'_> {
                         } => {
                             let dst = self.register_allocator.alloc();
 
-                            match name {
-                                PropertyName::Literal(ident) => {
-                                    self.emit_get_property_by_name(&dst, None, object, ident.sym());
-                                    let key = self.register_allocator.alloc();
-                                    self.emit_store_interned_string(ident.sym(), &key);
-                                    excluded_keys_registers.push(key);
-                                }
-                                PropertyName::Computed(node) => {
-                                    let key = self.register_allocator.alloc();
-                                    self.compile_expr(node, &key);
-                                    if rest_exits {
-                                        self.emit_get_property_by_value_push_ic(
-                                            dst.variable(),
-                                            key.variable(),
-                                            object.variable(),
-                                            object.variable(),
-                                        );
+                            if matches!(def, BindingOpcode::SetName | BindingOpcode::InitVar) {
+                                let key = match name {
+                                    PropertyName::Literal(ident) => {
+                                        let key = self.register_allocator.alloc();
+                                        self.emit_store_interned_string(ident.sym(), &key);
                                         excluded_keys_registers.push(key);
-                                    } else {
-                                        self.emit_get_property_by_value_ic(
-                                            dst.variable(),
-                                            key.variable(),
-                                            object.variable(),
-                                            object.variable(),
+                                        None
+                                    }
+                                    PropertyName::Computed(node) => {
+                                        let key = self.register_allocator.alloc();
+                                        self.compile_expr(node, &key);
+                                        self.bytecode
+                                            .emit_to_property_key(key.variable(), key.variable());
+                                        Some(key)
+                                    }
+                                };
+
+                                self.access_set(
+                                    Access::Variable { name: *ident },
+                                    |compiler: &mut ByteCompiler<'_>| {
+                                        match (name, key) {
+                                            (PropertyName::Literal(ident), None) => {
+                                                compiler.emit_get_property_by_name(
+                                                    &dst,
+                                                    None,
+                                                    object,
+                                                    ident.sym(),
+                                                );
+                                            }
+                                            (PropertyName::Computed(_), Some(key)) => {
+                                                if rest_exits {
+                                                    compiler.emit_get_property_by_value_push_ic(
+                                                        dst.variable(),
+                                                        key.variable(),
+                                                        object.variable(),
+                                                        object.variable(),
+                                                    );
+                                                    excluded_keys_registers.push(key);
+                                                } else {
+                                                    compiler.emit_get_property_by_value_ic(
+                                                        dst.variable(),
+                                                        key.variable(),
+                                                        object.variable(),
+                                                        object.variable(),
+                                                    );
+                                                    compiler.register_allocator.dealloc(key);
+                                                }
+                                            }
+                                            _ => unreachable!(),
+                                        }
+
+                                        if let Some(init) = default_init {
+                                            let skip = compiler.jump_if_not_undefined(&dst);
+                                            compiler.compile_expr(init, &dst);
+                                            compiler.patch_jump(skip);
+                                        }
+
+                                        &dst
+                                    },
+                                );
+                            } else {
+                                match name {
+                                    PropertyName::Literal(ident) => {
+                                        self.emit_get_property_by_name(
+                                            &dst,
+                                            None,
+                                            object,
+                                            ident.sym(),
                                         );
-                                        self.register_allocator.dealloc(key);
+                                        let key = self.register_allocator.alloc();
+                                        self.emit_store_interned_string(ident.sym(), &key);
+                                        excluded_keys_registers.push(key);
+                                    }
+                                    PropertyName::Computed(node) => {
+                                        let key = self.register_allocator.alloc();
+                                        self.compile_expr(node, &key);
+                                        if rest_exits {
+                                            self.emit_get_property_by_value_push_ic(
+                                                dst.variable(),
+                                                key.variable(),
+                                                object.variable(),
+                                                object.variable(),
+                                            );
+                                            excluded_keys_registers.push(key);
+                                        } else {
+                                            self.emit_get_property_by_value_ic(
+                                                dst.variable(),
+                                                key.variable(),
+                                                object.variable(),
+                                                object.variable(),
+                                            );
+                                            self.register_allocator.dealloc(key);
+                                        }
                                     }
                                 }
-                            }
 
-                            if let Some(init) = default_init {
-                                let skip = self.jump_if_not_undefined(&dst);
-                                self.compile_expr(init, &dst);
-                                self.patch_jump(skip);
-                            }
+                                if let Some(init) = default_init {
+                                    let skip = self.jump_if_not_undefined(&dst);
+                                    self.compile_expr(init, &dst);
+                                    self.patch_jump(skip);
+                                }
 
-                            let name = ident.to_js_string(self.interner());
-                            self.emit_binding_at(def, name, Some(ident.span().start()), &dst);
+                                let name = ident.to_js_string(self.interner());
+                                self.emit_binding_at(def, name, Some(ident.span().start()), &dst);
+                            }
                             self.register_allocator.dealloc(dst);
                         }
                         //  BindingRestProperty : ... BindingIdentifier
@@ -241,17 +308,18 @@ impl ByteCompiler<'_> {
                 self.bytecode
                     .emit_maybe_exception(has_exception.variable(), exception.variable());
 
+                let is_return = self.jump_if_false(&has_exception);
+                self.register_allocator.dealloc(has_exception);
+
                 let iterator_close_handler = self.push_handler();
                 self.iterator_close(false);
                 self.patch_handler(iterator_close_handler);
 
-                let jump = self.jump_if_false(&has_exception);
-                self.register_allocator.dealloc(has_exception);
-
                 self.bytecode.emit_throw(exception.variable());
                 self.register_allocator.dealloc(exception);
 
-                self.patch_jump(jump);
+                self.patch_jump(is_return);
+                self.iterator_close(false);
                 self.bytecode.emit_re_throw();
 
                 self.patch_jump(no_exception_thrown);

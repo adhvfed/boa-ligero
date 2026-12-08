@@ -147,6 +147,15 @@ where
                             Arguments::new(self.allow_yield, self.allow_await)
                                 .parse(cursor, interner)?
                         }
+                        Some(next)
+                            if next.kind() == &TokenKind::Punctuator(Punctuator::Optional) =>
+                        {
+                            return Err(Error::unexpected(
+                                next.to_string(interner),
+                                next.span(),
+                                "optional chaining is not allowed in new expressions",
+                            ));
+                        }
                         _ => (Box::default(), lhs_inner.span(), false),
                     };
                     let call_node = Call::new(

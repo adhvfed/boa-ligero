@@ -423,16 +423,6 @@ impl ByteCompiler<'_> {
 
         let mut static_elements = Vec::new();
 
-        if let Some(scope) = class.name_scope {
-            let binding = scope.get_identifier_reference(class_name.clone());
-            let index = self.insert_binding(binding);
-            self.emit_binding_access(
-                BindingAccessOpcode::PutLexicalValue,
-                &index,
-                &class_register,
-            );
-        }
-
         let field_plan = plan_fields(class.elements);
         for (element_index, element) in class.elements.iter().enumerate() {
             match &field_plan[element_index] {
@@ -894,6 +884,16 @@ impl ByteCompiler<'_> {
                     static_elements.push(StaticElement::StaticBlock(code));
                 }
             }
+        }
+
+        if let Some(scope) = class.name_scope {
+            let binding = scope.get_identifier_reference(class_name.clone());
+            let index = self.insert_binding(binding);
+            self.emit_binding_access(
+                BindingAccessOpcode::PutLexicalValue,
+                &index,
+                &class_register,
+            );
         }
 
         for element in static_elements {

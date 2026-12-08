@@ -27,6 +27,8 @@ bitflags! {
         /// The binding has its value before any code reads it, although it is lexical: a
         /// parameter of a function without parameter expressions, or `arguments`.
         const INITIALIZED = 1 << 6;
+        /// A simple `catch (ident)` parameter binding (Annex B.3.5 allows `var` / block function shadowing).
+        const CATCH_IDENTIFIER = 1 << 7;
     }
 }
 
@@ -48,6 +50,9 @@ impl BindingFlags {
     }
     fn is_eval(self) -> bool {
         self.contains(BindingFlags::EVAL)
+    }
+    fn is_catch_identifier(self) -> bool {
+        self.contains(BindingFlags::CATCH_IDENTIFIER)
     }
     /// Whether every read of the binding finds a value.
     fn is_always_initialized(self) -> bool {
@@ -167,6 +172,9 @@ impl Binding {
     }
     fn is_eval(&self) -> bool {
         self.flags.is_eval()
+    }
+    fn is_catch_identifier(&self) -> bool {
+        self.flags.is_catch_identifier()
     }
 }
 
@@ -313,6 +321,17 @@ impl Scope {
             .borrow()
             .get(name, name_hash(name))
             .is_some_and(Binding::is_lex)
+    }
+
+    /// Check if the scope has a lexical binding with the given name that blocks
+    /// Annex B.3.3 block-level function hoisting (excludes simple `catch (e)` bindings).
+    #[must_use]
+    pub fn has_annex_b_blocking_lex_binding(&self, name: &JsString) -> bool {
+        self.inner
+            .bindings
+            .borrow()
+            .get(name, name_hash(name))
+            .is_some_and(|b| b.is_lex() && !b.is_catch_identifier())
     }
 
     /// Check if the scope has a binding with the given name.
@@ -584,6 +603,17 @@ impl Scope {
             bindings.list[position]
                 .flags
                 .insert(BindingFlags::INITIALIZED);
+        }
+    }
+
+    /// Marks a simple `catch (ident)` parameter binding.
+    pub(crate) fn mark_catch_identifier(&self, name: &JsString) {
+        let hash = name_hash(name);
+        let mut bindings = self.inner.bindings.borrow_mut();
+        if let Some(position) = bindings.position(name, hash) {
+            bindings.list[position]
+                .flags
+                .insert(BindingFlags::CATCH_IDENTIFIER);
         }
     }
 
@@ -935,7 +965,7 @@ impl FunctionScopes {
             .list
             .first()
             .as_ref()
-            .is_some_and(|b| b.name == "arguments" && b.is_accessed())
+            .is_some_and(|b| b.name == "arguments" && (b.is_accessed() || b.escapes()))
         {
             return true;
         }
@@ -948,7 +978,7 @@ impl FunctionScopes {
                 .list
                 .first()
                 .as_ref()
-                .is_some_and(|b| b.name == "arguments" && b.is_accessed())
+                .is_some_and(|b| b.name == "arguments" && (b.is_accessed() || b.escapes()))
         {
             return true;
         }

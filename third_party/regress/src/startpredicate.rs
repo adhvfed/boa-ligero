@@ -123,7 +123,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
 
         Node::Empty => arbitrary,
         Node::Goal => arbitrary,
-        Node::BackRef(..) | Node::DuplicateNamedBackRef(..) => arbitrary,
+        Node::BackRef { .. } | Node::DuplicateNamedBackRef { .. } => arbitrary,
 
         Node::CharSet(chars) => {
             // Pick the first bytes out.
@@ -253,8 +253,8 @@ pub(crate) fn start_char_from_ir(node: &Node) -> Option<crate::insn::StartChar> 
             Node::Char { icase: true, .. }
             | Node::MatchAny
             | Node::MatchAnyExceptLineTerminator
-            | Node::BackRef(..)
-            | Node::DuplicateNamedBackRef(..) => StartSet::Any,
+            | Node::BackRef { .. }
+            | Node::DuplicateNamedBackRef { .. } => StartSet::Any,
             Node::CharSet(chars) => {
                 if chars.is_empty() {
                     return StartSet::Any;
@@ -455,7 +455,7 @@ pub(crate) fn required_literal_info(node: &Node) -> RequiredLiterals {
                 let total = w.checked_mul(max_iters)?;
                 (total <= MAX_BOUNDED_PREFIX).then_some(total)
             }
-            Node::BackRef(..) | Node::DuplicateNamedBackRef(..) => None,
+            Node::BackRef { .. } | Node::DuplicateNamedBackRef { .. } => None,
         }
     }
 

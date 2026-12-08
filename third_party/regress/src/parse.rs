@@ -353,14 +353,21 @@ fn make_bracket_class(ct: CharacterClassType, positive: bool, icase: bool) -> ir
     ir::Node::Bracket(BracketContents { invert: false, cps })
 }
 
-fn add_class_atom(bc: &mut BracketContents, atom: ClassAtom) {
+fn add_class_atom(bc: &mut BracketContents, atom: ClassAtom, unicode_icase: bool) {
     match atom {
         ClassAtom::CodePoint(c) => bc.cps.add_one(c),
         ClassAtom::CharacterClass {
             class_type,
             positive,
         } => {
-            bc.cps.add_set(codepoints_from_class(class_type, positive));
+            let mut cps = codepoints_from_class_positive(class_type);
+            if unicode_icase {
+                cps = unicode::add_icase_code_points(cps);
+            }
+            if !positive {
+                cps = cps.inverted();
+            }
+            bc.cps.add_set(cps);
         }
         ClassAtom::Range { iv, negate } => {
             if negate {
@@ -478,7 +485,7 @@ where
     /// Fold a character if icase.
     fn fold_if_icase(&self, c: u32) -> u32 {
         if self.flags.icase {
-            unicode::fold_code_point(c, self.flags.unicode)
+            unicode::fold_code_point(c, self.flags.unicode || self.flags.unicode_sets)
         } else {
             c
         }
@@ -591,12 +598,18 @@ where
                         // Term :: Assertion :: \b
                         'b' => {
                             self.consume('b');
-                            result.push(ir::Node::WordBoundary { invert: false });
+                            result.push(ir::Node::WordBoundary {
+                                invert: false,
+                                icase: self.flags.icase,
+                            });
                         }
                         // Term :: Assertion :: \B
                         'B' => {
                             self.consume('B');
-                            result.push(ir::Node::WordBoundary { invert: true });
+                            result.push(ir::Node::WordBoundary {
+                                invert: true,
+                                icase: self.flags.icase,
+                            });
                         }
                         // Term :: Atom :: \ AtomEscape :: CharacterEscape :: c AsciiLetter
                         // Term :: ExtendedAtom :: \ [lookahead = c]
@@ -882,12 +895,18 @@ where
                 Some(']') => {
                     self.consume(']');
                     if self.flags.icase {
-                        result.cps = unicode::add_icase_code_points(result.cps);
+                        result.cps = if self.flags.unicode || self.flags.unicode_sets {
+                            unicode::add_icase_code_points(result.cps)
+                        } else {
+                            unicode::add_icase_code_points_non_unicode(result.cps)
+                        };
                     }
                     return Ok(ir::Node::Bracket(result));
                 }
                 _ => {}
             }
+
+            let unicode_icase = (self.flags.unicode || self.flags.unicode_sets) && self.flags.icase;
 
             // Parse a code point or character class.
             let Some(first) = self.try_consume_bracket_class_atom()? else {
@@ -896,14 +915,18 @@ where
 
             // Check for a dash; we may have a range.
             if !self.try_consume('-') {
-                add_class_atom(&mut result, first);
+                add_class_atom(&mut result, first, unicode_icase);
                 continue;
             }
 
             let Some(second) = self.try_consume_bracket_class_atom()? else {
                 // No second atom. For example: [a-].
-                add_class_atom(&mut result, first);
-                add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
+                add_class_atom(&mut result, first, unicode_icase);
+                add_class_atom(
+                    &mut result,
+                    ClassAtom::CodePoint(u32::from('-')),
+                    unicode_icase,
+                );
                 continue;
             };
 
@@ -928,9 +951,13 @@ where
             }
 
             // If it does not match a range treat as any match single characters.
-            add_class_atom(&mut result, first);
-            add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
-            add_class_atom(&mut result, second);
+            add_class_atom(&mut result, first, unicode_icase);
+            add_class_atom(
+                &mut result,
+                ClassAtom::CodePoint(u32::from('-')),
+                unicode_icase,
+            );
+            add_class_atom(&mut result, second, unicode_icase);
         }
     }
 
@@ -1038,10 +1065,9 @@ where
                         self.consume(ec);
                         let negate = ec == 'P' as u32;
                         match self.try_consume_unicode_property_escape()? {
-                            PropertyEscapeKind::CharacterClass(s) => Ok(Some(ClassAtom::Range {
-                                iv: CodePointSet::from_sorted_disjoint_intervals(s.to_vec()),
-                                negate,
-                            })),
+                            PropertyEscapeKind::CharacterClass(iv) => {
+                                Ok(Some(ClassAtom::Range { iv, negate }))
+                            }
                             PropertyEscapeKind::StringSet(_) => error("Invalid property escape"),
                         }
                     }
@@ -1296,16 +1322,18 @@ where
                     // CharacterClassEscape :: W
                     0x57 /* W */ => {
                         self.consume('W');
-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, false)))
+                        let mut cps = codepoints_from_class_positive(CharacterClassType::Words);
+                        if self.flags.icase {
+                            cps = unicode::add_icase_code_points(cps);
+                        }
+                        Ok(CharacterClassEscape(cps.inverted()))
                     }
                     // CharacterClassEscape :: [+UnicodeMode] p{ UnicodePropertyValueExpression }
                     0x70 /* p */ => {
                         self.consume('p');
                         match self.try_consume_unicode_property_escape()? {
-                            PropertyEscapeKind::CharacterClass(intervals) => {
-                                Ok(CharacterClassEscape(CodePointSet::from_sorted_disjoint_intervals(
-                                    intervals.to_vec(),
-                                )))
+                            PropertyEscapeKind::CharacterClass(cps) => {
+                                Ok(CharacterClassEscape(cps))
                             }
                             PropertyEscapeKind::StringSet(_) if negate_set => error("Invalid character escape"),
                             PropertyEscapeKind::StringSet(strings) => {
@@ -1317,10 +1345,11 @@ where
                     0x50 /* P */ => {
                         self.consume('P');
                         match self.try_consume_unicode_property_escape()? {
-                            PropertyEscapeKind::CharacterClass(s) => {
-                                Ok(CharacterClassEscape(CodePointSet::from_sorted_disjoint_intervals(
-                                    s.to_vec(),
-                                ).inverted()))
+                            PropertyEscapeKind::CharacterClass(mut cps) => {
+                                if self.flags.icase {
+                                    cps = unicode::add_icase_code_points(cps);
+                                }
+                                Ok(CharacterClassEscape(cps.inverted()))
                             }
                             PropertyEscapeKind::StringSet(_) => error("Invalid character escape"),
                         }
@@ -1563,7 +1592,9 @@ where
             }
             // CharacterEscape :: RegExpUnicodeEscapeSequence
             'u' => {
-                if let Some(c) = self.try_escape_unicode_sequence() {
+                if let Some(c) =
+                    self.try_escape_unicode_sequence(self.flags.unicode || self.flags.unicode_sets)
+                {
                     Ok(c)
                 } else if !self.flags.unicode {
                     // CharacterEscape :: IdentityEscape :: SourceCharacterIdentityEscape
@@ -1626,7 +1657,7 @@ where
                 Ok(make_bracket_class(
                     CharacterClassType::Digits,
                     c == 'd' as u32,
-                    self.flags.icase,
+                    (self.flags.unicode || self.flags.unicode_sets) && self.flags.icase,
                 ))
             }
 
@@ -1635,7 +1666,7 @@ where
                 Ok(make_bracket_class(
                     CharacterClassType::Spaces,
                     c == 's' as u32,
-                    self.flags.icase,
+                    (self.flags.unicode || self.flags.unicode_sets) && self.flags.icase,
                 ))
             }
 
@@ -1644,7 +1675,7 @@ where
                 Ok(make_bracket_class(
                     CharacterClassType::Words,
                     c == 'w' as u32,
-                    self.flags.icase,
+                    (self.flags.unicode || self.flags.unicode_sets) && self.flags.icase,
                 ))
             }
 
@@ -1655,11 +1686,23 @@ where
                 let negate = c == 'P' as u32;
                 let property_escape = self.try_consume_unicode_property_escape()?;
                 match property_escape {
-                    PropertyEscapeKind::CharacterClass(s) => {
-                        Ok(ir::Node::Bracket(BracketContents {
-                            invert: negate,
-                            cps: CodePointSet::from_sorted_disjoint_intervals(s.to_vec()),
-                        }))
+                    PropertyEscapeKind::CharacterClass(mut cps) => {
+                        if !negate {
+                            if self.flags.icase {
+                                cps = unicode::add_icase_code_points(cps);
+                            }
+                            Ok(ir::Node::Bracket(BracketContents { invert: false, cps }))
+                        } else if self.flags.unicode_sets {
+                            if self.flags.icase {
+                                cps = unicode::add_icase_code_points(cps);
+                            }
+                            Ok(ir::Node::Bracket(BracketContents { invert: true, cps }))
+                        } else if self.flags.icase {
+                            cps = unicode::add_icase_code_points(cps.inverted());
+                            Ok(ir::Node::Bracket(BracketContents { invert: false, cps }))
+                        } else {
+                            Ok(ir::Node::Bracket(BracketContents { invert: true, cps }))
+                        }
                     }
                     PropertyEscapeKind::StringSet(_) if negate => error("Invalid character escape"),
                     PropertyEscapeKind::StringSet(strings) => Ok(make_alt(
@@ -1669,7 +1712,7 @@ where
                                 ir::Node::Cat(
                                     s.iter()
                                         .map(|c| ir::Node::Char {
-                                            c: *c,
+                                            c: self.fold_if_icase(*c),
                                             icase: self.flags.icase,
                                         })
                                         .collect(),
@@ -1685,7 +1728,10 @@ where
             '1'..='9' if self.flags.unicode => {
                 let group = self.try_consume_decimal_integer_literal().unwrap();
                 if group <= self.group_count_max as usize {
-                    Ok(ir::Node::BackRef(group as u32))
+                    Ok(ir::Node::BackRef {
+                        group: group as u32,
+                        icase: self.flags.icase,
+                    })
                 } else {
                     error("Invalid character escape")
                 }
@@ -1699,7 +1745,10 @@ where
                 let group = self.try_consume_decimal_integer_literal().unwrap();
 
                 if group <= self.group_count_max as usize {
-                    Ok(ir::Node::BackRef(group as u32))
+                    Ok(ir::Node::BackRef {
+                        group: group as u32,
+                        icase: self.flags.icase,
+                    })
                 } else {
                     self.input = input;
                     let c = self.consume_character_escape()?;
@@ -1731,9 +1780,15 @@ where
                     0 => unreachable!("Should not have empty indices for group name"),
                     1 => {
                         // Common case of a backref matching a single group.
-                        ir::Node::BackRef(group_indices[0] + 1)
+                        ir::Node::BackRef {
+                            group: group_indices[0] + 1,
+                            icase: self.flags.icase,
+                        }
                     }
-                    _ => ir::Node::DuplicateNamedBackRef(group_indices.as_slice().into()),
+                    _ => ir::Node::DuplicateNamedBackRef {
+                        groups: group_indices.as_slice().into(),
+                        icase: self.flags.icase,
+                    },
                 };
                 Ok(node)
             }
@@ -1758,33 +1813,31 @@ where
     }
 
     #[allow(clippy::branches_sharing_code)]
-    fn try_escape_unicode_sequence(&mut self) -> Option<u32> {
-        let mut orig_input = self.input.clone();
+    fn try_escape_unicode_sequence(&mut self, unicode_mode: bool) -> Option<u32> {
+        let orig_input = self.input.clone();
 
-        // Support \u{X..X} (Unicode CodePoint)
-        if self.try_consume('{') {
+        // Support \u{X..X} (Unicode CodePoint) only in Unicode/UnicodeSets mode (or group names).
+        if unicode_mode && self.try_consume('{') {
             let mut s = String::new();
             loop {
                 match self.next().and_then(char::from_u32) {
                     Some('}') => break,
-                    Some(c) => s.push(c),
-                    None => {
-                        // Surrogates not supported in code point escapes.
+                    Some(c) if c.is_ascii_hexdigit() => s.push(c),
+                    _ => {
                         self.input = orig_input;
                         return None;
                     }
                 }
             }
 
-            match u32::from_str_radix(&s, 16) {
-                Ok(u) => {
-                    if u > 0x10_FFFF {
-                        self.input = orig_input;
-                        None
-                    } else {
-                        Some(u)
-                    }
-                }
+            let trimmed = s.trim_start_matches('0');
+            if s.is_empty() {
+                self.input = orig_input;
+                return None;
+            }
+            let hex = if trimmed.is_empty() { "0" } else { trimmed };
+            match u32::from_str_radix(hex, 16) {
+                Ok(u) if u <= 0x10_FFFF => Some(u),
                 _ => {
                     self.input = orig_input;
                     None
@@ -1794,24 +1847,26 @@ where
             // Hex4Digits
             let mut s = String::new();
             for _ in 0..4 {
-                if let Some(c) = self.next().and_then(char::from_u32) {
+                if let Some(c) = self.next().and_then(char::from_u32)
+                    && c.is_ascii_hexdigit()
+                {
                     s.push(c);
                 } else {
-                    // Surrogates are not hex digits.
+                    // Surrogates and non-hex characters are not hex digits.
                     self.input = orig_input;
                     return None;
                 }
             }
             match u16::from_str_radix(&s, 16) {
                 Ok(u) => {
-                    if (0xD800..=0xDBFF).contains(&u) {
-                        // Found a high surrogate. Try to parse a low surrogate next
-                        // to see if we can rebuild the original `char`
+                    if unicode_mode && (0xD800..=0xDBFF).contains(&u) {
+                        // Found a high surrogate in Unicode mode. Try to parse a low surrogate
+                        // escape (\uXXXX) next to see if we can rebuild the original `char`.
+                        let before_trail = self.input.clone();
 
                         if !self.try_consume_str("\\u") {
                             return Some(u as u32);
                         }
-                        orig_input = self.input.clone();
 
                         // A poor man's try block to handle the backtracking
                         // in a single place instead of every time we want to return.
@@ -1830,7 +1885,7 @@ where
                         })();
 
                         result.or_else(|| {
-                            self.input = orig_input;
+                            self.input = before_trail;
                             Some(u as u32)
                         })
                     } else {
@@ -1857,7 +1912,10 @@ where
 
         if let Some(mut c) = self.next().and_then(char::from_u32) {
             if c == '\\' && self.try_consume('u') {
-                if let Some(escaped) = self.try_escape_unicode_sequence().and_then(char::from_u32) {
+                if let Some(escaped) = self
+                    .try_escape_unicode_sequence(true)
+                    .and_then(char::from_u32)
+                {
                     c = escaped;
                 } else {
                     self.input = orig_input;
@@ -1879,8 +1937,9 @@ where
         loop {
             if let Some(mut c) = self.next().and_then(char::from_u32) {
                 if c == '\\' && self.try_consume('u') {
-                    if let Some(escaped) =
-                        self.try_escape_unicode_sequence().and_then(char::from_u32)
+                    if let Some(escaped) = self
+                        .try_escape_unicode_sequence(true)
+                        .and_then(char::from_u32)
                     {
                         c = escaped;
                     } else {

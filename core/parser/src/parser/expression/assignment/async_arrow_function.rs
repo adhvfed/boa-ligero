@@ -263,11 +263,15 @@ impl AsyncArrowFunction {
             )));
         }
 
-        if body.strict() && !params.is_simple() {
-            return Err(Error::lex(LexError::Syntax(
-                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
-                params_start_position,
-            )));
+        if body.strict() {
+            if !params.is_simple() {
+                return Err(Error::lex(LexError::Syntax(
+                    "Illegal 'use strict' directive in function with non-simple parameter list"
+                        .into(),
+                    params_start_position,
+                )));
+            }
+            crate::parser::check_strict_params(&params, params_start_position)?;
         }
 
         name_in_lexically_declared_names(

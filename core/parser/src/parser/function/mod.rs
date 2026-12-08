@@ -491,11 +491,16 @@ impl FunctionStatementList {
                 .start()
         };
 
+        let break_tokens: &[TokenKind] = if self.parse_full_input {
+            &[]
+        } else {
+            &FUNCTION_BREAK_TOKENS
+        };
         let (body, end) = StatementList::new(
             self.allow_yield,
             self.allow_await,
             true,
-            &FUNCTION_BREAK_TOKENS,
+            break_tokens,
             true,
             false,
         )

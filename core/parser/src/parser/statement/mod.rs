@@ -374,6 +374,7 @@ impl StatementList {
                                 == EscapeSequence::empty()
                             {
                                 cursor.set_strict(true);
+                                cursor.check_strict_buffered_tokens()?;
                                 strict = true;
 
                                 directives_stack.pop();
@@ -790,14 +791,18 @@ where
                 }
             }
 
-            if let Some(peek_token) = cursor.peek(0, interner)?
-                && peek_token.kind() == &TokenKind::Punctuator(Punctuator::Comma)
-            {
-                cursor.expect(
-                    TokenKind::Punctuator(Punctuator::Comma),
+            let next = cursor.peek(0, interner).or_abrupt()?;
+            if next.kind() == &TokenKind::Punctuator(Punctuator::CloseBlock) {
+                continue;
+            }
+            if cursor.next_if(Punctuator::Comma, interner)?.is_none() {
+                let next_token = cursor.next(interner).or_abrupt()?;
+                return Err(Error::expected(
+                    [",".to_owned(), "}".to_owned()],
+                    next_token.to_string(interner),
+                    next_token.span(),
                     "object binding pattern",
-                    interner,
-                )?;
+                ));
             }
         }
     }

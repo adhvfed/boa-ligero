@@ -90,6 +90,7 @@ pub struct CallFrameLocation {
 pub(crate) enum BindingReference {
     Global { ic_index: u32 },
     Locator(BindingLocator),
+    Unresolvable(JsString),
 }
 
 /// The place in the caller that receives a frame's result.

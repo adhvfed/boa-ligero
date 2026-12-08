@@ -187,7 +187,9 @@ impl ThisForObjectEnvironmentName {
             {
                 object.clone().into()
             }
-            BindingReference::Locator(_) | BindingReference::Global { .. } => JsValue::undefined(),
+            BindingReference::Locator(_)
+            | BindingReference::Global { .. }
+            | BindingReference::Unresolvable(_) => JsValue::undefined(),
         };
         context.vm.set_register(dst.into(), this);
         Ok(())

@@ -21,7 +21,7 @@ use crate::{
     source::ReadChar,
 };
 use boa_ast::{
-    Position, StatementList,
+    Position, Spanned, StatementList,
     function::{FormalParameterList, FunctionBody},
     operations::{
         ContainsSymbol, all_private_identifiers_valid, check_labels, contains,
@@ -265,7 +265,16 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         allow_yield: bool,
         allow_await: bool,
     ) -> ParseResult<FormalParameterList> {
-        FormalParameters::new(allow_yield, allow_await).parse(&mut self.cursor, interner)
+        let params =
+            FormalParameters::new(allow_yield, allow_await).parse(&mut self.cursor, interner)?;
+        if let Some(token) = self.cursor.peek(0, interner)? {
+            return Err(Error::unexpected(
+                token.to_string(interner),
+                token.span(),
+                "formal parameters",
+            ));
+        }
+        Ok(params)
     }
 }
 
@@ -579,6 +588,31 @@ fn name_in_lexically_declared_names(
                 position,
             ));
         }
+    }
+    Ok(())
+}
+
+/// Checks that a `BindingIdentifier` is not `eval`, `arguments`, or a strict-mode
+/// future reserved word.
+pub(crate) fn check_strict_binding_identifier(sym: Sym, position: Position) -> ParseResult<()> {
+    if [Sym::EVAL, Sym::ARGUMENTS].contains(&sym)
+        || boa_ast::expression::RESERVED_IDENTIFIERS_STRICT.contains(&sym)
+    {
+        return Err(Error::lex(crate::lexer::Error::Syntax(
+            "unexpected strict mode reserved word or 'eval'/'arguments' identifier".into(),
+            position,
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that all bound parameter names are valid strict-mode `BindingIdentifier`s.
+pub(crate) fn check_strict_params(
+    params: &FormalParameterList,
+    position: Position,
+) -> ParseResult<()> {
+    for name in boa_ast::operations::bound_names(params) {
+        check_strict_binding_identifier(name, position)?;
     }
     Ok(())
 }

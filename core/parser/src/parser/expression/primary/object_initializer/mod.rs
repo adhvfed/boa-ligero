@@ -410,23 +410,18 @@ where
                 let body = FunctionBody::new(false, false, "set method definition")
                     .parse(cursor, interner)?;
 
-                // Catch early error for BindingIdentifier.
-                if body.strict() && contains(&params, ContainsSymbol::EvalOrArguments) {
-                    return Err(Error::lex(LexError::Syntax(
-                        "unexpected identifier 'eval' or 'arguments' in strict mode".into(),
-                        params_start_position,
-                    )));
-                }
-
                 // It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                 // and IsSimpleParameterList of PropertySetParameterList is false.
                 // https://tc39.es/ecma262/#sec-method-definitions-static-semantics-early-errors
-                if body.strict() && !params.is_simple() {
-                    return Err(Error::lex(LexError::Syntax(
-                        "Illegal 'use strict' directive in function with non-simple parameter list"
-                            .into(),
-                        params_start_position,
-                    )));
+                if body.strict() {
+                    if !params.is_simple() {
+                        return Err(Error::lex(LexError::Syntax(
+                            "Illegal 'use strict' directive in function with non-simple parameter list"
+                                .into(),
+                            params_start_position,
+                        )));
+                    }
+                    crate::parser::check_strict_params(&params, params_start_position)?;
                 }
 
                 // It is a Syntax Error if any element of the BoundNames of PropertySetParameterList also
@@ -485,12 +480,15 @@ where
 
                 // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
                 // and IsSimpleParameterList of UniqueFormalParameters is false.
-                if body.strict() && !params.is_simple() {
-                    return Err(Error::lex(LexError::Syntax(
-                        "Illegal 'use strict' directive in function with non-simple parameter list"
-                            .into(),
-                        params_start_position,
-                    )));
+                if body.strict() {
+                    if !params.is_simple() {
+                        return Err(Error::lex(LexError::Syntax(
+                            "Illegal 'use strict' directive in function with non-simple parameter list"
+                                .into(),
+                            params_start_position,
+                        )));
+                    }
+                    crate::parser::check_strict_params(&params, params_start_position)?;
                 }
 
                 // It is a Syntax Error if any element of the BoundNames of FormalParameters also occurs in the
@@ -751,11 +749,15 @@ where
 
         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
         // and IsSimpleParameterList of UniqueFormalParameters is false.
-        if body.strict() && !params.is_simple() {
-            return Err(Error::lex(LexError::Syntax(
-                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
-                body_start,
-            )));
+        if body.strict() {
+            if !params.is_simple() {
+                return Err(Error::lex(LexError::Syntax(
+                    "Illegal 'use strict' directive in function with non-simple parameter list"
+                        .into(),
+                    body_start,
+                )));
+            }
+            crate::parser::check_strict_params(&params, params_start_position)?;
         }
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters also
@@ -850,11 +852,15 @@ where
 
         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of FunctionBody is true
         // and IsSimpleParameterList of UniqueFormalParameters is false.
-        if body.strict() && !params.is_simple() {
-            return Err(Error::lex(LexError::Syntax(
-                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
-                body_start,
-            )));
+        if body.strict() {
+            if !params.is_simple() {
+                return Err(Error::lex(LexError::Syntax(
+                    "Illegal 'use strict' directive in function with non-simple parameter list"
+                        .into(),
+                    body_start,
+                )));
+            }
+            crate::parser::check_strict_params(&params, params_start_position)?;
         }
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters
@@ -925,11 +931,15 @@ where
 
         // Early Error: It is a Syntax Error if FunctionBodyContainsUseStrict of AsyncFunctionBody
         // is true and IsSimpleParameterList of UniqueFormalParameters is false.
-        if body.strict() && !params.is_simple() {
-            return Err(Error::lex(LexError::Syntax(
-                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
-                body_start,
-            )));
+        if body.strict() {
+            if !params.is_simple() {
+                return Err(Error::lex(LexError::Syntax(
+                    "Illegal 'use strict' directive in function with non-simple parameter list"
+                        .into(),
+                    body_start,
+                )));
+            }
+            crate::parser::check_strict_params(&params, params_start_position)?;
         }
 
         // Early Error: It is a Syntax Error if any element of the BoundNames of UniqueFormalParameters

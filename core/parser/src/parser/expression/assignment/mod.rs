@@ -224,12 +224,15 @@ where
 
                     // Early Error: It is a Syntax Error if ConciseBodyContainsUseStrict of ConciseBody is true
                     // and IsSimpleParameterList of ArrowParameters is false.
-                    if body.strict() && !parameters.is_simple() {
-                        return Err(Error::lex(LexError::Syntax(
-                        "Illegal 'use strict' directive in function with non-simple parameter list"
-                            .into(),
-                        position,
-                    )));
+                    if body.strict() {
+                        if !parameters.is_simple() {
+                            return Err(Error::lex(LexError::Syntax(
+                                "Illegal 'use strict' directive in function with non-simple parameter list"
+                                    .into(),
+                                position,
+                            )));
+                        }
+                        crate::parser::check_strict_params(&parameters, position)?;
                     }
 
                     // It is a Syntax Error if any element of the BoundNames of ArrowParameters
@@ -325,7 +328,7 @@ where
                             if (assignop == AssignOp::BoolAnd
                                 || assignop == AssignOp::BoolOr
                                 || assignop == AssignOp::Coalesce)
-                                && let AssignTarget::Identifier(ident) = target
+                                && let Expression::Identifier(ident) = lhs
                             {
                                 rhs.set_anonymous_function_definition_name(&ident);
                             }

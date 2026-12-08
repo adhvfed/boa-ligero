@@ -25,6 +25,8 @@ pub struct Token {
     span: Span,
     /// The token linear position in the original source code.
     linear_span: LinearSpan,
+    /// Whether this numeric literal used legacy octal or leading-zero decimal syntax.
+    legacy_octal: bool,
 }
 
 impl Token {
@@ -36,6 +38,7 @@ impl Token {
             kind,
             span,
             linear_span,
+            legacy_octal: false,
         }
     }
 
@@ -52,6 +55,21 @@ impl Token {
             Span::new(start.position(), end.position()),
             LinearSpan::new(start.linear_position(), end.linear_position()),
         )
+    }
+
+    /// Marks this token as a legacy octal or leading-zero decimal numeric literal.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_legacy_octal(mut self) -> Self {
+        self.legacy_octal = true;
+        self
+    }
+
+    /// Returns whether this token is a legacy octal or leading-zero decimal numeric literal.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_legacy_octal(&self) -> bool {
+        self.legacy_octal
     }
 
     /// Gets the kind of the token.

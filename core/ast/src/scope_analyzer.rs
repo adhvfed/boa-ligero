@@ -615,6 +615,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 Binding::Identifier(ident) => {
                     let ident = ident.to_js_string(self.interner);
                     drop(scope.create_mutable_binding(ident.clone(), false));
+                    scope.mark_catch_identifier(&ident);
                 }
                 Binding::Pattern(pattern) => {
                     for ident in bound_names(pattern) {

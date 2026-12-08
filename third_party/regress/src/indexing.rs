@@ -1897,26 +1897,47 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         range: Range<Self::Position>,
     ) -> bool {
         let len = range.end - range.start;
-        let (start, end) = if Dir::FORWARD {
+        let (start, end, next_pos) = if Dir::FORWARD {
             if let Some(end) = self.try_move_right(*pos, len) {
-                let start = *pos;
-                *pos = end;
-                (start, end)
+                (*pos, end, end)
             } else {
                 return false;
             }
         } else if let Some(start) = self.try_move_left(*pos, len) {
-            let end = *pos;
-            *pos = start;
-            (start, end)
+            (start, *pos, start)
         } else {
             return false;
         };
 
-        let new_range = &self.input[self.pos_to_offset(start)..self.pos_to_offset(end)];
+        let start_off = self.pos_to_offset(start);
+        let end_off = self.pos_to_offset(end);
+        let new_range = &self.input[start_off..end_off];
         let old_range = &self.input[self.pos_to_offset(range.start)..self.pos_to_offset(range.end)];
 
-        new_range == old_range
+        if new_range != old_range {
+            return false;
+        }
+
+        // In Unicode mode, a non-empty backreference match must not split a surrogate pair
+        // at either boundary (e.g. a lone lead surrogate matching the lead half of a pair,
+        // or a lone trail surrogate matching the trail half of a pair).
+        if start_off < end_off {
+            if start_off > 0
+                && Self::is_high_surrogate(self.input[start_off - 1])
+                && Self::is_low_surrogate(self.input[start_off])
+            {
+                return false;
+            }
+            if end_off < self.input.len()
+                && Self::is_high_surrogate(self.input[end_off - 1])
+                && Self::is_low_surrogate(self.input[end_off])
+            {
+                return false;
+            }
+        }
+
+        *pos = next_pos;
+        true
     }
 
     fn match_bytes<const N: usize, Dir: Direction>(

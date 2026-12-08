@@ -195,6 +195,7 @@ impl<R> Tokenizer<R> for NumberLiteral {
 
         let c = cursor.peek_char();
         let mut legacy_octal = false;
+        let mut has_leading_zero_digit = false;
 
         if self.init == b'0' {
             if let Some(ch) = c? {
@@ -266,6 +267,7 @@ impl<R> Tokenizer<R> for NumberLiteral {
                         if let Some(ch) = char::from_u32(byte) {
                             if ch.is_digit(8) {
                                 // LegacyOctalIntegerLiteral, or a number with leading 0s.
+                                has_leading_zero_digit = true;
                                 if cursor.strict() {
                                     // LegacyOctalIntegerLiteral is forbidden with strict mode true.
                                     return Err(Error::syntax(
@@ -292,6 +294,7 @@ impl<R> Tokenizer<R> for NumberLiteral {
                                 // Indicates a numerical digit comes after then 0 but it isn't an octal digit
                                 // so therefore this must be a number with an unneeded leading 0. This is
                                 // forbidden in strict mode.
+                                has_leading_zero_digit = true;
                                 if cursor.strict() {
                                     return Err(Error::syntax(
                                         "leading 0's are not allowed in strict mode",
@@ -420,10 +423,15 @@ impl<R> Tokenizer<R> for NumberLiteral {
             }
         };
 
-        Ok(Token::new_by_position_group(
+        let token = Token::new_by_position_group(
             TokenKind::NumericLiteral(num),
             start_pos,
             cursor.pos_group(),
-        ))
+        );
+        Ok(if has_leading_zero_digit {
+            token.with_legacy_octal()
+        } else {
+            token
+        })
     }
 }

@@ -362,10 +362,12 @@ impl ByteCompiler<'_> {
                         PropertyAccessField::Expr(expr) => {
                             let object = compiler.register_allocator.alloc();
                             let receiver = compiler.register_allocator.alloc();
-                            compiler.super_(&receiver, &object);
+                            compiler.bytecode.emit_this(receiver.variable());
 
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
+
+                            compiler.super_base(&receiver, &object);
 
                             compiler.emit_get_property_by_value_push_ic(
                                 dst.variable(),

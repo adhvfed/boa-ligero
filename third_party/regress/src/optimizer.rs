@@ -92,7 +92,7 @@ fn run_pass<F>(r: &mut Regex, func: &mut F) -> bool
 where
     F: FnMut(&mut Node, &Walk) -> PassAction,
 {
-    let mut p = Pass::new(func, r.flags.unicode);
+    let mut p = Pass::new(func, r.flags.unicode || r.flags.unicode_sets);
     p.run_to_fixpoint(&mut r.node);
     p.changed
 }
@@ -162,7 +162,7 @@ fn remove_empties(n: &mut Node, _w: &Walk) -> PassAction {
         }
         Node::WordBoundary { .. }
         | Node::BackRef { .. }
-        | Node::DuplicateNamedBackRef(..)
+        | Node::DuplicateNamedBackRef { .. }
         | Node::Bracket { .. } => PassAction::Keep,
         Node::LookaroundAssertion {
             negate, contents, ..
@@ -529,9 +529,7 @@ pub fn optimize(r: &mut Regex) {
     loop {
         let mut changed = false;
         changed |= run_pass(r, &mut decat);
-        if r.flags.icase {
-            changed |= run_pass(r, &mut unfold_icase_chars);
-        }
+        changed |= run_pass(r, &mut unfold_icase_chars);
         changed |= run_pass(r, &mut unroll_loops);
         changed |= run_pass(r, &mut promote_1char_loops);
         #[cfg(not(feature = "utf16"))]

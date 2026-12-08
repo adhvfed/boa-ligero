@@ -4,7 +4,7 @@ use crate::{
     parser::ParseResult,
     source::{ReadChar, UTF8SliceInput},
 };
-use boa_ast::{LinearPosition, Position, PositionGroup};
+use boa_ast::{LinearPosition, Position, PositionGroup, Spanned};
 use boa_interner::Interner;
 
 #[cfg(test)]
@@ -107,6 +107,39 @@ where
         self.lexer.set_strict(strict);
     }
 
+    /// Validates any tokens already buffered in the lookahead window against
+    /// strict-mode lexical restrictions (legacy octal/leading-zero numbers and
+    /// legacy octal / non-octal decimal string escapes).
+    pub(super) fn check_strict_buffered_tokens(&self) -> ParseResult<()> {
+        let mut idx = self.read_index;
+        while idx != self.write_index {
+            if let Some(token) = &self.peeked[idx] {
+                if token.is_legacy_octal() {
+                    return Err(Error::general(
+                        "implicit octal literals are not allowed in strict mode",
+                        token.span().start(),
+                    ));
+                }
+                if let TokenKind::StringLiteral((_, escape)) = token.kind() {
+                    if escape.contains(crate::lexer::token::EscapeSequence::LEGACY_OCTAL) {
+                        return Err(Error::general(
+                            "legacy octal escape sequences are not allowed in strict mode",
+                            token.span().start(),
+                        ));
+                    }
+                    if escape.contains(crate::lexer::token::EscapeSequence::NON_OCTAL_DECIMAL) {
+                        return Err(Error::general(
+                            "decimal escape sequences are not allowed in strict mode",
+                            token.span().start(),
+                        ));
+                    }
+                }
+            }
+            idx = (idx + 1) % PEEK_BUF_SIZE;
+        }
+        Ok(())
+    }
+
     pub(super) const fn module(&self) -> bool {
         self.lexer.module()
     }
@@ -136,11 +169,17 @@ where
             "write index went out of bounds"
         );
 
+        let at_start = self.lexer.get_goal() == InputElement::HashbangOrRegExp;
+        if at_start {
+            self.lexer.skip_hashbang(interner)?;
+        }
+
         let previous_index = (self.write_index + PEEK_BUF_SIZE - 1) % PEEK_BUF_SIZE;
 
-        let after_line_terminator = self.peeked[previous_index]
-            .as_ref()
-            .is_some_and(|token| token.kind() == &TokenKind::LineTerminator);
+        let after_line_terminator = at_start
+            || self.peeked[previous_index]
+                .as_ref()
+                .is_some_and(|token| token.kind() == &TokenKind::LineTerminator);
         let slot = &mut self.peeked[self.write_index];
         if after_line_terminator {
             // We don't want to have multiple contiguous line terminators in the buffer, since

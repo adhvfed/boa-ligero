@@ -767,6 +767,7 @@ impl<'ast, T: IdentList> Visitor<'ast> for LexicallyDeclaredNamesVisitor<'_, T> 
             LabelledItem::FunctionDeclaration(f) => {
                 BoundNamesVisitor(self.0).visit_function_declaration(f)
             }
+            LabelledItem::Statement(Statement::Labelled(labelled)) => self.visit_labelled(labelled),
             LabelledItem::Statement(_) => ControlFlow::Continue(()),
         }
     }
@@ -2012,6 +2013,11 @@ impl<'ast> Visitor<'ast> for LexicallyScopedDeclarationsVisitor<'_, 'ast> {
                     .push(LexicallyScopedDeclaration::FunctionDeclaration(f));
             }
 
+            // LabelledItem : Statement (nested LabelledStatement)
+            LabelledItem::Statement(Statement::Labelled(labelled)) => {
+                return self.visit_labelled(labelled);
+            }
+
             // LabelledItem : Statement
             LabelledItem::Statement(_) => {
                 // 1. Return a new empty List.
@@ -2477,6 +2483,41 @@ where
 #[derive(Debug)]
 struct AnnexBFunctionDeclarationNamesVisitor<'a>(&'a mut Vec<Sym>);
 
+impl AnnexBFunctionDeclarationNamesVisitor<'_> {
+    fn retain_from(&mut self, start: usize, mut predicate: impl FnMut(&Sym) -> bool) {
+        let mut write = start;
+        for read in start..self.0.len() {
+            if predicate(&self.0[read]) {
+                self.0[write] = self.0[read];
+                write += 1;
+            }
+        }
+        self.0.truncate(write);
+    }
+
+    fn collect_direct_function_decl(&mut self, item: &StatementListItem) {
+        match item {
+            StatementListItem::Declaration(declaration) => {
+                if let Declaration::FunctionDeclaration(function) = &**declaration {
+                    self.0.push(function.name().sym());
+                }
+            }
+            StatementListItem::Statement(stmt) => {
+                let mut current = stmt.as_ref();
+                while let Statement::Labelled(labelled) = current {
+                    match labelled.item() {
+                        LabelledItem::FunctionDeclaration(function) => {
+                            self.0.push(function.name().sym());
+                            break;
+                        }
+                        LabelledItem::Statement(inner) => current = inner,
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
     type BreakTy = Infallible;
 
@@ -2508,52 +2549,41 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
     }
 
     fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<Self::BreakTy> {
+        let start = self.0.len();
         self.visit(node.statement_list())?;
         for statement in node.statement_list().statements() {
-            if let StatementListItem::Declaration(declaration) = statement
-                && let Declaration::FunctionDeclaration(function) = &**declaration
-            {
-                let name = function.name();
-                self.0.push(name.sym());
-            }
+            self.collect_direct_function_decl(statement);
         }
 
         let lexically_declared_names = lexically_declared_names_legacy(node.statement_list());
 
-        self.0
-            .retain(|name| !lexically_declared_names.contains(&(*name, false)));
+        self.retain_from(start, |name| {
+            !lexically_declared_names.contains(&(*name, false))
+        });
 
         ControlFlow::Continue(())
     }
 
     fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<Self::BreakTy> {
+        let start = self.0.len();
         for case in node.cases() {
             self.visit(case)?;
             for statement in case.body().statements() {
-                if let StatementListItem::Declaration(declaration) = statement
-                    && let Declaration::FunctionDeclaration(function) = &**declaration
-                {
-                    let name = function.name();
-                    self.0.push(name.sym());
-                }
+                self.collect_direct_function_decl(statement);
             }
         }
         if let Some(default) = node.default() {
             self.visit(default)?;
             for statement in default.statements() {
-                if let StatementListItem::Declaration(declaration) = statement
-                    && let Declaration::FunctionDeclaration(function) = declaration.as_ref()
-                {
-                    let name = function.name();
-                    self.0.push(name.sym());
-                }
+                self.collect_direct_function_decl(statement);
             }
         }
 
         let lexically_declared_names = lexically_declared_names_legacy(node);
 
-        self.0
-            .retain(|name| !lexically_declared_names.contains(&(*name, false)));
+        self.retain_from(start, |name| {
+            !lexically_declared_names.contains(&(*name, false))
+        });
 
         ControlFlow::Continue(())
     }
@@ -2561,12 +2591,13 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
     fn visit_try(&mut self, node: &'ast crate::statement::Try) -> ControlFlow<Self::BreakTy> {
         self.visit(node.block())?;
         if let Some(catch) = node.catch() {
+            let start = self.0.len();
             self.visit(catch.block())?;
 
             if let Some(Binding::Pattern(pattern)) = catch.parameter() {
                 let bound_names = bound_names(pattern);
 
-                self.0.retain(|name| !bound_names.contains(name));
+                self.retain_from(start, |name| !bound_names.contains(name));
             }
         }
         if let Some(finally) = node.finally() {
@@ -2597,53 +2628,56 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
     }
 
     fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<Self::BreakTy> {
+        let start = self.0.len();
         self.visit(node.body())?;
 
         if let Some(ForLoopInitializer::Lexical(node)) = node.init() {
             let bound_names = bound_names(&node.declaration);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
 
         ControlFlow::Continue(())
     }
 
     fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<Self::BreakTy> {
+        let start = self.0.len();
         self.visit(node.body())?;
 
         if let IterableLoopInitializer::Let(node) = node.initializer() {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
         if let IterableLoopInitializer::Const(node) = node.initializer() {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
         if let IterableLoopInitializer::Using(node) | IterableLoopInitializer::AwaitUsing(node) =
             node.initializer()
         {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
 
         ControlFlow::Continue(())
     }
 
     fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<Self::BreakTy> {
+        let start = self.0.len();
         self.visit(node.body())?;
 
         if let IterableLoopInitializer::Let(node) = node.initializer() {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
         if let IterableLoopInitializer::Const(node) = node.initializer() {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
         if let IterableLoopInitializer::Using(node) | IterableLoopInitializer::AwaitUsing(node) =
             node.initializer()
         {
             let bound_names = bound_names(node);
-            self.0.retain(|name| !bound_names.contains(name));
+            self.retain_from(start, |name| !bound_names.contains(name));
         }
 
         ControlFlow::Continue(())

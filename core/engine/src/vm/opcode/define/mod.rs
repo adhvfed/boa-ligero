@@ -115,9 +115,13 @@ impl PutLexicalValue {
     pub(super) fn operation(
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
-    ) {
+    ) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let binding_locator = context.vm.frame().code_block.bindings[usize::from(index)].clone();
+        if binding_locator.is_global() {
+            context.set_binding(&binding_locator, value, false)?;
+            return Ok(());
+        }
         {
             let (environments, global) = context.vm.frame_mut().environments_and_global_mut();
             environments.put_lexical_value(
@@ -127,6 +131,7 @@ impl PutLexicalValue {
                 global,
             );
         }
+        Ok(())
     }
 }
 
