@@ -27,43 +27,43 @@
 
 ## Performance (V8 Benchmark Suite)
 
-Measured on **Apple M4 (macOS arm64)** with `--release` at commit `a7921918d` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
+Measured on **Apple M4 (macOS arm64)** with `--release` at commit `dfca0ac3f` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
 
 ### CPU Instructions Retired (Millions / iter — lower is faster)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `boa-jit / v8` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,578.0 | **34.6** | 1,382.9 | 47.9 | **0.72×** |
-| `deltablue` | 149.1 | 13.7 | 55.1 | 3.7 | 3.70× |
-| `earley-boyer` | 1,789.2 | 273.4 | 612.1 | 57.9 | 4.72× |
-| `navier-stokes` | 1,390.1 | **23.9** | 1,245.2 | 43.0 | **0.56×** |
-| `raytrace` | 405.8 | 33.2 | 215.3 | 20.0 | 1.66× |
-| `regexp` | 226.7 | **76.7** | 336.7 | 110.1 | **0.70×** |
-| `richards` | 86.1 | 5.6 | 30.5 | 2.7 | 2.07× |
-| `splay` | 31.5 | 8.1 | 15.6 | 1.4 | 5.79× |
-| **Geomean** | — | — | — | — | **1.77×** |
+| `crypto` | 1,578.0 | **34.9** | 1,383.0 | 48.0 | **0.73×** |
+| `deltablue` | 149.0 | 13.2 | 55.5 | 3.2 | 4.13× |
+| `earley-boyer` | 1,789.0 | 261.2 | 612.1 | 57.9 | 4.51× |
+| `navier-stokes` | 1,390.2 | **23.9** | 1,245.3 | 42.4 | **0.56×** |
+| `raytrace` | 405.7 | 24.6 | 215.2 | 19.9 | 1.24× |
+| `regexp` | 226.7 | **76.8** | 336.0 | 110.4 | **0.70×** |
+| `richards` | 86.1 | 5.2 | 30.6 | 2.9 | 1.79× |
+| `splay` | 31.2 | 7.5 | 15.1 | 1.7 | 4.41× |
+| **Geomean** | — | — | — | — | **1.64×** |
 
 - **`boa-jit` vs `boa` interpreter:** **0.08×** instructions (~12.5× fewer instructions retired)
-- **`boa-jit` vs `v8-jitless` (Ignition):** **0.14×** instructions (~7.1× fewer instructions retired)
-- **`boa-jit` vs full `v8`:** **1.77×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
+- **`boa-jit` vs `v8-jitless` (Ignition):** **0.13×** instructions (~7.7× fewer instructions retired)
+- **`boa-jit` vs full `v8`:** **1.64×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`, and within `1.24×` on `raytrace`.
 
 ### Wall-Clock Score (Higher is faster, 2-round median)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `v8 / boa-jit` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,845 | **157,772** | 2,574 | 86,874 | **0.55×** |
-| `deltablue` | 1,048 | 19,121 | 2,810 | 198,447 | 10.38× |
-| `earley-boyer` | 2,964 | 15,428 | 12,331 | 152,402 | 9.88× |
-| `navier-stokes` | 2,698 | **69,382** | 3,589 | 69,496 | **1.00×** |
-| `raytrace` | 4,087 | 58,385 | 8,407 | 149,515 | 2.56× |
-| `regexp` | 9,764 | **26,197** | 5,510 | 23,105 | **0.88×** |
-| `richards` | 959 | 24,482 | 2,627 | 74,337 | 3.04× |
-| `splay` | 4,484 | 13,267 | 14,441 | 85,256 | 6.43× |
-| **Geomean** | — | **12.52× vs interp** | — | — | **2.66×** |
+| `crypto` | 1,484 | **96,930** | 1,537 | 42,518 | **0.44×** |
+| `deltablue` | 667 | 12,245 | 1,890 | 138,871 | 11.34× |
+| `earley-boyer` | 2,179 | 14,901 | 8,652 | 84,062 | 5.64× |
+| `navier-stokes` | 1,653 | 32,489 | 1,954 | 35,694 | 1.10× |
+| `raytrace` | 1,868 | 31,575 | 4,387 | 71,343 | 2.26× |
+| `regexp` | 5,415 | 17,193 | 3,839 | 18,603 | 1.08× |
+| `richards` | 702 | 23,774 | 2,060 | 44,151 | 1.86× |
+| `splay` | 3,702 | 8,163 | 8,932 | 52,835 | 6.47× |
+| **Geomean** | — | **12.63× vs interp** | — | — | **2.34×** |
 
-- **`boa-jit` vs `boa` interpreter:** **12.52×** faster wall-clock geomean
-- **`boa-jit` vs `v8-jitless` (Ignition):** **6.3×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.16×`), ahead of Ignition on **7 of 8** benchmarks
-- **Matching or beating full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.82×` faster), `regexp` (`1.13×` faster), and `navier-stokes` (`1.00×` parity).
+- **`boa-jit` vs `boa` interpreter:** **12.63×** faster wall-clock geomean
+- **`boa-jit` vs `v8-jitless` (Ignition):** **6.7×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.15×`), ahead of Ignition on **7 of 8** benchmarks
+- **`boa-jit` vs full `v8`:** **2.34×** wall-clock geomean — beating full V8 on `crypto` (`2.28×` faster), near parity on `regexp` (`1.08×`) and `navier-stokes` (`1.10×`), and under `2×` on `richards` (`1.86×`).
 
 ### Reproducing Benchmarks
 
