@@ -86,7 +86,7 @@ node tools/bench-compare/v8-suite.mjs crypto --rounds 3
 
 ## ECMAScript Conformance (`test262`)
 
-Verified on commit `ff76f1d6f` across all 6 execution modes:
+Verified on commit `75f70a12b` across all 6 execution modes:
 
 | Mode | Passed | Ignored | Failed | Panics / Segfaults |
 | :--- | ---: | ---: | ---: | ---: |
