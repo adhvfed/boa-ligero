@@ -1,7 +1,7 @@
 //! Whole-function entry and interpreter reconstruction for the optimizing tier.
 
 use std::{
-    cell::{Cell, OnceCell, UnsafeCell},
+    cell::{Cell, OnceCell, RefCell, UnsafeCell},
     collections::hash_map::Entry as HashEntry,
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
@@ -141,7 +141,67 @@ struct Activation {
     deopted_ic_pc: usize,
     deopted_ic_allow_retry: u8,
     const_gen: *mut u64,
+    pub(super) const_watch: *const ConstWatch,
     roots: RootSlots,
+}
+
+/// Runtime registry of `SharedShape` identities and object addresses currently
+/// relied on by any compiled artifact's `ConstMaskCache`.
+///
+/// Checked by out-of-line ordinary write helpers (`graph::write`,
+/// `graph::write_indexed`) so writes to unrelated ordinary instances avoid
+/// bumping `Tier::const_gen` and thrashing `ConstMaskCache`.
+pub(super) struct ConstWatch {
+    epoch: Cell<u64>,
+    shared_shapes: RefCell<FxHashSet<usize>>,
+    global_objects: RefCell<FxHashSet<usize>>,
+}
+
+impl Default for ConstWatch {
+    fn default() -> Self {
+        Self {
+            epoch: Cell::new(1),
+            shared_shapes: RefCell::new(FxHashSet::default()),
+            global_objects: RefCell::new(FxHashSet::default()),
+        }
+    }
+}
+
+impl ConstWatch {
+    #[inline]
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    pub(super) fn record(&self, shapes: &[usize], global_slots: &[(usize, u32)]) {
+        let mut changed = false;
+        if !shapes.is_empty() {
+            let mut set = self.shared_shapes.borrow_mut();
+            for &shape in shapes {
+                changed |= set.insert(shape);
+            }
+        }
+        if !global_slots.is_empty() {
+            let mut set = self.global_objects.borrow_mut();
+            for &(obj, _) in global_slots {
+                changed |= set.insert(obj);
+            }
+        }
+        if changed {
+            let next = self.epoch.get().wrapping_add(1);
+            self.epoch.set(if next == 0 { 1 } else { next });
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains_shape(&self, shape_identity: usize) -> bool {
+        self.shared_shapes.borrow().contains(&shape_identity)
+    }
+
+    #[inline]
+    pub(super) fn contains_object(&self, object_addr: usize) -> bool {
+        self.global_objects.borrow().contains(&object_addr)
+    }
 }
 
 /// Stack-allocated link describing an active native caller frame above a
@@ -201,6 +261,13 @@ impl Activation {
             let next = (*self.const_gen).wrapping_add(1);
             *self.const_gen = if next == 0 { 1 } else { next };
         }
+    }
+
+    #[inline]
+    pub(super) fn const_watch(&self) -> &ConstWatch {
+        // SAFETY: `const_watch` points to `Tier::const_watch`'s heap-allocated `ConstWatch`,
+        // which stays live and single-threaded for the entire activation.
+        unsafe { &*self.const_watch }
     }
 
     fn objects_is_full(&self) -> bool {
@@ -890,6 +957,10 @@ impl WrittenGlobals {
         Self::Slots(Vec::new())
     }
 
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Slots(slots) if slots.is_empty())
+    }
+
     fn insert(&mut self, slot: (usize, u32)) {
         if let Self::Slots(slots) = self
             && !slots.contains(&slot)
@@ -910,6 +981,13 @@ impl WrittenGlobals {
                     self.insert(slot);
                 }
             }
+        }
+    }
+
+    fn contains(&self, slot: (usize, u32)) -> bool {
+        match self {
+            Self::All => true,
+            Self::Slots(slots) => slots.contains(&slot),
         }
     }
 
@@ -992,15 +1070,24 @@ struct ShapeTarget {
     retired: Cell<bool>,
     written_globals: WrittenGlobals,
     written_properties: WrittenProperties,
+    written_captured: WrittenProperties,
+    return_type: Cell<graph::KnownType>,
 }
 
 impl ShapeTarget {
-    const fn new(written_globals: WrittenGlobals, written_properties: WrittenProperties) -> Self {
+    const fn new(
+        written_globals: WrittenGlobals,
+        written_properties: WrittenProperties,
+        written_captured: WrittenProperties,
+        return_type: graph::KnownType,
+    ) -> Self {
         Self {
             entry: Cell::new(0),
             retired: Cell::new(false),
             written_globals,
             written_properties,
+            written_captured,
+            return_type: Cell::new(return_type),
         }
     }
 
@@ -1008,12 +1095,16 @@ impl ShapeTarget {
         entry: usize,
         written_globals: WrittenGlobals,
         written_properties: WrittenProperties,
+        written_captured: WrittenProperties,
+        return_type: graph::KnownType,
     ) -> Self {
         Self {
             entry: Cell::new(entry),
             retired: Cell::new(false),
             written_globals,
             written_properties,
+            written_captured,
+            return_type: Cell::new(return_type),
         }
     }
 
@@ -1053,10 +1144,15 @@ struct Artifact {
     lazy_vm_env: bool,
     pure_constructor: bool,
     preserves_shapes: bool,
+    stable_shape_preservation: bool,
     #[unsafe_ignore_trace]
     written_globals: WrittenGlobals,
     #[unsafe_ignore_trace]
     written_properties: WrittenProperties,
+    #[unsafe_ignore_trace]
+    written_captured: WrittenProperties,
+    #[unsafe_ignore_trace]
+    return_type: graph::KnownType,
     reclaims_roots: bool,
     retains_frame: bool,
     #[unsafe_ignore_trace]
@@ -1475,6 +1571,7 @@ struct PreparedEntry {
     max_frame_stack: Rc<Cell<usize>>,
     profile: *const Profile,
     const_gen: *mut u64,
+    const_watch: *const ConstWatch,
     #[cfg(test)]
     collect: bool,
 }
@@ -2538,9 +2635,13 @@ fn try_fast_call(
         }
         // SAFETY: `activation` stays live for the duration of `call_boundary`.
         unsafe { (&*activation).bump_const_gen() };
-        let exec_result = ctx.run_interpreter_until_frame_depth(depth);
+        let status = if ctx.vm.frames.len() > depth {
+            ctx.jit_finish_call(depth, pc)
+        } else {
+            let exec_result = ctx.run_interpreter_until_frame_depth(depth);
+            ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result)
+        };
         unsafe { (&*activation).bump_const_gen() };
-        let status = ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result);
         if status > u64::from(u32::MAX) {
             boundary.outcome = Some(Outcome::Status(status));
             return Some(BoundaryStatus::Unwound);
@@ -3164,6 +3265,7 @@ pub(in crate::jit) struct Tier {
     /// boundary exit, and mutation that could invalidate cached const globals,
     /// inherited prototype slots, or `instanceof` prototype chains.
     const_gen: Box<Cell<u64>>,
+    const_watch: Box<ConstWatch>,
     /// `SharedShape` pointers depended on by any compiled artifact's `ConstMaskCache`.
     const_shared_shapes: FxHashSet<usize>,
     /// `SharedShape` pointers written by fast-path speculative `Step::Store`
@@ -3228,6 +3330,15 @@ impl Tier {
         self.const_gen.as_ptr()
     }
 
+    #[inline]
+    pub(super) fn const_watch_ptr(&self) -> *const ConstWatch {
+        ptr::from_ref(&*self.const_watch)
+    }
+
+    pub(super) fn record_const_watch(&self, shapes: &[usize], global_slots: &[(usize, u32)]) {
+        self.const_watch.record(shapes, global_slots);
+    }
+
     pub(in crate::jit) fn from_env() -> Option<Box<Self>> {
         if cfg!(feature = "trace") {
             return None;
@@ -3260,6 +3371,7 @@ impl Tier {
             warm_loop_heat: FxHashMap::default(),
             max_frame_stack: Rc::new(Cell::new(1)),
             const_gen: Box::new(Cell::new(1)),
+            const_watch: Box::default(),
             const_shared_shapes: FxHashSet::default(),
             written_shared_shapes: FxHashSet::default(),
             const_global_slots: FxHashSet::default(),
@@ -4270,7 +4382,7 @@ impl Tier {
                 let needs_loop_upgrade = candidate.function.plan.has_loop_count
                     && !self.hot_loops.is_empty()
                     && self.hot_loops.contains(&candidate.function.code().debug_id)
-                    && (!artifact.reclaims_roots || artifact.dependencies.has_retired_callee());
+                    && artifact.dependencies.has_retired_callee();
                 if !needs_loop_upgrade {
                     *viable = true;
                     return Some((key, Gc::clone(artifact)));
@@ -4421,7 +4533,7 @@ impl Tier {
                 let needs_loop_upgrade = candidate.function.plan.has_loop_count
                     && !self.hot_loops.is_empty()
                     && self.hot_loops.contains(&candidate.function.code().debug_id)
-                    && (!artifact.reclaims_roots || artifact.dependencies.has_retired_callee());
+                    && artifact.dependencies.has_retired_callee();
                 if !needs_loop_upgrade {
                     *viable = true;
                     return Some(PreparedEntry {
@@ -4430,6 +4542,7 @@ impl Tier {
                         max_frame_stack: Rc::clone(&self.max_frame_stack),
                         profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
                         const_gen: self.const_gen_ptr(),
+            const_watch: self.const_watch_ptr(),
                         #[cfg(test)]
                         collect: self.collect,
                     });
@@ -4569,6 +4682,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
         })
@@ -4598,9 +4712,7 @@ impl Tier {
         let candidate = self.functions.get(&key)?.as_ref()?;
         if let Some(artifact) = &candidate.artifact
             && artifact.enabled.get() != 0
-            && (!from_loop
-                || ((!ancestors.is_empty() || artifact.reclaims_roots)
-                    && !artifact.dependencies.has_retired_callee()))
+            && (!from_loop || !artifact.dependencies.has_retired_callee())
         {
             return Some(Gc::clone(artifact));
         }
@@ -4613,10 +4725,15 @@ impl Tier {
         }
         let target = Rc::clone(&candidate.target);
         let pre_created_shape_target = if candidate.shape_target.is_none() {
-            if let Some((written_globals, written_properties)) =
+            if let Some((written_globals, written_properties, written_captured)) =
                 graph::estimate_shape_target(self, function)
             {
-                let st = Rc::new(ShapeTarget::new(written_globals, written_properties));
+                let st = Rc::new(ShapeTarget::new(
+                    written_globals,
+                    written_properties,
+                    written_captured,
+                    graph::KnownType::Any,
+                ));
                 if let Some(Some(candidate)) = self.functions.get_mut(&key) {
                     candidate.shape_target = Some(Rc::clone(&st));
                 }
@@ -4703,7 +4820,7 @@ impl Tier {
             candidate.target.materializes.set(true);
         }
         let mut shape_target_retired = false;
-        if !may_materialize && artifact.preserves_shapes && artifact.written_properties.is_empty() {
+        if !may_materialize && artifact.preserves_shapes && artifact.stable_shape_preservation {
             let reuse = candidate.shape_target.as_ref().is_some_and(|existing| {
                 !existing.retired.get()
                     && artifact
@@ -4712,9 +4829,17 @@ impl Tier {
                     && artifact
                         .written_properties
                         .is_subset_of(&existing.written_properties)
+                    && artifact
+                        .written_captured
+                        .is_subset_of(&existing.written_captured)
+                    && existing.return_type.get().join(artifact.return_type)
+                        == existing.return_type.get()
             });
             let published = if reuse {
                 let st = Rc::clone(candidate.shape_target.as_ref().expect("checked reuse"));
+                if st.entry.get() == 0 {
+                    st.return_type.set(artifact.return_type);
+                }
                 st.entry.set(artifact.entry as usize);
                 st
             } else {
@@ -4726,6 +4851,8 @@ impl Tier {
                     artifact.entry as usize,
                     artifact.written_globals.clone(),
                     artifact.written_properties.clone(),
+                    artifact.written_captured.clone(),
+                    artifact.return_type,
                 ));
                 candidate.shape_target = Some(Rc::clone(&st));
                 st
@@ -4787,6 +4914,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
         };
@@ -4844,10 +4972,10 @@ impl Tier {
     fn loop_artifact(&mut self, key: Key) -> Option<Gc<Artifact>> {
         let existing = {
             let candidate = self.functions.get(&key)?.as_ref()?;
-            candidate.artifact.as_ref().and_then(|artifact| {
-                (artifact.enabled.get() != 0 && artifact.reclaims_roots)
-                    .then(|| Gc::clone(artifact))
-            })
+            candidate
+                .artifact
+                .as_ref()
+                .and_then(|artifact| (artifact.enabled.get() != 0).then(|| Gc::clone(artifact)))
         };
         if let Some(artifact) = existing
             && (!artifact.dependencies.has_retired_callee()
@@ -4920,6 +5048,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
         };
@@ -5311,6 +5440,7 @@ impl PreparedEntry {
             let next_gen = (*self.const_gen).wrapping_add(1);
             *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
             (&raw mut (*ptr).const_gen).write(self.const_gen);
+            (&raw mut (*ptr).const_watch).write(self.const_watch);
             (&raw mut (*ptr).roots.len).write(Cell::new(0));
             activation_slot.0.assume_init_mut()
         };
@@ -5838,18 +5968,31 @@ fn try_function_prototype_call(
             }
             Some(u64::from(next))
         }
-        Outcome::Exit => {
-            let result = ctx.run_interpreter_until_frame_depth(depth);
-            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
-        }
-        Outcome::Preempted => {
-            let result = match ctx.check_jit_preemption() {
-                Ok(()) => ctx.run_interpreter_until_frame_depth(depth),
-                Err(error) => ctx.handle_error(error.into()),
-            };
-            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
-        }
+        Outcome::Exit => Some(resume_guard_exit(ctx, depth, code_id, pc, next)),
+        Outcome::Preempted => match ctx.check_jit_preemption() {
+            Ok(()) => Some(resume_guard_exit(ctx, depth, code_id, pc, next)),
+            Err(error) => {
+                let result = ctx.handle_error(error.into());
+                Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+            }
+        },
         Outcome::Status(status) => Some(status),
+    }
+}
+
+#[inline]
+fn resume_guard_exit(
+    ctx: &mut Context,
+    depth: usize,
+    code_id: u64,
+    pc: u32,
+    next: u32,
+) -> u64 {
+    if ctx.vm.frames.len() > depth {
+        ctx.jit_finish_call(depth, pc)
+    } else {
+        let result = ctx.run_interpreter_until_frame_depth(depth);
+        ctx.jit_call_result(depth, code_id, pc, next, result)
     }
 }
 
@@ -5931,17 +6074,14 @@ fn try_ordinary_call(
             }
             Some(u64::from(next))
         }
-        Outcome::Exit => {
-            let result = ctx.run_interpreter_until_frame_depth(depth);
-            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
-        }
-        Outcome::Preempted => {
-            let result = match ctx.check_jit_preemption() {
-                Ok(()) => ctx.run_interpreter_until_frame_depth(depth),
-                Err(error) => ctx.handle_error(error.into()),
-            };
-            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
-        }
+        Outcome::Exit => Some(resume_guard_exit(ctx, depth, code_id, pc, next)),
+        Outcome::Preempted => match ctx.check_jit_preemption() {
+            Ok(()) => Some(resume_guard_exit(ctx, depth, code_id, pc, next)),
+            Err(error) => {
+                let result = ctx.handle_error(error.into());
+                Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+            }
+        },
         Outcome::Status(status) => Some(status),
     }
 }

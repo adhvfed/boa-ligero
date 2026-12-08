@@ -5142,3 +5142,323 @@ fn deep_mutual_recursion_exact_inline_stack_and_depth_cap_refresh() {
     assert!(stats.compiled >= 2, "{stats:?}");
     assert!(stats.entries >= 20, "{stats:?}");
 }
+
+#[test]
+fn wave2_shape_preserving_self_recursive_and_native_slot_cache() {
+    const SOURCE: &str = r#"
+        function appendAndSum(arr, x) {
+            arr[arr.length] = x;
+            let s = 0;
+            for (let i = 0; i < arr.length; ++i) {
+                s += arr[i];
+            }
+            return s;
+        }
+
+        function walkTree(node, depth, arr) {
+            if (depth <= 0 || !node) {
+                return 0;
+            }
+            const before = node.a + node.b;
+            const sub = walkTree(node.left, depth - 1, arr);
+            const idxSum = appendAndSum(arr, node.a);
+            const after = node.a + node.b + arr.length;
+            return before + sub + idxSum + after;
+        }
+
+        // Also test speculative Step::Store transitioning on a fresh object without
+        // corrupting caller slot caches.
+        function mutateTarget(dst, v) {
+            dst.x = v;
+            dst.y = v + 1;
+            return dst.x + dst.y;
+        }
+        function callerOfMutate(obj, dst, n) {
+            let acc = 0;
+            for (let i = 0; i < n; ++i) {
+                acc += obj.x + obj.y;
+                acc += mutateTarget(dst, i);
+                acc += obj.x + obj.y;
+            }
+            return acc;
+        }
+
+        const leaf = { a: 3, b: 4, left: null };
+        const mid = { a: 5, b: 6, left: leaf };
+        const root = { a: 7, b: 8, left: mid };
+        let total = 0;
+        for (let i = 0; i < 40; ++i) {
+            const arr = [1, 2];
+            total += walkTree(root, 3, arr);
+        }
+
+        const shared = { x: 10, y: 20 };
+        for (let i = 0; i < 30; ++i) {
+            // Aliasing obj === dst checks written-property clobbering; fresh {} on
+            // later iterations checks shape transition handling.
+            const dst = i < 20 ? shared : {};
+            total += callerOfMutate(shared, dst, 4);
+        }
+        String(total) + "|" + shared.x + "|" + shared.y;
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 3, "{stats:?}");
+    assert!(stats.entries >= 30, "{stats:?}");
+}
+
+#[test]
+fn wave2_loop_invariant_slot_cache_and_mutation_invalidation() {
+    const SOURCE: &str = r#"
+        function sumWithConditionalMutate(obj, arr, mutateAt) {
+            let sum = 0;
+            for (let i = 0; i < arr.length; ++i) {
+                sum += obj.weight * arr[i] + obj.bias;
+                if (i === mutateAt) {
+                    obj.weight = obj.weight + 2;
+                    obj.bias = obj.bias - 1;
+                }
+                sum += obj.weight + obj.bias;
+            }
+            return sum;
+        }
+
+        const arr = [1, 2, 3, 4, 5, 6, 7, 8];
+        let total = 0;
+        for (let i = 0; i < 60; ++i) {
+            const obj = { weight: 3, bias: 10 };
+            total += sumWithConditionalMutate(obj, arr, i >= 40 ? 3 : -1);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn wave2_write_indexed_array_proto_meta_and_shadowing() {
+    const SOURCE: &str = r#"
+        function writeAt(arr, idx, val) {
+            arr[idx] = val;
+            return arr.length;
+        }
+
+        let log = [];
+        // Dense append and sparse write on normal arrays.
+        for (let i = 0; i < 40; ++i) {
+            const a = [10, 20];
+            const l1 = writeAt(a, 2, i);
+            const l2 = writeAt(a, 5, i + 1);
+            if (i === 0 || i === 39) {
+                log.push(l1 + ":" + l2 + ":" + a[2] + ":" + a[5]);
+            }
+        }
+
+        // Non-writable length must not grow length.
+        const fixed = [1, 2];
+        Object.defineProperty(fixed, "length", { writable: false });
+        const fixedLen = writeAt(fixed, 2, 99);
+        log.push("fixed:" + fixedLen + ":" + fixed[2]);
+
+        // Array.prototype indexed setter must be invoked instead of bypassing prototype chain.
+        let setterHits = 0;
+        Object.defineProperty(Array.prototype, 3, {
+            set(v) { setterHits += v; },
+            configurable: true,
+        });
+        try {
+            for (let i = 0; i < 10; ++i) {
+                const b = [1, 2, 3];
+                writeAt(b, 3, 5);
+            }
+        } finally {
+            delete Array.prototype[3];
+        }
+        log.push("setter:" + setterHits);
+
+        // Object.prototype indexed setter must also be respected.
+        let objSetterHits = 0;
+        Object.defineProperty(Object.prototype, 4, {
+            set(v) { objSetterHits += v; },
+            configurable: true,
+        });
+        try {
+            for (let i = 0; i < 10; ++i) {
+                const c = [1, 2];
+                writeAt(c, 4, 7);
+            }
+        } finally {
+            delete Object.prototype[4];
+        }
+        log.push("objSetter:" + objSetterHits);
+        log.join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn wave2_materialize_live_virtual_object_3_fields() {
+    const SOURCE: &str = r#"
+        function Vec3(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+        function makeAndUse(i, escapeIt, label) {
+            const v = new Vec3(i + 0.5, label, { k: i });
+            if (escapeIt) {
+                return v;
+            }
+            return v.x + v.z.k;
+        }
+
+        const out = [];
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            const r = makeAndUse(i, i % 3 === 0, "tag" + (i % 5));
+            if (typeof r === "number") {
+                sum += r;
+            } else {
+                out.push(r.x + ":" + r.y + ":" + r.z.k);
+            }
+        }
+        sum + "|" + out.length + "|" + out[0] + "|" + out[out.length - 1];
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}
+
+#[test]
+fn wave2_unified_captured_slots_cache_and_eval_poisoning() {
+    const SOURCE: &str = r#"
+        var gScale = 2;
+        function makeCounter(seed) {
+            let acc = seed;
+            let step = 1;
+            function run(n) {
+                if (n <= 0) {
+                    return acc * gScale;
+                }
+                acc = acc + step;
+                return run(n - 1);
+            }
+            return run;
+        }
+
+        function makeEvalPoisoned(seed) {
+            let acc = seed;
+            function runEval(n) {
+                if (n <= 0) {
+                    return acc * gScale;
+                }
+                acc = acc + 1;
+                return runEval(n - 1);
+            }
+            return function driver(iters, doPoison) {
+                if (doPoison) {
+                    eval("var gScale = 10;");
+                }
+                return runEval(iters);
+            };
+        }
+
+        const c1 = makeCounter(1);
+        const c2 = makeCounter(100);
+        const p = makeEvalPoisoned(5);
+        let total = 0;
+        for (let i = 0; i < 60; ++i) {
+            const fn = i < 40 ? c1 : (i % 2 === 0 ? c1 : c2);
+            total += fn(4);
+            total += p(2, i === 45);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 30, "{stats:?}");
+}
+
+#[test]
+fn wave2_resume_guard_exit_via_jit_finish_call() {
+    const SOURCE: &str = r#"
+        function hotChild(n, shouldThrow) {
+            let s = 0;
+            for (let i = 0; i < n; ++i) {
+                s += i * 3 + 1;
+            }
+            if (shouldThrow) {
+                throw new Error("boom:" + s);
+            }
+            return s;
+        }
+
+        function outer(x, n, shouldThrow) {
+            // Exits early on primitive property access when x becomes a number.
+            const prefix = x.toString();
+            const childRes = hotChild(n, shouldThrow);
+            return prefix + ":" + childRes;
+        }
+
+        const results = [];
+        for (let i = 0; i < 60; ++i) {
+            const arg = i < 30 ? { toString() { return "obj"; } } : i;
+            try {
+                const res = outer(arg, 20, i === 55);
+                if (i === 0 || i === 30 || i === 59) {
+                    results.push(res);
+                }
+            } catch (e) {
+                results.push(e.message);
+            }
+        }
+        results.join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 20, "{stats:?}");
+}

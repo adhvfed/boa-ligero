@@ -660,6 +660,10 @@ struct CalleeOperation {
     wide: bool,
 }
 
+pub(super) fn is_inlinable_callee(code: &CodeBlock) -> bool {
+    CalleePlan::is_inlinable(code, MAX_INLINE_DEPTH)
+}
+
 struct CalleePlan {
     code: Gc<CodeBlock>,
     register_count: u8,
@@ -775,7 +779,7 @@ impl CalleePlan {
         })
     }
 
-    fn is_inlinable(code: &CodeBlock, depth: usize) -> bool {
+    pub(super) fn is_inlinable(code: &CodeBlock, depth: usize) -> bool {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Producer {
             Unknown,
@@ -2655,6 +2659,59 @@ impl Site {
 
     pub(super) const fn has_calls(&self) -> bool {
         self.has_calls || self.use_deopt
+    }
+
+    pub(super) const fn has_js_calls(&self) -> bool {
+        self.has_calls
+    }
+
+    pub(super) fn call_pcs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.operations
+            .iter()
+            .filter(|op| matches!(op.step, Step::Call(_)))
+            .map(|op| op.pc)
+    }
+
+    pub(super) fn can_loop_without_pc(&self, pc: u32) -> bool {
+        self.use_deopt
+            && self
+                .operations
+                .iter()
+                .position(|op| op.pc == pc)
+                .is_some_and(|idx| self.can_loop_without(idx))
+    }
+
+    pub(super) fn call_has_named_or_global_callee(&self, pc: u32) -> bool {
+        let Some(idx) = self.operations.iter().position(|op| op.pc == pc) else {
+            return false;
+        };
+        let Step::Call(argc) = self.operations[idx].step else {
+            return false;
+        };
+        let mut needed_pushes = usize::from(argc) + 1;
+        let mut cursor = idx;
+        let mut callee_reg = None;
+        while cursor > 0 {
+            cursor -= 1;
+            match self.operations[cursor].step {
+                Step::Push(reg) => {
+                    needed_pushes -= 1;
+                    if needed_pushes == 0 {
+                        callee_reg = Some(reg);
+                        break;
+                    }
+                }
+                Step::Call(_) | Step::Pop(_) => return false,
+                _ => {}
+            }
+        }
+        let Some(reg) = callee_reg else {
+            return false;
+        };
+        self.operations.iter().any(|op| match op.step {
+            Step::Named(dst, ..) | Step::Hoisted(dst, Source::Global { .. }) => dst == reg,
+            _ => false,
+        })
     }
 
     pub(in crate::jit::baseline) fn signature(
