@@ -8,21 +8,85 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakSet
 
 use crate::{
-    Context, JsArgs, JsResult, JsString, JsValue,
-    builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
+    Context, JsArgs, JsData, JsResult, JsString, JsValue,
+    builtins::{
+        BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+        symbol::is_registered_symbol,
+    },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_error, js_string,
     object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
-    symbol::JsSymbol,
+    symbol::{JsSymbol, WeakSymbol},
 };
-use boa_gc::{Finalize, Trace};
+use boa_gc::{Finalize, Gc, Trace, custom_trace};
+use rustc_hash::FxHashMap;
 
 use super::iterable::IteratorHint;
 
-pub(crate) type NativeWeakSet = boa_gc::WeakMap<ErasedVTableObject, ()>;
+#[derive(JsData)]
+pub(crate) struct NativeWeakSet {
+    objects: boa_gc::WeakMap<ErasedVTableObject, ()>,
+    symbols: FxHashMap<u64, WeakSymbol>,
+}
+
+impl NativeWeakSet {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            objects: boa_gc::WeakMap::new(),
+            symbols: FxHashMap::default(),
+        }
+    }
+
+    pub(crate) fn insert_object(&mut self, value: &Gc<ErasedVTableObject>) {
+        if !self.objects.contains_key(value) {
+            self.objects.insert(value, ());
+        }
+    }
+
+    pub(crate) fn remove_object(&mut self, value: &Gc<ErasedVTableObject>) -> bool {
+        self.objects.remove(value)
+    }
+
+    pub(crate) fn contains_object(&self, value: &Gc<ErasedVTableObject>) -> bool {
+        self.objects.contains_key(value)
+    }
+
+    pub(crate) fn insert_symbol(&mut self, value: &JsSymbol) {
+        self.symbols.retain(|_, sym| sym.is_alive());
+        self.symbols
+            .entry(value.hash())
+            .or_insert_with(|| value.downgrade());
+    }
+
+    pub(crate) fn remove_symbol(&mut self, value: &JsSymbol) -> bool {
+        self.symbols
+            .remove(&value.hash())
+            .is_some_and(|weak| weak.is_alive())
+    }
+
+    pub(crate) fn contains_symbol(&self, value: &JsSymbol) -> bool {
+        self.symbols
+            .get(&value.hash())
+            .is_some_and(WeakSymbol::is_alive)
+    }
+}
+
+impl Finalize for NativeWeakSet {
+    fn finalize(&self) {
+        self.objects.finalize();
+    }
+}
+
+// SAFETY: `objects` is traced directly; `symbols` contains only non-GC `WeakSymbol` handles.
+unsafe impl Trace for NativeWeakSet {
+    custom_trace!(this, mark, {
+        mark(&this.objects);
+    });
+}
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct WeakSet;
@@ -127,7 +191,7 @@ impl BuiltInConstructor for WeakSet {
 impl WeakSet {
     /// `WeakSet.prototype.add( value )`
     ///
-    /// The `add()` method appends a new object to the end of a `WeakSet` object.
+    /// The `add()` method appends a new object or non-registered symbol to the end of a `WeakSet` object.
     ///
     /// More information:
     ///  - [ECMAScript reference][spec]
@@ -151,25 +215,20 @@ impl WeakSet {
                     "WeakSet.prototype.add: expected 'this' to be a WeakSet object")
             })?;
 
-        // 3. If Type(value) is not Object, throw a TypeError exception.
+        // 3. If CanBeHeldWeakly(value) is false, throw a TypeError exception.
         let value = args.get_or_undefined(0);
-        let Some(value) = value.as_object() else {
+        if let Some(obj) = value.as_object() {
+            set.insert_object(obj.inner());
+        } else if let Some(sym) = value.as_symbol()
+            && !is_registered_symbol(&sym)
+        {
+            set.insert_symbol(&sym);
+        } else {
             return Err(js_error!(TypeError:
                 "WeakSet.add: expected target argument of type `object`, got target of type `{}`",
                 value.type_of()
             ));
-        };
-
-        // 4. Let entries be the List that is S.[[WeakSetData]].
-        // 5. For each element e of entries, do
-        if set.contains_key(value.inner()) {
-            // a. If e is not empty and SameValue(e, value) is true, then
-            // i. Return S.
-            return Ok(this.clone());
         }
-
-        // 6. Append value as the last element of entries.
-        set.insert(value.inner(), ());
 
         // 7. Return S.
         Ok(this.clone())
@@ -202,24 +261,22 @@ impl WeakSet {
                 )
             })?;
 
-        // 3. If Type(value) is not Object, return false.
+        // 3. If CanBeHeldWeakly(value) is false, return false.
         let value = args.get_or_undefined(0);
-        let Some(value) = value.as_object() else {
-            return Ok(false.into());
-        };
-
-        // 4. Let entries be the List that is S.[[WeakSetData]].
-        // 5. For each element e of entries, do
-        // a. If e is not empty and SameValue(e, value) is true, then
-        // i. Replace the element of entries whose value is e with an element whose value is empty.
-        // ii. Return true.
-        // 6. Return false.
-        Ok(set.remove(value.inner()).into())
+        if let Some(obj) = value.as_object() {
+            Ok(set.remove_object(obj.inner()).into())
+        } else if let Some(sym) = value.as_symbol()
+            && !is_registered_symbol(&sym)
+        {
+            Ok(set.remove_symbol(&sym).into())
+        } else {
+            Ok(false.into())
+        }
     }
 
     /// `WeakSet.prototype.has( value )`
     ///
-    /// The `has()` method returns a boolean indicating whether an object exists in a `WeakSet` or not.
+    /// The `has()` method returns a boolean indicating whether a value exists in a `WeakSet` or not.
     ///
     /// More information:
     ///  - [ECMAScript reference][spec]
@@ -243,17 +300,17 @@ impl WeakSet {
                     "WeakSet.prototype.has: expected 'this' to be a WeakSet object")
             })?;
 
-        // 3. Let entries be the List that is S.[[WeakSetData]].
-        // 4. If Type(value) is not Object, return false.
+        // 3. If CanBeHeldWeakly(value) is false, return false.
         let value = args.get_or_undefined(0);
-        let Some(value) = value.as_object() else {
-            return Ok(false.into());
-        };
-
-        // 5. For each element e of entries, do
-        // a. If e is not empty and SameValue(e, value) is true, return true.
-        // 6. Return false.
-        Ok(set.contains_key(value.inner()).into())
+        if let Some(obj) = value.as_object() {
+            Ok(set.contains_object(obj.inner()).into())
+        } else if let Some(sym) = value.as_symbol()
+            && !is_registered_symbol(&sym)
+        {
+            Ok(set.contains_symbol(&sym).into())
+        } else {
+            Ok(false.into())
+        }
     }
 }
 

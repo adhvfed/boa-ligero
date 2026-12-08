@@ -488,8 +488,9 @@ impl ModuleLoader for SimpleModuleLoader {
                 .extension()
                 .is_some_and(|ext| ext.to_string_lossy() == "json")
             {
-                let is_json_type = module_type.is_some_and(|t| t == &js_string!("json"));
-                if !is_json_type {
+                let is_valid_json_or_text_type = module_type
+                    .is_some_and(|t| t == &js_string!("json") || t == &js_string!("text"));
+                if !is_valid_json_or_text_type {
                     return Err(JsNativeError::typ()
                         .with_message(format!(
                             "module `{short_path}` needs an import attribute of type \"json\""
@@ -517,6 +518,17 @@ impl ModuleLoader for SimpleModuleLoader {
                                     .with_cause(err)
                             },
                         )?
+                    }
+                    "text" => {
+                        // Load as text module (CreateTextModule)
+                        let bytes = std::fs::read(&path).map_err(|err| {
+                            JsNativeError::typ()
+                                .with_message(format!("could not open file `{short_path}`"))
+                                .with_cause(JsError::from_rust(err))
+                        })?;
+                        let text_content = String::from_utf8_lossy(&bytes);
+                        let text_string = js_string!(text_content.as_ref());
+                        Module::from_value_as_default(text_string.into(), &mut context.borrow_mut())
                     }
                     other => {
                         // Unknown module type

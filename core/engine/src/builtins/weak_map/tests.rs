@@ -289,14 +289,43 @@ fn weakmap_set_rejects_undefined() {
 }
 
 #[test]
-fn weakmap_set_rejects_symbol() {
+fn weakmap_set_rejects_registered_symbol() {
     run_test_actions([
         TestAction::run("const wm = new WeakMap();"),
         TestAction::assert_native_error(
-            "wm.set(Symbol('sim'), 'value')",
+            "wm.set(Symbol.for('sim'), 'value')",
             JsNativeErrorKind::Type,
             "WeakMap.set: expected target argument of type `object`, got target of type `symbol`",
         ),
+    ]);
+}
+
+#[test]
+fn weakmap_symbol_keys_and_collection() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const wm = new WeakMap();
+            let s = Symbol('k');
+            let held = { n: 42 };
+            const wr = new WeakRef(held);
+            wm.set(s, held);
+            held = null;
+        "#,
+        ),
+        TestAction::inspect_context(|ctx| {
+            ctx.clear_kept_objects();
+            boa_gc::force_collect();
+        }),
+        TestAction::assert("wm.has(s)"),
+        TestAction::assert_eq("wm.get(s).n", 42),
+        TestAction::assert_eq("wr.deref().n", 42),
+        TestAction::run("s = null;"),
+        TestAction::inspect_context(|ctx| {
+            ctx.clear_kept_objects();
+            boa_gc::force_collect();
+        }),
+        TestAction::assert("wr.deref() === undefined"),
     ]);
 }
 

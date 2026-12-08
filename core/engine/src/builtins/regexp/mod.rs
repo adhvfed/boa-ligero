@@ -745,7 +745,6 @@ impl IntrinsicObject for RegExp {
                 None,
                 Attribute::CONFIGURABLE,
             )
-            .property(js_string!("lastIndex"), 0, Attribute::all())
             .method(Self::test, js_string!("test"), 1)
             .method(Self::exec, js_string!("exec"), 1)
             .method(Self::to_string, js_string!("toString"), 0)
@@ -834,7 +833,7 @@ impl BuiltInObject for RegExp {
 
 impl BuiltInConstructor for RegExp {
     const CONSTRUCTOR_ARGUMENTS: usize = 2;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 30;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 29;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -1441,9 +1440,35 @@ impl RegExp {
         } else {
             let mut s = Vec::with_capacity(src.len());
             let mut buf = [0; 2];
+            let mut escaped = false;
+            let mut in_class = false;
             for c in src.code_points() {
+                if escaped {
+                    escaped = false;
+                    match c {
+                        CodePoint::Unicode('\n') => s.push(u16::from(b'n')),
+                        CodePoint::Unicode('\r') => s.push(u16::from(b'r')),
+                        CodePoint::Unicode('\u{2028}') => s.extend_from_slice(utf16!("u2028")),
+                        CodePoint::Unicode('\u{2029}') => s.extend_from_slice(utf16!("u2029")),
+                        CodePoint::Unicode(c) => s.extend_from_slice(c.encode_utf16(&mut buf)),
+                        CodePoint::UnpairedSurrogate(surr) => s.push(surr),
+                    }
+                    continue;
+                }
                 match c {
-                    CodePoint::Unicode('/') => s.extend_from_slice(utf16!(r"\/")),
+                    CodePoint::Unicode('\\') => {
+                        escaped = true;
+                        s.push(u16::from(b'\\'));
+                    }
+                    CodePoint::Unicode('[') => {
+                        in_class = true;
+                        s.push(u16::from(b'['));
+                    }
+                    CodePoint::Unicode(']') => {
+                        in_class = false;
+                        s.push(u16::from(b']'));
+                    }
+                    CodePoint::Unicode('/') if !in_class => s.extend_from_slice(utf16!(r"\/")),
                     CodePoint::Unicode('\n') => s.extend_from_slice(utf16!(r"\n")),
                     CodePoint::Unicode('\r') => s.extend_from_slice(utf16!(r"\r")),
                     CodePoint::Unicode('\u{2028}') => s.extend_from_slice(utf16!(r"\u2028")),
@@ -2129,7 +2154,7 @@ impl RegExp {
         input: &JsString,
         context: &mut Context,
     ) -> JsResult<Option<JsObject>> {
-        let (matcher, flags, numeric_last_index) = {
+        let (mut matcher, mut flags, numeric_last_index) = {
             let object = this.borrow();
             let template = context.intrinsics().templates().regexp().shape();
             // The standard RegExp template stores writable lastIndex in slot 0.
@@ -2142,7 +2167,6 @@ impl RegExp {
                 last_index,
             )
         };
-        let this = this.upcast();
 
         // 1. Let length be the length of S.
         let length = input.len() as u64;
@@ -2151,9 +2175,18 @@ impl RegExp {
         let mut last_index = if let Some(index) = numeric_last_index {
             (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
         } else {
-            this.get(js_string!("lastIndex"), context)?
-                .to_length(context)?
+            let this_obj = this.clone().upcast();
+            let idx = this_obj
+                .get(js_string!("lastIndex"), context)?
+                .to_length(context)?;
+            // `Get(R, "lastIndex")` or `ToLength` can invoke user code (e.g. `RegExp.prototype.compile`),
+            // which may replace the internal matcher and flags.
+            let object = this.borrow();
+            matcher = Rc::clone(&object.data().matcher);
+            flags = object.data().flags;
+            idx
         };
+        let this = this.upcast();
         let set_last_index = |index, context: &mut Context| -> JsResult<()> {
             // A number needs no user coercion, so the checked shape is still current.
             if numeric_last_index.is_some() {

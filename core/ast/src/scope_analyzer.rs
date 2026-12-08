@@ -1817,7 +1817,10 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 let name = interner.resolve_expect(*name).utf16().into();
 
                 // a. If ! thisEnv.HasBinding(name) is true, then
-                if this_env.has_binding(&name) {
+                //    (Annex B.3.5 allows var declarations in direct eval to shadow a simple `catch (ident)` parameter.)
+                if this_env.has_binding(&name)
+                    && !(cfg!(feature = "annex-b") && this_env.is_catch_identifier(&name))
+                {
                     // i. Throw a SyntaxError exception.
                     // ii. NOTE: Annex B.3.4 defines alternate semantics for the above step.
                     return Err(format!(

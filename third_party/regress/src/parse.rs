@@ -1910,19 +1910,32 @@ where
         let orig_input = self.input.clone();
         let mut group_name = String::new();
 
-        if let Some(mut c) = self.next().and_then(char::from_u32) {
-            if c == '\\' && self.try_consume('u') {
-                if let Some(escaped) = self
+        // Reads one RegExpIdentifierCodePoint: either a `\u` escape, a literal
+        // UTF-16 surrogate pair in non-Unicode mode, or a single Unicode scalar.
+        // Returns `(char, was_escaped)`.
+        let next_group_char = |parser: &mut Self| -> Option<(char, bool)> {
+            let cu = parser.next()?;
+            if cu == u32::from('\\') && parser.try_consume('u') {
+                let escaped = parser
                     .try_escape_unicode_sequence(true)
-                    .and_then(char::from_u32)
-                {
-                    c = escaped;
-                } else {
-                    self.input = orig_input;
-                    return None;
-                }
+                    .and_then(char::from_u32)?;
+                return Some((escaped, true));
             }
+            if (0xD800..=0xDBFF).contains(&cu) {
+                let saved = parser.input.clone();
+                if let Some(low) = parser.next() {
+                    if (0xDC00..=0xDFFF).contains(&low) {
+                        let cp = 0x10000 + ((cu - 0xD800) << 10) + (low - 0xDC00);
+                        return char::from_u32(cp).map(|c| (c, false));
+                    }
+                }
+                parser.input = saved;
+                return None;
+            }
+            char::from_u32(cu).map(|c| (c, false))
+        };
 
+        if let Some((c, _)) = next_group_char(self) {
             if interval_contains(id_start_ranges(), c.into()) || c == '$' || c == '_' {
                 group_name.push(c);
             } else {
@@ -1935,24 +1948,16 @@ where
         }
 
         loop {
-            if let Some(mut c) = self.next().and_then(char::from_u32) {
-                if c == '\\' && self.try_consume('u') {
-                    if let Some(escaped) = self
-                        .try_escape_unicode_sequence(true)
-                        .and_then(char::from_u32)
-                    {
-                        c = escaped;
-                    } else {
-                        self.input = orig_input;
-                        return None;
-                    }
-                }
-
-                if c == '>' {
+            if let Some((c, escaped)) = next_group_char(self) {
+                if !escaped && c == '>' {
                     break;
                 }
 
-                if interval_contains(id_continue_ranges(), c.into()) || c == '$' || c == '_' || c == '\u{200C}' /* <ZWNJ> */ || c == '\u{200D}'
+                if interval_contains(id_continue_ranges(), c.into())
+                    || c == '$'
+                    || c == '_'
+                    || c == '\u{200C}' /* <ZWNJ> */
+                    || c == '\u{200D}'
                 /* <ZWJ> */
                 {
                     group_name.push(c);

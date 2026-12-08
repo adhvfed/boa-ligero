@@ -182,47 +182,37 @@ impl ConstantFolding {
         // truthy             && call() --> call()
         // non-null/undefined ?? call() --> non-null/undefined
         if let BinaryOp::Logical(op) = binary.op() {
-            let expr = match op {
-                LogicalOp::And => {
-                    if lhs.to_boolean() {
-                        std::mem::replace(
-                            binary.rhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    } else {
-                        std::mem::replace(
-                            binary.lhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    }
-                }
-                LogicalOp::Or => {
-                    if lhs.to_boolean() {
-                        std::mem::replace(
-                            binary.lhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    } else {
-                        std::mem::replace(
-                            binary.rhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    }
-                }
-                LogicalOp::Coalesce => {
-                    if lhs.is_null_or_undefined() {
-                        std::mem::replace(
-                            binary.rhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    } else {
-                        std::mem::replace(
-                            binary.lhs_mut(),
-                            Literal::new(LiteralKind::Undefined, span).into(),
-                        )
-                    }
-                }
+            let fold_to_rhs = match op {
+                LogicalOp::And => lhs.to_boolean(),
+                LogicalOp::Or => !lhs.to_boolean(),
+                LogicalOp::Coalesce => lhs.is_null_or_undefined(),
             };
+            if fold_to_rhs {
+                // Folding `true && ref` to `ref` would turn a value expression into a
+                // Reference Record, changing semantics for `delete`, `typeof`, and calls
+                // (e.g. `delete (true && x)`, `(true && obj.m)()`, `(true && eval)()`).
+                let mut rhs = binary.rhs();
+                while let Expression::Parenthesized(p) = rhs {
+                    rhs = p.expression();
+                }
+                if matches!(
+                    rhs,
+                    Expression::Identifier(_)
+                        | Expression::PropertyAccess(_)
+                        | Expression::Optional(_)
+                ) {
+                    return PassAction::Keep;
+                }
+                let expr = std::mem::replace(
+                    binary.rhs_mut(),
+                    Literal::new(LiteralKind::Undefined, span).into(),
+                );
+                return PassAction::Replace(expr);
+            }
+            let expr = std::mem::replace(
+                binary.lhs_mut(),
+                Literal::new(LiteralKind::Undefined, span).into(),
+            );
             return PassAction::Replace(expr);
         }
 

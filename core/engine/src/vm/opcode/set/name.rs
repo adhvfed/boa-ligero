@@ -152,10 +152,13 @@ impl SetNameGlobal {
         let binding_index = usize::from(index);
 
         // As in `GetNameGlobal`, the compile-time global-object locator is
-        // final while the active environment is plain and unpoisoned. Avoid
-        // cloning it and repeating the resolver's early return on every write.
-        if context.binding_locator_stable()
-            && context.vm.frame().code_block.bindings[binding_index].is_global()
+        // final while the active environment is plain and unpoisoned and no
+        // later script shadowed the name with a global lexical binding.
+        let frame = context.vm.frame();
+        let binding = &frame.code_block.bindings[binding_index];
+        if frame.binding_locators_stable()
+            && binding.is_global()
+            && !frame.realm.is_global_lex_shadowed(binding.name())
         {
             return Self::set_global(value, ic_index, context);
         }

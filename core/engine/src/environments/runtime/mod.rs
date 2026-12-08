@@ -877,6 +877,15 @@ impl EnvironmentStack {
         global.poison();
     }
 
+    /// Poisons every declarative environment in this stack.
+    pub(crate) fn poison_all(&self) {
+        for (env, _) in self.iter_from_tip() {
+            if let Some(decl) = env.as_declarative() {
+                decl.poison();
+            }
+        }
+    }
+
     /// Set the value of a lexical binding.
     ///
     /// # Panics
@@ -1116,11 +1125,20 @@ impl Context {
     /// semantics cannot add or remove lexical bindings.
     #[inline]
     pub(crate) fn find_runtime_binding(&mut self, locator: &mut BindingLocator) -> JsResult<()> {
-        let global = self.vm.frame().realm.environment();
-        if let Some(env) = self.vm.frame().environments.current_declarative_ref(global)
+        let realm = &self.vm.frame().realm;
+        let global = realm.environment();
+        if !global.poisoned()
+            && let Some(env) = self.vm.frame().environments.current_declarative_ref(global)
             && !env.with()
             && !env.poisoned()
         {
+            if locator.is_global()
+                && realm.has_late_global_lex()
+                && let Some(b) = realm.scope().get_binding(locator.name())
+            {
+                locator.set_scope(b.scope());
+                locator.set_binding_index(b.binding_index());
+            }
             // A variable can only be absent from the environment of a function
             // whose `eval` can declare variables. That environment and all
             // environments above it are poisoned from the start.
@@ -1154,6 +1172,14 @@ impl Context {
                                 return Ok(());
                             }
                         } else if !env.with() {
+                            let realm = &self.vm.frame().realm;
+                            if locator.is_global()
+                                && (realm.environment().poisoned() || realm.has_late_global_lex())
+                                && let Some(b) = realm.scope().get_binding(locator.name())
+                            {
+                                locator.set_scope(b.scope());
+                                locator.set_binding_index(b.binding_index());
+                            }
                             return Ok(());
                         }
                     }
@@ -1211,8 +1237,10 @@ impl Context {
             max_index = index;
         }
 
-        if self.realm().environment().poisoned()
-            && let Some(b) = self.realm().scope().get_binding(locator.name())
+        let realm = &self.vm.frame().realm;
+        if locator.is_global()
+            && (realm.environment().poisoned() || realm.has_late_global_lex())
+            && let Some(b) = realm.scope().get_binding(locator.name())
         {
             locator.set_scope(b.scope());
             locator.set_binding_index(b.binding_index());
@@ -1360,7 +1388,18 @@ impl Context {
                 }
             },
             BindingLocatorScope::GlobalDeclarative => {
-                let env = self.vm.frame().realm.environment();
+                let realm = &self.vm.frame().realm;
+                let env = realm.environment();
+                if (env.poisoned() || realm.has_late_global_lex())
+                    && realm.scope().is_binding_mutable(locator.name()) == Some(false)
+                {
+                    return Err(JsNativeError::typ()
+                        .with_message(format!(
+                            "cannot mutate an immutable binding '{}'",
+                            locator.name().to_std_string_escaped()
+                        ))
+                        .into());
+                }
                 env.set(locator.binding_index(), value);
             }
             BindingLocatorScope::GlobalObject => {

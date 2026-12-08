@@ -126,9 +126,12 @@ impl GetNameGlobal {
         let binding_index = usize::from(index);
 
         // The compiler emits this opcode for global object bindings.
-        // Direct eval and `with` can redirect the lookup at runtime.
-        debug_assert!(context.vm.frame().code_block.bindings[binding_index].is_global());
-        if context.binding_locator_stable() {
+        // Direct eval, `with`, and later scripts' global lexical declarations
+        // can redirect the lookup at runtime.
+        let frame = context.vm.frame();
+        let binding = &frame.code_block.bindings[binding_index];
+        debug_assert!(binding.is_global());
+        if frame.binding_locators_stable() && !frame.realm.is_global_lex_shadowed(binding.name()) {
             return Self::get_global(dst, ic_index, context);
         }
         Self::operation_redirected(dst, binding_index, ic_index, context)
@@ -165,12 +168,15 @@ impl GetNameGlobal {
         ic_index: IndexOperand,
         context: &Context,
     ) -> Option<JsValue> {
-        if !context.binding_locator_stable()
-            || !context.vm.frame().code_block.bindings[usize::from(index)].is_global()
+        let frame = context.vm.frame();
+        let binding = &frame.code_block.bindings[usize::from(index)];
+        if !frame.binding_locators_stable()
+            || !binding.is_global()
+            || frame.realm.is_global_lex_shadowed(binding.name())
         {
             return None;
         }
-        Self::read_cached_global(context.vm.frame(), ic_index)
+        Self::read_cached_global(frame, ic_index)
     }
 
     #[inline(always)]
@@ -264,8 +270,11 @@ impl GetNameGlobalAndLocator {
         let binding_index = usize::from(index);
         let ic_index = u32::from(ic_index);
 
-        if context.binding_locator_stable()
-            && context.vm.frame().code_block.bindings[binding_index].is_global()
+        let frame = context.vm.frame();
+        let binding = &frame.code_block.bindings[binding_index];
+        if frame.binding_locators_stable()
+            && binding.is_global()
+            && !frame.realm.is_global_lex_shadowed(binding.name())
         {
             GetNameGlobal::get_global(dst, ic_index.into(), context)?;
             context
@@ -336,8 +345,11 @@ impl GetLocatorGlobal {
         let binding_index = usize::from(index);
         let ic_index = u32::from(ic_index);
 
-        if context.binding_locator_stable()
-            && context.vm.frame().code_block.bindings[binding_index].is_global()
+        let frame = context.vm.frame();
+        let binding = &frame.code_block.bindings[binding_index];
+        if frame.binding_locators_stable()
+            && binding.is_global()
+            && !frame.realm.is_global_lex_shadowed(binding.name())
         {
             if context.vm.frame().code_block.strict() {
                 let object = context.global_object();

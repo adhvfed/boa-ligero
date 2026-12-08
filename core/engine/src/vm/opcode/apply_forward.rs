@@ -306,7 +306,9 @@ impl ApplyForward {
                     .get_argument(frame, index)
                     .map_or(Local::Undefined, Local::Borrowed),
                 Value::Global(ic) => {
-                    if !context.binding_locator_stable() {
+                    if !context.binding_locator_stable()
+                        || frame.realm.is_global_lex_shadowed(&code.ic[ic].name)
+                    {
                         return None;
                     }
                     Local::Owned(read_data_through_chain(

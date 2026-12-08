@@ -184,7 +184,7 @@ pub struct Context {
     #[cfg(feature = "jit")]
     pub(crate) collects_jit_feedback: bool,
 
-    pub(crate) kept_alive: Vec<JsObject>,
+    pub(crate) kept_alive: Vec<JsValue>,
 
     can_block: bool,
 
@@ -1647,7 +1647,43 @@ impl Context {
             }
         }
 
-        self.create_globals(codeblock, false)
+        self.create_globals(codeblock, false)?;
+
+        let had_script = self.realm().mark_script_evaluated();
+        if had_script && !codeblock.global_lexs.is_empty() {
+            let realm = self.realm().clone();
+            realm.set_has_late_global_lex();
+
+            let global = realm.global_object();
+            let shadows_global_property = codeblock.global_lexs.iter().any(|global_lex| {
+                let name = codeblock.constant_string(*global_lex as usize);
+                let key = PropertyKey::from(name);
+                let mut current = Some(global.clone());
+                while let Some(obj) = current {
+                    if !obj.uses_ordinary_property_reads() {
+                        return true;
+                    }
+                    let borrowed = obj.borrow();
+                    if borrowed.properties().contains_key(&key) {
+                        return true;
+                    }
+                    let next = borrowed.prototype().clone();
+                    drop(borrowed);
+                    current = next;
+                }
+                false
+            });
+            if shadows_global_property {
+                realm.environment().poison();
+                for frame in &self.vm.frames {
+                    if *frame.realm == realm {
+                        frame.environments.poison_all();
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// `EvalDeclarationInstantiation ( body, varEnv, lexEnv, privateEnv, strict )`

@@ -617,6 +617,16 @@ impl Scope {
         }
     }
 
+    /// Returns `true` if `name` is a simple `catch (ident)` parameter binding in this scope.
+    #[must_use]
+    pub fn is_catch_identifier(&self, name: &JsString) -> bool {
+        let hash = name_hash(name);
+        let bindings = self.inner.bindings.borrow();
+        bindings
+            .position(name, hash)
+            .is_some_and(|pos| bindings.list[pos].flags.is_catch_identifier())
+    }
+
     /// Marks a binding that a sloppy direct `eval` added to the scope of a
     /// function, see [`Self::num_bindings_non_local`].
     pub(crate) fn mark_eval_binding(&self, name: &JsString) {

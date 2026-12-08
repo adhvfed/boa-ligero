@@ -106,6 +106,14 @@ struct Inner {
 
     host_defined: GcRefCell<HostDefined>,
 
+    /// Whether at least one script has already undergone global declaration instantiation in this realm.
+    #[unsafe_ignore_trace]
+    has_evaluated_script: std::cell::Cell<bool>,
+
+    /// Whether a subsequent script introduced global lexical bindings after an earlier script.
+    #[unsafe_ignore_trace]
+    has_late_global_lex: std::cell::Cell<bool>,
+
     /// Per-realm JIT backend state, traced by the GC so executable code pages
     /// and JIT-owned GC handles are reclaimed whenever this realm is collected.
     #[cfg(feature = "jit")]
@@ -138,6 +146,8 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 host_defined: GcRefCell::default(),
+                has_evaluated_script: std::cell::Cell::new(false),
+                has_late_global_lex: std::cell::Cell::new(false),
                 #[cfg(feature = "jit")]
                 jit_backend: GcRefCell::default(),
             }),
@@ -224,6 +234,33 @@ impl Realm {
 
     pub(crate) fn environment(&self) -> &Gc<DeclarativeEnvironment> {
         &self.inner.environment
+    }
+
+    /// Marks that a script has been evaluated in this realm and returns whether a script had
+    /// already been evaluated previously.
+    #[inline]
+    pub(crate) fn mark_script_evaluated(&self) -> bool {
+        self.inner.has_evaluated_script.replace(true)
+    }
+
+    /// Marks that a subsequent script introduced global lexical bindings in this realm.
+    #[inline]
+    pub(crate) fn set_has_late_global_lex(&self) {
+        self.inner.has_late_global_lex.set(true);
+    }
+
+    /// Returns whether a subsequent script introduced global lexical bindings in this realm.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_late_global_lex(&self) -> bool {
+        self.inner.has_late_global_lex.get()
+    }
+
+    /// Returns whether `name` is shadowed by a global lexical binding introduced by a later script.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_global_lex_shadowed(&self, name: &JsString) -> bool {
+        self.inner.has_late_global_lex.get() && self.inner.scope.get_binding(name).is_some()
     }
 
     /// Returns the scope of this realm.

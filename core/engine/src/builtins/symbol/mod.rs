@@ -88,6 +88,12 @@ impl GlobalSymbolRegistry {
     }
 }
 
+/// Returns `true` if `sym` is in the global symbol registry (`KeyForSymbol(sym)` is not `undefined`).
+#[must_use]
+pub(crate) fn is_registered_symbol(sym: &JsSymbol) -> bool {
+    GLOBAL_SYMBOL_REGISTRY.symbols.contains_key(sym)
+}
+
 /// The internal representation of a `Symbol` object.
 #[derive(Debug, Clone, Copy)]
 pub struct Symbol;

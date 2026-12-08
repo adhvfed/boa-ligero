@@ -1379,12 +1379,16 @@ impl PropertyMap {
             .configurable(attributes.contains(SlotAttributes::CONFIGURABLE))
             .enumerable(attributes.contains(SlotAttributes::ENUMERABLE));
         if attributes.is_accessor_descriptor() {
-            if attributes.has_get() {
-                builder = builder.get(self.storage[index].clone());
-            }
-            if attributes.has_set() {
-                builder = builder.set(self.storage[index + 1].clone());
-            }
+            builder = builder.get(if attributes.has_get() {
+                self.storage[index].clone()
+            } else {
+                JsValue::undefined()
+            });
+            builder = builder.set(if attributes.has_set() {
+                self.storage[index + 1].clone()
+            } else {
+                JsValue::undefined()
+            });
         } else {
             builder = builder.writable(attributes.contains(SlotAttributes::WRITABLE));
             builder = builder.value(self.storage[index].clone());

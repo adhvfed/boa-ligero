@@ -795,9 +795,12 @@ impl CallFrame {
     /// Whether compiled binding locators are valid without a runtime lookup.
     #[inline]
     pub(crate) fn binding_locators_stable(&self) -> bool {
-        self.environments
-            .current_declarative_ref(self.realm.environment())
-            .is_some_and(|env| !env.with() && !env.poisoned())
+        let global = self.realm.environment();
+        !global.poisoned()
+            && self
+                .environments
+                .current_declarative_ref(global)
+                .is_some_and(|env| !env.with() && !env.poisoned())
     }
 
     /// Clones this frame's `[[ScriptOrModule]]`.

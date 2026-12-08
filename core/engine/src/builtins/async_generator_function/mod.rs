@@ -29,6 +29,7 @@ impl IntrinsicObject for AsyncGeneratorFunction {
             .inherits(Some(
                 realm.intrinsics().constructors().function().prototype(),
             ))
+            .prototype(realm.intrinsics().constructors().function().constructor())
             .constructor_attributes(Attribute::CONFIGURABLE)
             .property(
                 PROTOTYPE,
@@ -75,7 +76,7 @@ impl BuiltInConstructor for AsyncGeneratorFunction {
             context
                 .intrinsics()
                 .constructors()
-                .generator_function()
+                .async_generator_function()
                 .constructor()
         });
         BuiltInFunctionObject::create_dynamic_function(

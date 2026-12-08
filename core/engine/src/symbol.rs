@@ -35,7 +35,7 @@ use std::{
     hash::{Hash, Hasher},
     mem::ManuallyDrop,
     ptr::NonNull,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::Ordering},
 };
 
 use portable_atomic::AtomicU64;
@@ -131,11 +131,82 @@ impl WellKnown {
 }
 
 /// The inner representation of a JavaScript symbol.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct RawJsSymbol {
     hash: u64,
     // must be a `Box`, since this needs to be shareable between many threads.
     description: Option<Box<[u16]>>,
+    finalizers: OnceLock<Mutex<Vec<async_channel::WeakSender<()>>>>,
+}
+
+impl Drop for RawJsSymbol {
+    fn drop(&mut self) {
+        if let Some(finalizers) = self.finalizers.get_mut()
+            && let Ok(finalizers) = finalizers.get_mut()
+        {
+            for sender in finalizers.drain(..) {
+                if let Some(sender) = sender.upgrade() {
+                    let _ = sender.try_send(());
+                }
+            }
+        }
+    }
+}
+
+/// A weak reference to a [`JsSymbol`].
+#[derive(Debug, Clone)]
+pub(crate) enum WeakSymbol {
+    /// A well-known symbol (never collected).
+    WellKnown(JsSymbol),
+    /// A dynamically created symbol backed by an [`Arc`].
+    Dynamic { hash: u64, weak: Weak<RawJsSymbol> },
+}
+
+impl Finalize for WeakSymbol {}
+
+impl WeakSymbol {
+    /// Attempts to upgrade the weak reference to a strong [`JsSymbol`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn upgrade(&self) -> Option<JsSymbol> {
+        match self {
+            Self::WellKnown(sym) => Some(sym.clone()),
+            Self::Dynamic { weak, .. } => {
+                let arc = weak.upgrade()?;
+                Some(JsSymbol {
+                    // SAFETY: Pointers returned by `Arc::into_raw` must be non-null.
+                    repr: unsafe { Tagged::from_ptr(Arc::into_raw(arc).cast_mut()) },
+                })
+            }
+        }
+    }
+
+    /// Returns `true` if the referenced symbol is still alive.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_alive(&self) -> bool {
+        match self {
+            Self::WellKnown(_) => true,
+            Self::Dynamic { weak, .. } => weak.strong_count() > 0,
+        }
+    }
+
+    /// Returns the unique hash of the referenced symbol.
+    #[inline]
+    #[must_use]
+    pub(crate) fn hash(&self) -> u64 {
+        match self {
+            Self::WellKnown(sym) => sym.hash(),
+            Self::Dynamic { hash, .. } => *hash,
+        }
+    }
+
+    /// Returns `true` if this weak reference still points to `sym`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches(&self, sym: &JsSymbol) -> bool {
+        self.hash() == sym.hash() && self.is_alive()
+    }
 }
 
 /// This represents a JavaScript symbol primitive.
@@ -177,12 +248,45 @@ impl JsSymbol {
         let arc = Arc::new(RawJsSymbol {
             hash,
             description: description.map(|s| s.iter().collect::<Vec<_>>().into_boxed_slice()),
+            finalizers: OnceLock::new(),
         });
 
         Some(Self {
             // SAFETY: Pointers returned by `Arc::into_raw` must be non-null.
             repr: unsafe { Tagged::from_ptr(Arc::into_raw(arc).cast_mut()) },
         })
+    }
+
+    /// Creates a [`WeakSymbol`] pointing to this symbol.
+    #[inline]
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> WeakSymbol {
+        match self.repr.unwrap() {
+            UnwrappedTagged::Ptr(ptr) => {
+                // SAFETY: `ptr` comes from `Arc::into_raw`, so reconstructing a temporary
+                // `Arc` inside `ManuallyDrop` preserves the strong reference count.
+                let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr.as_ptr().cast_const()) });
+                WeakSymbol::Dynamic {
+                    hash: arc.hash,
+                    weak: Arc::downgrade(&arc),
+                }
+            }
+            UnwrappedTagged::Tag(_) => WeakSymbol::WellKnown(self.clone()),
+        }
+    }
+
+    /// Registers a `FinalizationRegistry` cleanup notifier to be signaled when this symbol is dropped.
+    pub(crate) fn register_finalizer(&self, sender: async_channel::WeakSender<()>) {
+        if let UnwrappedTagged::Ptr(ptr) = self.repr.unwrap() {
+            // SAFETY: `ptr` comes from `Arc::into_raw` and `self` holds a strong reference,
+            // ensuring `RawJsSymbol` remains alive for the duration of this call.
+            let raw = unsafe { ptr.as_ref() };
+            let list = raw.finalizers.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut guard) = list.lock() {
+                guard.retain(|s| s.upgrade().is_some());
+                guard.push(sender);
+            }
+        }
     }
 
     /// Returns the `Symbol` description.

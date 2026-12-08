@@ -9,6 +9,7 @@ use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
 
 use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
+    builtins::symbol::is_registered_symbol,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     job::{Job, JobCallback, NativeAsyncJob},
     js_error, js_string,
@@ -19,6 +20,7 @@ use crate::{
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
+    symbol::WeakSymbol,
 };
 
 use super::{BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltInBuilder};
@@ -26,7 +28,7 @@ use super::{BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltIn
 #[cfg(test)]
 mod tests;
 
-/// On GG collection, sends a message to a [`FinalizationRegistry`] indicating that it needs to
+/// On GC collection, sends a message to a [`FinalizationRegistry`] indicating that it needs to
 /// be collected.
 #[derive(Trace)]
 struct CleanupSignaler(#[unsafe_ignore_trace] Cell<Option<async_channel::WeakSender<()>>>);
@@ -46,12 +48,42 @@ impl Finalize for CleanupSignaler {
     }
 }
 
+#[derive(Trace, Finalize)]
+enum RegistryTarget {
+    Object(Ephemeron<ErasedVTableObject, CleanupSignaler>),
+    Symbol(#[unsafe_ignore_trace] WeakSymbol),
+}
+
+impl RegistryTarget {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Object(eph) => eph.has_value(),
+            Self::Symbol(weak) => weak.is_alive(),
+        }
+    }
+
+    fn disarm(&self) {
+        if let Self::Object(eph) = self {
+            let _key = eph.key();
+            // TODO: it might be better to add a special ref for the value that
+            // also preserves the original key instead.
+            eph.value().and_then(|v| v.0.take());
+        }
+    }
+}
+
+#[derive(Trace, Finalize)]
+enum UnregisterToken {
+    Object(WeakGc<ErasedVTableObject>),
+    Symbol(#[unsafe_ignore_trace] WeakSymbol),
+}
+
 ///  A cell tracked by a [`FinalizationRegistry`].
 #[derive(Trace, Finalize)]
 pub(crate) struct RegistryCell {
-    target: Ephemeron<ErasedVTableObject, CleanupSignaler>,
+    target: RegistryTarget,
     held_value: JsValue,
-    unregister_token: Option<WeakGc<ErasedVTableObject>>,
+    unregister_token: Option<UnregisterToken>,
 }
 
 /// Boa's implementation of ECMAScript's [`FinalizationRegistry`] builtin object.
@@ -224,14 +256,16 @@ impl FinalizationRegistry {
         // 1. If v is an Object, return true.
         // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
         // 3. Return false.
-        //
-        // TODO: support Symbols
-        let Some(target_obj) = target.as_object() else {
+        let target_valid = target.is_object()
+            || target
+                .as_symbol()
+                .is_some_and(|sym| !is_registered_symbol(&sym));
+        if !target_valid {
             return Err(js_error!(
                 TypeError: "FinalizationRegistry.prototype.register: \
                     `target` must be an Object or Symbol",
             ));
-        };
+        }
 
         // 4. If SameValue(target, heldValue) is true, throw a TypeError exception.
         if target == held_value {
@@ -242,19 +276,14 @@ impl FinalizationRegistry {
         }
 
         // 5. If CanBeHeldWeakly(unregisterToken) is false, then
-        //
-        // // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
-        //
-        // 1. If v is an Object, return true.
-        // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
-        // 3. Return false.
-        //
-        // TODO: support Symbols
+        //     a. If unregisterToken is not undefined, throw a TypeError exception.
+        //     b. Set unregisterToken to empty.
         let unregister_token = match unregister_token.variant() {
-            JsVariant::Object(obj) => Some(WeakGc::new(obj.inner())),
-            // b. Set unregisterToken to empty.
+            JsVariant::Object(obj) => Some(UnregisterToken::Object(WeakGc::new(obj.inner()))),
+            JsVariant::Symbol(sym) if !is_registered_symbol(&sym) => {
+                Some(UnregisterToken::Symbol(sym.downgrade()))
+            }
             JsVariant::Undefined => None,
-            // a. If unregisterToken is not undefined, throw a TypeError exception.
             _ => {
                 return Err(js_error!(
                     TypeError: "FinalizationRegistry.prototype.register: \
@@ -264,13 +293,22 @@ impl FinalizationRegistry {
         };
 
         // 6. Let cell be the Record { [[WeakRefTarget]]: target, [[HeldValue]]: heldValue, [[UnregisterToken]]: unregisterToken }.
-        let cell = RegistryCell {
-            target: Ephemeron::new(
+        let registry_target = if let Some(target_obj) = target.as_object() {
+            RegistryTarget::Object(Ephemeron::new(
                 target_obj.inner(),
                 CleanupSignaler(Cell::new(Some(
                     registry.cleanup_notifier.clone().downgrade(),
                 ))),
-            ),
+            ))
+        } else if let Some(target_sym) = target.as_symbol() {
+            target_sym.register_finalizer(registry.cleanup_notifier.clone().downgrade());
+            RegistryTarget::Symbol(target_sym.downgrade())
+        } else {
+            unreachable!("validated by CanBeHeldWeakly above")
+        };
+
+        let cell = RegistryCell {
+            target: registry_target,
             held_value: held_value.clone(),
             unregister_token,
         };
@@ -299,25 +337,18 @@ impl FinalizationRegistry {
                 )
             })?;
 
-        // 3. If CanBeHeldWeakly(unregisterToken) is false, throw a TypeError exception.\
-        //
-        // // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
-        //
-        // 1. If v is an Object, return true.
-        // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
-        // 3. Return false.
-        //
-        // TODO: support Symbols
-        let unregister_token = args.get_or_undefined(0).as_object();
-        let unregister_token = unregister_token
-            .as_ref()
-            .map(JsObject::inner)
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "FinalizationRegistry.prototype.unregister: \
-                                `unregisterToken` must be an Object or a Symbol.",
-                )
-            })?;
+        // 3. If CanBeHeldWeakly(unregisterToken) is false, throw a TypeError exception.
+        let unregister_token = args.get_or_undefined(0);
+        let token_valid = unregister_token.is_object()
+            || unregister_token
+                .as_symbol()
+                .is_some_and(|sym| !is_registered_symbol(&sym));
+        if !token_valid {
+            return Err(js_error!(
+                TypeError: "FinalizationRegistry.prototype.unregister: \
+                            `unregisterToken` must be an Object or a Symbol.",
+            ));
+        }
 
         // 4. Let removed be false.
         let mut removed = false;
@@ -327,16 +358,17 @@ impl FinalizationRegistry {
             let cell = &registry.cells[i];
 
             // a. If cell.[[UnregisterToken]] is not empty and SameValue(cell.[[UnregisterToken]], unregisterToken) is true, then
-            if let Some(tok) = cell.unregister_token.as_ref()
-                && let Some(tok) = tok.upgrade()
-                && Gc::ptr_eq(&tok, unregister_token)
-            {
+            let matches = match (cell.unregister_token.as_ref(), unregister_token.variant()) {
+                (Some(UnregisterToken::Object(tok)), JsVariant::Object(obj)) => {
+                    tok.upgrade().is_some_and(|t| Gc::ptr_eq(&t, obj.inner()))
+                }
+                (Some(UnregisterToken::Symbol(tok)), JsVariant::Symbol(sym)) => tok.matches(&sym),
+                _ => false,
+            };
+            if matches {
                 // i. Remove cell from finalizationRegistry.[[Cells]].
                 let cell = registry.cells.swap_remove(i);
-                let _key = cell.target.key();
-                // TODO: it might be better to add a special ref for the value that
-                // also preserves the original key instead.
-                cell.target.value().and_then(|v| v.0.take());
+                cell.target.disarm();
 
                 // ii. Set removed to true.
                 removed = true;
@@ -379,7 +411,7 @@ impl FinalizationRegistry {
                 break Ok(());
             }
             // 3. While finalizationRegistry.[[Cells]] contains a Record cell such that cell.[[WeakRefTarget]] is empty, an implementation may perform the following steps:
-            if obj.borrow().data().cells[i].target.has_value() {
+            if obj.borrow().data().cells[i].target.is_alive() {
                 i += 1;
             } else {
                 // a. Choose any such cell.

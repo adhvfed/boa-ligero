@@ -34,6 +34,7 @@ impl IntrinsicObject for GeneratorFunction {
             .inherits(Some(
                 realm.intrinsics().constructors().function().prototype(),
             ))
+            .prototype(realm.intrinsics().constructors().function().constructor())
             .constructor_attributes(Attribute::CONFIGURABLE)
             .property(
                 PROTOTYPE,

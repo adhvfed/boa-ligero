@@ -7,9 +7,8 @@ flags = []
 features = [
     ### Unimplemented features:
 
-    "symbols-as-weakmap-keys",
     "Intl.DisplayNames",
-    "Intl-enumeration",
+    "Intl.DisplayNames-v2",
     "Intl.DurationFormat",
 
     ### Pending proposals
@@ -48,11 +47,6 @@ features = [
 tests = [
     # Should throw an OOM error instead of filling the whole RAM.
     "test/staging/sm/String/replace-math.js",
-    # Panics
-    "test/staging/sm/regress/regress-554955-2.js",
-    "test/staging/sm/class/fields-static-class-name-binding-eval.js",
-    "test/staging/sm/regress/regress-554955-1.js",
-    "test/staging/sm/regress/regress-554955-3.js",
     # Extension canonicalization not yet supported by ICU4X.
     # TODO: Remove when https://github.com/unicode-org/icu4x/issues/3483 is fixed.
     "test/intl402/Intl/getCanonicalLocales/non-iana-canon.js",
@@ -71,8 +65,6 @@ tests = [
     "test/intl402/Locale/prototype/calendar/canonicalize.js",
     "test/intl402/Locale/constructor-non-iana-canon.js",
     "test/intl402/Locale/constructor-options-canonicalized.js",
-    # TODO: Remove this once regress fixes the named groups parsing issue.
-    "test/built-ins/RegExp/named-groups/non-unicode-property-names-valid.js",
     # Source Phase Imports: AbstractModuleSource built-in and static `import source` not yet implemented.
     "test/built-ins/AbstractModuleSource/proto.js",
     "test/built-ins/AbstractModuleSource/name.js",

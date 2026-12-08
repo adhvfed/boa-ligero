@@ -16,6 +16,12 @@ impl SourceText {
         }
     }
 
+    /// Constructs a `SourceText` directly from UTF-16 code units.
+    #[must_use]
+    pub const fn from_vec(source_text: Vec<u16>) -> Self {
+        Self { source_text }
+    }
+
     /// Get current `LinearPosition`.
     #[must_use]
     pub fn cur_linear_position(&self) -> LinearPosition {

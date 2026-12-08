@@ -309,7 +309,12 @@ impl ForwardCall {
                         .environments
                         .current_declarative_ref(realm.environment())?;
                     let global = realm.global_object();
-                    if env.with() || env.poisoned() || !global.uses_ordinary_property_reads() {
+                    if realm.environment().poisoned()
+                        || env.with()
+                        || env.poisoned()
+                        || !global.uses_ordinary_property_reads()
+                        || realm.is_global_lex_shadowed(&code.ic[ic].name)
+                    {
                         return None;
                     }
                     let global = global.try_borrow().ok()?;

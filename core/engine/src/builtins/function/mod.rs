@@ -39,7 +39,7 @@ use crate::{
     },
 };
 use boa_ast::{
-    Position, Span, Spanned, StatementList,
+    LinearPosition, LinearSpan, Position, Span, Spanned, StatementList,
     function::{FormalParameterList, FunctionBody},
     operations::{
         ContainsSymbol, all_private_identifiers_valid, bound_names, contains,
@@ -669,9 +669,6 @@ impl BuiltInFunctionObject {
             StandardConstructors::function
         };
 
-        // 22. Let proto be ? GetPrototypeFromConstructor(newTarget, fallbackProto).
-        let prototype = get_prototype_from_constructor(&new_target, default, context)?;
-
         // 6. Let argCount be the number of elements in parameterArgs.
         let (body, param_list) = if let Some((body, params)) = args.split_last() {
             // 7. Let parameterStrings be a new empty List.
@@ -700,8 +697,8 @@ impl BuiltInFunctionObject {
             context,
         )?;
 
-        let parameters = if param_list.is_empty() {
-            FormalParameterList::default()
+        let (param_u16, parameters) = if param_list.is_empty() {
+            (Vec::new(), FormalParameterList::default())
         } else {
             // 12. Let P be the empty String.
             // 13. If argCount > 0, then
@@ -714,7 +711,7 @@ impl BuiltInFunctionObject {
 
             // TODO: Replace with standard `Iterator::intersperse` iterator method when it's stabilized.
             //       See: <https://github.com/rust-lang/rust/issues/79524>
-            let parameters = itertools::Itertools::intersperse(
+            let param_u16 = itertools::Itertools::intersperse(
                 param_list.iter().map(JsString::iter),
                 js_str!(",").iter(),
             )
@@ -723,7 +720,7 @@ impl BuiltInFunctionObject {
             // 17. Let parameters be ParseText(StringToCodePoints(P), parameterSym).
             // 18. If parameters is a List of errors, throw a SyntaxError exception.
             let parameters =
-                Self::parse_dynamic_parameters(&parameters, generator, r#async, context)?;
+                Self::parse_dynamic_parameters(&param_u16, generator, r#async, context)?;
 
             // It is a Syntax Error if FormalParameters Contains YieldExpression is true.
             if generator && contains(&parameters, ContainsSymbol::YieldExpression) {
@@ -748,16 +745,17 @@ impl BuiltInFunctionObject {
                     .into());
             }
 
-            parameters
+            (param_u16, parameters)
         };
 
-        let body = if body.is_empty() {
+        let body_string = body;
+        let body = if body_string.is_empty() {
             FunctionBody::new(StatementList::default(), Span::new((1, 1), (1, 1)))
         } else {
             // 14. Let bodyParseString be the string-concatenation of 0x000A (LINE FEED), bodyString, and 0x000A (LINE FEED).
-            let mut body_parse = Vec::with_capacity(body.len());
+            let mut body_parse = Vec::with_capacity(body_string.len() + 2);
             body_parse.push(u16::from(b'\n'));
-            body_parse.extend(body.iter());
+            body_parse.extend(body_string.iter());
             body_parse.push(u16::from(b'\n'));
 
             // 19. Let body be ParseText(StringToCodePoints(bodyParseString), bodySym).
@@ -787,6 +785,11 @@ impl BuiltInFunctionObject {
                     if name == Sym::ARGUMENTS || name == Sym::EVAL {
                         return Err(JsNativeError::syntax()
                             .with_message("Unexpected 'eval' or 'arguments' in strict mode")
+                            .into());
+                    }
+                    if name.is_strict_reserved_identifier() {
+                        return Err(JsNativeError::syntax()
+                            .with_message("Unexpected strict mode reserved word")
                             .into());
                     }
                 }
@@ -844,8 +847,6 @@ impl BuiltInFunctionObject {
             body
         };
 
-        // TODO: create SourceText : "anonymous(" parameters \n ") {" body_parse "}"
-
         let function_span_start = Position::new(1, 1);
         let function_span_end = body.span().end();
         let mut function = boa_ast::function::FunctionExpression::new(
@@ -865,7 +866,34 @@ impl BuiltInFunctionObject {
         }
 
         let in_with = context.vm.frame().environments.has_object_environment();
-        let spanned_source_text = SpannedSourceText::new_empty();
+        let prefix = match (r#async, generator) {
+            (true, true) => "async function*",
+            (true, false) => "async function",
+            (false, true) => "function*",
+            (false, false) => "function",
+        };
+        let mut source_u16 = Vec::with_capacity(
+            prefix.len()
+                + " anonymous(".len()
+                + param_u16.len()
+                + "\n) {\n".len()
+                + body_string.len()
+                + "\n}".len(),
+        );
+        source_u16.extend(prefix.bytes().map(u16::from));
+        source_u16.extend(b" anonymous(".iter().copied().map(u16::from));
+        source_u16.extend_from_slice(&param_u16);
+        source_u16.extend(b"\n) {\n".iter().copied().map(u16::from));
+        source_u16.extend(body_string.iter());
+        source_u16.extend(b"\n}".iter().copied().map(u16::from));
+        let source_len = source_u16.len();
+        let spanned_source_text = SpannedSourceText::new(
+            crate::spanned_source_text::SourceText::new(boa_ast::SourceText::from_vec(source_u16)),
+            Some(LinearSpan::new(
+                LinearPosition::new(0),
+                LinearPosition::new(source_len),
+            )),
+        );
 
         let code = FunctionCompiler::new(spanned_source_text)
             .name(js_string!("anonymous"))
@@ -882,6 +910,9 @@ impl BuiltInFunctionObject {
                 function.contains_direct_eval(),
                 &context.interner(),
             );
+
+        // 22. Let proto be ? GetPrototypeFromConstructor(newTarget, fallbackProto).
+        let prototype = get_prototype_from_constructor(&new_target, default, context)?;
 
         let saved = context.vm.frame_mut().environments_mut().pop_to_global();
         let function_object = crate::vm::create_function_object(code, prototype, context);

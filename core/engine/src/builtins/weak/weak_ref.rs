@@ -1,22 +1,41 @@
 use boa_gc::{Finalize, Trace, WeakGc};
 
 use crate::{
-    Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
-    builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
+    Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
+    builtins::{
+        BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+        symbol::is_registered_symbol,
+    },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
     object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
-    symbol::JsSymbol,
+    symbol::{JsSymbol, WeakSymbol},
 };
+
+/// The target weakly held by a `WeakRef`.
+#[derive(Clone, Trace, Finalize, JsData)]
+pub(crate) enum WeakRefTarget {
+    Object(WeakGc<ErasedVTableObject>),
+    Symbol(#[unsafe_ignore_trace] WeakSymbol),
+}
+
+impl WeakRefTarget {
+    fn upgrade(&self) -> Option<JsValue> {
+        match self {
+            Self::Object(weak) => weak.upgrade().map(|obj| JsObject::from(obj).into()),
+            Self::Symbol(weak) => weak.upgrade().map(Into::into),
+        }
+    }
+}
 
 /// Boa's implementation of ECMAScript's `WeakRef` builtin object.
 ///
-/// The `WeakRef` is a way to refer to a target object without rooting the target and thus preserving it in garbage
-/// collection. A `WeakRef` will allow the user to dereference the target as long as the target object has not been
-/// collected by the garbage collector.
+/// The `WeakRef` is a way to refer to a target object or non-registered symbol without rooting the
+/// target and thus preserving it in garbage collection. A `WeakRef` will allow the user to
+/// dereference the target as long as the target has not been collected by the garbage collector.
 ///
 /// More Information:
 ///  - [ECMAScript Reference][spec]
@@ -65,20 +84,29 @@ impl BuiltInConstructor for WeakRef {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        // If NewTarget is undefined, throw a TypeError exception.
+        // 1. If NewTarget is undefined, throw a TypeError exception.
         if new_target.is_undefined() {
             return Err(JsNativeError::typ()
                 .with_message("WeakRef: cannot call constructor without `new`")
                 .into());
         }
 
-        // 2. If target is not an Object, throw a TypeError exception.
-        let target = args.first().and_then(JsValue::as_object).ok_or_else(|| {
-            JsNativeError::typ().with_message(format!(
-                "WeakRef: expected target argument of type `object`, got target of type `{}`",
-                args.get_or_undefined(0).type_of()
-            ))
-        })?;
+        // 2. If CanBeHeldWeakly(target) is false, throw a TypeError exception.
+        let target = args.get_or_undefined(0);
+        let weak_target = if let Some(obj) = target.as_object() {
+            WeakRefTarget::Object(WeakGc::new(obj.inner()))
+        } else if let Some(sym) = target.as_symbol()
+            && !is_registered_symbol(&sym)
+        {
+            WeakRefTarget::Symbol(sym.downgrade())
+        } else {
+            return Err(JsNativeError::typ()
+                .with_message(format!(
+                    "WeakRef: expected target argument of type `object`, got target of type `{}`",
+                    target.type_of()
+                ))
+                .into());
+        };
 
         // 3. Let weakRef be ? OrdinaryCreateFromConstructor(NewTarget, "%WeakRef.prototype%", « [[WeakRefTarget]] »).
         // 5. Set weakRef.[[WeakRefTarget]] to target.
@@ -87,7 +115,7 @@ impl BuiltInConstructor for WeakRef {
         let weak_ref = JsObject::from_proto_and_data_with_shared_shape(
             context.root_shape(),
             prototype,
-            WeakGc::new(target.inner()),
+            weak_target,
         );
 
         // 4. Perform AddToKeptObjects(target).
@@ -101,8 +129,8 @@ impl BuiltInConstructor for WeakRef {
 impl WeakRef {
     /// Method [`WeakRef.prototype.deref ( )`][spec].
     ///
-    /// If the referenced object hasn't been collected, this method promotes a `WeakRef` into a
-    /// proper [`JsObject`], or returns `undefined` otherwise.
+    /// If the referenced target hasn't been collected, this method returns the target value,
+    /// or `undefined` otherwise.
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-weak-ref.prototype.deref
     pub(crate) fn deref(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -111,7 +139,7 @@ impl WeakRef {
         let object = this.as_object();
         let weak_ref = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+            .and_then(JsObject::downcast_ref::<WeakRefTarget>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "WeakRef.prototype.deref: expected `this` to be a `WeakRef` object",
@@ -124,14 +152,12 @@ impl WeakRef {
         // https://tc39.es/ecma262/multipage/managing-memory.html#sec-weakrefderef
         // 1. Let target be weakRef.[[WeakRefTarget]].
         // 2. If target is not empty, then
-        if let Some(object) = weak_ref.upgrade() {
-            let object = JsObject::from(object);
-
+        if let Some(target) = weak_ref.upgrade() {
             // a. Perform AddToKeptObjects(target).
-            context.kept_alive.push(object.clone());
+            context.kept_alive.push(target.clone());
 
             // b. Return target.
-            Ok(object.into())
+            Ok(target)
         } else {
             // 3. Return undefined.
             Ok(JsValue::undefined())
@@ -234,10 +260,32 @@ mod tests {
                 "WeakRef: expected target argument of type `object`, got target of type `undefined`",
             ),
             TestAction::assert_native_error(
-                "new WeakRef(Symbol())",
+                "new WeakRef(Symbol.for('x'))",
                 JsNativeErrorKind::Type,
                 "WeakRef: expected target argument of type `object`, got target of type `symbol`",
             ),
+        ]);
+    }
+
+    #[test]
+    fn weak_ref_symbol_collected() {
+        run_test_actions([
+            TestAction::assert_with_op(
+                indoc! {r#"
+                    var ptr;
+                    {
+                        let sym = Symbol("temp");
+                        ptr = new WeakRef(sym);
+                    }
+                    ptr.deref()
+                "#},
+                |v, _| v.is_symbol(),
+            ),
+            TestAction::inspect_context(|context| {
+                context.clear_kept_objects();
+                boa_gc::force_collect();
+            }),
+            TestAction::assert_eq("ptr.deref()", JsValue::undefined()),
         ]);
     }
 

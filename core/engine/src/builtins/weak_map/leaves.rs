@@ -13,30 +13,38 @@ use crate::{
 fn get(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let map = object.downcast_ref::<NativeWeakMap>()?;
-    let Some(key) = args.first().and_then(JsValue::as_object_borrowed) else {
+    let Some(arg) = args.first() else {
         return Some(JsValue::undefined());
     };
-    Some(
-        map.get(key.inner())
-            .and_then(|entry| entry.value().map(|value| JsValue::clone(&value)))
-            .unwrap_or_default(),
-    )
+    if let Some(key) = arg.as_object_borrowed() {
+        return Some(map.get_object(key.inner()).unwrap_or_default());
+    }
+    if let Some(sym) = arg.as_symbol() {
+        return Some(map.get_symbol(&sym).unwrap_or_default());
+    }
+    Some(JsValue::undefined())
 }
 
 fn has(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let map = object.downcast_ref::<NativeWeakMap>()?;
-    let Some(key) = args.first().and_then(JsValue::as_object_borrowed) else {
+    let Some(arg) = args.first() else {
         return Some(false.into());
     };
-    Some(map.contains_key(key.inner()).into())
+    if let Some(key) = arg.as_object_borrowed() {
+        return Some(map.contains_object(key.inner()).into());
+    }
+    if let Some(sym) = arg.as_symbol() {
+        return Some(map.contains_symbol(&sym).into());
+    }
+    Some(false.into())
 }
 
 fn set(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let key = args.first()?.as_object_borrowed()?;
     let object = this.as_object_borrowed()?;
     let mut map = object.downcast_mut::<NativeWeakMap>()?;
-    map.insert(key.inner(), args.get(1).cloned().unwrap_or_default());
+    map.insert_object(key.inner(), args.get(1).cloned().unwrap_or_default());
     drop(map);
     Some(this.clone())
 }
@@ -83,7 +91,11 @@ mod tests {
   t("set-number", function () { new WeakMap().set(1, 2); });
   t("set-string", function () { new WeakMap().set("k", 2); });
   t("set-missing", function () { new WeakMap().set(); });
-  t("set-symbol", function () { new WeakMap().set(Symbol("s"), 2); });
+  t("set-symbol", function () {
+    var s = Symbol("s"), m = new WeakMap();
+    return [m.set(s, 2) === m, m.has(s), m.get(s), m.has(Symbol("s")), m.get(Symbol.for("s"))];
+  });
+  t("set-registered-symbol", function () { new WeakMap().set(Symbol.for("s"), 2); });
   t("set-no-value", function () { var k = {}, m = new WeakMap(); m.set(k); return [m.has(k), m.get(k)]; });
   t("this-plain", function () { WeakMap.prototype.get.call({}, {}); });
   t("this-map", function () { WeakMap.prototype.has.call(new Map(), {}); });

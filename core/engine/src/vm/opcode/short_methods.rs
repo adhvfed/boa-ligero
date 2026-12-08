@@ -304,7 +304,10 @@ impl ShortMethod {
             let env = function
                 .environments
                 .current_declarative_ref(realm.environment())?;
-            if env.with() || env.poisoned() || !realm.global_object().uses_ordinary_property_reads()
+            if realm.environment().poisoned()
+                || env.with()
+                || env.poisoned()
+                || !realm.global_object().uses_ordinary_property_reads()
             {
                 return None;
             }
@@ -405,6 +408,9 @@ impl ShortMethod {
                         (dst, Local::Owned(loaded))
                     }
                     Step::Global(dst, ic) => {
+                        if function.realm().is_global_lex_shadowed(&code.ic[ic].name) {
+                            return None;
+                        }
                         (dst, Local::Owned(code.ic[ic].read_data(global.as_ref()?)?))
                     }
                     Step::Binary(dst, operation, lhs, rhs) => (

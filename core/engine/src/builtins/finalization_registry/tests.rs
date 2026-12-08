@@ -118,4 +118,29 @@ mod miri {
             TestAction::assert_eq("counter", 1),
         ]);
     }
+
+    #[test]
+    fn finalization_registry_symbol_target_and_unregister() {
+        run_test_actions([
+            TestAction::run(indoc! {r#"
+                let heldValues = [];
+                const registry = new FinalizationRegistry((value) => {
+                    heldValues.push(value);
+                });
+
+                {
+                    let sym1 = Symbol("target1");
+                    let sym2 = Symbol("target2");
+                    let tok = Symbol("token");
+                    registry.register(sym1, "first");
+                    registry.register(sym2, "second", tok);
+                    registry.unregister(tok);
+                }
+            "#}),
+            TestAction::inspect_context(|_| boa_gc::force_collect()),
+            TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
+            TestAction::assert_eq("heldValues.length", 1),
+            TestAction::assert_eq("heldValues[0]", js_string!("first")),
+        ]);
+    }
 }

@@ -126,7 +126,11 @@ pub(super) const fn run_start(operand: Opcode) -> Option<Opcode> {
 
 #[inline(never)]
 fn read_global(frame: &CallFrame, ic_index: u32) -> Option<JsValue> {
-    if !frame.binding_locators_stable() {
+    if !frame.binding_locators_stable()
+        || frame
+            .realm
+            .is_global_lex_shadowed(&frame.code_block().ic[ic_index as usize].name)
+    {
         return None;
     }
     GetNameGlobal::read_cached_global(frame, ic_index.into())

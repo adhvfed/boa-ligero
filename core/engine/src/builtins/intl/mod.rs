@@ -289,13 +289,39 @@ impl Intl {
             .into_iter()
             .map(|s| js_string!(s).into())
             .collect(),
-            "collation" => [
-                "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "reformed",
-                "searchjl", "stroke", "trad", "unihan", "zhuyin",
-            ]
-            .into_iter()
-            .map(|s| js_string!(s).into())
-            .collect(),
+            "collation" => {
+                use icu_locale::langid;
+                let probe_locales = [
+                    langid!("en"),
+                    langid!("ar"),
+                    langid!("de"),
+                    langid!("es"),
+                    langid!("hi"),
+                    langid!("ko"),
+                    langid!("ln"),
+                    langid!("si"),
+                    langid!("sv"),
+                    langid!("zh"),
+                ];
+                [
+                    "big5han", "compat", "dict", "direct", "ducet", "emoji", "eor", "gb2312",
+                    "phonebk", "phonetic", "pinyin", "reformed", "searchjl", "stroke", "trad",
+                    "unihan", "zhuyin",
+                ]
+                .into_iter()
+                .filter(|co| {
+                    let attr = DataMarkerAttributes::from_str_or_panic(co);
+                    probe_locales.iter().any(|lang| {
+                        locale::validate_extension::<icu_collator::provider::CollationMetadataV1>(
+                            lang,
+                            attr,
+                            context.intl_provider(),
+                        )
+                    })
+                })
+                .map(|s| js_string!(s).into())
+                .collect()
+            }
             "currency" => [
                 "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
                 "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN",
@@ -316,9 +342,15 @@ impl Intl {
             .map(|s| js_string!(s).into())
             .collect(),
             "numberingSystem" => [
-                "arab", "arabext", "bali", "beng", "deva", "fullwide", "gujr", "guru", "hanidec",
-                "khmr", "knda", "laoo", "latn", "limb", "mlym", "mong", "mymr", "orya", "tamldec",
-                "telu", "thai", "tibt",
+                "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham",
+                "deva", "diak", "fullwide", "gara", "gong", "gonm", "gujr", "gukh", "guru",
+                "hanidec", "hmng", "hmnp", "java", "kali", "kawi", "khmr", "knda", "krai", "lana",
+                "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono",
+                "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mtei", "mymr", "mymrepka",
+                "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa", "nkoo", "olck", "onao", "orya",
+                "osma", "outlined", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora",
+                "sund", "sunu", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "tnsa",
+                "tols", "vaii", "wara", "wcho",
             ]
             .into_iter()
             .filter(|nu| {

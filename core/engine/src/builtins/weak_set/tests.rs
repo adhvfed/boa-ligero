@@ -70,10 +70,14 @@ fn weakset_add_primitive_rejection() {
             "WeakSet.add: expected target argument of type `object`, got target of type `undefined`",
         ),
         TestAction::assert_native_error(
-            "ws.add(Symbol('id'));",
+            "ws.add(Symbol.for('id'));",
             JsNativeErrorKind::Type,
             "WeakSet.add: expected target argument of type `object`, got target of type `symbol`",
         ),
+        TestAction::run("var sym = Symbol('id'); ws.add(sym);"),
+        TestAction::assert("ws.has(sym) === true"),
+        TestAction::assert("ws.delete(sym) === true"),
+        TestAction::assert("ws.has(sym) === false"),
     ]);
 }
 

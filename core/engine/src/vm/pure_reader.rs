@@ -4470,6 +4470,14 @@ fn binding_data_value(
             .environment()
             .get(binding.binding_index()),
         (BindingLocatorScope::GlobalObject, Some(ic_index)) => {
+            if context
+                .vm
+                .frame()
+                .realm
+                .is_global_lex_shadowed(binding.name())
+            {
+                return None;
+            }
             let global = context.global_object();
             cached_named_data_property_value(code, &global, ic_index)
         }
