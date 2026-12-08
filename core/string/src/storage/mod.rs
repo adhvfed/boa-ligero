@@ -4,8 +4,6 @@ use crate::{JsStr, JsStringKind};
 use std::cell::Cell;
 
 mod sequence;
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
-pub(crate) use sequence::copy_short_bytes_le64;
 pub(crate) use sequence::{
     SequenceString, alloc_sequence_raw, copy_short_bytes, dealloc_sequence_raw,
 };

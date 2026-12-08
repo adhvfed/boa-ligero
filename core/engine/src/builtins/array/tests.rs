@@ -1019,6 +1019,20 @@ fn call_array_constructor_with_one_argument() {
         TestAction::assert("arrayEquals(new Array(0), [])"),
         TestAction::assert("arrayEquals(new Array(5), [,,,,,])"),
         TestAction::assert("arrayEquals(new Array('Hello, world!'), ['Hello, world!'])"),
+        TestAction::assert("Object.is(new Array(-0).length, 0)"),
+        TestAction::assert("Array(4294967295).length === 4294967295"),
+        TestAction::assert("Reflect.construct(Array, [5], function F() {}).length === 5"),
+        TestAction::assert("Reflect.construct(Array, ['x'], function F() {}).length === 1"),
+        TestAction::assert(indoc! {r#"
+            [-1, NaN, Infinity, 1.5, 4294967296].every(length => {
+                try {
+                    new Array(length);
+                } catch (e) {
+                    return e instanceof RangeError;
+                }
+                return false;
+            })
+        "#}),
     ]);
 }
 

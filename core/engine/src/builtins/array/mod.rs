@@ -221,13 +221,15 @@ impl BuiltInConstructor for Array {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // If NewTarget is undefined, let newTarget be the active function object; else let newTarget be NewTarget.
-        let new_target = &if new_target.is_undefined() {
-            context
+        let active_function;
+        let new_target = if new_target.is_undefined() {
+            active_function = context
                 .active_function_object()
                 .unwrap_or_else(|| context.intrinsics().constructors().array().constructor())
-                .into()
+                .into();
+            &active_function
         } else {
-            new_target.clone()
+            new_target
         };
 
         // 2. Let proto be ? GetPrototypeFromConstructor(newTarget, "%Array.prototype%").
@@ -243,38 +245,22 @@ impl BuiltInConstructor for Array {
             Ok(Self::array_create(0, Some(prototype), context)?.into())
         // 5. Else if numberOfArgs = 1, then
         } else if number_of_args == 1 {
-            // a. Let len be values[0].
             let len = &args[0];
-            // b. Let array be ! ArrayCreate(0, proto).
-            let array = Self::array_create(0, Some(prototype), context)?;
-            // c. If Type(len) is not Number, then
-            #[allow(clippy::if_not_else)]
-            let int_len = if !len.is_number() {
-                // i. Perform ! CreateDataPropertyOrThrow(array, "0", len).
-                array
-                    .create_data_property_or_throw(0, len.clone(), context)
-                    .js_expect("this CreateDataPropertyOrThrow call must not fail")?;
-                // ii. Let intLen be 1𝔽.
-                1
-            // d. Else,
-            } else {
-                // i. Let intLen be ! ToUint32(len).
-                let int_len = len
-                    .to_u32(context)
-                    .js_expect("this ToUint32 call must not fail")?;
-                // ii. If SameValueZero(intLen, len) is false, throw a RangeError exception.
-                if !JsValue::same_value_zero(&int_len.into(), len) {
+            if let Some(number) = len.as_number() {
+                let length = number as u32;
+                #[allow(clippy::float_cmp, reason = "valid array lengths round trip exactly")]
+                if f64::from(length) != number {
                     return Err(JsNativeError::range()
                         .with_message("invalid array length")
                         .into());
                 }
-                int_len
-            };
-            // e. Perform ! Set(array, "length", intLen, true).
+                return Ok(Self::array_create(u64::from(length), Some(prototype), context)?.into());
+            }
+
+            let array = Self::array_create(0, Some(prototype), context)?;
             array
-                .set(StaticJsStrings::LENGTH, int_len, true, context)
-                .js_expect("this Set call must not fail")?;
-            // f. Return array.
+                .create_data_property_or_throw(0, len.clone(), context)
+                .js_expect("this CreateDataPropertyOrThrow call must not fail")?;
             Ok(array.into())
         // 6. Else,
         } else {

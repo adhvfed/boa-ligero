@@ -1081,7 +1081,13 @@ impl Collector {
             }
             Self::remove_cleared_entries(gc, &cleared);
             gc.cleared_entries = cleared;
-            Self::update_thresholds(gc, young_only, young_count_before, young_promoted_phase05);
+            Self::finish_collection(
+                gc,
+                young_only,
+                young_count_before,
+                young_promoted_phase05,
+                !has_resurrecting_young && ephemerons_empty,
+            );
             return;
         }
 
@@ -1211,23 +1217,45 @@ impl Collector {
         gc.remembered_weaks.clear();
         gc.old_weaks.append(&mut gc.weaks);
 
-        Self::update_thresholds(
+        Self::finish_collection(
             gc,
             young_only,
             young_count_before,
             young_promoted_phase05 + young_promoted_sweep,
+            !has_resurrecting_young && ephemerons_empty,
         );
     }
 
-    fn update_thresholds(
+    fn finish_collection(
         gc: &mut BoaGc,
         young_only: bool,
         young_count_before: usize,
         young_survived: usize,
+        can_retain_young: bool,
     ) {
         let high_young_survival = young_count_before >= 1024
             && young_survived.saturating_mul(4) >= young_count_before.saturating_mul(3);
         if young_only {
+            // Keep a small surviving cohort in the nursery. A collection can interrupt a
+            // burst of temporary allocations while their last owner is still on the stack.
+            // Promoting that entire cohort would pin it until the next full collection.
+            // Weak boxes that have been promoted can assume their surviving keys are old.
+            // Prior old ephemerons already have old keys, except for remembered ephemerons.
+            // A collection that visited any ephemerons promotes every surviving key.
+            if can_retain_young
+                && young_survived != 0
+                && young_count_before >= 1024
+                && young_survived <= young_count_before / 4
+            {
+                let start = gc.old_strongs.len() - young_survived;
+                gc.strongs
+                    .extend(gc.old_strongs.drain(start..).inspect(|node| {
+                        // SAFETY: These are still allocated, marked survivors of this collection.
+                        unsafe { node.as_ref() }
+                            .header
+                            .clear_mark_and_non_root_count();
+                    }));
+            }
             if high_young_survival {
                 // High young-generation survival (>= 75%): widen the next minor step up to
                 // `major_threshold` to avoid repeated futile minor scans without raising peak
@@ -1256,7 +1284,15 @@ impl Collector {
                     .saturating_mul(100)
                     .max(INITIAL_MAJOR_THRESHOLD);
             }
-            if high_young_survival && !shrunk_major {
+            if !shrunk_major
+                && live >= INITIAL_MAJOR_THRESHOLD
+                && gc.config.nursery_step > NURSERY_CAPACITY
+            {
+                // A minor collection in this large heap already found mostly survivors.
+                // Preserve its signal across the full collection and let the existing major
+                // threshold bound the next allocation interval.
+                gc.config.nursery_step = gc.config.major_threshold;
+            } else if high_young_survival && !shrunk_major {
                 gc.config.nursery_step = gc
                     .config
                     .nursery_step

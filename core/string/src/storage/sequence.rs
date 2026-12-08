@@ -14,6 +14,9 @@ const NUM_CLASSES: usize = (MAX_CACHED_SIZE - MIN_CACHED_SIZE) / CLASS_STEP + 1;
 const MAX_CACHED_BYTES: usize = 24 * 1024 * 1024;
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+const CONCAT_ENTRIES: usize = 4;
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
 #[inline]
 fn apple_thread_token() -> usize {
     let raw: usize;
@@ -88,6 +91,8 @@ struct SequenceCache {
     heads: [*mut u8; NUM_CLASSES],
     cached_bytes: usize,
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    concat: [Option<crate::JsString>; CONCAT_ENTRIES],
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
     registered: bool,
 }
 
@@ -96,6 +101,8 @@ impl SequenceCache {
         Self {
             heads: [ptr::null_mut(); NUM_CLASSES],
             cached_bytes: 0,
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            concat: [const { None }; CONCAT_ENTRIES],
             #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
             registered: false,
         }
@@ -407,26 +414,6 @@ impl<T: InternalStringType> SequenceString<T> {
         unsafe { Layout::from_size_align_unchecked(size, Self::ALIGN) }
     }
 
-    /// Attempts to allocate a sequence with room for `len` code units from the lock-free
-    /// single-threaded fast cache without making any function calls.
-    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
-    #[inline]
-    pub(crate) fn try_allocate_cached(len: usize) -> Option<NonNull<Self>> {
-        if len > Self::MAX_CAP {
-            return None;
-        }
-        // SAFETY: `len <= Self::MAX_CAP`, so the padded size fits in `isize`.
-        let size = unsafe { Self::layout_unchecked(len) }.size();
-        let idx = SequenceCache::class_index(size)?;
-        let cell_ptr = fast_cache::try_get_fast()?;
-        // SAFETY: `cell_ptr` belongs exclusively to this thread and is live.
-        let cache = unsafe { &mut *(*cell_ptr).get() };
-        let ptr = cache.pop(idx, size)?.cast::<Self>();
-        // SAFETY: The cached allocation is aligned and large enough for the header.
-        unsafe { ptr.as_ptr().write(Self::new(len)) };
-        Some(ptr)
-    }
-
     /// Allocates a sequence with room for `len` code units.
     #[inline]
     pub(crate) fn allocate(len: usize) -> NonNull<Self> {
@@ -471,5 +458,65 @@ impl<T: InternalStringType> SequenceString<T> {
         // SAFETY: The header fits in the allocation. The bytes after it are
         // aligned for both Latin1 and UTF-16 code units.
         unsafe { ptr.as_ptr().add(1).cast() }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+impl SequenceString<crate::Latin1> {
+    /// Reuses recently concatenated short Latin1 strings. Comparing both halves by value
+    /// also handles callers that pass slices whose backing storage may be temporary.
+    #[inline]
+    pub(crate) fn try_concat_cached(a: &[u8], b: &[u8]) -> Option<crate::JsString> {
+        let len = a.len() + b.len();
+        debug_assert!(a.len() <= 64 && b.len() <= 64);
+        let cell_ptr = fast_cache::try_get_fast()?;
+        let entry = len % CONCAT_ENTRIES;
+        let reuse = a.len().min(b.len()) >= 8;
+        let cached = if reuse {
+            // SAFETY: The cell belongs to this thread. The borrow ends before allocating
+            // or dropping anything that can access the sequence cache.
+            unsafe { &(*(*cell_ptr).get()).concat[entry] }.as_ref()
+        } else {
+            None
+        };
+        if let Some(cached) = cached
+            && cached.len() == len
+        {
+            // SAFETY: This cache contains only short Latin1 sequence strings.
+            let bytes = unsafe { std::slice::from_raw_parts(Self::data(cached.ptr.cast()), len) };
+            let (left, right) = bytes.split_at(a.len());
+            if left == a && right == b {
+                return Some(cached.clone());
+            }
+        }
+
+        let layout = Self::layout(len);
+        let size = layout.size();
+        let reused_slot = SequenceCache::class_index(size).and_then(|class| {
+            // SAFETY: This thread owns the cell, and popping a slot does not reenter it.
+            let cache = unsafe { &mut *(*cell_ptr).get() };
+            cache.pop(class, size)
+        });
+        let ptr = match reused_slot {
+            Some(slot) => slot.cast::<Self>(),
+            None if !reuse => return None,
+            None => alloc_sequence_non_null_slow(layout).cast::<Self>(),
+        };
+        // SAFETY: The allocation fits the header and `len` bytes, and both inputs are
+        // disjoint from it.
+        unsafe {
+            ptr.as_ptr().write(Self::new(len));
+            let dst = Self::data(ptr);
+            copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+            copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+        }
+        let result = crate::JsString { ptr: ptr.cast() };
+        if reuse {
+            // SAFETY: The cell is still live on this thread. Drop the previous result after
+            // releasing the exclusive borrow, since dropping a string can update the free list.
+            let replaced = unsafe { (*(*cell_ptr).get()).concat[entry].replace(result.clone()) };
+            drop(replaced);
+        }
+        Some(result)
     }
 }

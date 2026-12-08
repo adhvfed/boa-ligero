@@ -676,19 +676,8 @@ impl JsString {
                 if (a.len() | b.len()) <= 64 {
                     let len = a.len() + b.len();
                     if len > common::MAX_STATIC_LENGTH {
-                        if let Some(ptr) = SequenceString::<Latin1>::try_allocate_cached(len) {
-                            // SAFETY: `a.len() <= 64`, `b.len() <= 64`, and the freshly allocated
-                            // sequence has capacity `len = a.len() + b.len()` disjoint from `a`/`b`.
-                            unsafe {
-                                let dst = SequenceString::data(ptr);
-                                storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-                                storage::copy_short_bytes_le64(
-                                    b.as_ptr(),
-                                    dst.add(a.len()),
-                                    b.len(),
-                                );
-                            }
-                            return Self { ptr: ptr.cast() };
+                        if let Some(result) = SequenceString::<Latin1>::try_concat_cached(a, b) {
+                            return result;
                         }
                         return concat_latin1_slow(a, b);
                     }

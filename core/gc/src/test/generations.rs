@@ -52,6 +52,37 @@ fn value_name<K: Trace + ?Sized>(map: &WeakMap<K, Gc<Probe>>, key: &Gc<K>) -> Op
 }
 
 #[test]
+fn a_key_retained_in_the_nursery_is_promoted_with_its_new_weak_handle() {
+    run_test(|| {
+        without_stress();
+        let old_key = Gc::new(0_u32);
+        let old_weak = WeakGc::new(&old_key);
+        force_collect_young();
+        assert!(is_old(&old_key));
+
+        let key = Gc::new(1_u32);
+        for _ in 0..1024 {
+            drop(Gc::new(0_u64));
+        }
+        force_collect_young();
+        assert!(!is_old(&key));
+        assert!(old_weak.upgrade().is_some());
+
+        let weak = WeakGc::new(&key);
+        for _ in 0..1024 {
+            drop(Gc::new(0_u64));
+        }
+        force_collect_young();
+        assert!(is_old(&key));
+        drop(key);
+        force_collect_young();
+        assert!(weak.upgrade().is_some());
+        force_collect();
+        assert!(weak.upgrade().is_none());
+    });
+}
+
+#[test]
 fn young_value_of_an_old_key_survives_a_young_collection() {
     run_test(|| {
         without_stress();
