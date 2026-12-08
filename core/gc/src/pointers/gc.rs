@@ -346,6 +346,29 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
+    /// Allocates a non-resurrecting `Gc<T>` sharing GC vtable function pointers with `C` while
+    /// keeping `T`'s own [`TypeId`].
+    ///
+    /// # Safety
+    ///
+    /// - `GcBox<T>` must have identical layout and GC trace/finalize/drop semantics to `GcBox<C>`,
+    ///   and must be non-resurrecting.
+    /// - `init` must completely initialize `*dst` without panicking or invoking the collector.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_init_canonical<C: Trace + 'static>(init: impl FnOnce(*mut T)) -> Self
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        let inner_ptr = unsafe { Allocator::alloc_gc_init_canonical::<T, C>(init) };
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
     /// Allocates an arena slot with `bytes` of trailing storage and initializes `T` directly at
     /// its `*mut T` address.
     ///
@@ -400,6 +423,30 @@ impl<T: Trace + ?Sized> Gc<T> {
     {
         // SAFETY: Forwarded to caller's contract.
         unsafe { crate::trailing::ExtendedBox::allocate_bytes_uninit(bytes, non_resurrecting) }
+    }
+
+    /// Allocates a non-resurrecting extended arena slot sharing GC vtable function pointers with
+    /// `C` while keeping `T`'s own [`TypeId`].
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_trailing_bytes`]`(bytes)` must be `true`.
+    /// - `GcBox<T>` must have identical layout, trailing offsets, and GC trace/finalize/drop
+    ///   semantics to `GcBox<C>`, and must be non-resurrecting.
+    /// - Caller must completely initialize the returned `*mut T` without panicking or invoking
+    ///   the collector before constructing a [`Gc`] via [`Self::from_raw_box`].
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn alloc_with_trailing_bytes_uninit_canonical<C: Trace + 'static>(
+        bytes: usize,
+    ) -> (NonNull<GcBox<T>>, *mut T, crate::RawTrailingStorage)
+    where
+        T: Sized,
+    {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { crate::trailing::ExtendedBox::allocate_bytes_uninit_canonical::<C>(bytes) }
     }
 
     /// Wraps a fully initialized `NonNull<GcBox<T>>` returned by
@@ -609,7 +656,9 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
         // SAFETY: inner_ptr should be alive when calling finalize.
         // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
         unsafe {
-            self.inner_ptr.as_ref().dec_ref_count();
+            if self.inner_ptr.as_ref().header.dec_ref_count_is_zero() {
+                crate::on_finalize_zero_rc(self.as_erased_pointer());
+            }
         }
     }
 }

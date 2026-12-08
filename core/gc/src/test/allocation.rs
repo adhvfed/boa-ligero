@@ -207,3 +207,223 @@ fn handles_that_outlive_the_heap_drop_without_touching_freed_memory() {
     .join()
     .expect("the thread exits without a panic");
 }
+
+/// Zero-RC garbage pointing into externally held handles is reclaimed during `Collector::dump`
+/// without affecting `has_external_handles` or disturbing the surviving external handles.
+#[test]
+fn dump_pre_drop_preserves_external_handles_targeted_by_zero_rc_garbage() {
+    use crate::{Finalize, Gc, GcRefCell, Trace, Tracer, force_collect};
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    #[derive(Finalize)]
+    struct Holder {
+        target: Gc<u64>,
+        child: Option<Gc<GcRefCell<Option<Gc<u64>>>>>,
+        _drops: DropCounter,
+    }
+
+    // SAFETY: Traces all GC fields; `Finalize` is empty so cannot resurrect.
+    unsafe impl Trace for Holder {
+        fn needs_finalize_resurrection_check() -> bool {
+            false
+        }
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            // SAFETY: Forwarding trace to owned `Gc` fields.
+            unsafe {
+                self.target.trace(tracer);
+                self.child.trace(tracer);
+            }
+        }
+        unsafe fn trace_non_roots(&self) {
+            // SAFETY: Forwarding trace_non_roots to owned `Gc` fields.
+            unsafe {
+                self.target.trace_non_roots();
+                self.child.trace_non_roots();
+            }
+        }
+        fn run_finalizer(&self) {
+            self.target.run_finalizer();
+            self.child.run_finalizer();
+        }
+    }
+
+    #[derive(Finalize)]
+    struct LargeBoxed {
+        _pad: [u64; 256],
+        target: Gc<u64>,
+        _drops: DropCounter,
+    }
+
+    // SAFETY: Traces all GC fields; `Finalize` is empty so cannot resurrect.
+    unsafe impl Trace for LargeBoxed {
+        fn needs_finalize_resurrection_check() -> bool {
+            false
+        }
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            // SAFETY: Forwarding trace to owned `Gc` field.
+            unsafe { self.target.trace(tracer) };
+        }
+        unsafe fn trace_non_roots(&self) {
+            // SAFETY: Forwarding trace_non_roots to owned `Gc` field.
+            unsafe { self.target.trace_non_roots() };
+        }
+        fn run_finalizer(&self) {
+            self.target.run_finalizer();
+        }
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    thread_local! {
+        static KEPT_EXT: RefCell<Option<Gc<u64>>> = const { RefCell::new(None) };
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_bg = dropped.clone();
+
+    std::thread::spawn(move || {
+        KEPT_EXT.with(|kept| {
+            let ext = Gc::new(99_u64);
+            // Promote `ext` and one dead-later container into the old generation.
+            let old_holder = Gc::new(Holder {
+                target: ext.clone(),
+                child: None,
+                _drops: DropCounter(dropped_bg.clone()),
+            });
+            force_collect();
+            drop(old_holder);
+
+            #[derive(Finalize)]
+            struct Parent(GcRefCell<Option<Gc<Holder>>>);
+
+            // SAFETY: Traces inner `GcRefCell`; `Finalize` is empty so cannot resurrect.
+            unsafe impl Trace for Parent {
+                fn needs_finalize_resurrection_check() -> bool {
+                    false
+                }
+                unsafe fn trace(&self, tracer: &mut Tracer) {
+                    // SAFETY: Forwarding trace to owned `GcRefCell`.
+                    unsafe { self.0.trace(tracer) };
+                }
+                unsafe fn trace_non_roots(&self) {
+                    // SAFETY: Forwarding trace_non_roots to owned `GcRefCell`.
+                    unsafe { self.0.trace_non_roots() };
+                }
+                fn run_finalizer(&self) {
+                    self.0.run_finalizer();
+                }
+            }
+
+            // Parent allocated BEFORE child (triggers kept-tail tip-pop during backward pre-drop).
+            let parent = Gc::new(Parent(GcRefCell::new(None)));
+            let child = Gc::new(Holder {
+                target: ext.clone(),
+                child: Some(Gc::new(GcRefCell::new(Some(ext.clone())))),
+                _drops: DropCounter(dropped_bg.clone()),
+            });
+            *parent.0.borrow_mut() = Some(child);
+            drop(parent);
+
+            // Heap-boxed allocation (> arena max box size) referencing `ext`.
+            let large = Gc::new(LargeBoxed {
+                _pad: [0; 256],
+                target: ext.clone(),
+                _drops: DropCounter(dropped_bg.clone()),
+            });
+            drop(large);
+
+            *kept.borrow_mut() = Some(ext);
+        });
+    })
+    .join()
+    .expect("thread exit with external handle and zero-RC garbage should not panic");
+
+    // All three dead zero-RC containers (old holder, young cascaded child, large boxed) dropped.
+    assert_eq!(dropped.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn pre_sweep_tip_pop_and_young_before_old_cascade() {
+    use super::Harness;
+    use crate::{Finalize, Gc, GcRefCell, Trace, Tracer, force_collect, test::run_test};
+
+    #[derive(Finalize)]
+    struct Node {
+        child: GcRefCell<Option<Gc<Node>>>,
+    }
+
+    // SAFETY: Traces the single `GcRefCell` field; `Finalize` is empty so cannot resurrect.
+    unsafe impl Trace for Node {
+        fn needs_finalize_resurrection_check() -> bool {
+            false
+        }
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            // SAFETY: Forwarding trace to owned `GcRefCell`.
+            unsafe { self.child.trace(tracer) };
+        }
+        unsafe fn trace_non_roots(&self) {
+            // SAFETY: Forwarding trace_non_roots to owned `GcRefCell`.
+            unsafe { self.child.trace_non_roots() };
+        }
+        fn run_finalizer(&self) {
+            self.child.run_finalizer();
+        }
+    }
+
+    run_test(|| {
+        super::without_stress();
+
+        // Keep a small cycle alive during the first collection so `unmarked_old` is non-empty
+        // and the backward pre-sweep tip-pop path is exercised alongside a surviving unmarked set.
+        let cycle_a = Gc::new(Node {
+            child: GcRefCell::new(None),
+        });
+        let cycle_b = Gc::new(Node {
+            child: GcRefCell::new(Some(cycle_a.clone())),
+        });
+        *cycle_a.child.borrow_mut() = Some(cycle_b.clone());
+
+        // Old child referenced only by a young parent allocated after promotion.
+        let old_child = Gc::new(Node {
+            child: GcRefCell::new(None),
+        });
+        force_collect();
+
+        let young_parent = Gc::new(Node {
+            child: GcRefCell::new(Some(old_child.clone())),
+        });
+        drop(old_child);
+        drop(young_parent);
+
+        // Parent allocated BEFORE child (exact splay `{array, string}` + `[0..9]` order).
+        for _ in 0..64 {
+            let parent = Gc::new(Node {
+                child: GcRefCell::new(None),
+            });
+            let child = Gc::new(Node {
+                child: GcRefCell::new(None),
+            });
+            *parent.child.borrow_mut() = Some(child);
+            drop(parent);
+        }
+
+        force_collect();
+
+        drop(cycle_a);
+        drop(cycle_b);
+        force_collect();
+        Harness::assert_empty_gc();
+    });
+}

@@ -144,6 +144,50 @@ impl<T: Trace + 'static> ExtendedBox<T> {
         }
     }
 
+    /// Allocates a non-resurrecting extended arena slot whose GC vtable function pointers are
+    /// shared with `C` while retaining `T`'s own [`TypeId`](std::any::TypeId).
+    ///
+    /// # Safety
+    ///
+    /// - [`Self::fits_bytes`]`(bytes)` must be `true`.
+    /// - `GcBox<T>` must have identical layout, trailing offsets, and GC trace/finalize/drop
+    ///   semantics to `GcBox<C>`, and must be non-resurrecting.
+    /// - The caller must completely initialize `*uninit_value_ptr` before panicking or triggering
+    ///   garbage collection.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn allocate_bytes_uninit_canonical<C: Trace + 'static>(
+        bytes: usize,
+    ) -> (NonNull<GcBox<T>>, *mut T, RawTrailingStorage) {
+        debug_assert!(Self::fits_bytes(bytes));
+        let payload_off = payload_offset::<T>();
+        let owner_off = owner_offset::<T>();
+        let size = payload_off + bytes;
+
+        let slot = Allocator::alloc_arena_slot(
+            size.div_ceil(arena::BOX_ALIGNMENT),
+            size_of::<GcBox<T>>(),
+            false,
+        );
+        // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
+        // The head, owner word, and payload are disjoint.
+        unsafe {
+            let head = slot.cast::<GcBox<T>>();
+            let value_ptr = GcBox::write_header_in_extended_canonical::<C>(head);
+            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
+            owner_ptr.as_ptr().write(Cell::new(owner_off));
+            let payload = slot.byte_add(payload_off);
+            (
+                head,
+                value_ptr,
+                RawTrailingStorage {
+                    payload,
+                    marker: PhantomData,
+                },
+            )
+        }
+    }
+
     /// Allocates an extended arena slot and initializes `T` directly at its `*mut T` address.
     ///
     /// # Safety

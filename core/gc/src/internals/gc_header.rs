@@ -5,6 +5,15 @@ pub(crate) const MARK_B: u32 = 1 << (u32::BITS - 2);
 pub(crate) const MARK_BITS: u32 = MARK_A | MARK_B;
 pub(crate) const NON_ROOTS_MASK: u32 = !MARK_BITS;
 
+/// Sentinel bits in `non_root_count` indicating a box's value has already been finalized and
+/// dropped during Phase 0.5 zero-RC cascade (and its arena slot already released or deferred).
+/// No live box carries both mark epoch bits simultaneously.
+pub(crate) const DROPPED_MASK: u32 = MARK_BITS;
+
+/// Sentinel value in `non_root_count` indicating a heap-boxed allocation was already finalized
+/// and dropped during Phase 0.5 zero-RC cascade and still needs its `Box` memory freed.
+pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
+
 /// Bit 30 of `ref_count`: set iff this box's vtable has `can_resurrect() == true`.
 ///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
@@ -19,6 +28,8 @@ pub(crate) enum PreSweepState {
     Marked,
     UnmarkedZeroRc,
     UnmarkedKeep,
+    AlreadyDropped,
+    AlreadyDroppedBoxed,
 }
 
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
@@ -60,12 +71,6 @@ impl GcHeader {
             }),
             non_root_count: Cell::new(0),
         }
-    }
-
-    /// Returns the raw `ref_count` word (including `CAN_RESURRECT_BIT`).
-    #[inline]
-    pub(crate) fn raw_ref_count(&self) -> u32 {
-        self.ref_count.get()
     }
 
     /// Returns whether this box's finalizer may resurrect dead allocations.
@@ -151,6 +156,12 @@ impl GcHeader {
         let nrc = self.non_root_count.get();
         if nrc == mark_bit {
             PreSweepState::Marked
+        } else if nrc >= DROPPED_MASK {
+            if nrc == DROPPED_MASK {
+                PreSweepState::AlreadyDropped
+            } else {
+                PreSweepState::AlreadyDroppedBoxed
+            }
         } else if self.ref_count.get() == 0 {
             PreSweepState::UnmarkedZeroRc
         } else {
@@ -158,6 +169,30 @@ impl GcHeader {
                 self.non_root_count.set(0);
             }
             PreSweepState::UnmarkedKeep
+        }
+    }
+
+    /// Marks this header as already finalized and dropped during Phase 0.5 zero-RC cascade.
+    /// `boxed` is `true` only for heap-boxed allocations whose `Box` memory is freed when their
+    /// tracking vector entry is removed; arena-backed boxes are released or lease-deferred inline.
+    #[inline]
+    pub(crate) fn set_dropped(&self, boxed: bool) {
+        self.non_root_count.set(if boxed {
+            DROPPED_BOXED_MASK
+        } else {
+            DROPPED_MASK
+        });
+    }
+
+    /// Returns `Some(is_boxed)` if this header was already finalized and dropped during Phase 0.5
+    /// zero-RC cascade.
+    #[inline]
+    pub(crate) fn dropped_boxed(&self) -> Option<bool> {
+        let nrc = self.non_root_count.get();
+        if nrc >= DROPPED_MASK {
+            Some(nrc != DROPPED_MASK)
+        } else {
+            None
         }
     }
 
@@ -187,6 +222,16 @@ impl GcHeader {
     pub(crate) fn dec_ref_count(&self) {
         debug_assert_ne!(self.ref_count.get() & REF_COUNT_MASK, 0);
         self.ref_count.set(self.ref_count.get() - 1);
+    }
+
+    /// Decrements the reference count and returns `true` iff the resulting raw word is `0`
+    /// (i.e. `ref_count == 0 && !can_resurrect()`).
+    #[inline]
+    pub(crate) fn dec_ref_count_is_zero(&self) -> bool {
+        debug_assert_ne!(self.ref_count.get() & REF_COUNT_MASK, 0);
+        let next = self.ref_count.get() - 1;
+        self.ref_count.set(next);
+        next == 0
     }
 
     /// Check if the gc object is rooted.

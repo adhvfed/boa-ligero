@@ -282,8 +282,10 @@ pub(crate) unsafe fn set_next_free(slot: Slot, next: Option<Slot>) {
 enum PageState {
     /// The current page of its class.
     Current,
-    /// In the list of its class's pages with free slots.
-    Partial,
+    /// In the list of its class's partial pages with at least 25% free slots.
+    PartialSparse,
+    /// In the list of its class's partial pages with fewer than 25% free slots.
+    PartialDense,
     /// No free slot, and in no list.
     Full,
     /// In the pool of empty pages.
@@ -428,8 +430,10 @@ impl Chunk {
 #[derive(Debug, Clone, Copy, Default)]
 struct PageList {
     current: Option<NonNull<Page>>,
-    /// The first of the class's pages with free slots, other than `current`.
-    partial: Option<NonNull<Page>>,
+    /// Partial pages with at least 25% free slots (preferred on refill).
+    partial_sparse: Option<NonNull<Page>>,
+    /// Partial pages with fewer than 25% free slots.
+    partial_dense: Option<NonNull<Page>>,
 }
 
 /// See `Arena::usage`.
@@ -497,12 +501,17 @@ pub(crate) struct Arena {
     chunks_with_free: Option<NonNull<Chunk>>,
     /// The first of all mapped chunks owned by this arena.
     all_chunks: Option<NonNull<Chunk>>,
+    /// Chunks retired while `defer_chunk_free` is active, linked through `Chunk::all_next`,
+    /// kept mapped so Phase 0.5 vector scans can safely read already-dropped `GcHeader`s.
+    deferred_chunks: Option<NonNull<Chunk>>,
     /// The free pages of all chunks.
     free_pages: usize,
     /// Chunks taken from the allocator and not given back.
     chunks: usize,
     /// The clean pages of those chunks (A8).
     clean_pages: usize,
+    /// When `true`, `retire` defers `Chunk::free` into `deferred_chunks` until cleared.
+    defer_chunk_free: bool,
     /// Set by `Collector::dump` so `Arena::drop` unmaps chunks directly without needing
     /// per-slot arena releases for boxes dropped during heap shutdown.
     shutting_down: bool,
@@ -519,9 +528,11 @@ impl Default for Arena {
             deferred_boxes: 0,
             chunks_with_free: None,
             all_chunks: None,
+            deferred_chunks: None,
             free_pages: 0,
             chunks: 0,
             clean_pages: 0,
+            defer_chunk_free: false,
             shutting_down: false,
         }
     }
@@ -541,6 +552,26 @@ impl Arena {
     /// Counts a box whose head dropped while a lease of its trailing storage lives.
     pub(crate) fn defer_box_release(&mut self) {
         self.deferred_boxes += 1;
+    }
+
+    /// Enables or disables deferred chunk unmapping during Phase 0.5 zero-RC cascade.
+    /// Disabling immediately unmaps any chunks queued in `deferred_chunks`.
+    pub(crate) fn set_defer_chunk_free(&mut self, defer: bool) {
+        self.defer_chunk_free = defer;
+        if !defer {
+            self.flush_deferred_chunks();
+        }
+    }
+
+    /// Unmaps all chunks whose `Chunk::free` was deferred while `defer_chunk_free` was active.
+    pub(crate) fn flush_deferred_chunks(&mut self) {
+        while let Some(chunk) = self.deferred_chunks {
+            // SAFETY: Each chunk in `deferred_chunks` is owned by this arena, has all pages
+            // free, and was unlinked from `chunks_with_free` and `all_chunks`.
+            self.deferred_chunks = unsafe { chunk.as_ref() }.all_next.take();
+            // SAFETY: See above.
+            unsafe { Chunk::free(chunk) };
+        }
     }
 
     /// Marks the arena as shutting down during `Collector::dump`, allowing `Arena::drop` to
@@ -663,7 +694,11 @@ impl Arena {
             self.page_table(raw)[class].current = None;
         }
 
-        if let Some(partial) = self.page_table(raw)[class].partial {
+        let partial = {
+            let list = &self.page_table(raw)[class];
+            list.partial_sparse.or(list.partial_dense)
+        };
+        if let Some(partial) = partial {
             self.unlink(partial);
             // SAFETY: The arena owns the pages in the lists of its classes.
             let page_ref = unsafe { partial.as_ref() };
@@ -716,6 +751,11 @@ impl Arena {
         (page, first, rest_start, end)
     }
 
+    #[inline]
+    const fn is_sparse_partial(released: u32, capacity: u32) -> bool {
+        released.saturating_mul(4) >= capacity
+    }
+
     /// Splices a batch of `count` slots linked from `head` to `tail` back into `page`.
     ///
     /// # Safety
@@ -738,7 +778,8 @@ impl Arena {
                 page_ref.released.set(released);
             }
             PageState::Full => {
-                if released == page_ref.capacity.get() {
+                let capacity = page_ref.capacity.get();
+                if released == capacity {
                     // Page emptied in one batch: retire directly; `fresh_page` will bump it.
                     page_ref.free.set(None);
                     page_ref.released.set(0);
@@ -748,10 +789,34 @@ impl Arena {
                     unsafe { set_next_free(tail, page_ref.free.get()) };
                     page_ref.free.set(Some(head));
                     page_ref.released.set(released);
-                    self.link(page);
+                    let target = if Self::is_sparse_partial(released, capacity) {
+                        PageState::PartialSparse
+                    } else {
+                        PageState::PartialDense
+                    };
+                    self.link(page, target);
                 }
             }
-            PageState::Partial => {
+            PageState::PartialDense => {
+                let capacity = page_ref.capacity.get();
+                if released == capacity {
+                    // A3: the page holds no box; `fresh_page` will bump it on reuse.
+                    page_ref.free.set(None);
+                    page_ref.released.set(0);
+                    self.unlink(page);
+                    self.retire(page);
+                } else {
+                    // SAFETY: The caller ensures no live box uses `tail`.
+                    unsafe { set_next_free(tail, page_ref.free.get()) };
+                    page_ref.free.set(Some(head));
+                    page_ref.released.set(released);
+                    if Self::is_sparse_partial(released, capacity) {
+                        self.unlink(page);
+                        self.link(page, PageState::PartialSparse);
+                    }
+                }
+            }
+            PageState::PartialSparse => {
                 if released == page_ref.capacity.get() {
                     // A3: the page holds no box; `fresh_page` will bump it on reuse.
                     page_ref.free.set(None);
@@ -830,8 +895,15 @@ impl Arena {
             self.free_pages -= Chunk::PAGES;
             self.clean_pages -= chunk_ref.clean.get().count_ones() as usize;
             self.chunks -= 1;
-            // SAFETY: All pages of the chunk are free (A7), and it left the list.
-            unsafe { Chunk::free(chunk) };
+            if self.defer_chunk_free {
+                // Keep the chunk mapped until Phase 0.5 finishes so vector scans can safely read
+                // already-dropped `GcHeader`s. `all_next` is unused once unlinked from `all_chunks`.
+                chunk_ref.all_next.set(self.deferred_chunks);
+                self.deferred_chunks = Some(chunk);
+            } else {
+                // SAFETY: All pages of the chunk are free (A7), and it left the list.
+                unsafe { Chunk::free(chunk) };
+            }
         }
     }
 
@@ -889,37 +961,53 @@ impl Arena {
         }
     }
 
-    /// Adds a page to the front of its class's pages with free slots.
-    fn link(&mut self, page: NonNull<Page>) {
+    /// Adds a page to the front of its class's sparse or dense partial list.
+    fn link(&mut self, page: NonNull<Page>, target: PageState) {
+        debug_assert!(matches!(
+            target,
+            PageState::PartialSparse | PageState::PartialDense
+        ));
         // SAFETY: The arena owns the page and the pages in its lists.
         let page_ref = unsafe { page.as_ref() };
         let class = &mut self.page_table(page_ref.raw.get())[usize::from(page_ref.class.get())];
-        page_ref.state.set(PageState::Partial);
+        let head = if target == PageState::PartialSparse {
+            &mut class.partial_sparse
+        } else {
+            &mut class.partial_dense
+        };
+        page_ref.state.set(target);
         page_ref.prev.set(None);
-        page_ref.next.set(class.partial);
-        if let Some(next) = class.partial {
+        page_ref.next.set(*head);
+        if let Some(next) = *head {
             // SAFETY: See above.
             unsafe { next.as_ref() }.prev.set(Some(page));
         }
-        class.partial = Some(page);
+        *head = Some(page);
     }
 
-    /// Removes a page from its class's pages with free slots.
+    /// Removes a page from its class's partial list.
     fn unlink(&mut self, page: NonNull<Page>) {
         // SAFETY: The arena owns the page and the pages in its lists.
         let page_ref = unsafe { page.as_ref() };
-        debug_assert_eq!(page_ref.state.get(), PageState::Partial);
+        let state = page_ref.state.get();
+        debug_assert!(matches!(
+            state,
+            PageState::PartialSparse | PageState::PartialDense
+        ));
         let (prev, next) = (page_ref.prev.take(), page_ref.next.take());
         if let Some(next) = next {
             // SAFETY: See above.
             unsafe { next.as_ref() }.prev.set(prev);
         }
-        match prev {
+        if let Some(prev) = prev {
             // SAFETY: See above.
-            Some(prev) => unsafe { prev.as_ref() }.next.set(next),
-            None => {
-                self.page_table(page_ref.raw.get())[usize::from(page_ref.class.get())].partial =
-                    next;
+            unsafe { prev.as_ref() }.next.set(next);
+        } else {
+            let class = &mut self.page_table(page_ref.raw.get())[usize::from(page_ref.class.get())];
+            if state == PageState::PartialSparse {
+                class.partial_sparse = next;
+            } else {
+                class.partial_dense = next;
             }
         }
     }
@@ -1099,6 +1187,8 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        self.defer_chunk_free = false;
+        self.flush_deferred_chunks();
         if self.raw_live > 0 || self.deferred_boxes > 0 {
             // A raw slot or a trailing-storage lease outlives the heap, for example in a
             // thread-local destroyed after `BOA_GC`. Keep its backing chunks mapped.
@@ -1145,7 +1235,7 @@ impl Drop for Arena {
 /// Sweep interleaves drops across multiple size classes (e.g. `OrdinaryObject`, `Array`,
 /// `DeclarativeEnvironment`, raw storage). Keeping a small direct-mapped table of active
 /// pages avoids flushing on every alternating size class.
-const RELEASE_BATCH_SLOTS: usize = 8;
+const RELEASE_BATCH_SLOTS: usize = 32;
 
 struct ActiveBatch {
     page: NonNull<Page>,

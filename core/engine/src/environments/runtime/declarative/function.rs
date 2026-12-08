@@ -70,12 +70,12 @@ unsafe impl Trace for FunctionEnvironment {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe {
             let this = &mut *this;
-            this.bindings.finalize_and_drop_in_sweep();
-            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots);
+            this.bindings.finalize_and_drop_in_sweep(cascade);
+            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots, cascade);
             if let Some(statuses) = this.binding_statuses.get_mut().take() {
                 drop(statuses);
             }
@@ -87,14 +87,15 @@ unsafe impl Trace for FunctionEnvironment {
     unsafe fn finalize_and_drop_extended_in_sweep(
         this: *mut Self,
         own_payload: ptr::NonNull<u8>,
+        cascade: &boa_gc::CascadeSink,
     ) -> boa_gc::DropStorage {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe {
             let this = &mut *this;
             let storage = this
                 .bindings
-                .finalize_and_drop_extended_in_sweep(own_payload);
-            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots);
+                .finalize_and_drop_extended_in_sweep(own_payload, cascade);
+            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots, cascade);
             if let Some(statuses) = this.binding_statuses.get_mut().take() {
                 drop(statuses);
             }
@@ -528,7 +529,7 @@ unsafe impl Trace for FunctionSlots {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         let this = unsafe { &mut *this };
         if let ThisBindingStatus::Initialized(val) = this.this.get_mut() {
@@ -536,8 +537,8 @@ unsafe impl Trace for FunctionSlots {
             {
                 if val.has_pointer() {
                     if let Some(object) = val.as_object_borrowed() {
-                        Trace::run_finalizer(&*object);
-                    } else {
+                        object.finalize_with_cascade(cascade);
+                    } else if !unsafe { val.try_drop_string_fast() } {
                         // SAFETY: Non-object heap pointer dropped once during sweep.
                         unsafe { ptr::drop_in_place(val) };
                     }
@@ -550,9 +551,9 @@ unsafe impl Trace for FunctionSlots {
                 unsafe { ptr::drop_in_place(val) };
             }
         }
-        Trace::run_finalizer(&this.function_object);
+        this.function_object.finalize_with_cascade(cascade);
         if let Some(new_target) = &this.new_target {
-            Trace::run_finalizer(new_target);
+            new_target.finalize_with_cascade(cascade);
         }
     }
 }

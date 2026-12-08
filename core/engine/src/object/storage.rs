@@ -296,10 +296,17 @@ impl ObjectStorage {
                 // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
                 let slot = unsafe { data.add(i) };
                 // SAFETY: Reading the value's tag bits only.
-                let value = unsafe { &*slot };
+                let value = unsafe { &mut *slot };
                 if value.has_pointer() && !value.is_object() {
-                    // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                    unsafe { Self::drop_non_object_slot(slot) };
+                    if value.is_string() {
+                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+                        if unsafe { !value.try_drop_string_fast() } {
+                            unsafe { value.drop_string_in_place() };
+                        }
+                    } else {
+                        // SAFETY: Non-object, non-string heap pointer is dropped once before deallocating.
+                        unsafe { Self::drop_non_object_slot(slot) };
+                    }
                 }
             }
         }
@@ -361,8 +368,13 @@ impl ObjectStorage {
     /// - Slots `0..start_idx` must already be finalized/dropped; the caller must deallocate the
     ///   backing block afterwards and must not drop `self` again.
     #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(super) unsafe fn finalize_and_drop_values_from(&mut self, start_idx: usize) {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn finalize_and_drop_values_from(
+        &mut self,
+        start_idx: usize,
+        cascade: &boa_gc::CascadeSink,
+    ) {
         let len = self.length;
         let data = self.data.as_ptr();
         // SAFETY: Caller guarantees `start_idx < len` and slot holds a non-object heap pointer.
@@ -378,11 +390,13 @@ impl ObjectStorage {
             // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
             let value = unsafe { &mut *data.add(i) };
             if value.has_pointer() {
-                if value.is_object() {
-                    Trace::run_finalizer(value);
+                if let Some(object) = value.as_object_borrowed() {
+                    object.finalize_with_cascade(cascade);
                 } else if value.is_string() {
                     // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                    unsafe { value.drop_string_in_place() };
+                    if !unsafe { value.try_drop_string_fast() } {
+                        unsafe { value.drop_string_in_place() };
+                    }
                 } else {
                     // SAFETY: Non-object heap pointer is dropped once before deallocating.
                     unsafe { ptr::drop_in_place(value) };

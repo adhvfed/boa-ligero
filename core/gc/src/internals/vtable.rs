@@ -42,6 +42,37 @@ pub(crate) const fn extended_vtable_of_non_resurrecting<T: Trace + 'static>() ->
     <T as HasVTable>::NON_RESURRECTING_EXTENDED_VTABLE
 }
 
+/// Returns a non-resurrecting extended vtable for `T` whose GC function pointers come from `C`
+/// when `GcBox<T>` and `GcBox<C>` have identical size, alignment, and trailing offsets, keeping
+/// `T`'s own [`TypeId`]. Falls back to `T`'s own vtable if layouts differ.
+#[inline]
+pub(crate) const fn extended_vtable_of_canonical<T: Trace + 'static, C: Trace + 'static>()
+-> &'static VTable {
+    if size_of::<GcBox<T>>() == size_of::<GcBox<C>>()
+        && align_of::<GcBox<T>>() == align_of::<GcBox<C>>()
+        && crate::trailing::payload_offset::<T>() == crate::trailing::payload_offset::<C>()
+        && crate::trailing::owner_offset::<T>() == crate::trailing::owner_offset::<C>()
+    {
+        <T as HasCanonicalVTable<C>>::NON_RESURRECTING_EXTENDED_VTABLE
+    } else {
+        <T as HasVTable>::NON_RESURRECTING_EXTENDED_VTABLE
+    }
+}
+
+/// Returns a non-resurrecting arena vtable for `T` whose GC function pointers come from `C`
+/// when `GcBox<T>` and `GcBox<C>` have identical size and alignment, keeping `T`'s own [`TypeId`].
+#[inline]
+pub(crate) const fn arena_vtable_of_canonical<T: Trace + 'static, C: Trace + 'static>()
+-> &'static VTable {
+    if size_of::<GcBox<T>>() == size_of::<GcBox<C>>()
+        && align_of::<GcBox<T>>() == align_of::<GcBox<C>>()
+    {
+        <T as HasCanonicalVTable<C>>::NON_RESURRECTING_ARENA_VTABLE
+    } else {
+        <T as HasVTable>::NON_RESURRECTING_ARENA_VTABLE
+    }
+}
+
 trait HasVTable: Trace + Sized + 'static {
     const VTABLE: &'static VTable;
     const NON_RESURRECTING_VTABLE: &'static VTable;
@@ -77,28 +108,37 @@ trait HasVTable: Trace + Sized + 'static {
         Self::run_finalizer(value);
     }
 
-    unsafe fn finalize_and_drop_boxed_fn(this: GcErasedPointer) -> DropStorage {
+    unsafe fn finalize_and_drop_boxed_fn(
+        this: GcErasedPointer,
+        cascade: &crate::CascadeSink,
+    ) -> DropStorage {
         // SAFETY: The caller ensures `this` is an unreachable boxed `GcBox<Self>` being finalized
         // and dropped during sweep (`!finalizer_safe()`), and its memory will be released via
         // `dealloc_boxed_fn`.
         unsafe {
             let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
-            Self::finalize_and_drop_in_sweep(value_ptr);
+            Self::finalize_and_drop_in_sweep(value_ptr, cascade);
         }
         DropStorage::Boxed
     }
 
-    unsafe fn finalize_and_drop_arena_fn(this: GcErasedPointer) -> DropStorage {
+    unsafe fn finalize_and_drop_arena_fn(
+        this: GcErasedPointer,
+        cascade: &crate::CascadeSink,
+    ) -> DropStorage {
         // SAFETY: The caller ensures `this` is an unreachable plain arena `GcBox<Self>` being
         // finalized and dropped during sweep (`!finalizer_safe()`).
         unsafe {
             let value_ptr = GcBox::value_mut_ptr(this.cast::<GcBox<Self>>().as_ptr());
-            Self::finalize_and_drop_in_sweep(value_ptr);
+            Self::finalize_and_drop_in_sweep(value_ptr, cascade);
         }
         DropStorage::Release
     }
 
-    unsafe fn finalize_and_drop_extended_fn(this: GcErasedPointer) -> DropStorage {
+    unsafe fn finalize_and_drop_extended_fn(
+        this: GcErasedPointer,
+        cascade: &crate::CascadeSink,
+    ) -> DropStorage {
         // SAFETY: The caller ensures `this` is an unreachable extended arena `GcBox<Self>` being
         // finalized and dropped during sweep (`!finalizer_safe()`).
         unsafe {
@@ -106,7 +146,7 @@ trait HasVTable: Trace + Sized + 'static {
             let own_payload = this
                 .cast::<u8>()
                 .byte_add(crate::trailing::payload_offset::<Self>());
-            Self::finalize_and_drop_extended_in_sweep(value_ptr, own_payload)
+            Self::finalize_and_drop_extended_in_sweep(value_ptr, own_payload, cascade)
         }
     }
 
@@ -195,10 +235,38 @@ impl<T: Trace + 'static> HasVTable for T {
     };
 }
 
+trait HasCanonicalVTable<C: Trace + Sized + 'static>: Trace + Sized + 'static {
+    const NON_RESURRECTING_ARENA_VTABLE: &'static VTable;
+    const NON_RESURRECTING_EXTENDED_VTABLE: &'static VTable;
+}
+
+impl<T: Trace + 'static, C: Trace + 'static> HasCanonicalVTable<C> for T {
+    const NON_RESURRECTING_ARENA_VTABLE: &'static VTable = &VTable {
+        trace_fn: C::trace_fn,
+        trace_non_roots_fn: C::trace_non_roots_fn,
+        run_finalizer_fn: C::run_finalizer_fn,
+        finalize_and_drop_fn: C::finalize_and_drop_arena_fn,
+        drop_value_fn: C::drop_value_arena_fn,
+        dealloc_boxed_fn: T::dealloc_boxed_fn,
+        type_id: TypeId::of::<T>(),
+        size: size_of::<GcBox<T>>(),
+        can_resurrect: false,
+        #[cfg(test)]
+        in_arena: true,
+    };
+
+    const NON_RESURRECTING_EXTENDED_VTABLE: &'static VTable = &VTable {
+        finalize_and_drop_fn: C::finalize_and_drop_extended_fn,
+        drop_value_fn: C::drop_value_extended_fn,
+        ..*<T as HasCanonicalVTable<C>>::NON_RESURRECTING_ARENA_VTABLE
+    };
+}
+
 pub(crate) type TraceFn = unsafe fn(this: GcErasedPointer, tracer: &mut Tracer);
 pub(crate) type TraceNonRootsFn = unsafe fn(this: GcErasedPointer);
 pub(crate) type RunFinalizerFn = unsafe fn(this: GcErasedPointer);
-pub(crate) type FinalizeAndDropFn = unsafe fn(this: GcErasedPointer) -> DropStorage;
+pub(crate) type FinalizeAndDropFn =
+    unsafe fn(this: GcErasedPointer, cascade: &crate::CascadeSink) -> DropStorage;
 pub(crate) type DropValueFn = unsafe fn(this: GcErasedPointer) -> DropStorage;
 pub(crate) type DeallocBoxedFn = unsafe fn(this: GcErasedPointer);
 

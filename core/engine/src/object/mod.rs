@@ -435,7 +435,7 @@ impl<T: ?Sized> Object<T> {
     /// must not be used or dropped afterwards.
     #[cfg(not(feature = "trace"))]
     #[inline]
-    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self)
+    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self, cascade: &boa_gc::CascadeSink)
     where
         T: Trace,
     {
@@ -443,6 +443,7 @@ impl<T: ?Sized> Object<T> {
         unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
             this: &mut Object<T>,
             start_idx: usize,
+            cascade: &boa_gc::CascadeSink,
         ) {
             // SAFETY: Slots `0..start_idx` were already finalized and slot `start_idx` holds a
             // non-object pointer; finish `start_idx..len`, release storage, finalize/drop `data`,
@@ -450,7 +451,7 @@ impl<T: ?Sized> Object<T> {
             unsafe {
                 this.properties
                     .storage
-                    .finalize_and_drop_values_from(start_idx);
+                    .finalize_and_drop_values_from(start_idx, cascade);
                 if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
                     this.properties
                         .storage
@@ -464,6 +465,7 @@ impl<T: ?Sized> Object<T> {
                     finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
                         &mut this.private_elements,
+                        cascade,
                     );
                 }
             }
@@ -474,6 +476,7 @@ impl<T: ?Sized> Object<T> {
         unsafe fn finalize_and_drop_after_slots<T: Trace + ?Sized>(
             this: &mut Object<T>,
             deferred_inline_state: usize,
+            cascade: &boa_gc::CascadeSink,
         ) {
             // SAFETY: All storage slots are already finalized/dropped; finish releasing the
             // storage block, `data`, `indexed`, and `private_elements`.
@@ -489,6 +492,7 @@ impl<T: ?Sized> Object<T> {
                     finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
                         &mut this.private_elements,
+                        cascade,
                     );
                 }
             }
@@ -499,13 +503,14 @@ impl<T: ?Sized> Object<T> {
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
             elements: &mut PrivateElements,
+            cascade: &boa_gc::CascadeSink,
         ) {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
                 if let IndexedProperties::DenseI32(vec) = indexed {
                     std::ptr::drop_in_place(vec);
                 } else {
-                    indexed.finalize_and_drop_in_sweep();
+                    indexed.finalize_and_drop_in_sweep(cascade);
                 }
                 if let Some(slots) = elements.as_deref() {
                     for slot in slots {
@@ -516,31 +521,38 @@ impl<T: ?Sized> Object<T> {
             }
         }
 
+        let mut cursor = cascade.cursor();
         // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
-        Trace::run_finalizer(&self.properties.shape);
+        self.properties
+            .shape
+            .finalize_with_cascade_cursor(&mut cursor);
 
         let len = self.properties.storage.len();
         if len > 0 {
-            let data = self.properties.storage.as_mut_ptr();
-            for i in 0..len {
-                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let value = unsafe { &mut *data.add(i) };
-                if value.has_pointer() {
-                    if value.is_object() {
-                        Trace::run_finalizer(value);
-                    } else {
-                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object,
-                        // keeping this hot path a leaf function with zero register spills.
-                        unsafe { finalize_and_drop_from_slot(self, i) };
-                        return;
-                    }
+            let start = self.properties.storage.as_mut_ptr();
+            // SAFETY: `start..end` spans all `len` initialized property slots.
+            let end = unsafe { start.add(len) };
+            let mut slot = start;
+            while slot < end {
+                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
+                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
+                    cursor.finish();
+                    // SAFETY: `slot >= start` within the same storage allocation.
+                    let idx = unsafe { slot.offset_from(start) as usize };
+                    // SAFETY: Tail-call continuation finishes slots `idx..len` + rest of object,
+                    // keeping this hot path a leaf function with zero register spills.
+                    unsafe { finalize_and_drop_from_slot(self, idx, cascade) };
+                    return;
                 }
+                // SAFETY: `slot < end`, advancing within `start..=end`.
+                slot = unsafe { slot.add(1) };
             }
         }
+        cursor.finish();
         // SAFETY: All storage slots are finalized; try leaf-releasing empty or non-deferred inline storage.
         if let Err(deferred_state) = unsafe { self.properties.storage.try_deallocate_fast() } {
             // SAFETY: Tail-call continuation finishes releasing storage + rest of object.
-            unsafe { finalize_and_drop_after_slots(self, deferred_state) };
+            unsafe { finalize_and_drop_after_slots(self, deferred_state, cascade) };
             return;
         }
         Trace::run_finalizer(&self.data);
@@ -555,6 +567,7 @@ impl<T: ?Sized> Object<T> {
                 finalize_and_drop_rare(
                     &mut self.properties.indexed_properties,
                     &mut self.private_elements,
+                    cascade,
                 );
             }
         }
@@ -576,23 +589,24 @@ impl<T: ?Sized> Object<T> {
     pub(super) unsafe fn finalize_and_drop_extended_in_sweep(
         &mut self,
         own_payload: std::ptr::NonNull<u8>,
+        cascade: &boa_gc::CascadeSink,
     ) -> boa_gc::DropStorage
     where
         T: Trace,
     {
-        #[cold]
         #[inline(never)]
         #[allow(clippy::box_collection)]
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
             elements: &mut PrivateElements,
+            cascade: &boa_gc::CascadeSink,
         ) -> boa_gc::DropStorage {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
                 if let IndexedProperties::DenseI32(vec) = indexed {
                     std::ptr::drop_in_place(vec);
                 } else {
-                    indexed.finalize_and_drop_in_sweep();
+                    indexed.finalize_and_drop_in_sweep(cascade);
                 }
                 if let Some(slots) = elements.as_deref() {
                     for slot in slots {
@@ -609,6 +623,7 @@ impl<T: ?Sized> Object<T> {
             this: &mut Object<T>,
             start_idx: usize,
             own_payload: std::ptr::NonNull<u8>,
+            cascade: &boa_gc::CascadeSink,
         ) -> boa_gc::DropStorage {
             // SAFETY: Slots `0..start_idx` were already finalized and slot `start_idx` holds a
             // non-object pointer; finish `start_idx..len`, release storage if not own inline,
@@ -616,7 +631,7 @@ impl<T: ?Sized> Object<T> {
             unsafe {
                 this.properties
                     .storage
-                    .finalize_and_drop_values_from(start_idx);
+                    .finalize_and_drop_values_from(start_idx, cascade);
                 let own_inline = this.properties.storage.is_own_inline(own_payload);
                 if !own_inline
                     && let Err(deferred_state) = this.properties.storage.try_deallocate_fast()
@@ -633,6 +648,7 @@ impl<T: ?Sized> Object<T> {
                     let _ = finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
                         &mut this.private_elements,
+                        cascade,
                     );
                 }
                 if own_inline {
@@ -648,6 +664,7 @@ impl<T: ?Sized> Object<T> {
         unsafe fn finalize_and_drop_non_own<T: Trace + ?Sized>(
             this: &mut Object<T>,
             own_payload: std::ptr::NonNull<u8>,
+            cascade: &boa_gc::CascadeSink,
         ) -> boa_gc::DropStorage {
             // SAFETY: All storage slots are finalized and storage is not `own_payload`; release
             // storage, finalize/drop `data`, handle `indexed`/`private_elements`, and release
@@ -666,36 +683,44 @@ impl<T: ?Sized> Object<T> {
                     let _ = finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
                         &mut this.private_elements,
+                        cascade,
                     );
                 }
                 boa_gc::release_dropped_head_from_payload(own_payload)
             }
         }
 
+        let mut cursor = cascade.cursor();
         // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
-        Trace::run_finalizer(&self.properties.shape);
+        self.properties
+            .shape
+            .finalize_with_cascade_cursor(&mut cursor);
 
         let len = self.properties.storage.len();
         if len > 0 {
-            let data = self.properties.storage.as_mut_ptr();
-            for i in 0..len {
-                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let value = unsafe { &mut *data.add(i) };
-                if value.has_pointer() {
-                    if value.is_object() {
-                        Trace::run_finalizer(value);
-                    } else {
-                        // SAFETY: Tail-call continuation finishes slots `i..len` + rest of object,
-                        // keeping this hot path a leaf function with zero register spills.
-                        return unsafe { finalize_and_drop_from_slot(self, i, own_payload) };
-                    }
+            let start = self.properties.storage.as_mut_ptr();
+            // SAFETY: `start..end` spans all `len` initialized property slots.
+            let end = unsafe { start.add(len) };
+            let mut slot = start;
+            while slot < end {
+                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
+                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
+                    cursor.finish();
+                    // SAFETY: `slot >= start` within the same storage allocation.
+                    let idx = unsafe { slot.offset_from(start) as usize };
+                    // SAFETY: Tail-call continuation finishes slots `idx..len` + rest of object,
+                    // keeping this hot path a leaf function with zero register spills.
+                    return unsafe { finalize_and_drop_from_slot(self, idx, own_payload, cascade) };
                 }
+                // SAFETY: `slot < end`, advancing within `start..=end`.
+                slot = unsafe { slot.add(1) };
             }
         }
+        cursor.finish();
         if !self.properties.storage.is_own_inline(own_payload) {
             // SAFETY: Storage grew or was swapped away from `own_payload`; release it normally
             // and inspect the trailing owner word in the cold tail-call helper.
-            return unsafe { finalize_and_drop_non_own(self, own_payload) };
+            return unsafe { finalize_and_drop_non_own(self, own_payload, cascade) };
         }
         Trace::run_finalizer(&self.data);
         // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
@@ -709,6 +734,7 @@ impl<T: ?Sized> Object<T> {
                 finalize_and_drop_rare(
                     &mut self.properties.indexed_properties,
                     &mut self.private_elements,
+                    cascade,
                 )
             };
         }

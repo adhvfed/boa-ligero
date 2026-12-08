@@ -1365,22 +1365,6 @@ pub(crate) fn ordinary_this_value(context: &mut Context) -> JsResult<(JsValue, b
 /// the function template: `length`, `name`, `prototype`.
 const TEMPLATE_PROTOTYPE_INDEX: usize = 2;
 
-/// Reads the `prototype` of `constructor` without a lookup when it is a function
-/// that was made from the function template and still has its own data property.
-#[inline]
-fn template_function_prototype(constructor: &JsObject, context: &Context) -> Option<JsObject> {
-    let constructor = constructor.try_borrow().ok()?;
-    let template = context.intrinsics().templates().function_with_prototype();
-    if !template.has_shape(constructor.shape()) {
-        return None;
-    }
-    constructor
-        .properties()
-        .storage
-        .get(TEMPLATE_PROTOTYPE_INDEX)?
-        .as_object()
-}
-
 /// Creates the `this` value of a base constructor: an ordinary object whose
 /// prototype is the `prototype` of `new_target`, as in `OrdinaryCreateFromConstructor`.
 ///
@@ -1393,24 +1377,30 @@ pub(crate) fn construct_receiver(
     new_target: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsObject> {
-    let own_prototype = new_target.as_object_borrowed().and_then(|target| {
-        template_function_prototype(&target, context)
-            .or_else(|| context.constructor_prototypes().own_prototype(&target))
+    let template = context.intrinsics().templates().function_with_prototype();
+    let cached = new_target.as_object_borrowed().and_then(|target| {
+        context
+            .constructor_prototypes()
+            .instance_shape_for_constructor(
+                &target,
+                |shape| template.has_shape(shape),
+                TEMPLATE_PROTOTYPE_INDEX,
+            )
     });
-    let Some(prototype) = own_prototype else {
-        let prototype =
-            get_prototype_from_constructor(new_target, StandardConstructors::object, context)?;
-        return Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            prototype,
-            OrdinaryObject,
-        )
-        .upcast());
+    let prototype = match cached {
+        Some(Ok(shape)) => return Ok(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast()),
+        Some(Err(prototype)) => prototype,
+        None => {
+            let prototype =
+                get_prototype_from_constructor(new_target, StandardConstructors::object, context)?;
+            return Ok(JsObject::from_proto_and_data_with_shared_shape(
+                context.root_shape(),
+                prototype,
+                OrdinaryObject,
+            )
+            .upcast());
+        }
     };
-
-    if let Some(shape) = context.constructor_prototypes().instance_shape(&prototype) {
-        return Ok(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast());
-    }
 
     let this = JsObject::from_proto_and_data_with_shared_shape(
         context.root_shape(),
@@ -1436,11 +1426,17 @@ pub(crate) fn try_construct_ordinary_receiver(
     constructor: &JsObject,
     context: &mut Context,
 ) -> Option<JsObject> {
-    let prototype = template_function_prototype(constructor, context)
-        .or_else(|| context.constructor_prototypes().own_prototype(constructor))?;
-    if let Some(shape) = context.constructor_prototypes().instance_shape(&prototype) {
-        return Some(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast());
-    }
+    let template = context.intrinsics().templates().function_with_prototype();
+    let prototype = match context
+        .constructor_prototypes()
+        .instance_shape_for_constructor(
+            constructor,
+            |shape| template.has_shape(shape),
+            TEMPLATE_PROTOTYPE_INDEX,
+        )? {
+        Ok(shape) => return Some(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast()),
+        Err(prototype) => prototype,
+    };
     let this = JsObject::from_proto_and_data_with_shared_shape(
         context.root_shape(),
         prototype.clone(),
@@ -1484,6 +1480,8 @@ fn function_construct(
     let code = function.code.clone();
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
+    let has_instance_elements =
+        function.private_brand().is_some() || !function.get_fields().is_empty();
     drop(function);
 
     let code = if code.is_lazy() {
@@ -1505,7 +1503,9 @@ fn function_construct(
         // see <https://tc39.es/ecma262/#sec-getprototypefromconstructor>
         let this = construct_receiver(&new_target, context)?;
 
-        this.initialize_instance_elements(this_function_object, context)?;
+        if has_instance_elements {
+            this.initialize_instance_elements(this_function_object, context)?;
+        }
 
         Some(this)
     };

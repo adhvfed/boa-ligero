@@ -31,12 +31,11 @@ pub struct Tracer {
 ///
 /// Keeps the backing buffer pointer, current length, and active mark epoch bit in local variables
 /// across a batch of unchecked enqueues so LLVM does not reload the buffer pointer or store
-/// `stack.len` after every pushed edge, writing the updated length back once when dropped or
-/// finished.
+/// `stack.len` after every pushed edge, writing `stack.len` back once when finished.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct MarkCursor<'a> {
-    stack: &'a mut Vec<GcErasedPointer>,
+    tracer: &'a mut Tracer,
     ptr: *mut GcErasedPointer,
     len: usize,
     mark_bit: u32,
@@ -47,7 +46,7 @@ impl MarkCursor<'_> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `self.len < self.stack.capacity()` before calling this method.
+    /// The caller must ensure `self.len < self.tracer.stack.capacity()` before calling this method.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub unsafe fn enqueue_gc_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
@@ -56,7 +55,7 @@ impl MarkCursor<'_> {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            debug_assert!(self.len < self.stack.capacity());
+            debug_assert!(self.len < self.tracer.stack.capacity());
             // SAFETY: Caller guarantees `self.len < capacity`.
             unsafe {
                 self.ptr.add(self.len).write(node);
@@ -70,7 +69,7 @@ impl MarkCursor<'_> {
     #[inline(always)]
     pub fn finish(self) {
         // SAFETY: Every slot in `..self.len` was initialized and `self.len <= capacity`.
-        unsafe { self.stack.set_len(self.len) };
+        unsafe { self.tracer.stack.set_len(self.len) };
     }
 }
 
@@ -100,6 +99,16 @@ impl Tracer {
 
     pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
         self.stack
+    }
+
+    pub(crate) fn take_stack(&mut self) -> Vec<GcErasedPointer> {
+        debug_assert_eq!(self.stack.len(), 0);
+        std::mem::take(&mut self.stack)
+    }
+
+    pub(crate) fn restore_stack(&mut self, mut stack: Vec<GcErasedPointer>) {
+        stack.clear();
+        self.stack = stack;
     }
 
     #[inline]
@@ -143,7 +152,7 @@ impl Tracer {
         let len = self.stack.len();
         let mark_bit = self.mark_bit;
         MarkCursor {
-            stack: &mut self.stack,
+            tracer: self,
             ptr,
             len,
             mark_bit,
@@ -201,27 +210,28 @@ impl Tracer {
     /// `node` must point to a valid, unmarked GC box belonging to the current heap.
     #[inline]
     pub(crate) unsafe fn trace_single_root(&mut self, node: GcErasedPointer) -> bool {
-        debug_assert_eq!(self.stack.as_slice(), []);
+        debug_assert!(self.is_empty());
         // SAFETY: Caller guarantees `node` is a valid, unmarked GC box.
         let node_ref = unsafe { node.as_ref() };
         node_ref.header.mark_and_reset_with(self.mark_bit);
         self.marked_count += 1;
+        let before = self.marked_count;
         let trace_fn = node_ref.trace_fn();
         // SAFETY: `trace_fn` comes from `node`'s own vtable.
         unsafe { trace_fn(node, self) };
-        if self.stack.is_empty() {
+        if self.is_empty() {
             return false;
         }
         // SAFETY: All pointers enqueued by `trace_fn` are valid live GC boxes.
         unsafe { self.trace_until_empty() };
-        true
+        self.marked_count > before
     }
 
-    /// Traces through all the queued nodes until the stack is empty.
+    /// Traces through all queued nodes until the stack is empty.
     ///
     /// # Safety
     ///
-    /// All the pointers inside of the stack must point to valid memory.
+    /// All pointers inside the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
         let mut count = 0usize;
         let mut len = self.stack.len();
@@ -233,7 +243,12 @@ impl Tracer {
                 let node = *ptr.add(len);
                 self.stack.set_len(len);
                 if len > 0 {
-                    crate::prefetch_read((*ptr.add(len - 1)).as_ptr());
+                    let next = (*ptr.add(len - 1)).as_ptr().cast::<u8>();
+                    crate::prefetch_read(next);
+                    crate::prefetch_read(next.wrapping_add(64));
+                    if len >= 3 {
+                        crate::prefetch_read((*ptr.add(len - 3)).as_ptr());
+                    }
                 }
                 node
             };
@@ -296,7 +311,7 @@ pub unsafe trait Trace: Finalize {
     ///   must not be read or dropped afterwards.
     #[doc(hidden)]
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self)
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, _cascade: &crate::CascadeSink)
     where
         Self: Sized,
     {
@@ -325,13 +340,14 @@ pub unsafe trait Trace: Finalize {
     unsafe fn finalize_and_drop_extended_in_sweep(
         this: *mut Self,
         own_payload: NonNull<u8>,
+        cascade: &crate::CascadeSink,
     ) -> crate::internals::DropStorage
     where
         Self: Sized,
     {
         // SAFETY: Forwarded to caller's contract.
         unsafe {
-            Self::finalize_and_drop_in_sweep(this);
+            Self::finalize_and_drop_in_sweep(this, cascade);
             crate::trailing::release_dropped_head_from_payload(own_payload)
         }
     }

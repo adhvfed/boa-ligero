@@ -1009,6 +1009,61 @@ impl NanBoxedValue {
         }
     }
 
+    /// Attempts to drop a known-string `NanBoxedValue` without calling the slow deallocation path.
+    ///
+    /// Returns `true` if the string was static or had refcount `> 1` (in which case `self` must
+    /// not be accessed or dropped again). Returns `false` if refcount was `1`, leaving `self`
+    /// untouched for slow drop.
+    ///
+    /// # Safety
+    ///
+    /// `self.is_string()` must be `true`, and if this returns `true`, `self` must not be accessed
+    /// or dropped again.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_drop_string_fast(&mut self) -> bool {
+        debug_assert!(self.is_string());
+        // SAFETY: Caller guarantees `self` is a live `JsString` and will not drop it again on `true`.
+        unsafe { self.as_string_unchecked().try_drop_fast() }
+    }
+
+    /// Attempts to finalize/drop a `NanBoxedValue` inline during GC sweep without leaving the
+    /// leaf path.
+    ///
+    /// Handles primitives, `JsObject` (via `cursor`), and static/shared `JsString` inline in a
+    /// single tag read. Returns `false` only for uniquely-owned strings, symbols, or bigints,
+    /// leaving `self` untouched for the slow-path continuation.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called during GC sweep (`!boa_gc::finalizer_safe()`). If this returns `true`,
+    /// `self` must not be accessed or dropped again.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_finalize_in_sweep_fast(
+        &mut self,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
+    ) -> bool {
+        let raw = self.value();
+        if raw & bits::MASK_OBJECT != bits::MASK_OBJECT {
+            return true;
+        }
+        let subtype = raw & bits::POINTER_SUBTYPE;
+        if subtype == bits::OBJECT_SUBTYPE {
+            // SAFETY: Tag confirmed `JsObject`.
+            let object = unsafe { self.as_object_unchecked() };
+            object.finalize_with_cascade_cursor(cursor);
+            return true;
+        }
+        if subtype == bits::STRING_SUBTYPE {
+            // SAFETY: Tag confirmed `JsString`; on `true` caller will not drop `self` again.
+            return unsafe { self.as_string_unchecked().try_drop_fast() };
+        }
+        false
+    }
+
     /// Drops a known-string `NanBoxedValue` directly without going through `drop_pointer`.
     ///
     /// # Safety
@@ -1022,6 +1077,27 @@ impl NanBoxedValue {
         unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn drop_string_slow(value: ManuallyDrop<Self>) {
+        // SAFETY: Caller verified `STRING_SUBTYPE` and refcount == 1.
+        unsafe { ManuallyDrop::into_inner(value.as_string_unchecked()) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn drop_symbol_or_bigint(value: ManuallyDrop<Self>) {
+        if value.value() & bits::POINTER_SUBTYPE == bits::SYMBOL_SUBTYPE {
+            // SAFETY: Tag confirmed `SYMBOL_SUBTYPE`.
+            unsafe { ManuallyDrop::into_inner(value.as_symbol_unchecked()) };
+        } else {
+            // SAFETY: Remaining pointer subtype is `BIGINT_SUBTYPE`.
+            unsafe { ManuallyDrop::into_inner(value.as_bigint_unchecked()) };
+        }
+    }
+
     // Passed by value intentionally so callers keep the 64-bit NaN-boxed word
     // in a register instead of spilling to a stack slot for a reference.
     #[cold]
@@ -1033,13 +1109,14 @@ impl NanBoxedValue {
                 unsafe { ManuallyDrop::into_inner(value.as_object_unchecked()) };
             }
             bits::STRING_SUBTYPE => {
-                unsafe { ManuallyDrop::into_inner(value.as_string_unchecked()) };
+                // Keep `drop_pointer` a leaf function for static and shared strings.
+                let mut string = unsafe { value.as_string_unchecked() };
+                if !unsafe { string.try_drop_fast() } {
+                    Self::drop_string_slow(value);
+                }
             }
-            bits::SYMBOL_SUBTYPE => {
-                unsafe { ManuallyDrop::into_inner(value.as_symbol_unchecked()) };
-            }
-            bits::BIGINT_SUBTYPE => {
-                unsafe { ManuallyDrop::into_inner(value.as_bigint_unchecked()) };
+            bits::SYMBOL_SUBTYPE | bits::BIGINT_SUBTYPE => {
+                Self::drop_symbol_or_bigint(value);
             }
             _ => unreachable!("pointer subtype uses two bits"),
         }

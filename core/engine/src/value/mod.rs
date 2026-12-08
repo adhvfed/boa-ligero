@@ -269,6 +269,65 @@ impl JsValue {
         }
     }
 
+    /// Attempts to release a known-string [`JsValue`] without invoking the slow deallocation path.
+    ///
+    /// Returns `true` if the string was static or had refcount `> 1` (in which case `self` must
+    /// not be accessed or dropped again). Returns `false` if refcount was `1`, leaving `self`
+    /// untouched for slow drop.
+    ///
+    /// # Safety
+    ///
+    /// `self.is_string()` must be `true`, and if this returns `true`, `self` must not be accessed
+    /// or dropped again.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_drop_string_fast(&mut self) -> bool {
+        debug_assert!(self.is_string());
+        #[cfg(not(feature = "jsvalue-enum"))]
+        // SAFETY: Caller guarantees `self` holds a live `JsString` and will not drop it again on `true`.
+        unsafe {
+            self.0.try_drop_string_fast()
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            false
+        }
+    }
+
+    /// Attempts to finalize/drop this value inline during GC sweep via `cursor`.
+    ///
+    /// Returns `true` if handled completely (primitives, `JsObject`, static/shared `JsString`),
+    /// in which case `self` must not be accessed or dropped again.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called during GC sweep (`!boa_gc::finalizer_safe()`).
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_finalize_in_sweep_fast(
+        &mut self,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
+    ) -> bool {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        // SAFETY: Forwarded to caller's contract.
+        unsafe {
+            self.0.try_finalize_in_sweep_fast(cursor)
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            if !self.has_pointer() {
+                return true;
+            }
+            if let Some(object) = self.as_object_borrowed() {
+                object.finalize_with_cascade_cursor(cursor);
+                return true;
+            }
+            false
+        }
+    }
+
     /// Drops a known-string [`JsValue`] in place without dispatching through generic pointer drop.
     ///
     /// # Safety

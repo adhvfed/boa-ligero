@@ -24,6 +24,7 @@ thread_local! {
 
 #[derive(Debug)]
 struct ShapeEntry<T> {
+    shape_address: usize,
     shape: WeakShape,
     version: u64,
     slots: T,
@@ -80,12 +81,60 @@ impl ConstructorPrototypeCache {
     /// when `constructor` has no such property, when the property holds
     /// something other than an object, or when `constructor` does not use
     /// ordinary property reads. The caller then does the general `[[Get]]`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn own_prototype(&self, constructor: &JsObject) -> Option<JsObject> {
         if !constructor.uses_ordinary_property_reads() {
             return None;
         }
         let constructor = constructor.try_borrow().ok()?;
+        let index = self.prototype_slot_index(&constructor)?;
+        constructor
+            .properties()
+            .storage
+            .get(index as usize)?
+            .as_object()
+    }
+
+    /// Resolves the cached empty-instance [`Shape`] for `constructor`'s own
+    /// `prototype` data property without cloning `prototype` on a cache hit.
+    ///
+    /// Returns:
+    /// - `None` when `constructor` does not have an ordinary own `prototype`
+    ///   data property holding an object.
+    /// - `Some(Ok(shape))` when the empty-instance shape for `prototype` is cached.
+    /// - `Some(Err(prototype))` when the own `prototype` object was found, but
+    ///   its instance shape has not been cached yet.
+    #[inline]
+    pub(crate) fn instance_shape_for_constructor(
+        &self,
+        constructor: &JsObject,
+        template_shape_matches: impl FnOnce(&Shape) -> bool,
+        template_prototype_index: usize,
+    ) -> Option<Result<Shape, JsObject>> {
+        let constructor_ref = constructor.try_borrow().ok()?;
+        let shape = constructor_ref.shape();
+        let index = if template_shape_matches(shape) {
+            template_prototype_index
+        } else {
+            if !constructor.uses_ordinary_property_reads() {
+                return None;
+            }
+            self.prototype_slot_index(&constructor_ref)? as usize
+        };
+        let prototype = constructor_ref
+            .properties()
+            .storage
+            .get(index)?
+            .as_object_borrowed()?;
+        if let Some(instance_shape) = self.instance_shape(&prototype) {
+            return Some(Ok(instance_shape));
+        }
+        Some(Err((*prototype).clone()))
+    }
+
+    #[inline]
+    fn prototype_slot_index(&self, constructor: &ErasedObject) -> Option<u32> {
         let shape = constructor.shape();
         let address = shape.to_addr_usize();
         let hit = match &self.prototype_slots.borrow()[(address >> 4) % PROTOTYPE_SLOTS] {
@@ -98,19 +147,15 @@ impl ConstructorPrototypeCache {
             }
             _ => None,
         };
-        let Some(index) = hit else {
-            return self.find_prototype_slot(&constructor);
-        };
-        constructor
-            .properties()
-            .storage
-            .get(index as usize)?
-            .as_object()
+        if let Some(index) = hit {
+            return Some(index);
+        }
+        self.find_prototype_slot_index(constructor)
     }
 
     #[cold]
     #[inline(never)]
-    fn find_prototype_slot(&self, constructor: &ErasedObject) -> Option<JsObject> {
+    fn find_prototype_slot_index(&self, constructor: &ErasedObject) -> Option<u32> {
         let shape = constructor.shape();
         let index = constructor
             .properties()
@@ -124,11 +169,7 @@ impl ConstructorPrototypeCache {
             index,
         };
         self.prototype_slots.borrow_mut()[(address >> 4) % PROTOTYPE_SLOTS] = Some(entry);
-        constructor
-            .properties()
-            .storage
-            .get(index as usize)?
-            .as_object()
+        Some(index)
     }
 
     /// The layout of an empty ordinary object with `prototype`, if an earlier
@@ -233,16 +274,15 @@ fn cached_slots<T: Copy>(
     shape: &Shape,
     lookup: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
+    let address = shape.to_addr_usize();
     let version = shape.layout_version();
-    if let Some(entry) = cache
-        .borrow()
-        .iter()
-        .find(|entry| entry.version == version && entry.shape.points_to(shape))
-    {
+    if let Some(entry) = cache.borrow().iter().find(|entry| {
+        entry.shape_address == address && entry.version == version && entry.shape.points_to(shape)
+    }) {
         return Some(entry.slots);
     }
 
-    cached_slots_miss(cache, shape, version, lookup)
+    cached_slots_miss(cache, shape, address, version, lookup)
 }
 
 #[cold]
@@ -250,6 +290,7 @@ fn cached_slots<T: Copy>(
 fn cached_slots_miss<T: Copy>(
     cache: &ShapeCache<T>,
     shape: &Shape,
+    address: usize,
     version: u64,
     lookup: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
@@ -262,6 +303,7 @@ fn cached_slots_miss<T: Copy>(
     if has_room {
         // Creating a weak shape can collect, so prepare it outside the cache borrow.
         let entry = ShapeEntry {
+            shape_address: address,
             shape: shape.into(),
             version,
             slots,

@@ -92,6 +92,13 @@ impl UniqueShape {
         unsafe { cursor.enqueue_gc_unchecked(&self.inner) };
     }
 
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        cursor.finalize_gc(&self.inner);
+    }
+
     /// Create a new [`UniqueShape`].
     pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
         Self {

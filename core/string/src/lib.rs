@@ -676,10 +676,7 @@ impl JsString {
                 if (a.len() | b.len()) <= 64 {
                     let len = a.len() + b.len();
                     if len > common::MAX_STATIC_LENGTH {
-                        if let Some(result) = SequenceString::<Latin1>::try_concat_cached(a, b) {
-                            return result;
-                        }
-                        return concat_latin1_slow(a, b);
+                        return SequenceString::<Latin1>::concat_short_cached(a, b);
                     }
                     if len == 0 {
                         return StaticJsStrings::EMPTY_STRING;
@@ -944,6 +941,37 @@ impl Default for JsString {
     #[inline]
     fn default() -> Self {
         StaticJsStrings::EMPTY_STRING
+    }
+}
+
+impl JsString {
+    /// Attempts to release this `JsString` handle without invoking the slow deallocation path.
+    ///
+    /// Returns `true` if the string was static or had refcount `> 1` (in which case the refcount
+    /// has already been decremented and the caller must not access or drop `self` again).
+    /// Returns `false` if this is the final reference (`refcount == 1`), leaving the refcount
+    /// untouched so the caller can drop `self` normally.
+    ///
+    /// # Safety
+    ///
+    /// If this returns `true`, the caller must not access or drop `self` again.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn try_drop_fast(&mut self) -> bool {
+        if self.is_static() {
+            return true;
+        }
+        // SAFETY: The string is non-static, so it uses the heap prefix.
+        let refcount = unsafe { self.refcount_cell() };
+        let count = refcount.get();
+        debug_assert_ne!(count, 0);
+        if count > 1 {
+            refcount.set(count - 1);
+            true
+        } else {
+            false
+        }
     }
 }
 

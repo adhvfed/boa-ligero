@@ -5,7 +5,7 @@
 use super::{
     IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PropertyMap, WeakJsObject,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
-    shape::{RootShape, Shape},
+    shape::{RootShape, Shape, SharedShape},
     storage::ObjectStorage,
 };
 use crate::{
@@ -54,7 +54,9 @@ pub(crate) type ErasedVTableObject = VTableObject<ErasedObjectData>;
 pub type ErasedObject = Object<ErasedObjectData>;
 
 /// A erased object data type that must never be used directly.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Clone, Copy, Trace, Finalize)]
+// SAFETY: `ErasedObjectData` is a ZST with no custom finalizer or `Drop` implementation.
+#[boa_gc(unsafe_no_drop)]
 pub struct ErasedObjectData {}
 
 impl JsData for ErasedObjectData {}
@@ -71,6 +73,23 @@ impl<T: NativeObject> Clone for JsObject<T> {
         Self {
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<T: NativeObject> JsObject<T> {
+    /// Finalizes this object's GC handle directly through `cascade` during sweep.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn finalize_with_cascade(&self, cascade: &boa_gc::CascadeSink) {
+        cascade.finalize_gc(&self.inner);
+    }
+
+    /// Finalizes this object's GC handle directly through `cursor` during sweep.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        cursor.finalize_gc(&self.inner);
     }
 }
 
@@ -135,13 +154,13 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
 
     #[cfg(not(feature = "trace"))]
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self)
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink)
     where
         Self: Sized,
     {
         // SAFETY: `this` is an unreachable `VTableObject<T>` being swept while
         // `!boa_gc::finalizer_safe()`, and its `ManuallyDrop` field will not be dropped again.
-        unsafe { (*this).object.get_mut().finalize_and_drop_in_sweep() };
+        unsafe { (*this).object.get_mut().finalize_and_drop_in_sweep(cascade) };
     }
 
     #[cfg(not(feature = "trace"))]
@@ -149,6 +168,7 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
     unsafe fn finalize_and_drop_extended_in_sweep(
         this: *mut Self,
         own_payload: NonNull<u8>,
+        cascade: &boa_gc::CascadeSink,
     ) -> boa_gc::DropStorage
     where
         Self: Sized,
@@ -159,7 +179,7 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
             (*this)
                 .object
                 .get_mut()
-                .finalize_and_drop_extended_in_sweep(own_payload)
+                .finalize_and_drop_extended_in_sweep(own_payload, cascade)
         }
     }
 }
@@ -201,6 +221,21 @@ impl<T: NativeObject> VTableObject<T> {
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::dataview::DataView>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::generator::Generator>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::async_generator::AsyncGenerator>()
+    }
+
+    /// Whether `T` is a plain ZST whose `VTableObject<T>` has identical memory layout, trace,
+    /// finalize, and drop behavior to [`ErasedVTableObject`], allowing all such types to share
+    /// monomorphic GC vtable function pointers while retaining distinct `VTable.type_id` values.
+    #[inline]
+    fn is_plain_zst() -> bool {
+        if cfg!(feature = "jsvalue-enum") {
+            return false;
+        }
+        TypeId::of::<T>() == TypeId::of::<OrdinaryObject>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::Array>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::function::arguments::UnmappedArguments>()
+            || TypeId::of::<T>() == TypeId::of::<ErasedObjectData>()
     }
 
     /// Writes all fields of `VTableObject<T>` directly into uninitialized memory at `dst`.
@@ -246,21 +281,40 @@ impl<T: NativeObject> VTableObject<T> {
         extensible: bool,
         data: T,
     ) -> Gc<Self> {
-        let non_resurrecting = Self::is_non_resurrecting();
-        // SAFETY: The initializer writes every field of `VTableObject<T>` directly without
-        // panicking or collecting; `non_resurrecting` matches `Self::is_non_resurrecting()`.
-        unsafe {
-            Gc::new_init(non_resurrecting, move |dst| {
-                Self::write_parts_in_place(
-                    dst,
-                    vtable,
-                    shape,
-                    storage,
-                    indexed_properties,
-                    extensible,
-                    data,
-                );
-            })
+        if Self::is_plain_zst() {
+            // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
+            // semantics to `ErasedVTableObject`; the initializer writes all fields without
+            // panicking or collecting.
+            unsafe {
+                Gc::new_init_canonical::<ErasedVTableObject>(move |dst| {
+                    Self::write_parts_in_place(
+                        dst,
+                        vtable,
+                        shape,
+                        storage,
+                        indexed_properties,
+                        extensible,
+                        data,
+                    );
+                })
+            }
+        } else {
+            let non_resurrecting = Self::is_non_resurrecting();
+            // SAFETY: The initializer writes every field of `VTableObject<T>` directly without
+            // panicking or collecting; `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            unsafe {
+                Gc::new_init(non_resurrecting, move |dst| {
+                    Self::write_parts_in_place(
+                        dst,
+                        vtable,
+                        shape,
+                        storage,
+                        indexed_properties,
+                        extensible,
+                        data,
+                    );
+                })
+            }
         }
     }
 
@@ -270,7 +324,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline]
     fn allocate_parts_with_inline_values(
         vtable: &'static InternalObjectMethods,
-        shape: Shape,
+        shape: &SharedShape,
         indexed_properties: IndexedProperties,
         extensible: bool,
         data: T,
@@ -283,18 +337,22 @@ impl<T: NativeObject> VTableObject<T> {
             Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
         };
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
-            let non_resurrecting = Self::is_non_resurrecting();
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
-            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
-            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
+            // Cloning `shape` after allocation keeps it out of the unwind landing pad across GC.
             let inner = unsafe {
-                let (gc_box, dst, slots) =
-                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let (gc_box, dst, slots) = if Self::is_plain_zst() {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
+                        bytes,
+                    )
+                } else {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
+                };
                 let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
                     vtable,
-                    shape,
+                    shape.clone().into(),
                     storage,
                     indexed_properties,
                     extensible,
@@ -312,7 +370,14 @@ impl<T: NativeObject> VTableObject<T> {
             inner
         } else {
             let storage = ObjectStorage::from_values(values);
-            Self::alloc_parts_gc(vtable, shape, storage, indexed_properties, extensible, data)
+            Self::alloc_parts_gc(
+                vtable,
+                shape.clone().into(),
+                storage,
+                indexed_properties,
+                extensible,
+                data,
+            )
         }
     }
 
@@ -334,13 +399,16 @@ impl<T: NativeObject> VTableObject<T> {
             Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
         };
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
-            let non_resurrecting = Self::is_non_resurrecting();
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
-            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
-            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
             let inner = unsafe {
-                let (gc_box, dst, slots) =
-                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let (gc_box, dst, slots) = if Self::is_plain_zst() {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
+                        bytes,
+                    )
+                } else {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
+                };
                 let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
@@ -389,13 +457,16 @@ impl<T: NativeObject> VTableObject<T> {
             Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
         };
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
-            let non_resurrecting = Self::is_non_resurrecting();
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
-            // directly into `*dst` before wrapping `gc_box` without panicking or collecting;
-            // `non_resurrecting` matches `Self::is_non_resurrecting()`.
+            // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
             unsafe {
-                let (gc_box, dst, slots) =
-                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, non_resurrecting);
+                let (gc_box, dst, slots) = if Self::is_plain_zst() {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
+                        bytes,
+                    )
+                } else {
+                    Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
+                };
                 let storage = ObjectStorage::from_inline_empty(slots, inline_slots);
                 Self::write_parts_in_place(
                     dst,
@@ -428,7 +499,15 @@ impl<T: NativeObject> VTableObject<T> {
             object: ManuallyDrop::new(GcRefCell::new(object)),
             vtable: Cell::new(vtable),
         };
-        if Self::is_non_resurrecting() {
+        if Self::is_plain_zst() {
+            // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
+            // semantics to `ErasedVTableObject`.
+            unsafe {
+                Gc::new_init_canonical::<ErasedVTableObject>(move |dst: *mut Self| {
+                    dst.write(value);
+                })
+            }
+        } else if Self::is_non_resurrecting() {
             // SAFETY: `Object`'s properties, shape, storage, and private slots have no custom
             // finalizers, and `is_non_resurrecting()` verifies `T` cannot resurrect either.
             unsafe { Gc::new_non_resurrecting(value) }
@@ -541,7 +620,7 @@ impl JsObject {
     /// values stay in a separate block.
     #[inline]
     pub(crate) fn from_template_parts<T: NativeObject>(
-        shape: Shape,
+        shape: &SharedShape,
         indexed_properties: IndexedProperties,
         data: T,
         values: impl IntoIterator<Item = JsValue>,
@@ -550,7 +629,7 @@ impl JsObject {
         #[inline(never)]
         fn from_template_parts_slow<T: NativeObject>(
             vtable: &'static InternalObjectMethods,
-            shape: Shape,
+            shape: &SharedShape,
             indexed_properties: IndexedProperties,
             data: T,
             values: impl Iterator<Item = JsValue>,
@@ -558,7 +637,7 @@ impl JsObject {
             let storage = ObjectStorage::from_values(values);
             let inner = VTableObject::alloc_parts_gc(
                 vtable,
-                shape,
+                shape.clone().into(),
                 storage,
                 indexed_properties,
                 true,

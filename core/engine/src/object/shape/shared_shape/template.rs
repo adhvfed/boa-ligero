@@ -133,6 +133,6 @@ impl ObjectTemplate {
         storage: impl IntoIterator<Item = JsValue>,
         indexed_properties: IndexedProperties,
     ) -> JsObject {
-        JsObject::from_template_parts(self.shape.clone().into(), indexed_properties, data, storage)
+        JsObject::from_template_parts(&self.shape, indexed_properties, data, storage)
     }
 }

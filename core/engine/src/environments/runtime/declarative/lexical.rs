@@ -33,21 +33,22 @@ unsafe impl Trace for LexicalEnvironment {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
-        unsafe { (*this).bindings.finalize_and_drop_in_sweep() };
+        unsafe { (*this).bindings.finalize_and_drop_in_sweep(cascade) };
     }
 
     #[inline]
     unsafe fn finalize_and_drop_extended_in_sweep(
         this: *mut Self,
         own_payload: std::ptr::NonNull<u8>,
+        cascade: &boa_gc::CascadeSink,
     ) -> boa_gc::DropStorage {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe {
             (*this)
                 .bindings
-                .finalize_and_drop_extended_in_sweep(own_payload)
+                .finalize_and_drop_extended_in_sweep(own_payload, cascade)
         }
     }
 }

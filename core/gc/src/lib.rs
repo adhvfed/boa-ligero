@@ -92,6 +92,22 @@ pub(crate) fn prefetch_read<T: ?Sized>(ptr: *const T) {
     let _ = ptr;
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn prefetch_write<T: ?Sized>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm` is a non-faulting memory prefetch hint.
+    unsafe {
+        std::arch::asm!(
+            "prfm pstl1keep, [{ptr}]",
+            ptr = in(reg) ptr.cast::<u8>(),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    let _ = ptr;
+}
+
 // On Apple Silicon, track the sole active sweeper by its even `apple_thread_token()` so
 // `finalizer_safe()` avoids `_tlv_get_addr` both outside AND inside single-threaded sweep.
 // States:
@@ -376,6 +392,342 @@ impl Drop for DropGuard {
         }
         #[cfg(all(target_vendor = "apple", not(all(target_arch = "aarch64", not(miri)))))]
         ACTIVE_SWEEPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Zero-RC cascade sink passed directly in a register through `finalize_and_drop_*_in_sweep`.
+///
+/// Using [`Cell`] fields lets both direct callers ([`Self::finalize_gc`]) and fallback
+/// `Trace::run_finalizer` -> `Gc::finalize` -> `on_finalize_zero_rc` calls push onto the same
+/// LIFO buffer through a shared `&CascadeSink` without aliasing UB.
+#[doc(hidden)]
+#[derive(Debug)]
+#[repr(C)]
+pub struct CascadeSink {
+    cur: Cell<*mut GcErasedPointer>,
+    end: *mut GcErasedPointer,
+    mark_bit: u32,
+    base: *mut GcErasedPointer,
+    cap: usize,
+}
+
+impl CascadeSink {
+    /// Minimum pre-reserved cascade buffer capacity (32 `KiB`, reused across collections).
+    ///
+    /// LIFO DFS only holds at most tree-depth entries simultaneously; if an extreme wide fan-out
+    /// ever fills this buffer, excess zero-RC children are simply left for the backward scan or
+    /// fused sweep to reclaim cleanly with zero allocation or spilling on the hot drop path.
+    const MIN_CAPACITY: usize = 4096;
+
+    #[inline]
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            cur: Cell::new(std::ptr::null_mut()),
+            end: std::ptr::null_mut(),
+            mark_bit: 0,
+            base: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_vec(mut vec: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
+        debug_assert_eq!(vec.len(), 0);
+        debug_assert_ne!(mark_bit, 0);
+        if vec.capacity() < Self::MIN_CAPACITY {
+            vec.reserve(Self::MIN_CAPACITY);
+        }
+        let mut vec = mem::ManuallyDrop::new(vec);
+        let cap = vec.capacity();
+        let base = vec.as_mut_ptr();
+        // SAFETY: `base` is valid for `cap >= MIN_CAPACITY` elements.
+        let end = unsafe { base.add(cap) };
+        Self {
+            cur: Cell::new(base),
+            end,
+            mark_bit,
+            base,
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<GcErasedPointer> {
+        let base = self.base;
+        let cur = self.cur.get();
+        let cap = self.cap;
+        mem::forget(self);
+        if cap == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `base..cur` is initialized and `base` has capacity `cap`.
+            let len = unsafe { cur.offset_from(base).cast_unsigned() };
+            unsafe { Vec::from_raw_parts(base, len, cap) }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&self) -> Option<GcErasedPointer> {
+        let cur = self.cur.get();
+        if cur == self.base {
+            return None;
+        }
+        // SAFETY: `cur > self.base`, so `cur - 1` points to an initialized element.
+        let prev = unsafe { cur.sub(1) };
+        self.cur.set(prev);
+        let node = unsafe { prev.read() };
+        if prev > self.base {
+            // Prefetch the next LIFO node's header/vtable (write: will be marked dropped and
+            // linked into the free list) and second cache line (read: inline property slots)
+            // while dropping `node`.
+            // SAFETY: `prev > self.base`, so `prev - 1` is initialized and allocated.
+            let next_ahead = unsafe { prev.sub(1).read() }.as_ptr().cast::<u8>();
+            prefetch_write(next_ahead);
+            prefetch_read(next_ahead.wrapping_add(64));
+        }
+        Some(node)
+    }
+
+    /// Enqueues `node` for immediate Phase 0.5 drop if cascading is active, `node` is unmarked,
+    /// and buffer space remains. Pure leaf code (no calls/spills) so hot `finalize_and_drop`
+    /// vtable functions compile without a stack frame.
+    ///
+    /// # Safety
+    ///
+    /// `node` must be a valid `GcBox` whose raw `ref_count` just transitioned from `1` to `0`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn enqueue_if_unmarked(&self, node: GcErasedPointer) {
+        let cur = self.cur.get();
+        if cur < self.end {
+            // Disabled sinks have `cur == end == null`, so reaching here implies `mark_bit != 0`.
+            // SAFETY: `node` is a valid `GcBox` that has not been released.
+            if unsafe { node.as_ref() }.header.raw_non_root_count() != self.mark_bit {
+                // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
+                unsafe {
+                    cur.write(node);
+                    self.cur.set(cur.add(1));
+                }
+            }
+        }
+    }
+
+    /// Decrements `gc`'s reference count during sweep and, if it drops to `0` on a
+    /// non-resurrecting unmarked box during Phase 0.5, pushes it directly onto this sink.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn finalize_gc<T: Trace + ?Sized>(&self, gc: &Gc<T>) {
+        let node: GcErasedPointer = gc.inner_ptr.cast();
+        // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
+        if unsafe { node.as_ref() }.header.dec_ref_count_is_zero() {
+            // SAFETY: `node`'s raw `ref_count` just transitioned from `1` to `0`.
+            unsafe { self.enqueue_if_unmarked(node) };
+        }
+    }
+
+    /// Opens a register-resident write cursor into this cascade sink for leaf batch finalization.
+    ///
+    /// Callers MUST invoke [`CascadeCursor::finish`] before calling any helper that may also push
+    /// onto this [`CascadeSink`] or returning from the vtable drop function.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn cursor(&self) -> CascadeCursor<'_> {
+        CascadeCursor {
+            sink: self,
+            cur: self.cur.get(),
+            end: self.end,
+            mark_bit: self.mark_bit,
+        }
+    }
+}
+
+/// Register-resident write cursor into [`CascadeSink`].
+///
+/// Keeps `cur`, `end`, and `mark_bit` in registers across a leaf object's `shape` and inline
+/// property finalization loop so LLVM does not reload/store `CascadeSink`'s fields after every
+/// child `ref_count` store, writing `cur` back once on [`Self::finish`].
+#[doc(hidden)]
+#[allow(missing_debug_implementations)]
+pub struct CascadeCursor<'a> {
+    sink: &'a CascadeSink,
+    cur: *mut GcErasedPointer,
+    end: *mut GcErasedPointer,
+    mark_bit: u32,
+}
+
+impl CascadeCursor<'_> {
+    /// Decrements `gc`'s reference count and, if it drops to `0` on an unmarked box while
+    /// cascading with remaining buffer capacity, appends it via the register-resident cursor.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn finalize_gc<T: Trace + ?Sized>(&mut self, gc: &Gc<T>) {
+        let node: GcErasedPointer = gc.inner_ptr.cast();
+        // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
+        if unsafe { node.as_ref() }.header.dec_ref_count_is_zero()
+            && self.cur < self.end
+            && unsafe { node.as_ref() }.header.raw_non_root_count() != self.mark_bit
+        {
+            // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer.
+            unsafe {
+                self.cur.write(node);
+                self.cur = self.cur.add(1);
+            }
+        }
+    }
+
+    /// Commits the updated cursor pointer back to the owning [`CascadeSink`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn finish(self) {
+        self.sink.cur.set(self.cur);
+    }
+}
+
+impl Drop for CascadeSink {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let cur = self.cur.get();
+            // SAFETY: `base..cur` is initialized with `Copy` pointers and capacity `cap`.
+            let len = unsafe { cur.offset_from(self.base).cast_unsigned() };
+            drop(unsafe { Vec::from_raw_parts(self.base, len, self.cap) });
+        }
+    }
+}
+
+thread_local! {
+    static CASCADE_TLS: Cell<*const CascadeSink> = const { Cell::new(std::ptr::null()) };
+}
+
+// Fast single-thread cascade dispatch on Apple Silicon (avoiding dyld `_tlv_get_addr`):
+//   - `0`: no thread is in Phase 0.5 cascade.
+//   - `1`: locked during single-thread registration/unregistration (readers fall back to TLS).
+//   - even `>= 2` (`token`): sole active thread's `apple_thread_token()`; `CASCADE_CTX` holds its
+//     `CascadeSink`.
+//   - odd `>= 3` (`(count << 1) | 1`, `count >= 1`): multi-thread fallback via `CASCADE_TLS`.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+static CASCADE_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+static CASCADE_CTX: std::sync::atomic::AtomicPtr<CascadeSink> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+struct CascadeGuard {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    token: usize,
+}
+
+impl CascadeGuard {
+    fn new(sink: &CascadeSink) -> Self {
+        let ptr: *const CascadeSink = sink;
+        CASCADE_TLS.with(|slot| slot.set(ptr));
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        let token = {
+            use std::sync::atomic::Ordering;
+            let token = apple_thread_token();
+            loop {
+                let cur = CASCADE_OWNER.load(Ordering::Acquire);
+                if cur == 0 {
+                    if CASCADE_OWNER
+                        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        CASCADE_CTX.store(ptr.cast_mut(), Ordering::Relaxed);
+                        CASCADE_OWNER.store(token, Ordering::Release);
+                        break;
+                    }
+                } else if cur == 1 {
+                    std::hint::spin_loop();
+                } else {
+                    let next = if cur & 1 == 0 {
+                        (2usize << 1) | 1
+                    } else {
+                        cur + 2
+                    };
+                    if CASCADE_OWNER
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            token
+        };
+        Self {
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            token,
+        }
+    }
+}
+
+impl Drop for CascadeGuard {
+    fn drop(&mut self) {
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        {
+            use std::sync::atomic::Ordering;
+            loop {
+                let cur = CASCADE_OWNER.load(Ordering::Acquire);
+                if cur == 1 {
+                    std::hint::spin_loop();
+                } else if cur == self.token {
+                    if CASCADE_OWNER
+                        .compare_exchange_weak(self.token, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        CASCADE_CTX.store(std::ptr::null_mut(), Ordering::Relaxed);
+                        CASCADE_OWNER.store(0, Ordering::Release);
+                        break;
+                    }
+                } else {
+                    debug_assert!(cur >= 3 && cur & 1 == 1);
+                    let count = cur >> 1;
+                    let next = if count == 1 {
+                        0
+                    } else {
+                        ((count - 1) << 1) | 1
+                    };
+                    if CASCADE_OWNER
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        CASCADE_TLS.with(|slot| slot.set(std::ptr::null()));
+    }
+}
+
+/// Called by [`Gc::finalize`] when decrementing a `GcBox` reference count brings its raw word
+/// to `0` (`ref_count == 0 && !can_resurrect()`).
+///
+/// During Phase 0.5 zero-RC pre-sweep, enqueues unmarked targets onto the active LIFO cascade
+/// stack so dead subtrees collapse immediately in L1 cache without extra heap passes.
+/// Outside Phase 0.5, returns immediately.
+#[inline(never)]
+pub(crate) unsafe fn on_finalize_zero_rc(node: GcErasedPointer) {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    {
+        use std::sync::atomic::Ordering;
+        let owner = CASCADE_OWNER.load(Ordering::Relaxed);
+        if owner == 0 {
+            return;
+        }
+        if owner == apple_thread_token() {
+            let sink = CASCADE_CTX.load(Ordering::Relaxed);
+            // SAFETY: `owner == token` guarantees this thread owns `CascadeSink` on its stack.
+            unsafe { (*sink).enqueue_if_unmarked(node) };
+            return;
+        }
+        if owner & 1 == 0 {
+            // Another single thread is cascading; this thread is not.
+            return;
+        }
+    }
+    let sink = CASCADE_TLS.with(Cell::get);
+    if !sink.is_null() {
+        // SAFETY: `CASCADE_TLS` points to this thread's live stack-allocated `CascadeSink`.
+        unsafe { (*sink).enqueue_if_unmarked(node) };
     }
 }
 
@@ -665,6 +1017,39 @@ impl Allocator {
         }
     }
 
+    /// Allocates a non-resurrecting `GcBox<T>` whose GC vtable functions come from canonical type
+    /// `C` when `T` fits in the arena, initializing `T` directly into its value slot.
+    ///
+    /// # Safety
+    ///
+    /// - `init` must completely initialize `*dst` without panicking or triggering GC.
+    /// - `T` must be non-resurrecting and have identical GC trace/finalize/drop semantics and
+    ///   memory layout to `C`.
+    #[inline]
+    unsafe fn alloc_gc_init_canonical<T: Trace, C: Trace + 'static>(
+        init: impl FnOnce(*mut T),
+    ) -> NonNull<GcBox<T>> {
+        if Arena::fits::<T>() {
+            let ptr: NonNull<GcBox<T>> =
+                Self::alloc_arena_slot(Arena::class_of::<T>(), size_of::<GcBox<T>>(), false).cast();
+            // SAFETY: `ptr` is an exclusive, properly aligned uninitialized arena slot of
+            // `size_of::<GcBox<T>>()`. `init` initializes `*value_ptr` without panicking or GC.
+            unsafe {
+                let value_ptr = GcBox::write_header_in_arena_canonical::<C>(ptr);
+                init(value_ptr);
+            }
+            ptr
+        } else {
+            let mut value = mem::MaybeUninit::<T>::uninit();
+            // SAFETY: `init` completely initializes `value`.
+            let value = unsafe {
+                init(value.as_mut_ptr());
+                value.assume_init()
+            };
+            Self::alloc_boxed(GcBox::new_non_resurrecting(value), false)
+        }
+    }
+
     fn alloc_ephemeron<K: Trace + ?Sized, V: Trace>(
         value: EphemeronBox<K, V>,
     ) -> NonNull<EphemeronBox<K, V>> {
@@ -805,6 +1190,14 @@ fn address_of(ephemeron: EphemeronPointer) -> usize {
 /// A better approach in a more concurrent structure may be to reorder.
 ///
 /// Mark -> Sweep -> Finalize
+#[derive(Default)]
+struct PreSweepStats {
+    freed_bytes: usize,
+    total_cascades: usize,
+    reclaimed_cascades: usize,
+    unreclaimed_boxed: usize,
+}
+
 struct Collector;
 
 impl Collector {
@@ -892,144 +1285,147 @@ impl Collector {
 
         // Phase 0.5: Partition Phase-0 marked boxes out of `old_strongs` (full GC, when Phase 0
         // marked a significant fraction of `old_strongs`) and `strongs` (all GCs), reclaiming
-        // unmarked zero-RC non-resurrecting boxes in place without worklist overhead.
+        // every acyclic unmarked zero-RC non-resurrecting subgraph in a single backward pass via
+        // immediate LIFO cascade (`CascadeSink` + `drain_cascade`).
         //
-        // Scanning `old_strongs` forward first and then `strongs` forward walks the heap in
-        // chronological allocation order (`parent -> child` for JS object literals, top-down
-        // trees, and closures), with a bounded L1-hot lookback window on each drop to immediately
-        // reclaim payload subtrees allocated right before a wrapper object (e.g. `new Node(tree)`).
+        // Arena slots of cascaded boxes are released immediately in `drain_cascade` while hot in
+        // L1 cache; `defer_chunk_free` keeps retired chunks mapped until Phase 0.5 ends so later
+        // vector scans safely read `GcHeader` (which is disjoint from `LINK_OFFSET`).
         let old_partitioned = !young_only
             && has_active_roots
             && tracer.marked_count() > 0
             && !gc.old_strongs.is_empty()
             && tracer.marked_count() >= gc.old_strongs.len() / 4;
         let (saw_resurrecting_old_marked, saw_resurrecting_young_marked, young_promoted_phase05) = {
-            const MAX_RESIDUAL_PASSES: usize = 4;
-
             let _guard = DropGuard::new();
             let mut batch = ReleaseBatch::new();
-            let mut freed_bytes = 0usize;
+            let mut stats = PreSweepStats::default();
+            gc.arena.set_defer_chunk_free(true);
 
-            // SAFETY: Ephemeron keys are pinned, `DropGuard` is active, and resurrecting boxes
-            // carry `CAN_RESURRECT_BIT` in `ref_count`, so `raw_ref_count() == 0` is never true
-            // for them.
-            let (saw_old, old_dropped) = if young_only {
-                (false, 0usize)
-            } else if old_partitioned {
-                // SAFETY: Same preconditions as above.
-                unsafe {
-                    Self::partition_and_pre_sweep_old(
-                        &mut gc.old_strongs,
-                        &mut unmarked_old,
-                        mark_bit,
-                        &mut gc.arena,
-                        &mut batch,
-                        &mut freed_bytes,
-                    )
-                }
-            } else {
-                // SAFETY: Same preconditions as above.
-                let dropped = unsafe {
-                    Self::pre_sweep_unmarked_old(
+            let cascade_sink = CascadeSink::from_vec(tracer.take_stack(), mark_bit);
+            {
+                let cascade_guard = CascadeGuard::new(&cascade_sink);
+
+                // Scan young boxes (`gc.strongs`) BEFORE old boxes (`gc.old_strongs`) in
+                // newest-to-oldest order across generations: dead young objects drop first and
+                // cascade dead old targets before `old_strongs` is scanned, so those old targets
+                // are skipped in O(1) as `AlreadyDropped` instead of being pushed to `unmarked_old`.
+                let old_len_initial = gc.old_strongs.len();
+                // SAFETY: Ephemeron keys are pinned, `DropGuard` and `CascadeGuard` are active,
+                // and resurrecting boxes carry `CAN_RESURRECT_BIT` in `ref_count`. Marked young
+                // boxes are promoted onto `gc.old_strongs[old_len_initial..]` in allocation order.
+                let saw_young = unsafe {
+                    Self::pre_sweep_young_backward(
+                        &mut gc.strongs,
                         &mut gc.old_strongs,
                         mark_bit,
+                        has_resurrecting_young,
+                        &cascade_sink,
                         &mut gc.arena,
                         &mut batch,
-                        &mut freed_bytes,
+                        &mut stats,
                     )
                 };
-                (false, dropped)
-            };
-
-            let old_len_before_young = gc.old_strongs.len();
-            // SAFETY: Same preconditions as above. Marked young boxes are promoted directly onto
-            // the end of `gc.old_strongs` in allocation order.
-            let (saw_young, young_dropped) = unsafe {
-                Self::pre_sweep_young(
-                    &mut gc.strongs,
-                    &mut gc.old_strongs,
-                    mark_bit,
-                    &mut gc.arena,
-                    &mut batch,
-                    &mut freed_bytes,
-                )
-            };
-            let young_promoted = gc.old_strongs.len() - old_len_before_young;
-
-            // Sweep any newly zero-RC boxes left in the residual unmarked vectors. Alternating
-            // forward (with tail-pop + bounded L1 lookback) and backward (`pass % 2 == 1`)
-            // collapses both scattered `older -> newer` DAGs (e.g. splay trees) and long
-            // `newer -> older` chains in minimal passes.
-            let mut pass_dropped = young_dropped + old_dropped;
-            let mut pass = 0usize;
-            while pass_dropped > 0 && pass < MAX_RESIDUAL_PASSES {
-                let has_young = !gc.strongs.is_empty();
-                let has_old = !young_only && old_partitioned && !unmarked_old.is_empty();
-                if !has_young && !has_old {
-                    break;
+                let young_promoted = gc.old_strongs.len() - old_len_initial;
+                if young_promoted > 1 {
+                    gc.old_strongs[old_len_initial..].reverse();
                 }
-                let mut dropped = 0usize;
-                if pass % 2 == 1 {
-                    // Reverse allocation order (`strongs` backward, then `unmarked_old` backward)
-                    // to collapse scattered newer -> older links and long bottom-up chains.
-                    if has_young {
-                        // SAFETY: Every box in `gc.strongs` is unmarked and non-zero-RC boxes
-                        // (including resurrecting boxes and pinned ephemeron keys) are skipped.
-                        dropped += unsafe {
-                            Self::sweep_zero_rc_backward(
-                                &mut gc.strongs,
-                                &mut gc.arena,
-                                &mut batch,
-                                &mut freed_bytes,
-                            )
-                        };
-                    }
-                    if has_old {
-                        // SAFETY: Every box in `unmarked_old` is unmarked and non-zero-RC boxes
-                        // (including resurrecting boxes and pinned ephemeron keys) are skipped.
-                        dropped += unsafe {
-                            Self::sweep_zero_rc_backward(
-                                &mut unmarked_old,
-                                &mut gc.arena,
-                                &mut batch,
-                                &mut freed_bytes,
-                            )
-                        };
+
+                let saw_old = if young_only || old_len_initial == 0 {
+                    false
+                } else if old_partitioned {
+                    // SAFETY: Same preconditions as above; scans only `0..old_len_initial` and
+                    // shifts promoted young boxes `old_len_initial..` down behind live old boxes.
+                    unsafe {
+                        Self::partition_and_pre_sweep_old_backward(
+                            &mut gc.old_strongs,
+                            old_len_initial,
+                            &mut unmarked_old,
+                            mark_bit,
+                            gc.has_resurrecting_old,
+                            &cascade_sink,
+                            &mut gc.arena,
+                            &mut batch,
+                            &mut stats,
+                        )
                     }
                 } else {
-                    // Forward allocation order (`unmarked_old` forward, then `strongs` forward)
-                    // with bounded L1 lookback on each drop.
-                    if has_old {
-                        // SAFETY: Same preconditions as above.
-                        dropped += unsafe {
-                            Self::sweep_zero_rc_forward(
-                                &mut unmarked_old,
-                                &mut gc.arena,
-                                &mut batch,
-                                &mut freed_bytes,
-                            )
-                        };
+                    // SAFETY: Same preconditions as above.
+                    unsafe {
+                        Self::pre_sweep_unmarked_old_backward(
+                            &mut gc.old_strongs,
+                            old_len_initial,
+                            mark_bit,
+                            &cascade_sink,
+                            &mut gc.arena,
+                            &mut batch,
+                            &mut stats,
+                        );
                     }
-                    if has_young {
-                        // SAFETY: Same preconditions as above.
-                        dropped += unsafe {
-                            Self::sweep_zero_rc_forward(
+                    false
+                };
+
+                // Remove tracking entries for boxes that were visited and kept before a later
+                // cascade dropped them. Arena slots were already released (or lease-deferred)
+                // inline in `drain_cascade`, so when every remaining entry across `gc.strongs`
+                // and `unmarked_old` is a non-boxed cascade (true for all acyclic heaps), both
+                // vectors clear in O(1) without touching a single header.
+                let mut remaining = stats.total_cascades - stats.reclaimed_cascades;
+                let mut remaining_boxed = stats.unreclaimed_boxed;
+                if remaining > 0 {
+                    if remaining_boxed == 0
+                        && (young_only || old_partitioned)
+                        && remaining == gc.strongs.len() + unmarked_old.len()
+                    {
+                        debug_assert!(gc.strongs.iter().chain(unmarked_old.iter()).all(|node| {
+                            // SAFETY: `defer_chunk_free` keeps all dropped arena headers readable.
+                            unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                        }));
+                        gc.strongs.clear();
+                        unmarked_old.clear();
+                    } else {
+                        // SAFETY: `gc.strongs` contains valid pointers while `defer_chunk_free` is active.
+                        unsafe {
+                            Self::compact_dropped(
                                 &mut gc.strongs,
-                                &mut gc.arena,
-                                &mut batch,
-                                &mut freed_bytes,
-                            )
-                        };
+                                &mut remaining,
+                                &mut remaining_boxed,
+                            );
+                        }
+                        if remaining > 0 && !young_only {
+                            let old_vec = if old_partitioned {
+                                &mut unmarked_old
+                            } else {
+                                &mut gc.old_strongs
+                            };
+                            // SAFETY: Same preconditions as above.
+                            unsafe {
+                                Self::compact_dropped(
+                                    old_vec,
+                                    &mut remaining,
+                                    &mut remaining_boxed,
+                                );
+                            }
+                        }
+                        debug_assert_eq!(
+                            remaining, 0,
+                            "every cascaded box must be reclaimed from strongs or old_strongs"
+                        );
+                        debug_assert_eq!(
+                            remaining_boxed, 0,
+                            "every cascaded boxed allocation must be freed"
+                        );
                     }
                 }
-                pass_dropped = dropped;
-                pass += 1;
-            }
 
-            // SAFETY: All buffered slots belong to `gc.arena`.
-            unsafe { batch.flush(&mut gc.arena) };
-            gc.runtime.bytes_allocated -= freed_bytes;
-            (saw_old, saw_young, young_promoted)
+                // SAFETY: All buffered slots belong to `gc.arena`.
+                unsafe { batch.flush(&mut gc.arena) };
+                gc.arena.set_defer_chunk_free(false);
+                gc.runtime.bytes_allocated -= stats.freed_bytes;
+                drop(cascade_guard);
+                tracer.restore_stack(cascade_sink.into_vec());
+                (saw_old, saw_young, young_promoted)
+            }
         };
 
         if !ephemerons_empty {
@@ -1276,7 +1672,8 @@ impl Collector {
                 gc.old_weaks.shrink_to_fit();
             }
             let live = gc.runtime.bytes_allocated;
-            let shrunk_major = live < gc.config.major_threshold / 4;
+            let shrunk_major =
+                live < gc.config.major_threshold / 200 * gc.config.used_space_percentage;
             if live > gc.config.major_threshold / 100 * gc.config.used_space_percentage
                 || shrunk_major
             {
@@ -1373,317 +1770,374 @@ impl Collector {
         gc.weak_maps_to_clear = retry;
     }
 
-    /// Drops and immediately releases one unmarked zero-RC non-resurrecting box in Phase 0.5.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    unsafe fn pre_sweep_drop_and_release(
-        node: GcErasedPointer,
-        vtable: &'static internals::VTable,
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) {
-        debug_assert!(!vtable.can_resurrect());
-        let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
-        // SAFETY: `node` has zero live handles anywhere; dropping its value decrements
-        // refcounts on children that still have `ref_count >= 1` and are still allocated.
-        let storage = unsafe { finalize_and_drop_fn(node) };
-        *freed_bytes += vtable.size();
-        if storage == DropStorage::Release {
-            // SAFETY: `node`'s value was dropped and its slot belongs to `arena`.
-            unsafe { batch.release(arena, node) };
-        } else {
-            // SAFETY: `node`'s value was dropped and `storage` matches its backing kind.
-            unsafe { Self::release_non_arena_dead(node, vtable, storage, arena) };
-        }
-    }
+    const PREFETCH_DIST: usize = 32;
 
-    /// Maximum number of recently kept unmarked boxes checked by L1-hot tail lookback after a
-    /// zero-RC drop. Since `lookback_start` advances to the new tail end after each scan, every
-    /// element is visited by lookback at most once (strictly O(N) total work).
-    const MAX_PRE_SWEEP_LOOKBACK: usize = 256;
-    const PREFETCH_DIST: usize = 8;
-
-    /// Sweeps newly zero-RC non-resurrecting boxes from the recently populated L1-hot tail of
-    /// `ptr[0..end]`:
-    /// 1. First pops any contiguous zero-RC tail elements backward from `end` down to `0`,
-    ///    collapsing arbitrarily long bottom-up chains (e.g. cons lists) in O(1) amortized time
-    ///    per dropped box.
-    /// 2. Then scans the bounded window `ptr[start..end]` forward (oldest-to-newest) to collapse
-    ///    top-down dead DAGs allocated right before a wrapper object (e.g. `new Node(tree)`).
-    ///
-    /// Survivors are compacted in order into `ptr[0..new_end]` and `(new_end, dropped)` is returned.
-    ///
-    /// # Safety
-    /// `ptr[0..end]` must contain valid, unmarked, still-allocated boxes disjoint from any
-    /// boxes not yet visited by the caller's scan.
-    #[inline]
-    unsafe fn sweep_tail_lookback(
-        ptr: *mut GcErasedPointer,
-        lookback_start: usize,
-        mut end: usize,
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> (usize, usize) {
-        let mut dropped = 0usize;
-
-        // Fast O(1)-amortized backward pop for bottom-up chains (`n0 <- n1 <- ... <- nk`).
-        while end > 0 {
-            // SAFETY: `end - 1 < original_end`, and every element in `ptr[0..end]` is live.
-            let node = unsafe { *ptr.add(end - 1) };
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.header.raw_ref_count() != 0 {
-                break;
-            }
-            end -= 1;
-            let vtable = node_ref.vtable;
-            // SAFETY: `node` is unmarked, non-resurrecting, and has zero live handles.
-            unsafe {
-                Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
-            }
-            dropped += 1;
-        }
-
-        if end <= lookback_start {
-            return (end, dropped);
-        }
-
-        let start = lookback_start.max(end.saturating_sub(Self::MAX_PRE_SWEEP_LOOKBACK));
-        let mut write = start;
-        for read in start..end {
-            // SAFETY: `read < end`, and every element in `ptr[read..end]` is allocated and unmarked.
-            let node = unsafe { *ptr.add(read) };
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.header.raw_ref_count() == 0 {
-                let vtable = node_ref.vtable;
-                // SAFETY: `node` is unmarked, non-resurrecting, and has zero live handles.
-                unsafe {
-                    Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
-                }
-                dropped += 1;
-            } else {
-                if write != read {
-                    // SAFETY: `start <= write < read < end`.
-                    unsafe { ptr.add(write).write(node) };
-                }
-                write += 1;
-            }
-        }
-        (write, dropped)
-    }
-
-    /// Single-pass forward Phase 0.5 partition + zero-RC pre-sweep for young boxes (`gc.strongs`).
-    ///
-    /// Already-marked boxes are appended directly to `marked_out` in allocation order, unmarked
-    /// zero-RC non-resurrecting boxes are dropped and released in place (with forward L1 lookback
-    /// over recently kept unmarked boxes), and only remaining unmarked boxes stay compacted at the
-    /// front of `strongs`.
-    /// Returns `(saw_resurrecting_marked, dropped_count)`.
+    /// Frees the `Box` memory of a heap-boxed allocation whose value was already finalized and
+    /// dropped during Phase 0.5 zero-RC cascade.
+    #[cold]
     #[inline(never)]
-    unsafe fn pre_sweep_young(
+    unsafe fn dealloc_already_dropped_boxed(node: GcErasedPointer) {
+        // SAFETY: Heap-boxed allocations are never placed on an arena free list, so
+        // `node`'s vtable remains valid until `dealloc_boxed_fn` frees the box memory.
+        let dealloc = unsafe { node.as_ref() }.vtable.dealloc_boxed_fn();
+        // SAFETY: `node`'s value was already dropped by `pre_sweep_drop_and_drain`.
+        unsafe { dealloc(node) };
+    }
+
+    /// Drops and releases one unmarked zero-RC non-resurrecting box in Phase 0.5, then drains
+    /// the resulting LIFO zero-RC cascade stack until empty while objects stay hot in L1 cache.
+    ///
+    /// Outlined (`#[inline(never)]`) so both this function and the backward pre-sweep loops keep
+    /// all hot loop state in callee-saved registers with zero stack spills.
+    #[inline(never)]
+    unsafe fn pre_sweep_drop_and_drain(
+        root: GcErasedPointer,
+        cascade: &CascadeSink,
+        arena: &mut Arena,
+        batch: &mut ReleaseBatch,
+        stats: &mut PreSweepStats,
+    ) {
+        let mut freed = {
+            // SAFETY: `root` is an unmarked, non-resurrecting, zero-RC box not yet dropped.
+            let vtable = unsafe { root.as_ref() }.vtable;
+            debug_assert!(!vtable.can_resurrect());
+            let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+            // SAFETY: `root` has zero live handles anywhere; dropping its value decrements
+            // refcounts on children that still have `ref_count >= 1` and are still allocated.
+            let storage = unsafe { finalize_and_drop_fn(root, cascade) };
+            let size = vtable.size();
+            if storage == DropStorage::Release {
+                // SAFETY: `root`'s value was dropped and its slot belongs to `arena`.
+                unsafe { batch.release(arena, root) };
+            } else {
+                // SAFETY: `root`'s value was dropped and `storage` matches its backing kind.
+                unsafe { Self::release_non_arena_dead(root, vtable, storage, arena) };
+            }
+            size
+        };
+
+        let mut count = 0usize;
+        let mut boxed = 0usize;
+        while let Some(node) = cascade.pop() {
+            let (finalize_and_drop_fn, size) = {
+                // SAFETY: `node` is an unmarked, non-resurrecting, zero-RC box not yet dropped.
+                let node_ref = unsafe { node.as_ref() };
+                let vtable = node_ref.vtable;
+                debug_assert!(!vtable.can_resurrect());
+                debug_assert!(node_ref.header.dropped_boxed().is_none());
+                (vtable.finalize_and_drop_fn(), vtable.size())
+            };
+            // SAFETY: `node` has zero live handles; dropping its value decrements child refcounts
+            // and may enqueue newly zero-RC children onto `cascade`.
+            let storage = unsafe { finalize_and_drop_fn(node, cascade) };
+            freed += size;
+            if storage == DropStorage::Release {
+                // SAFETY: `node`'s chunk stays mapped while `defer_chunk_free` is active, and
+                // `header` (offset 0) is disjoint from `LINK_OFFSET` (offset 8).
+                unsafe {
+                    node.as_ref().header.set_dropped(false);
+                    batch.release(arena, node);
+                }
+            } else if storage == DropStorage::Leased {
+                // SAFETY: Trailing storage owns deferred slot release; account for it once here.
+                unsafe { node.as_ref() }.header.set_dropped(false);
+                arena.defer_box_release();
+            } else {
+                // SAFETY: Heap-boxed allocation stays alive until its vector entry frees it.
+                unsafe { node.as_ref() }.header.set_dropped(true);
+                boxed += 1;
+            }
+            count += 1;
+        }
+
+        stats.freed_bytes += freed;
+        stats.total_cascades += count;
+        stats.unreclaimed_boxed += boxed;
+    }
+
+    /// Single-pass backward Phase 0.5 partition + zero-RC cascade pre-sweep for young boxes
+    /// (`gc.strongs`).
+    ///
+    /// Already-marked boxes are pushed to `marked_out` (caller reverses the promoted tail to
+    /// preserve allocation order), already-cascaded arena boxes are skipped in O(1), unmarked
+    /// zero-RC non-resurrecting boxes are dropped and released immediately with cascade, and
+    /// remaining unmarked boxes are compacted to `strongs[0..kept]`.
+    /// Returns `saw_resurrecting_marked`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    unsafe fn pre_sweep_young_backward(
         strongs: &mut Vec<GcErasedPointer>,
         marked_out: &mut Vec<GcErasedPointer>,
         mark_bit: u32,
+        has_resurrecting_young: bool,
+        cascade: &CascadeSink,
         arena: &mut Arena,
         batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> (bool, usize) {
+        stats: &mut PreSweepStats,
+    ) -> bool {
         let len = strongs.len();
         if len == 0 {
-            return (false, 0);
+            return false;
         }
         let ptr = strongs.as_mut_ptr();
-        let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
-        let mut saw_resurrecting = false;
-        let mut dropped = 0usize;
-        let mut write = 0usize;
-        let mut lookback_start = 0usize;
+        let mut check_resurrecting = has_resurrecting_young;
+        let mut write = len;
+        let mut local_reclaimed = 0usize;
 
-        for read in 0..len {
-            if read < prefetch_limit {
-                // SAFETY: `read + PREFETCH_DIST < len`, and every element in `ptr[read..len]` is live.
-                let ahead = unsafe { *ptr.add(read + Self::PREFETCH_DIST) };
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            if i >= Self::PREFETCH_DIST {
+                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
                 prefetch_read(ahead.as_ptr());
             }
-            // SAFETY: `read < len`, and every element in `strongs[read..len]` is still allocated.
-            let node = unsafe { *ptr.add(read) };
-            let node_ref = unsafe { node.as_ref() };
-            match node_ref.header.pre_sweep_state(mark_bit) {
+            // SAFETY: `i < len`, and every element in `strongs[0..=i]` is mapped.
+            let node = unsafe { *ptr.add(i) };
+            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
                 PreSweepState::Marked => {
-                    if !saw_resurrecting && node_ref.header.can_resurrect() {
-                        saw_resurrecting = true;
+                    if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                        check_resurrecting = false;
                     }
                     marked_out.push(node);
                 }
+                PreSweepState::AlreadyDropped => {
+                    local_reclaimed += 1;
+                }
+                PreSweepState::AlreadyDroppedBoxed => {
+                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                    unsafe { Self::dealloc_already_dropped_boxed(node) };
+                    local_reclaimed += 1;
+                    stats.unreclaimed_boxed -= 1;
+                }
                 PreSweepState::UnmarkedZeroRc => {
-                    let vtable = node_ref.vtable;
+                    let prev_cascades = stats.total_cascades;
                     // SAFETY: Forwarded to caller's contract.
                     unsafe {
-                        Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
+                        Self::pre_sweep_drop_and_drain(node, cascade, arena, batch, stats);
                     }
-                    dropped += 1;
-                    if write > lookback_start {
-                        // SAFETY: `ptr[0..write]` contains unmarked boxes disjoint from `ptr[read+1..len]`.
-                        let (new_write, tail_dropped) = unsafe {
-                            Self::sweep_tail_lookback(
-                                ptr,
-                                lookback_start,
-                                write,
-                                arena,
-                                batch,
-                                freed_bytes,
-                            )
-                        };
-                        write = new_write;
-                        dropped += tail_dropped;
-                        lookback_start = write;
+                    if stats.total_cascades != prev_cascades {
+                        while write < len {
+                            // SAFETY: `write < len`, and `defer_chunk_free` keeps headers readable.
+                            let tip = unsafe { *ptr.add(write) };
+                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                            else {
+                                break;
+                            };
+                            if is_boxed {
+                                // SAFETY: `tip` was finalized and dropped by `drain_cascade`.
+                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                stats.unreclaimed_boxed -= 1;
+                            }
+                            write += 1;
+                            local_reclaimed += 1;
+                        }
                     }
                 }
                 PreSweepState::UnmarkedKeep => {
-                    if write != read {
-                        // SAFETY: `write < read < len`.
+                    write -= 1;
+                    if write != i {
+                        // SAFETY: `i < write < len`.
                         unsafe { ptr.add(write).write(node) };
                     }
-                    write += 1;
                 }
             }
         }
 
-        if write != len {
-            // SAFETY: `0..write` contains valid surviving unmarked pointers.
-            unsafe { strongs.set_len(write) };
-        }
-
-        (saw_resurrecting, dropped)
-    }
-
-    /// Single forward zero-RC pre-sweep over `gc.old_strongs` after Phase 0 when `old_strongs` was
-    /// not partitioned.
-    ///
-    /// Drops unmarked boxes with `raw_ref_count() == 0` in place, clears stale previous-epoch mark
-    /// bits on surviving unmarked boxes for `trace_non_roots`, and preserves current-epoch Phase-0
-    /// marks and `tracer.marked_count()`.
-    #[inline(never)]
-    unsafe fn pre_sweep_unmarked_old(
-        old_strongs: &mut Vec<GcErasedPointer>,
-        mark_bit: u32,
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> usize {
-        let len = old_strongs.len();
-        if len == 0 {
-            return 0;
-        }
-        let ptr = old_strongs.as_mut_ptr();
-        let mut dropped = 0usize;
-        let mut write = 0usize;
-
-        for read in 0..len {
-            // SAFETY: `read < len`, and every element in `old_strongs[read..len]` is still allocated.
-            let node = unsafe { *ptr.add(read) };
-            let node_ref = unsafe { node.as_ref() };
-            match node_ref.header.pre_sweep_state(mark_bit) {
-                PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
-                    if write != read {
-                        // SAFETY: `write < read < len`.
-                        unsafe { ptr.add(write).write(node) };
-                    }
-                    write += 1;
-                }
-                PreSweepState::UnmarkedZeroRc => {
-                    let vtable = node_ref.vtable;
-                    // SAFETY: Forwarded to caller's contract.
-                    unsafe {
-                        Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
-                    }
-                    dropped += 1;
-                }
+        let kept = len - write;
+        if write > 0 {
+            if kept > 0 {
+                // SAFETY: `write..len` holds `kept` valid surviving unmarked young pointers.
+                unsafe { std::ptr::copy(ptr.add(write), ptr, kept) };
             }
+            // SAFETY: `0..kept` holds valid surviving unmarked young pointers.
+            unsafe { strongs.set_len(kept) };
         }
 
-        if write != len {
-            // SAFETY: `0..write` contains valid surviving old pointers.
-            unsafe { old_strongs.set_len(write) };
-        }
-        dropped
+        stats.reclaimed_cascades += local_reclaimed;
+        has_resurrecting_young && !check_resurrecting
     }
 
-    /// Single-pass forward partition + zero-RC pre-sweep over `gc.old_strongs` after Phase 0.
+    /// Single-pass backward zero-RC cascade pre-sweep over `old_strongs[..scan_len]` after Phase 0
+    /// when `old_strongs` was not partitioned.
     ///
-    /// Phase-0 marked old boxes are compacted directly at the front of `old_strongs` in allocation
-    /// order (zero trailing `memmove`) and skipped completely by `trace_non_roots`, `mark_heap`,
-    /// and `fused_sweep`. Unmarked zero-RC non-resurrecting boxes are dropped and released in place
-    /// (with bounded forward L1 lookback over recently pushed `unmarked_old` boxes); remaining
-    /// unmarked old boxes have any stale mark bit cleared and are moved into `unmarked_old` in
-    /// allocation order.
-    /// Returns `(saw_resurrecting_marked, dropped_count)`.
+    /// Skips already-cascaded arena boxes, drops unmarked zero-RC non-resurrecting boxes with
+    /// immediate cascade, compacts surviving old boxes to `old_strongs[0..kept]`, and shifts any
+    /// already-promoted young boxes in `old_strongs[scan_len..]` down behind them.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    unsafe fn partition_and_pre_sweep_old(
+    unsafe fn pre_sweep_unmarked_old_backward(
         old_strongs: &mut Vec<GcErasedPointer>,
-        unmarked_old: &mut Vec<GcErasedPointer>,
+        scan_len: usize,
         mark_bit: u32,
+        cascade: &CascadeSink,
         arena: &mut Arena,
         batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> (bool, usize) {
-        let len = old_strongs.len();
-        if len == 0 {
-            return (false, 0);
+        stats: &mut PreSweepStats,
+    ) {
+        if scan_len == 0 {
+            return;
         }
+        let total_len = old_strongs.len();
+        let promoted = total_len - scan_len;
         let ptr = old_strongs.as_mut_ptr();
-        let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
-        let mut live_write = 0usize;
-        let mut saw_resurrecting = false;
-        let mut dropped = 0usize;
-        let mut lookback_start = unmarked_old.len();
+        let mut write = scan_len;
+        let mut local_reclaimed = 0usize;
 
-        for read in 0..len {
-            if read < prefetch_limit {
-                // SAFETY: `read + PREFETCH_DIST < len`, and every element in `ptr[read..len]` is live.
-                let ahead = unsafe { *ptr.add(read + Self::PREFETCH_DIST) };
+        let mut i = scan_len;
+        while i > 0 {
+            i -= 1;
+            if i >= Self::PREFETCH_DIST {
+                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
                 prefetch_read(ahead.as_ptr());
             }
-            // SAFETY: `read < len`, and every element in `old_strongs[read..len]` is still allocated.
-            let node = unsafe { *ptr.add(read) };
-            let node_ref = unsafe { node.as_ref() };
-            match node_ref.header.pre_sweep_state(mark_bit) {
-                PreSweepState::Marked => {
-                    if !saw_resurrecting && node_ref.header.can_resurrect() {
-                        saw_resurrecting = true;
+            // SAFETY: `i < scan_len`, and every element in `old_strongs[0..=i]` is mapped.
+            let node = unsafe { *ptr.add(i) };
+            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
+                    write -= 1;
+                    if write != i {
+                        // SAFETY: `i < write < scan_len`.
+                        unsafe { ptr.add(write).write(node) };
                     }
-                    if live_write != read {
-                        // SAFETY: `live_write < read < len`.
-                        unsafe { ptr.add(live_write).write(node) };
-                    }
-                    live_write += 1;
+                }
+                PreSweepState::AlreadyDropped => {
+                    local_reclaimed += 1;
+                }
+                PreSweepState::AlreadyDroppedBoxed => {
+                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                    unsafe { Self::dealloc_already_dropped_boxed(node) };
+                    local_reclaimed += 1;
+                    stats.unreclaimed_boxed -= 1;
                 }
                 PreSweepState::UnmarkedZeroRc => {
-                    let vtable = node_ref.vtable;
+                    let prev_cascades = stats.total_cascades;
                     // SAFETY: Forwarded to caller's contract.
                     unsafe {
-                        Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
+                        Self::pre_sweep_drop_and_drain(node, cascade, arena, batch, stats);
                     }
-                    dropped += 1;
-                    let u_len = unmarked_old.len();
-                    if u_len > lookback_start {
-                        // SAFETY: `unmarked_old[0..u_len]` holds unmarked boxes disjoint from
-                        // `old_strongs[read+1..len]` and `old_strongs[0..live_write]`.
-                        let (new_len, tail_dropped) = unsafe {
-                            Self::sweep_tail_lookback(
-                                unmarked_old.as_mut_ptr(),
-                                lookback_start,
-                                u_len,
-                                arena,
-                                batch,
-                                freed_bytes,
-                            )
-                        };
-                        // SAFETY: `new_len <= u_len`.
-                        unsafe { unmarked_old.set_len(new_len) };
-                        dropped += tail_dropped;
-                        lookback_start = new_len;
+                    if stats.total_cascades != prev_cascades {
+                        while write < scan_len {
+                            // SAFETY: `write < scan_len`, and `defer_chunk_free` keeps headers readable.
+                            let tip = unsafe { *ptr.add(write) };
+                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                            else {
+                                break;
+                            };
+                            if is_boxed {
+                                // SAFETY: `tip` was finalized and dropped by `drain_cascade`.
+                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                stats.unreclaimed_boxed -= 1;
+                            }
+                            write += 1;
+                            local_reclaimed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let kept = scan_len - write;
+        if write > 0 {
+            if kept > 0 {
+                // SAFETY: `write..scan_len` holds `kept` valid surviving old pointers.
+                unsafe { std::ptr::copy(ptr.add(write), ptr, kept) };
+            }
+            if promoted > 0 {
+                // SAFETY: `scan_len..total_len` holds `promoted` valid promoted young pointers.
+                unsafe { std::ptr::copy(ptr.add(scan_len), ptr.add(kept), promoted) };
+            }
+            // SAFETY: `0..kept + promoted` holds valid surviving old + promoted young pointers.
+            unsafe { old_strongs.set_len(kept + promoted) };
+        }
+
+        stats.reclaimed_cascades += local_reclaimed;
+    }
+
+    /// Single-pass backward partition + zero-RC cascade pre-sweep over `old_strongs[..scan_len]`
+    /// after Phase 0.
+    ///
+    /// Phase-0 marked old boxes are compacted in-place preserving allocation order (with any
+    /// already-promoted young boxes in `old_strongs[scan_len..]` shifted behind them),
+    /// already-cascaded arena boxes are skipped in O(1), unmarked zero-RC non-resurrecting
+    /// boxes are dropped and released immediately with cascade, and remaining unmarked old boxes
+    /// are moved into `unmarked_old`.
+    /// Returns `saw_resurrecting_marked`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    unsafe fn partition_and_pre_sweep_old_backward(
+        old_strongs: &mut Vec<GcErasedPointer>,
+        scan_len: usize,
+        unmarked_old: &mut Vec<GcErasedPointer>,
+        mark_bit: u32,
+        has_resurrecting_old: bool,
+        cascade: &CascadeSink,
+        arena: &mut Arena,
+        batch: &mut ReleaseBatch,
+        stats: &mut PreSweepStats,
+    ) -> bool {
+        if scan_len == 0 {
+            return false;
+        }
+        let total_len = old_strongs.len();
+        let promoted = total_len - scan_len;
+        let ptr = old_strongs.as_mut_ptr();
+        let mut live_write = scan_len;
+        let mut check_resurrecting = has_resurrecting_old;
+        let mut local_reclaimed = 0usize;
+
+        let mut i = scan_len;
+        while i > 0 {
+            i -= 1;
+            if i >= Self::PREFETCH_DIST {
+                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
+                prefetch_read(ahead.as_ptr());
+            }
+            // SAFETY: `i < scan_len`, and every element in `old_strongs[0..=i]` is mapped.
+            let node = unsafe { *ptr.add(i) };
+            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                PreSweepState::Marked => {
+                    if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                        check_resurrecting = false;
+                    }
+                    live_write -= 1;
+                    if live_write != i {
+                        // SAFETY: `i < live_write < scan_len`.
+                        unsafe { ptr.add(live_write).write(node) };
+                    }
+                }
+                PreSweepState::AlreadyDropped => {
+                    local_reclaimed += 1;
+                }
+                PreSweepState::AlreadyDroppedBoxed => {
+                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                    unsafe { Self::dealloc_already_dropped_boxed(node) };
+                    local_reclaimed += 1;
+                    stats.unreclaimed_boxed -= 1;
+                }
+                PreSweepState::UnmarkedZeroRc => {
+                    let prev_cascades = stats.total_cascades;
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::pre_sweep_drop_and_drain(node, cascade, arena, batch, stats);
+                    }
+                    if stats.total_cascades != prev_cascades {
+                        while let Some(&tip) = unmarked_old.last() {
+                            // SAFETY: `tip` was kept in `unmarked_old`, and `defer_chunk_free` keeps headers readable.
+                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                            else {
+                                break;
+                            };
+                            unmarked_old.pop();
+                            if is_boxed {
+                                // SAFETY: `tip` was finalized and dropped by `drain_cascade`.
+                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                stats.unreclaimed_boxed -= 1;
+                            }
+                            local_reclaimed += 1;
+                        }
                     }
                 }
                 PreSweepState::UnmarkedKeep => {
@@ -1692,117 +2146,64 @@ impl Collector {
             }
         }
 
-        if live_write != len {
-            // SAFETY: `0..live_write` holds valid Phase-0 marked old pointers.
-            unsafe { old_strongs.set_len(live_write) };
+        let live_kept = scan_len - live_write;
+        if live_write > 0 {
+            if live_kept > 0 {
+                // SAFETY: `live_write..scan_len` holds `live_kept` valid Phase-0 marked old pointers.
+                unsafe { std::ptr::copy(ptr.add(live_write), ptr, live_kept) };
+            }
+            if promoted > 0 {
+                // SAFETY: `scan_len..total_len` holds `promoted` valid promoted young pointers.
+                unsafe { std::ptr::copy(ptr.add(scan_len), ptr.add(live_kept), promoted) };
+            }
+            // SAFETY: `0..live_kept + promoted` holds valid marked old + promoted young pointers.
+            unsafe { old_strongs.set_len(live_kept + promoted) };
         }
 
-        (saw_resurrecting, dropped)
+        stats.reclaimed_cascades += local_reclaimed;
+        has_resurrecting_old && !check_resurrecting
     }
 
-    /// Sweeps newly zero-RC non-resurrecting boxes from an already-unmarked vector in backward
-    /// index order, preserving element order for survivors.
+    /// Removes any boxes from `nodes` that were finalized and dropped by a later Phase 0.5
+    /// zero-RC cascade, freeing any deferred heap-boxed allocations and preserving relative order
+    /// of survivors. Stops scanning headers as soon as `remaining` reaches `0`.
     #[inline(never)]
-    unsafe fn sweep_zero_rc_backward(
+    unsafe fn compact_dropped(
         nodes: &mut Vec<GcErasedPointer>,
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> usize {
+        remaining: &mut usize,
+        remaining_boxed: &mut usize,
+    ) {
         let len = nodes.len();
-        if len == 0 {
-            return 0;
-        }
-        let ptr = nodes.as_mut_ptr();
-        let mut keep = len;
-        let mut dropped = 0usize;
-        let mut i = len;
-        while i > 0 {
-            i -= 1;
-            if i >= Self::PREFETCH_DIST {
-                // SAFETY: `i - PREFETCH_DIST < len`, and every element in `nodes[..=i]` is live.
-                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
-                prefetch_read(ahead.as_ptr());
-            }
-            // SAFETY: `i < len`, and every element in `nodes[..=i]` is still allocated and unmarked.
-            let node = unsafe { *ptr.add(i) };
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.header.raw_ref_count() == 0 {
-                let vtable = node_ref.vtable;
-                // SAFETY: Forwarded to caller's contract.
-                unsafe {
-                    Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
-                }
-                dropped += 1;
-            } else {
-                keep -= 1;
-                if keep != i {
-                    // SAFETY: `i < keep < len`.
-                    unsafe { ptr.add(keep).write(node) };
-                }
-            }
-        }
-        let kept = len - keep;
-        if kept == 0 {
-            nodes.clear();
-        } else if keep > 0 {
-            // SAFETY: `keep + kept == len`; copy surviving pointers down preserving order.
-            unsafe { std::ptr::copy(ptr.add(keep), ptr, kept) };
-            unsafe { nodes.set_len(kept) };
-        }
-        dropped
-    }
-
-    /// Sweeps newly zero-RC non-resurrecting boxes from an already-unmarked vector in forward
-    /// index order with bounded backward L1 lookback on each drop, preserving element order for
-    /// survivors.
-    #[inline(never)]
-    unsafe fn sweep_zero_rc_forward(
-        nodes: &mut Vec<GcErasedPointer>,
-        arena: &mut Arena,
-        batch: &mut ReleaseBatch,
-        freed_bytes: &mut usize,
-    ) -> usize {
-        let len = nodes.len();
-        if len == 0 {
-            return 0;
+        if len == 0 || *remaining == 0 {
+            return;
         }
         let ptr = nodes.as_mut_ptr();
         let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
         let mut write = 0usize;
-        let mut dropped = 0usize;
-        let mut lookback_start = 0usize;
-        for read in 0..len {
+        let mut read = 0usize;
+        while read < len {
             if read < prefetch_limit {
-                // SAFETY: `read + PREFETCH_DIST < len`, and every element in `ptr[read..len]` is live.
+                // SAFETY: `read + PREFETCH_DIST < len`, and every element in `ptr[read..len]` is mapped.
                 let ahead = unsafe { *ptr.add(read + Self::PREFETCH_DIST) };
                 prefetch_read(ahead.as_ptr());
             }
-            // SAFETY: `read < len`, and every element in `nodes[read..len]` is still allocated and unmarked.
+            // SAFETY: `read < len`, and every element in `ptr[read..len]` is mapped.
             let node = unsafe { *ptr.add(read) };
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.header.raw_ref_count() == 0 {
-                let vtable = node_ref.vtable;
-                // SAFETY: Forwarded to caller's contract.
-                unsafe {
-                    Self::pre_sweep_drop_and_release(node, vtable, arena, batch, freed_bytes);
+            if let Some(is_boxed) = unsafe { node.as_ref() }.header.dropped_boxed() {
+                if is_boxed {
+                    // SAFETY: `node` was finalized and dropped by `drain_cascade`.
+                    unsafe { Self::dealloc_already_dropped_boxed(node) };
+                    *remaining_boxed -= 1;
                 }
-                dropped += 1;
-                if write > lookback_start {
-                    // SAFETY: `ptr[0..write]` holds unmarked boxes disjoint from `ptr[read+1..len]`.
-                    let (new_write, tail_dropped) = unsafe {
-                        Self::sweep_tail_lookback(
-                            ptr,
-                            lookback_start,
-                            write,
-                            arena,
-                            batch,
-                            freed_bytes,
-                        )
-                    };
-                    write = new_write;
-                    dropped += tail_dropped;
-                    lookback_start = write;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let tail = len - (read + 1);
+                    if tail > 0 && write != read + 1 {
+                        // SAFETY: `write <= read`, so `write + tail < len`.
+                        unsafe { std::ptr::copy(ptr.add(read + 1), ptr.add(write), tail) };
+                    }
+                    write += tail;
+                    break;
                 }
             } else {
                 if write != read {
@@ -1811,12 +2212,12 @@ impl Collector {
                 }
                 write += 1;
             }
+            read += 1;
         }
         if write != len {
-            // SAFETY: `0..write` holds valid surviving unmarked pointers.
+            // SAFETY: `0..write` holds valid surviving pointers.
             unsafe { nodes.set_len(write) };
         }
-        dropped
     }
 
     fn trace_non_roots(
@@ -1828,7 +2229,11 @@ impl Collector {
         // Count all the handles located in the unmarked portion of the GC heap (`old` and
         // `gc.strongs`). Phase-0 marked boxes have all of their strong descendants marked, so
         // skipping them does not affect any unmarked box's `non_root_count`.
-        for &node in old {
+        const PREFETCH_DIST: usize = 32;
+        for (i, &node) in old.iter().enumerate() {
+            if i + PREFETCH_DIST < old.len() {
+                prefetch_read(old[i + PREFETCH_DIST].as_ptr());
+            }
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { node.as_ref() };
             if !node_ref.is_marked_with(mark_bit) {
@@ -1840,7 +2245,11 @@ impl Collector {
                 }
             }
         }
-        for &node in gc.strongs.as_slice() {
+        let strongs = gc.strongs.as_slice();
+        for (i, &node) in strongs.iter().enumerate() {
+            if i + PREFETCH_DIST < strongs.len() {
+                prefetch_read(strongs[i + PREFETCH_DIST].as_ptr());
+            }
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { node.as_ref() };
             debug_assert!(!node_ref.header.is_marked_any());
@@ -2205,6 +2614,7 @@ impl Collector {
             let strong_ptr = strong.as_mut_ptr();
             let mut dead_write = 0usize;
             let mut dead_boxed: Vec<GcErasedPointer> = Vec::new();
+            let disabled_cascade = CascadeSink::disabled();
 
             // Pass 1: finalize/drop every dead value in the old generation (either `unmarked_old`
             // when partitioned, or `old_strongs` in place) and `strong`, keeping all `GcBox`
@@ -2235,7 +2645,7 @@ impl Collector {
                             } else {
                                 let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                                 // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                                unsafe { finalize_and_drop_fn(node) }
+                                unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                             };
                             if storage == DropStorage::Release {
                                 if old_dead_write != read {
@@ -2281,7 +2691,7 @@ impl Collector {
                             } else {
                                 let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                                 // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                                unsafe { finalize_and_drop_fn(node) }
+                                unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                             };
                             if storage == DropStorage::Release {
                                 unmarked_old.push(node);
@@ -2317,7 +2727,7 @@ impl Collector {
                         } else {
                             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                            unsafe { finalize_and_drop_fn(node) }
+                            unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                         };
                         if storage == DropStorage::Release {
                             if dead_write != read {
@@ -2356,7 +2766,7 @@ impl Collector {
                             freed_bytes += vtable.size();
                             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                            let storage = unsafe { finalize_and_drop_fn(node) };
+                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
                             if storage == DropStorage::Release {
                                 if old_dead_write != read {
                                     // SAFETY: `old_dead_write < read < old_len`.
@@ -2399,7 +2809,7 @@ impl Collector {
                             freed_bytes += vtable.size();
                             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                            let storage = unsafe { finalize_and_drop_fn(node) };
+                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
                             if storage == DropStorage::Release {
                                 unmarked_old.push(node);
                             } else if storage == DropStorage::Boxed {
@@ -2432,7 +2842,7 @@ impl Collector {
                         freed_bytes += vtable.size();
                         let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                         // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
-                        let storage = unsafe { finalize_and_drop_fn(node) };
+                        let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
                         if storage == DropStorage::Release {
                             if dead_write != read {
                                 // SAFETY: `dead_write < read < strong_len`.
@@ -2554,8 +2964,271 @@ impl Collector {
         (surviving_resurrecting, young_promoted)
     }
 
+    /// Drops a zero-RC non-resurrecting box and drains its immediate LIFO cascade during
+    /// [`Collector::dump`] without releasing arena slots (the arena is either unmapped whole on
+    /// shutdown or leaked whole if external handles survive).
+    #[inline(never)]
+    unsafe fn dump_drop_and_drain(
+        root: GcErasedPointer,
+        cascade: &CascadeSink,
+        arena: &mut Arena,
+        stats: &mut PreSweepStats,
+    ) {
+        {
+            // SAFETY: `root` is a non-resurrecting, zero-RC box not yet dropped.
+            let vtable = unsafe { root.as_ref() }.vtable;
+            debug_assert!(!vtable.can_resurrect());
+            let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
+            // SAFETY: `root` has zero live handles anywhere; dropping its value decrements
+            // refcounts on children that still have `ref_count >= 1` and are still allocated.
+            let storage = unsafe { finalize_and_drop_fn(root, cascade) };
+            match storage {
+                DropStorage::Release => {}
+                DropStorage::Boxed => {
+                    // SAFETY: `root` is a boxed allocation whose value was just dropped.
+                    unsafe { (vtable.dealloc_boxed_fn())(root) };
+                }
+                DropStorage::Leased => arena.defer_box_release(),
+            }
+        }
+
+        let mut count = 0usize;
+        let mut boxed = 0usize;
+        while let Some(node) = cascade.pop() {
+            let finalize_and_drop_fn = {
+                // SAFETY: `node` is a non-resurrecting, zero-RC box not yet dropped.
+                let node_ref = unsafe { node.as_ref() };
+                let vtable = node_ref.vtable;
+                debug_assert!(!vtable.can_resurrect());
+                debug_assert!(node_ref.header.dropped_boxed().is_none());
+                vtable.finalize_and_drop_fn()
+            };
+            // SAFETY: `node` has zero live handles; dropping its value decrements child refcounts
+            // and may enqueue newly zero-RC children onto `cascade`.
+            let storage = unsafe { finalize_and_drop_fn(node, cascade) };
+            match storage {
+                DropStorage::Release => {
+                    // SAFETY: Arena chunks stay mapped throughout `dump_pre_drop_zero_rc`.
+                    unsafe { node.as_ref() }.header.set_dropped(false);
+                }
+                DropStorage::Leased => {
+                    // SAFETY: Trailing storage owns deferred slot release; account for it once here.
+                    unsafe { node.as_ref() }.header.set_dropped(false);
+                    arena.defer_box_release();
+                }
+                DropStorage::Boxed => {
+                    // SAFETY: Heap-boxed allocation stays alive until its vector entry frees it.
+                    unsafe { node.as_ref() }.header.set_dropped(true);
+                    boxed += 1;
+                }
+            }
+            count += 1;
+        }
+
+        stats.total_cascades += count;
+        stats.unreclaimed_boxed += boxed;
+    }
+
+    /// Single-pass backward zero-RC cascade pre-drop over one heap vector during
+    /// [`Collector::dump`].
+    #[inline(never)]
+    unsafe fn dump_pre_sweep_vec_backward(
+        vec: &mut Vec<GcErasedPointer>,
+        unused_mark_bit: u32,
+        cascade: &CascadeSink,
+        arena: &mut Arena,
+        stats: &mut PreSweepStats,
+    ) {
+        let len = vec.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = vec.as_mut_ptr();
+        let mut write = len;
+        let mut local_reclaimed = 0usize;
+
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            if i >= Self::PREFETCH_DIST {
+                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
+                prefetch_read(ahead.as_ptr());
+            }
+            // SAFETY: `i < len`, and every element in `vec[0..=i]` is mapped.
+            let node = unsafe { *ptr.add(i) };
+            let entry_state = unsafe { node.as_ref() }
+                .header
+                .pre_sweep_state(unused_mark_bit);
+            match entry_state {
+                PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
+                    debug_assert!(!matches!(entry_state, PreSweepState::Marked));
+                    write -= 1;
+                    if write != i {
+                        // SAFETY: `i < write < len`.
+                        unsafe { ptr.add(write).write(node) };
+                    }
+                }
+                PreSweepState::AlreadyDropped => {
+                    local_reclaimed += 1;
+                }
+                PreSweepState::AlreadyDroppedBoxed => {
+                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                    unsafe { Self::dealloc_already_dropped_boxed(node) };
+                    local_reclaimed += 1;
+                    stats.unreclaimed_boxed -= 1;
+                }
+                PreSweepState::UnmarkedZeroRc => {
+                    let prev_cascades = stats.total_cascades;
+                    // SAFETY: Forwarded to caller's contract.
+                    unsafe {
+                        Self::dump_drop_and_drain(node, cascade, arena, stats);
+                    }
+                    if stats.total_cascades != prev_cascades {
+                        while write < len {
+                            // SAFETY: `write < len`, and arena chunks stay mapped during dump.
+                            let tip = unsafe { *ptr.add(write) };
+                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                            else {
+                                break;
+                            };
+                            if is_boxed {
+                                // SAFETY: `tip` was finalized and dropped by `dump_drop_and_drain`.
+                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                stats.unreclaimed_boxed -= 1;
+                            }
+                            write += 1;
+                            local_reclaimed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let kept = len - write;
+        if write > 0 {
+            if kept > 0 {
+                // SAFETY: `write..len` holds `kept` valid surviving pointers.
+                unsafe { std::ptr::copy(ptr.add(write), ptr, kept) };
+            }
+            // SAFETY: `0..kept` holds valid surviving pointers.
+            unsafe { vec.set_len(kept) };
+        }
+
+        stats.reclaimed_cascades += local_reclaimed;
+    }
+
+    /// Reclaims acyclic zero-RC non-resurrecting boxes in a single backward cascade pass at the
+    /// start of [`Collector::dump`] before [`Self::has_external_handles`].
+    ///
+    /// Every box with an external handle (or transitively reachable from one) has `ref_count >= 1`,
+    /// every ephemeron key (including weak-map targets) is pinned for the duration of this pass,
+    /// and every resurrecting box carries `CAN_RESURRECT_BIT` in `ref_count`. Dropping a zero-RC
+    /// box removes both its vector entry and its internal `Gc`/`Ephemeron` reference counts on
+    /// targets, preserving `ref_count - non_root_count` identically for every surviving box and
+    /// ephemeron so [`Self::has_external_handles`] returns the exact same result while skipping
+    /// all acyclic dead garbage.
+    fn dump_pre_drop_zero_rc(gc: &mut BoaGc) {
+        if gc.strongs.is_empty() && gc.old_strongs.is_empty() {
+            return;
+        }
+
+        let ephemerons_empty = gc.old_weaks.is_empty() && gc.weaks.is_empty();
+        if !ephemerons_empty {
+            for eph in gc.old_weaks.iter().chain(gc.weaks.iter()) {
+                // SAFETY: All ephemerons and their live keys are allocated until dump finishes.
+                if let Some(hdr) = unsafe { eph.as_ref().key_header() } {
+                    hdr.inc_ref_count();
+                }
+            }
+        }
+
+        // Neither young boxes (`nrc == 0`) nor old boxes (`nrc == gc.mark_bit`) match the unused
+        // epoch bit, so `pre_sweep_state` classifies every non-dropped box by `ref_count == 0`.
+        let unused_mark_bit = gc.mark_bit ^ internals::MARK_BITS;
+        let mut stats = PreSweepStats::default();
+        {
+            let _guard = DropGuard::new();
+            let cascade_sink =
+                CascadeSink::from_vec(mem::take(&mut gc.mark_stack), unused_mark_bit);
+            {
+                let _cascade_guard = CascadeGuard::new(&cascade_sink);
+                // SAFETY: Ephemeron keys are pinned, `DropGuard` and `CascadeGuard` are active,
+                // arena chunks stay mapped, and resurrecting boxes have `CAN_RESURRECT_BIT` set.
+                unsafe {
+                    Self::dump_pre_sweep_vec_backward(
+                        &mut gc.strongs,
+                        unused_mark_bit,
+                        &cascade_sink,
+                        &mut gc.arena,
+                        &mut stats,
+                    );
+                    Self::dump_pre_sweep_vec_backward(
+                        &mut gc.old_strongs,
+                        unused_mark_bit,
+                        &cascade_sink,
+                        &mut gc.arena,
+                        &mut stats,
+                    );
+                }
+
+                let mut remaining = stats.total_cascades - stats.reclaimed_cascades;
+                let mut remaining_boxed = stats.unreclaimed_boxed;
+                if remaining > 0 {
+                    if remaining_boxed == 0 && remaining == gc.strongs.len() + gc.old_strongs.len()
+                    {
+                        debug_assert!(gc.strongs.iter().chain(gc.old_strongs.iter()).all(|node| {
+                            // SAFETY: Arena chunks stay mapped during dump.
+                            unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                        }));
+                        gc.strongs.clear();
+                        gc.old_strongs.clear();
+                    } else {
+                        // SAFETY: Surviving pointers are valid and dropped headers stay mapped.
+                        unsafe {
+                            Self::compact_dropped(
+                                &mut gc.strongs,
+                                &mut remaining,
+                                &mut remaining_boxed,
+                            );
+                        }
+                        if remaining > 0 {
+                            // SAFETY: Same preconditions as above.
+                            unsafe {
+                                Self::compact_dropped(
+                                    &mut gc.old_strongs,
+                                    &mut remaining,
+                                    &mut remaining_boxed,
+                                );
+                            }
+                        }
+                        debug_assert_eq!(
+                            remaining, 0,
+                            "every cascaded box must be reclaimed from strongs or old_strongs"
+                        );
+                        debug_assert_eq!(
+                            remaining_boxed, 0,
+                            "every cascaded boxed allocation must be freed"
+                        );
+                    }
+                }
+            }
+            gc.mark_stack = cascade_sink.into_vec();
+        }
+
+        if !ephemerons_empty {
+            for eph in gc.old_weaks.iter().chain(gc.weaks.iter()) {
+                // SAFETY: Every pinned ephemeron key had `ref_count >= 1` throughout pre-drop.
+                if let Some(hdr) = unsafe { eph.as_ref().key_header() } {
+                    hdr.dec_ref_count();
+                }
+            }
+        }
+    }
+
     // Clean up the heap when BoaGc is dropped
     fn dump(gc: &mut BoaGc) {
+        Self::dump_pre_drop_zero_rc(gc);
         if Self::has_external_handles(gc) {
             // A handle outside the heap outlives it: for example, a `Context` kept in a
             // thread-local that is destroyed after `BOA_GC`. Its `Gc` and `Ephemeron` handles

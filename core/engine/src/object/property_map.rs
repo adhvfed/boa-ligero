@@ -242,17 +242,17 @@ impl IndexedProperties {
     /// must not be used or dropped afterwards.
     #[cfg(not(feature = "trace"))]
     #[inline]
-    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self) {
+    pub(super) unsafe fn finalize_and_drop_in_sweep(&mut self, cascade: &boa_gc::CascadeSink) {
         if self.is_empty_dense_i32() {
             return;
         }
         // SAFETY: Forwarded to caller's contract.
-        unsafe { self.finalize_and_drop_in_sweep_non_empty() };
+        unsafe { self.finalize_and_drop_in_sweep_non_empty(cascade) };
     }
 
     #[cfg(not(feature = "trace"))]
     #[inline(never)]
-    unsafe fn finalize_and_drop_in_sweep_non_empty(&mut self) {
+    unsafe fn finalize_and_drop_in_sweep_non_empty(&mut self, cascade: &boa_gc::CascadeSink) {
         match self {
             Self::DenseI32(vec) => {
                 // SAFETY: `DenseI32` holds no GC references; free buffer once.
@@ -269,20 +269,26 @@ impl IndexedProperties {
                     // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
                     // `ThinVec::drop` frees it without re-dropping elements.
                     unsafe { vec.set_len(0) };
-                    for i in 0..len {
-                        // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
-                        let slot = unsafe { data.add(i) };
-                        // SAFETY: Reading the value's tag bits only.
-                        let value = unsafe { &*slot };
-                        if value.has_pointer() {
-                            if value.is_object() {
-                                Trace::run_finalizer(value);
+                    let mut cursor = cascade.cursor();
+                    let mut slot = data;
+                    // SAFETY: `data..end` spans all `len` initialized `JsValue` elements.
+                    let end = unsafe { data.add(len) };
+                    while slot < end {
+                        // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
+                        if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
+                            let value = unsafe { &mut *slot };
+                            if value.is_string() {
+                                // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+                                unsafe { value.drop_string_in_place() };
                             } else {
                                 // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                                unsafe { std::ptr::drop_in_place(slot) };
+                                unsafe { std::ptr::drop_in_place(value) };
                             }
                         }
+                        // SAFETY: `slot < end`, advancing within `data..=end`.
+                        slot = unsafe { slot.add(1) };
                     }
+                    cursor.finish();
                 }
                 // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
                 unsafe { std::ptr::drop_in_place(vec) };

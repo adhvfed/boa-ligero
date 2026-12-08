@@ -3,7 +3,8 @@ use crate::Trace;
 use super::{
     GcHeader, TraceFn, TraceNonRootsFn, VTable, arena_vtable_of,
     vtable::{
-        arena_vtable_of_non_resurrecting, extended_vtable_of, extended_vtable_of_non_resurrecting,
+        arena_vtable_of_canonical, arena_vtable_of_non_resurrecting, extended_vtable_of,
+        extended_vtable_of_canonical, extended_vtable_of_non_resurrecting,
         vtable_of_non_resurrecting,
     },
     vtable_of,
@@ -110,6 +111,26 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
+    /// Initializes the header and canonical non-resurrecting vtable of an uninitialized arena
+    /// `GcBox<T>` slot using `C`'s GC function pointers, returning a pointer to its `value` field.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`, and
+    /// `GcBox<T>` must be layout- and GC-semantics-identical to `GcBox<C>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_in_arena_canonical<C: Trace + 'static>(
+        slot: std::ptr::NonNull<Self>,
+    ) -> *mut T {
+        let raw = slot.as_ptr();
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of_canonical::<T, C>());
+            std::ptr::addr_of_mut!((*raw).value)
+        }
+    }
+
     /// Initializes the header and vtable of an uninitialized extended arena `GcBox<T>` slot and
     /// returns a raw pointer to its uninitialized `value` field.
     ///
@@ -132,6 +153,26 @@ impl<T: Trace> GcBox<T> {
             std::ptr::addr_of_mut!((*raw).header)
                 .write(GcHeader::new_with_resurrect(vtable.can_resurrect()));
             std::ptr::addr_of_mut!((*raw).vtable).write(vtable);
+            std::ptr::addr_of_mut!((*raw).value)
+        }
+    }
+
+    /// Initializes the header and canonical non-resurrecting vtable of an uninitialized extended
+    /// arena `GcBox<T>` slot using `C`'s GC function pointers, returning a pointer to its `value`.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`, and
+    /// `GcBox<T>` must be layout- and GC-semantics-identical to `GcBox<C>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_in_extended_canonical<C: Trace + 'static>(
+        slot: std::ptr::NonNull<Self>,
+    ) -> *mut T {
+        let raw = slot.as_ptr();
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
+            std::ptr::addr_of_mut!((*raw).vtable).write(extended_vtable_of_canonical::<T, C>());
             std::ptr::addr_of_mut!((*raw).value)
         }
     }

@@ -78,12 +78,15 @@ unsafe impl Trace for ObjectEnvironmentNode {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         let this = unsafe { &*this };
         // Under `!finalizer_safe()`, `Gc::drop` is a no-op; decrementing refcounts is sufficient.
-        Trace::run_finalizer(&this.env);
-        Trace::run_finalizer(&this.parent);
+        match &this.env {
+            Environment::Declarative(env) => cascade.finalize_gc(env),
+            Environment::Object(obj) => obj.finalize_with_cascade(cascade),
+        }
+        this.parent.finalize_with_cascade(cascade);
     }
 }
 
@@ -145,15 +148,27 @@ unsafe impl Trace for EnvironmentParent {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         // Under `!finalizer_safe()`, `Gc::drop`/`JsObject::drop` are no-ops; decrementing
-        // refcounts via `run_finalizer` is sufficient.
-        Trace::run_finalizer(unsafe { &*this });
+        // refcounts via `cascade` is sufficient.
+        unsafe { &*this }.finalize_with_cascade(cascade);
     }
 }
 
 impl EnvironmentParent {
+    /// Finalizes this parent link directly through `cascade`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn finalize_with_cascade(&self, cascade: &boa_gc::CascadeSink) {
+        match self {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => cascade.finalize_gc(env),
+            Self::Declarative(Environment::Object(obj)) => obj.finalize_with_cascade(cascade),
+            Self::Object(node) => cascade.finalize_gc(node),
+        }
+    }
+
     /// Marks this parent link without a mark-stack capacity check.
     ///
     /// # Safety
@@ -285,9 +300,15 @@ unsafe impl Trace for EnvironmentStackTip {
     }
 
     #[inline]
-    unsafe fn finalize_and_drop_in_sweep(this: *mut Self) {
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
-        Trace::run_finalizer(unsafe { &*this });
+        match unsafe { &*this } {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => cascade.finalize_gc(env),
+            Self::Declarative(Environment::Object(obj)) => obj.finalize_with_cascade(cascade),
+            Self::Object(node) => cascade.finalize_gc(node),
+            Self::WithPrivate(wp) => cascade.finalize_gc(wp),
+        }
     }
 }
 

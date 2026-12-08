@@ -146,6 +146,17 @@ impl Shape {
             Inner::Shared(shape) => unsafe { shape.trace_unchecked(cursor) },
         }
     }
+
+    /// Finalizes this shape's underlying GC handle directly through `cursor`.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        match &self.inner {
+            Inner::Unique(shape) => shape.finalize_with_cascade_cursor(cursor),
+            Inner::Shared(shape) => shape.finalize_with_cascade_cursor(cursor),
+        }
+    }
 }
 
 #[cfg(all(

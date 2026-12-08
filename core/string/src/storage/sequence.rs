@@ -461,62 +461,146 @@ impl<T: InternalStringType> SequenceString<T> {
     }
 }
 
+/// Compares `len <= 64` bytes at `a` and `b` inline with overlapping unaligned loads and zero
+/// function calls (avoiding PLT calls to libc `memcmp` on short strings).
+///
+/// # Safety
+/// `len <= 64`, and both `a` and `b` must be valid for reads of `len` bytes.
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) unsafe fn eq_short_bytes_le64(a: *const u8, b: *const u8, len: usize) -> bool {
+    debug_assert!(len <= 64);
+    // SAFETY: Caller guarantees `len <= 64` and both pointers are valid for `len` bytes.
+    unsafe {
+        if len <= 16 {
+            if len >= 8 {
+                let lo = a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned();
+                let hi = a.add(len - 8).cast::<u64>().read_unaligned()
+                    ^ b.add(len - 8).cast::<u64>().read_unaligned();
+                (lo | hi) == 0
+            } else if len >= 4 {
+                let lo = a.cast::<u32>().read_unaligned() ^ b.cast::<u32>().read_unaligned();
+                let hi = a.add(len - 4).cast::<u32>().read_unaligned()
+                    ^ b.add(len - 4).cast::<u32>().read_unaligned();
+                (lo | hi) == 0
+            } else if len > 0 {
+                let d0 = *a ^ *b;
+                let d1 = *a.add(len >> 1) ^ *b.add(len >> 1);
+                let d2 = *a.add(len - 1) ^ *b.add(len - 1);
+                (d0 | d1 | d2) == 0
+            } else {
+                true
+            }
+        } else if len <= 32 {
+            let lo = a.cast::<u128>().read_unaligned() ^ b.cast::<u128>().read_unaligned();
+            let hi = a.add(len - 16).cast::<u128>().read_unaligned()
+                ^ b.add(len - 16).cast::<u128>().read_unaligned();
+            (lo | hi) == 0
+        } else {
+            let d0 = a.cast::<u128>().read_unaligned() ^ b.cast::<u128>().read_unaligned();
+            let d1 = a.add(16).cast::<u128>().read_unaligned()
+                ^ b.add(16).cast::<u128>().read_unaligned();
+            let d2 = a.add(len - 32).cast::<u128>().read_unaligned()
+                ^ b.add(len - 32).cast::<u128>().read_unaligned();
+            let d3 = a.add(len - 16).cast::<u128>().read_unaligned()
+                ^ b.add(len - 16).cast::<u128>().read_unaligned();
+            (d0 | d1 | d2 | d3) == 0
+        }
+    }
+}
+
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
 impl SequenceString<crate::Latin1> {
-    /// Reuses recently concatenated short Latin1 strings. Comparing both halves by value
-    /// also handles callers that pass slices whose backing storage may be temporary.
-    #[inline]
-    pub(crate) fn try_concat_cached(a: &[u8], b: &[u8]) -> Option<crate::JsString> {
-        let len = a.len() + b.len();
-        debug_assert!(a.len() <= 64 && b.len() <= 64);
-        let cell_ptr = fast_cache::try_get_fast()?;
-        let entry = len % CONCAT_ENTRIES;
-        let reuse = a.len().min(b.len()) >= 8;
-        let cached = if reuse {
-            // SAFETY: The cell belongs to this thread. The borrow ends before allocating
-            // or dropping anything that can access the sequence cache.
-            unsafe { &(*(*cell_ptr).get()).concat[entry] }.as_ref()
-        } else {
-            None
-        };
-        if let Some(cached) = cached
-            && cached.len() == len
-        {
-            // SAFETY: This cache contains only short Latin1 sequence strings.
-            let bytes = unsafe { std::slice::from_raw_parts(Self::data(cached.ptr.cast()), len) };
-            let (left, right) = bytes.split_at(a.len());
-            if left == a && right == b {
-                return Some(cached.clone());
+    /// Concatenates two short Latin1 slices (`a.len() <= 64`, `b.len() <= 64`,
+    /// `a.len() + b.len() > MAX_STATIC_LENGTH`), reusing recently concatenated results on the
+    /// fast thread-local cache hit path without allocating a stack frame or spilling registers.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn concat_short_cached(a: &[u8], b: &[u8]) -> crate::JsString {
+        #[cold]
+        #[inline(never)]
+        fn concat_short_unclaimed(a: &[u8], b: &[u8]) -> crate::JsString {
+            let len = a.len() + b.len();
+            // SAFETY: Caller guarantees `a.len() <= 64`, `b.len() <= 64`, and `len > 0`.
+            unsafe {
+                let ptr = SequenceString::<crate::Latin1>::allocate(len);
+                let dst = SequenceString::<crate::Latin1>::data(ptr);
+                copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+                copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+                crate::JsString { ptr: ptr.cast() }
             }
         }
 
-        let layout = Self::layout(len);
-        let size = layout.size();
-        let reused_slot = SequenceCache::class_index(size).and_then(|class| {
-            // SAFETY: This thread owns the cell, and popping a slot does not reenter it.
-            let cache = unsafe { &mut *(*cell_ptr).get() };
-            cache.pop(class, size)
-        });
-        let ptr = match reused_slot {
-            Some(slot) => slot.cast::<Self>(),
-            None if !reuse => return None,
-            None => alloc_sequence_non_null_slow(layout).cast::<Self>(),
+        #[cold]
+        #[inline(never)]
+        fn concat_cached_miss(
+            cell_ptr: *const UnsafeCell<SequenceCache>,
+            a: &[u8],
+            b: &[u8],
+            entry: usize,
+            reuse: bool,
+        ) -> crate::JsString {
+            let len = a.len() + b.len();
+            let layout = SequenceString::<crate::Latin1>::layout(len);
+            let size = layout.size();
+            let reused_slot = SequenceCache::class_index(size).and_then(|class| {
+                // SAFETY: This thread owns the cell, and popping a slot does not reenter it.
+                let cache = unsafe { &mut *(*cell_ptr).get() };
+                cache.pop(class, size)
+            });
+            let ptr = match reused_slot {
+                Some(slot) => slot.cast::<SequenceString<crate::Latin1>>(),
+                None => {
+                    alloc_sequence_non_null_slow(layout).cast::<SequenceString<crate::Latin1>>()
+                }
+            };
+            // SAFETY: The allocation fits the header and `len` bytes, and both inputs are
+            // disjoint from it.
+            unsafe {
+                ptr.as_ptr()
+                    .write(SequenceString::<crate::Latin1>::new(len));
+                let dst = SequenceString::<crate::Latin1>::data(ptr);
+                copy_short_bytes_le64(a.as_ptr(), dst, a.len());
+                copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+            }
+            let result = crate::JsString { ptr: ptr.cast() };
+            if reuse {
+                // SAFETY: The cell is still live on this thread. Drop the previous result after
+                // releasing the exclusive borrow, since dropping a string can update the free list.
+                let replaced =
+                    unsafe { (*(*cell_ptr).get()).concat[entry].replace(result.clone()) };
+                drop(replaced);
+            }
+            result
+        }
+
+        let len = a.len() + b.len();
+        debug_assert!(a.len() <= 64 && b.len() <= 64);
+        let Some(cell_ptr) = fast_cache::try_get_fast() else {
+            return concat_short_unclaimed(a, b);
         };
-        // SAFETY: The allocation fits the header and `len` bytes, and both inputs are
-        // disjoint from it.
-        unsafe {
-            ptr.as_ptr().write(Self::new(len));
-            let dst = Self::data(ptr);
-            copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-            copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
-        }
-        let result = crate::JsString { ptr: ptr.cast() };
+        let entry = len % CONCAT_ENTRIES;
+        let reuse = a.len().min(b.len()) >= 8;
         if reuse {
-            // SAFETY: The cell is still live on this thread. Drop the previous result after
-            // releasing the exclusive borrow, since dropping a string can update the free list.
-            let replaced = unsafe { (*(*cell_ptr).get()).concat[entry].replace(result.clone()) };
-            drop(replaced);
+            // SAFETY: The cell belongs to this thread. The borrow ends before allocating
+            // or dropping anything that can access the sequence cache.
+            if let Some(cached) = unsafe { &(*(*cell_ptr).get()).concat[entry] }.as_ref()
+                && cached.len() == len
+            {
+                // SAFETY: This cache contains only short Latin1 sequence strings of length
+                // `len == a.len() + b.len()`, with `a.len() <= 64` and `b.len() <= 64`.
+                let data = unsafe { Self::data(cached.ptr.cast()) };
+                // SAFETY: `data` points to `len == a.len() + b.len()` readable Latin1 bytes, and
+                // both `a.len()` and `b.len()` are `<= 64`.
+                if unsafe {
+                    eq_short_bytes_le64(data, a.as_ptr(), a.len())
+                        && eq_short_bytes_le64(data.add(a.len()), b.as_ptr(), b.len())
+                } {
+                    return cached.clone();
+                }
+            }
         }
-        Some(result)
+        concat_cached_miss(cell_ptr, a, b, entry, reuse)
     }
 }
