@@ -12,14 +12,8 @@ features = [
 
     ### Pending proposals
 
-    # https://github.com/tc39/proposal-import-bytes
-    "import-bytes",
-
     # https://github.com/tc39/proposal-regexp-legacy-features
     "legacy-regexp",
-
-    # https://github.com/tc39/proposal-defer-import-eval
-    "import-defer",
 
     # https://github.com/tc39/proposal-realms
     "ShadowRealm",
@@ -31,10 +25,6 @@ features = [
     # test262 special specifier
     "source-phase-imports-module-source",
 
-    # Immutable Array Buffer
-    # https://github.com/tc39/proposal-immutable-arraybuffer
-    "immutable-arraybuffer",
-
     ### Non-standard
     "caller",
 ]
@@ -42,14 +32,6 @@ features = [
 tests = [
     # Should throw an OOM error instead of filling the whole RAM.
     "test/staging/sm/String/replace-math.js",
-    # Source Phase Imports: AbstractModuleSource built-in and static `import source` not yet implemented.
-    "test/built-ins/AbstractModuleSource/proto.js",
-    "test/built-ins/AbstractModuleSource/name.js",
-    "test/built-ins/AbstractModuleSource/length.js",
-    "test/built-ins/AbstractModuleSource/prototype/proto.js",
-    "test/built-ins/AbstractModuleSource/prototype/Symbol.toStringTag.js",
-    "test/built-ins/AbstractModuleSource/prototype/constructor.js",
-    "test/built-ins/AbstractModuleSource/prototype.js",
-    "test/built-ins/AbstractModuleSource/throw-from-constructor.js",
+    # Source Phase Imports: static `import source` not yet implemented.
     "test/language/module-code/source-phase-import/import-source.js",
 ]

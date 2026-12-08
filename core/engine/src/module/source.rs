@@ -9,9 +9,10 @@ use std::{
 
 use boa_ast::{
     declaration::{
-        ExportEntry, ImportEntry, ImportName, IndirectExportEntry, LocalExportEntry,
+        ExportEntry, ImportEntry, ImportKind, ImportName, IndirectExportEntry, LocalExportEntry,
         ReExportImportName,
     },
+    expression::ImportPhase,
     operations::{
         ContainsSymbol, LexicallyScopedDeclaration, bound_names, contains,
         lexically_scoped_declarations, var_scoped_declaration_refs,
@@ -84,6 +85,7 @@ enum ModuleStatus {
         cycle_root: Module,
         ancestor_index: usize,
         async_evaluation_order: Option<usize>,
+        pending_async_dependencies: usize,
     },
     EvaluatingAsync {
         environment: Gc<DeclarativeEnvironment>,
@@ -273,7 +275,7 @@ impl std::fmt::Debug for SourceTextModule {
 #[derive(Debug)]
 struct ModuleCode {
     has_tla: bool,
-    requested_modules: IndexSet<super::ModuleRequest, BuildHasherDefault<FxHasher>>,
+    requested_modules: IndexSet<(super::ModuleRequest, ImportPhase), BuildHasherDefault<FxHasher>>,
     path: Option<PathBuf>,
     import_entries: Vec<ImportEntry>,
     local_export_entries: Vec<LocalExportEntry>,
@@ -283,7 +285,7 @@ struct ModuleCode {
 
 struct ModuleRequestsVisitor<'a> {
     interner: &'a Interner,
-    requests: IndexSet<super::ModuleRequest, BuildHasherDefault<FxHasher>>,
+    requests: IndexSet<(super::ModuleRequest, ImportPhase), BuildHasherDefault<FxHasher>>,
 }
 
 impl<'ast> boa_ast::visitor::Visitor<'ast> for ModuleRequestsVisitor<'_> {
@@ -294,10 +296,14 @@ impl<'ast> boa_ast::visitor::Visitor<'ast> for ModuleRequestsVisitor<'_> {
         node: &'ast boa_ast::declaration::ImportDeclaration,
     ) -> std::ops::ControlFlow<Self::BreakTy> {
         let specifier = node.specifier().sym().to_js_string(self.interner);
-        self.requests.insert(super::ModuleRequest::from_ast(
-            specifier,
-            node.attributes(),
-            self.interner,
+        let phase = if matches!(node.kind(), ImportKind::DeferredNamespaced { .. }) {
+            ImportPhase::Defer
+        } else {
+            ImportPhase::Evaluation
+        };
+        self.requests.insert((
+            super::ModuleRequest::from_ast(specifier, node.attributes(), self.interner),
+            phase,
         ));
         std::ops::ControlFlow::Continue(())
     }
@@ -313,10 +319,9 @@ impl<'ast> boa_ast::visitor::Visitor<'ast> for ModuleRequestsVisitor<'_> {
         } = node
         {
             let spec = specifier.sym().to_js_string(self.interner);
-            self.requests.insert(super::ModuleRequest::from_ast(
-                spec,
-                attributes,
-                self.interner,
+            self.requests.insert((
+                super::ModuleRequest::from_ast(spec, attributes, self.interner),
+                ImportPhase::Evaluation,
             ));
         }
         std::ops::ControlFlow::Continue(())
@@ -404,6 +409,14 @@ impl SourceTextModule {
                                 indirect_export_entries.push(IndirectExportEntry::new(
                                     ie.module_request(),
                                     ReExportImportName::Star,
+                                    entry.export_name(),
+                                    ie.attributes().to_vec().into_boxed_slice(),
+                                ));
+                            }
+                            ImportName::DeferredNamespace => {
+                                indirect_export_entries.push(IndirectExportEntry::new(
+                                    ie.module_request(),
+                                    ReExportImportName::DeferredStar,
                                     entry.export_name(),
                                     ie.attributes().to_vec().into_boxed_slice(),
                                 ));
@@ -601,14 +614,19 @@ impl SourceTextModule {
         if matches!(&*self.status.borrow(), ModuleStatus::Unlinked { .. })
             && state.visited.borrow_mut().insert(module_self.clone())
         {
-            // b. Let requestedModulesCount be the number of elements in module.[[RequestedModules]].
-            let requested = &self.code.requested_modules;
+            // b. Let requestedModulesCount be the number of unique ModuleRequests in module.[[RequestedModules]].
+            let unique_requests: IndexSet<&super::ModuleRequest, BuildHasherDefault<FxHasher>> =
+                self.code
+                    .requested_modules
+                    .iter()
+                    .map(|(req, _)| req)
+                    .collect();
             // c. Set state.[[PendingModulesCount]] to state.[[PendingModulesCount]] + requestedModulesCount.
             state
                 .pending_modules
-                .set(state.pending_modules.get() + requested.len());
-            // d. For each String required of module.[[RequestedModules]], do
-            for required in requested {
+                .set(state.pending_modules.get() + unique_requests.len());
+            // d. For each ModuleRequest required of module.[[RequestedModules]], do
+            for required in unique_requests {
                 // i. If module.[[LoadedModules]] contains a Record whose [[Specifier]] is required, then
                 let loaded = self.loaded_modules.borrow().get(required).cloned();
                 if let Some(loaded) = loaded {
@@ -781,6 +799,10 @@ impl SourceTextModule {
                         module: imported_module,
                         binding_name: BindingName::Namespace,
                     }),
+                    ReExportImportName::DeferredStar => Ok(ResolvedBinding {
+                        module: imported_module,
+                        binding_name: BindingName::DeferredNamespace,
+                    }),
                     // iii. Else,
                     //    1. Assert: module imports a specific binding for this export.
                     //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
@@ -826,23 +848,9 @@ impl SourceTextModule {
                 if resolution.module() != star_resolution.module() {
                     return Err(ResolveExportError::Ambiguous);
                 }
-                // 3. If resolution.[[BindingName]] is not starResolution.[[BindingName]] and either
-                //    resolution.[[BindingName]] or starResolution.[[BindingName]] is namespace,
-                //    return ambiguous.
-                // 4. If resolution.[[BindingName]] is a String, starResolution.[[BindingName]] is a
-                //    String, and SameValue(resolution.[[BindingName]], starResolution.[[BindingName]])
-                //    is false, return ambiguous.
-                match (resolution.binding_name(), star_resolution.binding_name()) {
-                    (BindingName::Namespace, BindingName::Name(_))
-                    | (BindingName::Name(_), BindingName::Namespace) => {
-                        // See step 3 above.
-                        return Err(ResolveExportError::Ambiguous);
-                    }
-                    (BindingName::Name(res), BindingName::Name(star)) if res != star => {
-                        // See step 4 above.
-                        return Err(ResolveExportError::Ambiguous);
-                    }
-                    _ => {}
+                // 3. If resolution.[[BindingName]] is not starResolution.[[BindingName]], return ambiguous.
+                if resolution.binding_name() != star_resolution.binding_name() {
+                    return Err(ResolveExportError::Ambiguous);
                 }
             } else {
                 // ii. If starResolution is null, then
@@ -960,7 +968,7 @@ impl SourceTextModule {
         stack.push(module_self.clone());
 
         // 9. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for required in &self.code.requested_modules {
+        for (required, _phase) in &self.code.requested_modules {
             // a. Let requiredModule be GetImportedModule(module, required).
             let required_module = self.loaded_modules.borrow()[required].clone();
 
@@ -1064,6 +1072,73 @@ impl SourceTextModule {
         Ok(index)
     }
 
+    /// Returns `true` if this module is already in the `Evaluated` state.
+    pub(super) fn is_evaluated(&self) -> bool {
+        matches!(&*self.status.borrow(), ModuleStatus::Evaluated { .. })
+    }
+
+    /// Abstract operation `ReadyForSyncExecution ( module [ , seen ] )` for a Cyclic Module Record.
+    pub(super) fn ready_for_sync_execution(&self, seen: &mut Vec<Module>) -> bool {
+        match &*self.status.borrow() {
+            ModuleStatus::Evaluated { .. } => return true,
+            ModuleStatus::Linked { .. } => {}
+            _ => return false,
+        }
+        if self.code.has_tla {
+            return false;
+        }
+        let requested: Vec<Module> = {
+            let loaded = self.loaded_modules.borrow();
+            self.code
+                .requested_modules
+                .iter()
+                .map(|(req, _)| loaded[req].clone())
+                .collect()
+        };
+        for required_module in requested {
+            if !required_module.ready_for_sync_execution(seen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Abstract operation `GatherAsynchronousTransitiveDependencies ( module [ , seen ] )`
+    /// for a Cyclic Module Record.
+    pub(super) fn gather_asynchronous_transitive_dependencies(
+        &self,
+        module_self: &Module,
+        seen: &mut Vec<Module>,
+    ) -> Vec<Module> {
+        let mut result = Vec::new();
+        if matches!(
+            &*self.status.borrow(),
+            ModuleStatus::Evaluating { .. } | ModuleStatus::Evaluated { .. }
+        ) {
+            return result;
+        }
+        if self.code.has_tla {
+            result.push(module_self.clone());
+            return result;
+        }
+        let requested: Vec<Module> = {
+            let loaded = self.loaded_modules.borrow();
+            self.code
+                .requested_modules
+                .iter()
+                .map(|(req, _)| loaded[req].clone())
+                .collect()
+        };
+        for required_module in requested {
+            for m in required_module.gather_asynchronous_transitive_dependencies(seen) {
+                if !result.contains(&m) {
+                    result.push(m);
+                }
+            }
+        }
+        result
+    }
+
     /// Concrete method [`Evaluate ( )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-moduleevaluation
@@ -1073,45 +1148,30 @@ impl SourceTextModule {
         context: &mut Context,
     ) -> JsResult<JsPromise> {
         // 1. Assert: This call to Evaluate is not happening at the same time as another call to Evaluate within the surrounding agent.
-        let (module, promise) = {
-            match &*self.status.borrow() {
-                ModuleStatus::Unlinked { .. }
-                | ModuleStatus::Linking { .. }
-                | ModuleStatus::PreLinked { .. }
-                | ModuleStatus::Evaluating { .. } => {
-                    unreachable!(
-                        "2. Assert: module.[[Status]] is one of linked, evaluating-async, or evaluated."
-                    )
-                }
-                ModuleStatus::Linked { .. } => (module_self.clone(), None),
-                // 3. If module.[[Status]] is either evaluating-async or evaluated, set module to module.[[CycleRoot]].
-                ModuleStatus::EvaluatingAsync {
-                    cycle_root,
-                    top_level_capability,
-                    ..
-                }
-                | ModuleStatus::Evaluated {
-                    cycle_root,
-                    top_level_capability,
-                    ..
-                } => (
-                    cycle_root.clone(),
-                    top_level_capability
-                        .as_ref()
-                        .map(|cap| {
-                            JsPromise::from_object(cap.promise().clone()).js_expect(
-                                "promise created from the %Promise% intrinsic is always native",
-                            )
-                        })
-                        .transpose()?,
-                ),
+        let module = match &*self.status.borrow() {
+            ModuleStatus::Unlinked { .. }
+            | ModuleStatus::Linking { .. }
+            | ModuleStatus::PreLinked { .. }
+            | ModuleStatus::Evaluating { .. } => {
+                unreachable!(
+                    "2. Assert: module.[[Status]] is one of linked, evaluating-async, or evaluated."
+                )
             }
+            ModuleStatus::Linked { .. } => module_self.clone(),
+            // 3. If module.[[Status]] is either evaluating-async or evaluated, set module to module.[[CycleRoot]].
+            ModuleStatus::EvaluatingAsync { cycle_root, .. }
+            | ModuleStatus::Evaluated { cycle_root, .. } => cycle_root.clone(),
+        };
+
+        let ModuleKind::SourceText(module_src) = module.kind() else {
+            unreachable!("module must be a source text module");
         };
 
         // 4. If module.[[TopLevelCapability]] is not empty, then
-        if let Some(promise) = promise {
-            // a. Return module.[[TopLevelCapability]].[[Promise]].
-            return Ok(promise);
+        //    a. Return module.[[TopLevelCapability]].[[Promise]].
+        if let Some(cap) = module_src.status.borrow().top_level_capability() {
+            return Ok(JsPromise::from_object(cap.promise().clone())
+                .js_expect("promise created from the %Promise% intrinsic is always native")?);
         }
 
         // 5. Let stack be a new empty List.
@@ -1127,10 +1187,21 @@ impl SourceTextModule {
             "capability creation must always succeed when using the `%Promise%` intrinsic",
         )?;
 
+        match &mut *module_src.status.borrow_mut() {
+            ModuleStatus::EvaluatingAsync {
+                top_level_capability,
+                ..
+            }
+            | ModuleStatus::Evaluated {
+                top_level_capability,
+                ..
+            } => {
+                *top_level_capability = Some(capability.clone());
+            }
+            _ => {}
+        }
+
         // 8. Let result be Completion(InnerModuleEvaluation(module, stack, 0)).
-        let ModuleKind::SourceText(module_src) = module.kind() else {
-            unreachable!("module must be a source text module");
-        };
         let result =
             module_src.inner_evaluate(&module, &mut stack, 0, Some(capability.clone()), context);
 
@@ -1279,6 +1350,7 @@ impl SourceTextModule {
                 cycle_root: module_self.clone(),
                 ancestor_index: index,
                 async_evaluation_order: None,
+                pending_async_dependencies: 0,
             },
             _ => unreachable!("already asserted that this state is `Linked`. "),
         });
@@ -1292,11 +1364,34 @@ impl SourceTextModule {
         // 10. Append module to stack.
         stack.push(module_self.clone());
 
-        // 11. 11. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for required in &self.code.requested_modules {
+        // 11. Let evaluationList be a new empty List.
+        // 12. For each ModuleRequest Record required of module.[[RequestedModules]], do
+        let mut evaluation_list = Vec::new();
+        for (required, phase) in &self.code.requested_modules {
             // a. Let requiredModule be GetImportedModule(module, required).
             let required_module = self.loaded_modules.borrow()[required].clone();
-            // b. Set index to ? InnerModuleEvaluation(requiredModule, stack, index).
+            // b. If required.[[Phase]] is defer, then
+            if *phase == ImportPhase::Defer {
+                // i. Let additionalModules be GatherAsynchronousTransitiveDependencies(requiredModule).
+                // ii. For each Module Record additionalModule of additionalModules, do
+                for additional_module in
+                    required_module.gather_asynchronous_transitive_dependencies(&mut Vec::new())
+                {
+                    // 1. If evaluationList does not contain additionalModule, append additionalModule to evaluationList.
+                    if !evaluation_list.contains(&additional_module) {
+                        evaluation_list.push(additional_module);
+                    }
+                }
+            } else if !evaluation_list.contains(&required_module) {
+                // c. Else if evaluationList does not contain requiredModule, then
+                //    i. Append requiredModule to evaluationList.
+                evaluation_list.push(required_module);
+            }
+        }
+
+        // 13. For each Module Record requiredModule of evaluationList, do
+        for required_module in evaluation_list {
+            // a. Set index to ? InnerModuleEvaluation(requiredModule, stack, index).
             index = required_module.inner_evaluate(stack, index, context)?;
 
             // c. If requiredModule is a Cyclic Module Record, then
@@ -1381,11 +1476,12 @@ impl SourceTextModule {
             }
         }
 
-        // 12. If module.[[PendingAsyncDependencies]] > 0 or module.[[HasTLA]] is true, then
+        // 14. If module.[[PendingAsyncDependencies]] > 0 or module.[[HasTLA]] is true, then
         if pending_async_dependencies > 0 || self.code.has_tla {
             {
                 let ModuleStatus::Evaluating {
                     async_evaluation_order,
+                    pending_async_dependencies: stored_pending,
                     ..
                 } = &mut *self.status.borrow_mut()
                 else {
@@ -1397,6 +1493,7 @@ impl SourceTextModule {
 
                 // b. Set module.[[AsyncEvaluationOrder]] to IncrementModuleAsyncEvaluationCount().
                 *async_evaluation_order = Some(increment_module_async_evaluation_count()?);
+                *stored_pending = pending_async_dependencies;
             }
 
             //     d. If module.[[PendingAsyncDependencies]] = 0, perform ExecuteAsyncModule(module).
@@ -1404,7 +1501,7 @@ impl SourceTextModule {
                 self.execute_async(module_self, context);
             }
         } else {
-            // 13. Else,
+            // 15. Else,
             //    a. Perform ? module.ExecuteModule().
             self.execute(module_self, None, context)?;
         }
@@ -1413,12 +1510,12 @@ impl SourceTextModule {
             "haven't transitioned from the `Evaluating` state, so it should have its ancestor index",
         )?;
 
-        // 14. Assert: module occurs exactly once in stack.
+        // 16. Assert: module occurs exactly once in stack.
         debug_assert_eq!(stack.iter().filter(|m| *m == module_self).count(), 1);
-        // 15. Assert: module.[[DFSAncestorIndex]] ≤ moduleIndex.
+        // 17. Assert: module.[[DFSAncestorIndex]] ≤ moduleIndex.
         assert!(ancestor_index <= module_index);
 
-        // 16. If module.[[DFSAncestorIndex]] = moduleIndex, then
+        // 18. If module.[[DFSAncestorIndex]] = moduleIndex, then
         if ancestor_index == module_index {
             // a. Let done be false.
             // b. Repeat, while done is false,
@@ -1439,6 +1536,7 @@ impl SourceTextModule {
                             top_level_capability,
                             cycle_root,
                             async_evaluation_order,
+                            pending_async_dependencies,
                             context,
                             ..
                         } => if let Some(async_evaluation_order) = async_evaluation_order {
@@ -1631,6 +1729,7 @@ impl SourceTextModule {
             Namespace {
                 locator: BindingLocator,
                 module: Module,
+                deferred: bool,
             },
             Single {
                 locator: BindingLocator,
@@ -1715,61 +1814,79 @@ impl SourceTextModule {
                 );
                 let imported_module = self.loaded_modules.borrow()[&module_request].clone();
 
-                if let ImportName::Name(name) = entry.import_name() {
-                    let name = name.to_js_string(compiler.interner());
-                    // c. Else,
-                    //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
-                    let resolution = imported_module
-                        .resolve_export(&name, &mut HashSet::default(), compiler.interner())
-                        // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
-                        .map_err(|err| match err {
-                            ResolveExportError::NotFound => JsNativeError::syntax().with_message(
-                                format!("could not find export `{}`", name.to_std_string_escaped()),
-                            ),
-                            ResolveExportError::Ambiguous => {
-                                JsNativeError::syntax().with_message(format!(
-                                    "could not resolve ambiguous export `{}`",
-                                    name.to_std_string_escaped()
-                                ))
+                match entry.import_name() {
+                    ImportName::Name(name) => {
+                        let name = name.to_js_string(compiler.interner());
+                        // c. Else,
+                        //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
+                        let resolution = imported_module
+                            .resolve_export(&name, &mut HashSet::default(), compiler.interner())
+                            // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
+                            .map_err(|err| match err {
+                                ResolveExportError::NotFound => JsNativeError::syntax()
+                                    .with_message(format!(
+                                        "could not find export `{}`",
+                                        name.to_std_string_escaped()
+                                    )),
+                                ResolveExportError::Ambiguous => JsNativeError::syntax()
+                                    .with_message(format!(
+                                        "could not resolve ambiguous export `{}`",
+                                        name.to_std_string_escaped()
+                                    )),
+                            })?;
+
+                        // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
+                        // 3. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
+                        let local_name = entry.local_name().to_js_string(compiler.interner());
+                        let locator = env
+                            .get_binding(&local_name)
+                            .js_expect("binding must exist")?;
+
+                        match resolution.binding_name() {
+                            BindingName::Name(_) => {
+                                // 1. Perform env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]],
+                                //    resolution.[[BindingName]]).
+                                //    deferred to initialization below
+                                imports.push(ImportBinding::Single {
+                                    locator,
+                                    export_locator: resolution,
+                                });
                             }
-                        })?;
+                            BindingName::Namespace => {
+                                // 1. Let namespace be GetModuleNamespace(resolution.[[Module]], evaluation).
+                                // deferred to initialization below
+                                imports.push(ImportBinding::Namespace {
+                                    locator,
+                                    module: resolution.into_module(),
+                                    deferred: false,
+                                });
+                            }
+                            BindingName::DeferredNamespace => {
+                                // 1. Let namespace be GetModuleNamespace(resolution.[[Module]], defer).
+                                // deferred to initialization below
+                                imports.push(ImportBinding::Namespace {
+                                    locator,
+                                    module: resolution.into_module(),
+                                    deferred: true,
+                                });
+                            }
+                        }
+                    }
+                    ImportName::Namespace | ImportName::DeferredNamespace => {
+                        // b. If in.[[ImportName]] is namespace-object or deferred-namespace-object, then
+                        //    ii. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
+                        //    iii. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
+                        let name = entry.local_name().to_js_string(compiler.interner());
+                        let locator = env.get_binding(&name).js_expect("binding must exist")?;
 
-                    // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    // 3. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
-                    let local_name = entry.local_name().to_js_string(compiler.interner());
-                    let locator = env
-                        .get_binding(&local_name)
-                        .js_expect("binding must exist")?;
-
-                    if let BindingName::Name(_) = resolution.binding_name() {
-                        // 1. Perform env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]],
-                        //    resolution.[[BindingName]]).
-                        //    deferred to initialization below
-                        imports.push(ImportBinding::Single {
-                            locator,
-                            export_locator: resolution,
-                        });
-                    } else {
-                        // 1. Let namespace be GetModuleNamespace(resolution.[[Module]]).
-                        // deferred to initialization below
+                        //    i. Let namespace be GetModuleNamespace(importedModule, phase).
+                        //       deferred to initialization below
                         imports.push(ImportBinding::Namespace {
                             locator,
-                            module: resolution.into_module(),
+                            module: imported_module.clone(),
+                            deferred: matches!(entry.import_name(), ImportName::DeferredNamespace),
                         });
                     }
-                } else {
-                    // b. If in.[[ImportName]] is namespace-object, then
-                    //    ii. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    //    iii. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
-                    let name = entry.local_name().to_js_string(compiler.interner());
-                    let locator = env.get_binding(&name).js_expect("binding must exist")?;
-
-                    //    i. Let namespace be GetModuleNamespace(importedModule).
-                    //       deferred to initialization below
-                    imports.push(ImportBinding::Namespace {
-                        locator,
-                        module: imported_module.clone(),
-                    });
                 }
             }
 
@@ -1898,9 +2015,17 @@ impl SourceTextModule {
         // deferred initialization of import bindings
         for import in imports {
             match import {
-                ImportBinding::Namespace { locator, module } => {
-                    // i. Let namespace be GetModuleNamespace(importedModule).
-                    let namespace = module.namespace(context);
+                ImportBinding::Namespace {
+                    locator,
+                    module,
+                    deferred,
+                } => {
+                    // i. Let namespace be GetModuleNamespace(importedModule, phase).
+                    let namespace = if deferred {
+                        module.deferred_namespace(context)
+                    } else {
+                        module.namespace(context)
+                    };
                     {
                         let (environments, global) =
                             context.vm.frame_mut().environments_and_global_mut();
@@ -1931,8 +2056,15 @@ impl SourceTextModule {
                                 name.clone(),
                             );
                     }
-                    BindingName::Namespace => {
-                        let namespace = export_locator.module.namespace(context);
+                    BindingName::Namespace | BindingName::DeferredNamespace => {
+                        let namespace = if matches!(
+                            export_locator.binding_name(),
+                            BindingName::DeferredNamespace
+                        ) {
+                            export_locator.module.deferred_namespace(context)
+                        } else {
+                            export_locator.module.namespace(context)
+                        };
                         let (environments, global) =
                             context.vm.frame_mut().environments_and_global_mut();
                         environments.put_lexical_value(
@@ -2193,7 +2325,7 @@ fn async_module_execution_fulfilled(module: &Module, context: &mut Context) -> J
             let e = &JsError::from_opaque(e.into_opaque(context)?);
 
             // 1. Perform AsyncModuleExecutionRejected(m, result.[[Value]]).
-            async_module_execution_rejected(module, e, context)?;
+            async_module_execution_rejected(&m, e, context)?;
             continue;
         }
 

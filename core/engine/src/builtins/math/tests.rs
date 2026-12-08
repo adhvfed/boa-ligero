@@ -342,3 +342,87 @@ fn integral_results_keep_negative_zero() {
         TestAction::assert("Math.floor(2147483647.5) + 1 === 2147483648"),
     ]);
 }
+
+#[cfg(feature = "float16")]
+#[test]
+fn f64_to_f16_exact_ieee754_rounding() {
+    use super::f64_to_f16;
+
+    // 1. Every non-NaN binary16 value must round-trip losslessly through f64.
+    for bits in 0u16..=u16::MAX {
+        let h = float16::f16::from_bits(bits);
+        let roundtrip = f64_to_f16(h.to_f64());
+        if h.is_nan() {
+            assert!(roundtrip.is_nan(), "NaN bits {bits:#06x} became non-NaN");
+        } else {
+            assert_eq!(
+                roundtrip.to_bits(),
+                bits,
+                "round-trip mismatch for f16 bits {bits:#06x}"
+            );
+        }
+    }
+
+    // 2. Signed zeros, infinities, NaN.
+    assert_eq!(f64_to_f16(0.0).to_bits(), 0x0000);
+    assert_eq!(f64_to_f16(-0.0).to_bits(), 0x8000);
+    assert_eq!(f64_to_f16(f64::INFINITY).to_bits(), 0x7C00);
+    assert_eq!(f64_to_f16(f64::NEG_INFINITY).to_bits(), 0xFC00);
+    assert!(f64_to_f16(f64::NAN).is_nan());
+    assert!(f64_to_f16(-f64::NAN).is_nan());
+    // Signaling / low-payload NaN must still produce a NaN (never Infinity).
+    assert!(f64_to_f16(f64::from_bits(0x7FF0_0000_0000_0001)).is_nan());
+    assert!(f64_to_f16(f64::from_bits(0xFFF0_0000_0000_0001)).is_nan());
+
+    // 3. Double-rounding traps (x86_64 f16c f64 -> f32 -> f16 fails these).
+    // 1.0 + 2^-10 + 2^-11 - 2^-52 is strictly below midpoint between 0x3C01 and 0x3C02:
+    // casting to f32 rounds up to the exact midpoint, then f16 ties-to-even rounds up to 0x3C02.
+    let below_odd_mid = f64::from_bits((1.0_f64.to_bits()) | (1u64 << 42) | ((1u64 << 41) - 1));
+    assert_eq!(f64_to_f16(below_odd_mid).to_bits(), 0x3C01);
+    assert_eq!(f64_to_f16(-below_odd_mid).to_bits(), 0xBC01);
+
+    // 4. Lower-32-bit sticky traps (naive >>32 truncation drops bit 0 and misrounds to even).
+    // 1.0 + 2^-11 + 2^-52 is strictly above midpoint between 0x3C00 and 0x3C01 -> must round up!
+    let above_even_mid = f64::from_bits((1.0_f64.to_bits()) | (1u64 << 41) | 1);
+    assert_eq!(f64_to_f16(above_even_mid).to_bits(), 0x3C01);
+    assert_eq!(f64_to_f16(-above_even_mid).to_bits(), 0xBC01);
+
+    // Exact ties-to-even on normal numbers.
+    let exact_even_mid = f64::from_bits((1.0_f64.to_bits()) | (1u64 << 41));
+    assert_eq!(f64_to_f16(exact_even_mid).to_bits(), 0x3C00);
+    let exact_odd_mid = f64::from_bits((1.0_f64.to_bits()) | (1u64 << 42) | (1u64 << 41));
+    assert_eq!(f64_to_f16(exact_odd_mid).to_bits(), 0x3C02);
+
+    // 5. Subnormal boundaries and ties-to-even.
+    // Smallest subnormal is 2^-24 (0x0001). Halfway is 2^-25.
+    let half_min_subnormal = f64::from_bits(0x3E60_0000_0000_0000); // 2^-25
+    assert_eq!(f64_to_f16(half_min_subnormal).to_bits(), 0x0000); // ties to even (0)
+    assert_eq!(f64_to_f16(-half_min_subnormal).to_bits(), 0x8000); // ties to even (-0)
+    // 2^-25 + 1 ULP(f64) is strictly above halfway -> rounds up to 0x0001!
+    let just_above_half_min = f64::from_bits(0x3E60_0000_0000_0001);
+    assert_eq!(f64_to_f16(just_above_half_min).to_bits(), 0x0001);
+    assert_eq!(f64_to_f16(-just_above_half_min).to_bits(), 0x8001);
+    // 1.5 * 2^-24 ties to even (0x0002).
+    let three_halves_min = 1.5 * 2.0_f64.powi(-24);
+    assert_eq!(f64_to_f16(three_halves_min).to_bits(), 0x0002);
+    // Subnormal-to-normal carry: 2^-14 - 2^-25 ties to even (0x0400 = smallest normal 2^-14).
+    let subnormal_to_normal_tie = 2.0_f64.powi(-14) - 2.0_f64.powi(-25);
+    assert_eq!(f64_to_f16(subnormal_to_normal_tie).to_bits(), 0x0400);
+    // Just below that tie -> stays max subnormal (0x03FF).
+    let below_sub_to_norm = f64::from_bits(subnormal_to_normal_tie.to_bits() - 1);
+    assert_eq!(f64_to_f16(below_sub_to_norm).to_bits(), 0x03FF);
+    // f64 subnormal underflows to signed zero.
+    assert_eq!(f64_to_f16(f64::from_bits(1)).to_bits(), 0x0000);
+    assert_eq!(f64_to_f16(-f64::from_bits(1)).to_bits(), 0x8000);
+
+    // 6. Overflow boundary: max finite f16 is 65504 (0x7BFF); midpoint to 65536 is 65520.
+    assert_eq!(f64_to_f16(65504.0).to_bits(), 0x7BFF);
+    assert_eq!(f64_to_f16(65520.0).to_bits(), 0x7C00); // ties to even -> +Inf
+    assert_eq!(f64_to_f16(-65520.0).to_bits(), 0xFC00); // ties to even -> -Inf
+    let just_below_overflow = f64::from_bits(65520.0_f64.to_bits() - 1);
+    assert_eq!(f64_to_f16(just_below_overflow).to_bits(), 0x7BFF);
+    assert_eq!(f64_to_f16(-just_below_overflow).to_bits(), 0xFBFF);
+    assert_eq!(f64_to_f16(65536.0).to_bits(), 0x7C00);
+    assert_eq!(f64_to_f16(1e100).to_bits(), 0x7C00);
+    assert_eq!(f64_to_f16(-1e100).to_bits(), 0xFC00);
+}

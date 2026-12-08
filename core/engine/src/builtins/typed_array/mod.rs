@@ -545,8 +545,8 @@ impl TypedArrayKind {
                 .map(TypedArrayElement::BigUint64),
             #[cfg(feature = "float16")]
             TypedArrayKind::Float16 => value
-                .to_f16(context)
-                .map(|f| TypedArrayElement::Float16(Float16(f))),
+                .to_number(context)
+                .map(|f| TypedArrayElement::Float16(Float16(crate::builtins::math::f64_to_f16(f)))),
             TypedArrayKind::Float32 => value
                 .to_number(context)
                 .map(|f| TypedArrayElement::Float32(f as f32)),
@@ -569,7 +569,7 @@ impl TypedArrayKind {
             TypedArrayKind::Uint32 => TypedArrayElement::Uint32(value as u32),
             #[cfg(feature = "float16")]
             TypedArrayKind::Float16 => {
-                TypedArrayElement::Float16(Float16(float16::f16::from_f64(value)))
+                TypedArrayElement::Float16(Float16(crate::builtins::math::f64_to_f16(value)))
             }
             TypedArrayKind::Float32 => TypedArrayElement::Float32(value as f32),
             TypedArrayKind::Float64 => TypedArrayElement::Float64(value),

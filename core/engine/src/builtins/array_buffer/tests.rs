@@ -309,3 +309,50 @@ fn shared_array_buffer_slice_empty() {
         TestAction::assert("result.length === 0"),
     ]);
 }
+
+#[test]
+fn immutable_array_buffer() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const ab = new ArrayBuffer(4);
+            const u8 = new Uint8Array(ab);
+            u8.set([10, 20, 30, 40]);
+
+            const sliced = ab.sliceToImmutable(1, 3);
+            const slicedView = new Uint8Array(sliced);
+
+            const imm = ab.transferToImmutable();
+            const immView = new Uint8Array(imm);
+            const immDv = new DataView(imm);
+
+            function throwsTypeError(fn) {
+                try {
+                    fn();
+                    return false;
+                } catch (e) {
+                    return e instanceof TypeError;
+                }
+            }
+        "#,
+        ),
+        TestAction::assert("ab.byteLength === 0"),
+        TestAction::assert("ab.immutable === false"),
+        TestAction::assert("sliced.immutable === true"),
+        TestAction::assert("sliced.byteLength === 2"),
+        TestAction::assert("slicedView[0] === 20 && slicedView[1] === 30"),
+        TestAction::assert("imm.immutable === true"),
+        TestAction::assert("imm.resizable === false"),
+        TestAction::assert("imm.byteLength === 4"),
+        TestAction::assert("immView[0] === 10 && immView[3] === 40"),
+        TestAction::assert("immDv.getUint8(2) === 30"),
+        TestAction::assert("throwsTypeError(() => imm.resize(2))"),
+        TestAction::assert("throwsTypeError(() => imm.transferToImmutable())"),
+        TestAction::assert("throwsTypeError(() => { immView[0] = 99; })"),
+        TestAction::assert("throwsTypeError(() => immView.set([1, 2]))"),
+        TestAction::assert("throwsTypeError(() => immView.copyWithin(0, 1))"),
+        TestAction::assert("throwsTypeError(() => immDv.setUint8(0, 99))"),
+        TestAction::assert("throwsTypeError(() => Atomics.store(immView, 0, 1))"),
+        TestAction::assert("immView[0] === 10"),
+    ]);
+}

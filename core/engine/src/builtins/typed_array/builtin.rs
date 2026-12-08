@@ -1888,9 +1888,11 @@ impl BuiltinTypedArray {
             .js_expect("Already checked for detached buffer")?;
 
         let mut target_buffer = target_buf_obj.as_buffer_mut();
-        let mut target_buffer = target_buffer
-            .bytes_with_len(target_buf_len)
-            .js_expect("Already checked for detached buffer")?;
+        let Some(mut target_buffer) = target_buffer.bytes_with_len(target_buf_len) else {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot modify an immutable or detached ArrayBuffer")
+                .into());
+        };
 
         // 24. If srcType is the same as targetType, then
         if src_type == target_type {
@@ -2191,9 +2193,11 @@ impl BuiltinTypedArray {
                 drop(src_buf_borrow);
 
                 let mut src_buf_borrow = src_borrow.data().viewed_array_buffer().as_buffer_mut();
-                let mut src_buf = src_buf_borrow
-                    .bytes_with_len(src_buf_len)
-                    .js_expect("already checked that the buffer is not detached")?;
+                let Some(mut src_buf) = src_buf_borrow.bytes_with_len(src_buf_len) else {
+                    return Err(JsNativeError::typ()
+                        .with_message("Cannot modify an immutable or detached ArrayBuffer")
+                        .into());
+                };
 
                 #[cfg(debug_assertions)]
                 {
@@ -2212,9 +2216,11 @@ impl BuiltinTypedArray {
                 }
             } else {
                 let mut target_buf = target_borrow.data().viewed_array_buffer().as_buffer_mut();
-                let mut target_buf = target_buf
-                    .bytes(Ordering::SeqCst)
-                    .js_expect("newly created array cannot be detached")?;
+                let Some(mut target_buf) = target_buf.bytes(Ordering::SeqCst) else {
+                    return Err(JsNativeError::typ()
+                        .with_message("Cannot modify an immutable or detached ArrayBuffer")
+                        .into());
+                };
 
                 #[cfg(debug_assertions)]
                 {

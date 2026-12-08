@@ -509,7 +509,7 @@ impl Math {
         // 4. Let n16 be the result of converting n to IEEE 754-2019 binary16 format using roundTiesToEven mode.
         // 5. Let n64 be the result of converting n16 to IEEE 754-2019 binary64 format.
         // 6. Return the ECMAScript Number value corresponding to n64.
-        Ok(float16::f16::from_f64(num).to_f64().into())
+        Ok(f64_to_f16(num).to_f64().into())
     }
 
     /// Get the nearest 32-bit single precision float representation of a number.
@@ -1073,4 +1073,68 @@ impl Math {
         // 12. Return 𝔽(sum).
         Ok(sum.sum().into())
     }
+}
+
+/// Converts an IEEE 754 binary64 (`f64`) to binary16 (`float16::f16`) using single-step
+/// round-to-nearest-even without double rounding or truncated sticky bits.
+///
+/// The `float16` crate's `f16::from_f64` double-rounds through `f32` on `x86_64` with `f16c`
+/// and drops the lower 32 mantissa bits in its software fallback; this implementation inspects
+/// all 52 mantissa bits directly so every architecture produces identical IEEE 754 results.
+#[cfg(feature = "float16")]
+#[must_use]
+pub(crate) const fn f64_to_f16(value: f64) -> float16::f16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 48) as u16) & 0x8000;
+    let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+
+    // Infinity or NaN.
+    if exp_bits == 0x7FF {
+        if mant == 0 {
+            return float16::f16::from_bits(sign | 0x7C00);
+        }
+        // Preserve quiet NaN bit (0x0200) and top 10 payload bits.
+        return float16::f16::from_bits(sign | 0x7E00 | ((mant >> 42) as u16));
+    }
+
+    // Rebias from binary64 (bias 1023) to binary16 (bias 15).
+    // For binary64 zeros and subnormals (`exp_bits == 0`), `half_exp` is -1008 (< -10),
+    // which underflows directly to signed zero.
+    let half_exp = exp_bits - 1023 + 15;
+
+    // Overflow to signed infinity.
+    if half_exp >= 31 {
+        return float16::f16::from_bits(sign | 0x7C00);
+    }
+
+    // Subnormal or underflow.
+    if half_exp <= 0 {
+        // Values with |x| < 2^-25 (half the smallest subnormal 2^-24) always underflow to ±0.
+        if half_exp < -10 {
+            return float16::f16::from_bits(sign);
+        }
+
+        // Total right shift from 53-bit significand to binary16 subnormal mantissa is 43..=53.
+        let full_mant = (1u64 << 52) | mant;
+        let shift = (43 - half_exp) as u32;
+        let sub_mant = (full_mant >> shift) as u16;
+        let rem = full_mant & ((1u64 << shift) - 1);
+        let halfway = 1u64 << (shift - 1);
+        let round_up = rem > halfway || (rem == halfway && (sub_mant & 1) != 0);
+        let result_mant = if round_up { sub_mant + 1 } else { sub_mant };
+        // Note: if `sub_mant == 0x03FF` and `round_up`, `result_mant == 0x0400`, which
+        // naturally carries into the smallest normal binary16 (2^-14).
+        return float16::f16::from_bits(sign | result_mant);
+    }
+
+    // Normal binary16 (1 <= half_exp <= 30).
+    let half_mant = (mant >> 42) as u16;
+    let rem = mant & ((1u64 << 42) - 1);
+    let halfway = 1u64 << 41;
+    let round_up = rem > halfway || (rem == halfway && (half_mant & 1) != 0);
+    let base = sign | ((half_exp as u16) << 10) | half_mant;
+    // Note: carrying out of `half_mant == 0x03FF` increments `half_exp`, and carrying out
+    // of `half_exp == 30, half_mant == 0x03FF` naturally produces signed infinity (`0x7C00`).
+    float16::f16::from_bits(if round_up { base + 1 } else { base })
 }

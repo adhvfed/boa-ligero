@@ -796,7 +796,14 @@ impl DataView {
             .and_then(JsObject::downcast_ref::<Self>)
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
-        // 3. Let getIndex be ? ToIndex(requestIndex).
+        // 3. If IsImmutableBuffer(view.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
+        if view.viewed_array_buffer.as_buffer().is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot modify an immutable ArrayBuffer")
+                .into());
+        }
+
+        // 4. Let getIndex be ? ToIndex(requestIndex).
         let get_index = request_index.to_index(context)?;
 
         // 4. If IsBigIntElementType(type) is true, let numberValue be ? ToBigInt(value).

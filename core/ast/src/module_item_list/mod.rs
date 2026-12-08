@@ -290,6 +290,14 @@ impl ModuleItemList {
                             attributes.clone(),
                         ));
                     }
+                    ImportKind::DeferredNamespaced { binding } => {
+                        self.0.push(ImportEntry::new(
+                            module,
+                            ImportName::DeferredNamespace,
+                            *binding,
+                            attributes.clone(),
+                        ));
+                    }
                     ImportKind::Named { names } => {
                         for name in &**names {
                             self.0.push(ImportEntry::new(

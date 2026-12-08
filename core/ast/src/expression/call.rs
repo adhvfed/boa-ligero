@@ -224,7 +224,7 @@ impl VisitWith for SuperCall {
 /// [source]: https://github.com/tc39/proposal-source-phase-imports
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ImportPhase {
     /// `import(specifier)` — standard dynamic import.
     #[default]

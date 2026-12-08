@@ -18,7 +18,7 @@ fn dtf_basic() {
             // Setup date
             const date = new Date(Date.UTC(2020, 11, 20, 3, 23, 16, 738));
 
-            let formatter = new Intl.DateTimeFormat('en-US');
+            let formatter = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
             let result = formatter.format(date);
         "}),
         TestAction::assert_eq("result === '12/20/2020'", true),
@@ -28,7 +28,10 @@ fn dtf_basic() {
             // Setup date
             const date = new Date(Date.UTC(2020, 11, 20, 3, 23, 16, 738));
 
-            let formatter = new Intl.DateTimeFormat('en-US', { dateStyle: 'full' });
+            let formatter = new Intl.DateTimeFormat('en-US', {
+                dateStyle: 'full',
+                timeZone: 'UTC',
+            });
             let result = formatter.format(date);
         "}),
         TestAction::assert_eq("result === 'Sunday, December 20, 2020'", true),
@@ -38,7 +41,7 @@ fn dtf_basic() {
             // Setup date
             const date = new Date(Date.UTC(2020, 11, 20, 3, 23, 16, 738));
 
-            let formatter = new Intl.DateTimeFormat('en-GB');
+            let formatter = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC' });
             let result = formatter.format(date);
         "}),
         TestAction::assert_eq("result === '20/12/2020'", true),
@@ -51,6 +54,7 @@ fn dtf_basic() {
             let formatter = new Intl.DateTimeFormat('en-GB', {
                 dateStyle: 'full',
                 timeStyle: 'long',
+                timeZone: 'UTC',
             });
             let result = formatter.format(date);
         "}),
@@ -155,7 +159,7 @@ fn date_to_locale_string() {
             // Setup date
             const date = new Date(Date.UTC(2021, 3, 12, 6, 7));
 
-            let result = date.toLocaleString('en-US', { dateStyle: 'short' });
+            let result = date.toLocaleString('en-US', { dateStyle: 'short', timeZone: 'UTC' });
         "}),
         TestAction::assert_eq("result === '4/12/21'", true),
     ]);
@@ -164,9 +168,19 @@ fn date_to_locale_string() {
             // Setup date
             const date = new Date(Date.UTC(2021, 3, 12, 6, 7));
 
-            let result = date.toLocaleString('en-US', { timeStyle: 'short' });
+            let result = date.toLocaleString('en-US', { timeStyle: 'short', timeZone: 'UTC' });
         "}),
         TestAction::assert_eq("result === '6:07\u{202f}AM'", true),
+    ]);
+    // Local Date components must match Intl.DateTimeFormat with omitted timeZone under any host TZ.
+    run_test_actions([
+        TestAction::run(indoc! {"
+            const localDate = new Date(2021, 3, 12, 6, 7);
+            let dateResult = localDate.toLocaleString('en-US', { dateStyle: 'short' });
+            let timeResult = localDate.toLocaleString('en-US', { timeStyle: 'short' });
+        "}),
+        TestAction::assert_eq("dateResult === '4/12/21'", true),
+        TestAction::assert_eq("timeResult === '6:07\u{202f}AM'", true),
     ]);
 }
 

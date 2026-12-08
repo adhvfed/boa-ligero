@@ -188,6 +188,7 @@ pub struct StandardConstructors {
     weak_set: StandardConstructor,
     iterator: StandardConstructor,
     finalization_registry: StandardConstructor,
+    abstract_module_source: StandardConstructor,
     #[cfg(feature = "intl")]
     collator: StandardConstructor,
     #[cfg(feature = "intl")]
@@ -291,6 +292,7 @@ impl Default for StandardConstructors {
             weak_set: StandardConstructor::default(),
             iterator: StandardConstructor::default(),
             finalization_registry: StandardConstructor::default(),
+            abstract_module_source: StandardConstructor::default(),
             #[cfg(feature = "intl")]
             collator: StandardConstructor::default(),
             #[cfg(feature = "intl")]
@@ -866,6 +868,18 @@ impl StandardConstructors {
     #[must_use]
     pub const fn promise(&self) -> &StandardConstructor {
         &self.promise
+    }
+
+    /// Returns the `%AbstractModuleSource%` constructor.
+    ///
+    /// More information:
+    ///  - [TC39 Source Phase Imports specification][spec]
+    ///
+    /// [spec]: https://tc39.es/proposal-source-phase-imports/#sec-%abstractmodulesource%-intrinsic-object
+    #[inline]
+    #[must_use]
+    pub const fn abstract_module_source(&self) -> &StandardConstructor {
+        &self.abstract_module_source
     }
 
     /// Returns the `WeakRef` constructor.

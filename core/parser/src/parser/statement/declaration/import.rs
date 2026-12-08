@@ -109,38 +109,53 @@ where
             }
             TokenKind::IdentifierName(_)
             | TokenKind::Keyword((Keyword::Await | Keyword::Yield, _)) => {
-                let imported_binding = ImportedBinding.parse(cursor, interner)?;
+                if matches!(
+                    tok.kind(),
+                    TokenKind::IdentifierName((
+                        Sym::DEFER,
+                        crate::lexer::token::ContainsEscapeSequence(false)
+                    ))
+                ) && cursor
+                    .peek(1, interner)?
+                    .is_some_and(|next| *next.kind() == TokenKind::Punctuator(Punctuator::Mul))
+                {
+                    cursor.advance(interner);
+                    let alias = NameSpaceImport.parse(cursor, interner)?;
+                    ImportClause::DeferredNamespace(alias)
+                } else {
+                    let imported_binding = ImportedBinding.parse(cursor, interner)?;
 
-                let tok = cursor.peek(0, interner).or_abrupt()?;
+                    let tok = cursor.peek(0, interner).or_abrupt()?;
 
-                match tok.kind() {
-                    TokenKind::Punctuator(Punctuator::Comma) => {
-                        cursor.advance(interner);
-                        let tok = cursor.peek(0, interner).or_abrupt()?;
+                    match tok.kind() {
+                        TokenKind::Punctuator(Punctuator::Comma) => {
+                            cursor.advance(interner);
+                            let tok = cursor.peek(0, interner).or_abrupt()?;
 
-                        match tok.kind() {
-                            TokenKind::Punctuator(Punctuator::OpenBlock) => {
-                                let list = NamedImports.parse(cursor, interner)?;
-                                ImportClause::ImportList(Some(imported_binding), list)
-                            }
-                            TokenKind::Punctuator(Punctuator::Mul) => {
-                                let alias = NameSpaceImport.parse(cursor, interner)?;
-                                ImportClause::Namespace(Some(imported_binding), alias)
-                            }
-                            _ => {
-                                return Err(Error::expected(
-                                    [
-                                        Punctuator::OpenBlock.to_string(),
-                                        Punctuator::Mul.to_string(),
-                                    ],
-                                    tok.to_string(interner),
-                                    tok.span(),
-                                    "import declaration",
-                                ));
+                            match tok.kind() {
+                                TokenKind::Punctuator(Punctuator::OpenBlock) => {
+                                    let list = NamedImports.parse(cursor, interner)?;
+                                    ImportClause::ImportList(Some(imported_binding), list)
+                                }
+                                TokenKind::Punctuator(Punctuator::Mul) => {
+                                    let alias = NameSpaceImport.parse(cursor, interner)?;
+                                    ImportClause::Namespace(Some(imported_binding), alias)
+                                }
+                                _ => {
+                                    return Err(Error::expected(
+                                        [
+                                            Punctuator::OpenBlock.to_string(),
+                                            Punctuator::Mul.to_string(),
+                                        ],
+                                        tok.to_string(interner),
+                                        tok.span(),
+                                        "import declaration",
+                                    ));
+                                }
                             }
                         }
+                        _ => ImportClause::ImportList(Some(imported_binding), Box::default()),
                     }
-                    _ => ImportClause::ImportList(Some(imported_binding), Box::default()),
                 }
             }
             _ => {
@@ -262,6 +277,7 @@ where
 #[derive(Debug, Clone)]
 enum ImportClause {
     Namespace(Option<Identifier>, Identifier),
+    DeferredNamespace(Identifier),
     ImportList(Option<Identifier>, Box<[AstImportSpecifier]>),
 }
 
@@ -276,6 +292,12 @@ impl ImportClause {
             Self::Namespace(default, binding) => AstImportDeclaration::new(
                 default,
                 ImportKind::Namespaced { binding },
+                specifier,
+                attributes,
+            ),
+            Self::DeferredNamespace(binding) => AstImportDeclaration::new(
+                None,
+                ImportKind::DeferredNamespaced { binding },
                 specifier,
                 attributes,
             ),

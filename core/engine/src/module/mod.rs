@@ -38,6 +38,7 @@ use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
 
+pub(crate) use abstract_module_source::AbstractModuleSource;
 pub use loader::*;
 pub use namespace::ModuleNamespace;
 use source::SourceTextModule;
@@ -55,6 +56,7 @@ use crate::{
     realm::Realm,
 };
 
+mod abstract_module_source;
 mod loader;
 mod namespace;
 mod source;
@@ -238,6 +240,7 @@ impl std::fmt::Debug for Module {
         f.debug_struct("Module")
             .field("realm", &self.inner.realm.addr())
             .field("namespace", &self.inner.namespace)
+            .field("deferred_namespace", &self.inner.deferred_namespace)
             .field("kind", &self.inner.kind)
             .finish()
     }
@@ -247,6 +250,7 @@ impl std::fmt::Debug for Module {
 struct ModuleRepr {
     realm: Realm,
     namespace: GcRefCell<Option<JsObject>>,
+    deferred_namespace: GcRefCell<Option<JsObject>>,
     kind: ModuleKind,
     host_defined: HostDefined,
     path: Option<PathBuf>,
@@ -284,12 +288,14 @@ pub(crate) struct ResolvedBinding {
 ///
 /// Note that a resolved binding can resolve to a single binding inside a module (`export var a = 1"`)
 /// or to a whole module namespace (`export * as ns from "mod.js"`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BindingName {
     /// A local binding.
     Name(JsString),
     /// The whole namespace of the containing module.
     Namespace,
+    /// The deferred namespace of the containing module.
+    DeferredNamespace,
 }
 
 impl ResolvedBinding {
@@ -349,6 +355,7 @@ impl Module {
             inner: Gc::new(ModuleRepr {
                 realm,
                 namespace: GcRefCell::default(),
+                deferred_namespace: GcRefCell::default(),
                 kind: ModuleKind::SourceText(Box::new(src)),
                 host_defined: HostDefined::default(),
                 path,
@@ -378,6 +385,7 @@ impl Module {
             inner: Gc::new(ModuleRepr {
                 realm,
                 namespace: GcRefCell::default(),
+                deferred_namespace: GcRefCell::default(),
                 kind: ModuleKind::Synthetic(Box::new(synth)),
                 host_defined: HostDefined::default(),
                 path,
@@ -708,41 +716,85 @@ impl Module {
     #[allow(dropping_copy_types)]
     #[inline]
     pub fn load_link_evaluate(&self, context: &mut Context) -> JsPromise {
-        // Use `then_intrinsic` rather than the public `then`: these are internal module-lifecycle
-        // steps that the spec performs against `%Promise%` directly. The public `then` resolves the
-        // result promise via `SpeciesConstructor`, which reads `constructor`/`@@species` off the
-        // prototype chain — values that remote documents routinely replace via Promise polyfills.
-        // A hijacked species constructor returns a non-native thenable, making `then` fail and
-        // panic, which would take down the whole embedder. `then_intrinsic` cannot be hijacked.
-        self.load(context)
-            .then_intrinsic(
-                Some(
-                    NativeFunction::from_copy_closure_with_captures(
-                        |_, _, module, context| {
-                            module.link(context)?;
-                            Ok(JsValue::undefined())
-                        },
-                        self.clone(),
-                    )
-                    .to_js_function(context.realm()),
-                ),
-                None,
-                context,
-            )
-            .then_intrinsic(
-                Some(
-                    NativeFunction::from_copy_closure_with_captures(
-                        |_, _, module, context| Ok(module.evaluate(context)?.into()),
-                        self.clone(),
-                    )
-                    .to_js_function(context.realm()),
-                ),
-                None,
-                context,
-            )
+        // Use `Promise::perform_promise_then` directly against an internal `%Promise%` capability
+        // so that user code replacing `Promise.prototype.then` or `Promise[@@species]` cannot
+        // intercept or observe internal module lifecycle continuations.
+        let out_cap = PromiseCapability::new(
+            &context.intrinsics().constructors().promise().constructor(),
+            context,
+        )
+        .expect("capability creation must always succeed when using the `%Promise%` intrinsic");
+
+        let on_rejected = NativeFunction::from_copy_closure_with_captures(
+            |_, args, cap, context| {
+                cap.reject()
+                    .call(&JsValue::undefined(), args, context)
+                    .expect("default `reject` function cannot throw");
+                Ok(JsValue::undefined())
+            },
+            out_cap.clone(),
+        )
+        .to_js_function(context.realm());
+
+        let on_loaded = NativeFunction::from_copy_closure_with_captures(
+            |_, _, (module, cap, on_rejected), context| {
+                if let Err(err) = module.link(context) {
+                    let err = err.into_opaque(context)?;
+                    cap.reject()
+                        .call(&JsValue::undefined(), &[err], context)
+                        .expect("default `reject` function cannot throw");
+                    return Ok(JsValue::undefined());
+                }
+
+                let eval_promise = match module.evaluate(context) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let err = err.into_opaque(context)?;
+                        cap.reject()
+                            .call(&JsValue::undefined(), &[err], context)
+                            .expect("default `reject` function cannot throw");
+                        return Ok(JsValue::undefined());
+                    }
+                };
+
+                let on_evaluated = NativeFunction::from_copy_closure_with_captures(
+                    |_, _, cap, context| {
+                        cap.resolve()
+                            .call(&JsValue::undefined(), &[JsValue::undefined()], context)
+                            .expect("default `resolve` function cannot throw");
+                        Ok(JsValue::undefined())
+                    },
+                    cap.clone(),
+                )
+                .to_js_function(context.realm());
+
+                builtins::Promise::perform_promise_then(
+                    &eval_promise,
+                    Some(on_evaluated),
+                    Some(on_rejected.clone()),
+                    None,
+                    context,
+                );
+                Ok(JsValue::undefined())
+            },
+            (self.clone(), out_cap.clone(), on_rejected.clone()),
+        )
+        .to_js_function(context.realm());
+
+        let load_promise = self.load(context);
+        builtins::Promise::perform_promise_then(
+            &load_promise,
+            Some(on_loaded),
+            Some(on_rejected),
+            None,
+            context,
+        );
+
+        JsPromise::from_object(out_cap.promise().clone())
+            .expect("promise created from the %Promise% intrinsic is always native")
     }
 
-    /// Abstract operation [`GetModuleNamespace ( module )`][spec].
+    /// Abstract operation [`GetModuleNamespace ( module, phase )`][spec] with `phase = evaluation`.
     ///
     /// Gets the [**Module Namespace Object**][ns] that represents this module's exports.
     ///
@@ -774,10 +826,88 @@ impl Module {
                     })
                     .collect();
 
-                //     d. Set namespace to ModuleNamespaceCreate(module, unambiguousNames).
-                ModuleNamespace::create(self.clone(), unambiguous_names, context)
+                //     d. Set namespace to ModuleNamespaceCreate(module, unambiguousNames, evaluation).
+                ModuleNamespace::create(self.clone(), unambiguous_names, false, context)
             })
             .clone()
+    }
+
+    /// Abstract operation `GetModuleNamespace ( module, defer )`.
+    ///
+    /// Gets the deferred [**Module Namespace Object**][ns] that represents this module's exports.
+    ///
+    /// [ns]: https://tc39.es/ecma262/#sec-module-namespace-exotic-objects
+    pub fn deferred_namespace(&self, context: &mut Context) -> JsObject {
+        self.inner
+            .deferred_namespace
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let exported_names =
+                    self.get_exported_names(&mut Vec::default(), &context.interner());
+
+                let unambiguous_names = exported_names
+                    .into_iter()
+                    .filter_map(|name| {
+                        self.resolve_export(&name, &mut HashSet::default(), &context.interner())
+                            .ok()
+                            .map(|_| name)
+                    })
+                    .collect();
+
+                ModuleNamespace::create(self.clone(), unambiguous_names, true, context)
+            })
+            .clone()
+    }
+
+    /// Abstract operation `GatherAsynchronousTransitiveDependencies ( module [ , seen ] )`.
+    pub(crate) fn gather_asynchronous_transitive_dependencies(
+        &self,
+        seen: &mut Vec<Module>,
+    ) -> Vec<Module> {
+        if seen.contains(self) {
+            return Vec::new();
+        }
+        seen.push(self.clone());
+        match self.kind() {
+            ModuleKind::SourceText(src) => {
+                src.gather_asynchronous_transitive_dependencies(self, seen)
+            }
+            ModuleKind::Synthetic(_) => Vec::new(),
+        }
+    }
+
+    /// Abstract operation `ReadyForSyncExecution ( module [ , seen ] )`.
+    pub(crate) fn ready_for_sync_execution(&self, seen: &mut Vec<Module>) -> bool {
+        if seen.contains(self) {
+            return true;
+        }
+        seen.push(self.clone());
+        match self.kind() {
+            ModuleKind::SourceText(src) => src.ready_for_sync_execution(seen),
+            ModuleKind::Synthetic(_) => true,
+        }
+    }
+
+    /// Abstract operation `EvaluateModuleSync ( module )` (including the `ReadyForSyncExecution`
+    /// precondition from `GetModuleExportsList`).
+    pub(crate) fn evaluate_sync(&self, context: &mut Context) -> JsResult<()> {
+        if let ModuleKind::SourceText(src) = self.kind()
+            && !src.is_evaluated()
+            && !self.ready_for_sync_execution(&mut Vec::new())
+        {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot synchronously evaluate module")
+                .into());
+        }
+
+        let promise = self.evaluate(context)?;
+        match promise.state() {
+            PromiseState::Fulfilled(_) => Ok(()),
+            PromiseState::Rejected(err) => Err(JsError::from_opaque(err)),
+            PromiseState::Pending => Err(JsNativeError::typ()
+                .with_message("Cannot synchronously evaluate async module")
+                .into()),
+        }
     }
 
     /// Get an exported value from the module.

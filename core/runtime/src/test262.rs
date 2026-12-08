@@ -94,6 +94,12 @@ pub fn register_js262(handles: WorkerHandles, console: bool, context: &mut Conte
 
     let agent = agent_obj(handles, console, context);
 
+    let abstract_module_source = context
+        .intrinsics()
+        .constructors()
+        .abstract_module_source()
+        .constructor();
+
     let js262 = ObjectInitializer::new(context)
         .function(
             NativeFunction::from_fn_ptr(create_realm),
@@ -119,6 +125,11 @@ pub fn register_js262(handles: WorkerHandles, console: bool, context: &mut Conte
         .property(
             js_string!("agent"),
             agent,
+            Attribute::WRITABLE | Attribute::CONFIGURABLE,
+        )
+        .property(
+            js_string!("AbstractModuleSource"),
+            abstract_module_source,
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )
         .build();

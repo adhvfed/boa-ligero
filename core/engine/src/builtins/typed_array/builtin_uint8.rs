@@ -11,15 +11,55 @@
 use std::{cmp::min, sync::atomic::Ordering};
 
 use super::{
-    TypedArray, TypedArrayKind,
+    TypedArray, TypedArrayKind, Uint8Array,
     base64::{self, Alphabet as Base64Alphabet, LastChunkHandling as Base64LastChunkHandling},
     hex,
 };
 use crate::{
     Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    builtins::array_buffer::{ArrayBuffer, BufferObject, utils::SliceRefMut},
+    builtins::array_buffer::{
+        ArrayBuffer, BufferObject, create_byte_data_block, utils::SliceRefMut,
+    },
     js_string,
 };
+
+impl Uint8Array {
+    /// Creates a `Uint8Array` backed by a newly allocated immutable `ArrayBuffer` containing
+    /// `bytes` (used by `CreateBytesModule`).
+    pub(crate) fn from_immutable_bytes(bytes: &[u8], context: &mut Context) -> JsResult<JsObject> {
+        let len = bytes.len() as u64;
+        let mut block = create_byte_data_block(len, None, context)?;
+        block.copy_from_slice(bytes);
+
+        let buffer = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            context
+                .intrinsics()
+                .constructors()
+                .array_buffer()
+                .prototype(),
+            ArrayBuffer::from_immutable_data(block),
+        );
+
+        let uint8_array = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            context
+                .intrinsics()
+                .constructors()
+                .typed_uint8_array()
+                .prototype(),
+            TypedArray::new(
+                BufferObject::Buffer(buffer),
+                TypedArrayKind::Uint8,
+                0,
+                Some(len),
+                Some(len),
+            ),
+        );
+
+        Ok(uint8_array.upcast())
+    }
+}
 
 /// Boa's implementation of `Uint8Array`-specific base64 and hex proposal methods.
 pub(crate) struct BuiltinUint8Array;
@@ -129,13 +169,20 @@ impl BuiltinUint8Array {
                 .into());
         }
 
-        // Check if detached
+        // Check if detached or immutable
         let buffer = uint8array_data.viewed_array_buffer();
-        let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
+        let buf_ref = buffer.as_buffer();
+        if buf_ref.is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot modify an immutable ArrayBuffer")
+                .into());
+        }
+        let Some(buf_len) = buf_ref.bytes(Ordering::SeqCst).map(|s| s.len()) else {
             return Err(JsNativeError::typ()
                 .with_message("TypedArray is detached")
                 .into());
         };
+        drop(buf_ref);
 
         if uint8array_data.is_out_of_bounds(buf_len) {
             return Err(JsNativeError::typ()
@@ -388,13 +435,20 @@ impl BuiltinUint8Array {
                 .into());
         }
 
-        // Check if detached
+        // Check if detached or immutable
         let buffer = uint8array_data.viewed_array_buffer();
-        let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
+        let buf_ref = buffer.as_buffer();
+        if buf_ref.is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot modify an immutable ArrayBuffer")
+                .into());
+        }
+        let Some(buf_len) = buf_ref.bytes(Ordering::SeqCst).map(|s| s.len()) else {
             return Err(JsNativeError::typ()
                 .with_message("TypedArray is detached")
                 .into());
         };
+        drop(buf_ref);
 
         if uint8array_data.is_out_of_bounds(buf_len) {
             return Err(JsNativeError::typ()

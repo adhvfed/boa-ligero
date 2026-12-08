@@ -688,12 +688,7 @@ pub(crate) fn create_date_time_format_with_tz(
         }
         forced_tz.to_string()
     } else if time_zone_opt.is_undefined() {
-        let local_tz = context.host_hooks().local_timezone_identifier();
-        if local_tz == js_string!("Etc/UTC") {
-            "UTC".to_string()
-        } else {
-            local_tz.to_std_string_escaped()
-        }
+        resolve_default_time_zone(context)
     } else {
         time_zone_opt.to_string(context)?.to_std_string_escaped()
     };
@@ -947,6 +942,108 @@ fn detect_short_two_digit_year(
         && parts
             .iter()
             .any(|(kind, _, value)| *kind == "year" && value.chars().count() == 2)
+}
+
+/// Detects the system's IANA time zone identifier from OS configuration when `TZ` is unset.
+fn detect_system_iana_timezone() -> Option<String> {
+    #[cfg(feature = "system-time-zone")]
+    if let Ok(tz) = iana_time_zone::get_timezone() {
+        return Some(tz);
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(path) = std::fs::read_link("/etc/localtime")
+            && let Some(path_str) = path.to_str()
+            && let Some((_, iana)) = path_str.rsplit_once("zoneinfo/")
+            && !iana.is_empty()
+        {
+            return Some(iana.to_string());
+        }
+        if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves the host default time zone identifier for `Intl.DateTimeFormat` when `timeZone`
+/// is omitted, ensuring consistency with `Date` (`HostHooks::local_timezone_offset_seconds`).
+fn resolve_default_time_zone(context: &Context) -> String {
+    let hooks = context.host_hooks();
+    let local_tz = hooks.local_timezone_identifier();
+    if local_tz != js_string!("Etc/UTC") {
+        return local_tz.to_std_string_escaped();
+    }
+
+    let tz_provider = context.timezone_provider();
+    let matches_host_offsets = |tz_id: TimeZoneId| -> bool {
+        // Verify winter and summer timestamps against `HostHooks::local_timezone_offset_seconds`
+        // so custom `HostHooks` returning UTC offsets still resolve to UTC.
+        const JAN_2024: i64 = 1_704_067_200;
+        const JUL_2024: i64 = 1_719_792_000;
+        for ts in [JAN_2024, JUL_2024] {
+            let host_offset = hooks.local_timezone_offset_seconds(ts);
+            let Ok(provider_offset) = tz_provider.transition_nanoseconds_for_utc_epoch_nanoseconds(
+                tz_id,
+                i128::from(ts) * 1_000_000_000,
+            ) else {
+                return false;
+            };
+            if provider_offset.0 as i32 != host_offset {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 1. Respect `TZ` environment variable when set (including POSIX `:zoneinfo/...` paths).
+    if let Ok(tz_env) = std::env::var("TZ") {
+        let trimmed = tz_env.trim();
+        let candidate = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        let candidate = candidate
+            .rsplit_once("zoneinfo/")
+            .map_or(candidate, |(_, name)| name);
+        if candidate.is_empty() || matches!(candidate, "UTC" | "Etc/UTC" | "Z" | "GMT" | "Etc/GMT")
+        {
+            return "UTC".to_string();
+        }
+        if parse_offset_time_zone_identifier(candidate).is_some() {
+            return candidate.to_string();
+        }
+        if let Ok(tz_id) = tz_provider.get(candidate.as_bytes())
+            && matches_host_offsets(tz_id)
+        {
+            return candidate.to_string();
+        }
+    } else if let Some(sys_tz) = detect_system_iana_timezone() {
+        // 2. When `TZ` is unset, use the OS system IANA zone if it matches host offsets.
+        if matches!(sys_tz.as_str(), "UTC" | "Etc/UTC" | "Z" | "GMT" | "Etc/GMT") {
+            return "UTC".to_string();
+        }
+        if let Ok(tz_id) = tz_provider.get(sys_tz.as_bytes())
+            && matches_host_offsets(tz_id)
+        {
+            return sys_tz;
+        }
+    }
+
+    // 3. Fallback for POSIX TZ rules or custom `local_timezone_offset_seconds` hooks.
+    let sample_ts = 1_704_067_200;
+    let offset_secs = hooks.local_timezone_offset_seconds(sample_ts);
+    if offset_secs != 0 && offset_secs % 60 == 0 && offset_secs.abs() < 24 * 3600 {
+        let sign = if offset_secs < 0 { '-' } else { '+' };
+        let abs = offset_secs.abs();
+        let hours = abs / 3600;
+        let minutes = (abs % 3600) / 60;
+        return format!("{sign}{hours:02}:{minutes:02}");
+    }
+
+    "UTC".to_string()
 }
 
 /// Parses an ECMA-402 offset time-zone identifier.

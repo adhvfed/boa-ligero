@@ -13,7 +13,7 @@ use crate::object::internal_methods::{
 };
 use crate::object::{JsData, JsPrototype};
 use crate::property::{PropertyDescriptor, PropertyKey};
-use crate::{Context, JsExpect, JsResult, JsString, JsValue, js_string, object::JsObject};
+use crate::{Context, JsExpect, JsResult, JsString, JsValue, js_str, js_string, object::JsObject};
 use crate::{JsNativeError, Module};
 
 use super::{BindingName, ResolvedBinding};
@@ -38,6 +38,8 @@ pub struct ModuleNamespace {
     /// a lookup to check if the pointer is alive. The logic is correct either way.
     #[unsafe_ignore_trace]
     resolved_bindings: FxHashMap<JsString, ResolvedBinding>,
+    /// Whether this namespace object is a deferred module namespace exotic object (`[[Deferred]]`).
+    deferred: bool,
 }
 
 impl JsData for ModuleNamespace {
@@ -64,12 +66,17 @@ impl JsData for ModuleNamespace {
 }
 
 impl ModuleNamespace {
-    /// Abstract operation [`ModuleNamespaceCreate ( module, exports )`][spec].
+    /// Abstract operation [`ModuleNamespaceCreate ( module, exports, phase )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-modulenamespacecreate
-    pub(crate) fn create(module: Module, names: Vec<JsString>, context: &mut Context) -> JsObject {
-        // 1. Assert: module.[[Namespace]] is empty.
-        // ignored since this is ensured by `Module::namespace`.
+    pub(crate) fn create(
+        module: Module,
+        names: Vec<JsString>,
+        deferred: bool,
+        context: &mut Context,
+    ) -> JsObject {
+        // 1. Assert: module.[[Namespace]] (or [[DeferredNamespace]]) is empty.
+        // ignored since this is ensured by `Module::namespace` / `Module::deferred_namespace`.
 
         // 6. Let sortedExports be a List whose elements are the elements of exports ordered as if an Array of the same values had been sorted using %Array.prototype.sort% using undefined as comparefn.
         let mut exports = names.into_iter().collect::<IndexSet<_, _>>();
@@ -95,9 +102,14 @@ impl ModuleNamespace {
         // 5. Set M.[[Module]] to module.
         // 7. Set M.[[Exports]] to sortedExports.
         // 8. Create own properties of M corresponding to the definitions in 28.3.
+        let tag = if deferred {
+            js_string!("Deferred Module")
+        } else {
+            js_string!("Module")
+        };
 
-        // 9. Set module.[[Namespace]] to M.
-        // Ignored because this is done by `Module::namespace`
+        // 9. Set module.[[Namespace]] / [[DeferredNamespace]] to M.
+        // Ignored because this is done by `Module::namespace` / `Module::deferred_namespace`.
 
         // 10. Return M.
         context.intrinsics().templates().namespace().create(
@@ -105,8 +117,9 @@ impl ModuleNamespace {
                 module,
                 exports,
                 resolved_bindings,
+                deferred,
             },
-            [js_string!("Module").into()],
+            [tag.into()],
         )
     }
 
@@ -120,10 +133,40 @@ impl ModuleNamespace {
         &self.module
     }
 
+    /// Returns whether this namespace object is deferred (`[[Deferred]]`).
+    pub(crate) const fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
     /// Gets a cached resolved binding for the given export name.
     pub(crate) fn get_resolved_binding(&self, name: &JsString) -> Option<&ResolvedBinding> {
         self.resolved_bindings.get(name)
     }
+}
+
+/// Abstract operation `IsSymbolLikeNamespaceKey ( P, ns )`.
+fn is_symbol_like_namespace_key(key: &PropertyKey, deferred: bool) -> bool {
+    match key {
+        PropertyKey::Symbol(_) => true,
+        PropertyKey::String(s) => deferred && s == &js_str!("then"),
+        PropertyKey::Index(_) => false,
+    }
+}
+
+/// Abstract operation `GetModuleExportsList ( O )`.
+///
+/// Triggers synchronous evaluation when `O.[[Deferred]]` is `true`.
+fn ensure_deferred_namespace_evaluated(obj: &JsObject, context: &mut Context) -> JsResult<()> {
+    let deferred_module = {
+        let ns = obj
+            .downcast_ref::<ModuleNamespace>()
+            .js_expect("internal method can only be called on module namespace objects")?;
+        ns.is_deferred().then(|| ns.module().clone())
+    };
+    if let Some(module) = deferred_module {
+        module.evaluate_sync(context)?;
+    }
+    Ok(())
 }
 
 /// [`[[GetPrototypeOf]] ( )`][spec].
@@ -179,18 +222,28 @@ fn module_namespace_exotic_get_own_property(
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<Option<PropertyDescriptor>> {
-    // 1. If P is a Symbol, return OrdinaryGetOwnProperty(O, P).
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, return OrdinaryGetOwnProperty(O, P).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
+        return ordinary_get_own_property(obj, key, context);
+    }
+
     let key = match key {
-        PropertyKey::Symbol(_) => return ordinary_get_own_property(obj, key, context),
+        PropertyKey::Symbol(_) => unreachable!("handled above"),
         PropertyKey::Index(idx) => js_string!(format!("{}", idx.get())),
         PropertyKey::String(s) => s.clone(),
     };
+
+    // 2. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
 
     {
         let obj = obj
             .downcast_ref::<ModuleNamespace>()
             .js_expect("internal method can only be called on module namespace objects")?;
-        // 2. Let exports be O.[[Exports]].
         let exports = obj.exports();
 
         // 3. If exports does not contain P, return undefined.
@@ -222,8 +275,12 @@ fn module_namespace_exotic_define_own_property(
     desc: PropertyDescriptor,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    // 1. If P is a Symbol, return ! OrdinaryDefineOwnProperty(O, P, Desc).
-    if let PropertyKey::Symbol(_) = key {
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, return ! OrdinaryDefineOwnProperty(O, P, Desc).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
         return ordinary_define_own_property(obj, key, desc, context);
     }
 
@@ -258,18 +315,28 @@ fn module_namespace_exotic_has_property(
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    // 1. If P is a Symbol, return ! OrdinaryHasProperty(O, P).
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, return ! OrdinaryHasProperty(O, P).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
+        return ordinary_has_property(obj, key, context);
+    }
+
     let key = match key {
-        PropertyKey::Symbol(_) => return ordinary_has_property(obj, key, context),
+        PropertyKey::Symbol(_) => unreachable!("handled above"),
         PropertyKey::Index(idx) => js_string!(format!("{}", idx.get())),
         PropertyKey::String(s) => s.clone(),
     };
+
+    // 2. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
 
     let obj = obj
         .downcast_ref::<ModuleNamespace>()
         .js_expect("internal method can only be called on module namespace objects")?;
 
-    // 2. Let exports be O.[[Exports]].
     let exports = obj.exports();
 
     // 3. If exports contains P, return true.
@@ -293,83 +360,93 @@ fn module_namespace_exotic_try_get(
     receiver: JsValue,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<Option<JsValue>> {
-    // 1. If P is a Symbol, then
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, then
     //     a. Return ! OrdinaryGet(O, P, Receiver).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
+        return ordinary_try_get(obj, key, receiver, context);
+    }
+
     let key = match key {
-        PropertyKey::Symbol(_) => return ordinary_try_get(obj, key, receiver, context),
+        PropertyKey::Symbol(_) => unreachable!("handled above"),
         PropertyKey::Index(idx) => js_string!(format!("{}", idx.get())),
         PropertyKey::String(s) => s.clone(),
     };
 
-    let obj = obj
-        .downcast_ref::<ModuleNamespace>()
-        .js_expect("internal method can only be called on module namespace objects")?;
+    // 2. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
 
-    // 2. Let exports be O.[[Exports]].
-    let exports = obj.exports();
+    let (export_name, binding) = {
+        let ns = obj
+            .downcast_ref::<ModuleNamespace>()
+            .js_expect("internal method can only be called on module namespace objects")?;
 
-    // 3. If exports does not contain P, return undefined.
-    let Some(export_name) = exports.get(&key).cloned() else {
-        return Ok(None);
-    };
+        // 3. If exports does not contain P, return undefined.
+        let Some(export_name) = ns.exports().get(&key).cloned() else {
+            return Ok(None);
+        };
 
-    // 4. Let m be O.[[Module]].
-    let module = obj.module();
+        // 4. Let m be O.[[Module]].
+        // 5. Let binding be m.ResolveExport(P).
+        // 6. Assert: binding is a ResolvedBinding Record.
+        let binding = if let Some(b) = ns.get_resolved_binding(&export_name) {
+            b.clone()
+        } else {
+            ns.module()
+                .resolve_export(
+                    &export_name,
+                    &mut rustc_hash::FxHashSet::default(),
+                    &context.interner(),
+                )
+                .expect("6. Assert: binding is a ResolvedBinding Record.")
+        };
 
-    // 5. Let binding be m.ResolveExport(P).
-    // 6. Assert: binding is a ResolvedBinding Record.
-    // Use the pre-resolved cache when available; fall back to a fresh
-    // ResolveExport call on cache miss for robustness.
-    let fallback;
-    let binding = if let Some(b) = obj.get_resolved_binding(&export_name) {
-        b
-    } else {
-        fallback = module
-            .resolve_export(
-                &export_name,
-                &mut rustc_hash::FxHashSet::default(),
-                &context.interner(),
-            )
-            .expect("6. Assert: binding is a ResolvedBinding Record.");
-        &fallback
+        (export_name, binding)
     };
 
     // 7. Let targetModule be binding.[[Module]].
     // 8. Assert: targetModule is not undefined.
     let target_module = binding.module();
 
-    if let BindingName::Name(name) = binding.binding_name() {
-        // 10. Let targetEnv be targetModule.[[Environment]].
-        let Some(env) = target_module.environment() else {
-            // 11. If targetEnv is empty, throw a ReferenceError exception.
-            let import = export_name.to_std_string_escaped();
-            return Err(JsNativeError::reference()
-                .with_message(format!(
-                    "cannot get import `{import}` from an uninitialized module"
-                ))
-                .into());
-        };
+    match binding.binding_name() {
+        BindingName::Name(name) => {
+            // 10. Let targetEnv be targetModule.[[Environment]].
+            let Some(env) = target_module.environment() else {
+                // 11. If targetEnv is empty, throw a ReferenceError exception.
+                let import = export_name.to_std_string_escaped();
+                return Err(JsNativeError::reference()
+                    .with_message(format!(
+                        "cannot get import `{import}` from an uninitialized module"
+                    ))
+                    .into());
+            };
 
-        let locator = env
-            .kind()
-            .as_module()
-            .js_expect("must be module environment")?
-            .compile()
-            .get_binding(name)
-            .js_expect("checked before that the name was reachable")?;
+            let locator = env
+                .kind()
+                .as_module()
+                .js_expect("must be module environment")?
+                .compile()
+                .get_binding(name)
+                .js_expect("checked before that the name was reachable")?;
 
-        // 12. Return ? targetEnv.GetBindingValue(binding.[[BindingName]], true).
-        env.get(locator.binding_index()).map(Some).ok_or_else(|| {
-            let import = export_name.to_std_string_escaped();
+            // 12. Return ? targetEnv.GetBindingValue(binding.[[BindingName]], true).
+            env.get(locator.binding_index()).map(Some).ok_or_else(|| {
+                let import = export_name.to_std_string_escaped();
 
-            JsNativeError::reference()
-                .with_message(format!("cannot get uninitialized import `{import}`"))
-                .into()
-        })
-    } else {
-        // 9. If binding.[[BindingName]] is namespace, then
-        //     a. Return GetModuleNamespace(targetModule).
-        Ok(Some(target_module.namespace(context).into()))
+                JsNativeError::reference()
+                    .with_message(format!("cannot get uninitialized import `{import}`"))
+                    .into()
+            })
+        }
+        // 9. If binding.[[BindingName]] is namespace, return GetModuleNamespace(targetModule).
+        BindingName::Namespace => Ok(Some(target_module.namespace(context).into())),
+        // 9b. If binding.[[BindingName]] is deferred-namespace, return GetModuleNamespace(targetModule, defer).
+        BindingName::DeferredNamespace => {
+            Ok(Some(target_module.deferred_namespace(context).into()))
+        }
     }
 }
 
@@ -382,82 +459,91 @@ fn module_namespace_exotic_get(
     receiver: JsValue,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<JsValue> {
-    // 1. If P is a Symbol, then
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, then
     //     a. Return ! OrdinaryGet(O, P, Receiver).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
+        return ordinary_get(obj, key, receiver, context);
+    }
+
     let key = match key {
-        PropertyKey::Symbol(_) => return ordinary_get(obj, key, receiver, context),
+        PropertyKey::Symbol(_) => unreachable!("handled above"),
         PropertyKey::Index(idx) => js_string!(format!("{}", idx.get())),
         PropertyKey::String(s) => s.clone(),
     };
 
-    let obj = obj
-        .downcast_ref::<ModuleNamespace>()
-        .js_expect("internal method can only be called on module namespace objects")?;
+    // 2. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
 
-    // 2. Let exports be O.[[Exports]].
-    let exports = obj.exports();
-    // 3. If exports does not contain P, return undefined.
-    let Some(export_name) = exports.get(&key).cloned() else {
-        return Ok(JsValue::undefined());
-    };
+    let (export_name, binding) = {
+        let ns = obj
+            .downcast_ref::<ModuleNamespace>()
+            .js_expect("internal method can only be called on module namespace objects")?;
 
-    // 4. Let m be O.[[Module]].
-    let module = obj.module();
+        // 3. If exports does not contain P, return undefined.
+        let Some(export_name) = ns.exports().get(&key).cloned() else {
+            return Ok(JsValue::undefined());
+        };
 
-    // 5. Let binding be m.ResolveExport(P).
-    // 6. Assert: binding is a ResolvedBinding Record.
-    // Use the pre-resolved cache when available; fall back to a fresh
-    // ResolveExport call on cache miss for robustness.
-    let fallback;
-    let binding = if let Some(b) = obj.get_resolved_binding(&export_name) {
-        b
-    } else {
-        fallback = module
-            .resolve_export(
-                &export_name,
-                &mut rustc_hash::FxHashSet::default(),
-                &context.interner(),
-            )
-            .expect("6. Assert: binding is a ResolvedBinding Record.");
-        &fallback
+        // 4. Let m be O.[[Module]].
+        // 5. Let binding be m.ResolveExport(P).
+        // 6. Assert: binding is a ResolvedBinding Record.
+        let binding = if let Some(b) = ns.get_resolved_binding(&export_name) {
+            b.clone()
+        } else {
+            ns.module()
+                .resolve_export(
+                    &export_name,
+                    &mut rustc_hash::FxHashSet::default(),
+                    &context.interner(),
+                )
+                .expect("6. Assert: binding is a ResolvedBinding Record.")
+        };
+
+        (export_name, binding)
     };
 
     // 7. Let targetModule be binding.[[Module]].
     // 8. Assert: targetModule is not undefined.
     let target_module = binding.module();
 
-    if let BindingName::Name(name) = binding.binding_name() {
-        // 10. Let targetEnv be targetModule.[[Environment]].
-        let Some(env) = target_module.environment() else {
-            // 11. If targetEnv is empty, throw a ReferenceError exception.
-            let import = export_name.to_std_string_escaped();
-            return Err(JsNativeError::reference()
-                .with_message(format!(
-                    "cannot get import `{import}` from an uninitialized module"
-                ))
-                .into());
-        };
+    match binding.binding_name() {
+        BindingName::Name(name) => {
+            // 10. Let targetEnv be targetModule.[[Environment]].
+            let Some(env) = target_module.environment() else {
+                // 11. If targetEnv is empty, throw a ReferenceError exception.
+                let import = export_name.to_std_string_escaped();
+                return Err(JsNativeError::reference()
+                    .with_message(format!(
+                        "cannot get import `{import}` from an uninitialized module"
+                    ))
+                    .into());
+            };
 
-        let locator = env
-            .kind()
-            .as_module()
-            .js_expect("must be module environment")?
-            .compile()
-            .get_binding(name)
-            .js_expect("checked before that the name was reachable")?;
+            let locator = env
+                .kind()
+                .as_module()
+                .js_expect("must be module environment")?
+                .compile()
+                .get_binding(name)
+                .js_expect("checked before that the name was reachable")?;
 
-        // 12. Return ? targetEnv.GetBindingValue(binding.[[BindingName]], true).
-        env.get(locator.binding_index()).ok_or_else(|| {
-            let import = export_name.to_std_string_escaped();
+            // 12. Return ? targetEnv.GetBindingValue(binding.[[BindingName]], true).
+            env.get(locator.binding_index()).ok_or_else(|| {
+                let import = export_name.to_std_string_escaped();
 
-            JsNativeError::reference()
-                .with_message(format!("cannot get uninitialized import `{import}`"))
-                .into()
-        })
-    } else {
-        // 9. If binding.[[BindingName]] is namespace, then
-        //     a. Return GetModuleNamespace(targetModule).
-        Ok(target_module.namespace(context).into())
+                JsNativeError::reference()
+                    .with_message(format!("cannot get uninitialized import `{import}`"))
+                    .into()
+            })
+        }
+        // 9. If binding.[[BindingName]] is namespace, return GetModuleNamespace(targetModule).
+        BindingName::Namespace => Ok(target_module.namespace(context).into()),
+        // 9b. If binding.[[BindingName]] is deferred-namespace, return GetModuleNamespace(targetModule, defer).
+        BindingName::DeferredNamespace => Ok(target_module.deferred_namespace(context).into()),
     }
 }
 
@@ -484,19 +570,28 @@ fn module_namespace_exotic_delete(
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    // 1. If P is a Symbol, then
-    //     a. Return ! OrdinaryDelete(O, P).
+    // 1. If IsSymbolLikeNamespaceKey(P, O) is true, return ! OrdinaryDelete(O, P).
+    let deferred = obj
+        .downcast_ref::<ModuleNamespace>()
+        .js_expect("internal method can only be called on module namespace objects")?
+        .is_deferred();
+    if is_symbol_like_namespace_key(key, deferred) {
+        return ordinary_delete(obj, key, context);
+    }
+
     let key = match key {
-        PropertyKey::Symbol(_) => return ordinary_delete(obj, key, context),
+        PropertyKey::Symbol(_) => unreachable!("handled above"),
         PropertyKey::Index(idx) => js_string!(format!("{}", idx.get())),
         PropertyKey::String(s) => s.clone(),
     };
+
+    // 2. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
 
     let obj = obj
         .downcast_ref::<ModuleNamespace>()
         .js_expect("internal method can only be called on module namespace objects")?;
 
-    // 2. Let exports be O.[[Exports]].
     let exports = obj.exports();
 
     // 3. If exports contains P, return false.
@@ -511,6 +606,9 @@ fn module_namespace_exotic_own_property_keys(
     obj: &JsObject,
     context: &mut Context,
 ) -> JsResult<Vec<PropertyKey>> {
+    // 1. Let exports be ? GetModuleExportsList(O).
+    ensure_deferred_namespace_evaluated(obj, context)?;
+
     // 2. Let symbolKeys be OrdinaryOwnPropertyKeys(O).
     let symbol_keys = ordinary_own_property_keys(obj, context)?;
 
@@ -518,7 +616,6 @@ fn module_namespace_exotic_own_property_keys(
         .downcast_ref::<ModuleNamespace>()
         .js_expect("internal method can only be called on module namespace objects")?;
 
-    // 1. Let exports be O.[[Exports]].
     let exports = obj.exports();
 
     // 3. Return the list-concatenation of exports and symbolKeys.

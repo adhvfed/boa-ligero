@@ -42,7 +42,7 @@ pub mod weak_set;
 
 mod builder;
 
-use builder::BuiltInBuilder;
+pub(crate) use builder::BuiltInBuilder;
 use error::Error;
 use num_traits::Zero;
 
@@ -275,6 +275,7 @@ impl Realm {
         Proxy::init(self);
         ArrayBuffer::init(self);
         SharedArrayBuffer::init(self);
+        crate::module::AbstractModuleSource::init(self);
         BigInt::init(self);
         Boolean::init(self);
         Date::init(self);

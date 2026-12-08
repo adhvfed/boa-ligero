@@ -748,6 +748,16 @@ pub(crate) fn typed_array_set_element(
 
     // 3. If IsValidIntegerIndex(O, index) is true, then
     let array = obj.borrow();
+    if array
+        .data()
+        .viewed_array_buffer()
+        .as_buffer()
+        .is_immutable()
+    {
+        return Err(JsNativeError::typ()
+            .with_message("Cannot modify an immutable ArrayBuffer")
+            .into());
+    }
     let mut buffer = array.data().viewed_array_buffer().as_buffer_mut();
     let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
         return Ok(());

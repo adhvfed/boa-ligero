@@ -1324,25 +1324,11 @@ fn continue_dyn_import(
         }
     }
 
-    // When the `experimental` feature is disabled, reject any non-evaluation phase.
-    #[cfg(not(feature = "experimental"))]
-    if phase != 0 {
-        let err = JsNativeError::syntax()
-            .with_message("import.defer() and import.source() require the 'experimental' feature")
-            .into();
-        let err = JsError::into_opaque(err, context)?;
-        cap.reject()
-            .call(&JsValue::undefined(), &[err], context)
-            .expect("default `reject` function cannot throw");
-        return Ok(());
-    }
-
     // TODO: For source phase (phase == 2), implement GetModuleSource()
     // 16.2.1.7.2 GetModuleSource ( )
     // Source Text Module Record provides a GetModuleSource implementation
     // that always returns an abrupt completion indicating that a source phase import is not available.
     // 1. Throw a SyntaxError exception.
-    #[cfg(feature = "experimental")]
     if phase == 2 {
         let err = JsNativeError::syntax()
             .with_message("source phase import is not available for this module")
@@ -1377,12 +1363,12 @@ fn continue_dyn_import(
     )
     .build();
 
-    // 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures module, promiseCapability, and onRejected and performs the following steps when called:
+    // 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures module, promiseCapability, phase, and onRejected and performs the following steps when called:
     // 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
     let link_evaluate = FunctionObjectBuilder::new(
         context.realm(),
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (module, cap, on_rejected), context| {
+            |_, _, (module, cap, on_rejected, phase), context| {
                 // a. Let link be Completion(module.Link()).
                 // b. If link is an abrupt completion, then
                 if let Err(e) = module.link(context) {
@@ -1395,17 +1381,19 @@ fn continue_dyn_import(
                     return Ok(JsValue::undefined());
                 }
 
-                // c. Let evaluatePromise be module.Evaluate().
-                let evaluate = module.evaluate(context)?;
-
-                // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and promiseCapability and performs the following steps when called:
-                // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
+                // c. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module, promiseCapability, and phase and performs the following steps when called:
+                // d. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
+                let phase_val = *phase;
                 let fulfill = FunctionObjectBuilder::new(
                     context.realm(),
                     NativeFunction::from_copy_closure_with_captures(
-                        |_, _, (module, cap), context| {
-                            // i. Let namespace be GetModuleNamespace(module).
-                            let namespace = module.namespace(context);
+                        |_, _, (module, cap, phase), context| {
+                            // i. Let namespace be GetModuleNamespace(module, phase).
+                            let namespace = if *phase == 1 {
+                                module.deferred_namespace(context)
+                            } else {
+                                module.namespace(context)
+                            };
 
                             // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
                             cap.resolve()
@@ -1415,24 +1403,126 @@ fn continue_dyn_import(
                             // iii. Return unused.
                             Ok(JsValue::undefined())
                         },
-                        (module.clone(), cap.clone()),
+                        (module.clone(), cap.clone(), phase_val),
                     ),
                 )
                 .build();
 
-                // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
-                Promise::perform_promise_then(
-                    &evaluate,
-                    Some(fulfill),
-                    Some(on_rejected.clone()),
-                    None,
-                    context,
-                );
+                if phase_val == 1 {
+                    // Deferred dynamic import (`import.defer()`):
+                    // Only evaluate asynchronous transitive dependencies, then resolve with the
+                    // deferred namespace object.
+                    let async_deps =
+                        module.gather_asynchronous_transitive_dependencies(&mut Vec::new());
+
+                    if async_deps.is_empty() {
+                        let resolved_cap = PromiseCapability::new(
+                            &context.intrinsics().constructors().promise().constructor(),
+                            context,
+                        )
+                        .expect("capability creation must succeed for %Promise%");
+                        resolved_cap
+                            .resolve()
+                            .call(&JsValue::undefined(), &[], context)
+                            .expect("default `resolve` function cannot throw");
+                        let resolved_promise =
+                            crate::object::JsPromise::from_object(resolved_cap.promise().clone())
+                                .expect("promise created from %Promise% is always native");
+                        Promise::perform_promise_then(
+                            &resolved_promise,
+                            Some(fulfill),
+                            Some(on_rejected.clone()),
+                            None,
+                            context,
+                        );
+                    } else {
+                        let mut promises = Vec::with_capacity(async_deps.len());
+                        for dep in async_deps {
+                            promises.push(dep.evaluate(context)?);
+                        }
+                        let state =
+                            boa_gc::Gc::new(boa_gc::GcRefCell::new((promises.len(), false)));
+                        for dep_promise in promises {
+                            let on_dep_fulfilled = FunctionObjectBuilder::new(
+                                context.realm(),
+                                NativeFunction::from_copy_closure_with_captures(
+                                    |_, _, (state, fulfill), context| {
+                                        let should_fulfill = {
+                                            let mut guard = state.borrow_mut();
+                                            if guard.1 {
+                                                false
+                                            } else {
+                                                guard.0 -= 1;
+                                                if guard.0 == 0 {
+                                                    guard.1 = true;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        };
+                                        if should_fulfill {
+                                            fulfill.call(&JsValue::undefined(), &[], context)?;
+                                        }
+                                        Ok(JsValue::undefined())
+                                    },
+                                    (state.clone(), fulfill.clone()),
+                                ),
+                            )
+                            .build();
+                            let on_dep_rejected = FunctionObjectBuilder::new(
+                                context.realm(),
+                                NativeFunction::from_copy_closure_with_captures(
+                                    |_, args, (state, on_rejected), context| {
+                                        let should_reject = {
+                                            let mut guard = state.borrow_mut();
+                                            if guard.1 {
+                                                false
+                                            } else {
+                                                guard.1 = true;
+                                                true
+                                            }
+                                        };
+                                        if should_reject {
+                                            on_rejected.call(
+                                                &JsValue::undefined(),
+                                                args,
+                                                context,
+                                            )?;
+                                        }
+                                        Ok(JsValue::undefined())
+                                    },
+                                    (state.clone(), on_rejected.clone()),
+                                ),
+                            )
+                            .build();
+                            Promise::perform_promise_then(
+                                &dep_promise,
+                                Some(on_dep_fulfilled),
+                                Some(on_dep_rejected),
+                                None,
+                                context,
+                            );
+                        }
+                    }
+                } else {
+                    // c. Let evaluatePromise be module.Evaluate().
+                    let evaluate = module.evaluate(context)?;
+
+                    // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
+                    Promise::perform_promise_then(
+                        &evaluate,
+                        Some(fulfill),
+                        Some(on_rejected.clone()),
+                        None,
+                        context,
+                    );
+                }
 
                 // g. Return unused.
                 Ok(JsValue::undefined())
             },
-            (module.clone(), cap.clone(), on_rejected.clone()),
+            (module.clone(), cap.clone(), on_rejected.clone(), phase),
         ),
     )
     .build();

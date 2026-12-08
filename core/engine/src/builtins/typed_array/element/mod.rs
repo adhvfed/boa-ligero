@@ -362,7 +362,10 @@ element!(
 element!(
     Float16,
     AtomicU16,
-    from_js: |value: &JsValue, context| value.to_f16(context).map(Float16),
+    from_js: |value: &JsValue, context| value
+        .to_number(context)
+        .map(crate::builtins::math::f64_to_f16)
+        .map(Float16),
     from_plain: |a: u16| Float16(float16::f16::from_bits(a)),
     to_plain: |f: Float16| f.0.to_bits(),
     to_be: |this: Float16| Float16(float16::f16::from_bits(this.0.to_bits().to_be())),

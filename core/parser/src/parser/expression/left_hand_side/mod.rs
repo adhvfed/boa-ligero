@@ -131,7 +131,10 @@ where
                 if let Some(dot) = cursor.peek(1, interner)?
                     && dot.kind() == &TokenKind::Punctuator(Punctuator::Dot)
                     && let Some(ident_tok) = cursor.peek(2, interner)?
-                    && let TokenKind::IdentifierName((sym, _)) = ident_tok.kind()
+                    && let TokenKind::IdentifierName((
+                        sym,
+                        crate::lexer::token::ContainsEscapeSequence(false),
+                    )) = ident_tok.kind()
                 {
                     let phase = match *sym {
                         Sym::DEFER => Some(ImportPhase::Defer),

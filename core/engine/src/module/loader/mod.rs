@@ -488,9 +488,12 @@ impl ModuleLoader for SimpleModuleLoader {
                 .extension()
                 .is_some_and(|ext| ext.to_string_lossy() == "json")
             {
-                let is_valid_json_or_text_type = module_type
-                    .is_some_and(|t| t == &js_string!("json") || t == &js_string!("text"));
-                if !is_valid_json_or_text_type {
+                let is_valid_json_type = module_type.is_some_and(|t| {
+                    t == &js_string!("json")
+                        || t == &js_string!("text")
+                        || t == &js_string!("bytes")
+                });
+                if !is_valid_json_type {
                     return Err(JsNativeError::typ()
                         .with_message(format!(
                             "module `{short_path}` needs an import attribute of type \"json\""
@@ -529,6 +532,20 @@ impl ModuleLoader for SimpleModuleLoader {
                         let text_content = String::from_utf8_lossy(&bytes);
                         let text_string = js_string!(text_content.as_ref());
                         Module::from_value_as_default(text_string.into(), &mut context.borrow_mut())
+                    }
+                    "bytes" => {
+                        // Load as bytes module (CreateBytesModule)
+                        let bytes = std::fs::read(&path).map_err(|err| {
+                            JsNativeError::typ()
+                                .with_message(format!("could not open file `{short_path}`"))
+                                .with_cause(JsError::from_rust(err))
+                        })?;
+                        let mut ctx = context.borrow_mut();
+                        let uint8_array =
+                            crate::builtins::typed_array::Uint8Array::from_immutable_bytes(
+                                &bytes, &mut ctx,
+                            )?;
+                        Module::from_value_as_default(uint8_array.into(), &mut ctx)
                     }
                     other => {
                         // Unknown module type
