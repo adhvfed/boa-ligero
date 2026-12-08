@@ -239,6 +239,21 @@ impl IndexedProperties {
         vec: &mut ThinVec<JsValue>,
         cascade: &boa_gc::CascadeSink,
     ) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_dense_element_slow(slot: *mut JsValue) {
+            // SAFETY: Caller guarantees `*slot` is a non-object heap pointer or final-ref string
+            // that will not be dropped again.
+            unsafe {
+                let value = &mut *slot;
+                if value.is_string() {
+                    value.drop_string_in_place();
+                } else {
+                    std::ptr::drop_in_place(value);
+                }
+            }
+        }
+
         let len = vec.len();
         if len > 0 {
             let data = vec.as_mut_ptr();
@@ -252,14 +267,8 @@ impl IndexedProperties {
             while slot < end {
                 // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
                 if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
-                    let value = unsafe { &mut *slot };
-                    if value.is_string() {
-                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                        unsafe { value.drop_string_in_place() };
-                    } else {
-                        // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                        unsafe { std::ptr::drop_in_place(value) };
-                    }
+                    // SAFETY: `*slot` holds a non-object pointer or final-ref string.
+                    unsafe { drop_dense_element_slow(slot) };
                 }
                 // SAFETY: `slot < end`, advancing within `data..=end`.
                 slot = unsafe { slot.add(1) };

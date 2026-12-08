@@ -143,6 +143,21 @@ impl MappedArguments {
         list
     }
 
+    /// Copy a contiguous range of own indexed values into a pre-allocated slice.
+    pub(crate) fn copy_dense_arguments_into(&self, values: &[JsValue], out: &mut [JsValue]) {
+        debug_assert_eq!(values.len(), out.len());
+        let mapped_len = self.binding_indices.len().min(values.len());
+        for (slot, (value, binding)) in out[..mapped_len]
+            .iter_mut()
+            .zip(values[..mapped_len].iter().zip(&self.binding_indices))
+        {
+            *slot = binding
+                .and_then(|index| self.environment.get(index))
+                .unwrap_or_else(|| value.clone());
+        }
+        out[mapped_len..].clone_from_slice(&values[mapped_len..]);
+    }
+
     /// Set the value of the binding at the given index in the function environment.
     ///
     /// Note: This function is the abstract setter closure described in 10.4.4.7.2 `MakeArgSetter ( name, env )`

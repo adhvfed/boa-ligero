@@ -237,9 +237,7 @@ impl<K: Trace + ?Sized, V: Trace> JsData for WeakMap<K, V> {}
 ///
 ///
 /// Use [`ObjectData::new`] to construct safely. Inner data is accessible via [`AsRef`] and [`AsMut`].
-#[derive(Debug, Finalize, Trace)]
-// SAFETY: This does not implement drop, so this is safe.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Finalize)]
 #[repr(C, align(8))]
 #[non_exhaustive]
 pub(crate) struct ObjectData<T: ?Sized> {
@@ -248,6 +246,33 @@ pub(crate) struct ObjectData<T: ?Sized> {
     //
     // It is fine if we have as_ref/as_mut to it or any access.
     data: T,
+}
+
+// SAFETY: `ObjectData<T>` is a transparent wrapper around `data: T` with no `Drop` impl,
+// forwarding all GC tracing, finalization, and sweep-drop hooks directly to `T`.
+unsafe impl<T: Trace + ?Sized> Trace for ObjectData<T> {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Forwarding trace to `self.data`.
+        unsafe { Trace::trace(&self.data, tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to `self.data`.
+        unsafe { Trace::trace_non_roots(&self.data) };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.data);
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep_in_place(&mut self, cascade: &boa_gc::CascadeSink) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe { self.data.finalize_and_drop_in_sweep_in_place(cascade) };
+    }
 }
 
 impl<T: Default> Default for ObjectData<T> {

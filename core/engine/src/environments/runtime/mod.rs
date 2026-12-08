@@ -169,6 +169,24 @@ impl EnvironmentParent {
         }
     }
 
+    /// Finalizes this parent link directly through a register-resident [`boa_gc::CascadeCursor`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        match self {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => {
+                cursor.finalize_likely_shared_gc(env);
+            }
+            Self::Declarative(Environment::Object(_)) => {
+                // SAFETY: `EnvironmentParent::Declarative` is only constructed with
+                // `Environment::Declarative(_)`.
+                unsafe { std::hint::unreachable_unchecked() }
+            }
+            Self::Object(node) => cursor.finalize_likely_shared_gc(node),
+        }
+    }
+
     /// Marks this parent link without a mark-stack capacity check.
     ///
     /// # Safety
@@ -191,6 +209,21 @@ impl EnvironmentParent {
             Self::Object(node) => {
                 // SAFETY: Caller guarantees capacity for at least 1 entry.
                 unsafe { cursor.enqueue_gc_unchecked(node) };
+            }
+        }
+    }
+
+    /// Decrements non-root count on this parent link inline without extra `Environment` dispatch.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_non_roots_inline(&self) {
+        // SAFETY: Forwarding trace_non_roots to the active `Gc` pointer.
+        unsafe {
+            match self {
+                Self::None => {}
+                Self::Declarative(Environment::Declarative(env)) => Trace::trace_non_roots(env),
+                Self::Declarative(Environment::Object(_)) => std::hint::unreachable_unchecked(),
+                Self::Object(node) => Trace::trace_non_roots(node),
             }
         }
     }
@@ -279,14 +312,7 @@ unsafe impl Trace for EnvironmentStackTip {
     #[inline]
     unsafe fn trace_non_roots(&self) {
         // SAFETY: Forwarding trace_non_roots to active variant.
-        unsafe {
-            match self {
-                Self::None => {}
-                Self::Declarative(env) => Trace::trace_non_roots(env),
-                Self::Object(node) => Trace::trace_non_roots(node),
-                Self::WithPrivate(wp) => Trace::trace_non_roots(wp),
-            }
-        }
+        unsafe { self.trace_non_roots_inline() };
     }
 
     #[inline]
@@ -313,6 +339,62 @@ unsafe impl Trace for EnvironmentStackTip {
 }
 
 impl EnvironmentStackTip {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn trace_unchecked(&self, cursor: &mut MarkCursor<'_>) {
+        match self {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => {
+                // SAFETY: Caller guarantees capacity for at least 1 entry.
+                unsafe { cursor.enqueue_gc_unchecked(env) };
+            }
+            Self::Declarative(Environment::Object(_)) => {
+                // SAFETY: `EnvironmentStackTip::Declarative` is only constructed with
+                // `Environment::Declarative(_)`.
+                unsafe { std::hint::unreachable_unchecked() }
+            }
+            Self::Object(node) => {
+                // SAFETY: Caller guarantees capacity for at least 1 entry.
+                unsafe { cursor.enqueue_gc_unchecked(node) };
+            }
+            Self::WithPrivate(wp) => {
+                // SAFETY: Caller guarantees capacity for at least 1 entry.
+                unsafe { cursor.enqueue_gc_unchecked(wp) };
+            }
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn trace_non_roots_inline(&self) {
+        // SAFETY: Forwarding trace_non_roots to the active `Gc` pointer.
+        unsafe {
+            match self {
+                Self::None => {}
+                Self::Declarative(Environment::Declarative(env)) => Trace::trace_non_roots(env),
+                Self::Declarative(Environment::Object(_)) => std::hint::unreachable_unchecked(),
+                Self::Object(node) => Trace::trace_non_roots(node),
+                Self::WithPrivate(wp) => Trace::trace_non_roots(wp),
+            }
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        match self {
+            Self::None => {}
+            Self::Declarative(Environment::Declarative(env)) => cursor.finalize_gc(env),
+            Self::Declarative(Environment::Object(_)) => {
+                // SAFETY: `EnvironmentStackTip::Declarative` is only constructed with
+                // `Environment::Declarative(_)`.
+                unsafe { std::hint::unreachable_unchecked() }
+            }
+            Self::Object(node) => cursor.finalize_gc(node),
+            Self::WithPrivate(wp) => cursor.finalize_gc(wp),
+        }
+    }
+
     #[inline]
     fn from_parent(parent: EnvironmentParent) -> Self {
         match parent {
@@ -368,13 +450,22 @@ impl EnvironmentStackTip {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn take_parent_with_private(
+        wp: Gc<EnvironmentStackWithPrivate>,
+    ) -> (EnvironmentParent, Option<Gc<PrivateEnvironmentNode>>) {
+        (wp.tip.clone(), Some(wp.private_tip.clone()))
+    }
+
     #[inline]
     fn take_parent(&mut self) -> (EnvironmentParent, Option<Gc<PrivateEnvironmentNode>>) {
         match std::mem::replace(self, Self::None) {
             Self::None => (EnvironmentParent::None, None),
             Self::Declarative(env) => (EnvironmentParent::Declarative(env), None),
             Self::Object(node) => (EnvironmentParent::Object(node), None),
-            Self::WithPrivate(wp) => (wp.tip.clone(), Some(wp.private_tip.clone())),
+            Self::WithPrivate(wp) => Self::take_parent_with_private(wp),
         }
     }
 
@@ -397,16 +488,82 @@ impl EnvironmentStackTip {
 /// The global declarative environment is NOT stored here — it lives in the
 /// [`crate::realm::Realm`] and is accessed via `frame.realm.environment()`.
 /// This avoids a `Gc` clone on every function call.
-#[derive(Clone, Debug, Trace, Finalize)]
-// SAFETY: The environment handles manage their own drops.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Debug, Finalize)]
 pub(crate) struct EnvironmentStack {
     /// The tip (most recently pushed) environment in the chain.
     tip: EnvironmentStackTip,
 
     /// Number of environments in the chain (not counting global).
-    #[unsafe_ignore_trace]
     depth: u32,
+}
+
+// SAFETY: Traces and finalizes `tip`; `depth` is a primitive `u32`.
+unsafe impl Trace for EnvironmentStack {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Forwarding trace to `tip`.
+        unsafe { Trace::trace(&self.tip, tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Forwarding trace_non_roots to `tip`.
+        unsafe { self.tip.trace_non_roots_inline() };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.tip);
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe {
+            <EnvironmentStackTip as Trace>::finalize_and_drop_in_sweep(
+                &raw mut (*this).tip,
+                cascade,
+            );
+        }
+    }
+}
+
+impl EnvironmentStack {
+    /// Marks the tip environment without a mark-stack capacity check.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut MarkCursor<'_>) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.tip.trace_unchecked(cursor) };
+    }
+
+    /// Decrements non-root count on the tip environment inline.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called as part of GC non-root tracing.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn trace_non_roots_inline(&self) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.tip.trace_non_roots_inline() };
+    }
+
+    /// Finalizes the tip environment through a register-resident [`boa_gc::CascadeCursor`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        self.tip.finalize_with_cascade_cursor(cursor);
+    }
 }
 
 const _: () = assert!(size_of::<EnvironmentStack>() == 24);
@@ -521,6 +678,25 @@ impl EnvironmentStack {
         self.depth as usize
     }
 
+    #[cold]
+    #[inline(never)]
+    fn get_slow_parent(mut current: &EnvironmentParent, mut rem: usize) -> Option<&Environment> {
+        while rem > 1 {
+            current = current.parent();
+            rem -= 1;
+        }
+        current.env()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_slow_tip(&self, steps: usize) -> Option<&Environment> {
+        if steps == 0 {
+            return self.tip.env();
+        }
+        Self::get_slow_parent(self.tip.parent(), steps)
+    }
+
     /// Get the environment at the given absolute index (0-based from root).
     ///
     /// Index 0 is the deepest (first pushed) environment in the chain.
@@ -533,14 +709,36 @@ impl EnvironmentStack {
             return None;
         }
         let steps = depth - 1 - index;
-        if steps == 0 {
-            return self.tip.env();
+        if let EnvironmentStackTip::Declarative(env) = &self.tip {
+            if steps == 0 {
+                return Some(env);
+            }
+            let Environment::Declarative(decl) = env else {
+                // SAFETY: `EnvironmentStackTip::Declarative` is only constructed with
+                // `Environment::Declarative(_)`.
+                unsafe { std::hint::unreachable_unchecked() }
+            };
+            let mut decl = decl;
+            let mut rem = steps;
+            loop {
+                match decl.parent() {
+                    EnvironmentParent::Declarative(parent_env) => {
+                        rem -= 1;
+                        if rem == 0 {
+                            return Some(parent_env);
+                        }
+                        let Environment::Declarative(parent_decl) = parent_env else {
+                            // SAFETY: `EnvironmentParent::Declarative` is only constructed with
+                            // `Environment::Declarative(_)`.
+                            unsafe { std::hint::unreachable_unchecked() }
+                        };
+                        decl = parent_decl;
+                    }
+                    other => return Self::get_slow_parent(other, rem),
+                }
+            }
         }
-        let mut current = self.tip.parent();
-        for _ in 1..steps {
-            current = current.parent();
-        }
-        current.env()
+        self.get_slow_tip(steps)
     }
 
     /// Iterate from tip (most recent) toward root (oldest).
@@ -695,13 +893,25 @@ impl EnvironmentStack {
                 })
             }
         };
-        self.tip = EnvironmentStackTip::from_parent_and_private(
-            EnvironmentParent::Declarative(Environment::Declarative(gc)),
-            private_tip,
-        );
+        self.set_declarative_tip(gc, private_tip);
         self.depth += 1;
 
         index
+    }
+
+    #[inline]
+    fn set_declarative_tip(
+        &mut self,
+        gc: Gc<DeclarativeEnvironment>,
+        private_tip: Option<Gc<PrivateEnvironmentNode>>,
+    ) {
+        self.tip = match private_tip {
+            None => EnvironmentStackTip::Declarative(Environment::Declarative(gc)),
+            Some(private_tip) => EnvironmentStackTip::with_private(
+                EnvironmentParent::Declarative(Environment::Declarative(gc)),
+                private_tip,
+            ),
+        };
     }
 
     /// Push a function environment on the environments stack.
@@ -774,10 +984,7 @@ impl EnvironmentStack {
                     })
                 }
             };
-        self.tip = EnvironmentStackTip::from_parent_and_private(
-            EnvironmentParent::Declarative(Environment::Declarative(gc)),
-            private_tip,
-        );
+        self.set_declarative_tip(gc, private_tip);
         self.depth += 1;
     }
 
@@ -801,10 +1008,7 @@ impl EnvironmentStack {
                 ));
             })
         };
-        self.tip = EnvironmentStackTip::from_parent_and_private(
-            EnvironmentParent::Declarative(Environment::Declarative(gc)),
-            private_tip,
-        );
+        self.set_declarative_tip(gc, private_tip);
         self.depth += 1;
     }
 
@@ -820,19 +1024,30 @@ impl EnvironmentStack {
         panic!("must be declarative environment")
     }
 
-    /// Pop environment from the environments stack.
-    #[inline]
-    pub(crate) fn pop(&mut self) {
-        if self.depth == 0 {
-            Self::pop_empty_panic();
-        }
+    #[cold]
+    #[inline(never)]
+    fn pop_slow(&mut self) {
         let private_tip = match &self.tip {
             EnvironmentStackTip::WithPrivate(wp) => Some(wp.private_tip.clone()),
             _ => None,
         };
         let next = self.tip.parent().clone();
         self.tip = EnvironmentStackTip::from_parent_and_private(next, private_tip);
+    }
+
+    /// Pop environment from the environments stack.
+    #[inline]
+    pub(crate) fn pop(&mut self) {
+        if self.depth == 0 {
+            Self::pop_empty_panic();
+        }
         self.depth -= 1;
+        if let EnvironmentStackTip::Declarative(Environment::Declarative(decl)) = &self.tip {
+            let next = EnvironmentStackTip::from_parent(decl.parent().clone());
+            self.tip = next;
+            return;
+        }
+        self.pop_slow();
     }
 
     /// Get the most outer environment.

@@ -508,14 +508,39 @@ impl CompactBindings {
         inner.jit_write_slot_heap(idx, value)
     }
 
-    /// Finalizes and drops all bindings and releases backing storage in a single sweep pass.
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_binding_value_slow_in_sweep(value: &mut JsValue) {
+        if value.is_string() {
+            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+            unsafe { value.drop_string_in_place() };
+        } else {
+            // SAFETY: Non-object heap value dropped once before releasing lease.
+            unsafe { ptr::drop_in_place(value) };
+        }
+    }
+
+    /// Finalizes and drops all bindings and releases backing storage using an active
+    /// [`boa_gc::CascadeCursor`].
     ///
     /// # Safety
     ///
     /// Must be called at most once during GC sweep (`!boa_gc::finalizer_safe()`); `self` must
     /// not be used or dropped afterwards.
-    #[inline]
-    pub(crate) unsafe fn finalize_and_drop_in_sweep(&mut self, cascade: &boa_gc::CascadeSink) {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn finalize_and_drop_with_cursor(
+        &mut self,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
+    ) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn release_inline_lease(data: NonNull<u8>) {
+            // SAFETY: Inline storage owns a single `RawTrailingStorage` lease.
+            unsafe { drop(RawTrailingStorage::from_raw(data)) };
+        }
+
         let inner = self.inner.get_mut();
         if inner.is_inline() {
             let mut mask = inner.init_mask;
@@ -523,27 +548,20 @@ impl CompactBindings {
             let base = inner.inline_ptr().cast::<JsValue>();
             #[cfg(not(feature = "trace"))]
             {
-                let mut cursor = cascade.cursor();
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     // SAFETY: Bit `idx` was set in `init_mask`.
                     let value = unsafe { &mut *base.add(idx) };
-                    if !unsafe { value.try_finalize_in_sweep_fast(&mut cursor) } {
-                        if value.is_string() {
-                            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                            unsafe { value.drop_string_in_place() };
-                        } else {
-                            // SAFETY: Non-object heap value dropped once before releasing lease.
-                            unsafe { ptr::drop_in_place(value) };
-                        }
+                    if !unsafe { value.try_finalize_in_sweep_fast(cursor) } {
+                        // SAFETY: `try_finalize_in_sweep_fast` returned `false`.
+                        unsafe { Self::drop_binding_value_slow_in_sweep(value) };
                     }
                 }
-                cursor.finish();
             }
             #[cfg(feature = "trace")]
             {
-                let _ = cascade;
+                let _ = cursor;
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
@@ -555,26 +573,41 @@ impl CompactBindings {
             }
             inner.len_and_tag = 0;
             // SAFETY: Inline storage owns a single `RawTrailingStorage` lease.
-            unsafe { drop(RawTrailingStorage::from_raw(inner.data)) };
+            unsafe { release_inline_lease(inner.data) };
         } else if inner.len_and_tag != 0 {
             // SAFETY: Forwarded to caller's contract.
             unsafe { inner.finalize_and_drop_heap_in_sweep() };
         }
     }
 
+    /// Finalizes and drops all bindings and releases backing storage in a single sweep pass.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during GC sweep (`!boa_gc::finalizer_safe()`); `self` must
+    /// not be used or dropped afterwards.
+    #[inline]
+    pub(crate) unsafe fn finalize_and_drop_in_sweep(&mut self, cascade: &boa_gc::CascadeSink) {
+        let mut cursor = cascade.cursor();
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.finalize_and_drop_with_cursor(&mut cursor) };
+        cursor.finish();
+    }
+
     /// Finalizes and drops all bindings for an extended arena `GcBox` whose trailing payload sits
-    /// at `own_payload`, returning what remains of the slot.
+    /// at `own_payload`, using an active [`boa_gc::CascadeCursor`].
     ///
     /// # Safety
     ///
     /// Must be called at most once during GC sweep (`!boa_gc::finalizer_safe()`); `own_payload`
     /// must be the enclosing extended `GcBox`'s trailing payload address, and `self` must not be
     /// used or dropped afterwards.
-    #[inline]
-    pub(crate) unsafe fn finalize_and_drop_extended_in_sweep(
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn finalize_and_drop_extended_with_cursor(
         &mut self,
         own_payload: NonNull<u8>,
-        cascade: &boa_gc::CascadeSink,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
     ) -> boa_gc::DropStorage {
         #[cold]
         #[inline(never)]
@@ -599,27 +632,20 @@ impl CompactBindings {
             let base = inner.inline_ptr().cast::<JsValue>();
             #[cfg(not(feature = "trace"))]
             {
-                let mut cursor = cascade.cursor();
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     // SAFETY: Bit `idx` was set in `init_mask`.
                     let value = unsafe { &mut *base.add(idx) };
-                    if !unsafe { value.try_finalize_in_sweep_fast(&mut cursor) } {
-                        if value.is_string() {
-                            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                            unsafe { value.drop_string_in_place() };
-                        } else {
-                            // SAFETY: Non-object heap value dropped once before releasing lease.
-                            unsafe { ptr::drop_in_place(value) };
-                        }
+                    if !unsafe { value.try_finalize_in_sweep_fast(cursor) } {
+                        // SAFETY: `try_finalize_in_sweep_fast` returned `false`.
+                        unsafe { Self::drop_binding_value_slow_in_sweep(value) };
                     }
                 }
-                cursor.finish();
             }
             #[cfg(feature = "trace")]
             {
-                let _ = cascade;
+                let _ = cursor;
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
@@ -635,6 +661,28 @@ impl CompactBindings {
         }
         // SAFETY: Either non-own inline lease, heap storage, or empty bindings.
         unsafe { release_non_own(inner, own_payload) }
+    }
+
+    /// Finalizes and drops all bindings for an extended arena `GcBox` whose trailing payload sits
+    /// at `own_payload`, returning what remains of the slot.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during GC sweep (`!boa_gc::finalizer_safe()`); `own_payload`
+    /// must be the enclosing extended `GcBox`'s trailing payload address, and `self` must not be
+    /// used or dropped afterwards.
+    #[inline]
+    pub(crate) unsafe fn finalize_and_drop_extended_in_sweep(
+        &mut self,
+        own_payload: NonNull<u8>,
+        cascade: &boa_gc::CascadeSink,
+    ) -> boa_gc::DropStorage {
+        let mut cursor = cascade.cursor();
+        // SAFETY: Forwarded to caller's contract.
+        let storage =
+            unsafe { self.finalize_and_drop_extended_with_cursor(own_payload, &mut cursor) };
+        cursor.finish();
+        storage
     }
 }
 
@@ -912,10 +960,64 @@ unsafe impl Trace for DeclarativeEnvironment {
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        // SAFETY: Forwarding trace_non_roots to `kind` and `parent`.
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_non_roots_rare(env: &DeclarativeEnvironment) {
+            // SAFETY: Forwarding trace_non_roots to heap-backed or rare environment kinds and parent.
+            unsafe {
+                Trace::trace_non_roots(&env.kind);
+                Trace::trace_non_roots(&env.parent);
+            }
+        }
+
+        // SAFETY: Tracing non-roots does not mutate `CompactBindings` or `FunctionSlots`.
         unsafe {
-            Trace::trace_non_roots(&self.kind);
-            Trace::trace_non_roots(&self.parent);
+            match &self.kind {
+                DeclarativeEnvironmentKind::Function(inner) => {
+                    let bindings = &*inner.bindings().inner.get();
+                    if !bindings.is_inline() && bindings.len_and_tag != 0 {
+                        trace_non_roots_rare(self);
+                        return;
+                    }
+                    let mut mask = bindings.init_mask;
+                    if mask != 0 {
+                        let base = bindings.inline_ptr().cast::<JsValue>();
+                        while mask != 0 {
+                            let idx = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            // SAFETY: Bit `idx` is set in `init_mask`.
+                            if let Some(object) = (&*base.add(idx)).as_object_borrowed() {
+                                Trace::trace_non_roots(&*object);
+                            }
+                        }
+                    }
+                    inner.slots().trace_non_roots_inline();
+                    self.parent.trace_non_roots_inline();
+                }
+                DeclarativeEnvironmentKind::Lexical(inner) => {
+                    let bindings = &*inner.bindings().inner.get();
+                    if !bindings.is_inline() && bindings.len_and_tag != 0 {
+                        trace_non_roots_rare(self);
+                        return;
+                    }
+                    let mut mask = bindings.init_mask;
+                    if mask != 0 {
+                        let base = bindings.inline_ptr().cast::<JsValue>();
+                        while mask != 0 {
+                            let idx = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            // SAFETY: Bit `idx` is set in `init_mask`.
+                            if let Some(object) = (&*base.add(idx)).as_object_borrowed() {
+                                Trace::trace_non_roots(&*object);
+                            }
+                        }
+                    }
+                    self.parent.trace_non_roots_inline();
+                }
+                DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
+                    trace_non_roots_rare(self);
+                }
+            }
         }
     }
 
@@ -927,16 +1029,43 @@ unsafe impl Trace for DeclarativeEnvironment {
 
     #[inline]
     unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_rare_env(env: *mut DeclarativeEnvironment, cascade: &boa_gc::CascadeSink) {
+            // SAFETY: Caller guarantees `env` is swept once and not dropped again.
+            unsafe {
+                Trace::run_finalizer(&(*env).kind);
+                ptr::drop_in_place(&raw mut (*env).kind);
+                (*env).parent.finalize_with_cascade(cascade);
+            }
+        }
+
         // SAFETY: `poisoned` and `with` are `Copy` primitives with no drop glue.
         unsafe {
-            <DeclarativeEnvironmentKind as Trace>::finalize_and_drop_in_sweep(
-                &raw mut (*this).kind,
-                cascade,
-            );
-            <EnvironmentParent as Trace>::finalize_and_drop_in_sweep(
-                &raw mut (*this).parent,
-                cascade,
-            );
+            let env = &mut *this;
+            match &mut env.kind {
+                DeclarativeEnvironmentKind::Function(inner) => {
+                    let mut cursor = cascade.cursor();
+                    inner
+                        .bindings_mut()
+                        .finalize_and_drop_with_cursor(&mut cursor);
+                    inner.slots_mut().finalize_with_cascade_cursor(&mut cursor);
+                    env.parent.finalize_with_cascade_cursor(&mut cursor);
+                    cursor.finish();
+                    inner.drop_non_gc_fields_in_sweep();
+                }
+                DeclarativeEnvironmentKind::Lexical(inner) => {
+                    let mut cursor = cascade.cursor();
+                    inner
+                        .bindings_mut()
+                        .finalize_and_drop_with_cursor(&mut cursor);
+                    env.parent.finalize_with_cascade_cursor(&mut cursor);
+                    cursor.finish();
+                }
+                DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
+                    drop_rare_env(this, cascade);
+                }
+            }
         }
     }
 
@@ -946,19 +1075,50 @@ unsafe impl Trace for DeclarativeEnvironment {
         own_payload: NonNull<u8>,
         cascade: &boa_gc::CascadeSink,
     ) -> boa_gc::DropStorage {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_rare_env_extended(
+            env: *mut DeclarativeEnvironment,
+            own_payload: NonNull<u8>,
+            cascade: &boa_gc::CascadeSink,
+        ) -> boa_gc::DropStorage {
+            // SAFETY: Caller guarantees `env` is swept once and not dropped again.
+            unsafe {
+                Trace::run_finalizer(&(*env).kind);
+                ptr::drop_in_place(&raw mut (*env).kind);
+                (*env).parent.finalize_with_cascade(cascade);
+                boa_gc::release_dropped_head_from_payload(own_payload)
+            }
+        }
+
         // SAFETY: `poisoned` and `with` are `Copy` primitives with no drop glue.
         unsafe {
-            let storage =
-                <DeclarativeEnvironmentKind as Trace>::finalize_and_drop_extended_in_sweep(
-                    &raw mut (*this).kind,
-                    own_payload,
-                    cascade,
-                );
-            <EnvironmentParent as Trace>::finalize_and_drop_in_sweep(
-                &raw mut (*this).parent,
-                cascade,
-            );
-            storage
+            let env = &mut *this;
+            match &mut env.kind {
+                DeclarativeEnvironmentKind::Function(inner) => {
+                    let mut cursor = cascade.cursor();
+                    let storage = inner
+                        .bindings_mut()
+                        .finalize_and_drop_extended_with_cursor(own_payload, &mut cursor);
+                    inner.slots_mut().finalize_with_cascade_cursor(&mut cursor);
+                    env.parent.finalize_with_cascade_cursor(&mut cursor);
+                    cursor.finish();
+                    inner.drop_non_gc_fields_in_sweep();
+                    storage
+                }
+                DeclarativeEnvironmentKind::Lexical(inner) => {
+                    let mut cursor = cascade.cursor();
+                    let storage = inner
+                        .bindings_mut()
+                        .finalize_and_drop_extended_with_cursor(own_payload, &mut cursor);
+                    env.parent.finalize_with_cascade_cursor(&mut cursor);
+                    cursor.finish();
+                    storage
+                }
+                DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
+                    drop_rare_env_extended(this, own_payload, cascade)
+                }
+            }
         }
     }
 }

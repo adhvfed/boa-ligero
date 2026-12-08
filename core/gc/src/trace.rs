@@ -392,6 +392,28 @@ pub unsafe trait Trace: Finalize {
         }
     }
 
+    /// Finalizes and drops `self` in place during GC sweep (`!crate::finalizer_safe()`) when no
+    /// unreachable object in the collection can resurrect.
+    ///
+    /// Unlike [`Self::finalize_and_drop_in_sweep`], this method does not require `Self: Sized`,
+    /// allowing unsized wrapper types such as `ObjectData<T: ?Sized>` to forward sweep drop
+    /// specialization to `T`.
+    ///
+    /// # Safety
+    ///
+    /// - Must be called at most once, only while `!crate::finalizer_safe()`.
+    /// - `self` must not be read or dropped afterwards.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep_in_place(&mut self, _cascade: &crate::CascadeSink) {
+        // SAFETY: Caller guarantees `self` is initialized during sweep and will not be used or
+        // dropped afterwards.
+        unsafe {
+            Self::run_finalizer(self);
+            std::ptr::drop_in_place(self);
+        }
+    }
+
     /// Finalizes and drops `*this` inside an extended arena `GcBox<Self>` whose trailing
     /// payload sits at `own_payload`, returning what remains of the slot.
     ///

@@ -235,6 +235,22 @@ impl GcHeader {
         next == 0
     }
 
+    /// Decrements the reference count when `raw_ref_count > 1` (shared or resurrecting) and
+    /// returns `true`. Returns `false` without modifying `ref_count` when `raw_ref_count == 1`
+    /// (last reference to a non-resurrecting box), allowing callers to defer the final decrement.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn try_dec_shared_ref_count(&self) -> bool {
+        let rc = self.ref_count.get();
+        debug_assert_ne!(rc & REF_COUNT_MASK, 0);
+        if rc > 1 {
+            self.ref_count.set(rc - 1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Decrements the reference count and returns `(is_zero, raw_non_root_count)` using adjacent
     /// header reads so codegen can pair them into a single load-pair instruction.
     #[allow(clippy::inline_always)]

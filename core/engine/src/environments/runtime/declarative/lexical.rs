@@ -65,6 +65,11 @@ impl LexicalEnvironment {
         &self.bindings
     }
 
+    #[inline]
+    pub(super) const fn bindings_mut(&mut self) -> &mut CompactBindings {
+        &mut self.bindings
+    }
+
     /// The address of an initialized binding, for optimized code that reads
     /// the value before anything can resize or replace it.
     #[cfg(all(

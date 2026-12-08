@@ -1702,22 +1702,144 @@ impl JsValue {
         let len = obj.length_of_array_like(context)?;
         context.check_loop_iterations(len)?;
 
+        Self::create_list_from_array_like_with_len(&obj, len, element_types, types, context)
+    }
+
+    /// Executes `f` with the elements from `CreateListFromArrayLike(self)`, using a stack buffer
+    /// for small contiguous dense arrays or mapped arguments to avoid heap allocation.
+    pub(crate) fn with_list_from_array_like<R>(
+        &self,
+        context: &mut Context,
+        f: impl FnOnce(&[JsValue], &mut Context) -> JsResult<R>,
+    ) -> JsResult<R> {
+        const INLINE_CAP: usize = 8;
+
+        let obj = self.as_object().ok_or_else(|| {
+            JsNativeError::typ().with_message("cannot create list from a primitive")
+        })?;
+
+        let len = obj.length_of_array_like(context)?;
+        context.check_loop_iterations(len)?;
+
+        if len == 0 {
+            return f(&[], context);
+        }
+
+        if let Ok(length) = usize::try_from(len)
+            && length <= INLINE_CAP
+            && let Ok(object) = obj.try_borrow()
+        {
+            let mut inline = [const { JsValue::undefined() }; INLINE_CAP];
+            let filled = match &object.properties().indexed_properties {
+                IndexedProperties::DenseElement(values)
+                | IndexedProperties::DenseReadOnlyElement(values) => {
+                    if let Some(values) = values.get(..length) {
+                        if obj.uses_ordinary_property_reads() {
+                            inline[..length].clone_from_slice(values);
+                            true
+                        } else if let Some(arguments) = obj.downcast_ref::<MappedArguments>() {
+                            arguments.copy_dense_arguments_into(values, &mut inline[..length]);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                IndexedProperties::DenseI32(values) => {
+                    if obj.uses_ordinary_property_reads()
+                        && let Some(values) = values.get(..length)
+                    {
+                        for (slot, &v) in inline[..length].iter_mut().zip(values) {
+                            *slot = JsValue::from(v);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                IndexedProperties::DenseF64(values) => {
+                    if obj.uses_ordinary_property_reads()
+                        && let Some(values) = values.get(..length)
+                    {
+                        for (slot, &v) in inline[..length].iter_mut().zip(values) {
+                            *slot = JsValue::from(v);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            drop(object);
+            if filled {
+                context.consume_loop_iterations(len)?;
+                return f(&inline[..length], context);
+            }
+        }
+
+        let types = &[
+            Type::Undefined,
+            Type::Null,
+            Type::Boolean,
+            Type::String,
+            Type::Symbol,
+            Type::Number,
+            Type::BigInt,
+            Type::Object,
+        ];
+        let list = Self::create_list_from_array_like_with_len(&obj, len, &[], types, context)?;
+        f(&list, context)
+    }
+
+    fn create_list_from_array_like_with_len(
+        obj: &JsObject,
+        len: u64,
+        element_types: &[Type],
+        types: &[Type],
+        context: &mut Context,
+    ) -> JsResult<Vec<JsValue>> {
         // Contiguous own data can be copied without indexed property lookups.
         // Mapped arguments read their live parameter bindings.
         if element_types.is_empty()
-            && let Ok(object) = obj.try_borrow()
-            && let IndexedProperties::DenseElement(values)
-            | IndexedProperties::DenseReadOnlyElement(values) =
-                &object.properties().indexed_properties
             && let Ok(length) = usize::try_from(len)
-            && let Some(values) = values.get(..length)
+            && let Ok(object) = obj.try_borrow()
         {
-            let list = if obj.uses_ordinary_property_reads() {
-                Some(values.to_vec())
-            } else {
-                obj.downcast_ref::<MappedArguments>()
-                    .map(|arguments| arguments.copy_dense_arguments(values))
+            let list = match &object.properties().indexed_properties {
+                IndexedProperties::DenseElement(values)
+                | IndexedProperties::DenseReadOnlyElement(values) => {
+                    values.get(..length).and_then(|values| {
+                        if obj.uses_ordinary_property_reads() {
+                            Some(values.to_vec())
+                        } else {
+                            obj.downcast_ref::<MappedArguments>()
+                                .map(|arguments| arguments.copy_dense_arguments(values))
+                        }
+                    })
+                }
+                IndexedProperties::DenseI32(values) => {
+                    if obj.uses_ordinary_property_reads() {
+                        values
+                            .get(..length)
+                            .map(|values| values.iter().copied().map(JsValue::from).collect())
+                    } else {
+                        None
+                    }
+                }
+                IndexedProperties::DenseF64(values) => {
+                    if obj.uses_ordinary_property_reads() {
+                        values
+                            .get(..length)
+                            .map(|values| values.iter().copied().map(JsValue::from).collect())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             };
+            drop(object);
             if let Some(list) = list {
                 context.consume_loop_iterations(len)?;
                 return Ok(list);

@@ -22,6 +22,38 @@ impl FunctionEnvironment {
     pub(super) const fn bindings(&self) -> &CompactBindings {
         &self.bindings
     }
+
+    #[inline]
+    pub(super) const fn bindings_mut(&mut self) -> &mut CompactBindings {
+        &mut self.bindings
+    }
+
+    #[inline]
+    pub(super) const fn slots_mut(&mut self) -> &mut FunctionSlots {
+        &mut self.slots
+    }
+
+    /// Drops `binding_statuses` (cold) and `scope` during single-pass GC sweep.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during GC sweep; `self` must not be used or dropped afterwards.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn drop_non_gc_fields_in_sweep(&mut self) {
+        #[cold]
+        #[inline(never)]
+        #[allow(clippy::box_collection)]
+        fn drop_statuses(statuses: Box<Vec<BindingStatus>>) {
+            drop(statuses);
+        }
+
+        if let Some(statuses) = self.binding_statuses.get_mut().take() {
+            drop_statuses(statuses);
+        }
+        // SAFETY: Called once during sweep; `self` will not be dropped again.
+        unsafe { ptr::drop_in_place(&raw mut self.scope) };
+    }
 }
 
 impl fmt::Debug for FunctionEnvironment {
@@ -59,7 +91,7 @@ unsafe impl Trace for FunctionEnvironment {
         // SAFETY: Forwarding trace_non_roots to GC-managed fields.
         unsafe {
             Trace::trace_non_roots(&self.bindings);
-            Trace::trace_non_roots(&self.slots);
+            self.slots.trace_non_roots_inline();
         }
     }
 
@@ -74,12 +106,11 @@ unsafe impl Trace for FunctionEnvironment {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe {
             let this = &mut *this;
-            this.bindings.finalize_and_drop_in_sweep(cascade);
-            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots, cascade);
-            if let Some(statuses) = this.binding_statuses.get_mut().take() {
-                drop(statuses);
-            }
-            ptr::drop_in_place(&raw mut this.scope);
+            let mut cursor = cascade.cursor();
+            this.bindings.finalize_and_drop_with_cursor(&mut cursor);
+            this.slots.finalize_with_cascade_cursor(&mut cursor);
+            cursor.finish();
+            this.drop_non_gc_fields_in_sweep();
         }
     }
 
@@ -92,14 +123,13 @@ unsafe impl Trace for FunctionEnvironment {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
         unsafe {
             let this = &mut *this;
+            let mut cursor = cascade.cursor();
             let storage = this
                 .bindings
-                .finalize_and_drop_extended_in_sweep(own_payload, cascade);
-            <FunctionSlots as Trace>::finalize_and_drop_in_sweep(&raw mut this.slots, cascade);
-            if let Some(statuses) = this.binding_statuses.get_mut().take() {
-                drop(statuses);
-            }
-            ptr::drop_in_place(&raw mut this.scope);
+                .finalize_and_drop_extended_with_cursor(own_payload, &mut cursor);
+            this.slots.finalize_with_cascade_cursor(&mut cursor);
+            cursor.finish();
+            this.drop_non_gc_fields_in_sweep();
             storage
         }
     }
@@ -486,6 +516,76 @@ impl FunctionSlots {
             }
         }
     }
+
+    /// Decrements non-root counts on `this`, `function_object`, and `new_target` inline.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called as part of GC non-root tracing.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn trace_non_roots_inline(&self) {
+        // SAFETY: Tracing non-roots does not mutate `this`.
+        unsafe {
+            if let ThisBindingStatus::Initialized(val) = &*self.this.get()
+                && let Some(object) = val.as_object_borrowed()
+            {
+                Trace::trace_non_roots(&*object);
+            }
+            Trace::trace_non_roots(&self.function_object);
+            if let Some(new_target) = &self.new_target {
+                Trace::trace_non_roots(new_target);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_non_object_this(val: &mut JsValue) {
+        if val.is_string() {
+            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
+            unsafe { val.drop_string_in_place() };
+        } else {
+            // SAFETY: Non-object, non-string heap pointer (Symbol/BigInt) dropped once during sweep.
+            unsafe { ptr::drop_in_place(val) };
+        }
+    }
+
+    /// Finalizes `this`, `function_object`, and `new_target` through a single register-resident
+    /// [`boa_gc::CascadeCursor`].
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during GC sweep under `!finalizer_safe()`; `self` must not be
+    /// used or dropped afterwards.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn finalize_with_cascade_cursor(
+        &mut self,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
+    ) {
+        if let ThisBindingStatus::Initialized(val) = self.this.get_mut() {
+            #[cfg(not(feature = "trace"))]
+            {
+                // SAFETY: Single sweep pass under `!finalizer_safe()`; `val` is not dropped again.
+                if !unsafe { val.try_finalize_in_sweep_fast(cursor) } {
+                    // SAFETY: `try_finalize_in_sweep_fast` returned `false`, so `val` needs slow drop.
+                    unsafe { Self::drop_non_object_this(val) };
+                }
+            }
+            #[cfg(feature = "trace")]
+            {
+                Trace::run_finalizer(val);
+                // SAFETY: Dropped once during sweep.
+                unsafe { ptr::drop_in_place(val) };
+            }
+        }
+        self.function_object.finalize_with_cascade_cursor(cursor);
+        if let Some(new_target) = &self.new_target {
+            new_target.finalize_with_cascade_cursor(cursor);
+        }
+    }
 }
 
 // SAFETY: Traces and finalizes `this`, `function_object`, and `new_target`.
@@ -508,14 +608,8 @@ unsafe impl Trace for FunctionSlots {
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        // SAFETY: Tracing non-roots does not mutate `this`.
-        unsafe {
-            Trace::trace_non_roots(&*self.this.get());
-            Trace::trace_non_roots(&self.function_object);
-            if let Some(new_target) = &self.new_target {
-                Trace::trace_non_roots(new_target);
-            }
-        }
+        // SAFETY: Forwarding trace_non_roots to GC-managed fields.
+        unsafe { self.trace_non_roots_inline() };
     }
 
     #[inline]
@@ -531,36 +625,9 @@ unsafe impl Trace for FunctionSlots {
     #[inline]
     unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
         // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
-        let this = unsafe { &mut *this };
-        if let ThisBindingStatus::Initialized(val) = this.this.get_mut() {
-            #[cfg(not(feature = "trace"))]
-            {
-                if val.has_pointer() {
-                    if let Some(object) = val.as_object_borrowed() {
-                        object.finalize_with_cascade(cascade);
-                    } else if val.is_string() {
-                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again on `true`.
-                        if !unsafe { val.try_drop_string_fast() } {
-                            // SAFETY: Final reference to `JsString`; dropped once during sweep.
-                            unsafe { val.drop_string_in_place() };
-                        }
-                    } else {
-                        // SAFETY: Non-object, non-string heap pointer (Symbol/BigInt) dropped once during sweep.
-                        unsafe { ptr::drop_in_place(val) };
-                    }
-                }
-            }
-            #[cfg(feature = "trace")]
-            {
-                Trace::run_finalizer(val);
-                // SAFETY: Dropped once during sweep.
-                unsafe { ptr::drop_in_place(val) };
-            }
-        }
-        this.function_object.finalize_with_cascade(cascade);
-        if let Some(new_target) = &this.new_target {
-            new_target.finalize_with_cascade(cascade);
-        }
+        let mut cursor = cascade.cursor();
+        unsafe { (*this).finalize_with_cascade_cursor(&mut cursor) };
+        cursor.finish();
     }
 }
 

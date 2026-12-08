@@ -1263,6 +1263,7 @@ impl ReleaseSlot {
 /// Batches slot releases per [`Page`] in a small direct-mapped cache, updating each page header
 /// and page state list once per batch instead of once per slot.
 pub(crate) struct ReleaseBatch {
+    occupied: u64,
     slots: [ReleaseSlot; RELEASE_BATCH_SLOTS],
 }
 
@@ -1270,8 +1271,15 @@ impl ReleaseBatch {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
+            occupied: 0,
             slots: [ReleaseSlot::EMPTY; RELEASE_BATCH_SLOTS],
         }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn slot_index(page: NonNull<Page>) -> usize {
+        (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1)
     }
 
     /// Gives back the slot of a box whose value was dropped.
@@ -1303,7 +1311,7 @@ impl ReleaseBatch {
         let page = Page::of(slot);
         // SAFETY: The caller ensures the box is in a page of this arena.
         debug_assert!(!unsafe { page.as_ref() }.raw.get());
-        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        let idx = Self::slot_index(page);
         let entry = &mut self.slots[idx];
         let entry_page = entry.page;
         let entry_head = entry.head;
@@ -1329,7 +1337,8 @@ impl ReleaseBatch {
     pub(crate) unsafe fn release_miss(&mut self, arena: &mut Arena, node: GcErasedPointer) {
         let slot = node.cast::<u8>();
         let page = Page::of(slot);
-        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        let idx = Self::slot_index(page);
+        self.occupied |= 1u64 << idx;
         // SAFETY: Forwarded to caller's contract.
         unsafe { Self::replace_slot(&mut self.slots[idx], arena, page, slot) };
     }
@@ -1396,7 +1405,7 @@ impl ReleaseBatch {
     #[inline(always)]
     unsafe fn push_slot(&mut self, arena: &mut Arena, slot: Slot) {
         let page = Page::of(slot);
-        let idx = (page.addr().get() / PAGE_SIZE) & (RELEASE_BATCH_SLOTS - 1);
+        let idx = Self::slot_index(page);
         let entry = &mut self.slots[idx];
         let entry_page = entry.page;
         let entry_head = entry.head;
@@ -1409,6 +1418,7 @@ impl ReleaseBatch {
             entry.count += 1;
             return;
         }
+        self.occupied |= 1u64 << idx;
         // SAFETY: Forwarded to caller's contract.
         unsafe { Self::replace_slot(entry, arena, page, slot) };
     }
@@ -1420,21 +1430,26 @@ impl ReleaseBatch {
     /// All buffered slots must belong to `arena`.
     #[inline]
     pub(crate) unsafe fn flush(&mut self, arena: &mut Arena) {
-        for entry in &mut self.slots {
-            if let Some(prev_page) = NonNull::new(entry.page) {
-                let head = entry.head;
-                let tail = entry.tail;
-                let count = entry.count;
-                *entry = ReleaseSlot::EMPTY;
-                // SAFETY: Non-null `prev_page` guarantees `head` and `tail` are valid linked slots.
-                unsafe {
-                    arena.release_batch(
-                        prev_page,
-                        NonNull::new_unchecked(head),
-                        NonNull::new_unchecked(tail),
-                        count,
-                    );
-                }
+        let mut mask = self.occupied;
+        self.occupied = 0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let entry = &mut self.slots[idx];
+            // SAFETY: `occupied` only has bits set for slots populated by `replace_slot`.
+            let prev_page = unsafe { NonNull::new_unchecked(entry.page) };
+            let head = entry.head;
+            let tail = entry.tail;
+            let count = entry.count;
+            entry.page = std::ptr::null_mut();
+            // SAFETY: Non-null `prev_page` guarantees `head` and `tail` are valid linked slots.
+            unsafe {
+                arena.release_batch(
+                    prev_page,
+                    NonNull::new_unchecked(head),
+                    NonNull::new_unchecked(tail),
+                    count,
+                );
             }
         }
     }

@@ -351,11 +351,6 @@ impl StrongBuf {
         }
         self.with_vec(|vec| vec.push(ptr));
     }
-
-    #[inline]
-    fn extend(&mut self, iter: impl IntoIterator<Item = GcErasedPointer>) {
-        self.with_vec(|vec| vec.extend(iter));
-    }
 }
 
 impl Drop for StrongBuf {
@@ -551,10 +546,14 @@ pub struct CascadeSink {
 impl CascadeSink {
     /// Minimum pre-reserved cascade buffer capacity (32 `KiB`, reused across collections).
     ///
-    /// LIFO DFS only holds at most tree-depth entries simultaneously; if an extreme wide fan-out
-    /// ever fills this buffer, excess zero-RC children are simply left for the backward scan or
-    /// fused sweep to reclaim cleanly with zero allocation or spilling on the hot drop path.
+    /// If an extreme fan-out ever fills this buffer, excess children fall back to eager
+    /// refcount decrement without allocation or spilling on the hot drop path.
     const MIN_CAPACITY: usize = 4096;
+
+    /// Low-bit pointer tag distinguishing entries pushed via `on_finalize_zero_rc` (whose
+    /// reference count was already decremented to `0` by `Gc::finalize`) from deferred-decrement
+    /// entries pushed directly by `CascadeCursor`/`CascadeSink::finalize_gc`.
+    const ALREADY_DEC_TAG: usize = 1;
 
     #[inline]
     pub(crate) const fn disabled() -> Self {
@@ -569,6 +568,7 @@ impl CascadeSink {
 
     #[inline]
     pub(crate) fn from_vec(mut vec: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
+        const { assert!(align_of::<GcBox<NonTraceable>>() >= 2) };
         debug_assert_eq!(vec.len(), 0);
         debug_assert_ne!(mark_bit, 0);
         if vec.capacity() < Self::MIN_CAPACITY {
@@ -609,32 +609,9 @@ impl CascadeSink {
         self.cur.get() == self.base
     }
 
-    #[inline]
-    pub(crate) fn pop(&self) -> Option<GcErasedPointer> {
-        let cur = self.cur.get();
-        if cur == self.base {
-            return None;
-        }
-        // SAFETY: `cur > self.base`, so `cur - 1` points to an initialized element.
-        let prev = unsafe { cur.sub(1) };
-        self.cur.set(prev);
-        let node = unsafe { prev.read() };
-        if prev > self.base {
-            // Prefetch the next LIFO node's header/vtable (write: will be marked dropped and
-            // linked into the free list) while dropping `node`. On non-Apple targets with 64-byte
-            // cache lines, also prefetch the second cache line (inline property slots).
-            // SAFETY: `prev > self.base`, so `prev - 1` is initialized and allocated.
-            let next_ahead = unsafe { prev.sub(1).read() }.as_ptr().cast::<u8>();
-            prefetch_write(next_ahead);
-            #[cfg(not(target_vendor = "apple"))]
-            prefetch_read(next_ahead.wrapping_add(64));
-        }
-        Some(node)
-    }
-
-    /// Enqueues `node` for immediate Phase 0.5 drop if cascading is active, `node` is unmarked,
-    /// and buffer space remains. Pure leaf code (no calls/spills) so hot `finalize_and_drop`
-    /// vtable functions compile without a stack frame.
+    /// Enqueues an already-zero-RC `node` (from fallback `Gc::finalize` -> `on_finalize_zero_rc`)
+    /// for immediate Phase 0.5 drop if cascading is active, `node` is unmarked, and buffer space
+    /// remains.
     ///
     /// # Safety
     ///
@@ -647,25 +624,40 @@ impl CascadeSink {
             // Disabled sinks have `cur == end == null`, so reaching here implies `mark_bit != 0`.
             // SAFETY: `node` is a valid `GcBox` that has not been released.
             if unsafe { node.as_ref() }.header.raw_non_root_count() != self.mark_bit {
+                // Tag bit 0 so the FIFO drain knows `ref_count` was already decremented to 0.
+                // SAFETY: `node` is aligned to at least 2 bytes, so OR-ing `ALREADY_DEC_TAG`
+                // keeps it non-null and preserves provenance.
+                let tagged = unsafe {
+                    NonNull::new_unchecked(
+                        node.as_ptr().map_addr(|addr| addr | Self::ALREADY_DEC_TAG),
+                    )
+                };
                 // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
                 unsafe {
-                    cur.write(node);
+                    cur.write(tagged);
                     self.cur.set(cur.add(1));
                 }
             }
         }
     }
 
-    /// Decrements `gc`'s reference count during sweep and, if it drops to `0` on a
-    /// non-resurrecting unmarked box during Phase 0.5, pushes it directly onto this sink.
+    /// Queues a deferred reference-count decrement (with write prefetch) during Phase 0.5, or
+    /// decrements directly when cascading is disabled (`fused_sweep`) or the buffer is full.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finalize_gc<T: Trace + ?Sized>(&self, gc: &Gc<T>) {
         let node: GcErasedPointer = gc.inner_ptr.cast();
-        // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
-        if unsafe { node.as_ref() }.header.dec_ref_count_is_zero() {
-            // SAFETY: `node`'s raw `ref_count` just transitioned from `1` to `0`.
-            unsafe { self.enqueue_if_unmarked(node) };
+        let cur = self.cur.get();
+        if cur < self.end {
+            prefetch_write(node.as_ptr().cast::<u8>());
+            // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
+            unsafe {
+                cur.write(node);
+                self.cur.set(cur.add(1));
+            }
+        } else {
+            // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
+            unsafe { node.as_ref() }.header.dec_ref_count();
         }
     }
 
@@ -680,58 +672,72 @@ impl CascadeSink {
             sink: self,
             cur: self.cur.get(),
             end: self.end,
-            mark_bit: self.mark_bit,
         }
     }
 }
 
 /// Register-resident write cursor into [`CascadeSink`].
 ///
-/// Keeps `cur`, `end`, and `mark_bit` in registers across a leaf object's `shape` and inline
-/// property finalization loop so LLVM does not reload/store `CascadeSink`'s fields after every
-/// child `ref_count` store, writing `cur` back once on [`Self::finish`].
+/// Keeps `cur` and `end` in registers across a leaf object's `shape` and inline property
+/// finalization loop so LLVM does not reload/store `CascadeSink`'s fields after every child,
+/// writing `cur` back once on [`Self::finish`].
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct CascadeCursor<'a> {
     sink: &'a CascadeSink,
     cur: *mut GcErasedPointer,
     end: *mut GcErasedPointer,
-    mark_bit: u32,
 }
 
 impl CascadeCursor<'_> {
-    /// Decrements `gc`'s reference count and, if it drops to `0` on an unmarked box while
-    /// cascading with remaining buffer capacity, appends it via the register-resident cursor.
+    /// Queues a deferred decrement (with write prefetch) during Phase 0.5, or decrements directly
+    /// when cascading is disabled or the buffer is full.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finalize_gc<T: Trace + ?Sized>(&mut self, gc: &Gc<T>) {
         self.finalize_erased_ptr(gc.inner_ptr.cast());
     }
 
-    /// Decrements an erased [`GcErased`] handle's reference count via the register-resident cursor.
+    /// Queues a deferred decrement for an erased [`GcErased`] handle via the register-resident
+    /// cursor.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finalize_gc_erased(&mut self, gc: &GcErased) {
         self.finalize_erased_ptr(gc.as_erased_pointer());
     }
 
-    /// Decrements an erased [`GcErased`] handle's reference count, guarding the non-root
-    /// and cascade buffer checks behind the zero-RC branch for shared handles (such as shapes)
-    /// that almost always remain live, without introducing a function call in leaf sweep paths.
+    /// Decrements a likely-shared [`GcErased`] handle (such as a `Shape`) eagerly when
+    /// `raw_ref_count > 1`, deferring only the rare final-reference decrement (`raw_ref_count == 1`)
+    /// onto the cascade queue so shared L1-hot metadata never enters the FIFO.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finalize_likely_shared_erased(&mut self, gc: &GcErased) {
-        let node = gc.as_erased_pointer();
+        self.finalize_likely_shared_ptr(gc.as_erased_pointer());
+    }
+
+    /// Decrements a likely-shared [`Gc`] handle (such as `CodeBlock`, `Realm`, `Script`) eagerly
+    /// when `raw_ref_count > 1`, deferring only the rare final-reference decrement.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn finalize_likely_shared_gc<T: Trace + ?Sized>(&mut self, gc: &Gc<T>) {
+        self.finalize_likely_shared_ptr(gc.inner_ptr.cast());
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn finalize_likely_shared_ptr(&mut self, node: GcErasedPointer) {
         // SAFETY: `node` points to a valid `GcBox` throughout sweep.
         let header = &unsafe { node.as_ref() }.header;
-        if header.dec_ref_count_is_zero() {
-            let nrc = header.raw_non_root_count();
-            if nrc != self.mark_bit && self.cur < self.end {
-                // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer.
+        if !header.try_dec_shared_ref_count() {
+            if self.cur < self.end {
+                // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer;
+                // `node`'s refcount remains `1` until popped by the cascade drain.
                 unsafe {
                     self.cur.write(node);
                     self.cur = self.cur.add(1);
                 }
+            } else {
+                header.dec_ref_count();
             }
         }
     }
@@ -739,16 +745,16 @@ impl CascadeCursor<'_> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn finalize_erased_ptr(&mut self, node: GcErasedPointer) {
-        // SAFETY: `node` points to a valid `GcBox` throughout sweep.
-        let (is_zero, nrc) = unsafe { node.as_ref() }
-            .header
-            .dec_ref_count_with_non_root_count();
-        if is_zero && nrc != self.mark_bit && self.cur < self.end {
+        if self.cur < self.end {
+            prefetch_write(node.as_ptr().cast::<u8>());
             // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer.
             unsafe {
                 self.cur.write(node);
                 self.cur = self.cur.add(1);
             }
+        } else {
+            // SAFETY: `node` points to a valid `GcBox` throughout sweep.
+            unsafe { node.as_ref() }.header.dec_ref_count();
         }
     }
 
@@ -1603,18 +1609,30 @@ impl Collector {
                             Self::compact_dropped(strongs, &mut remaining, &mut remaining_boxed);
                         });
                         if remaining > 0 && !young_only {
-                            let old_vec = if old_partitioned {
-                                &mut unmarked_old
+                            if remaining_boxed == 0
+                                && old_partitioned
+                                && remaining == unmarked_old.len()
+                            {
+                                debug_assert!(unmarked_old.iter().all(|node| {
+                                    // SAFETY: `defer_chunk_free` keeps all dropped arena headers readable.
+                                    unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                                }));
+                                unmarked_old.clear();
+                                remaining = 0;
                             } else {
-                                &mut gc.old_strongs
-                            };
-                            // SAFETY: Same preconditions as above.
-                            unsafe {
-                                Self::compact_dropped(
-                                    old_vec,
-                                    &mut remaining,
-                                    &mut remaining_boxed,
-                                );
+                                let old_vec = if old_partitioned {
+                                    &mut unmarked_old
+                                } else {
+                                    &mut gc.old_strongs
+                                };
+                                // SAFETY: Same preconditions as above.
+                                unsafe {
+                                    Self::compact_dropped(
+                                        old_vec,
+                                        &mut remaining,
+                                        &mut remaining_boxed,
+                                    );
+                                }
                             }
                         }
                         debug_assert_eq!(
@@ -1853,13 +1871,24 @@ impl Collector {
                 && young_survived <= young_count_before / 4
             {
                 let start = gc.old_strongs.len() - young_survived;
-                gc.strongs
-                    .extend(gc.old_strongs.drain(start..).inspect(|node| {
-                        // SAFETY: These are still allocated, marked survivors of this collection.
-                        unsafe { node.as_ref() }
-                            .header
-                            .clear_mark_and_non_root_count();
-                    }));
+                let slice = &gc.old_strongs[start..];
+                let len = slice.len();
+                let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
+                for i in 0..prefetch_limit {
+                    prefetch_write(slice[i + Self::PREFETCH_DIST].as_ptr().cast::<u8>());
+                    // SAFETY: These are still allocated, marked survivors of this collection.
+                    unsafe { slice[i].as_ref() }
+                        .header
+                        .clear_mark_and_non_root_count();
+                }
+                for &node in &slice[prefetch_limit..] {
+                    // SAFETY: These are still allocated, marked survivors of this collection.
+                    unsafe { node.as_ref() }
+                        .header
+                        .clear_mark_and_non_root_count();
+                }
+                gc.strongs.with_vec(|vec| vec.extend_from_slice(slice));
+                gc.old_strongs.truncate(start);
             }
             if high_young_survival {
                 // High young-generation survival (>= 75%): widen the next minor step up to
@@ -1993,7 +2022,7 @@ impl Collector {
         unsafe { dealloc(node) };
     }
 
-    /// Drains the LIFO zero-RC cascade stack populated by dropping a root box in Phase 0.5.
+    /// Drains the FIFO deferred-decrement cascade queue populated by dropping a root box in Phase 0.5.
     ///
     /// Outlined from `pre_sweep_drop_and_drain` so leaf zero-RC roots execute with minimal
     /// callee-saved register pressure.
@@ -2003,10 +2032,44 @@ impl Collector {
         root_freed: usize,
     ) -> (usize, bool) {
         let cascade = ctx.cascade;
+        let base = cascade.base;
+        debug_assert!(cascade.cap >= CascadeSink::MIN_CAPACITY);
+        // SAFETY: `cascade.cap >= MIN_CAPACITY (4096)`, so `end - 512` and `base + cap / 2` are in bounds.
+        let compact_limit = unsafe { cascade.end.sub(512) };
+        let half = unsafe { base.add(cascade.cap / 2) };
+        let mark_bit = cascade.mark_bit;
+
+        let mut head = base;
+        let mut cur = cascade.cur.get();
         let mut freed = root_freed;
         let mut count = 0usize;
         let mut boxed = 0usize;
-        while let Some(node) = cascade.pop() {
+
+        while head < cur {
+            // SAFETY: `head < cur <= end` is initialized.
+            let raw = unsafe { *head };
+            head = unsafe { head.add(1) };
+
+            let node = if raw.as_ptr().addr() & CascadeSink::ALREADY_DEC_TAG == 0 {
+                // SAFETY: Untagged entries are valid `GcBox` pointers with `ref_count >= 1`.
+                let (is_zero, nrc) = unsafe { raw.as_ref() }
+                    .header
+                    .dec_ref_count_with_non_root_count();
+                if !is_zero || nrc == mark_bit {
+                    continue;
+                }
+                raw
+            } else {
+                // SAFETY: Clearing `ALREADY_DEC_TAG` restores the aligned non-null `GcBox` pointer
+                // whose refcount was already decremented to 0 by `Gc::finalize`.
+                unsafe {
+                    NonNull::new_unchecked(
+                        raw.as_ptr()
+                            .map_addr(|addr| addr & !CascadeSink::ALREADY_DEC_TAG),
+                    )
+                }
+            };
+
             let (finalize_and_drop_fn, size) = {
                 // SAFETY: `node` is an unmarked, non-resurrecting, zero-RC box not yet dropped.
                 let node_ref = unsafe { node.as_ref() };
@@ -2015,8 +2078,8 @@ impl Collector {
                 debug_assert!(node_ref.header.dropped_boxed().is_none());
                 (vtable.finalize_and_drop_fn(), vtable.size())
             };
-            // SAFETY: `node` has zero live handles; dropping its value decrements child refcounts
-            // and may enqueue newly zero-RC children onto `cascade`.
+            // SAFETY: `node` has zero live handles; dropping its value queues deferred child
+            // decrements onto `cascade`.
             let storage = unsafe { finalize_and_drop_fn(node, cascade) };
             freed += size;
             if storage == DropStorage::Release {
@@ -2038,8 +2101,25 @@ impl Collector {
                 boxed += 1;
             }
             count += 1;
+
+            cur = cascade.cur.get();
+            if cur >= compact_limit && head >= half {
+                // SAFETY: `base <= half <= head <= cur <= end`; shift active tail back to `base`.
+                let remaining = unsafe { cur.offset_from(head).cast_unsigned() };
+                unsafe {
+                    std::ptr::copy(head, base, remaining);
+                }
+                head = base;
+                cur = unsafe { base.add(remaining) };
+                cascade.cur.set(cur);
+            }
         }
 
+        cascade.cur.set(base);
+
+        if count == 0 {
+            return (freed, false);
+        }
         ctx.stats.total_cascades += count;
         if boxed != 0 {
             ctx.stats.unreclaimed_boxed += boxed;
@@ -2048,7 +2128,7 @@ impl Collector {
     }
 
     /// Drops and releases one unmarked zero-RC non-resurrecting box in Phase 0.5, then drains
-    /// the resulting LIFO zero-RC cascade stack until empty while objects stay hot in L1 cache.
+    /// the resulting FIFO deferred-decrement cascade queue until empty while objects stay hot in cache.
     ///
     /// Returns `(freed_bytes, had_cascades)` in registers so leaf zero-RC roots skip all `stats`
     /// memory updates and cascade loop overhead, while keeping the backward pre-sweep loops
@@ -2064,8 +2144,8 @@ impl Collector {
             debug_assert!(!vtable.can_resurrect());
             (vtable.finalize_and_drop_fn(), vtable.size())
         };
-        // SAFETY: `root` has zero live handles anywhere; dropping its value decrements
-        // refcounts on children that still have `ref_count >= 1` and are still allocated.
+        // SAFETY: `root` has zero live handles anywhere; dropping its value queues deferred
+        // decrements on children that still have `ref_count >= 1` and are still allocated.
         let storage = unsafe { finalize_and_drop_fn(root, ctx.cascade) };
         if storage == DropStorage::Release {
             // SAFETY: `root`'s value was dropped and its slot belongs to `ctx.arena`.
@@ -2084,7 +2164,7 @@ impl Collector {
             return (size, false);
         }
 
-        // SAFETY: Tail-call drains cascade and returns `(size + cascaded_freed, true)`.
+        // SAFETY: Tail-call drains cascade and returns `(size + cascaded_freed, had_cascades)`.
         unsafe { Self::pre_sweep_drain_cascade(ctx, size) }
     }
 
@@ -2114,62 +2194,70 @@ impl Collector {
         let mut local_reclaimed = 0usize;
         let mut local_freed = 0usize;
 
-        let mut i = len;
-        while i > 0 {
-            i -= 1;
-            if i >= Self::PREFETCH_DIST {
-                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
-                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
-                prefetch_read(ahead.as_ptr());
-            }
-            // SAFETY: `i < len`, and every element in `strongs[0..=i]` is mapped.
-            let node = unsafe { *ptr.add(i) };
-            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
-                PreSweepState::Marked => {
-                    if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
-                        check_resurrecting = false;
+        macro_rules! step {
+            ($i:expr) => {{
+                // SAFETY: `$i < len`, and every element in `strongs[0..=$i]` is mapped.
+                let node = unsafe { *ptr.add($i) };
+                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                    PreSweepState::Marked => {
+                        if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                            check_resurrecting = false;
+                        }
+                        marked_out.push(node);
                     }
-                    marked_out.push(node);
-                }
-                PreSweepState::AlreadyDropped => {
-                    local_reclaimed += 1;
-                }
-                PreSweepState::AlreadyDroppedBoxed => {
-                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
-                    unsafe { Self::dealloc_already_dropped_boxed(node) };
-                    local_reclaimed += 1;
-                    ctx.stats.unreclaimed_boxed -= 1;
-                }
-                PreSweepState::UnmarkedZeroRc => {
-                    // SAFETY: Forwarded to caller's contract.
-                    let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
-                    local_freed += freed;
-                    if cascaded {
-                        while write < len {
-                            // SAFETY: `write < len`, and `defer_chunk_free` keeps headers readable.
-                            let tip = unsafe { *ptr.add(write) };
-                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
-                            else {
-                                break;
-                            };
-                            if is_boxed {
-                                // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
-                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
-                                ctx.stats.unreclaimed_boxed -= 1;
+                    PreSweepState::AlreadyDropped => {
+                        local_reclaimed += 1;
+                    }
+                    PreSweepState::AlreadyDroppedBoxed => {
+                        // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                        unsafe { Self::dealloc_already_dropped_boxed(node) };
+                        local_reclaimed += 1;
+                        ctx.stats.unreclaimed_boxed -= 1;
+                    }
+                    PreSweepState::UnmarkedZeroRc => {
+                        // SAFETY: Forwarded to caller's contract.
+                        let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
+                        local_freed += freed;
+                        if cascaded {
+                            while write < len {
+                                // SAFETY: `write < len`, and `defer_chunk_free` keeps headers readable.
+                                let tip = unsafe { *ptr.add(write) };
+                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                else {
+                                    break;
+                                };
+                                if is_boxed {
+                                    // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
+                                    unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                    ctx.stats.unreclaimed_boxed -= 1;
+                                }
+                                write += 1;
+                                local_reclaimed += 1;
                             }
-                            write += 1;
-                            local_reclaimed += 1;
+                        }
+                    }
+                    PreSweepState::UnmarkedKeep => {
+                        write -= 1;
+                        if write != $i {
+                            // SAFETY: `$i < write < len`.
+                            unsafe { ptr.add(write).write(node) };
                         }
                     }
                 }
-                PreSweepState::UnmarkedKeep => {
-                    write -= 1;
-                    if write != i {
-                        // SAFETY: `i < write < len`.
-                        unsafe { ptr.add(write).write(node) };
-                    }
-                }
-            }
+            }};
+        }
+
+        let mut i = len;
+        while i > Self::PREFETCH_DIST {
+            i -= 1;
+            // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+            let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
+            prefetch_read(ahead.as_ptr());
+            step!(i);
+        }
+        while i > 0 {
+            i -= 1;
+            step!(i);
         }
 
         let kept = len - write;
@@ -2210,56 +2298,64 @@ impl Collector {
         let mut local_reclaimed = 0usize;
         let mut local_freed = 0usize;
 
-        let mut i = scan_len;
-        while i > 0 {
-            i -= 1;
-            if i >= Self::PREFETCH_DIST {
-                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
-                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
-                prefetch_read(ahead.as_ptr());
-            }
-            // SAFETY: `i < scan_len`, and every element in `old_strongs[0..=i]` is mapped.
-            let node = unsafe { *ptr.add(i) };
-            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
-                PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
-                    write -= 1;
-                    if write != i {
-                        // SAFETY: `i < write < scan_len`.
-                        unsafe { ptr.add(write).write(node) };
+        macro_rules! step {
+            ($i:expr) => {{
+                // SAFETY: `$i < scan_len`, and every element in `old_strongs[0..=$i]` is mapped.
+                let node = unsafe { *ptr.add($i) };
+                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                    PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
+                        write -= 1;
+                        if write != $i {
+                            // SAFETY: `$i < write < scan_len`.
+                            unsafe { ptr.add(write).write(node) };
+                        }
                     }
-                }
-                PreSweepState::AlreadyDropped => {
-                    local_reclaimed += 1;
-                }
-                PreSweepState::AlreadyDroppedBoxed => {
-                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
-                    unsafe { Self::dealloc_already_dropped_boxed(node) };
-                    local_reclaimed += 1;
-                    ctx.stats.unreclaimed_boxed -= 1;
-                }
-                PreSweepState::UnmarkedZeroRc => {
-                    // SAFETY: Forwarded to caller's contract.
-                    let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
-                    local_freed += freed;
-                    if cascaded {
-                        while write < scan_len {
-                            // SAFETY: `write < scan_len`, and `defer_chunk_free` keeps headers readable.
-                            let tip = unsafe { *ptr.add(write) };
-                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
-                            else {
-                                break;
-                            };
-                            if is_boxed {
-                                // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
-                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
-                                ctx.stats.unreclaimed_boxed -= 1;
+                    PreSweepState::AlreadyDropped => {
+                        local_reclaimed += 1;
+                    }
+                    PreSweepState::AlreadyDroppedBoxed => {
+                        // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                        unsafe { Self::dealloc_already_dropped_boxed(node) };
+                        local_reclaimed += 1;
+                        ctx.stats.unreclaimed_boxed -= 1;
+                    }
+                    PreSweepState::UnmarkedZeroRc => {
+                        // SAFETY: Forwarded to caller's contract.
+                        let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
+                        local_freed += freed;
+                        if cascaded {
+                            while write < scan_len {
+                                // SAFETY: `write < scan_len`, and `defer_chunk_free` keeps headers readable.
+                                let tip = unsafe { *ptr.add(write) };
+                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                else {
+                                    break;
+                                };
+                                if is_boxed {
+                                    // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
+                                    unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                    ctx.stats.unreclaimed_boxed -= 1;
+                                }
+                                write += 1;
+                                local_reclaimed += 1;
                             }
-                            write += 1;
-                            local_reclaimed += 1;
                         }
                     }
                 }
-            }
+            }};
+        }
+
+        let mut i = scan_len;
+        while i > Self::PREFETCH_DIST {
+            i -= 1;
+            // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+            let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
+            prefetch_read(ahead.as_ptr());
+            step!(i);
+        }
+        while i > 0 {
+            i -= 1;
+            step!(i);
         }
 
         let kept = scan_len - write;
@@ -2309,61 +2405,69 @@ impl Collector {
         let mut local_reclaimed = 0usize;
         let mut local_freed = 0usize;
 
-        let mut i = scan_len;
-        while i > 0 {
-            i -= 1;
-            if i >= Self::PREFETCH_DIST {
-                // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
-                let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
-                prefetch_read(ahead.as_ptr());
-            }
-            // SAFETY: `i < scan_len`, and every element in `old_strongs[0..=i]` is mapped.
-            let node = unsafe { *ptr.add(i) };
-            match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
-                PreSweepState::Marked => {
-                    if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
-                        check_resurrecting = false;
-                    }
-                    live_write -= 1;
-                    if live_write != i {
-                        // SAFETY: `i < live_write < scan_len`.
-                        unsafe { ptr.add(live_write).write(node) };
-                    }
-                }
-                PreSweepState::AlreadyDropped => {
-                    local_reclaimed += 1;
-                }
-                PreSweepState::AlreadyDroppedBoxed => {
-                    // SAFETY: `node` was finalized and dropped by an earlier cascade.
-                    unsafe { Self::dealloc_already_dropped_boxed(node) };
-                    local_reclaimed += 1;
-                    ctx.stats.unreclaimed_boxed -= 1;
-                }
-                PreSweepState::UnmarkedZeroRc => {
-                    // SAFETY: Forwarded to caller's contract.
-                    let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
-                    local_freed += freed;
-                    if cascaded {
-                        while let Some(&tip) = unmarked_old.last() {
-                            // SAFETY: `tip` was kept in `unmarked_old`, and `defer_chunk_free` keeps headers readable.
-                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
-                            else {
-                                break;
-                            };
-                            unmarked_old.pop();
-                            if is_boxed {
-                                // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
-                                unsafe { Self::dealloc_already_dropped_boxed(tip) };
-                                ctx.stats.unreclaimed_boxed -= 1;
-                            }
-                            local_reclaimed += 1;
+        macro_rules! step {
+            ($i:expr) => {{
+                // SAFETY: `$i < scan_len`, and every element in `old_strongs[0..=$i]` is mapped.
+                let node = unsafe { *ptr.add($i) };
+                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                    PreSweepState::Marked => {
+                        if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                            check_resurrecting = false;
+                        }
+                        live_write -= 1;
+                        if live_write != $i {
+                            // SAFETY: `$i < live_write < scan_len`.
+                            unsafe { ptr.add(live_write).write(node) };
                         }
                     }
+                    PreSweepState::AlreadyDropped => {
+                        local_reclaimed += 1;
+                    }
+                    PreSweepState::AlreadyDroppedBoxed => {
+                        // SAFETY: `node` was finalized and dropped by an earlier cascade.
+                        unsafe { Self::dealloc_already_dropped_boxed(node) };
+                        local_reclaimed += 1;
+                        ctx.stats.unreclaimed_boxed -= 1;
+                    }
+                    PreSweepState::UnmarkedZeroRc => {
+                        // SAFETY: Forwarded to caller's contract.
+                        let (freed, cascaded) = unsafe { Self::pre_sweep_drop_and_drain(node, ctx) };
+                        local_freed += freed;
+                        if cascaded {
+                            while let Some(&tip) = unmarked_old.last() {
+                                // SAFETY: `tip` was kept in `unmarked_old`, and `defer_chunk_free` keeps headers readable.
+                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                else {
+                                    break;
+                                };
+                                unmarked_old.pop();
+                                if is_boxed {
+                                    // SAFETY: `tip` was finalized and dropped by `pre_sweep_drop_and_drain`.
+                                    unsafe { Self::dealloc_already_dropped_boxed(tip) };
+                                    ctx.stats.unreclaimed_boxed -= 1;
+                                }
+                                local_reclaimed += 1;
+                            }
+                        }
+                    }
+                    PreSweepState::UnmarkedKeep => {
+                        unmarked_old.push(node);
+                    }
                 }
-                PreSweepState::UnmarkedKeep => {
-                    unmarked_old.push(node);
-                }
-            }
+            }};
+        }
+
+        let mut i = scan_len;
+        while i > Self::PREFETCH_DIST {
+            i -= 1;
+            // SAFETY: `i >= PREFETCH_DIST`, and every element in `ptr[0..=i]` is mapped.
+            let ahead = unsafe { *ptr.add(i - Self::PREFETCH_DIST) };
+            prefetch_read(ahead.as_ptr());
+            step!(i);
+        }
+        while i > 0 {
+            i -= 1;
+            step!(i);
         }
 
         let live_kept = scan_len - live_write;
@@ -2528,43 +2632,67 @@ impl Collector {
         if tracer.marked_count() < total_strongs {
             if may_have_resurrecting {
                 'strong_loop: for slice in [old, strongs] {
-                    for &node in slice {
-                        // SAFETY: node must be valid as this phase cannot drop any node.
-                        let node_ref = unsafe { node.as_ref() };
-                        if node_ref.is_marked_with(mark_bit) {
-                            continue;
-                        }
-                        if node_ref.is_rooted() {
-                            // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
-                            let marked_descendants = unsafe { tracer.trace_single_root(node) };
-                            if marked_descendants && !resurrecting_dead.is_empty() {
-                                marked_after_resurrecting_dead = true;
+                    let len = slice.len();
+                    let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
+                    macro_rules! visit_resurrecting {
+                        ($node:expr) => {{
+                            let node = $node;
+                            // SAFETY: node must be valid as this phase cannot drop any node.
+                            let node_ref = unsafe { node.as_ref() };
+                            if node_ref.is_marked_with(mark_bit) {
+                                continue;
                             }
-                            if tracer.marked_count() == total_strongs {
-                                break 'strong_loop;
+                            if node_ref.is_rooted() {
+                                // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
+                                let marked_descendants = unsafe { tracer.trace_single_root(node) };
+                                if marked_descendants && !resurrecting_dead.is_empty() {
+                                    marked_after_resurrecting_dead = true;
+                                }
+                                if tracer.marked_count() == total_strongs {
+                                    break 'strong_loop;
+                                }
+                            } else if node_ref.header.can_resurrect() {
+                                resurrecting_dead.push(node);
                             }
-                        } else if node_ref.header.can_resurrect() {
-                            resurrecting_dead.push(node);
-                        }
+                        }};
+                    }
+                    for i in 0..prefetch_limit {
+                        prefetch_read(slice[i + Self::PREFETCH_DIST].as_ptr());
+                        visit_resurrecting!(slice[i]);
+                    }
+                    for &node in &slice[prefetch_limit..] {
+                        visit_resurrecting!(node);
                     }
                 }
             } else {
                 'strong_loop: for slice in [old, strongs] {
-                    for &node in slice {
-                        // SAFETY: node must be valid as this phase cannot drop any node.
-                        let node_ref = unsafe { node.as_ref() };
-                        if node_ref.is_marked_with(mark_bit) {
-                            continue;
-                        }
-                        if node_ref.is_rooted() {
-                            // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
-                            unsafe { tracer.trace_single_root(node) };
-                            if tracer.marked_count() == total_strongs {
-                                break 'strong_loop;
+                    let len = slice.len();
+                    let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
+                    macro_rules! visit_plain {
+                        ($node:expr) => {{
+                            let node = $node;
+                            // SAFETY: node must be valid as this phase cannot drop any node.
+                            let node_ref = unsafe { node.as_ref() };
+                            if node_ref.is_marked_with(mark_bit) {
+                                continue;
                             }
-                        } else {
-                            debug_assert!(!node_ref.vtable.can_resurrect());
-                        }
+                            if node_ref.is_rooted() {
+                                // SAFETY: `node` is a valid unmarked GC box belonging to the current heap.
+                                unsafe { tracer.trace_single_root(node) };
+                                if tracer.marked_count() == total_strongs {
+                                    break 'strong_loop;
+                                }
+                            } else {
+                                debug_assert!(!node_ref.vtable.can_resurrect());
+                            }
+                        }};
+                    }
+                    for i in 0..prefetch_limit {
+                        prefetch_read(slice[i + Self::PREFETCH_DIST].as_ptr());
+                        visit_plain!(slice[i]);
+                    }
+                    for &node in &slice[prefetch_limit..] {
+                        visit_plain!(node);
                     }
                 }
             }
@@ -2795,17 +2923,15 @@ impl Collector {
         }
     }
 
-    /// Unified sweep phase.
+    /// Unified single-pass sweep phase.
     ///
-    /// Pass 1 partitions live survivors (compacting `old_strongs` in place on full GC and
-    /// promoting live young boxes from `strong` to `old_strongs`) while finalizing and dropping
-    /// every dead value in one fused indirect call, keeping all `GcBox` headers valid so
-    /// refcount decrements remain sound. Dead arena-releasable old boxes are collected into
-    /// `dead_scratch`, dead arena-releasable young boxes are compacted in place at
-    /// `strong[0..dead_write]`, and rare dead boxed allocations are deferred to `dead_boxed`.
-    ///
-    /// Pass 2 releases the arena dead boxes via [`ReleaseBatch`] without touching any `GcBox`
-    /// header or vtable again, then frees any deferred boxed allocations.
+    /// Partitions live survivors (compacting `old_strongs` in place on full GC and promoting live
+    /// young boxes from `strong` to `old_strongs`) while finalizing and dropping every dead value
+    /// in one fused indirect call and immediately batch-releasing arena slots while still hot in
+    /// L1 cache. Deferred chunk unmapping keeps all `GcHeader`s mapped so subsequent dead drops'
+    /// refcount decrements remain sound (offset `0` is disjoint from arena free-list `LINK_OFFSET`
+    /// at offset `8`). Rare dead boxed allocations are deferred to `dead_boxed` and freed after
+    /// all dead values have dropped.
     ///
     /// Returns whether any surviving box visited by this sweep has `can_resurrect() == true`.
     ///
@@ -2847,23 +2973,54 @@ impl Collector {
 
         if has_strong_dead {
             let strong_len = strong.len();
-            let strong_ptr = strong.as_mut_ptr();
-            let mut dead_write = 0usize;
+            let strong_ptr = strong.as_ptr();
+            let mut batch = ReleaseBatch::new();
             let mut dead_boxed: Vec<GcErasedPointer> = Vec::new();
             let disabled_cascade = CascadeSink::disabled();
+            arena.set_defer_chunk_free(true);
 
-            // Pass 1: finalize/drop every dead value in the old generation (either `unmarked_old`
-            // when partitioned, or `old_strongs` in place) and `strong`, keeping all `GcBox`
-            // headers intact until Pass 2. Dead arena-releasable old boxes end up in
-            // `unmarked_old`.
+            macro_rules! release_dead {
+                ($node:expr, $storage:expr) => {
+                    if $storage == DropStorage::Release {
+                        // SAFETY: `$node`'s value was dropped, `defer_chunk_free` keeps its chunk
+                        // mapped, and `LINK_OFFSET` (offset 8) is disjoint from `GcHeader` (0..8).
+                        if !unsafe { batch.try_release_fast($node) } {
+                            unsafe { batch.release_miss(arena, $node) };
+                        }
+                    } else if $storage == DropStorage::Boxed {
+                        dead_boxed.push($node);
+                    } else {
+                        arena.defer_box_release();
+                    }
+                };
+            }
+
+            macro_rules! for_each_prefetched {
+                ($ptr:expr, $len:expr, |$idx:ident, $node:ident| $body:block) => {{
+                    let ptr = $ptr;
+                    let len = $len;
+                    let prefetch_limit = len.saturating_sub(Self::PREFETCH_DIST);
+                    for $idx in 0..prefetch_limit {
+                        // SAFETY: `$idx + PREFETCH_DIST < len`, and all chunks stay mapped until
+                        // `set_defer_chunk_free(false)`.
+                        prefetch_read(unsafe { *ptr.add($idx + Self::PREFETCH_DIST) }.as_ptr());
+                        // SAFETY: `$idx < len`, and all chunks stay mapped until `set_defer_chunk_free(false)`.
+                        let $node = unsafe { *ptr.add($idx) };
+                        $body
+                    }
+                    for $idx in prefetch_limit..len {
+                        // SAFETY: `$idx < len`, and all chunks stay mapped until `set_defer_chunk_free(false)`.
+                        let $node = unsafe { *ptr.add($idx) };
+                        $body
+                    }
+                }};
+            }
+
             if ran_resurrecting_pass {
                 if old_partitioned {
                     let old_len = unmarked_old.len();
-                    let old_ptr = unmarked_old.as_mut_ptr();
-                    let mut old_dead_write = 0usize;
-                    for read in 0..old_len {
-                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
-                        let node = unsafe { *old_ptr.add(read) };
+                    let old_ptr = unmarked_old.as_ptr();
+                    for_each_prefetched!(old_ptr, old_len, |_read, node| {
                         let node_ref = unsafe { node.as_ref() };
                         if node_ref.is_marked_with(mark_bit) {
                             debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -2883,29 +3040,15 @@ impl Collector {
                                 // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                                 unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                             };
-                            if storage == DropStorage::Release {
-                                if old_dead_write != read {
-                                    // SAFETY: `old_dead_write < read < old_len`.
-                                    unsafe { old_ptr.add(old_dead_write).write(node) };
-                                }
-                                old_dead_write += 1;
-                            } else if storage == DropStorage::Boxed {
-                                dead_boxed.push(node);
-                            } else {
-                                arena.defer_box_release();
-                            }
+                            release_dead!(node, storage);
                         }
-                    }
-                    // SAFETY: `0..old_dead_write` holds valid dead arena pointers.
-                    unsafe { unmarked_old.set_len(old_dead_write) };
+                    });
                 } else if !young_only {
                     debug_assert_eq!(unmarked_old.as_slice(), []);
                     let old_len = old_strongs.len();
                     let old_ptr = old_strongs.as_mut_ptr();
                     let mut live_write = 0usize;
-                    for read in 0..old_len {
-                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
-                        let node = unsafe { *old_ptr.add(read) };
+                    for_each_prefetched!(old_ptr, old_len, |read, node| {
                         let node_ref = unsafe { node.as_ref() };
                         if node_ref.is_marked_with(mark_bit) {
                             debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -2929,23 +3072,15 @@ impl Collector {
                                 // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                                 unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                             };
-                            if storage == DropStorage::Release {
-                                unmarked_old.push(node);
-                            } else if storage == DropStorage::Boxed {
-                                dead_boxed.push(node);
-                            } else {
-                                arena.defer_box_release();
-                            }
+                            release_dead!(node, storage);
                         }
-                    }
+                    });
                     // SAFETY: `0..live_write` holds valid surviving old pointers.
                     unsafe { old_strongs.set_len(live_write) };
                 }
 
                 let old_before_young = old_strongs.len();
-                for read in 0..strong_len {
-                    // SAFETY: `read < strong_len`, and no box memory is freed until Pass 2.
-                    let node = unsafe { *strong_ptr.add(read) };
+                for_each_prefetched!(strong_ptr, strong_len, |_read, node| {
                     let node_ref = unsafe { node.as_ref() };
                     if node_ref.is_marked_with(mark_bit) {
                         debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -2965,28 +3100,15 @@ impl Collector {
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                             unsafe { finalize_and_drop_fn(node, &disabled_cascade) }
                         };
-                        if storage == DropStorage::Release {
-                            if dead_write != read {
-                                // SAFETY: `dead_write < read < strong_len`.
-                                unsafe { strong_ptr.add(dead_write).write(node) };
-                            }
-                            dead_write += 1;
-                        } else if storage == DropStorage::Boxed {
-                            dead_boxed.push(node);
-                        } else {
-                            arena.defer_box_release();
-                        }
+                        release_dead!(node, storage);
                     }
-                }
+                });
                 young_promoted = old_strongs.len() - old_before_young;
             } else {
                 if old_partitioned {
                     let old_len = unmarked_old.len();
-                    let old_ptr = unmarked_old.as_mut_ptr();
-                    let mut old_dead_write = 0usize;
-                    for read in 0..old_len {
-                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
-                        let node = unsafe { *old_ptr.add(read) };
+                    let old_ptr = unmarked_old.as_ptr();
+                    for_each_prefetched!(old_ptr, old_len, |_read, node| {
                         let node_ref = unsafe { node.as_ref() };
                         if node_ref.is_marked_with(mark_bit) {
                             debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -3003,29 +3125,15 @@ impl Collector {
                             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                             let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                            if storage == DropStorage::Release {
-                                if old_dead_write != read {
-                                    // SAFETY: `old_dead_write < read < old_len`.
-                                    unsafe { old_ptr.add(old_dead_write).write(node) };
-                                }
-                                old_dead_write += 1;
-                            } else if storage == DropStorage::Boxed {
-                                dead_boxed.push(node);
-                            } else {
-                                arena.defer_box_release();
-                            }
+                            release_dead!(node, storage);
                         }
-                    }
-                    // SAFETY: `0..old_dead_write` holds valid dead arena pointers.
-                    unsafe { unmarked_old.set_len(old_dead_write) };
+                    });
                 } else if !young_only {
                     debug_assert_eq!(unmarked_old.as_slice(), []);
                     let old_len = old_strongs.len();
                     let old_ptr = old_strongs.as_mut_ptr();
                     let mut live_write = 0usize;
-                    for read in 0..old_len {
-                        // SAFETY: `read < old_len`, and no box memory is freed until Pass 2.
-                        let node = unsafe { *old_ptr.add(read) };
+                    for_each_prefetched!(old_ptr, old_len, |read, node| {
                         let node_ref = unsafe { node.as_ref() };
                         if node_ref.is_marked_with(mark_bit) {
                             debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -3046,23 +3154,15 @@ impl Collector {
                             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                             // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                             let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                            if storage == DropStorage::Release {
-                                unmarked_old.push(node);
-                            } else if storage == DropStorage::Boxed {
-                                dead_boxed.push(node);
-                            } else {
-                                arena.defer_box_release();
-                            }
+                            release_dead!(node, storage);
                         }
-                    }
+                    });
                     // SAFETY: `0..live_write` holds valid surviving old pointers.
                     unsafe { old_strongs.set_len(live_write) };
                 }
 
                 let old_before_young = old_strongs.len();
-                for read in 0..strong_len {
-                    // SAFETY: `read < strong_len`, and no box memory is freed until Pass 2.
-                    let node = unsafe { *strong_ptr.add(read) };
+                for_each_prefetched!(strong_ptr, strong_len, |_read, node| {
                     let node_ref = unsafe { node.as_ref() };
                     if node_ref.is_marked_with(mark_bit) {
                         debug_assert_eq!(node_ref.header.non_root_count(), 0);
@@ -3079,39 +3179,17 @@ impl Collector {
                         let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
                         // SAFETY: Function pointer matches `node`'s concrete `GcBox<T>`, and `!finalizer_safe()`.
                         let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                        if storage == DropStorage::Release {
-                            if dead_write != read {
-                                // SAFETY: `dead_write < read < strong_len`.
-                                unsafe { strong_ptr.add(dead_write).write(node) };
-                            }
-                            dead_write += 1;
-                        } else if storage == DropStorage::Boxed {
-                            dead_boxed.push(node);
-                        } else {
-                            arena.defer_box_release();
-                        }
+                        release_dead!(node, storage);
                     }
-                }
+                });
                 young_promoted = old_strongs.len() - old_before_young;
             }
 
-            // Pass 2: release dead arena slots without touching box headers or vtables again.
-            if !unmarked_old.is_empty() || dead_write > 0 {
-                let mut batch = ReleaseBatch::new();
-                for &node in unmarked_old.iter() {
-                    // SAFETY: Every slot in `unmarked_old` holds an arena dead box dropped in Pass 1.
-                    unsafe { batch.release(arena, node) };
-                }
-                for i in 0..dead_write {
-                    // SAFETY: `i < dead_write`, and every slot holds an arena dead box dropped in Pass 1.
-                    let node = unsafe { *strong_ptr.add(i) };
-                    unsafe { batch.release(arena, node) };
-                }
-                // SAFETY: All buffered slots belong to `arena`.
-                unsafe { batch.flush(arena) };
-            }
+            // SAFETY: All buffered slots belong to `arena`.
+            unsafe { batch.flush(arena) };
+            arena.set_defer_chunk_free(false);
             for node in dead_boxed {
-                // SAFETY: `node` is a boxed dead allocation whose value was dropped in Pass 1.
+                // SAFETY: `node` is a boxed dead allocation whose value was dropped above.
                 let dealloc = unsafe { node.as_ref() }.vtable.dealloc_boxed_fn();
                 unsafe { dealloc(node) };
             }
@@ -3200,7 +3278,7 @@ impl Collector {
         (surviving_resurrecting, young_promoted)
     }
 
-    /// Drops a zero-RC non-resurrecting box and drains its immediate LIFO cascade during
+    /// Drops a zero-RC non-resurrecting box and drains its immediate FIFO cascade during
     /// [`Collector::dump`] without releasing arena slots (the arena is either unmapped whole on
     /// shutdown or leaked whole if external handles survive).
     #[inline(never)]
@@ -3215,8 +3293,8 @@ impl Collector {
             let vtable = unsafe { root.as_ref() }.vtable;
             debug_assert!(!vtable.can_resurrect());
             let finalize_and_drop_fn = vtable.finalize_and_drop_fn();
-            // SAFETY: `root` has zero live handles anywhere; dropping its value decrements
-            // refcounts on children that still have `ref_count >= 1` and are still allocated.
+            // SAFETY: `root` has zero live handles anywhere; dropping its value queues deferred
+            // decrements on children that still have `ref_count >= 1` and are still allocated.
             let storage = unsafe { finalize_and_drop_fn(root, cascade) };
             match storage {
                 DropStorage::Release => {}
@@ -3228,9 +3306,44 @@ impl Collector {
             }
         }
 
+        let base = cascade.base;
+        let mut cur = cascade.cur.get();
+        if cur == base {
+            return;
+        }
+        debug_assert!(cascade.cap >= CascadeSink::MIN_CAPACITY);
+        // SAFETY: `cascade.cap >= MIN_CAPACITY (4096)`, so `end - 512` and `base + cap / 2` are in bounds.
+        let compact_limit = unsafe { cascade.end.sub(512) };
+        let half = unsafe { base.add(cascade.cap / 2) };
+        let mark_bit = cascade.mark_bit;
+
+        let mut head = base;
         let mut count = 0usize;
         let mut boxed = 0usize;
-        while let Some(node) = cascade.pop() {
+        while head < cur {
+            // SAFETY: `head < cur <= end` is initialized.
+            let raw = unsafe { *head };
+            head = unsafe { head.add(1) };
+
+            let node = if raw.as_ptr().addr() & CascadeSink::ALREADY_DEC_TAG == 0 {
+                // SAFETY: Untagged entries are valid `GcBox` pointers with `ref_count >= 1`.
+                let (is_zero, nrc) = unsafe { raw.as_ref() }
+                    .header
+                    .dec_ref_count_with_non_root_count();
+                if !is_zero || nrc == mark_bit {
+                    continue;
+                }
+                raw
+            } else {
+                // SAFETY: Clearing `ALREADY_DEC_TAG` restores the aligned non-null `GcBox` pointer.
+                unsafe {
+                    NonNull::new_unchecked(
+                        raw.as_ptr()
+                            .map_addr(|addr| addr & !CascadeSink::ALREADY_DEC_TAG),
+                    )
+                }
+            };
+
             let finalize_and_drop_fn = {
                 // SAFETY: `node` is a non-resurrecting, zero-RC box not yet dropped.
                 let node_ref = unsafe { node.as_ref() };
@@ -3239,8 +3352,8 @@ impl Collector {
                 debug_assert!(node_ref.header.dropped_boxed().is_none());
                 vtable.finalize_and_drop_fn()
             };
-            // SAFETY: `node` has zero live handles; dropping its value decrements child refcounts
-            // and may enqueue newly zero-RC children onto `cascade`.
+            // SAFETY: `node` has zero live handles; dropping its value queues deferred child
+            // decrements onto `cascade`.
             let storage = unsafe { finalize_and_drop_fn(node, cascade) };
             match storage {
                 DropStorage::Release => {
@@ -3259,8 +3372,21 @@ impl Collector {
                 }
             }
             count += 1;
+
+            cur = cascade.cur.get();
+            if cur >= compact_limit && head >= half {
+                // SAFETY: `base <= half <= head <= cur <= end`; shift active tail back to `base`.
+                let remaining = unsafe { cur.offset_from(head).cast_unsigned() };
+                unsafe {
+                    std::ptr::copy(head, base, remaining);
+                }
+                head = base;
+                cur = unsafe { base.add(remaining) };
+                cascade.cur.set(cur);
+            }
         }
 
+        cascade.cur.set(base);
         stats.total_cascades += count;
         stats.unreclaimed_boxed += boxed;
     }

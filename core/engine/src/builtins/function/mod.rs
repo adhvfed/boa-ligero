@@ -47,7 +47,7 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_gc::{self, Finalize, Gc, Trace, custom_trace};
+use boa_gc::{self, Finalize, Gc, Trace, Tracer, custom_trace};
 use boa_interner::Sym;
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
@@ -178,7 +178,7 @@ pub enum FieldInitializer {
 /// (AST Node).
 ///
 /// <https://tc39.es/ecma262/#sec-ecmascript-function-objects>
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub struct OrdinaryFunction {
     /// The code block containing the compiled function.
     pub(crate) code: Gc<CodeBlock>,
@@ -205,6 +205,158 @@ pub struct OrdinaryFunction {
     /// setter with the same name are one element. The methods themselves are in the class's
     /// private environment, the innermost one in [`Self::environments`].
     private_method_count: u32,
+}
+
+// SAFETY: Traces and finalizes all GC-managed fields (`code`, `environments`, `home_object`,
+// `script_or_module`, `realm`, `fields`, and `field_definitions`). `private_method_count` is a
+// `u32`.
+unsafe impl Trace for OrdinaryFunction {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        cfg!(feature = "jsvalue-enum")
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_fields(func: &OrdinaryFunction, tracer: &mut Tracer) {
+            // SAFETY: Forwarding trace to class field vectors.
+            unsafe {
+                if !func.fields.is_empty() {
+                    Trace::trace(&func.fields, tracer);
+                }
+                if !func.field_definitions.is_empty() {
+                    Trace::trace(&func.field_definitions, tracer);
+                }
+            }
+        }
+
+        if tracer.remaining_capacity() < 3 {
+            tracer.reserve(3);
+        }
+        let mut cursor = tracer.unchecked_cursor();
+        // SAFETY: Capacity was reserved for at least 3 entries (`code`, `environments`, `home_object`).
+        unsafe {
+            cursor.enqueue_gc_unchecked(&self.code);
+            self.environments.trace_unchecked(&mut cursor);
+            if let Some(home_object) = &self.home_object {
+                home_object.trace_unchecked(&mut cursor);
+            }
+        }
+        cursor.finish();
+
+        // SAFETY: Forwarding trace to remaining GC-managed fields.
+        unsafe {
+            if let Some(runnable) = &self.script_or_module {
+                Trace::trace(runnable, tracer);
+            }
+            Trace::trace(&self.realm, tracer);
+            if !self.fields.is_empty() || !self.field_definitions.is_empty() {
+                trace_fields(self, tracer);
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_non_roots_fields(func: &OrdinaryFunction) {
+            // SAFETY: Forwarding trace_non_roots to class field vectors.
+            unsafe {
+                if !func.fields.is_empty() {
+                    Trace::trace_non_roots(&func.fields);
+                }
+                if !func.field_definitions.is_empty() {
+                    Trace::trace_non_roots(&func.field_definitions);
+                }
+            }
+        }
+
+        // SAFETY: Forwarding trace_non_roots to all GC-managed fields.
+        unsafe {
+            Trace::trace_non_roots(&self.code);
+            self.environments.trace_non_roots_inline();
+            if let Some(home_object) = &self.home_object {
+                Trace::trace_non_roots(home_object);
+            }
+            if let Some(runnable) = &self.script_or_module {
+                Trace::trace_non_roots(runnable);
+            }
+            Trace::trace_non_roots(&self.realm);
+            if !self.fields.is_empty() || !self.field_definitions.is_empty() {
+                trace_non_roots_fields(self);
+            }
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Trace::run_finalizer(&self.code);
+        Trace::run_finalizer(&self.environments);
+        if let Some(home_object) = &self.home_object {
+            Trace::run_finalizer(home_object);
+        }
+        if let Some(runnable) = &self.script_or_module {
+            Trace::run_finalizer(runnable);
+        }
+        Trace::run_finalizer(&self.realm);
+        if !self.fields.is_empty() {
+            Trace::run_finalizer(&self.fields);
+        }
+        if !self.field_definitions.is_empty() {
+            Trace::run_finalizer(&self.field_definitions);
+        }
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep(this: *mut Self, cascade: &boa_gc::CascadeSink) {
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        unsafe { (*this).finalize_and_drop_in_sweep_in_place(cascade) };
+    }
+
+    #[inline]
+    unsafe fn finalize_and_drop_in_sweep_in_place(&mut self, cascade: &boa_gc::CascadeSink) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn drop_fields_in_sweep(func: &mut OrdinaryFunction) {
+            if !func.fields.is_empty() {
+                Trace::run_finalizer(&func.fields);
+            }
+            if func.fields.capacity() != 0 {
+                // SAFETY: Called once during sweep; `func` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(&raw mut func.fields) };
+            }
+            if !func.field_definitions.is_empty() {
+                Trace::run_finalizer(&func.field_definitions);
+            }
+            if func.field_definitions.capacity() != 0 {
+                // SAFETY: Called once during sweep; `func` will not be dropped again.
+                unsafe { std::ptr::drop_in_place(&raw mut func.field_definitions) };
+            }
+        }
+
+        // SAFETY: Caller guarantees single sweep pass under `!finalizer_safe()`.
+        // Under `!finalizer_safe()`, `Gc::drop`, `JsObject::drop`, `EnvironmentStack::drop`,
+        // `ActiveRunnable::drop`, and `Realm::drop` are all no-ops; decrementing GC refcounts
+        // via `cursor` / `Trace::run_finalizer` is sufficient.
+        let mut cursor = cascade.cursor();
+        cursor.finalize_likely_shared_gc(&self.code);
+        self.environments.finalize_with_cascade_cursor(&mut cursor);
+        if let Some(home_object) = &self.home_object {
+            home_object.finalize_with_cascade_cursor(&mut cursor);
+        }
+        cursor.finish();
+        if let Some(runnable) = &self.script_or_module {
+            Trace::run_finalizer(runnable);
+        }
+        Trace::run_finalizer(&self.realm);
+        if (self.fields.capacity() | self.field_definitions.capacity()) != 0 {
+            // SAFETY: Non-empty or allocated class field vectors dropped once during sweep.
+            unsafe { drop_fields_in_sweep(self) };
+        }
+    }
 }
 
 /// The internal methods of an ordinary function object that is not a constructor.
@@ -966,13 +1118,12 @@ impl BuiltInFunctionObject {
         }
 
         // 4. Let argList be ? CreateListFromArrayLike(argArray).
-        let arg_list = arg_array.create_list_from_array_like(&[], context)?;
-
         // 5. Perform PrepareForTailCall().
         // TODO?: 5. PrepareForTailCall
-
         // 6. Return ? Call(func, thisArg, argList).
-        func.call(this_arg, &arg_list, context)
+        arg_array.with_list_from_array_like(context, |arg_list, context| {
+            func.call(this_arg, arg_list, context)
+        })
     }
 
     /// `Function.prototype.bind ( thisArg, ...args )`

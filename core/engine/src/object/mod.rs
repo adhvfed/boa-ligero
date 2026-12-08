@@ -456,8 +456,7 @@ impl<T: ?Sized> Object<T> {
                         .storage
                         .finish_deallocate_slow(deferred_state);
                 }
-                Trace::run_finalizer(&this.data);
-                std::ptr::drop_in_place(&raw mut this.data);
+                this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32()
                     || this.private_elements.is_some()
                 {
@@ -483,8 +482,7 @@ impl<T: ?Sized> Object<T> {
                 this.properties
                     .storage
                     .finish_deallocate_slow(deferred_inline_state);
-                Trace::run_finalizer(&this.data);
-                std::ptr::drop_in_place(&raw mut this.data);
+                this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32()
                     || this.private_elements.is_some()
                 {
@@ -551,10 +549,11 @@ impl<T: ?Sized> Object<T> {
             unsafe { finalize_and_drop_after_slots(self, deferred_state, cascade) };
             return;
         }
-        Trace::run_finalizer(&self.data);
-        // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
-        // both finalization and drop compile away completely.
-        unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+        // SAFETY: `self.data` is finalized and dropped once; for ZSTs such as `OrdinaryObject`
+        // and `Array`, both compile away completely.
+        unsafe {
+            self.data.finalize_and_drop_in_sweep_in_place(cascade);
+        }
         if !self.properties.indexed_properties.is_empty_dense_i32()
             || self.private_elements.is_some()
         {
@@ -635,8 +634,7 @@ impl<T: ?Sized> Object<T> {
                         .storage
                         .finish_deallocate_slow(deferred_state);
                 }
-                Trace::run_finalizer(&this.data);
-                std::ptr::drop_in_place(&raw mut this.data);
+                this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32()
                     || this.private_elements.is_some()
                 {
@@ -670,8 +668,7 @@ impl<T: ?Sized> Object<T> {
                         .storage
                         .finish_deallocate_slow(deferred_state);
                 }
-                Trace::run_finalizer(&this.data);
-                std::ptr::drop_in_place(&raw mut this.data);
+                this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32()
                     || this.private_elements.is_some()
                 {
@@ -718,10 +715,11 @@ impl<T: ?Sized> Object<T> {
             return unsafe { finalize_and_drop_non_own(self, own_payload, cascade) };
         }
         debug_assert!(self.properties.storage.is_own_inline(own_payload));
-        Trace::run_finalizer(&self.data);
-        // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
-        // both finalization and drop compile away completely.
-        unsafe { std::ptr::drop_in_place(&raw mut self.data) };
+        // SAFETY: `self.data` is finalized and dropped once; for ZSTs such as `OrdinaryObject`
+        // and `Array`, both compile away completely.
+        unsafe {
+            self.data.finalize_and_drop_in_sweep_in_place(cascade);
+        }
         if !self.properties.indexed_properties.is_empty_dense_i32()
             || self.private_elements.is_some()
         {

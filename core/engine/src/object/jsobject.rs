@@ -85,7 +85,6 @@ impl<T: NativeObject> JsObject<T> {
     }
 
     /// Finalizes this object's GC handle directly through `cursor` during sweep.
-    #[cfg(not(feature = "trace"))]
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
@@ -325,7 +324,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline]
     fn allocate_parts_with_inline_values(
         vtable: &'static InternalObjectMethods,
-        shape: &SharedShape,
+        shape: Shape,
         indexed_properties: IndexedProperties,
         extensible: bool,
         data: T,
@@ -339,10 +338,9 @@ impl<T: NativeObject> VTableObject<T> {
             Gc::<Self>::fits_trailing_bytes(ObjectStorage::MAX_INLINE_VALUES * size_of::<JsValue>())
         };
         if always_fits || Gc::<Self>::fits_trailing_bytes(bytes) {
-            let shape: Shape = shape.clone().into();
             // SAFETY: `fits_trailing_bytes(bytes)` is verified above; all fields are written
             // directly into `*dst` before wrapping `gc_box` without panicking or collecting.
-            // Cloning `shape` before allocation eliminates any `ObjectStorage` unwind landing pad.
+            // `shape` is already cloned before constructing `values`, avoiding `IntoIter` unwind pads.
             let (inner, slots_ptr) = unsafe {
                 let (gc_box, dst, slots) = if Self::is_plain_zst() {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit_canonical::<ErasedVTableObject>(
@@ -383,14 +381,7 @@ impl<T: NativeObject> VTableObject<T> {
             inner
         } else {
             let storage = ObjectStorage::from_values(values);
-            Self::alloc_parts_gc(
-                vtable,
-                shape.clone().into(),
-                storage,
-                indexed_properties,
-                extensible,
-                data,
-            )
+            Self::alloc_parts_gc(vtable, shape, storage, indexed_properties, extensible, data)
         }
     }
 
@@ -643,7 +634,7 @@ impl JsObject {
         #[inline(never)]
         fn from_template_parts_slow<T: NativeObject>(
             vtable: &'static InternalObjectMethods,
-            shape: &SharedShape,
+            shape: Shape,
             indexed_properties: IndexedProperties,
             data: T,
             values: impl Iterator<Item = JsValue>,
@@ -651,7 +642,7 @@ impl JsObject {
             let storage = ObjectStorage::from_values(values);
             let inner = VTableObject::alloc_parts_gc(
                 vtable,
-                shape.clone().into(),
+                shape,
                 storage,
                 indexed_properties,
                 true,
@@ -660,6 +651,7 @@ impl JsObject {
             JsObject { inner }.upcast()
         }
 
+        let shape: Shape = shape.clone().into();
         let vtable = data.internal_methods();
         let values = values.into_iter();
         let (low, high) = values.size_hint();
