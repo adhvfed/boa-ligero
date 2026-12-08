@@ -27,43 +27,43 @@
 
 ## Performance (V8 Benchmark Suite)
 
-Measured on **Apple M4 (macOS arm64)** with `--release` at commit `518cbe94c` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
+Measured on **Apple M4 (macOS arm64)** with `--release` at commit `8f993365a` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
 
 ### CPU Instructions Retired (Millions / iter — lower is faster)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `boa-jit / v8` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,575.6 | **33.9** | 1,382.9 | 48.2 | **0.70×** |
-| `deltablue` | 148.1 | 14.5 | 55.4 | 3.2 | 4.53× |
-| `earley-boyer` | 1,790.1 | 292.0 | 612.4 | 61.2 | 4.77× |
-| `navier-stokes` | 1,390.9 | **24.0** | 1,244.9 | 44.0 | **0.55×** |
-| `raytrace` | 404.7 | 34.6 | 215.3 | 19.6 | 1.77× |
-| `regexp` | 224.1 | **79.0** | 336.5 | 110.4 | **0.72×** |
-| `richards` | 86.1 | 5.7 | 30.8 | 2.8 | 2.04× |
-| `splay` | 33.4 | 8.3 | 15.6 | 1.6 | 5.19× |
-| **Geomean** | — | — | — | — | **1.81×** |
+| `crypto` | 1,575.7 | **34.1** | 1,383.0 | 48.0 | **0.71×** |
+| `deltablue` | 148.1 | 14.5 | 54.7 | 4.0 | 3.63× |
+| `earley-boyer` | 1,787.0 | 289.0 | 611.1 | 58.4 | 4.95× |
+| `navier-stokes` | 1,390.9 | **23.9** | 1,244.7 | 43.0 | **0.56×** |
+| `raytrace` | 404.8 | 34.6 | 215.0 | 19.9 | 1.74× |
+| `regexp` | 224.1 | **79.0** | 336.2 | 110.6 | **0.71×** |
+| `richards` | 86.1 | 5.7 | 30.7 | 2.9 | 1.97× |
+| `splay` | 32.2 | 8.4 | 16.1 | 2.0 | 4.20× |
+| **Geomean** | — | — | — | — | **1.72×** |
 
 - **`boa-jit` vs `boa` interpreter:** **0.09×** instructions (~11× fewer instructions retired)
 - **`boa-jit` vs `v8-jitless` (Ignition):** **0.15×** instructions (~6.7× fewer instructions retired)
-- **`boa-jit` vs full `v8`:** **1.81×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
+- **`boa-jit` vs full `v8`:** **1.72×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
 
 ### Wall-Clock Score (Higher is faster, 2-round median)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `v8 / boa-jit` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,833 | **146,618** | 2,556 | 86,259 | **0.59×** |
-| `deltablue` | 1,075 | 16,611 | 2,792 | 192,185 | 11.57× |
-| `earley-boyer` | 2,971 | 11,867 | 12,402 | 151,167 | 12.74× |
-| `navier-stokes` | 2,710 | **68,783** | 3,633 | 69,120 | **1.00×** |
-| `raytrace` | 4,125 | 53,438 | 8,386 | 149,071 | 2.79× |
-| `regexp` | 10,259 | **25,652** | 5,452 | 22,843 | **0.89×** |
-| `richards` | 979 | 24,242 | 2,630 | 74,336 | 3.07× |
-| `splay` | 3,912 | 9,824 | 14,551 | 84,930 | 8.65× |
-| **Geomean** | — | **11.23× vs interp** | — | — | **2.95×** |
+| `crypto` | 1,771 | **146,431** | 2,571 | 87,546 | **0.60×** |
+| `deltablue` | 1,083 | 17,422 | 2,788 | 198,804 | 11.41× |
+| `earley-boyer` | 2,987 | 12,615 | 11,812 | 143,816 | 11.40× |
+| `navier-stokes` | 2,595 | **68,715** | 3,461 | 68,190 | **0.99×** |
+| `raytrace` | 3,916 | 49,875 | 6,932 | 112,664 | 2.26× |
+| `regexp` | 8,484 | **21,695** | 4,726 | 19,020 | **0.88×** |
+| `richards` | 827 | 19,840 | 2,231 | 59,542 | 3.00× |
+| `splay` | 3,573 | 9,172 | 12,603 | 74,613 | 8.14× |
+| **Geomean** | — | **11.47× vs interp** | — | — | **2.80×** |
 
-- **`boa-jit` vs `boa` interpreter:** **11.23×** faster wall-clock geomean
-- **`boa-jit` vs `v8-jitless` (Ignition):** **5.9×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.17×`)
-- **Matching or beating full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.70×` faster), `regexp` (`1.12×` faster), and `navier-stokes` (`1.00×` parity).
+- **`boa-jit` vs `boa` interpreter:** **11.47×** faster wall-clock geomean
+- **`boa-jit` vs `v8-jitless` (Ignition):** **5.9×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.17×`), ahead of Ignition on **7 of 8** benchmarks
+- **Ahead of full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.67×` faster), `regexp` (`1.14×` faster), and `navier-stokes` (`1.01×` faster).
 
 ### Reproducing Benchmarks
 
