@@ -27,43 +27,43 @@
 
 ## Performance (V8 Benchmark Suite)
 
-Measured on **Apple M4 (macOS arm64)** with `--release` at commit `38ce1fc63` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
+Measured on **Apple M4 (macOS arm64)** with `--release` at commit `518cbe94c` against **V8 `14.6.202.34-node.40`** (both full V8 and `node --jitless` Ignition).
 
 ### CPU Instructions Retired (Millions / iter — lower is faster)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `boa-jit / v8` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,575.8 | **29.3** | 1,382.7 | 48.0 | **0.61×** |
-| `deltablue` | 148.2 | 16.2 | 55.4 | 3.8 | 4.26× |
-| `earley-boyer` | 1,790.4 | 334.4 | 612.3 | 57.2 | 5.85× |
-| `navier-stokes` | 1,390.9 | **23.9** | 1,245.4 | 42.6 | **0.56×** |
-| `raytrace` | 404.8 | 35.4 | 215.7 | 19.4 | 1.82× |
-| `regexp` | 224.1 | **79.0** | 335.0 | 110.4 | **0.72×** |
-| `richards` | 86.1 | 5.9 | 30.8 | 2.9 | 2.03× |
-| `splay` | 33.7 | 9.7 | 15.2 | 1.7 | 5.71× |
-| **Geomean** | — | — | — | — | **1.84×** |
+| `crypto` | 1,575.6 | **33.9** | 1,382.9 | 48.2 | **0.70×** |
+| `deltablue` | 148.1 | 14.5 | 55.4 | 3.2 | 4.53× |
+| `earley-boyer` | 1,790.1 | 292.0 | 612.4 | 61.2 | 4.77× |
+| `navier-stokes` | 1,390.9 | **24.0** | 1,244.9 | 44.0 | **0.55×** |
+| `raytrace` | 404.7 | 34.6 | 215.3 | 19.6 | 1.77× |
+| `regexp` | 224.1 | **79.0** | 336.5 | 110.4 | **0.72×** |
+| `richards` | 86.1 | 5.7 | 30.8 | 2.8 | 2.04× |
+| `splay` | 33.4 | 8.3 | 15.6 | 1.6 | 5.19× |
+| **Geomean** | — | — | — | — | **1.81×** |
 
 - **`boa-jit` vs `boa` interpreter:** **0.09×** instructions (~11× fewer instructions retired)
 - **`boa-jit` vs `v8-jitless` (Ignition):** **0.15×** instructions (~6.7× fewer instructions retired)
-- **`boa-jit` vs full `v8`:** **1.84×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
+- **`boa-jit` vs full `v8`:** **1.81×** geomean — retiring fewer instructions than full V8 on `crypto`, `navier-stokes`, and `regexp`.
 
 ### Wall-Clock Score (Higher is faster, 2-round median)
 
 | Benchmark | `boa` (interp) | `boa-jit` | `v8-jitless` | `v8` | `v8 / boa-jit` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `crypto` | 1,840 | **146,491** | 2,557 | 87,154 | **0.59×** |
-| `deltablue` | 1,078 | 16,454 | 2,764 | 197,752 | 12.02× |
-| `earley-boyer` | 2,949 | 10,144 | 12,439 | 151,921 | 14.98× |
-| `navier-stokes` | 2,706 | **70,049** | 3,600 | 69,565 | **0.99×** |
-| `raytrace` | 4,132 | 52,846 | 8,411 | 148,664 | 2.81× |
-| `regexp` | 10,218 | **25,593** | 5,527 | 22,809 | **0.89×** |
-| `richards` | 977 | 24,593 | 2,622 | 74,366 | 3.02× |
-| `splay` | 3,944 | 8,997 | 14,391 | 85,313 | 9.48× |
-| **Geomean** | — | **10.90× vs interp** | — | — | **3.06×** |
+| `crypto` | 1,833 | **146,618** | 2,556 | 86,259 | **0.59×** |
+| `deltablue` | 1,075 | 16,611 | 2,792 | 192,185 | 11.57× |
+| `earley-boyer` | 2,971 | 11,867 | 12,402 | 151,167 | 12.74× |
+| `navier-stokes` | 2,710 | **68,783** | 3,633 | 69,120 | **1.00×** |
+| `raytrace` | 4,125 | 53,438 | 8,386 | 149,071 | 2.79× |
+| `regexp` | 10,259 | **25,652** | 5,452 | 22,843 | **0.89×** |
+| `richards` | 979 | 24,242 | 2,630 | 74,336 | 3.07× |
+| `splay` | 3,912 | 9,824 | 14,551 | 84,930 | 8.65× |
+| **Geomean** | — | **11.23× vs interp** | — | — | **2.95×** |
 
-- **`boa-jit` vs `boa` interpreter:** **10.90×** faster wall-clock geomean
-- **`boa-jit` vs `v8-jitless` (Ignition):** **5.6×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.18×`)
-- **Ahead of full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.68×` faster), `regexp` (`1.12×` faster), and `navier-stokes` (`1.01×` faster).
+- **`boa-jit` vs `boa` interpreter:** **11.23×** faster wall-clock geomean
+- **`boa-jit` vs `v8-jitless` (Ignition):** **5.9×** faster wall-clock geomean (`v8-jitless / boa-jit = 0.17×`)
+- **Matching or beating full V8 on wall-clock in 3 of 8 benchmarks:** `crypto` (`1.70×` faster), `regexp` (`1.12×` faster), and `navier-stokes` (`1.00×` parity).
 
 ### Reproducing Benchmarks
 
