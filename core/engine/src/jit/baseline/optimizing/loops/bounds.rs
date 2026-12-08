@@ -4,7 +4,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 
 use super::{
     Binary, CalleeStep, Kind, MAX_REGISTERS, Site, Source, Step, Target,
-    analysis::{InlinedCall, Layout, State},
+    analysis::{Held, InlinedCall, Layout, State},
 };
 
 /// The initial value of one affine expression.
@@ -13,6 +13,7 @@ pub(super) enum Base {
     Zero,
     Register(u8),
     Input(u8),
+    MutableProp(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,6 +233,9 @@ impl Bounds {
         let operations = (0..count).map(|index| {
             let index = header + (index + rotation) % count;
             let op = &site.operations[index];
+            if layout.is_outer_deopt(index) {
+                return None;
+            }
             let state = layout.states[index]?;
             let mut after = state;
             let written = layout.advance(op, &mut after);
@@ -256,12 +260,16 @@ impl Bounds {
                 site.operations[target_idx - exit_count].live
             }
         };
+        let allow_mut_prop_base = !site.operations[header..=last]
+            .iter()
+            .any(|op| matches!(op.step, Step::StoreNamed(..)));
         let mut bounds = Self::analyze(
             layout,
             0,
             registers,
             operations,
             can_bulk,
+            allow_mut_prop_base,
             rotation,
             header_live,
             exit_live,
@@ -284,16 +292,40 @@ impl Bounds {
         header: usize,
         layout: &Layout,
     ) -> Option<(Self, usize)> {
-        // The prelude must fall through to the header. The region has one
-        // latch, with no entrances from the tail after the latch.
         let ops = &call.plan.operations;
         if header == 0 || header >= ops.len() {
             return None;
         }
         let last = (header..ops.len()).find(|&index| ops[index].next == Some(header))?;
-        if ops[header..=last]
+        Self::for_callee_rotated(call, header, header, last, layout).map(|bounds| (bounds, last))
+    }
+
+    /// Analyze a callee single-latch loop spanning `start..=last` whose entry/condition
+    /// is at `entry` (`start <= entry <= last`). When `start < entry`, `start..entry` is
+    /// the straight-line `for`-loop update block reached only by the backedge at `last`.
+    pub(super) fn for_callee_rotated(
+        call: &InlinedCall,
+        start: usize,
+        entry: usize,
+        last: usize,
+        layout: &Layout,
+    ) -> Option<Self> {
+        let ops = &call.plan.operations;
+        if start == 0 || entry < start || last < entry || last >= ops.len() {
+            return None;
+        }
+        if ops[last].next != Some(start) || ops[last].branch.is_some() {
+            return None;
+        }
+        if ops[start..last]
             .iter()
-            .any(|op| op.branch.is_some_and(|target| target < header))
+            .any(|op| op.next == Some(start) || op.branch == Some(start))
+            || ops[start..=last].iter().any(|op| {
+                op.next
+                    .into_iter()
+                    .chain(op.branch)
+                    .any(|target| target < start)
+            })
             || ops[last + 1..].iter().any(|op| {
                 op.next
                     .into_iter()
@@ -303,19 +335,37 @@ impl Bounds {
         {
             return None;
         }
-        let registers = Self::entry_registers(&call.states[header]?);
+        let registers = Self::entry_registers(&call.states[entry]?);
+        let head_len = last + 1 - entry;
+        let len = last + 1 - start;
+        let phys_of = |offset: usize| {
+            if offset < head_len {
+                entry + offset
+            } else {
+                start + (offset - head_len)
+            }
+        };
         let target = |index: usize| {
-            if (header..=last).contains(&index) {
-                Target::Inside(index - header)
+            if (entry..=last).contains(&index) {
+                Target::Inside(index - entry)
+            } else if (start..entry).contains(&index) {
+                Target::Inside(head_len + (index - start))
             } else {
                 Target::Outside(index)
             }
         };
-        let operations = ops[header..=last].iter().enumerate().map(|(offset, op)| {
-            let index = header + offset;
+        let operations = (0..len).map(|offset| {
+            let index = phys_of(offset);
+            let op = &ops[index];
+            if call.cold_deopts[index] {
+                return None;
+            }
             let CalleeStep::Loop(step) = op.step else {
                 return None;
             };
+            if matches!(step, Step::Push(_) | Step::Pop(_) | Step::Call(_)) {
+                return None;
+            }
             let state = call.states[index]?;
             let mut acc = call.acc_states[index]?;
             let mut after = state;
@@ -328,19 +378,50 @@ impl Bounds {
                 branch: op.branch.map(target),
             })
         });
-        let header_live = ops[header].live;
+        let mut sole_exit: Option<usize> = None;
+        let mut multi_exit = false;
+        let mut loop_writes = 0_u64;
+        for op in &ops[start..=last] {
+            if let CalleeStep::Loop(step) = op.step {
+                loop_writes |= step.effects().1;
+            }
+            for target_idx in op.next.into_iter().chain(op.branch) {
+                if !(start..=last).contains(&target_idx) {
+                    match sole_exit {
+                        None => sole_exit = Some(target_idx),
+                        Some(prev) if prev == target_idx => {}
+                        Some(_) => multi_exit = true,
+                    }
+                }
+            }
+        }
+        let can_bulk = !multi_exit
+            && sole_exit.is_some_and(|exit_idx| (ops[exit_idx].live & loop_writes) == 0);
+        let allow_mut_prop_base = !ops[start..=last]
+            .iter()
+            .any(|op| matches!(op.step, CalleeStep::Loop(Step::StoreNamed(..))));
+        let header_live = ops[entry].live;
         let exit_live = |target_idx: usize| ops[target_idx].live;
-        Self::analyze(
+        let mut bounds = Self::analyze(
             layout,
             call.code_index,
             registers,
             operations,
-            false,
+            can_bulk,
+            allow_mut_prop_base,
             0,
             header_live,
             exit_live,
-        )
-        .map(|bounds| (bounds, last))
+        )?;
+        if start < entry {
+            let mut phys_proven = vec![false; len];
+            for (offset, p) in bounds.proven.into_iter().enumerate() {
+                phys_proven[phys_of(offset) - start] = p;
+            }
+            bounds.proven = phys_proven;
+            bounds.iv = None;
+        }
+        Some(bounds)
     }
 
     fn mac_half_shift(mask: i32) -> Option<u8> {
@@ -573,6 +654,7 @@ impl Bounds {
         mut registers: [Option<Affine>; MAX_REGISTERS],
         operations: impl ExactSizeIterator<Item = Option<Operation>>,
         mut can_bulk: bool,
+        allow_mut_prop_base: bool,
         rotation: usize,
         header_live: u64,
         exit_live_fn: impl Fn(usize) -> u64,
@@ -608,7 +690,10 @@ impl Bounds {
                 next,
                 branch,
             } = op?;
-            if matches!(step, Step::Push(_) | Step::Pop(_) | Step::Call(_)) {
+            if matches!(
+                step,
+                Step::Push(_) | Step::Pop(_) | Step::Call(_) | Step::ColdDeopt
+            ) {
                 return None;
             }
             let read = |register: u8| {
@@ -703,12 +788,25 @@ impl Bounds {
                     let Kind::Object(object) = state[usize::from(object)]?.kind else {
                         return None;
                     };
-                    Some(Affine::of_base(Base::Input(layout.find(Source::Named {
-                        object,
-                        code,
-                        ic,
-                        length,
-                    }) as u8)))
+                    if length {
+                        Some(Affine::of_base(Base::Input(layout.find(Source::Named {
+                            object,
+                            code,
+                            ic,
+                            length,
+                        })
+                            as u8)))
+                    } else if let Some(mp) = layout.mutable_prop_of(object, code, ic) {
+                        allow_mut_prop_base.then(|| Affine::of_base(Base::MutableProp(mp)))
+                    } else {
+                        Some(Affine::of_base(Base::Input(layout.find(Source::Named {
+                            object,
+                            code,
+                            ic,
+                            length,
+                        })
+                            as u8)))
+                    }
                 }
                 _ => None,
             };
@@ -718,9 +816,20 @@ impl Bounds {
                     Step::Constant(_, Kind::Int, _)
                     | Step::Compare(..)
                     | Step::Hoisted(..)
-                    | Step::Named(..)
                     | Step::Iteration
                     | Step::Jump => {}
+                    Step::Named(_, object, ic, length) => {
+                        if !length
+                            && !allow_mut_prop_base
+                            && let Some(Held {
+                                kind: Kind::Object(obj_input),
+                                ..
+                            }) = state[usize::from(object)]
+                            && layout.mutable_prop_of(obj_input, code, ic).is_some()
+                        {
+                            can_bulk = false;
+                        }
+                    }
                     Step::Move(dst, src) => {
                         if copy_reg == Some(src) {
                             copy_reg = Some(dst);
@@ -732,8 +841,11 @@ impl Bounds {
                         arithmetic.push(index);
                     }
                     Step::Load(dst, object, key, _) if copy_load.is_none() && fill.is_none() => {
-                        if let Some(key) = read(key) {
-                            copy_load = Some((dst, layout.element_of(&state, object).0, key));
+                        let array = layout.element_of(&state, object).0;
+                        if !layout.arrays[array].read_only_holey
+                            && let Some(key) = read(key)
+                        {
+                            copy_load = Some((dst, array, key));
                             copy_reg = Some(dst);
                         } else {
                             can_bulk = false;
@@ -779,7 +891,10 @@ impl Bounds {
                     }
                     Step::Load(_, object, key, _) => {
                         let (array, elem) = layout.element_of(&state, object);
-                        if elem != Kind::Int || written.is_none_or(|(_, k)| k != Kind::Int) {
+                        if layout.arrays[array].read_only_holey
+                            || elem != Kind::Int
+                            || written.is_none_or(|(_, k)| k != Kind::Int)
+                        {
                             can_mac = false;
                             None
                         } else if let Some(key_expr) = read(key) {
@@ -830,11 +945,16 @@ impl Bounds {
             let candidate = match step {
                 Step::Load(_, object, key, _) | Step::Store(object, key, _) => {
                     iteration?;
-                    read(key).map(|expression| Candidate {
-                        expression,
-                        before_test: false,
-                        array: Some(layout.element_of(&state, object).0),
-                    })
+                    let array = layout.element_of(&state, object).0;
+                    if layout.arrays[array].read_only_holey {
+                        None
+                    } else {
+                        read(key).map(|expression| Candidate {
+                            expression,
+                            before_test: false,
+                            array: Some(array),
+                        })
+                    }
                 }
                 Step::Update(..) | Step::Binary(_, _, _, Binary::Add | Binary::Sub) => {
                     value.map(|expression| Candidate {

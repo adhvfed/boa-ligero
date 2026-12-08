@@ -1212,3 +1212,305 @@ fn copy_and_fill_vectorized_loops_match_interpreter() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn prologue_pregrow_appendable_dense_array_and_bailouts() {
+    let stats = differential_opt(
+        r#"
+        "use strict";
+        var BI_DV = 1 << 28, BI_DM = BI_DV - 1;
+        function am3(i, x, w, j, c, n) {
+            var xl = x & 0x3fff, xh = x >> 14;
+            var this_array = this.array;
+            var w_array = w.array;
+            while (--n >= 0) {
+                var l = this_array[i] & 0x3fff;
+                var h = this_array[i++] >> 14;
+                var m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                w_array[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+        function Big(arr, t) { this.array = arr; this.t = t; }
+        Big.prototype.am = am3;
+        function multiplyTo(x, y, r) {
+            var r_array = r.array;
+            var y_array = y.array;
+            var i = x.t;
+            r.t = i + y.t;
+            while (--i >= 0) r_array[i] = 0;
+            for (i = 0; i < y.t; ++i) {
+                r_array[i + x.t] = x.am(0, y_array[i], r, i, 0, x.t);
+            }
+            return r_array.length;
+        }
+        function multiplyFresh(x, y, r) {
+            var r_array = r.array;
+            var y_array = y.array;
+            for (var i = 0; i < y.t; ++i) {
+                r_array[i + x.t] = x.am(0, y_array[i], r, i, 0, x.t);
+            }
+            return r_array.length;
+        }
+        var a = new Big([3, 5, 7, 11], 4);
+        var b = new Big([2, 4, 6, 8], 4);
+        var sum = 0;
+        for (var rep = 0; rep < 12; ++rep) {
+            var fresh = new Big([], 0);
+            multiplyTo(a, b, fresh);
+            for (var k = 0; k < fresh.t; ++k) sum = (sum + fresh.array[k]) | 0;
+        }
+        // Already-large buffer skips grow helper
+        var big = new Big([9, 9, 9, 9, 9, 9, 9, 9, 9, 9], 0);
+        var bigLen = multiplyTo(a, b, big);
+        // Zero-trip loop leaves length untouched
+        var emptyB = new Big([], 0);
+        var zeroR = new Big([], 0);
+        var zeroLen = multiplyTo(a, emptyB, zeroR);
+        // Sparse-hole bailout (arr_len < start): pure offset append leaves index 0 a hole
+        function appendOffset(dst, src, off, n) {
+            for (var i = 0; i < n; ++i) dst[i + off] = src[i];
+            return dst.length;
+        }
+        var srcVals = [10, 20, 30, 40];
+        for (var rep = 0; rep < 12; ++rep) {
+            var denseDst = [0, 0, 0, 0];
+            appendOffset(denseDst, srcVals, 4, 4);
+        }
+        var holeTarget = [];
+        var holeLen = appendOffset(holeTarget, srcVals, 4, 4);
+        var holePresent = 0 in holeTarget;
+        // Zero-trip and non-positive `am` invocation on `multiplyFresh`
+        for (var rep = 0; rep < 8; ++rep) {
+            var tmp = new Big([0, 0, 0, 0], 0);
+            multiplyFresh(a, b, tmp);
+        }
+        var emptyFresh = new Big([0, 0, 0, 0], 0);
+        var freshLen = multiplyFresh(a, b, emptyFresh);
+        // Non-writable length bailout throws TypeError in strict mode
+        var locked = new Big([0, 0, 0, 0], 0);
+        Object.defineProperty(locked.array, "length", { writable: false });
+        var lockedThrew = false;
+        try { multiplyTo(a, b, locked); } catch (e) { lockedThrew = e instanceof TypeError; }
+        // Aliased array bailout (r.array === b.array)
+        var aliased = new Big([1, 2, 3, 4, 0, 0, 0, 0], 4);
+        var aliasOut = new Big(aliased.array, 0);
+        multiplyTo(a, aliased, aliasOut);
+        // Dirty limb bailout (> BI_DM)
+        var dirtyB = new Big([BI_DV + 3, 1, 0, 0], 4);
+        var dirtyR = new Big([], 0);
+        multiplyTo(a, dirtyB, dirtyR);
+        [
+            sum,
+            bigLen,
+            big.array[0],
+            big.array[7],
+            big.array[9],
+            zeroLen,
+            holeLen,
+            holePresent,
+            freshLen,
+            lockedThrew,
+            aliasOut.array.slice(0, 8).join(','),
+            dirtyR.array.slice(0, 8).join(','),
+        ].join('|');
+        "#,
+        "6240|10|6|0|9|4|8|false|8|true|0,0,0,0,0,0,0,0|9,21,31,47,22,0,0,0",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 200,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn dead_callee_uniform_reg_kill_and_cold_deopt_restores_live_state() {
+    let stats = differential_opt(
+        r#"
+        "use strict";
+        function helper(arr, idx, scale, extra) {
+            var deadInt = (idx * 3 + 7) | 0;
+            var deadFloat = extra + 0.25;
+            var liveKeep = (deadInt + scale) | 0;
+            var v = arr[idx];
+            // Overflow / non-int path triggers a cold deopt inside the inlined callee
+            // while `deadInt` and `deadFloat` are dead and `liveKeep` is live.
+            var prod = v * scale + liveKeep;
+            return prod + (deadFloat > 0 ? 1 : 0);
+        }
+        function run(arr, n, scale, extra) {
+            var total = 0;
+            for (var i = 0; i < n; ++i) {
+                total = total + helper(arr, i, scale, extra);
+            }
+            return total;
+        }
+        var data = [];
+        for (var k = 0; k < 24; ++k) data.push(k + 1);
+        var warm = 0;
+        for (var r = 0; r < 12; ++r) {
+            warm = run(data, 24, 5, 1.5);
+        }
+        // Trigger i32 overflow inside the inlined callee mid-loop
+        var big = data.slice();
+        big[10] = 0x40000000;
+        var deoptOverflow = run(big, 24, 4, 1.5);
+        // Trigger non-integer element deopt inside the inlined callee mid-loop
+        var mixed = data.slice();
+        mixed[7] = 2.5;
+        var deoptFloat = run(mixed, 24, 3, -1.0);
+        [warm, deoptOverflow, deoptFloat].join('|');
+        "#,
+        "2640|4294969568|1951.5",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 200,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn baseline_fast_cache_shared_across_tier_up_and_guard_dedup() {
+    let stats = differential_opt(
+        r#"
+        function acc(box, out, n) {
+            var a = box.a;
+            var b = box.b;
+            var s = 0;
+            for (var i = 0; i < n; ++i) {
+                var v = a[i] + b[i] + box.bias + box.bias;
+                out[i] = v;
+                s = (s + v) | 0;
+            }
+            return s;
+        }
+        var box = { a: [], b: [], bias: 3 };
+        var out = [];
+        for (var k = 0; k < 32; ++k) {
+            box.a.push(k);
+            box.b.push(k * 2);
+            out.push(0);
+        }
+        var r1 = 0;
+        for (var iter = 0; iter < 16; ++iter) {
+            r1 = acc(box, out, 32);
+        }
+        // Mutate property type to force guard miss after baseline->opt sharing
+        box.bias = 0.5;
+        var r2 = acc(box, out, 8);
+        [r1, r2, out[0], out[7]].join('|');
+        "#,
+        "1680|92|1|22",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 300,
+        "{stats:?}"
+    );
+    // Sharing the baseline fast kernel avoids duplicate recompilation on tier-up.
+    assert!(stats.loop_compiled <= 4, "{stats:?}");
+}
+
+#[test]
+fn nested_inlining_op_budget_and_callee_outer_loop_match_interpreter() {
+    let stats = differential_opt(
+        r#"
+        "use strict";
+        function leaf(arr, start, len, delta) {
+            var s = 0;
+            for (var i = start; i < start + len; ++i) {
+                arr[i] = (arr[i] + delta) | 0;
+                s = (s + arr[i]) | 0;
+            }
+            return s;
+        }
+        function mid(arr, count, delta) {
+            var acc = 0;
+            for (var j = 0; j < count; ++j) {
+                acc = (acc + leaf(arr, j, 4, delta)) | 0;
+            }
+            return acc;
+        }
+        function outer(arr, rounds, count, delta) {
+            var total = 0;
+            for (var r = 0; r < rounds; ++r) {
+                total = (total + mid(arr, count, delta)) | 0;
+            }
+            return total;
+        }
+        var arr = [];
+        for (var k = 0; k < 16; ++k) arr.push(k);
+        var res = 0;
+        for (var rep = 0; rep < 10; ++rep) {
+            res = outer(arr, 4, 8, 1);
+        }
+        // Zero-trip inner and mid loops
+        var zeroRes = outer(arr, 4, 0, 1);
+        [res, zeroRes, arr[0], arr[7], arr[10]].join('|');
+        "#,
+        "17120|0|40|167|50",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations > 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn mutable_object_property_call_loop_is_not_claimed_by_loop_kernels() {
+    let stats = differential_opt(
+        r#"
+        function Node(id, next) {
+            this.id = id;
+            this.next = next;
+        }
+        Node.prototype.isSkip = function () {
+            return (this.id & 1) === 1;
+        };
+        Node.prototype.step = function () {
+            return this.next;
+        };
+        function Runner(head) {
+            this.head = head;
+            this.cur = null;
+            this.lastId = 0;
+        }
+        Runner.prototype.run = function () {
+            this.cur = this.head;
+            while (this.cur != null) {
+                if (this.cur.isSkip()) {
+                    this.cur = this.cur.next;
+                } else {
+                    this.lastId = this.cur.id;
+                    this.cur = this.cur.step();
+                }
+            }
+            return this.lastId;
+        };
+        var head = null;
+        for (var i = 10; i >= 1; i--) {
+            head = new Node(i, head);
+        }
+        var runner = new Runner(head);
+        var sum = 0;
+        for (var r = 0; r < 60; r++) {
+            sum += runner.run();
+        }
+        function tailId(queue) {
+            var peek, next = queue;
+            while ((peek = next.next) != null) {
+                next = peek;
+            }
+            return next.id;
+        }
+        var tailSum = 0;
+        for (var r = 0; r < 60; r++) {
+            tailSum += tailId(head);
+        }
+        sum + '|' + tailSum;
+        "#,
+        "600|600",
+    );
+    assert_eq!(stats.loop_compiled, 0, "{stats:?}");
+}
