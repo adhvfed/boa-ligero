@@ -84,6 +84,11 @@ impl Value {
     /// owner or the activation. A null owner denotes a non-owning primitive.
     #[inline]
     unsafe fn clone_value(self) -> JsValue {
+        if (self.bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
+            // SAFETY: `bits` is the exact bit pattern of a live `JsObject`-tagged `JsValue`
+            // (identical to what `borrow_object` writes into `ObjectRoots`).
+            return unsafe { (&*ptr::from_ref(&self.bits).cast::<JsValue>()).clone() };
+        }
         if self.owner.is_null()
             || (self.bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
         {
@@ -1142,6 +1147,7 @@ struct Artifact {
     materializes: bool,
     needs_vm_frame: bool,
     lazy_vm_env: bool,
+    unvirtualized_local_closures: bool,
     pure_constructor: bool,
     preserves_shapes: bool,
     stable_shape_preservation: bool,
@@ -4390,6 +4396,7 @@ impl Tier {
             }
         }
         let value = ctx.vm.stack.calling_convention_get_function(argc);
+        let was_absent = !self.functions.contains_key(&key);
         let function = {
             let Some(candidate) = Self::remember_function(
                 &mut self.functions,
@@ -4420,6 +4427,9 @@ impl Tier {
             }
             Gc::clone(&candidate.function)
         };
+        if was_absent {
+            self.refresh_unvirtualized_local_closures(Some(key));
+        }
         if function.plan.has_loop_count
             && !self.hot_loops.is_empty()
             && self.hot_loops.contains(&function.code().debug_id)
@@ -4542,7 +4552,7 @@ impl Tier {
                         max_frame_stack: Rc::clone(&self.max_frame_stack),
                         profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
                         const_gen: self.const_gen_ptr(),
-            const_watch: self.const_watch_ptr(),
+                        const_watch: self.const_watch_ptr(),
                         #[cfg(test)]
                         collect: self.collect,
                     });
@@ -4879,7 +4889,43 @@ impl Tier {
         if shape_target_retired {
             self.invalidate_retired_shape_callers();
         }
+        self.refresh_unvirtualized_local_closures(Some(key));
         Some(artifact)
+    }
+
+    fn refresh_unvirtualized_local_closures(&mut self, skip_key: Option<Key>) {
+        let pending: Vec<(Key, Gc<Function>)> = self
+            .functions
+            .iter()
+            .filter_map(|(&other_key, entry)| {
+                if skip_key == Some(other_key) {
+                    return None;
+                }
+                let other = entry.as_ref()?;
+                if other.versions >= other.version_limit() {
+                    return None;
+                }
+                let other_artifact = other.artifact.as_ref()?;
+                if other_artifact.enabled.get() == 0 || !other_artifact.unvirtualized_local_closures
+                {
+                    return None;
+                }
+                Some((other_key, Gc::clone(&other.function)))
+            })
+            .collect();
+        for (other_key, other_fn) in pending {
+            if graph::select(self, &other_fn, &[])
+                .is_some_and(|sel| !sel.virtual_closures.is_empty())
+                && let Some(Some(other)) = self.functions.get_mut(&other_key)
+            {
+                if let Some(other_artifact) = &other.artifact {
+                    other_artifact.refresh_call_targets();
+                }
+                other.dependency_refresh = true;
+                other.allow_feedback_refresh();
+                other.next_compile = other.calls.saturating_add(1);
+            }
+        }
     }
 
     fn invalidate_retired_shape_callers(&mut self) {
@@ -5981,13 +6027,7 @@ fn try_function_prototype_call(
 }
 
 #[inline]
-fn resume_guard_exit(
-    ctx: &mut Context,
-    depth: usize,
-    code_id: u64,
-    pc: u32,
-    next: u32,
-) -> u64 {
+fn resume_guard_exit(ctx: &mut Context, depth: usize, code_id: u64, pc: u32, next: u32) -> u64 {
     if ctx.vm.frames.len() > depth {
         ctx.jit_finish_call(depth, pc)
     } else {

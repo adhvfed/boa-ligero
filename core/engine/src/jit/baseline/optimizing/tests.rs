@@ -5462,3 +5462,286 @@ fn wave2_resume_guard_exit_via_jit_finish_call() {
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 20, "{stats:?}");
 }
+
+#[test]
+fn wave3_virtual_local_closures_and_tail_recursion() {
+    const SOURCE: &str = r#"
+        // 1. Single local closure (non-recursive) reading/writing outer captured var.
+        function sumViaClosure(arr) {
+            var total = 0;
+            var addAll = function (idx) {
+                while (idx < arr.length) {
+                    total += arr[idx];
+                    idx++;
+                }
+                return total;
+            };
+            return addAll(0);
+        }
+
+        // 2. Self-tail-recursive local closure (nb_deriv_trees pattern with while(true)).
+        function countTree(n) {
+            var loop1;
+            var acc = 0;
+            if (n <= 1) return 1;
+            loop1 = function (k, sum) {
+                while (true) {
+                    if (k <= 0) return sum;
+                    acc += 1;
+                    if (k % 2 === 0) {
+                        return loop1(k - 1, sum + countTree(k - 2));
+                    }
+                    k = k - 1;
+                    sum += 1;
+                }
+            };
+            return loop1(n, 0) + acc;
+        }
+
+        // 3. 3-level nested + mutual tail-recursive local closures (deriv_trees pattern).
+        function nestedClosures(n, deoptTrigger) {
+            var loop1;
+            var tag = 7;
+            loop1 = function (a, acc) {
+                var loop2;
+                while (true) {
+                    if (a <= 0) return acc;
+                    loop2 = function (b, acc2) {
+                        var loop3;
+                        while (true) {
+                            if (b <= 0) return loop1(a - 1, acc2);
+                            loop3 = function (c, acc3) {
+                                if (c <= 0) return loop2(b - 1, acc3);
+                                if (deoptTrigger && a === 1 && b === 1 && c === 1) {
+                                    // Trigger deopt inside deepest virtual closure.
+                                    return loop3(c - 1, acc3 + Number("3"));
+                                }
+                                return loop3(c - 1, acc3 + tag + a + b + c);
+                            };
+                            return loop3(2, acc2);
+                        }
+                    };
+                    return loop2(a, acc);
+                }
+            };
+            return loop1(n, 0);
+        }
+
+        // 4. Deopt before GetFunction, between GetFunction and store/call, and closure in while loop.
+        function deoptAroundClosure(n, mode) {
+            var total = 0;
+            if (mode === 1) {
+                total += Number("5");
+            }
+            var step = function (k) {
+                if (k <= 0) return total;
+                total += k;
+                return step(k - 1);
+            };
+            if (mode === 2) {
+                total += Number("7");
+            }
+            return step(n);
+        }
+
+        function closureInLoop(n) {
+            var acc = 0;
+            var i = 0;
+            while (i < n) {
+                var add = function (x) {
+                    acc += x + i;
+                };
+                add(3);
+                i++;
+            }
+            return acc;
+        }
+
+        let arr = [1, 2, 3, 4, 5];
+        let s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+        for (let i = 0; i < 80; i++) {
+            s1 += sumViaClosure(arr);
+            s2 += countTree(5);
+            s3 += nestedClosures(3, i === 65);
+            s4 += deoptAroundClosure(4, i === 60 ? 1 : (i === 62 ? 2 : 0));
+            s5 += closureInLoop(5);
+        }
+        [s1, s2, s3, s4, s5].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1, "{stats:?}");
+    assert!(stats.entries >= 50, "{stats:?}");
+}
+
+#[test]
+fn wave3_no_gc_whole_function_skips_object_rooting_and_handles_deopt_and_primitives() {
+    // Exercises:
+    // 1. Whole-function `no_gc` (including a function with a skipped call-containing loop)
+    //    skipping `borrow_object` on intermediate property/indexed/global/captured loads,
+    //    rooting only the returned object once at `S::Return`.
+    // 2. Cold `clone_root` on String/Symbol/BigInt loaded through `no_gc` slots.
+    // 3. Deopt mid-execution while unrooted JsObject values are live in registers
+    //    (`Value::clone_value` reconstructing JsObject from raw bits).
+    // 4. Self-recursive GC-free function (`may_allocate_gc == false`).
+    const SOURCE: &str = r#"
+        var globalBox = { tag: "g", next: null };
+        function leaf(node) {
+            return node.val;
+        }
+        function walkAndReturn(head, n, deoptTrigger) {
+            let cur = head;
+            let acc = 0;
+            // Loop with a call so loop kernel is skipped; function itself is GC-free.
+            for (let i = 0; i < n; ++i) {
+                const nxt = cur.next;
+                acc += leaf(cur);
+                if (deoptTrigger && i === 2) {
+                    // Triggers getter/missing-property deopt while `cur` and `nxt` are live unrooted.
+                    acc += cur.extra.nested;
+                }
+                cur = nxt;
+            }
+            return cur;
+        }
+        function selfRecDepth(node, depth) {
+            if (depth <= 0) return node.val;
+            return node.val + selfRecDepth(node.next, depth - 1);
+        }
+        function readMixedKinds(box) {
+            const a = box.payload;
+            const b = box.payload;
+            return typeof a === "object" && a !== null
+                ? a.val
+                : (typeof b === "symbol" ? b.description : String(b));
+        }
+
+        const n3 = { val: 30, next: null, extra: { nested: 7 } };
+        const n2 = { val: 20, next: n3, extra: { nested: 5 } };
+        const n1 = { val: 10, next: n2, extra: { nested: 3 } };
+        n3.next = n1;
+        globalBox.next = n1;
+
+        let out = 0;
+        let lastNode = null;
+        for (let i = 0; i < 80; ++i) {
+            lastNode = walkAndReturn(n1, 5, false);
+            out += lastNode.val;
+            out += selfRecDepth(n1, 4);
+        }
+        // Trigger deopt with live unrooted objects in registers.
+        const deoptNode = { val: 1, next: n1, extra: { nested: 9 } };
+        Object.defineProperty(deoptNode, "extra", { get() { return { nested: 42 }; } });
+        const dRes = walkAndReturn({ val: 2, next: { val: 3, next: deoptNode } }, 3, true);
+
+        const box = { payload: n1 };
+        let mix = "";
+        for (let i = 0; i < 80; ++i) {
+            box.payload = n1;
+            const r1 = readMixedKinds(box);
+            box.payload = "str-" + i;
+            const r2 = readMixedKinds(box);
+            box.payload = BigInt(i) + 100n;
+            const r3 = readMixedKinds(box);
+            box.payload = Symbol("sym-" + i);
+            const r4 = readMixedKinds(box);
+            if (i === 79) mix = [r1, r2, r3, r4].join("|");
+        }
+        [out, lastNode.val, dRes.val, mix, globalBox.next.val].join(",");
+    "#;
+
+    let mut interp = Context::default();
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 100, "{stats:?}");
+}
+
+#[test]
+fn wave3_per_load_no_gc_object_loads_and_slot_cache_across_allocations() {
+    // Exercises `compute_frame_no_gc_object_loads` + `SlotCacheKind::NoGcObject` inside
+    // functions that DO allocate GC objects:
+    // - Loads whose results die before any allocation skip `borrow_object` and populate
+    //   `SlotCacheKind::NoGcObject`.
+    // - Loads whose results remain live across an allocation stay rooted (safe under BOA_GC_STRESS=1).
+    // - A second load of the same property BEFORE allocation hits `SlotCacheKind::NoGcObject`
+    //   (upgrading to Rooted if the second load survives across allocation), while an allocation
+    //   invalidates `SlotCacheKind::NoGcObject` entries.
+    const SOURCE: &str = r#"
+        function Pair(a, b) {
+            this.car = a;
+            this.cdr = b;
+        }
+        function stepWithAlloc(holder, keepRef) {
+            // `tmp` is dead before `new Pair(...)` -> eligible for per-load no_gc_object.
+            const tmp = holder.node;
+            const v1 = tmp.car;
+            // Second read of `holder.node` BEFORE allocation must upgrade if live across alloc!
+            const liveAcross = holder.node;
+            // Overwrite holder.node so `liveAcross` is ONLY kept alive by JIT roots across GC.
+            holder.node = null;
+            const fresh = new Pair(v1 + 1, { inner: v1 * 2 });
+            // Allocate more garbage to stress GC while `liveAcross` and `fresh` are live.
+            const scratch = [fresh.car, fresh.cdr.inner, keepRef.car];
+            const res = liveAcross.cdr + scratch[0] + scratch[1] + scratch[2];
+            holder.node = new Pair(v1 + 1, liveAcross.cdr + 1);
+            return res;
+        }
+        function treeWalkWithSetupAlloc(root, target) {
+            // Single allocation before a GC-free traversal loop (splay-like pattern):
+            const sentinel = new Pair(0, null);
+            let cur = root;
+            let sum = 0;
+            while (cur !== null) {
+                const next = cur.cdr;
+                const val = cur.car;
+                sum += val;
+                if (val === target) {
+                    sentinel.car = sum;
+                    break;
+                }
+                cur = next;
+            }
+            return sentinel.car + sum;
+        }
+
+        const holder = { node: new Pair(1, 10) };
+        const keepRef = new Pair(5, 6);
+        let acc = 0;
+        for (let i = 0; i < 80; ++i) {
+            acc += stepWithAlloc(holder, keepRef);
+        }
+
+        let list = null;
+        for (let i = 10; i >= 1; --i) {
+            list = new Pair(i, list);
+        }
+        let walkSum = 0;
+        for (let i = 0; i < 80; ++i) {
+            walkSum += treeWalkWithSetupAlloc(list, (i % 10) + 1);
+        }
+        [acc, holder.node.car, holder.node.cdr, walkSum].join(",");
+    "#;
+
+    let mut interp = Context::default();
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 80, "{stats:?}");
+}

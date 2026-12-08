@@ -208,7 +208,9 @@ pub(super) struct CapturedSlotsCache {
 
 impl CapturedSlotsCache {
     pub(super) fn new(binding_count: usize, promote_immediately: bool) -> Self {
-        let slots = (0..=binding_count).map(|_| Cell::new(ptr::null())).collect();
+        let slots = (0..=binding_count)
+            .map(|_| Cell::new(ptr::null()))
+            .collect();
         Self {
             callee_bits: Cell::new(0),
             generation: Cell::new(0),
@@ -750,6 +752,138 @@ pub(super) struct FinalShapeInit {
     pub(super) returns_non_object: bool,
 }
 
+/// Abstract tracking of local non-escaping closure references across registers,
+/// operand stack slots, and the accumulator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VClosureAbs {
+    /// Unreached / uninitialized abstract state.
+    Bot,
+    /// Definite non-closure value.
+    Other,
+    /// Definite virtual closure `id` (from `GetFunction`).
+    Definite(u32),
+    /// Virtual closure `id` read from an own binding (may be `undefined` if
+    /// read before the `StoreCaptured`/`PutLexical`/`DefInitVar` ran).
+    Maybe(u32),
+    /// Conflicting / escaped value.
+    Top,
+}
+
+impl VClosureAbs {
+    fn join(self, other: Self) -> (Self, Option<u32>, Option<u32>) {
+        if self == other {
+            return (self, None, None);
+        }
+        match (self, other) {
+            (Self::Bot, x) | (x, Self::Bot) => (x, None, None),
+            (Self::Definite(a), Self::Maybe(b)) | (Self::Maybe(a), Self::Definite(b)) if a == b => {
+                (Self::Maybe(a), None, None)
+            }
+            (a, b) => (Self::Top, a.closure_id(), b.closure_id()),
+        }
+    }
+
+    pub(super) const fn closure_id(self) -> Option<u32> {
+        match self {
+            Self::Definite(id) | Self::Maybe(id) => Some(id),
+            Self::Bot | Self::Other | Self::Top => None,
+        }
+    }
+}
+
+/// A statically non-escaping `Step::GetFunction` site inside a `Plan` that is
+/// invoked at a single `Step::Call` entry site in the defining frame.
+#[derive(Clone, Copy)]
+pub(super) struct LocalClosureCandidate {
+    /// PC of the `Step::GetFunction(dst, fn_index)` instruction.
+    pub(super) get_pc: u32,
+    /// Constant function index in `CodeBlock::constants`.
+    pub(super) fn_index: usize,
+    /// If stored into a dedicated own function-scope binding, its binding index
+    /// within `own_scope_stack_idx`.
+    pub(super) own_binding_index: Option<u32>,
+    /// Single `Step::Call(argc)` entry PC in this defining frame.
+    pub(super) entry_call_pc: u32,
+    /// Argument count at `entry_call_pc`.
+    pub(super) entry_argc: usize,
+    /// Whether `entry_call_pc` is in tail position (`is_tail_return_after_call`).
+    pub(super) entry_is_tail: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct VClosureAbsState {
+    pub(super) regs: [VClosureAbs; MAX_REGISTERS],
+    pub(super) ops: [VClosureAbs; MAX_OPERANDS],
+    pub(super) acc: VClosureAbs,
+}
+
+impl VClosureAbsState {
+    pub(super) fn bot() -> Self {
+        Self {
+            regs: [VClosureAbs::Bot; MAX_REGISTERS],
+            ops: [VClosureAbs::Bot; MAX_OPERANDS],
+            acc: VClosureAbs::Bot,
+        }
+    }
+
+    pub(super) fn other() -> Self {
+        Self {
+            regs: [VClosureAbs::Other; MAX_REGISTERS],
+            ops: [VClosureAbs::Other; MAX_OPERANDS],
+            acc: VClosureAbs::Other,
+        }
+    }
+}
+
+/// Returns `true` if `ops[call_idx]` (a `Step::Call`) flows directly into
+/// `Step::Return` without intervening side effects, mutations, or value changes.
+fn is_tail_return_after_call(ops: &[Operation], call_idx: usize) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Loc {
+        StackTop,
+        Reg(usize),
+        Acc,
+    }
+    let mut loc = Loc::StackTop;
+    let mut pc = ops[call_idx].next;
+    for _ in 0..16 {
+        let Ok(idx) = ops.binary_search_by_key(&pc, |o| o.pc) else {
+            return false;
+        };
+        let op = &ops[idx];
+        match op.step {
+            Step::Jump => {
+                let Some(target) = op.target else {
+                    return false;
+                };
+                pc = target;
+            }
+            Step::Pop(Some(dst)) if loc == Loc::StackTop => {
+                loc = Loc::Reg(usize::from(dst));
+                pc = op.next;
+            }
+            Step::Primitive(Primitive::Move(dst, src)) if loc == Loc::Reg(usize::from(src)) => {
+                loc = Loc::Reg(usize::from(dst));
+                pc = op.next;
+            }
+            Step::Accumulator(src) if loc == Loc::Reg(usize::from(src)) => {
+                loc = Loc::Acc;
+                pc = op.next;
+            }
+            Step::FromAccumulator(dst) if loc == Loc::Acc => {
+                loc = Loc::Reg(usize::from(dst));
+                pc = op.next;
+            }
+            Step::CheckReturn if loc == Loc::Acc => {
+                pc = op.next;
+            }
+            Step::Return => return loc == Loc::Acc,
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Plan {
     operations: Vec<Operation>,
@@ -785,6 +919,8 @@ pub(super) struct Plan {
     pub(super) has_virtual_arguments: bool,
     /// PCs of `Step::Length` / `Step::Load("length")` reading a virtual `arguments`.
     varg_length_pcs: FxHashSet<u32>,
+    /// Statically non-escaping local closures eligible for virtualization.
+    pub(super) local_closures: Vec<LocalClosureCandidate>,
     /// Whether each operation index can reach a `Step::Return` along CFG edges.
     pub(super) can_return: Vec<bool>,
     /// Whether this plan reads a named property directly off `this`.
@@ -982,6 +1118,7 @@ impl Plan {
             store_transient_loads: FxHashSet::default(),
             has_virtual_arguments: false,
             varg_length_pcs: FxHashSet::default(),
+            local_closures: Vec::new(),
             can_return: Vec::new(),
             reads_this: false,
             writes_this: false,
@@ -1091,6 +1228,24 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .any(|(i, op)| plan.can_return[i] && matches!(op.step, Step::Construct(_)));
+        if !plan.needs_vm_frame {
+            plan.pure_constructor = plan.compute_pure_constructor(false);
+            plan.pure_constructor_with_construct =
+                plan.materializes && plan.compute_pure_constructor(true);
+            plan.final_shape_init = plan.compute_final_shape_init(code);
+        }
+        plan.find_object_literals(code);
+        plan.compute_liveness(code.register_count as usize);
+        if plan.fuse_string_concats() {
+            plan.can_return = plan.can_return_flags();
+            plan.compute_liveness(code.register_count as usize);
+        }
+        if !plan.validate_virtual_arguments(code) {
+            return None;
+        }
+        if !plan.has_virtual_arguments {
+            plan.find_local_closures(code);
+        }
         if code.has_function_scope()
             && plan.own_scope_stack_idx.is_some()
             && plan.own_scope_bindings <= 32
@@ -1112,8 +1267,10 @@ impl Plan {
                 _ => true,
             });
             if bindings_ok {
-                // Enable lazy FunctionEnvironment materialization only when at
-                // least one `Step::Return` is reachable without `GetFunction`.
+                // Enable lazy FunctionEnvironment materialization when at least
+                // one `Step::Return` is reachable without a non-virtual
+                // `GetFunction` (non-escaping `local_closures` may be elided at
+                // compile time and do not require eager materialization).
                 let len = plan.operations.len();
                 let mut seen = vec![false; len];
                 let mut stack = Vec::new();
@@ -1129,7 +1286,12 @@ impl Plan {
                             has_fast_return = true;
                             break;
                         }
-                        Step::GetFunction(..) | Step::Construct(_) | Step::Interpret => continue,
+                        Step::GetFunction(..) => {
+                            if !plan.local_closures.iter().any(|c| c.get_pc == op.pc) {
+                                continue;
+                            }
+                        }
+                        Step::Construct(_) | Step::Interpret => continue,
                         _ => {}
                     }
                     if let Some(target_pc) = op.target
@@ -1150,21 +1312,6 @@ impl Plan {
                 }
                 plan.lazy_vm_env = has_fast_return;
             }
-        }
-        if !plan.needs_vm_frame {
-            plan.pure_constructor = plan.compute_pure_constructor(false);
-            plan.pure_constructor_with_construct =
-                plan.materializes && plan.compute_pure_constructor(true);
-            plan.final_shape_init = plan.compute_final_shape_init(code);
-        }
-        plan.find_object_literals(code);
-        plan.compute_liveness(code.register_count as usize);
-        if plan.fuse_string_concats() {
-            plan.can_return = plan.can_return_flags();
-            plan.compute_liveness(code.register_count as usize);
-        }
-        if !plan.validate_virtual_arguments(code) {
-            return None;
         }
         plan.compute_transient_loads(code);
         plan.find_method_loads();
@@ -1326,6 +1473,353 @@ impl Plan {
         }
         self.has_virtual_arguments = true;
         true
+    }
+
+    /// Identifies non-escaping local closures (`Step::GetFunction`) that flow
+    /// only through pure copies and at most one dedicated own function-scope
+    /// binding to a single `Step::Call` entry site in this function.
+    fn find_local_closures(&mut self, code: &CodeBlock) {
+        const MAX_LOCAL_CLOSURES: usize = 8;
+        let mut get_sites: Vec<(usize, u32, usize)> = Vec::new();
+        for (op_index, op) in self.operations.iter().enumerate() {
+            if let Step::GetFunction(_, fn_index) = op.step {
+                let child = code.constant_function(fn_index);
+                let child = child.lazy_compiled.get().cloned().unwrap_or(child);
+                if child.is_ordinary()
+                    && !child.is_generator()
+                    && !child.is_async()
+                    && !child.is_class_constructor()
+                    && child.handlers.is_empty()
+                    && !child.has_sloppy_direct_eval()
+                    && !child.has_binding_identifier()
+                    && child.this_mode != ThisMode::Lexical
+                {
+                    get_sites.push((op_index, op.pc, fn_index));
+                }
+            }
+        }
+        if get_sites.is_empty() || get_sites.len() > MAX_LOCAL_CLOSURES {
+            return;
+        }
+        let n = get_sites.len();
+        let mut get_op_to_cid: FxHashMap<usize, u32> = FxHashMap::default();
+        for (cid, &(op_index, _, _)) in get_sites.iter().enumerate() {
+            get_op_to_cid.insert(op_index, cid as u32);
+        }
+
+        let len = self.operations.len();
+        let own_count = self.own_scope_bindings as usize;
+        if own_count > 32 {
+            return;
+        }
+        let mut states = vec![VClosureAbsState::bot(); len];
+        let mut in_work = vec![false; len];
+        let mut work = Vec::new();
+        if len > 0 {
+            states[0] = VClosureAbsState::other();
+            in_work[0] = true;
+            work.push(0usize);
+        }
+
+        let mut escaped = vec![false; n];
+        let mut binding_owner: [Option<u32>; 32] = [None; 32];
+        let mut binding_non_closure = [false; 32];
+        let mut cand_binding: Vec<Option<u32>> = vec![None; n];
+        let mut binding_readers: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+        for (op_index, op) in self.operations.iter().enumerate() {
+            match op.step {
+                Step::Captured(_, b) | Step::CaptureCapturedLocator(Some(_), b) => {
+                    if let Some(bidx) = self.own_binding_index(code, b) {
+                        binding_readers[bidx as usize].push(op_index);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
+
+        while let Some(op_index) = work.pop() {
+            in_work[op_index] = false;
+            let op = &self.operations[op_index];
+            let mut next = states[op_index].clone();
+            let mark_escape = |abs: VClosureAbs, escaped: &mut [bool]| {
+                if let Some(cid) = abs.closure_id() {
+                    escaped[cid as usize] = true;
+                }
+            };
+            match op.step {
+                Step::GetFunction(dst, _) => {
+                    next.regs[usize::from(dst)] = get_op_to_cid
+                        .get(&op_index)
+                        .map_or(VClosureAbs::Other, |&cid| VClosureAbs::Definite(cid));
+                }
+                Step::Primitive(Primitive::Move(dst, src)) => {
+                    next.regs[usize::from(dst)] = next.regs[usize::from(src)];
+                }
+                Step::Accumulator(src) => {
+                    next.acc = next.regs[usize::from(src)];
+                }
+                Step::FromAccumulator(dst) => {
+                    next.regs[usize::from(dst)] = next.acc;
+                }
+                Step::Push(src) => {
+                    next.ops[op.depth] = next.regs[usize::from(src)];
+                }
+                Step::Pop(Some(dst)) => {
+                    next.regs[usize::from(dst)] = next.ops[op.depth - 1];
+                    next.ops[op.depth - 1] = VClosureAbs::Other;
+                }
+                Step::Pop(None) => {
+                    next.ops[op.depth - 1] = VClosureAbs::Other;
+                }
+                Step::DefVar(_) | Step::Interpret => {}
+                Step::StoreCaptured(src, b) | Step::PutLexical(src, b) => {
+                    let val = next.regs[usize::from(src)];
+                    if let Some(bidx) = self.own_binding_index(code, b) {
+                        let bidx_usize = bidx as usize;
+                        if let Some(cid) = val.closure_id() {
+                            if binding_non_closure[bidx_usize] {
+                                escaped[cid as usize] = true;
+                            } else if let Some(prev) = binding_owner[bidx_usize] {
+                                if prev != cid {
+                                    escaped[prev as usize] = true;
+                                    escaped[cid as usize] = true;
+                                }
+                            } else if let Some(prev_b) = cand_binding[cid as usize]
+                                && prev_b != bidx
+                            {
+                                escaped[cid as usize] = true;
+                            } else {
+                                binding_owner[bidx_usize] = Some(cid);
+                                cand_binding[cid as usize] = Some(bidx);
+                                for &reader_idx in &binding_readers[bidx_usize] {
+                                    if states[reader_idx].regs[0] != VClosureAbs::Bot
+                                        && !in_work[reader_idx]
+                                    {
+                                        in_work[reader_idx] = true;
+                                        work.push(reader_idx);
+                                    }
+                                }
+                            }
+                        } else if val != VClosureAbs::Bot {
+                            binding_non_closure[bidx_usize] = true;
+                            if let Some(prev) = binding_owner[bidx_usize] {
+                                escaped[prev as usize] = true;
+                            }
+                        }
+                    } else {
+                        mark_escape(val, &mut escaped);
+                    }
+                }
+                Step::DefInitVar(src, b) => {
+                    let val = next.regs[usize::from(src)];
+                    if let Some(bidx) = self.own_binding_index(code, b) {
+                        let bidx_usize = bidx as usize;
+                        if let Some(cid) = val.closure_id() {
+                            if binding_non_closure[bidx_usize] {
+                                escaped[cid as usize] = true;
+                            } else if let Some(prev) = binding_owner[bidx_usize] {
+                                if prev != cid {
+                                    escaped[prev as usize] = true;
+                                    escaped[cid as usize] = true;
+                                }
+                            } else if let Some(prev_b) = cand_binding[cid as usize]
+                                && prev_b != bidx
+                            {
+                                escaped[cid as usize] = true;
+                            } else {
+                                binding_owner[bidx_usize] = Some(cid);
+                                cand_binding[cid as usize] = Some(bidx);
+                                for &reader_idx in &binding_readers[bidx_usize] {
+                                    if states[reader_idx].regs[0] != VClosureAbs::Bot
+                                        && !in_work[reader_idx]
+                                    {
+                                        in_work[reader_idx] = true;
+                                        work.push(reader_idx);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        mark_escape(val, &mut escaped);
+                    }
+                }
+                Step::StoreCapturedGlobal(src, BindingRef::Captured { binding_index }) => {
+                    let b = binding_index as usize;
+                    let val = next.regs[usize::from(src)];
+                    if let Some(bidx) = self.own_binding_index(code, b) {
+                        let bidx_usize = bidx as usize;
+                        if let Some(cid) = val.closure_id() {
+                            if binding_non_closure[bidx_usize] {
+                                escaped[cid as usize] = true;
+                            } else if let Some(prev) = binding_owner[bidx_usize] {
+                                if prev != cid {
+                                    escaped[prev as usize] = true;
+                                    escaped[cid as usize] = true;
+                                }
+                            } else if let Some(prev_b) = cand_binding[cid as usize]
+                                && prev_b != bidx
+                            {
+                                escaped[cid as usize] = true;
+                            } else {
+                                binding_owner[bidx_usize] = Some(cid);
+                                cand_binding[cid as usize] = Some(bidx);
+                                for &reader_idx in &binding_readers[bidx_usize] {
+                                    if states[reader_idx].regs[0] != VClosureAbs::Bot
+                                        && !in_work[reader_idx]
+                                    {
+                                        in_work[reader_idx] = true;
+                                        work.push(reader_idx);
+                                    }
+                                }
+                            }
+                        } else if val != VClosureAbs::Bot {
+                            binding_non_closure[bidx_usize] = true;
+                            if let Some(prev) = binding_owner[bidx_usize] {
+                                escaped[prev as usize] = true;
+                            }
+                        }
+                    } else {
+                        mark_escape(val, &mut escaped);
+                    }
+                }
+                Step::Captured(dst, b) | Step::CaptureCapturedLocator(Some(dst), b) => {
+                    let val = if let Some(bidx) = self.own_binding_index(code, b)
+                        && !binding_non_closure[bidx as usize]
+                        && let Some(cid) = binding_owner[bidx as usize]
+                    {
+                        VClosureAbs::Maybe(cid)
+                    } else {
+                        VClosureAbs::Other
+                    };
+                    next.regs[usize::from(dst)] = val;
+                }
+                Step::Call(argc) => {
+                    let first = op.depth - argc - 2;
+                    mark_escape(next.ops[first], &mut escaped);
+                    for &val in &next.ops[(first + 2)..op.depth] {
+                        mark_escape(val, &mut escaped);
+                    }
+                    next.ops[first..op.depth].fill(VClosureAbs::Other);
+                    next.acc = VClosureAbs::Other;
+                }
+                Step::Construct(argc) => {
+                    let first = op.depth - argc - 2;
+                    for slot in &mut next.ops[first..op.depth] {
+                        mark_escape(*slot, &mut escaped);
+                        *slot = VClosureAbs::Other;
+                    }
+                    next.acc = VClosureAbs::Other;
+                }
+                Step::Return | Step::CheckReturn => {
+                    mark_escape(next.acc, &mut escaped);
+                }
+                _ => {
+                    let mut reads = op.reads;
+                    while reads != 0 {
+                        let reg = reads.trailing_zeros() as usize;
+                        reads &= reads - 1;
+                        if reg < MAX_REGISTERS {
+                            mark_escape(next.regs[reg], &mut escaped);
+                        }
+                    }
+                    let mut writes = op.writes;
+                    while writes != 0 {
+                        let reg = writes.trailing_zeros() as usize;
+                        writes &= writes - 1;
+                        if reg < MAX_REGISTERS {
+                            next.regs[reg] = VClosureAbs::Other;
+                        }
+                    }
+                }
+            }
+
+            let fallthrough = op.step.falls_through().then_some(op.next);
+            for succ_pc in op.target.into_iter().chain(fallthrough) {
+                let Some(succ_idx) = index_of(succ_pc) else {
+                    continue;
+                };
+                let succ_op = &self.operations[succ_idx];
+                let mut changed = false;
+                for reg in 0..MAX_REGISTERS {
+                    let incoming = if succ_op.live & (1_u64 << reg) != 0 {
+                        next.regs[reg]
+                    } else {
+                        VClosureAbs::Other
+                    };
+                    let (joined, e1, e2) = states[succ_idx].regs[reg].join(incoming);
+                    if let Some(c) = e1 {
+                        escaped[c as usize] = true;
+                    }
+                    if let Some(c) = e2 {
+                        escaped[c as usize] = true;
+                    }
+                    if joined != states[succ_idx].regs[reg] {
+                        states[succ_idx].regs[reg] = joined;
+                        changed = true;
+                    }
+                }
+                for slot in 0..succ_op.depth {
+                    let (joined, e1, e2) = states[succ_idx].ops[slot].join(next.ops[slot]);
+                    if let Some(c) = e1 {
+                        escaped[c as usize] = true;
+                    }
+                    if let Some(c) = e2 {
+                        escaped[c as usize] = true;
+                    }
+                    if joined != states[succ_idx].ops[slot] {
+                        states[succ_idx].ops[slot] = joined;
+                        changed = true;
+                    }
+                }
+                let (joined_acc, e1, e2) = states[succ_idx].acc.join(next.acc);
+                if let Some(c) = e1 {
+                    escaped[c as usize] = true;
+                }
+                if let Some(c) = e2 {
+                    escaped[c as usize] = true;
+                }
+                if joined_acc != states[succ_idx].acc {
+                    states[succ_idx].acc = joined_acc;
+                    changed = true;
+                }
+                if changed && !in_work[succ_idx] {
+                    in_work[succ_idx] = true;
+                    work.push(succ_idx);
+                }
+            }
+        }
+
+        // Collect all `Step::Call(argc)` sites invoking each non-escaping candidate.
+        let mut call_sites: Vec<Vec<(usize, u32, usize)>> = vec![Vec::new(); n];
+        for (op_index, op) in self.operations.iter().enumerate() {
+            if let Step::Call(argc) = op.step {
+                let first = op.depth - argc - 2;
+                let callee_abs = states[op_index].ops[first + 1];
+                if let Some(cid) = callee_abs.closure_id() {
+                    call_sites[cid as usize].push((op_index, op.pc, argc));
+                } else if callee_abs == VClosureAbs::Top {
+                    // Any candidate merged into Top was already marked escaped above.
+                }
+            }
+        }
+
+        for (cid, &(_, get_pc, fn_index)) in get_sites.iter().enumerate() {
+            if escaped[cid] || call_sites[cid].len() != 1 {
+                continue;
+            }
+            let (call_idx, entry_call_pc, entry_argc) = call_sites[cid][0];
+            let entry_is_tail = is_tail_return_after_call(&self.operations, call_idx);
+            self.local_closures.push(LocalClosureCandidate {
+                get_pc,
+                fn_index,
+                own_binding_index: cand_binding[cid],
+                entry_call_pc,
+                entry_argc,
+                entry_is_tail,
+            });
+        }
     }
 
     /// Finds object literals such as `{ left, right }` whose object can be
@@ -2157,64 +2651,93 @@ impl Plan {
     /// operation in `opaque` with values this analysis does not see.
     pub(super) fn value_classes(&self, inputs: usize, opaque: &FxHashSet<u32>) -> ValueClasses {
         const UNSEEN: u32 = u32::MAX;
+        const MONOTONE_FALLBACK_ROUND: usize = 16;
         let len = self.operations.len();
         let mut classes = ValueClasses {
             inputs,
             operations: len,
             entries: vec![[UNSEEN; VALUE_LOCATIONS]; len],
         };
-        let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
-        let unknown = [0; VALUE_LOCATIONS];
-        let mut pending = Vec::with_capacity(len);
-        let mut queued = vec![false; len];
-        let enter = |classes: &mut ValueClasses,
-                     pending: &mut Vec<usize>,
-                     queued: &mut [bool],
-                     index: usize,
-                     incoming: &[u32; VALUE_LOCATIONS]| {
-            let mut changed = false;
-            for (location, &value) in incoming.iter().enumerate() {
-                // A value that this operation's merge named before belongs
-                // to an earlier entry. Re-entering starts a new one.
-                let value = if classes.merges_at(value, index) {
-                    0
-                } else {
-                    value
-                };
-                let merged = classes.merged(index, location);
-                let entry = &mut classes.entries[index][location];
-                let next = if *entry == UNSEEN || *entry == value {
-                    value
-                } else {
-                    merged
-                };
-                if next != *entry {
-                    *entry = next;
-                    changed = true;
-                }
-            }
-            if changed && !queued[index] {
-                queued[index] = true;
-                pending.push(index);
-            }
-        };
-        if len > 0 {
-            enter(&mut classes, &mut pending, &mut queued, 0, &unknown);
+        if len == 0 {
+            return classes;
         }
+        let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); len];
+        let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; len];
+        let mut seed_unknown = vec![false; len];
+        seed_unknown[0] = true;
         for (index, op) in self.operations.iter().enumerate() {
             if opaque.contains(&op.pc) {
-                enter(&mut classes, &mut pending, &mut queued, index, &unknown);
+                seed_unknown[index] = true;
             }
-        }
-        while let Some(index) = pending.pop() {
-            queued[index] = false;
-            let op = &self.operations[index];
-            let mut state = classes.entries[index];
-            classes.transfer(index, op, &mut state);
             let fallthrough = op.step.falls_through().then_some(op.next);
+            let mut slot = 0;
             for successor in op.target.into_iter().chain(fallthrough) {
                 if let Some(successor) = index_of(successor) {
-                    enter(&mut classes, &mut pending, &mut queued, successor, &state);
+                    preds[successor].push(index);
+                    succs[index][slot] = Some(successor);
+                    slot += 1;
+                }
+            }
+        }
+        let mut outs = vec![[UNSEEN; VALUE_LOCATIONS]; len];
+        let mut visited = vec![false; len];
+        let mut dirty = seed_unknown.clone();
+        let mut any_dirty = true;
+        let mut round = 0usize;
+        while any_dirty {
+            any_dirty = false;
+            round += 1;
+            let force_monotone = round > MONOTONE_FALLBACK_ROUND;
+            for index in 0..len {
+                if !dirty[index] {
+                    continue;
+                }
+                dirty[index] = false;
+                let mut incoming = if seed_unknown[index] {
+                    [0; VALUE_LOCATIONS]
+                } else {
+                    [UNSEEN; VALUE_LOCATIONS]
+                };
+                for &pred in &preds[index] {
+                    if !visited[pred] {
+                        continue;
+                    }
+                    let pred_out = &outs[pred];
+                    for (location, &raw) in pred_out.iter().enumerate() {
+                        // A value that this operation's merge named before belongs
+                        // to an earlier entry. Re-entering starts a new one.
+                        let value = if classes.merges_at(raw, index) {
+                            0
+                        } else {
+                            raw
+                        };
+                        let cur = &mut incoming[location];
+                        if *cur == UNSEEN || *cur == value {
+                            *cur = value;
+                        } else {
+                            *cur = classes.merged(index, location);
+                        }
+                    }
+                }
+                if force_monotone {
+                    let old = &classes.entries[index];
+                    for location in 0..VALUE_LOCATIONS {
+                        if old[location] != UNSEEN && old[location] != incoming[location] {
+                            incoming[location] = classes.merged(index, location);
+                        }
+                    }
+                }
+                if !visited[index] || incoming != classes.entries[index] {
+                    visited[index] = true;
+                    classes.entries[index] = incoming;
+                    let mut out = incoming;
+                    classes.transfer(index, &self.operations[index], &mut out);
+                    outs[index] = out;
+                    for succ in succs[index].into_iter().flatten() {
+                        dirty[succ] = true;
+                        any_dirty = true;
+                    }
                 }
             }
         }
@@ -2606,11 +3129,92 @@ pub(super) enum RegUnboxedKind {
     Bool,
 }
 
+/// Static metadata for one virtual object class during [`Plan::value_types`].
+#[derive(Clone)]
+pub(super) struct VirtualTypeTarget {
+    pub(super) id: u32,
+    pub(super) keys: Rc<[PropertyKey]>,
+    pub(super) growing: bool,
+}
+
+/// Virtual-object type context threaded through [`Plan::value_types`].
+pub(super) struct VirtualTypeContext<'a> {
+    pub(super) classes: &'a ValueClasses,
+    pub(super) class_to_vobj: &'a FxHashMap<u32, VirtualTypeTarget>,
+    pub(super) virtual_constructs: &'a FxHashMap<u32, usize>,
+    pub(super) virtual_deferred_constructs: &'a FxHashMap<u32, (u32, usize, usize)>,
+    pub(super) copy_edges: &'a FxHashMap<(usize, u32), Vec<(u32, u32)>>,
+    /// Per `vobj.id` field states: `(joined_type, has_float_write)`.
+    pub(super) field_types: &'a mut FxHashMap<u32, Vec<(KnownType, bool)>>,
+    /// `(vobj.id, slot_idx)` pairs promoted to unboxed `F64` field storage.
+    pub(super) forced_f64: &'a FxHashSet<(u32, usize)>,
+}
+
+fn join_vfield(slot: &mut (KnownType, bool), ty: KnownType, force_float: bool) -> bool {
+    let next_ty = slot.0.join(ty);
+    let next_float = slot.1 || force_float || ty.is_float();
+    if next_ty != slot.0 || next_float != slot.1 {
+        *slot = (next_ty, next_float);
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum FloatDemand {
+    #[default]
+    None,
+    Neutral,
+    Float,
+    Blocked,
+}
+
+impl FloatDemand {
+    const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Blocked, _) | (_, Self::Blocked) => Self::Blocked,
+            (Self::Float, _) | (_, Self::Float) => Self::Float,
+            (Self::Neutral, Self::Neutral) => Self::Neutral,
+        }
+    }
+}
+
+/// Float-demand hints passed from a caller into an inlined callee's
+/// [`Plan::value_types`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct FloatDemandHint {
+    pub(super) return_float: bool,
+    pub(super) return_vfields_float: bool,
+}
+
+#[derive(Default)]
+struct FloatDemandState {
+    ops: Vec<bool>,
+    call_float_return: FxHashSet<u32>,
+    call_return_vfields_float: FxHashSet<u32>,
+    vfield_demands: FxHashMap<(u32, usize), FloatDemand>,
+    arg_demands: Vec<FloatDemand>,
+}
+
+impl FloatDemandState {
+    fn has_any(&self) -> bool {
+        self.ops.iter().any(|&b| b)
+            || !self.call_float_return.is_empty()
+            || !self.call_return_vfields_float.is_empty()
+    }
+}
+
 /// Known static value types at entry to each operation in a [`Plan`].
 pub(super) struct ValueTypes {
     entries: Vec<[KnownType; VALUE_LOCATIONS]>,
     return_type: KnownType,
     call_results: FxHashMap<u32, KnownType>,
+    load_results: FxHashMap<u32, KnownType>,
+    float_demanded: Vec<bool>,
+    call_float_return: FxHashSet<u32>,
+    call_return_vfields_float: FxHashSet<u32>,
 }
 
 impl ValueTypes {
@@ -2633,6 +3237,18 @@ impl ValueTypes {
             .unwrap_or(KnownType::Any)
     }
 
+    pub(super) fn is_float_demanded(&self, operation: usize) -> bool {
+        self.float_demanded.get(operation).copied().unwrap_or(false)
+    }
+
+    pub(super) fn call_wants_float_return(&self, pc: u32) -> bool {
+        self.call_float_return.contains(&pc)
+    }
+
+    pub(super) fn call_wants_return_vfields_float(&self, pc: u32) -> bool {
+        self.call_return_vfields_float.contains(&pc)
+    }
+
     /// Computes which registers in `plan` can be stored purely unboxed across
     /// the entire frame (including loop phis), lazily boxed only on deopt or
     /// when a boxed value is required.
@@ -2650,16 +3266,33 @@ impl ValueTypes {
             }
             let mut written_ty = KnownType::Bottom;
             let mut live_ty = KnownType::Bottom;
+            let mut has_float_write = false;
+            let mut all_float_or_direct_const_i32 = true;
+            let mut used_by_update = false;
             let bit = 1_u64 << reg_idx;
             for (op_idx, op) in plan.operations.iter().enumerate() {
                 let entry_ty = self.entries[op_idx][reg_idx];
                 if plan.live_registers(op.pc) & bit != 0 || op.reads & bit != 0 {
                     live_ty = live_ty.join(entry_ty);
                 }
+                if let Step::Primitive(Primitive::Update(_, src, _)) = op.step
+                    && u32::from(src) as usize == reg_idx
+                {
+                    used_by_update = true;
+                }
                 if op.writes & bit != 0 {
                     let written =
-                        Self::written_register_type(op, &self.entries[op_idx], input_types);
+                        self.written_register_type(op_idx, op, &self.entries[op_idx], input_types);
                     written_ty = written_ty.join(written);
+                    if written.is_float() {
+                        has_float_write = true;
+                    } else if !(matches!(
+                        op.step,
+                        Step::Primitive(Primitive::Constant(_, _) | Primitive::Move(_, _))
+                    ) && written.as_const_i32().is_some())
+                    {
+                        all_float_or_direct_const_i32 = false;
+                    }
                 }
             }
             let combined = written_ty.join(live_ty);
@@ -2667,6 +3300,11 @@ impl ValueTypes {
                 (KnownType::Bottom, _) => None,
                 (_, KnownType::Int32) => Some(RegUnboxedKind::I32),
                 (_, KnownType::Float) => Some(RegUnboxedKind::F64),
+                (_, KnownType::Number)
+                    if has_float_write && all_float_or_direct_const_i32 && !used_by_update =>
+                {
+                    Some(RegUnboxedKind::F64)
+                }
                 (_, KnownType::Bool) => Some(RegUnboxedKind::Bool),
                 _ => None,
             };
@@ -2675,6 +3313,8 @@ impl ValueTypes {
     }
 
     fn written_register_type(
+        &self,
+        op_idx: usize,
         op: &Operation,
         entry: &[KnownType; VALUE_LOCATIONS],
         input_types: &[KnownType],
@@ -2685,6 +3325,11 @@ impl ValueTypes {
                 .get(arg + 2)
                 .copied()
                 .unwrap_or_else(|| KnownType::Const(JsValue::undefined().jit_bits())),
+            Step::Load(..) => self
+                .load_results
+                .get(&op.pc)
+                .copied()
+                .unwrap_or(KnownType::Any),
             Step::Primitive(Primitive::Constant(_, bits)) => KnownType::Const(bits),
             Step::Primitive(Primitive::Move(_, src)) => reg(src),
             Step::Primitive(Primitive::Update(..)) | Step::Int32(..) => KnownType::Int32,
@@ -2697,30 +3342,38 @@ impl ValueTypes {
                 | Binary::UnsignedShiftRight => KnownType::Int32,
                 Binary::Compare(_) => KnownType::Bool,
                 Binary::Add => {
-                    let (l, r) = (reg(lhs), reg(rhs));
-                    if l.is_number() && r.is_number() {
+                    if self.is_float_demanded(op_idx) {
+                        KnownType::Float
+                    } else {
+                        let (l, r) = (reg(lhs), reg(rhs));
+                        if l.is_number() && r.is_number() {
+                            if l.is_float() || r.is_float() {
+                                KnownType::Float
+                            } else {
+                                KnownType::Number
+                            }
+                        } else {
+                            KnownType::Any
+                        }
+                    }
+                }
+                Binary::Sub | Binary::Mul | Binary::Div => {
+                    if self.is_float_demanded(op_idx) {
+                        KnownType::Float
+                    } else {
+                        let (l, r) = (reg(lhs), reg(rhs));
                         if l.is_float() || r.is_float() {
                             KnownType::Float
                         } else {
                             KnownType::Number
                         }
-                    } else {
-                        KnownType::Any
-                    }
-                }
-                Binary::Sub | Binary::Mul | Binary::Div => {
-                    let (l, r) = (reg(lhs), reg(rhs));
-                    if l.is_float() || r.is_float() {
-                        KnownType::Float
-                    } else {
-                        KnownType::Number
                     }
                 }
             },
             Step::Equal(..) | Step::Not(_) | Step::InstanceOf(..) => KnownType::Bool,
             Step::TypeOf(_) => KnownType::TypeName,
             Step::Negate(src) => {
-                if reg(src).is_float() {
+                if self.is_float_demanded(op_idx) || reg(src).is_float() {
                     KnownType::Float
                 } else {
                     KnownType::Number
@@ -2754,19 +3407,119 @@ impl Plan {
         argc: usize,
         skip_const_globals: &FxHashSet<(usize, u32)>,
         self_return_type: KnownType,
+        hint: FloatDemandHint,
+        mut vctx: Option<&mut VirtualTypeContext<'_>>,
+    ) -> ValueTypes {
+        let saved_vfields = vctx
+            .as_ref()
+            .filter(|vc| !vc.field_types.is_empty())
+            .map(|vc| vc.field_types.clone());
+        let empty_demand = FloatDemandState::default();
+        let first = self.value_types_pass(
+            function,
+            selected,
+            input_types,
+            opaque,
+            argc,
+            skip_const_globals,
+            self_return_type,
+            &empty_demand,
+            vctx.as_deref_mut(),
+        );
+        let demand = self.compute_float_demanded(
+            function,
+            selected,
+            &first.entries,
+            hint,
+            None,
+            vctx.as_deref(),
+            0,
+        );
+        if !demand.has_any() {
+            return first;
+        }
+        if let Some(vc) = vctx.as_deref_mut() {
+            if let Some(saved) = saved_vfields {
+                *vc.field_types = saved;
+            } else {
+                vc.field_types.clear();
+            }
+        }
+        self.value_types_pass(
+            function,
+            selected,
+            input_types,
+            opaque,
+            argc,
+            skip_const_globals,
+            self_return_type,
+            &demand,
+            vctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value_types_pass(
+        &self,
+        function: &Function,
+        selected: &Selected,
+        input_types: &[KnownType],
+        opaque: &FxHashSet<u32>,
+        argc: usize,
+        skip_const_globals: &FxHashSet<(usize, u32)>,
+        self_return_type: KnownType,
+        demand: &FloatDemandState,
+        mut vctx: Option<&mut VirtualTypeContext<'_>>,
     ) -> ValueTypes {
         let len = self.operations.len();
         let mut entries = vec![[KnownType::Bottom; VALUE_LOCATIONS]; len];
         let mut call_results = FxHashMap::default();
+        let mut load_results = FxHashMap::default();
         let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
         let undefined = KnownType::Const(JsValue::undefined().jit_bits());
         let initial = [undefined; VALUE_LOCATIONS];
         let unknown = [KnownType::Any; VALUE_LOCATIONS];
         let mut pending = Vec::with_capacity(len);
         let mut queued = vec![false; len];
+        let mut reached = vec![false; len];
+
+        // Map each `vobj_id` to ops that read from it (`Step::Load` and `Step::Call`
+        // passing it as an input virtual) so field-type updates re-queue them.
+        let mut vdependents: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        if let Some(ref vc) = vctx {
+            for (op_idx, op) in self.operations.iter().enumerate() {
+                match op.step {
+                    Step::Load(_, src, _) => {
+                        let class = vc.classes.register(op_idx, src);
+                        if let Some(vt) = vc.class_to_vobj.get(&class)
+                            && !vt.growing
+                        {
+                            vdependents.entry(vt.id).or_default().push(op_idx);
+                        }
+                    }
+                    Step::Call(call_argc) => {
+                        let first = op.depth - call_argc - 2;
+                        for slot in first..op.depth {
+                            let class = vc.classes.operand(op_idx, slot);
+                            if let Some(vt) = vc.class_to_vobj.get(&class)
+                                && !vt.growing
+                            {
+                                let list = vdependents.entry(vt.id).or_default();
+                                if list.last() != Some(&op_idx) {
+                                    list.push(op_idx);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let enter = |entries: &mut [[KnownType; VALUE_LOCATIONS]],
                      pending: &mut Vec<usize>,
                      queued: &mut [bool],
+                     reached: &mut [bool],
                      index: usize,
                      incoming: &[KnownType; VALUE_LOCATIONS]| {
             let mut changed = false;
@@ -2777,17 +3530,49 @@ impl Plan {
                     changed = true;
                 }
             }
+            if !reached[index] {
+                reached[index] = true;
+                changed = true;
+            }
             if changed && !queued[index] {
                 queued[index] = true;
                 pending.push(index);
             }
         };
+        let requeue_vobj = |vobj_id: u32,
+                            vdependents: &FxHashMap<u32, Vec<usize>>,
+                            reached: &[bool],
+                            queued: &mut [bool],
+                            pending: &mut Vec<usize>| {
+            if let Some(ops) = vdependents.get(&vobj_id) {
+                for &dep in ops {
+                    if reached[dep] && !queued[dep] {
+                        queued[dep] = true;
+                        pending.push(dep);
+                    }
+                }
+            }
+        };
         if len > 0 {
-            enter(&mut entries, &mut pending, &mut queued, 0, &initial);
+            enter(
+                &mut entries,
+                &mut pending,
+                &mut queued,
+                &mut reached,
+                0,
+                &initial,
+            );
         }
         for (index, op) in self.operations.iter().enumerate() {
             if opaque.contains(&op.pc) {
-                enter(&mut entries, &mut pending, &mut queued, index, &unknown);
+                enter(
+                    &mut entries,
+                    &mut pending,
+                    &mut queued,
+                    &mut reached,
+                    index,
+                    &unknown,
+                );
             }
         }
         let empty_opaque = FxHashSet::default();
@@ -2831,7 +3616,63 @@ impl Plan {
                 Step::Length(dst, _, _) | Step::Load(dst, _, _)
                     if self.varg_length_pcs.contains(&op.pc) =>
                 {
-                    state[reg(dst)] = KnownType::Const(JsValue::new(argc as i32).jit_bits());
+                    let ty = KnownType::Const(JsValue::new(argc as i32).jit_bits());
+                    state[reg(dst)] = ty;
+                    if matches!(op.step, Step::Load(..)) {
+                        load_results.insert(op.pc, ty);
+                    }
+                }
+                Step::Load(dst, src, ic_index) => {
+                    let mut loaded = KnownType::Any;
+                    if let Some(ref vc) = vctx {
+                        let src_class = vc.classes.register(index, src);
+                        if let Some(vt) = vc.class_to_vobj.get(&src_class)
+                            && !vt.growing
+                            && let Some(ic) = function.code().ic.get(ic_index)
+                        {
+                            let key = PropertyKey::from(ic.name.clone());
+                            if let Some(slot_idx) = vt.keys.iter().position(|k| k == &key) {
+                                loaded = if vc.forced_f64.contains(&(vt.id, slot_idx)) {
+                                    KnownType::Float
+                                } else {
+                                    vc.field_types
+                                        .get(&vt.id)
+                                        .and_then(|fs| fs.get(slot_idx))
+                                        .map_or(KnownType::Any, |&(ty, _)| ty)
+                                };
+                            }
+                        }
+                    }
+                    state[reg(dst)] = loaded;
+                    if loaded != KnownType::Bottom {
+                        load_results.insert(op.pc, loaded);
+                    }
+                }
+                Step::Store(target, src, ic_index) => {
+                    if let Some(ref mut vc) = vctx {
+                        let target_class = vc.classes.register(index, target);
+                        if let Some(vt) = vc.class_to_vobj.get(&target_class)
+                            && !vt.growing
+                            && let Some(ic) = function.code().ic.get(ic_index)
+                        {
+                            let key = PropertyKey::from(ic.name.clone());
+                            if let Some(slot_idx) = vt.keys.iter().position(|k| k == &key)
+                                && let Some(fields) = vc.field_types.get_mut(&vt.id)
+                                && slot_idx < fields.len()
+                            {
+                                let val_ty = state[reg(src)];
+                                if join_vfield(&mut fields[slot_idx], val_ty, false) {
+                                    requeue_vobj(
+                                        vt.id,
+                                        &vdependents,
+                                        &reached,
+                                        &mut queued,
+                                        &mut pending,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 Step::NewI32Array(dst, _, (tmp, last_val)) => {
                     state[reg(dst)] = KnownType::Object;
@@ -2863,11 +3704,12 @@ impl Plan {
                 Step::Not(val) => state[reg(val)] = KnownType::Bool,
                 Step::Negate(val) => {
                     let t = state[reg(val)];
-                    state[reg(val)] = if t.is_float() {
-                        KnownType::Float
-                    } else {
-                        KnownType::Number
-                    };
+                    state[reg(val)] =
+                        if demand.ops.get(index).copied().unwrap_or(false) || t.is_float() {
+                            KnownType::Float
+                        } else {
+                            KnownType::Number
+                        };
                 }
                 Step::Int32(dst, src) => {
                     let s = reg(src);
@@ -2915,6 +3757,7 @@ impl Plan {
                     Primitive::Binary(dst, lhs, rhs, operation) => {
                         let (d, l, r) = (reg(dst), reg(lhs), reg(rhs));
                         let (lt, rt) = (state[l], state[r]);
+                        let force_f64 = demand.ops.get(index).copied().unwrap_or(false);
                         let res = match operation {
                             Binary::And
                             | Binary::Or
@@ -2940,7 +3783,15 @@ impl Plan {
                                 KnownType::Bool
                             }
                             Binary::Add => {
-                                if lt.is_number() && rt.is_number() {
+                                if force_f64 {
+                                    if l != d {
+                                        state[l] = lt.refine_number();
+                                    }
+                                    if r != d {
+                                        state[r] = rt.refine_number();
+                                    }
+                                    KnownType::Float
+                                } else if lt.is_number() && rt.is_number() {
                                     if lt.is_float() || rt.is_float() {
                                         KnownType::Float
                                     } else {
@@ -2957,7 +3808,7 @@ impl Plan {
                                 if r != d {
                                     state[r] = rt.refine_number();
                                 }
-                                if lt.is_float() || rt.is_float() {
+                                if force_f64 || lt.is_float() || rt.is_float() {
                                     KnownType::Float
                                 } else {
                                     KnownType::Number
@@ -2980,14 +3831,15 @@ impl Plan {
                     let result_type = if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
                         match kind {
                             Intrinsic::ArrayPush => KnownType::Int32,
-                            Intrinsic::Sqrt | Intrinsic::MathRandom => KnownType::Float,
+                            Intrinsic::Sqrt | Intrinsic::MathRandom | Intrinsic::MathPow => {
+                                KnownType::Float
+                            }
                             Intrinsic::Floor
                             | Intrinsic::Ceil
                             | Intrinsic::Trunc
                             | Intrinsic::Abs
                             | Intrinsic::Min
                             | Intrinsic::Max
-                            | Intrinsic::MathPow
                             | Intrinsic::StringCharCodeAt => KnownType::Number,
                             Intrinsic::StringCharAt | Intrinsic::String => KnownType::String,
                             Intrinsic::ArrayPop => KnownType::Any,
@@ -2998,6 +3850,39 @@ impl Plan {
                     {
                         let mut joined = KnownType::Bottom;
                         let mut call_inputs_opt: Option<Vec<KnownType>> = None;
+                        let mut call_virtual_inputs: Vec<(usize, VirtualTypeTarget)> = Vec::new();
+                        let mut ret_vtarget: Option<VirtualTypeTarget> = None;
+                        if let Some(ref vc) = vctx {
+                            if site.fn_call.is_some() {
+                                if argc >= 1 {
+                                    let class = vc.classes.operand(index, first + 2);
+                                    if let Some(vt) = vc.class_to_vobj.get(&class) {
+                                        call_virtual_inputs.push((0, vt.clone()));
+                                    }
+                                }
+                                if argc >= 2 {
+                                    for (i, slot) in ((first + 3)..op.depth).enumerate() {
+                                        let class = vc.classes.operand(index, slot);
+                                        if let Some(vt) = vc.class_to_vobj.get(&class) {
+                                            call_virtual_inputs.push((i + 2, vt.clone()));
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (i, slot) in (first..op.depth).enumerate() {
+                                    let class = vc.classes.operand(index, slot);
+                                    if let Some(vt) = vc.class_to_vobj.get(&class) {
+                                        call_virtual_inputs.push((i, vt.clone()));
+                                    }
+                                }
+                            }
+                            let ret_class = vc.classes.result(index, 0);
+                            if let Some(vt) = vc.class_to_vobj.get(&ret_class) {
+                                ret_vtarget = Some(vt.clone());
+                            }
+                        }
+                        let has_call_virtuals =
+                            !call_virtual_inputs.is_empty() || ret_vtarget.is_some();
                         for target in &site.targets {
                             let ty = match target {
                                 Call::Inline(callee, callee_selected) => {
@@ -3025,31 +3910,275 @@ impl Plan {
                                                 .collect()
                                         }
                                     });
-                                    callee
-                                        .plan
-                                        .value_types(
-                                            callee,
-                                            callee_selected,
-                                            call_inputs,
-                                            &empty_opaque,
-                                            callee.key.arguments,
-                                            skip_const_globals,
-                                            self_return_type,
-                                        )
-                                        .return_type()
+                                    if has_call_virtuals && let Some(ref mut vc) = vctx {
+                                        let callee_classes = callee
+                                            .plan
+                                            .value_classes(callee.key.arguments + 2, &empty_opaque);
+                                        let mut callee_class_to_vobj = FxHashMap::default();
+                                        let mut callee_vconstructs = FxHashMap::default();
+                                        let empty_deferred = FxHashMap::default();
+                                        let empty_copies = FxHashMap::default();
+                                        let mut touched_ids: Vec<u32> = Vec::new();
+                                        for (in_idx, vt) in &call_virtual_inputs {
+                                            callee_class_to_vobj
+                                                .insert(ValueClasses::input(*in_idx), vt.clone());
+                                            if !vt.growing && !touched_ids.contains(&vt.id) {
+                                                touched_ids.push(vt.id);
+                                            }
+                                        }
+                                        if let Some(ref rvt) = ret_vtarget
+                                            && !rvt.growing
+                                        {
+                                            if !touched_ids.contains(&rvt.id) {
+                                                touched_ids.push(rvt.id);
+                                            }
+                                            let mut unique_ret: Option<u32> = None;
+                                            let mut single_ret = true;
+                                            for (c_idx, c_op) in
+                                                callee.plan.operations.iter().enumerate()
+                                            {
+                                                if matches!(c_op.step, Step::Return) {
+                                                    let rc = callee_classes.accumulator(c_idx);
+                                                    match unique_ret {
+                                                        None => unique_ret = Some(rc),
+                                                        Some(prev) if prev == rc => {}
+                                                        Some(_) => {
+                                                            single_ret = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let mapped = if single_ret
+                                                && let Some(rc) = unique_ret
+                                                && rc != 0
+                                            {
+                                                match callee_classes.origin(rc) {
+                                                    Some(ClassOrigin::Result(c_op_idx)) => {
+                                                        let c_op =
+                                                            &callee.plan.operations[c_op_idx];
+                                                        match c_op.step {
+                                                            Step::Construct { .. } => {
+                                                                callee_class_to_vobj
+                                                                    .insert(rc, rvt.clone());
+                                                                callee_vconstructs
+                                                                    .insert(c_op.pc, 0);
+                                                                true
+                                                            }
+                                                            Step::Call { .. } => {
+                                                                callee_class_to_vobj
+                                                                    .insert(rc, rvt.clone());
+                                                                true
+                                                            }
+                                                            _ => false,
+                                                        }
+                                                    }
+                                                    _ => false,
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if !mapped
+                                                && let Some(fields) =
+                                                    vc.field_types.get_mut(&rvt.id)
+                                            {
+                                                let mut changed = false;
+                                                for slot in fields.iter_mut() {
+                                                    changed |=
+                                                        join_vfield(slot, KnownType::Any, false);
+                                                }
+                                                if changed {
+                                                    requeue_vobj(
+                                                        rvt.id,
+                                                        &vdependents,
+                                                        &reached,
+                                                        &mut queued,
+                                                        &mut pending,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let before: Vec<(u32, Vec<(KnownType, bool)>)> =
+                                            touched_ids
+                                                .iter()
+                                                .filter_map(|&id| {
+                                                    vc.field_types
+                                                        .get(&id)
+                                                        .map(|fs| (id, fs.clone()))
+                                                })
+                                                .collect();
+                                        let mut callee_vctx = VirtualTypeContext {
+                                            classes: &callee_classes,
+                                            class_to_vobj: &callee_class_to_vobj,
+                                            virtual_constructs: &callee_vconstructs,
+                                            virtual_deferred_constructs: &empty_deferred,
+                                            copy_edges: &empty_copies,
+                                            field_types: vc.field_types,
+                                            forced_f64: vc.forced_f64,
+                                        };
+                                        let mut callee_inputs = call_inputs.clone();
+                                        for (in_idx, _) in &call_virtual_inputs {
+                                            if *in_idx < callee_inputs.len() {
+                                                callee_inputs[*in_idx] = KnownType::Object;
+                                            }
+                                        }
+                                        let callee_hint = FloatDemandHint {
+                                            return_float: demand.call_float_return.contains(&op.pc),
+                                            return_vfields_float: demand
+                                                .call_return_vfields_float
+                                                .contains(&op.pc),
+                                        };
+                                        let rt = callee
+                                            .plan
+                                            .value_types(
+                                                callee,
+                                                callee_selected,
+                                                &callee_inputs,
+                                                &empty_opaque,
+                                                callee.key.arguments,
+                                                skip_const_globals,
+                                                self_return_type,
+                                                callee_hint,
+                                                Some(&mut callee_vctx),
+                                            )
+                                            .return_type();
+                                        for (id, prev) in before {
+                                            if vc
+                                                .field_types
+                                                .get(&id)
+                                                .is_some_and(|cur| *cur != prev)
+                                            {
+                                                requeue_vobj(
+                                                    id,
+                                                    &vdependents,
+                                                    &reached,
+                                                    &mut queued,
+                                                    &mut pending,
+                                                );
+                                            }
+                                        }
+                                        rt
+                                    } else {
+                                        let callee_hint = FloatDemandHint {
+                                            return_float: demand.call_float_return.contains(&op.pc),
+                                            return_vfields_float: demand
+                                                .call_return_vfields_float
+                                                .contains(&op.pc),
+                                        };
+                                        callee
+                                            .plan
+                                            .value_types(
+                                                callee,
+                                                callee_selected,
+                                                call_inputs,
+                                                &empty_opaque,
+                                                callee.key.arguments,
+                                                skip_const_globals,
+                                                self_return_type,
+                                                callee_hint,
+                                                None,
+                                            )
+                                            .return_type()
+                                    }
                                 }
-                                Call::Native(_, _, _, Some(st)) => st.return_type.get(),
+                                Call::Native(_, _, _, Some(st)) => {
+                                    if has_call_virtuals && let Some(ref mut vc) = vctx {
+                                        for (_, vt) in &call_virtual_inputs {
+                                            if !vt.growing
+                                                && let Some(fields) = vc.field_types.get_mut(&vt.id)
+                                            {
+                                                let mut changed = false;
+                                                for slot in fields.iter_mut() {
+                                                    changed |=
+                                                        join_vfield(slot, KnownType::Any, false);
+                                                }
+                                                if changed {
+                                                    requeue_vobj(
+                                                        vt.id,
+                                                        &vdependents,
+                                                        &reached,
+                                                        &mut queued,
+                                                        &mut pending,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref rvt) = ret_vtarget
+                                            && !rvt.growing
+                                            && let Some(fields) = vc.field_types.get_mut(&rvt.id)
+                                        {
+                                            let mut changed = false;
+                                            for slot in fields.iter_mut() {
+                                                changed |= join_vfield(slot, KnownType::Any, false);
+                                            }
+                                            if changed {
+                                                requeue_vobj(
+                                                    rvt.id,
+                                                    &vdependents,
+                                                    &reached,
+                                                    &mut queued,
+                                                    &mut pending,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    st.return_type.get()
+                                }
                                 Call::SelfRecursive(_) => self_return_type,
                                 Call::Native(_, _, _, None) | Call::NativeVmFrame(..) => {
+                                    if has_call_virtuals && let Some(ref mut vc) = vctx {
+                                        for (_, vt) in &call_virtual_inputs {
+                                            if !vt.growing
+                                                && let Some(fields) = vc.field_types.get_mut(&vt.id)
+                                            {
+                                                let mut changed = false;
+                                                for slot in fields.iter_mut() {
+                                                    changed |=
+                                                        join_vfield(slot, KnownType::Any, false);
+                                                }
+                                                if changed {
+                                                    requeue_vobj(
+                                                        vt.id,
+                                                        &vdependents,
+                                                        &reached,
+                                                        &mut queued,
+                                                        &mut pending,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref rvt) = ret_vtarget
+                                            && !rvt.growing
+                                            && let Some(fields) = vc.field_types.get_mut(&rvt.id)
+                                        {
+                                            let mut changed = false;
+                                            for slot in fields.iter_mut() {
+                                                changed |= join_vfield(slot, KnownType::Any, false);
+                                            }
+                                            if changed {
+                                                requeue_vobj(
+                                                    rvt.id,
+                                                    &vdependents,
+                                                    &reached,
+                                                    &mut queued,
+                                                    &mut pending,
+                                                );
+                                            }
+                                        }
+                                    }
                                     KnownType::Any
                                 }
                             };
                             joined = joined.join(ty);
-                            if joined == KnownType::Any {
+                            if joined == KnownType::Any && !has_call_virtuals {
                                 break;
                             }
                         }
-                        joined
+                        if ret_vtarget.is_some() {
+                            KnownType::Object
+                        } else {
+                            joined
+                        }
                     } else {
                         KnownType::Any
                     };
@@ -3069,6 +4198,82 @@ impl Plan {
                 }
                 Step::Construct(argc) => {
                     let first = op.depth - argc - 2;
+                    if let Some(ref mut vc) = vctx
+                        && vc.virtual_constructs.contains_key(&op.pc)
+                    {
+                        let dst_class = vc.classes.result(index, 0);
+                        if let Some(vt) = vc.class_to_vobj.get(&dst_class)
+                            && !vt.growing
+                            && let Some(ConstructSite::Ordinary(site)) =
+                                selected.constructs.get(&op.pc)
+                            && let Call::Inline(ref ctor_fn, ref ctor_selected) = site.target
+                            && let Some(ref init) = ctor_fn.plan.final_shape_init
+                        {
+                            let mut ctor_inputs = Vec::with_capacity(argc + 2);
+                            ctor_inputs.push(KnownType::Object);
+                            ctor_inputs.push(KnownType::Object);
+                            for i in 0..argc {
+                                ctor_inputs.push(state[MAX_REGISTERS + first + 2 + i]);
+                            }
+                            let ctor_vt = ctor_fn.plan.value_types(
+                                ctor_fn,
+                                ctor_selected,
+                                &ctor_inputs,
+                                &empty_opaque,
+                                ctor_fn.key.arguments,
+                                skip_const_globals,
+                                self_return_type,
+                                FloatDemandHint::default(),
+                                None,
+                            );
+                            let ctor_unboxed = ctor_vt.unboxed_registers(
+                                &ctor_fn.plan,
+                                ctor_fn.code().register_count as usize,
+                                &ctor_inputs,
+                                0,
+                            );
+                            let deferred_ctor_slot = vc
+                                .virtual_deferred_constructs
+                                .get(&op.pc)
+                                .map(|&(_, _, s)| s);
+                            let mut changed = false;
+                            if let Some(fields) = vc.field_types.get_mut(&vt.id) {
+                                for (ctor_op_idx, ctor_op) in
+                                    ctor_fn.plan.operations.iter().enumerate()
+                                {
+                                    if let Step::Store(_, src, _) = ctor_op.step
+                                        && let Some(&ctor_slot) = init.pc_to_slot.get(&ctor_op.pc)
+                                        && let Some(key) = init.keys.get(ctor_slot)
+                                        && let Some(vslot) = vt.keys.iter().position(|k| k == key)
+                                        && vslot < fields.len()
+                                    {
+                                        let val_ty = if deferred_ctor_slot == Some(ctor_slot) {
+                                            KnownType::Object
+                                        } else {
+                                            let mut t = ctor_vt.register(ctor_op_idx, src);
+                                            if ctor_unboxed.get(u32::from(src) as usize).copied()
+                                                == Some(Some(RegUnboxedKind::F64))
+                                                && !t.is_float()
+                                            {
+                                                t = KnownType::Float;
+                                            }
+                                            t
+                                        };
+                                        changed |= join_vfield(&mut fields[vslot], val_ty, false);
+                                    }
+                                }
+                            }
+                            if changed {
+                                requeue_vobj(
+                                    vt.id,
+                                    &vdependents,
+                                    &reached,
+                                    &mut queued,
+                                    &mut pending,
+                                );
+                            }
+                        }
+                    }
                     for slot in first..MAX_OPERANDS {
                         state[MAX_REGISTERS + slot] = KnownType::Any;
                     }
@@ -3085,9 +4290,51 @@ impl Plan {
                 }
             }
             let fallthrough = op.step.falls_through().then_some(op.next);
-            for successor in op.target.into_iter().chain(fallthrough) {
-                if let Some(successor) = index_of(successor) {
-                    enter(&mut entries, &mut pending, &mut queued, successor, &state);
+            for successor_pc in op.target.into_iter().chain(fallthrough) {
+                if let Some(ref mut vc) = vctx
+                    && let Some(copies) = vc.copy_edges.get(&(index, successor_pc))
+                {
+                    for &(src_id, dst_id) in copies {
+                        if src_id == dst_id {
+                            continue;
+                        }
+                        if let Some(src_fields) = vc.field_types.get(&src_id).cloned()
+                            && let Some(dst_fields) = vc.field_types.get_mut(&dst_id)
+                        {
+                            let mut changed = false;
+                            for (slot_idx, (src_ty, src_float)) in
+                                src_fields.into_iter().enumerate()
+                            {
+                                if let Some(dst_slot) = dst_fields.get_mut(slot_idx) {
+                                    let effective = if vc.forced_f64.contains(&(src_id, slot_idx)) {
+                                        KnownType::Float
+                                    } else {
+                                        src_ty
+                                    };
+                                    changed |= join_vfield(dst_slot, effective, src_float);
+                                }
+                            }
+                            if changed {
+                                requeue_vobj(
+                                    dst_id,
+                                    &vdependents,
+                                    &reached,
+                                    &mut queued,
+                                    &mut pending,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(successor) = index_of(successor_pc) {
+                    enter(
+                        &mut entries,
+                        &mut pending,
+                        &mut queued,
+                        &mut reached,
+                        successor,
+                        &state,
+                    );
                 }
             }
         }
@@ -3107,10 +4354,736 @@ impl Plan {
                 }
             }
         }
+        for ty in load_results.values_mut() {
+            if *ty == KnownType::Bottom {
+                *ty = KnownType::Any;
+            }
+        }
         ValueTypes {
             entries,
             return_type,
             call_results,
+            load_results,
+            float_demanded: demand.ops.clone(),
+            call_float_return: demand.call_float_return.clone(),
+            call_return_vfields_float: demand.call_return_vfields_float.clone(),
+        }
+    }
+
+    /// Backward float-demand analysis: identifies numeric arithmetic and
+    /// negation operations whose outputs only flow into float-preferring
+    /// consumers (seeded by division, float `Math.*` intrinsics, float
+    /// operands, or caller float-demand hints) and never into integer-only
+    /// operations or escaping non-float uses.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_float_demanded(
+        &self,
+        function: &Function,
+        selected: &Selected,
+        entries: &[[KnownType; VALUE_LOCATIONS]],
+        hint: FloatDemandHint,
+        staged_store_demands: Option<(&FxHashMap<u32, usize>, &[FloatDemand])>,
+        vctx: Option<&VirtualTypeContext<'_>>,
+        depth: usize,
+    ) -> FloatDemandState {
+        let len = self.operations.len();
+        if len == 0 {
+            return FloatDemandState::default();
+        }
+        let has_vobjs = vctx.is_some_and(|vc| !vc.class_to_vobj.is_empty());
+        if (depth == 0 || !has_vobjs)
+            && !hint.return_float
+            && !hint.return_vfields_float
+            && !staged_store_demands.is_some_and(|(_, d)| d.contains(&FloatDemand::Float))
+        {
+            let mut has_seed = false;
+            for (idx, op) in self.operations.iter().enumerate() {
+                let entry_ty = &entries[idx];
+                match op.step {
+                    Step::Negate(val) => {
+                        if entry_ty[u32::from(val) as usize].is_float() {
+                            has_seed = true;
+                            break;
+                        }
+                    }
+                    Step::Primitive(Primitive::Binary(_, lhs, rhs, binop)) => {
+                        let lt = entry_ty[u32::from(lhs) as usize];
+                        let rt = entry_ty[u32::from(rhs) as usize];
+                        match binop {
+                            Binary::Div => {
+                                if !lt.is_int32() || !rt.is_int32() {
+                                    has_seed = true;
+                                    break;
+                                }
+                            }
+                            Binary::Compare(_) | Binary::Sub | Binary::Mul | Binary::Add
+                                if lt.is_float() || rt.is_float() =>
+                            {
+                                has_seed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Step::Call(_) => {
+                        if matches!(
+                            selected.intrinsics.get(&op.pc),
+                            Some((_, Intrinsic::Sqrt | Intrinsic::MathPow))
+                        ) {
+                            has_seed = true;
+                            break;
+                        }
+                        if depth < 3
+                            && has_vobjs
+                            && let Some(site) = selected.calls.get(&op.pc)
+                            && !site.boundary
+                            && site.targets.len() == 1
+                            && let Call::Inline(ref callee, _) = site.targets[0]
+                            && callee.key != function.key
+                        {
+                            has_seed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !has_seed {
+                return FloatDemandState::default();
+            }
+        }
+        let index_of = |pc: u32| self.operations.binary_search_by_key(&pc, |op| op.pc).ok();
+        let mut in_states = vec![[FloatDemand::None; VALUE_LOCATIONS]; len];
+        let mut ops_demanded = vec![false; len];
+        let mut call_float_return = FxHashSet::default();
+        let mut call_return_vfields_float = FxHashSet::default();
+        let mut vfield_demands: FxHashMap<(u32, usize), FloatDemand> = FxHashMap::default();
+        let mut arg_demands = vec![FloatDemand::None; function.key.arguments.max(8)];
+        let empty_opaque = FxHashSet::default();
+
+        // Pre-seed returned virtual object fields if caller requested float fields.
+        if hint.return_vfields_float
+            && let Some(vc) = vctx
+        {
+            for (idx, op) in self.operations.iter().enumerate() {
+                if matches!(op.step, Step::Return) {
+                    let rc = vc.classes.accumulator(idx);
+                    if let Some(vt) = vc.class_to_vobj.get(&rc)
+                        && !vt.growing
+                    {
+                        for slot_idx in 0..vt.keys.len() {
+                            vfield_demands.insert((vt.id, slot_idx), FloatDemand::Float);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Memoize recursive callee / constructor demand queries per (op_idx, ret_float, ret_vfields).
+        let mut callee_cache: FxHashMap<(usize, bool, bool), FloatDemandState> =
+            FxHashMap::default();
+        let mut ctor_arg_cache: FxHashMap<(usize, Vec<FloatDemand>), Vec<FloatDemand>> =
+            FxHashMap::default();
+
+        // Bounded backward fixpoint (4-element lattice of height 3).
+        for _iter in 0..8 {
+            let mut changed = false;
+
+            // Propagate virtual field demands backward across copy edges.
+            if let Some(vc) = vctx {
+                for copies in vc.copy_edges.values() {
+                    for &(src_id, dst_id) in copies {
+                        if src_id == dst_id {
+                            continue;
+                        }
+                        let dst_entries: Vec<(usize, FloatDemand)> = vfield_demands
+                            .iter()
+                            .filter_map(|(&(id, slot), &d)| (id == dst_id).then_some((slot, d)))
+                            .collect();
+                        for (slot, d) in dst_entries {
+                            let entry = vfield_demands.entry((src_id, slot)).or_default();
+                            let merged = entry.merge(d);
+                            if merged != *entry {
+                                *entry = merged;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for index in (0..len).rev() {
+                let op = &self.operations[index];
+                let mut out_state = [FloatDemand::None; VALUE_LOCATIONS];
+                let fallthrough = op.step.falls_through().then_some(op.next);
+                for succ_pc in op.target.into_iter().chain(fallthrough) {
+                    if let Some(succ) = index_of(succ_pc) {
+                        for loc in 0..VALUE_LOCATIONS {
+                            out_state[loc] = out_state[loc].merge(in_states[succ][loc]);
+                        }
+                    }
+                }
+                let mut state = out_state;
+                let reg = |r: RegisterOperand| u32::from(r) as usize;
+                let entry_ty = &entries[index];
+
+                match op.step {
+                    Step::Return => {
+                        state[ACCUMULATOR_LOCATION] = if hint.return_float {
+                            FloatDemand::Float
+                        } else {
+                            FloatDemand::Blocked
+                        };
+                    }
+                    Step::Jump | Step::LoopIteration => {}
+                    Step::This(dst) => {
+                        state[reg(dst)] = FloatDemand::None;
+                    }
+                    Step::Argument(dst, arg) => {
+                        let d = state[reg(dst)];
+                        state[reg(dst)] = FloatDemand::None;
+                        if arg >= arg_demands.len() {
+                            arg_demands.resize(arg + 1, FloatDemand::None);
+                        }
+                        let merged = arg_demands[arg].merge(d);
+                        if merged != arg_demands[arg] {
+                            arg_demands[arg] = merged;
+                            changed = true;
+                        }
+                    }
+                    Step::Accumulator(src) => {
+                        let d = state[ACCUMULATOR_LOCATION];
+                        state[ACCUMULATOR_LOCATION] = FloatDemand::None;
+                        state[reg(src)] = state[reg(src)].merge(d);
+                    }
+                    Step::FromAccumulator(dst) => {
+                        let d = state[reg(dst)];
+                        state[reg(dst)] = FloatDemand::None;
+                        state[ACCUMULATOR_LOCATION] = state[ACCUMULATOR_LOCATION].merge(d);
+                    }
+                    Step::Push(src) => {
+                        let slot = MAX_REGISTERS + op.depth;
+                        let d = state[slot];
+                        state[slot] = FloatDemand::None;
+                        state[reg(src)] = state[reg(src)].merge(d);
+                    }
+                    Step::Pop(Some(dst)) => {
+                        let d = state[reg(dst)];
+                        state[reg(dst)] = FloatDemand::None;
+                        let slot = MAX_REGISTERS + op.depth - 1;
+                        state[slot] = state[slot].merge(d);
+                    }
+                    Step::Pop(None) => {
+                        state[MAX_REGISTERS + op.depth - 1] = FloatDemand::None;
+                    }
+                    Step::Equal(dst, lhs, rhs, _, _) => {
+                        state[reg(dst)] = FloatDemand::None;
+                        state[reg(lhs)] = state[reg(lhs)].merge(FloatDemand::Neutral);
+                        state[reg(rhs)] = state[reg(rhs)].merge(FloatDemand::Neutral);
+                    }
+                    Step::Not(val) => {
+                        state[reg(val)] = FloatDemand::Neutral;
+                    }
+                    Step::Negate(val) => {
+                        let v = reg(val);
+                        let d = state[v];
+                        let vt = entry_ty[v];
+                        if d == FloatDemand::Float || vt.is_float() {
+                            if !ops_demanded[index] {
+                                ops_demanded[index] = true;
+                                changed = true;
+                            }
+                            state[v] = FloatDemand::Float;
+                        } else if d == FloatDemand::Neutral {
+                            state[v] = FloatDemand::Neutral;
+                        } else {
+                            state[v] = FloatDemand::Blocked;
+                        }
+                    }
+                    Step::Load(dst, src, ic_index) => {
+                        let d = state[reg(dst)];
+                        state[reg(dst)] = FloatDemand::None;
+                        if let Some(vc) = vctx {
+                            let src_class = vc.classes.register(index, src);
+                            if let Some(vt) = vc.class_to_vobj.get(&src_class)
+                                && !vt.growing
+                                && let Some(ic) = function.code().ic.get(ic_index)
+                            {
+                                let key = PropertyKey::from(ic.name.clone());
+                                if let Some(slot_idx) = vt.keys.iter().position(|k| k == &key) {
+                                    let entry =
+                                        vfield_demands.entry((vt.id, slot_idx)).or_default();
+                                    let merged = entry.merge(d);
+                                    if merged != *entry {
+                                        *entry = merged;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        state[reg(src)] = state[reg(src)].merge(FloatDemand::Blocked);
+                    }
+                    Step::Store(target, src, ic_index) => {
+                        let mut src_dem = FloatDemand::Blocked;
+                        if let Some((pc_to_slot, slot_demands)) = staged_store_demands
+                            && let Some(&slot_idx) = pc_to_slot.get(&op.pc)
+                        {
+                            src_dem = slot_demands
+                                .get(slot_idx)
+                                .copied()
+                                .unwrap_or(FloatDemand::Blocked);
+                        } else if let Some(vc) = vctx {
+                            let target_class = vc.classes.register(index, target);
+                            if let Some(vt) = vc.class_to_vobj.get(&target_class)
+                                && !vt.growing
+                                && let Some(ic) = function.code().ic.get(ic_index)
+                            {
+                                let key = PropertyKey::from(ic.name.clone());
+                                if let Some(slot_idx) = vt.keys.iter().position(|k| k == &key) {
+                                    src_dem = vfield_demands
+                                        .get(&(vt.id, slot_idx))
+                                        .copied()
+                                        .unwrap_or(FloatDemand::Neutral);
+                                }
+                            }
+                        }
+                        state[reg(src)] = state[reg(src)].merge(src_dem);
+                        state[reg(target)] = state[reg(target)].merge(FloatDemand::Blocked);
+                    }
+                    Step::Primitive(primitive) => match primitive {
+                        Primitive::Constant(dst, _) => {
+                            state[reg(dst)] = FloatDemand::None;
+                        }
+                        Primitive::Move(dst, src) => {
+                            let d = state[reg(dst)];
+                            state[reg(dst)] = FloatDemand::None;
+                            state[reg(src)] = state[reg(src)].merge(d);
+                        }
+                        Primitive::Update(dst, src, _) => {
+                            state[reg(dst)] = FloatDemand::None;
+                            state[reg(src)] = state[reg(src)].merge(FloatDemand::Blocked);
+                        }
+                        Primitive::IntegerBranch(lhs, rhs, _) => {
+                            state[reg(lhs)] = state[reg(lhs)].merge(FloatDemand::Neutral);
+                            state[reg(rhs)] = state[reg(rhs)].merge(FloatDemand::Neutral);
+                        }
+                        Primitive::BooleanBranch(src, _) | Primitive::NullishBranch(src, _) => {
+                            state[reg(src)] = state[reg(src)].merge(FloatDemand::Neutral);
+                        }
+                        Primitive::Binary(dst, lhs, rhs, operation) => {
+                            let (d_idx, l_idx, r_idx) = (reg(dst), reg(lhs), reg(rhs));
+                            let dst_dem = state[d_idx];
+                            state[d_idx] = FloatDemand::None;
+                            let (lt, rt) = (entry_ty[l_idx], entry_ty[r_idx]);
+                            match operation {
+                                Binary::Compare(_) => {
+                                    let prop = if lt.is_float() || rt.is_float() {
+                                        FloatDemand::Float
+                                    } else {
+                                        FloatDemand::Neutral
+                                    };
+                                    state[l_idx] = state[l_idx].merge(prop);
+                                    state[r_idx] = state[r_idx].merge(prop);
+                                }
+                                Binary::Div => {
+                                    if dst_dem != FloatDemand::Blocked
+                                        && (!lt.is_int32() || !rt.is_int32())
+                                    {
+                                        if !ops_demanded[index] {
+                                            ops_demanded[index] = true;
+                                            changed = true;
+                                        }
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Float);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Float);
+                                    } else {
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Blocked);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Blocked);
+                                    }
+                                }
+                                Binary::Sub | Binary::Mul => {
+                                    if dst_dem == FloatDemand::Float
+                                        || lt.is_float()
+                                        || rt.is_float()
+                                    {
+                                        if !ops_demanded[index] {
+                                            ops_demanded[index] = true;
+                                            changed = true;
+                                        }
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Float);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Float);
+                                    } else if dst_dem == FloatDemand::Neutral {
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Neutral);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Neutral);
+                                    } else {
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Blocked);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Blocked);
+                                    }
+                                }
+                                Binary::Add => {
+                                    let neither_string = !matches!(
+                                        lt.kind(),
+                                        KnownType::String | KnownType::TypeName
+                                    ) && !matches!(
+                                        rt.kind(),
+                                        KnownType::String | KnownType::TypeName
+                                    );
+                                    if neither_string
+                                        && (dst_dem == FloatDemand::Float
+                                            || (lt.is_number()
+                                                && rt.is_number()
+                                                && (lt.is_float() || rt.is_float())))
+                                    {
+                                        if !ops_demanded[index] {
+                                            ops_demanded[index] = true;
+                                            changed = true;
+                                        }
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Float);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Float);
+                                    } else if dst_dem == FloatDemand::Neutral
+                                        && lt.is_number()
+                                        && rt.is_number()
+                                    {
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Neutral);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Neutral);
+                                    } else {
+                                        state[l_idx] = state[l_idx].merge(FloatDemand::Blocked);
+                                        state[r_idx] = state[r_idx].merge(FloatDemand::Blocked);
+                                    }
+                                }
+                                Binary::And
+                                | Binary::Or
+                                | Binary::Xor
+                                | Binary::ShiftLeft
+                                | Binary::ShiftRight
+                                | Binary::UnsignedShiftRight => {
+                                    state[l_idx] = state[l_idx].merge(FloatDemand::Blocked);
+                                    state[r_idx] = state[r_idx].merge(FloatDemand::Blocked);
+                                }
+                            }
+                        }
+                    },
+                    Step::Call(argc) => {
+                        let first = op.depth - argc - 2;
+                        let ret_dem = state[MAX_REGISTERS + first];
+                        for slot in first..MAX_OPERANDS {
+                            state[MAX_REGISTERS + slot] = FloatDemand::None;
+                        }
+                        state[ACCUMULATOR_LOCATION] = FloatDemand::None;
+                        state[MAX_REGISTERS + first] = FloatDemand::Blocked;
+                        state[MAX_REGISTERS + first + 1] = FloatDemand::Blocked;
+                        if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                            match kind {
+                                Intrinsic::Sqrt => {
+                                    if argc >= 1 {
+                                        state[MAX_REGISTERS + first + 2] = FloatDemand::Float;
+                                    }
+                                }
+                                Intrinsic::MathPow => {
+                                    if argc >= 1 {
+                                        state[MAX_REGISTERS + first + 2] = FloatDemand::Float;
+                                    }
+                                    if argc >= 2 {
+                                        state[MAX_REGISTERS + first + 3] = FloatDemand::Float;
+                                    }
+                                }
+                                Intrinsic::Min
+                                | Intrinsic::Max
+                                | Intrinsic::Abs
+                                | Intrinsic::Floor
+                                | Intrinsic::Ceil
+                                | Intrinsic::Trunc => {
+                                    let prop = match ret_dem {
+                                        FloatDemand::Float => FloatDemand::Float,
+                                        FloatDemand::Neutral => FloatDemand::Neutral,
+                                        _ => FloatDemand::Blocked,
+                                    };
+                                    for i in 0..argc {
+                                        state[MAX_REGISTERS + first + 2 + i] = prop;
+                                    }
+                                }
+                                _ => {
+                                    for i in 0..argc {
+                                        state[MAX_REGISTERS + first + 2 + i] = FloatDemand::Blocked;
+                                    }
+                                }
+                            }
+                        } else if depth < 3
+                            && let Some(site) = selected.calls.get(&op.pc)
+                            && !site.boundary
+                            && site.targets.len() == 1
+                            && let Call::Inline(ref callee, ref callee_selected) = site.targets[0]
+                            && callee.key != function.key
+                        {
+                            let mut call_virtual_inputs: Vec<(usize, VirtualTypeTarget)> =
+                                Vec::new();
+                            let mut ret_vtarget: Option<VirtualTypeTarget> = None;
+                            if let Some(vc) = vctx {
+                                if site.fn_call.is_some() {
+                                    if argc >= 1 {
+                                        let c = vc.classes.operand(index, first + 2);
+                                        if let Some(vt) = vc.class_to_vobj.get(&c) {
+                                            call_virtual_inputs.push((0, vt.clone()));
+                                        }
+                                        for (i, slot) in (first + 3..op.depth).enumerate() {
+                                            let c = vc.classes.operand(index, slot);
+                                            if let Some(vt) = vc.class_to_vobj.get(&c) {
+                                                call_virtual_inputs.push((i + 2, vt.clone()));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (i, slot) in (first..op.depth).enumerate() {
+                                        let c = vc.classes.operand(index, slot);
+                                        if let Some(vt) = vc.class_to_vobj.get(&c) {
+                                            call_virtual_inputs.push((i, vt.clone()));
+                                        }
+                                    }
+                                }
+                                let ret_class = vc.classes.result(index, 0);
+                                if let Some(vt) = vc.class_to_vobj.get(&ret_class)
+                                    && !vt.growing
+                                {
+                                    ret_vtarget = Some(vt.clone());
+                                }
+                            }
+                            let ret_float = ret_dem == FloatDemand::Float;
+                            let ret_vfields_float = ret_vtarget.as_ref().is_some_and(|rvt| {
+                                let mut has_float = false;
+                                let mut has_blocked = false;
+                                for slot_idx in 0..rvt.keys.len() {
+                                    match vfield_demands.get(&(rvt.id, slot_idx)).copied() {
+                                        Some(FloatDemand::Float) => has_float = true,
+                                        Some(FloatDemand::Blocked) => has_blocked = true,
+                                        _ => {}
+                                    }
+                                }
+                                has_float && !has_blocked
+                            });
+                            if ret_float && call_float_return.insert(op.pc) {
+                                changed = true;
+                            }
+                            if ret_vfields_float && call_return_vfields_float.insert(op.pc) {
+                                changed = true;
+                            }
+                            if ret_float || ret_vfields_float || !call_virtual_inputs.is_empty() {
+                                let cache_key = (index, ret_float, ret_vfields_float);
+                                let sub = callee_cache.entry(cache_key).or_insert_with(|| {
+                                    let callee_classes = callee
+                                        .plan
+                                        .value_classes(callee.key.arguments + 2, &empty_opaque);
+                                    let mut callee_class_to_vobj = FxHashMap::default();
+                                    let mut callee_vconstructs = FxHashMap::default();
+                                    let empty_deferred = FxHashMap::default();
+                                    let empty_copies = FxHashMap::default();
+                                    let mut dummy_fields = FxHashMap::default();
+                                    let empty_forced = FxHashSet::default();
+                                    for (in_idx, vt) in &call_virtual_inputs {
+                                        callee_class_to_vobj
+                                            .insert(ValueClasses::input(*in_idx), vt.clone());
+                                    }
+                                    if let Some(ref rvt) = ret_vtarget {
+                                        let mut unique_ret: Option<u32> = None;
+                                        let mut single_ret = true;
+                                        for (c_idx, c_op) in
+                                            callee.plan.operations.iter().enumerate()
+                                        {
+                                            if matches!(c_op.step, Step::Return) {
+                                                let rc = callee_classes.accumulator(c_idx);
+                                                match unique_ret {
+                                                    None => unique_ret = Some(rc),
+                                                    Some(prev) if prev == rc => {}
+                                                    Some(_) => {
+                                                        single_ret = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if single_ret
+                                            && let Some(rc) = unique_ret
+                                            && rc != 0
+                                            && let Some(ClassOrigin::Result(c_op_idx)) =
+                                                callee_classes.origin(rc)
+                                        {
+                                            let c_op = &callee.plan.operations[c_op_idx];
+                                            match c_op.step {
+                                                Step::Construct { .. } => {
+                                                    callee_class_to_vobj.insert(rc, rvt.clone());
+                                                    callee_vconstructs.insert(c_op.pc, 0);
+                                                }
+                                                Step::Call { .. } => {
+                                                    callee_class_to_vobj.insert(rc, rvt.clone());
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    let callee_vctx = VirtualTypeContext {
+                                        classes: &callee_classes,
+                                        class_to_vobj: &callee_class_to_vobj,
+                                        virtual_constructs: &callee_vconstructs,
+                                        virtual_deferred_constructs: &empty_deferred,
+                                        copy_edges: &empty_copies,
+                                        field_types: &mut dummy_fields,
+                                        forced_f64: &empty_forced,
+                                    };
+                                    let dummy_entries = vec![
+                                        [KnownType::Any; VALUE_LOCATIONS];
+                                        callee.plan.operations.len()
+                                    ];
+                                    callee.plan.compute_float_demanded(
+                                        callee,
+                                        callee_selected,
+                                        &dummy_entries,
+                                        FloatDemandHint {
+                                            return_float: ret_float,
+                                            return_vfields_float: ret_vfields_float,
+                                        },
+                                        None,
+                                        Some(&callee_vctx),
+                                        depth + 1,
+                                    )
+                                });
+                                for (&(vid, slot_idx), &d) in &sub.vfield_demands {
+                                    let entry = vfield_demands.entry((vid, slot_idx)).or_default();
+                                    let merged = entry.merge(d);
+                                    if merged != *entry {
+                                        *entry = merged;
+                                        changed = true;
+                                    }
+                                }
+                                let arg_offset = usize::from(site.fn_call.is_some());
+                                for i in 0..argc {
+                                    let d = if i >= arg_offset {
+                                        sub.arg_demands
+                                            .get(i - arg_offset)
+                                            .copied()
+                                            .unwrap_or(FloatDemand::Blocked)
+                                    } else {
+                                        FloatDemand::Blocked
+                                    };
+                                    state[MAX_REGISTERS + first + 2 + i] = if d == FloatDemand::None
+                                    {
+                                        FloatDemand::Blocked
+                                    } else {
+                                        d
+                                    };
+                                }
+                            } else {
+                                for i in 0..argc {
+                                    state[MAX_REGISTERS + first + 2 + i] = FloatDemand::Blocked;
+                                }
+                            }
+                        } else {
+                            for i in 0..argc {
+                                state[MAX_REGISTERS + first + 2 + i] = FloatDemand::Blocked;
+                            }
+                        }
+                    }
+                    Step::Construct(argc) => {
+                        let first = op.depth - argc - 2;
+                        for slot in first..MAX_OPERANDS {
+                            state[MAX_REGISTERS + slot] = FloatDemand::None;
+                        }
+                        state[ACCUMULATOR_LOCATION] = FloatDemand::None;
+                        state[MAX_REGISTERS + first] = FloatDemand::Blocked;
+                        state[MAX_REGISTERS + first + 1] = FloatDemand::Blocked;
+                        let mut applied = false;
+                        if depth < 3
+                            && let Some(vc) = vctx
+                            && vc.virtual_constructs.contains_key(&op.pc)
+                            && let Some(vt) = vc.class_to_vobj.get(&vc.classes.result(index, 0))
+                            && !vt.growing
+                            && let Some(ConstructSite::Ordinary(site)) =
+                                selected.constructs.get(&op.pc)
+                            && let Call::Inline(ref ctor_fn, ref ctor_selected) = site.target
+                            && let Some(ref init) = ctor_fn.plan.final_shape_init
+                        {
+                            let slot_demands: Vec<FloatDemand> = init
+                                .keys
+                                .iter()
+                                .map(|key| {
+                                    vt.keys
+                                        .iter()
+                                        .position(|k| k == key)
+                                        .and_then(|vslot| vfield_demands.get(&(vt.id, vslot)))
+                                        .copied()
+                                        .unwrap_or(FloatDemand::Blocked)
+                                })
+                                .collect();
+                            if slot_demands.contains(&FloatDemand::Float) {
+                                let ctor_args = ctor_arg_cache
+                                    .entry((index, slot_demands.clone()))
+                                    .or_insert_with(|| {
+                                        let dummy_entries = vec![
+                                            [KnownType::Any; VALUE_LOCATIONS];
+                                            ctor_fn.plan.operations.len()
+                                        ];
+                                        ctor_fn
+                                            .plan
+                                            .compute_float_demanded(
+                                                ctor_fn,
+                                                ctor_selected,
+                                                &dummy_entries,
+                                                FloatDemandHint::default(),
+                                                Some((&init.pc_to_slot, &slot_demands)),
+                                                None,
+                                                depth + 1,
+                                            )
+                                            .arg_demands
+                                    });
+                                for i in 0..argc {
+                                    let d =
+                                        ctor_args.get(i).copied().unwrap_or(FloatDemand::Blocked);
+                                    state[MAX_REGISTERS + first + 2 + i] = if d == FloatDemand::None
+                                    {
+                                        FloatDemand::Blocked
+                                    } else {
+                                        d
+                                    };
+                                }
+                                applied = true;
+                            }
+                        }
+                        if !applied {
+                            for i in 0..argc {
+                                state[MAX_REGISTERS + first + 2 + i] = FloatDemand::Blocked;
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut writes = op.writes;
+                        while writes != 0 {
+                            let loc = writes.trailing_zeros() as usize;
+                            writes &= writes - 1;
+                            state[loc] = FloatDemand::None;
+                        }
+                        let mut reads = op.reads;
+                        while reads != 0 {
+                            let loc = reads.trailing_zeros() as usize;
+                            reads &= reads - 1;
+                            state[loc] = FloatDemand::Blocked;
+                        }
+                    }
+                }
+
+                if state != in_states[index] {
+                    in_states[index] = state;
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        FloatDemandState {
+            ops: ops_demanded,
+            call_float_return,
+            call_return_vfields_float,
+            vfield_demands,
+            arg_demands,
         }
     }
 }
@@ -3466,6 +5439,15 @@ impl ApplyForwardInitConstructMeta {
     }
 }
 
+pub(super) struct VirtualClosureSite {
+    pub(super) id: u32,
+    pub(super) fn_index: usize,
+    pub(super) own_binding_index: Option<u32>,
+    pub(super) has_tail_calls: bool,
+    pub(super) callee: Gc<Function>,
+    pub(super) selected: Box<Selected>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Selected {
     calls: FxHashMap<u32, CallSite>,
@@ -3474,6 +5456,18 @@ pub(super) struct Selected {
     /// Calls that optimized code replaces by the built-in function that the
     /// site called, with the word of that function for the identity guard.
     intrinsics: FxHashMap<u32, (u64, Intrinsic)>,
+    /// Non-escaping local closures invoked inline at their single entry `Step::Call` PC.
+    pub(super) virtual_closures: FxHashMap<u32, VirtualClosureSite>,
+    /// `Step::GetFunction` PCs elided for virtual closures (`get_pc -> vc_id`).
+    pub(super) elided_get_functions: FxHashMap<u32, u32>,
+    /// Own-binding store PCs writing a virtual closure into its dedicated binding (`pc -> vc_id`).
+    pub(super) vclosure_binding_stores: FxHashMap<u32, u32>,
+    /// `Step::Captured` / `CaptureCapturedLocator` PCs reading a virtual closure binding (`pc -> vc_id`).
+    pub(super) vclosure_ref_loads: FxHashMap<u32, u32>,
+    /// `Step::Call` PCs that tail-jump to an active virtual closure (`call_pc -> vc_id`).
+    pub(super) vclosure_tail_calls: FxHashMap<u32, u32>,
+    /// Per-operation abstract virtual closure reference states for cold deopt snapshots.
+    pub(super) vclosure_abs_states: Option<Vec<VClosureAbsState>>,
     depth: usize,
     stack: usize,
     frame_stack: usize,
@@ -3512,6 +5506,51 @@ impl Selected {
                 })
                 .nth(1)
                 .is_some()
+    }
+
+    fn stays_lazy(&self, function: &Function) -> bool {
+        if self.materializes
+            || !self.boundary_calls.is_empty()
+            || self.calls.values().any(|site| {
+                site.boundary
+                    || site
+                        .targets
+                        .iter()
+                        .any(|target| matches!(target, Call::NativeVmFrame(..)))
+            })
+        {
+            return false;
+        }
+        for (idx, op) in function.plan.operations.iter().enumerate() {
+            if !function.plan.can_return[idx] {
+                continue;
+            }
+            match op.step {
+                Step::GetFunction(..) if !self.elided_get_functions.contains_key(&op.pc) => {
+                    return false;
+                }
+                Step::Construct(_) if !self.constructs.contains_key(&op.pc) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn has_self_recursive_vclosure(&self) -> bool {
+        if self
+            .virtual_closures
+            .values()
+            .any(|site| site.selected.has_self_recursion)
+        {
+            return true;
+        }
+        self.calls.values().any(|site| {
+            site.targets.iter().any(|target| {
+                matches!(target, Call::Inline(_, sub) if sub.has_self_recursive_vclosure())
+            })
+        })
     }
 }
 
@@ -3994,6 +6033,51 @@ fn collect_dependencies(
             _ => {}
         }
     }
+    if depth < 4
+        && !function.plan.local_closures.is_empty()
+        && (!function.plan.needs_vm_frame || function.plan.lazy_vm_env)
+        && !function.plan.has_virtual_arguments
+    {
+        for cand in &function.plan.local_closures {
+            let child_code = function.code().constant_function(cand.fn_index);
+            let child_code = child_code
+                .lazy_compiled
+                .get()
+                .cloned()
+                .unwrap_or(child_code);
+            let child_key = Key {
+                code: child_code.debug_id,
+                realm: function.key.realm,
+                arguments: cand.entry_argc,
+            };
+            if visited.contains(&child_key) {
+                continue;
+            }
+            let Some(Some(candidate)) = tier.functions.get(&child_key) else {
+                continue;
+            };
+            let child = &candidate.function;
+            if (child.plan.needs_vm_frame && !child.plan.lazy_vm_env)
+                || child.plan.has_virtual_arguments
+                || !child.same_origin(&function.realm, function.runnable.as_ref())
+            {
+                continue;
+            }
+            visited.push(child_key);
+            collect_dependencies(
+                tier,
+                child,
+                true,
+                caller_refreshing,
+                loop_root,
+                depth + 1,
+                visited,
+                remaining_budget,
+                dependencies,
+            );
+            visited.pop();
+        }
+    }
 }
 
 fn constructs_final_shape_init_kind(
@@ -4158,7 +6242,7 @@ fn inline_budget(tier: &Tier, function: &Function, loop_root: bool) -> usize {
     }
     let extra = if has_apply_forward_virtual_call {
         APPLY_FORWARD_INLINE_BUDGET
-    } else if has_virtual_call {
+    } else if has_virtual_call || !function.plan.local_closures.is_empty() {
         LARGE_FUNCTION_INLINE_BUDGET
     } else {
         0
@@ -4263,6 +6347,9 @@ pub(super) fn estimate_shape_target(
                 }
                 Step::StoreIndexed(..) => {
                     written_props.insert(&StaticJsStrings::LENGTH);
+                }
+                Step::DefineOwnProperty(..) if function.plan.literal_slots.contains_key(&op.pc) => {
+                    // Writes directly into a freshly allocated, unescaped object literal's slot.
                 }
                 Step::DefineOwnProperty(..)
                 | Step::PushArray(..)
@@ -4412,44 +6499,414 @@ pub(super) fn estimate_shape_target(
     .then_some((written, written_props, written_captured))
 }
 
+#[derive(Clone, Copy)]
+struct ActiveVirtualClosure {
+    id: u32,
+    scope_stack_idx: u32,
+    binding_index: u32,
+    argc: usize,
+    tail_reachable: bool,
+}
+
+struct VClosureFrameAnalysis {
+    states: Vec<VClosureAbsState>,
+    binding_stores: FxHashMap<u32, u32>,
+    ref_loads: FxHashMap<u32, u32>,
+    tail_calls: FxHashMap<u32, u32>,
+}
+
+/// Verifies all references to active ancestor virtual closures and own local
+/// virtual closures within `function`, rejecting any escape, mutation of an
+/// ancestor closure binding, or non-tail/mismatched call to an ancestor closure.
+fn compute_vclosure_frame_analysis(
+    function: &Function,
+    active_vclosures: &[ActiveVirtualClosure],
+    own_vclosures: &[(u32, LocalClosureCandidate)],
+) -> Option<VClosureFrameAnalysis> {
+    let code = function.code();
+    let ops = &function.plan.operations;
+    let len = ops.len();
+
+    let mut get_pc_to_id: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut own_entry_pcs: FxHashMap<u32, (u32, usize)> = FxHashMap::default();
+    let mut binding_map: FxHashMap<(u32, u32), (u32, bool)> = FxHashMap::default();
+    for avc in active_vclosures {
+        binding_map.insert((avc.scope_stack_idx, avc.binding_index), (avc.id, false));
+    }
+    for &(vc_id, cand) in own_vclosures {
+        get_pc_to_id.insert(cand.get_pc, vc_id);
+        own_entry_pcs.insert(cand.entry_call_pc, (vc_id, cand.entry_argc));
+        if let Some(bidx) = cand.own_binding_index {
+            let own_scope = function.plan.own_scope_stack_idx?;
+            binding_map.insert((own_scope, bidx), (vc_id, true));
+        }
+    }
+
+    let lookup_binding = |binding: usize| -> Option<(u32, bool)> {
+        let locator = code.bindings.get(binding)?;
+        let BindingLocatorScope::Stack(scope_idx) = locator.scope() else {
+            return None;
+        };
+        binding_map
+            .get(&(scope_idx, locator.binding_index()))
+            .copied()
+    };
+
+    let mut states = vec![VClosureAbsState::bot(); len];
+    let mut in_work = vec![false; len];
+    let mut work = Vec::new();
+    if len > 0 {
+        states[0] = VClosureAbsState::other();
+        in_work[0] = true;
+        work.push(0usize);
+    }
+
+    let mut binding_stores = FxHashMap::default();
+    let mut ref_loads = FxHashMap::default();
+    let mut tail_calls = FxHashMap::default();
+    let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+
+    while let Some(op_index) = work.pop() {
+        in_work[op_index] = false;
+        let op = &ops[op_index];
+        let mut next = states[op_index].clone();
+        match op.step {
+            Step::GetFunction(dst, _) => {
+                next.regs[usize::from(dst)] = get_pc_to_id
+                    .get(&op.pc)
+                    .map_or(VClosureAbs::Other, |&id| VClosureAbs::Definite(id));
+            }
+            Step::Primitive(Primitive::Move(dst, src)) => {
+                next.regs[usize::from(dst)] = next.regs[usize::from(src)];
+            }
+            Step::Accumulator(src) => {
+                next.acc = next.regs[usize::from(src)];
+            }
+            Step::FromAccumulator(dst) => {
+                next.regs[usize::from(dst)] = next.acc;
+            }
+            Step::Push(src) => {
+                next.ops[op.depth] = next.regs[usize::from(src)];
+            }
+            Step::Pop(Some(dst)) => {
+                next.regs[usize::from(dst)] = next.ops[op.depth - 1];
+                next.ops[op.depth - 1] = VClosureAbs::Other;
+            }
+            Step::Pop(None) => {
+                next.ops[op.depth - 1] = VClosureAbs::Other;
+            }
+            Step::DefVar(b) => {
+                if let Some((_, is_own)) = lookup_binding(b)
+                    && !is_own
+                {
+                    return None;
+                }
+            }
+            Step::Interpret => {}
+            Step::StoreCaptured(src, b) | Step::PutLexical(src, b) => {
+                let val = next.regs[usize::from(src)];
+                if let Some((vc_id, is_own)) = lookup_binding(b) {
+                    if !is_own || val.closure_id() != Some(vc_id) {
+                        return None;
+                    }
+                    binding_stores.insert(op.pc, vc_id);
+                } else if val.closure_id().is_some() {
+                    return None;
+                }
+            }
+            Step::DefInitVar(src, b) => {
+                let val = next.regs[usize::from(src)];
+                if let Some((vc_id, is_own)) = lookup_binding(b) {
+                    if !is_own {
+                        return None;
+                    }
+                    if val.closure_id() == Some(vc_id) {
+                        binding_stores.insert(op.pc, vc_id);
+                    } else if val.closure_id().is_some() {
+                        return None;
+                    }
+                } else if val.closure_id().is_some() {
+                    return None;
+                }
+            }
+            Step::StoreCapturedGlobal(src, BindingRef::Captured { binding_index }) => {
+                let b = binding_index as usize;
+                let val = next.regs[usize::from(src)];
+                if let Some((vc_id, is_own)) = lookup_binding(b) {
+                    if !is_own || val.closure_id() != Some(vc_id) {
+                        return None;
+                    }
+                    binding_stores.insert(op.pc, vc_id);
+                } else if val.closure_id().is_some() {
+                    return None;
+                }
+            }
+            Step::Captured(dst, b) | Step::CaptureCapturedLocator(Some(dst), b) => {
+                if let Some((vc_id, is_own)) = lookup_binding(b) {
+                    ref_loads.insert(op.pc, vc_id);
+                    next.regs[usize::from(dst)] = if is_own {
+                        VClosureAbs::Maybe(vc_id)
+                    } else {
+                        VClosureAbs::Definite(vc_id)
+                    };
+                } else {
+                    next.regs[usize::from(dst)] = VClosureAbs::Other;
+                }
+            }
+            Step::Call(argc) => {
+                let first = op.depth - argc - 2;
+                if next.ops[first].closure_id().is_some()
+                    || next.ops[(first + 2)..op.depth]
+                        .iter()
+                        .any(|slot| slot.closure_id().is_some())
+                {
+                    return None;
+                }
+                let callee_abs = next.ops[first + 1];
+                if callee_abs == VClosureAbs::Top {
+                    return None;
+                }
+                if let Some(vc_id) = callee_abs.closure_id() {
+                    if let Some(&(expected_id, expected_argc)) = own_entry_pcs.get(&op.pc) {
+                        if vc_id != expected_id || argc != expected_argc {
+                            return None;
+                        }
+                    } else {
+                        let avc = active_vclosures.iter().find(|a| a.id == vc_id)?;
+                        if argc != avc.argc
+                            || !avc.tail_reachable
+                            || !is_tail_return_after_call(ops, op_index)
+                        {
+                            return None;
+                        }
+                        tail_calls.insert(op.pc, vc_id);
+                    }
+                }
+                next.ops[first..op.depth].fill(VClosureAbs::Other);
+                next.acc = VClosureAbs::Other;
+            }
+            Step::Construct(argc) => {
+                let first = op.depth - argc - 2;
+                for slot in &mut next.ops[first..op.depth] {
+                    if slot.closure_id().is_some() {
+                        return None;
+                    }
+                    *slot = VClosureAbs::Other;
+                }
+                next.acc = VClosureAbs::Other;
+            }
+            Step::Return | Step::CheckReturn => {
+                if next.acc.closure_id().is_some() {
+                    return None;
+                }
+            }
+            _ => {
+                let mut reads = op.reads;
+                while reads != 0 {
+                    let reg = reads.trailing_zeros() as usize;
+                    reads &= reads - 1;
+                    if reg < MAX_REGISTERS && next.regs[reg].closure_id().is_some() {
+                        return None;
+                    }
+                }
+                let mut writes = op.writes;
+                while writes != 0 {
+                    let reg = writes.trailing_zeros() as usize;
+                    writes &= writes - 1;
+                    if reg < MAX_REGISTERS {
+                        next.regs[reg] = VClosureAbs::Other;
+                    }
+                }
+            }
+        }
+
+        let fallthrough = op.step.falls_through().then_some(op.next);
+        for succ_pc in op.target.into_iter().chain(fallthrough) {
+            let Some(succ_idx) = index_of(succ_pc) else {
+                continue;
+            };
+            let succ_op = &ops[succ_idx];
+            let mut changed = false;
+            for reg in 0..MAX_REGISTERS {
+                let incoming = if succ_op.live & (1_u64 << reg) != 0 {
+                    next.regs[reg]
+                } else {
+                    VClosureAbs::Other
+                };
+                let (joined, e1, e2) = states[succ_idx].regs[reg].join(incoming);
+                if e1.is_some() || e2.is_some() {
+                    return None;
+                }
+                if joined != states[succ_idx].regs[reg] {
+                    states[succ_idx].regs[reg] = joined;
+                    changed = true;
+                }
+            }
+            for slot in 0..succ_op.depth {
+                let (joined, e1, e2) = states[succ_idx].ops[slot].join(next.ops[slot]);
+                if e1.is_some() || e2.is_some() {
+                    return None;
+                }
+                if joined != states[succ_idx].ops[slot] {
+                    states[succ_idx].ops[slot] = joined;
+                    changed = true;
+                }
+            }
+            let (joined_acc, e1, e2) = states[succ_idx].acc.join(next.acc);
+            if e1.is_some() || e2.is_some() {
+                return None;
+            }
+            if joined_acc != states[succ_idx].acc {
+                states[succ_idx].acc = joined_acc;
+                changed = true;
+            }
+            if changed && !in_work[succ_idx] {
+                in_work[succ_idx] = true;
+                work.push(succ_idx);
+            }
+        }
+    }
+
+    Some(VClosureFrameAnalysis {
+        states,
+        binding_stores,
+        ref_loads,
+        tail_calls,
+    })
+}
+
 pub(super) fn select(tier: &Tier, function: &Gc<Function>, compiling: &[Key]) -> Option<Selected> {
     let mut ancestors = vec![function.key];
     let loop_root = is_poly_pure_loop_root(tier, function);
     let mut budget = inline_budget(tier, function, loop_root);
-    choose(
+    let mut next_vc_id = 0_u32;
+    let mut used_tail_targets = FxHashSet::default();
+    if let Some(selected) = choose(
         tier,
         function.key,
         function,
         compiling,
         loop_root,
+        true,
+        &[],
+        &mut next_vc_id,
+        &mut used_tail_targets,
         &mut ancestors,
         &mut budget,
-    )
+    ) && !(selected.materializes && selected.has_self_recursive_vclosure())
+    {
+        return Some(selected);
+    }
+    if !function.plan.local_closures.is_empty() {
+        ancestors.clear();
+        ancestors.push(function.key);
+        budget = inline_budget(tier, function, loop_root);
+        next_vc_id = 0;
+        used_tail_targets.clear();
+        return choose(
+            tier,
+            function.key,
+            function,
+            compiling,
+            loop_root,
+            false,
+            &[],
+            &mut next_vc_id,
+            &mut used_tail_targets,
+            &mut ancestors,
+            &mut budget,
+        );
+    }
+    None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose(
     tier: &Tier,
     root: Key,
     function: &Function,
     compiling: &[Key],
     loop_root: bool,
+    allow_vclosures: bool,
+    active_vclosures: &[ActiveVirtualClosure],
+    next_vc_id: &mut u32,
+    used_tail_targets: &mut FxHashSet<u32>,
     ancestors: &mut Vec<Key>,
     budget: &mut usize,
 ) -> Option<Selected> {
     type ResolvedConstruct = (ConstructSite, usize, usize, usize, bool, bool, bool, bool);
     *budget = budget.checked_sub(function.plan.operations.len())?;
     let registers = function.code().register_count as usize;
+    let can_host_vclosures = allow_vclosures
+        && !function.plan.local_closures.is_empty()
+        && (!function.plan.needs_vm_frame || function.plan.lazy_vm_env)
+        && !function.plan.has_virtual_arguments
+        && active_vclosures.len() < 4
+        && function
+            .plan
+            .operations
+            .iter()
+            .enumerate()
+            .all(|(idx, op)| {
+                !function.plan.can_return[idx]
+                    || !matches!(op.step, Step::GetFunction(..))
+                    || function
+                        .plan
+                        .local_closures
+                        .iter()
+                        .any(|c| c.get_pc == op.pc)
+            });
+    let mut own_vclosures: Vec<(u32, LocalClosureCandidate)> = Vec::new();
+    if can_host_vclosures {
+        for &cand in &function.plan.local_closures {
+            let id = *next_vc_id;
+            *next_vc_id += 1;
+            own_vclosures.push((id, cand));
+        }
+    }
+    let vclosure_analysis = if !active_vclosures.is_empty() || !own_vclosures.is_empty() {
+        Some(compute_vclosure_frame_analysis(
+            function,
+            active_vclosures,
+            &own_vclosures,
+        )?)
+    } else {
+        None
+    };
+    let (vclosure_binding_stores, vclosure_ref_loads, vclosure_tail_calls, vclosure_abs_states) =
+        if let Some(analysis) = vclosure_analysis {
+            used_tail_targets.extend(analysis.tail_calls.values().copied());
+            (
+                analysis.binding_stores,
+                analysis.ref_loads,
+                analysis.tail_calls,
+                Some(analysis.states),
+            )
+        } else {
+            (
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashMap::default(),
+                None,
+            )
+        };
     let mut selected = Selected {
         calls: FxHashMap::default(),
         boundary_calls: FxHashSet::default(),
         constructs: FxHashMap::default(),
         intrinsics: FxHashMap::default(),
+        virtual_closures: FxHashMap::default(),
+        elided_get_functions: FxHashMap::default(),
+        vclosure_binding_stores,
+        vclosure_ref_loads,
+        vclosure_tail_calls,
+        vclosure_abs_states,
         depth: 1,
         stack: registers + function.plan.stack,
         frame_stack: function.frame_stack(),
         recursive: false,
         has_self_recursion: false,
-        materializes: function.plan.needs_vm_frame,
+        materializes: function.plan.needs_vm_frame && !function.plan.lazy_vm_env,
         pure_constructor: false,
         preserves_shapes: false,
         preserves_shapes_as_staged_ctor: false,
@@ -4479,7 +6936,7 @@ fn choose(
         function.plan.final_shape_init.is_some() && preserves_shapes;
     let mut stable_shape_preservation = preserves_shapes;
     let mut stable_shape_preservation_as_staged_ctor = preserves_shapes_as_staged_ctor;
-    let mut may_allocate_gc = !function.plan.loops.is_empty() || function.plan.needs_vm_frame;
+    let mut may_allocate_gc = function.plan.needs_vm_frame;
     let mut written_globals = WrittenGlobals::empty();
     let mut written_properties = WrittenProperties::empty();
     let mut written_properties_as_staged_ctor = WrittenProperties::empty();
@@ -4521,7 +6978,6 @@ fn choose(
         }
         match op.step {
             Step::Construct(argc) => {
-                may_allocate_gc = true;
                 let resolved = (|| -> Option<ResolvedConstruct> {
                     let ConstructFeedback::Target(feedback) = tier
                         .construct_sites
@@ -4618,6 +7074,10 @@ fn choose(
                             callee,
                             compiling,
                             loop_root,
+                            false,
+                            &[],
+                            next_vc_id,
+                            used_tail_targets,
                             ancestors,
                             &mut inline_budget,
                         )
@@ -4736,6 +7196,7 @@ fn choose(
                     materializes,
                 )) = resolved
                 {
+                    may_allocate_gc = true;
                     if !pure {
                         all_constructs_pure = false;
                     }
@@ -4784,6 +7245,7 @@ fn choose(
                             Some(ConstructFeedback::Polymorphic)
                         );
                     if boundary {
+                        may_allocate_gc = true;
                         selected.materializes = true;
                         preserves_shapes = false;
                         preserves_shapes_as_staged_ctor = false;
@@ -4795,6 +7257,124 @@ fn choose(
                 }
             }
             Step::Call(argc) => {
+                if selected.vclosure_tail_calls.contains_key(&op.pc) {
+                    selected.recursive = true;
+                    may_allocate_gc = true;
+                    preserves_shapes = false;
+                    preserves_shapes_as_staged_ctor = false;
+                    stable_shape_preservation = false;
+                    stable_shape_preservation_as_staged_ctor = false;
+                    written_globals = WrittenGlobals::All;
+                    written_properties = WrittenProperties::All;
+                    written_properties_as_staged_ctor = WrittenProperties::All;
+                    written_captured = WrittenProperties::All;
+                    continue;
+                }
+                if let Some(&(vc_id, cand)) = own_vclosures
+                    .iter()
+                    .find(|&&(_, cand)| cand.entry_call_pc == op.pc)
+                {
+                    if cand.entry_argc != argc {
+                        return None;
+                    }
+                    let child_code = function.code().constant_function(cand.fn_index);
+                    let child_code = child_code
+                        .lazy_compiled
+                        .get()
+                        .cloned()
+                        .unwrap_or(child_code);
+                    let child_key = Key {
+                        code: child_code.debug_id,
+                        realm: function.key.realm,
+                        arguments: cand.entry_argc,
+                    };
+                    if child_key == root
+                        || compiling.contains(&child_key)
+                        || ancestors.iter().any(|ancestor| {
+                            ancestor.code == child_key.code && ancestor.realm == child_key.realm
+                        })
+                    {
+                        return None;
+                    }
+                    let candidate = tier.functions.get(&child_key)?.as_ref()?;
+                    let child = &candidate.function;
+                    if (child.plan.needs_vm_frame && !child.plan.lazy_vm_env)
+                        || child.plan.has_virtual_arguments
+                        || !child.same_origin(&function.realm, function.runnable.as_ref())
+                    {
+                        return None;
+                    }
+                    let mut next_active =
+                        Vec::with_capacity(active_vclosures.len() + own_vclosures.len());
+                    for avc in active_vclosures {
+                        next_active.push(ActiveVirtualClosure {
+                            tail_reachable: avc.tail_reachable && cand.entry_is_tail,
+                            ..*avc
+                        });
+                    }
+                    if let Some(own_scope) = function.plan.own_scope_stack_idx {
+                        for &(other_id, other_cand) in &own_vclosures {
+                            if let Some(bidx) = other_cand.own_binding_index {
+                                next_active.push(ActiveVirtualClosure {
+                                    id: other_id,
+                                    scope_stack_idx: own_scope,
+                                    binding_index: bidx,
+                                    argc: other_cand.entry_argc,
+                                    tail_reachable: other_id == vc_id,
+                                });
+                            }
+                        }
+                    }
+                    ancestors.push(child_key);
+                    let child_sel = choose(
+                        tier,
+                        root,
+                        child,
+                        compiling,
+                        loop_root,
+                        true,
+                        &next_active,
+                        next_vc_id,
+                        used_tail_targets,
+                        ancestors,
+                        budget,
+                    );
+                    ancestors.pop();
+                    let child_sel = child_sel?;
+                    if !child_sel.stays_lazy(child)
+                        || (!child_sel.recursive && child_sel.depth >= MAX_FRAMES)
+                    {
+                        return None;
+                    }
+                    let has_tail_calls = used_tail_targets.contains(&vc_id);
+                    selected.depth = selected.depth.max(1 + child_sel.depth);
+                    selected.stack = selected.stack.max(registers + op.depth + child_sel.stack);
+                    selected.frame_stack = selected.frame_stack.max(child_sel.frame_stack);
+                    selected.recursive |= child_sel.recursive || has_tail_calls;
+                    selected.has_self_recursion |= child_sel.has_self_recursion;
+                    preserves_shapes &= child_sel.preserves_shapes;
+                    preserves_shapes_as_staged_ctor &= child_sel.preserves_shapes;
+                    stable_shape_preservation &= child_sel.stable_shape_preservation;
+                    stable_shape_preservation_as_staged_ctor &= child_sel.stable_shape_preservation;
+                    may_allocate_gc |= child_sel.may_allocate_gc || has_tail_calls;
+                    written_globals.union_with(&child_sel.written_globals);
+                    written_properties.union_with(&child_sel.written_properties);
+                    written_properties_as_staged_ctor.union_with(&child_sel.written_properties);
+                    written_captured.union_with(&child_sel.written_captured);
+                    selected.elided_get_functions.insert(cand.get_pc, vc_id);
+                    selected.virtual_closures.insert(
+                        op.pc,
+                        VirtualClosureSite {
+                            id: vc_id,
+                            fn_index: cand.fn_index,
+                            own_binding_index: cand.own_binding_index,
+                            has_tail_calls,
+                            callee: Gc::clone(child),
+                            selected: Box::new(child_sel),
+                        },
+                    );
+                    continue;
+                }
                 if let Some((callee, kind)) =
                     tier.intrinsics.get(&(function.code().debug_id, op.pc))
                     && kind.arguments() == argc
@@ -4836,8 +7416,8 @@ fn choose(
                         },
                     })
                 else {
-                    may_allocate_gc = true;
                     if boundary {
+                        may_allocate_gc = true;
                         selected.boundary_calls.insert(op.pc);
                     }
                     continue;
@@ -4906,7 +7486,6 @@ fn choose(
                     if key == root {
                         selected.recursive = true;
                         selected.has_self_recursion = true;
-                        may_allocate_gc = true;
                         selected.frame_stack = selected.frame_stack.max(callee.frame_stack());
                         calls.push(Call::SelfRecursive(Gc::clone(callee)));
                         continue;
@@ -5020,6 +7599,10 @@ fn choose(
                             callee,
                             compiling,
                             loop_root,
+                            false,
+                            &[],
+                            next_vc_id,
+                            used_tail_targets,
                             ancestors,
                             &mut inline_budget,
                         )
@@ -5056,7 +7639,8 @@ fn choose(
                         preserves_shapes &= inline.preserves_shapes;
                         preserves_shapes_as_staged_ctor &= inline.preserves_shapes;
                         stable_shape_preservation &= inline.stable_shape_preservation;
-                        stable_shape_preservation_as_staged_ctor &= inline.stable_shape_preservation;
+                        stable_shape_preservation_as_staged_ctor &=
+                            inline.stable_shape_preservation;
                         may_allocate_gc |= inline.may_allocate_gc;
                         written_globals.union_with(&inline.written_globals);
                         written_properties.union_with(&inline.written_properties);
@@ -5168,8 +7752,8 @@ fn choose(
                     calls.push(call);
                 }
                 if calls.is_empty() {
-                    may_allocate_gc = true;
                     if boundary {
+                        may_allocate_gc = true;
                         selected.boundary_calls.insert(op.pc);
                     }
                 } else {
@@ -5250,6 +7834,9 @@ fn choose(
             | Step::Interpret => {
                 may_allocate_gc = true;
             }
+            Step::DefineOwnProperty(..) if function.plan.literal_slots.contains_key(&op.pc) => {
+                // Writes directly into a freshly allocated, unescaped object literal's slot.
+            }
             Step::DefineOwnProperty(..)
             | Step::PushArray(..)
             | Step::DefVar(..)
@@ -5294,15 +7881,44 @@ fn choose(
     {
         return None;
     }
-    let has_active_calling_loop = ancestors.len() == 1 && !function.plan.has_virtual_arguments && {
-        let ops = &function.plan.operations;
-        let has_pc = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).is_ok();
-        function.plan.loops.iter().any(|site| {
-            site.has_js_calls()
-                && site.operation_pcs().chain(site.exit_pcs()).all(has_pc)
-                && !site_skipped_for_calls(site, &selected)
-        })
-    };
+    if !own_vclosures.is_empty() && selected.virtual_closures.len() != own_vclosures.len() {
+        return None;
+    }
+    if function.plan.lazy_vm_env && !selected.stays_lazy(function) {
+        selected.materializes = true;
+    }
+    if (!selected.virtual_closures.is_empty() || !active_vclosures.is_empty())
+        && !selected.stays_lazy(function)
+    {
+        return None;
+    }
+    let has_active_loop = !function.plan.has_virtual_arguments
+        && selected.virtual_closures.is_empty()
+        && active_vclosures.is_empty()
+        && {
+            let ops = &function.plan.operations;
+            let has_pc = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).is_ok();
+            function.plan.loops.iter().any(|site| {
+                site.operation_pcs().chain(site.exit_pcs()).all(has_pc)
+                    && !site_skipped_for_calls(site, &selected)
+            })
+        };
+    if has_active_loop {
+        may_allocate_gc = true;
+    }
+    let has_active_calling_loop = ancestors.len() == 1
+        && !function.plan.has_virtual_arguments
+        && selected.virtual_closures.is_empty()
+        && active_vclosures.is_empty()
+        && {
+            let ops = &function.plan.operations;
+            let has_pc = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).is_ok();
+            function.plan.loops.iter().any(|site| {
+                site.has_js_calls()
+                    && site.operation_pcs().chain(site.exit_pcs()).all(has_pc)
+                    && !site_skipped_for_calls(site, &selected)
+            })
+        };
     if selected.materializes {
         may_allocate_gc = true;
         preserves_shapes = false;
@@ -5339,12 +7955,14 @@ extern "C" fn read_unique(
     activation: *mut Activation,
     function: *const Function,
     index: usize,
-    receiver: *const JsValue,
+    receiver_bits: u64,
+    receiver_owner: *const JsValue,
     unique_cache: *const UniqueOwnCache,
 ) -> *const JsValue {
-    // SAFETY: the generated guard provides a live owner and rooted metadata.
+    // SAFETY: the generated guard provides live bits/owner and rooted metadata.
     unsafe {
-        if let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed)
+        if let Some(object) = value_from_bits_or_owner(&receiver_bits, receiver_owner)
+            .and_then(JsValue::as_object_borrowed)
             && object.uses_ordinary_named_reads()
             && let Ok(borrowed) = object.try_borrow()
             && borrowed.shape().is_unique()
@@ -5369,18 +7987,19 @@ extern "C" fn read_unique(
             }
         }
     }
-    read(activation, function, index, receiver)
+    read(activation, function, index, receiver_bits, receiver_owner)
 }
 
 extern "C" fn read(
     activation: *mut Activation,
     function: *const Function,
     index: usize,
-    receiver: *const JsValue,
+    receiver_bits: u64,
+    receiver_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: the generated guard provides a live owner and rooted metadata.
+    // SAFETY: the generated guard provides live bits/owner and rooted metadata.
     let object_ref = unsafe {
-        let Some(value) = receiver.as_ref() else {
+        let Some(value) = value_from_bits_or_owner(&receiver_bits, receiver_owner) else {
             return ptr::null();
         };
         if let Some(object) = value.as_object_borrowed() {
@@ -5460,9 +8079,9 @@ extern "C" fn read(
     }
 }
 
-extern "C" fn length(owner: *const JsValue) -> u64 {
-    // SAFETY: a non-null owner holds the typed receiver through the load.
-    let Some(value) = (unsafe { owner.as_ref() }) else {
+extern "C" fn length(bits: u64, owner: *const JsValue) -> u64 {
+    // SAFETY: live bits or a non-null owner hold the typed receiver through the load.
+    let Some(value) = (unsafe { value_from_bits_or_owner(&bits, owner) }) else {
         return JsValue::null().jit_bits();
     };
     if let Some(array) = value.as_object_borrowed()
@@ -5775,11 +8394,14 @@ extern "C" fn new_empty_object(
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     shape: OnceCell<Shape>,
+    array_values: *const i32,
+    array_len: usize,
+    array_slot: u8,
 }
 
 impl Finalize for ObjectLiteralMeta {}
 
-// SAFETY: `keys` contains no GC pointers; `shape` is traced if initialized.
+// SAFETY: `keys` and `array_values` contain no GC pointers; `shape` is traced if initialized.
 unsafe impl Trace for ObjectLiteralMeta {
     boa_gc::custom_trace!(this, mark, {
         if let Some(shape) = this.shape.get() {
@@ -5793,6 +8415,24 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             shape: OnceCell::new(),
+            array_values: ptr::null(),
+            array_len: 0,
+            array_slot: 0,
+        }
+    }
+
+    pub(super) fn new_with_i32_array(
+        keys: Box<[PropertyKey]>,
+        array_values: *const i32,
+        array_len: usize,
+        array_slot: u8,
+    ) -> Self {
+        Self {
+            keys,
+            shape: OnceCell::new(),
+            array_values,
+            array_len,
+            array_slot,
         }
     }
 }
@@ -5828,6 +8468,80 @@ extern "C" fn new_object_literal(
         Some(JsObject::from_shape_and_values(
             shape,
             std::iter::repeat_n(JsValue::undefined(), meta.keys.len()),
+            OrdinaryObject,
+        ))
+    })();
+    let Some(object) = object else {
+        return ptr::null();
+    };
+    unsafe { (&*activation).push_object(object) }
+}
+
+/// Creates a 2-property object literal in its final shape with one constant
+/// `i32` array property and one 3-part string concatenation property in a
+/// single helper call.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn new_object_literal_i32_array_concat3(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a_bits: u64,
+    a_owner: *const JsValue,
+    b_bits: u64,
+    b_owner: *const JsValue,
+    c_bits: u64,
+    c_owner: *const JsValue,
+) -> *const JsValue {
+    // SAFETY: activation, function metadata, boxed literal metadata (whose
+    // static i32 slice lives inside `function.plan.i32_arrays`), and non-null
+    // owners stay live for the native call.
+    if unsafe { (*activation).objects_is_full() } {
+        return ptr::null();
+    }
+    // Validate and build the concatenated string before allocating any GC
+    // objects so a deopt leaves VM state untouched.
+    let Some(string) =
+        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
+    else {
+        return ptr::null();
+    };
+    let meta = unsafe { &*meta };
+    let func = unsafe { &*function };
+    let object = (|| {
+        let shape = if let Some(shape) = meta.shape.get() {
+            shape.clone()
+        } else {
+            let empty = func
+                .realm
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .create(OrdinaryObject, Vec::default());
+            let base = empty.try_borrow().ok()?.shape().clone();
+            let shape = build_final_shape(&base, &meta.keys)?;
+            drop(meta.shape.set(shape.clone()));
+            shape
+        };
+        let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
+        let dense = ThinVec::from(slice);
+        let array = func
+            .realm
+            .intrinsics()
+            .templates()
+            .array()
+            .create_with_indexed_properties(
+                Array,
+                [JsValue::new(slice.len() as u32)],
+                IndexedProperties::DenseI32(dense),
+            );
+        let values = if meta.array_slot == 0 {
+            [JsValue::from(array), JsValue::from(string)]
+        } else {
+            [JsValue::from(string), JsValue::from(array)]
+        };
+        Some(JsObject::from_shape_and_values(
+            shape,
+            values.into_iter(),
             OrdinaryObject,
         ))
     })();
@@ -6104,7 +8818,9 @@ extern "C" fn concat_strings(
         if let Some(left) = lhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
             if let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
                 JsString::concat(left.as_str(), right.as_str())
-            } else if rhs_owner.is_null() {
+            } else if rhs_owner.is_null()
+                && (rhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+            {
                 match JsValue::from_jit_primitive(rhs_bits).variant() {
                     JsVariant::Integer32(right) => left.concat_number(right),
                     JsVariant::Float64(right) => left.concat_f64(right),
@@ -6114,6 +8830,7 @@ extern "C" fn concat_strings(
                 return ptr::null();
             }
         } else if lhs_owner.is_null()
+            && (lhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
             && let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed)
         {
             match JsValue::from_jit_primitive(lhs_bits).variant() {
@@ -6303,6 +9020,9 @@ extern "C" fn to_string_primitive(
             ptr::null()
         };
     }
+    if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+        return ptr::null();
+    }
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
@@ -6349,13 +9069,35 @@ pub(super) fn binding_env_unpoisoned_ref(
 
 static ALWAYS_POISONED: u8 = 1;
 
+#[inline]
+unsafe fn value_from_bits_or_owner(bits: &u64, owner: *const JsValue) -> Option<&JsValue> {
+    if let Some(val) = unsafe { owner.as_ref() } {
+        return Some(val);
+    }
+    if (*bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
+        return Some(unsafe { &*ptr::from_ref(bits).cast::<JsValue>() });
+    }
+    None
+}
+
+#[inline]
+unsafe fn object_value_from_bits(bits: &u64) -> Option<&JsValue> {
+    if (*bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
+        Some(unsafe { &*ptr::from_ref(bits).cast::<JsValue>() })
+    } else {
+        None
+    }
+}
+
 pub(super) extern "C" fn binding_env_poison_flag(
     function: *const Function,
-    callee: *const JsValue,
+    callee_bits: u64,
 ) -> *const u8 {
-    // SAFETY: metadata and callee owner remain live for the activation.
+    // SAFETY: metadata and live callee bits remain live for the activation.
     let function = unsafe { &*function };
-    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+    let Some(object) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
         return &raw const ALWAYS_POISONED;
     };
     if !OrdinaryFunction::is_function_object(&object) {
@@ -6416,11 +9158,11 @@ extern "C" fn frame_binding_env_poison_flag(
 extern "C" fn global(
     activation: *mut Activation,
     function: *const Function,
-    callee: *const JsValue,
+    callee_bits: u64,
     binding: usize,
     cache: usize,
 ) -> *const JsValue {
-    // SAFETY: metadata and callee owner remain live for the activation.
+    // SAFETY: metadata and live callee bits remain live for the activation.
     let function = unsafe { &*function };
     let unpoisoned = if function.code().has_function_scope() && !function.plan.lazy_vm_env {
         let ctx = unsafe { &*(*activation).context };
@@ -6428,7 +9170,9 @@ extern "C" fn global(
             .current_declarative_ref(function.realm.environment())
             .is_some_and(|environment| !environment.with() && !environment.poisoned())
     } else {
-        binding_env_unpoisoned_ref(callee, function.realm.environment())
+        let callee_ref =
+            unsafe { object_value_from_bits(&callee_bits) }.map_or(ptr::null(), ptr::from_ref);
+        binding_env_unpoisoned_ref(callee_ref, function.realm.environment())
     };
     if !unpoisoned {
         return ptr::null();
@@ -6531,15 +9275,11 @@ extern "C" fn write_global_declarative(
 
 /// Zero-GC fallback for `lhs instanceof rhs`.
 /// Returns `0` for `false`, `1` for `true`, and `2` when generated code must deopt.
-extern "C" fn instance_of(
-    cache: *const InstanceOfCache,
-    lhs_owner: *const JsValue,
-    rhs_owner: *const JsValue,
-) -> u8 {
-    // SAFETY: cache lives in the artifact's dependencies and value owners stay live
+extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits: u64) -> u8 {
+    // SAFETY: cache lives in the artifact's dependencies and live object bits stay valid
     // for the entire activation.
     let cache = unsafe { &*cache };
-    let Some(rhs_val) = (unsafe { rhs_owner.as_ref() }) else {
+    let Some(rhs_val) = (unsafe { object_value_from_bits(&rhs_bits) }) else {
         return 2;
     };
     let Some(rhs_obj) = rhs_val.as_object_borrowed() else {
@@ -6568,7 +9308,6 @@ extern "C" fn instance_of(
     else {
         return 2;
     };
-    let rhs_bits = rhs_val.jit_bits();
     let proto_val = rhs_borrow.properties().storage.get(proto_index as usize);
     let expected = proto_val.and_then(JsValue::as_object_borrowed);
     if cache.slot.get().rhs_bits == 0
@@ -6596,7 +9335,8 @@ extern "C" fn instance_of(
     }
     // Check `lhs` is an object after confirming `rhs` uses the built-in
     // `Function.prototype[@@hasInstance]` and before validating `rhs.prototype`.
-    let Some(lhs_obj) = (unsafe { lhs_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    let Some(lhs_obj) =
+        (unsafe { object_value_from_bits(&lhs_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return 0;
     };
@@ -6692,12 +9432,14 @@ extern "C" fn instance_of(
 /// itself pushes. The captured stack has no such environment.
 extern "C" fn captured_slot(
     function: *const Function,
-    callee: *const JsValue,
+    callee_bits: u64,
     binding: usize,
 ) -> *const JsValue {
-    // SAFETY: metadata and callee owner remain live for the activation.
+    // SAFETY: metadata and live callee bits remain live for the activation.
     let function = unsafe { &*function };
-    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+    let Some(object) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
         return ptr::null();
     };
     if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
@@ -6733,14 +9475,16 @@ extern "C" fn captured_slot(
 
 extern "C" fn write_captured(
     function: *const Function,
-    callee: *const JsValue,
+    callee_bits: u64,
     binding: usize,
     bits: u64,
     owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: metadata, callee owner, and source owner remain live for the activation.
+    // SAFETY: metadata, live callee bits, and source owner remain live for the activation.
     let function = unsafe { &*function };
-    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+    let Some(object) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
         return 0;
     };
     if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
@@ -7162,7 +9906,9 @@ extern "C" fn fetch_captured_slots_batch_cached(
         }
         out_slots.fill(ptr::null());
     };
-    let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+    let Some(object) = (unsafe { value_from_bits_or_owner(&callee_bits, callee) })
+        .and_then(JsValue::as_object_borrowed)
+    else {
         clear_on_fail(cache, out_slots);
         return 0;
     };
@@ -7375,6 +10121,77 @@ extern "C" fn get_function(
     unsafe { (&*activation).push_object(closure) }
 }
 
+/// Materializes an elided local virtual closure on a cold deopt path, storing
+/// the rooted `JsValue` inside `activation.exit_virtuals` so its pointer stays
+/// valid and GC-rooted until exit capture finishes.
+///
+/// When `own_binding_index != u32::MAX`, also writes the closure into the
+/// defining frame's active environment binding so re-entering the interpreter
+/// sees the initialized closure binding.
+pub(super) extern "C" fn materialize_virtual_closure(
+    activation: *mut Activation,
+    function: *const Function,
+    fn_index: usize,
+    fallback_callee_owner: *const JsValue,
+    own_binding_index: u32,
+) -> *const JsValue {
+    // SAFETY: activation, function, and fallback_callee_owner stay live for the
+    // duration of the cold deopt exit sequence.
+    let function = unsafe { &*function };
+    let code = function.code().constant_function(fn_index);
+    let code = code.lazy_compiled.get().cloned().unwrap_or(code);
+    let ctx = unsafe { &mut *(*activation).context };
+    let environments = if let Some(envs) = unsafe { (*activation).active_environments.as_ref() } {
+        Some(envs.snapshot_for_closure())
+    } else if let Some(callee_val) = unsafe { fallback_callee_owner.as_ref() }
+        && let Some(callee_obj) = callee_val.as_object()
+        && let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>()
+    {
+        Some(ordinary.environments.clone())
+    } else {
+        None
+    };
+    let closure = if let Some(environments) = environments {
+        let name: JsValue = code.name().clone().into();
+        let length: JsValue = code.length.into();
+        let script_or_module = function
+            .runnable
+            .clone()
+            .or_else(|| ctx.get_active_script_or_module());
+        let has_prototype_property = code.has_prototype_property();
+        let ordinary =
+            OrdinaryFunction::new(code, environments, script_or_module, function.realm.clone());
+        let templates = function.realm.intrinsics().templates();
+        if has_prototype_property {
+            let prototype = templates
+                .function_prototype()
+                .create(OrdinaryObject, [JsValue::undefined()]);
+            let constructor = templates
+                .function_with_prototype()
+                .create(ordinary, [length, name, prototype.clone().into()]);
+            prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
+            constructor
+        } else {
+            templates.function().create(ordinary, [length, name])
+        }
+    } else {
+        create_function_object_fast(code, ctx)
+    };
+    if own_binding_index != u32::MAX
+        && let Some(own_idx) = function.plan.own_scope_stack_idx
+        && let Some(envs) = unsafe { (*activation).active_environments.as_ref() }
+        && let Some(Environment::Declarative(decl)) = envs.get(own_idx as usize)
+    {
+        decl.set(own_binding_index, JsValue::from(closure.clone()));
+    }
+    let boxed = Box::new(JsValue::from(closure));
+    let ptr = ptr::from_ref(&*boxed);
+    unsafe {
+        (*activation).exit_virtuals.push(boxed);
+    }
+    ptr
+}
+
 /// The `typeof` string of a value, as an entry of the tier's table of names.
 extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -> *const JsValue {
     // SAFETY: a null owner denotes a valid non-owning primitive. Otherwise the
@@ -7382,7 +10199,7 @@ extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -
     // entries.
     unsafe {
         let primitive;
-        let value = if let Some(value) = owner.as_ref() {
+        let value = if let Some(value) = value_from_bits_or_owner(&bits, owner) {
             value
         } else {
             primitive = JsValue::from_jit_primitive(bits);
@@ -7417,12 +10234,14 @@ extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -
 
 extern "C" fn read_indexed(
     activation: *mut Activation,
-    receiver: *const JsValue,
+    receiver_bits: u64,
     index: i32,
     out: *mut Value,
 ) -> u8 {
-    // SAFETY: any receiver points to a live native owner.
-    let Some(array) = (unsafe { receiver.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+    // SAFETY: live receiver bits remain valid for the activation.
+    let Some(array) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
         return 0;
     };
     if index < 0 || !array.is_array() {
@@ -7484,15 +10303,15 @@ extern "C" fn read_indexed(
 
 extern "C" fn write_indexed(
     activation: *const Activation,
-    receiver: *const JsValue,
+    receiver_bits: u64,
     index: i32,
     bits: u64,
     owner: *const JsValue,
     meta: *const ArrayProtoMeta,
 ) -> u8 {
-    // SAFETY: source owners and boxed meta stay live for the whole optimized activation.
+    // SAFETY: source owners, live receiver bits, and boxed meta stay live for the activation.
     let meta = unsafe { &*meta };
-    let Some(receiver_ref) = (unsafe { receiver.as_ref() }) else {
+    let Some(receiver_ref) = (unsafe { object_value_from_bits(&receiver_bits) }) else {
         return 0;
     };
     let Some(array) = receiver_ref.as_object_borrowed() else {
@@ -7640,9 +10459,9 @@ fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
 }
 
 extern "C" fn truthy(bits: u64, owner: *const JsValue) -> u8 {
-    // SAFETY: a null owner denotes a valid non-owning primitive.
+    // SAFETY: a null owner denotes a valid non-owning primitive or unrooted GC-free JsObject.
     u8::from(unsafe {
-        owner.as_ref().map_or_else(
+        value_from_bits_or_owner(&bits, owner).map_or_else(
             || JsValue::from_jit_primitive(bits).to_boolean(),
             JsValue::to_boolean,
         )
@@ -7661,6 +10480,9 @@ extern "C" fn equal(
     if left == right && left_kind >= JsValue::JIT_INT32_TAG {
         return 1;
     }
+    if left_kind == JsValue::JIT_FIRST_POINTER_TAG && right_kind == JsValue::JIT_FIRST_POINTER_TAG {
+        return 0;
+    }
     if left_kind == JsValue::JIT_STRING_TAG && right_kind == JsValue::JIT_STRING_TAG {
         // SAFETY: string values always have non-null live owners.
         if let (Some(l), Some(r)) = (unsafe { left_owner.as_ref() }, unsafe {
@@ -7677,12 +10499,12 @@ extern "C" fn equal(
     {
         return 0;
     }
-    // SAFETY: null owners denote valid non-owning primitives. Owned words are
-    // never reinterpreted as JsValues, even for comparisons.
+    // SAFETY: null owners denote valid non-owning primitives or unrooted GC-free JsObjects.
+    // Non-object owned words always carry a live owner.
     unsafe {
         let (left_primitive, right_primitive);
         let left = if left_kind >= JsValue::JIT_FIRST_POINTER_TAG
-            && let Some(left) = left_owner.as_ref()
+            && let Some(left) = value_from_bits_or_owner(&left, left_owner)
         {
             left
         } else {
@@ -7690,7 +10512,7 @@ extern "C" fn equal(
             &left_primitive
         };
         let right = if right_kind >= JsValue::JIT_FIRST_POINTER_TAG
-            && let Some(right) = right_owner.as_ref()
+            && let Some(right) = value_from_bits_or_owner(&right, right_owner)
         {
             right
         } else {
@@ -7774,14 +10596,15 @@ fn plain_dense_array_length(array: &ErasedObject, array_shape: usize) -> Option<
 }
 
 extern "C" fn array_push(
-    receiver_owner: *const JsValue,
+    receiver_bits: u64,
     bits: u64,
     owner: *const JsValue,
     meta: *const ArrayProtoMeta,
 ) -> u64 {
-    // SAFETY: receiver_owner, non-null owner, and boxed meta stay live for the call.
+    // SAFETY: live receiver_bits, non-null owner, and boxed meta stay live for the call.
     let meta = unsafe { &*meta };
-    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return JsValue::null().jit_bits();
     };
@@ -7850,7 +10673,7 @@ extern "C" fn array_push(
 }
 
 extern "C" fn array_push_dense_grow(
-    receiver_owner: *const JsValue,
+    receiver_bits: u64,
     bits: u64,
     owner: *const JsValue,
     new_len_bits: u64,
@@ -7860,7 +10683,8 @@ extern "C" fn array_push_dense_grow(
     // Clone before mutating `indexed_properties` so a transient owner pointing
     // into the same array cannot dangle across reallocation.
     let value = unsafe { Value { bits, owner }.clone_value() };
-    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return JsValue::null().jit_bits();
     };
@@ -7877,12 +10701,13 @@ extern "C" fn array_push_dense_grow(
 
 extern "C" fn array_pop(
     activation: *mut Activation,
-    receiver_owner: *const JsValue,
+    receiver_bits: u64,
     array_shape: usize,
     out: *mut Value,
 ) -> u8 {
-    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
-    let Some(object) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_object_borrowed)
+    // SAFETY: live receiver_bits remain valid for the activation.
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return 0;
     };
@@ -7938,10 +10763,10 @@ extern "C" fn array_pop(
 }
 
 fn string_index(bits: u64, owner: *const JsValue) -> Option<IntegerOrInfinity> {
-    if !owner.is_null() {
+    if !owner.is_null() || (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
         return None;
     }
-    // SAFETY: a null owner denotes a valid non-owning primitive.
+    // SAFETY: checked non-owning primitive tag above.
     let value = unsafe { JsValue::from_jit_primitive(bits) };
     if value.is_undefined() {
         Some(IntegerOrInfinity::Integer(0))
@@ -8960,6 +11785,10 @@ pub(super) enum VirtualConstructGuard {
         chain_cell: Rc<ChainCell>,
         #[unsafe_ignore_trace]
         fn_proto_chain: Rc<ChainCell>,
+        #[unsafe_ignore_trace]
+        proto_target_name: JsString,
+        #[unsafe_ignore_trace]
+        fn_proto_apply_name: JsString,
         _wrapper: JsObject,
         _expected_proto: JsObject,
         _expected_target: JsValue,
@@ -9242,6 +12071,8 @@ impl VirtualConstructMeta {
                 expected_apply_bits,
                 chain_cell,
                 fn_proto_chain,
+                proto_target_name: target_ic.name.clone(),
+                fn_proto_apply_name: apply_ic.name.clone(),
                 _wrapper: wrapper.clone(),
                 _expected_proto: expected_proto,
                 _expected_target: expected_target,
