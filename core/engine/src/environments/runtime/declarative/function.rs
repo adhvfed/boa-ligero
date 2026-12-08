@@ -538,8 +538,14 @@ unsafe impl Trace for FunctionSlots {
                 if val.has_pointer() {
                     if let Some(object) = val.as_object_borrowed() {
                         object.finalize_with_cascade(cascade);
-                    } else if !unsafe { val.try_drop_string_fast() } {
-                        // SAFETY: Non-object heap pointer dropped once during sweep.
+                    } else if val.is_string() {
+                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again on `true`.
+                        if !unsafe { val.try_drop_string_fast() } {
+                            // SAFETY: Final reference to `JsString`; dropped once during sweep.
+                            unsafe { val.drop_string_in_place() };
+                        }
+                    } else {
+                        // SAFETY: Non-object, non-string heap pointer (Symbol/BigInt) dropped once during sweep.
                         unsafe { ptr::drop_in_place(val) };
                     }
                 }
@@ -583,5 +589,32 @@ impl FunctionSlots {
     #[inline]
     pub(crate) const fn new_target(&self) -> Option<&JsObject> {
         self.new_target.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Context, Source};
+
+    #[test]
+    fn sweep_function_env_with_symbol_bigint_and_string_this() {
+        let mut context = Context::default();
+        let src = r#"
+            "use strict";
+            function makeClosure(x) {
+                return () => [this, x];
+            }
+            for (let i = 0; i < 64; i++) {
+                makeClosure.call(Symbol.iterator, i);
+                makeClosure.call(Symbol("local-" + i), i);
+                makeClosure.call(123456789012345678901234567890n + BigInt(i), i);
+                makeClosure.call("heap-string-payload-" + i + "-" + "x".repeat(40), i);
+                makeClosure.call({ i }, i);
+            }
+            true
+        "#;
+        let res = context.eval(Source::from_bytes(src)).unwrap();
+        assert_eq!(res.as_boolean(), Some(true));
+        boa_gc::force_collect();
     }
 }
