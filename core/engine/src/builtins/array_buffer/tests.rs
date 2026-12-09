@@ -356,3 +356,199 @@ fn immutable_array_buffer() {
         TestAction::assert("immView[0] === 10"),
     ]);
 }
+
+mod external {
+    use std::cell::Cell;
+    use std::ptr::NonNull;
+    use std::rc::Rc;
+
+    use boa_gc::{Finalize, Trace};
+
+    use super::super::AlignedVec;
+    use crate::object::JsArrayBuffer;
+    use crate::property::Attribute;
+    use crate::symbol::JsSymbol;
+    use crate::{
+        Context, JsData, JsObject, JsValue, Source, TestAction, js_string, run_test_actions,
+    };
+
+    /// An owner that reports when the collector finalizes it.
+    #[derive(Trace, JsData)]
+    #[boa_gc(unsafe_no_drop)]
+    struct Owner {
+        #[unsafe_ignore_trace]
+        finalized: Rc<Cell<bool>>,
+    }
+
+    impl Finalize for Owner {
+        fn finalize(&self) {
+            self.finalized.set(true);
+        }
+    }
+
+    /// Bytes that live outside the engine. They are never freed in these tests.
+    fn outside_bytes(len: usize) -> NonNull<u8> {
+        let mut bytes = std::mem::ManuallyDrop::new(AlignedVec::<u8>::from_iter(0, 0..len as u8));
+        NonNull::new(bytes.as_mut_ptr()).expect("a pointer")
+    }
+
+    fn external_buffer(
+        ptr: NonNull<u8>,
+        len: usize,
+        owner: JsObject,
+        key: &JsValue,
+        context: &mut Context,
+    ) -> JsArrayBuffer {
+        // SAFETY: The bytes are never freed, and the tests touch them only
+        // while no borrow of the buffer is alive.
+        let buffer = unsafe { JsArrayBuffer::from_external(ptr, len, owner, key.clone(), context) }
+            .expect("a buffer");
+        context
+            .register_global_property(js_string!("external"), buffer.clone(), Attribute::all())
+            .expect("a global");
+        buffer
+    }
+
+    fn key() -> JsValue {
+        JsSymbol::new(Some(js_string!("key")))
+            .expect("a symbol")
+            .into()
+    }
+
+    fn eval(context: &mut Context, source: &str) -> JsValue {
+        context
+            .eval(Source::from_bytes(source))
+            .expect("the script runs")
+    }
+
+    #[test]
+    fn reads_and_writes_the_outside_bytes() {
+        run_test_actions([TestAction::inspect_context(|context| {
+            let ptr = outside_bytes(128);
+            external_buffer(ptr, 128, JsObject::with_null_proto(), &key(), context);
+
+            eval(
+                context,
+                "var view = new Uint8Array(external); view[3] = 99;",
+            );
+            // SAFETY: No borrow of the buffer is alive.
+            assert_eq!(unsafe { ptr.add(3).read() }, 99);
+
+            // SAFETY: No borrow of the buffer is alive.
+            unsafe { ptr.add(5).write(11) };
+            assert_eq!(eval(context, "view[5]").as_number(), Some(11.0));
+            assert_eq!(
+                eval(context, "external.byteLength").as_number(),
+                Some(128.0)
+            );
+
+            let sum = eval(
+                context,
+                "new Float64Array(external, 8, 2)[1] = 1.5; new Float64Array(external, 16, 1)[0]",
+            );
+            assert_eq!(sum.as_number(), Some(1.5));
+        })]);
+    }
+
+    #[test]
+    fn cannot_be_transferred_or_resized_and_detaches_only_with_its_key() {
+        run_test_actions([TestAction::inspect_context(|context| {
+            let ptr = outside_bytes(64);
+            let key = key();
+            let buffer = external_buffer(ptr, 64, JsObject::with_null_proto(), &key, context);
+            eval(context, "var view = new Uint8Array(external);");
+
+            for call in [
+                "external.transfer()",
+                "external.transferToFixedLength()",
+                "external.resize(8)",
+            ] {
+                let name = eval(
+                    context,
+                    &format!("try {{ {call}; 'no error' }} catch (e) {{ e.name }}"),
+                );
+                assert_eq!(
+                    name.to_string(context).unwrap().to_std_string_escaped(),
+                    "TypeError",
+                    "{call}"
+                );
+            }
+            assert_eq!(eval(context, "external.byteLength").as_number(), Some(64.0));
+
+            assert!(buffer.detach(&JsValue::undefined()).is_err());
+            assert!(
+                buffer.detach(&key).is_err(),
+                "the engine has no vector to hand back"
+            );
+            assert!(buffer.detach_external(&JsValue::undefined()).is_err());
+            assert!(!buffer.is_borrowed());
+            assert!(buffer.is_external());
+
+            buffer
+                .detach_external(&key)
+                .expect("the right key detaches");
+            assert!(!buffer.is_external());
+            assert_eq!(eval(context, "external.byteLength").as_number(), Some(0.0));
+            assert_eq!(eval(context, "view.length").as_number(), Some(0.0));
+            buffer
+                .detach_external(&key)
+                .expect("a detached buffer stays detached");
+        })]);
+    }
+
+    #[test]
+    fn reports_a_borrow_while_a_slice_of_the_bytes_is_alive() {
+        run_test_actions([TestAction::inspect_context(|context| {
+            let ptr = outside_bytes(16);
+            let buffer = external_buffer(ptr, 16, JsObject::with_null_proto(), &key(), context);
+            assert!(!buffer.is_borrowed());
+            {
+                let bytes = buffer.data().expect("attached");
+                assert_eq!(bytes.len(), 16);
+                assert!(buffer.is_borrowed());
+            }
+            assert!(!buffer.is_borrowed());
+        })]);
+    }
+
+    #[test]
+    fn keeps_its_owner_alive_until_it_is_detached() {
+        run_test_actions([TestAction::inspect_context(|context| {
+            let finalized = Rc::new(Cell::new(false));
+            let key = key();
+            let buffer = {
+                let owner = JsObject::from_proto_and_data(
+                    None,
+                    Owner {
+                        finalized: finalized.clone(),
+                    },
+                );
+                external_buffer(outside_bytes(16), 16, owner.upcast(), &key, context)
+            };
+            boa_gc::force_collect();
+            assert!(!finalized.get(), "the buffer holds its owner");
+            buffer.detach_external(&key).expect("detaches");
+            boa_gc::force_collect();
+            assert!(finalized.get(), "a detached buffer lets go of its owner");
+        })]);
+    }
+
+    #[test]
+    #[should_panic(expected = "aligned to 64 bytes")]
+    fn refuses_bytes_that_are_not_aligned_like_an_aligned_vec() {
+        run_test_actions([TestAction::inspect_context(|context| {
+            let ptr = outside_bytes(128);
+            // SAFETY: The test only checks the alignment. The bytes are valid.
+            let buffer = unsafe {
+                JsArrayBuffer::from_external(
+                    ptr.add(1),
+                    64,
+                    JsObject::with_null_proto(),
+                    JsValue::undefined(),
+                    context,
+                )
+            };
+            drop(buffer);
+        })]);
+    }
+}

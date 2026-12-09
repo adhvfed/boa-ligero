@@ -217,6 +217,11 @@ impl JsArrayBuffer {
     /// ```
     #[inline]
     pub fn detach(&self, detach_key: &JsValue) -> JsResult<AlignedVec<u8>> {
+        if self.inner.borrow().data().is_external() {
+            return Err(JsNativeError::typ()
+                .with_message("cannot take the bytes of an external ArrayBuffer")
+                .into());
+        }
         self.inner
             .borrow_mut()
             .data_mut()
@@ -226,6 +231,89 @@ impl JsArrayBuffer {
                     .with_message("ArrayBuffer was already detached")
                     .into()
             })
+    }
+
+    /// Detaches a buffer made with [`JsArrayBuffer::from_external`], and lets go of its owner.
+    ///
+    /// Does nothing when the buffer is already detached.
+    ///
+    /// # Errors
+    ///
+    /// Throws an error if the detach key is wrong, or if the buffer holds bytes that
+    /// the engine owns. Use [`JsArrayBuffer::detach`] for those.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer object is borrowed. A borrow means that a slice of the bytes
+    /// can be alive.
+    #[inline]
+    pub fn detach_external(&self, detach_key: &JsValue) -> JsResult<()> {
+        let mut inner = self.inner.borrow_mut();
+        let buffer = inner.data_mut();
+        if buffer.is_detached() {
+            return Ok(());
+        }
+        if !buffer.is_external() {
+            return Err(JsNativeError::typ()
+                .with_message("ArrayBuffer does not hold external bytes")
+                .into());
+        }
+        buffer.detach(detach_key)?;
+        Ok(())
+    }
+
+    /// Creates an `ArrayBuffer` over `len` bytes at `ptr` that something else owns.
+    ///
+    /// The buffer keeps `owner` alive until it is detached or collected. `detach_key` is
+    /// what [`JsArrayBuffer::detach_external`] needs. Page script cannot detach or
+    /// transfer a buffer whose key is not `undefined`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `ptr` is not aligned to 64 bytes, like [`AlignedVec`].
+    ///
+    /// # Safety
+    ///
+    /// See [`ArrayBuffer::from_external`]. In short: the bytes stay valid and in place while
+    /// the buffer is attached, and nothing else touches them while the engine borrows the
+    /// buffer's object.
+    pub unsafe fn from_external(
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+        owner: JsObject,
+        detach_key: JsValue,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let constructor = context
+            .intrinsics()
+            .constructors()
+            .array_buffer()
+            .constructor()
+            .into();
+        let prototype = get_prototype_from_constructor(
+            &constructor,
+            StandardConstructors::array_buffer,
+            context,
+        )?;
+        // SAFETY: The caller upholds the contract of `ArrayBuffer::from_external`.
+        let data = unsafe { ArrayBuffer::from_external(ptr, len, owner, detach_key) };
+        Ok(Self {
+            inner: JsObject::new(context.root_shape(), prototype, data),
+        })
+    }
+
+    /// Whether the buffer is attached to bytes that something else owns.
+    #[inline]
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.inner.borrow().data().is_external()
+    }
+
+    /// Whether the object is borrowed, so that a slice of its bytes may be alive.
+    #[inline]
+    #[must_use]
+    pub fn is_borrowed(&self) -> bool {
+        self.inner.try_borrow_mut().is_err()
     }
 
     /// Get an immutable reference to the [`JsArrayBuffer`]'s data.
