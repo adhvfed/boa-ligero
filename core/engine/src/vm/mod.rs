@@ -3027,6 +3027,29 @@ impl Context {
         }
     }
 
+    /// Whether the active JIT backend has decided that a call of `code` from
+    /// the interpreter stays in the interpreter: a hot function with no call
+    /// that is too small to be worth an entry into compiled code. The JIT has
+    /// no more to learn from such a call.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_leaves_to_interpreter(&self, code: &CodeBlock) -> bool {
+        self.active_jit_backend_id != 0
+            && matches!(
+                code.jit_admission(self.active_jit_backend_id),
+                JitAdmissionState::DeniedLeaf | JitAdmissionState::DeniedSmall
+            )
+    }
+
+    /// Whether the active JIT backend has compiled code that a call of `code`
+    /// enters.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    #[inline]
+    pub(crate) fn jit_has_entry(&self, code: &CodeBlock) -> bool {
+        self.active_jit_backend_id != 0
+            && code.jit_ready_entry(self.active_jit_backend_id).is_some()
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn run(&mut self) -> CompletionRecord {
         if self.jit_config.is_none() {
@@ -3045,6 +3068,9 @@ impl Context {
         }
         // Native code reads and changes the budget directly.
         self.give_back_prepaid_instructions();
+        if self.jit_leaves_to_interpreter(&self.vm.frame().code_block) {
+            return self.run_interpreter_without_active_jit();
+        }
         let realm_addr = self.vm.frame().realm.addr();
         if realm_addr == self.active_jit_realm_addr {
             if let Some(record) = crate::jit::with_native_backend(self, |context, backend| {

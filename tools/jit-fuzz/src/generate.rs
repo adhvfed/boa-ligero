@@ -570,24 +570,49 @@ impl Generator {
             }
             13..=15 if !scope.arrays.is_empty() => {
                 let array = self.pick_name(&scope.arrays);
-                let text = match self.random.below(8) {
-                    0 | 1 => format!("{array}[{}] = {};", self.index(scope), self.number(scope)),
-                    2 => format!(
+                // A number variable for the result of a callback, when the
+                // scope has one.
+                let result = (!scope.numbers.is_empty()).then(|| self.pick_name(&scope.numbers));
+                let text = match (self.random.below(14), result) {
+                    (8, _) => format!(
+                        "{array} = {array}.map((x) => (x | 0) + {});",
+                        self.number(scope)
+                    ),
+                    (9, _) => format!("{array}.sort((p, q) => p - q);"),
+                    (10, Some(name)) => format!(
+                        "{name} = {array}.filter((x) => x > {}).length;",
+                        self.number(scope)
+                    ),
+                    (11, Some(name)) => {
+                        format!("{array}.forEach((x) => {{ {name} = mix({name} | 0, x); }});")
+                    }
+                    (12, Some(name)) => format!(
+                        "{name} = {array}.some((x) => x === {}) ? 1 : 2;",
+                        self.number(scope)
+                    ),
+                    (13, Some(name)) => format!(
+                        "try {{ {array}.forEach((x, at) => {{ if (at === {}) throw x; }}); }} catch (thrown) {{ {name} = mix({name} | 0, thrown); }}",
+                        self.random.below(6)
+                    ),
+                    (0 | 1, _) => {
+                        format!("{array}[{}] = {};", self.index(scope), self.number(scope))
+                    }
+                    (2, _) => format!(
                         "if ({array}.length < 64) {array}.push({});",
                         self.number(scope)
                     ),
-                    3 => format!("{array}.pop();"),
-                    4 => format!(
+                    (3, _) => format!("{array}.pop();"),
+                    (4, _) => format!(
                         "{array} = [{}, {}, {}];",
                         self.number(scope),
                         self.number(scope),
                         self.other_primitive()
                     ),
-                    5 => format!(
+                    (5, _) => format!(
                         "if ({array}.length < 64) {array}.length = {};",
                         self.random.below(12)
                     ),
-                    6 => format!("{array} = {array}.map((x) => {});", self.number(scope)),
+                    (6, _) => format!("{array} = {array}.map((x) => {});", self.number(scope)),
                     _ => format!("{array}.reverse();"),
                 };
                 self.line(&text);

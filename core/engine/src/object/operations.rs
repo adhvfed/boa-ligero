@@ -562,10 +562,7 @@ impl JsObject {
     #[cfg(not(feature = "trace"))]
     #[inline]
     fn enter_directly(&self, argument_count: usize, context: &mut Context) -> bool {
-        if !self.is::<OrdinaryFunction>()
-            || context.collects_jit_feedback()
-            || !context.allows_direct_entry()
-        {
+        if !self.is::<OrdinaryFunction>() || !context.allows_direct_entry() {
             return false;
         }
         // SAFETY: The type was checked above. Entering the frame runs no JavaScript, so
@@ -574,6 +571,19 @@ impl JsObject {
         let Some(function) = (unsafe { self.downcast_ref_unguarded::<OrdinaryFunction>() }) else {
             return false;
         };
+        // The JIT watches the calls of a function until it has decided what to do
+        // with it.
+        #[cfg(feature = "jit")]
+        if context.collects_jit_feedback()
+            && !context.jit_leaves_to_interpreter(&function.code)
+            && !context.jit_has_entry(&function.code)
+        {
+            return false;
+        }
+        #[cfg(not(feature = "jit"))]
+        if context.collects_jit_feedback() {
+            return false;
+        }
         if !function.code.enters_directly_after_short_method() {
             return false;
         }

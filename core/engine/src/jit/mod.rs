@@ -7417,6 +7417,56 @@ mod tests {
         assert_eq!(stats.saturated_loop_backedges, 0, "stats: {stats:?}");
     }
 
+    #[cfg(not(feature = "trace"))]
+    #[test]
+    fn a_builtin_calls_a_small_hot_function_as_the_interpreter_does() {
+        let source = "const rows = []; \
+            for (let i = 0; i < 2000; i++) rows.push({ id: (i * 7919) % 2003 }); \
+            rows.sort((a, b) => b.id - a.id); \
+            rows[0].id * 4000 + rows[1999].id";
+        let mut interpreter = Context::default();
+        interpreter.disable_jit();
+        let expected = evaluate_source(&mut interpreter, source);
+
+        let mut context = Context::default();
+        context.enable_jit();
+        assert_eq!(evaluate_source(&mut context, source), expected);
+
+        // The comparator has no call and is too small for an entry into
+        // compiled code. Once the JIT has decided that, `sort` enters each
+        // call with a frame alone.
+        assert!(
+            context.vm.direct_host_calls > 10_000,
+            "direct host calls: {}",
+            context.vm.direct_host_calls
+        );
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[test]
+    fn a_builtin_enters_a_compiled_callback_with_a_frame_alone() {
+        let source = "const rows = []; \
+            for (let i = 0; i < 4000; i++) rows.push((i * 7919) % 2003); \
+            let total = 0; \
+            rows.forEach((value) => { total += value & 3; }); \
+            total";
+        let mut interpreter = Context::default();
+        interpreter.disable_jit();
+        let expected = evaluate_source(&mut interpreter, source);
+
+        let mut context = Context::default();
+        context.enable_jit();
+        assert_eq!(evaluate_source(&mut context, source), expected);
+
+        let stats = context.jit_stats().expect("JIT was enabled");
+        assert!(stats.native_entries > 3000, "stats: {stats:?}");
+        assert!(
+            context.vm.direct_host_calls > 3000,
+            "direct host calls: {}",
+            context.vm.direct_host_calls
+        );
+    }
+
     #[test]
     fn a_hot_loop_enters_the_boxed_tier_when_the_loop_table_is_full() {
         let mut context = Context::default();
