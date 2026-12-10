@@ -610,6 +610,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_jit_fuzz"
+version = "0.0.0"
+dependencies = [
+ "boa_engine",
+]
+
+[[package]]
 name = "boa_macros"
 version = "1.0.0-dev"
 dependencies = [
