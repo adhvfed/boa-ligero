@@ -211,6 +211,7 @@ fn handles_that_outlive_the_heap_drop_without_touching_freed_memory() {
 /// Zero-RC garbage pointing into externally held handles is reclaimed during `Collector::dump`
 /// without affecting `has_external_handles` or disturbing the surviving external handles.
 #[test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
 fn dump_pre_drop_preserves_external_handles_targeted_by_zero_rc_garbage() {
     use crate::{Finalize, Gc, GcRefCell, Trace, Tracer, force_collect};
     use std::{

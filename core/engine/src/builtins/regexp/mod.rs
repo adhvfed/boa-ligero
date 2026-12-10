@@ -2482,6 +2482,7 @@ impl RegExp {
         Self::abstract_builtin_exec(this, &input, context)
     }
 
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline]
     fn matches_from_start_unchecked(matcher: &Regex, flags: RegExpFlags, input: &JsString) -> bool {
         if matcher.has_unconditional_match() {
@@ -3907,6 +3908,7 @@ impl RegExp {
     }
 
     /// Checks for a non-global match or counts the matches of a global replacement.
+    #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline]
     fn scan_literal_matches(matcher: &Regex, flags: RegExpFlags, input: &JsString) {
         if !flags.contains(RegExpFlags::GLOBAL) {
