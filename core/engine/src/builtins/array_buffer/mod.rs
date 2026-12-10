@@ -611,7 +611,13 @@ impl BuiltInObject for ArrayBuffer {
 }
 
 impl BuiltInConstructor for ArrayBuffer {
-    const PROTOTYPE_STORAGE_SLOTS: usize = 16;
+    // Four accessors, four methods and `@@toStringTag`. The `experimental`
+    // feature adds one accessor and two methods.
+    const PROTOTYPE_STORAGE_SLOTS: usize = if cfg!(feature = "experimental") {
+        17
+    } else {
+        13
+    };
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
 
