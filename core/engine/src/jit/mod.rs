@@ -1,7 +1,5 @@
 //! Experimental Cranelift-based JIT tier (work in progress).
 //!
-//! Staged plan: `planning/js-performance-roadmap/09-cranelift-jit.md`.
-//!
 //! Hot ordinary functions enter a boxed baseline with native control flow and
 //! the VM's opcode handlers. Numeric function and loop artifacts can keep
 //! proven primitive values in Cranelift registers.

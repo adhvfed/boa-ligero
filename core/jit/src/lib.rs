@@ -1,6 +1,6 @@
 //! Cranelift-based JIT tier for Boa.
 //!
-//! This crate is a **spike** (stage 0 of `planning/js-performance-roadmap/09-cranelift-jit.md`):
+//! This crate is a **spike**:
 //! its only job right now is to prove that Cranelift compiles and runs native
 //! code inside Boa's build on the target platform, and to validate the
 //! calling-convention approach for reaching VM state.

@@ -19,7 +19,6 @@ gc-stress = ["boa_gc/gc-stress"]
 
 # Enables the Cranelift-based JIT tier. This is a default feature; portable or
 # interpreter-only builds can omit defaults and select their required features.
-# See planning/js-performance-roadmap/09-cranelift-jit.md.
 jit = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
