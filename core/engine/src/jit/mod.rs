@@ -1680,6 +1680,9 @@ impl JitCacheKey {
 }
 
 const MAX_LOOP_REGION_STATES: usize = 64;
+/// A code block gets its first loop state after this share of the loop
+/// hotness threshold in backward branches.
+const LOOP_STATE_WARMUP_DIVISOR: u32 = 8;
 const MAX_LOOP_CODE_BYTES: usize = 1024 * 1024;
 const MAX_FUNCTION_ENTRY_STATES: usize = 192;
 const MAX_FUNCTION_BYTECODE_INSTRUCTIONS: usize = 1_024;
@@ -1729,8 +1732,9 @@ enum LoopRegionAction {
 pub(crate) enum JitLoopScheduleAction {
     /// The exact region has not reached its independent hotness threshold.
     Cold,
-    /// The typed region cannot represent this loop. The boxed tier can
-    /// enter it once the code block reaches the loop hotness threshold.
+    /// This loop gets no typed region: the region cannot represent it, or
+    /// the backend takes no new regions. The boxed tier can enter the loop
+    /// once the code block reaches the loop hotness threshold.
     Boxed,
     /// This frame must remain in the interpreter for the rest of its lifetime.
     Closed,
@@ -2411,6 +2415,12 @@ impl JitBackend {
             })
     }
 
+    /// The backward branches a code block runs before one of its loops gets
+    /// a state.
+    const fn loop_state_warmup(&self) -> u32 {
+        self.thresholds.loop_backedges / LOOP_STATE_WARMUP_DIVISOR
+    }
+
     fn new_loop_suppression_reason(&self) -> Option<JitOsrSuppressionReason> {
         self.loop_compilation_breaker().or_else(|| {
             (self.loop_regions.len() >= MAX_LOOP_REGION_STATES)
@@ -2538,7 +2548,9 @@ impl JitBackend {
             return LoopRegionAction::Suppressed(reason);
         }
 
-        let backedges = 1;
+        // The backward branches of the warm-up count toward the hotness of
+        // the first region.
+        let backedges = self.loop_state_warmup().max(1);
         self.loop_regions.insert(
             key,
             LoopRegionState {
@@ -2652,6 +2664,12 @@ impl JitBackend {
                 return JitLoopScheduleAction::Closed;
             }
         }
+        // Most loops of a program run a few times. A state lasts as long as
+        // the backend, so only code that keeps looping gets one.
+        let (_, code_backedges) = code.jit_hotness(self.id);
+        if code_backedges < self.loop_state_warmup() {
+            return JitLoopScheduleAction::Cold;
+        }
         let budgeted = context.requires_exact_instruction_budget();
         let diagnostic = self.diagnostics.is_some();
         let i32_key = JitCacheKey::loop_region(
@@ -2682,7 +2700,7 @@ impl JitBackend {
             let all_i32 = Self::loop_live_ins_match(plan, context, true);
             if !plan.requires_f64 && all_i32 {
                 if self.suppress_unseen_loop_before_planning(i32_key) {
-                    return JitLoopScheduleAction::Closed;
+                    return JitLoopScheduleAction::Boxed;
                 }
                 let Ok(plan) = native::plan_loop_region(
                     code,
@@ -2703,15 +2721,16 @@ impl JitBackend {
                 return JitLoopScheduleAction::Boxed;
             }
         } else {
-            if let Some(state) = self.loop_regions.get(&f64_key) {
-                match state.kind {
-                    LoopRegionStateKind::Rejected { .. } => return JitLoopScheduleAction::Boxed,
-                    LoopRegionStateKind::Suppressed { .. } => return JitLoopScheduleAction::Closed,
-                    _ => {}
-                }
+            if let Some(state) = self.loop_regions.get(&f64_key)
+                && matches!(
+                    state.kind,
+                    LoopRegionStateKind::Rejected { .. } | LoopRegionStateKind::Suppressed { .. }
+                )
+            {
+                return JitLoopScheduleAction::Boxed;
             }
             if self.suppress_unseen_loop_before_planning(f64_key) {
-                return JitLoopScheduleAction::Closed;
+                return JitLoopScheduleAction::Boxed;
             }
             let f64_plan = match native::plan_loop_region(
                 code,
@@ -2734,7 +2753,7 @@ impl JitBackend {
             };
             if !f64_plan.requires_f64 && Self::loop_live_ins_match(&f64_plan, context, true) {
                 if self.suppress_unseen_loop_before_planning(i32_key) {
-                    return JitLoopScheduleAction::Closed;
+                    return JitLoopScheduleAction::Boxed;
                 }
                 let Ok(plan) = native::plan_loop_region(
                     code,
@@ -2779,9 +2798,8 @@ impl JitBackend {
             LoopRegionAction::Closed if self.loop_cache.contains_key(&key) => {
                 self.invoke_loop_region(key, context)
             }
-            LoopRegionAction::Closed | LoopRegionAction::Suppressed(_) => {
-                JitLoopScheduleAction::Closed
-            }
+            LoopRegionAction::Closed => JitLoopScheduleAction::Closed,
+            LoopRegionAction::Suppressed(_) => JitLoopScheduleAction::Boxed,
         }
     }
 
@@ -3305,6 +3323,13 @@ impl JitBackend {
                     _ => same_frame_jump_target(&instruction) == Some(0),
                 }
         })
+    }
+
+    /// Whether a branch of this frame back to PC zero would enter the
+    /// whole-function entry. That needs a hot function, so a frame of a
+    /// function that is not hot has nothing to wait for at PC zero.
+    pub(crate) fn can_enter_from_branch_to_start(&self, code: &CodeBlock) -> bool {
+        self.is_function_hot(code) && Self::can_reenter_at_pc_zero(code)
     }
 
     /// Whether static bytecode contains an explicit same-frame backward edge
@@ -7359,6 +7384,86 @@ mod tests {
             .expect("JIT was enabled");
     }
 
+    fn evaluate_source(context: &mut Context, source: &str) -> JsValue {
+        crate::Script::parse(crate::Source::from_bytes(source), None, context)
+            .expect("parse")
+            .evaluate(context)
+            .expect("evaluate")
+    }
+
+    /// Uses every state of the loop table for loops of other code.
+    fn fill_loop_table(context: &mut Context) {
+        context
+            .with_jit_backend_mut(|backend| {
+                for code_id in 0..MAX_LOOP_REGION_STATES as u64 {
+                    backend.observe_loop_region(loop_key(u64::MAX - code_id, 10));
+                }
+                assert_eq!(backend.loop_regions.len(), MAX_LOOP_REGION_STATES);
+            })
+            .expect("JIT was enabled");
+    }
+
+    #[test]
+    fn a_loop_at_the_start_of_a_script_leaves_the_scheduler_when_the_loop_table_is_full() {
+        let mut context = Context::default();
+        context.enable_jit();
+        fill_loop_table(&mut context);
+        evaluate_source(&mut context, "globalThis.left = 100000");
+
+        // The loop branches back to the first instruction of the script.
+        evaluate_source(&mut context, "while (true) { if (left-- <= 0) break; }");
+
+        let stats = context.jit_stats().expect("JIT was enabled");
+        assert_eq!(stats.saturated_loop_backedges, 0, "stats: {stats:?}");
+    }
+
+    #[test]
+    fn a_hot_loop_enters_the_boxed_tier_when_the_loop_table_is_full() {
+        let mut context = Context::default();
+        context.enable_jit();
+        fill_loop_table(&mut context);
+
+        let sum = evaluate_source(
+            &mut context,
+            "function sum(limit) { const box = { total: 0 }; for (let i = 0; i < limit; i++) { box.total = (box.total + i) | 0; } return box.total; } sum(100000)",
+        );
+
+        assert_eq!(sum.as_i32(), Some(704_982_704));
+        let stats = context.jit_stats().expect("JIT was enabled");
+        assert_eq!(stats.native_entries, 1, "stats: {stats:?}");
+    }
+
+    #[test]
+    fn loops_of_cold_code_use_no_state_of_the_loop_table() {
+        let mut context = Context::default();
+        context.enable_jit();
+
+        for index in 0..2 * MAX_LOOP_REGION_STATES {
+            evaluate_source(
+                &mut context,
+                &format!("for (let i = 0; i < 3; i++) {{ globalThis.cold{index} = i; }}"),
+            );
+        }
+        context
+            .with_jit_backend(|backend| assert_eq!(backend.loop_regions.len(), 0))
+            .expect("JIT was enabled");
+
+        let sum = evaluate_source(
+            &mut context,
+            "function sum(limit) { let total = 0; for (let i = 0; i < limit; i++) { total = (total + i) | 0; } return total; } sum(100000)",
+        );
+        assert_eq!(sum.as_i32(), Some(704_982_704));
+        let stats = context.jit_stats().expect("JIT was enabled");
+        assert_eq!(
+            stats.osr.suppressions.region_capacity, 0,
+            "stats: {stats:?}"
+        );
+        assert!(
+            stats.native_entries + stats.osr.entries > 0,
+            "stats: {stats:?}"
+        );
+    }
+
     #[test]
     fn context_owned_jit_enters_boxed_one_shot_loop() {
         let mut context = Context::default();
@@ -8457,7 +8562,15 @@ mod tests {
             after_suppressed.osr.compilations,
             before_suppressed.osr.compilations
         );
-        assert_eq!(after_suppressed.osr.entries, before_suppressed.osr.entries);
+        // The loop that got no region enters the boxed tier.
+        assert_eq!(
+            after_suppressed.osr.entries,
+            before_suppressed.osr.entries + 1
+        );
+        assert_eq!(
+            after_suppressed.compilations,
+            before_suppressed.compilations + 1
+        );
 
         assert_eq!(evaluate(0, &mut context).as_i32(), Some(3));
         let reused = context.jit_stats().expect("JIT was enabled");

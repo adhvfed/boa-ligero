@@ -3413,9 +3413,10 @@ impl Context {
 
             // This frame's entry decision is still open. Keep control until a
             // frame transition, a backward edge makes it hot, or a backward
-            // edge reaches PC zero. Once a hot nonzero-PC frame proves it
-            // cannot return to zero, the scheduler marks the decision closed
-            // and hands it to the dormant interpreter path above.
+            // edge reaches PC zero. Once a hot nonzero-PC frame proves that a
+            // return to zero cannot enter compiled code, the scheduler marks
+            // the decision closed and hands it to the dormant interpreter
+            // path above.
             loop {
                 let frame = self.vm.frame();
                 let old_pc = frame.pc;
@@ -3496,7 +3497,7 @@ impl Context {
                                 if self.vm.frames.len() == old_frame_depth
                                     && self.vm.frame().jit_loop_hotness_saturated()
                                     && !backend.observes_loop_backedges()
-                                    && !crate::jit::JitBackend::can_reenter_at_pc_zero(&code)
+                                    && !backend.can_enter_from_branch_to_start(&code)
                                 {
                                     self.vm.frame_mut().mark_jit_entry_attempted();
                                     backend.record_dormant_loop_frame();
@@ -3512,7 +3513,7 @@ impl Context {
                     if self.vm.frame().jit_loop_hotness_saturated()
                         && self.vm.frame().jit_osr_closed()
                         && !backend.observes_loop_backedges()
-                        && !crate::jit::JitBackend::can_reenter_at_pc_zero(&code)
+                        && !backend.can_enter_from_branch_to_start(&code)
                     {
                         self.vm.frame_mut().mark_jit_entry_attempted();
                         backend.record_dormant_loop_frame();
