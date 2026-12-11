@@ -39,6 +39,7 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 mod array_iterator;
 mod leaves;
+mod stable_sort;
 use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
@@ -2926,24 +2927,12 @@ impl Array {
             // e. Set k to k + 1.
         }
         // 4. Sort items using an implementation-defined sequence of calls to SortCompare. If any such call returns an abrupt completion, stop before performing any further calls to SortCompare and return that Completion Record.
-        let mut sort_err = Ok(());
-        items.sort_by(|x, y| {
-            if sort_err.is_ok() {
-                // A comparison costs an instruction, so that a long sort stops
-                // at the deadline and the budget.
-                if let Err(err) = context.charge_native_instructions(1) {
-                    sort_err = Err(err.into());
-                    return Ordering::Equal;
-                }
-                sort_compare(x, y, context).unwrap_or_else(|err| {
-                    sort_err = Err(err);
-                    Ordering::Equal
-                })
-            } else {
-                Ordering::Equal
-            }
-        });
-        sort_err?;
+        // A comparison costs an instruction, so that a long sort stops at the
+        // deadline and the budget.
+        stable_sort::stable_sort_by(&mut items, |x, y| {
+            context.charge_native_instructions(1)?;
+            sort_compare(x, y, context)
+        })?;
 
         // 5. Return items.
         Ok(items)

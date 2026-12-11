@@ -1214,6 +1214,57 @@ fn array_length_is_not_enumerable() {
 }
 
 #[test]
+fn array_sort_with_a_comparison_that_contradicts_itself_keeps_every_item() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function keepsEveryItem(list, comparison) {
+                const sorted = list.sort(comparison);
+                return sorted.length === 1000 && new Set(sorted).size === 1000;
+            }
+            function numbers() {
+                return Array.from({ length: 1000 }, (_, index) => index);
+            }
+            let seed = 1;
+            function changing() {
+                seed = (seed * 1103515245 + 12345) % 2147483648;
+                return (seed % 3) - 1;
+            }
+        "#}),
+        TestAction::assert("keepsEveryItem(numbers(), changing)"),
+        TestAction::assert("keepsEveryItem(numbers(), () => Math.random() - 0.5)"),
+        TestAction::assert("keepsEveryItem(numbers(), () => -1)"),
+        TestAction::assert("keepsEveryItem(numbers(), () => 1)"),
+        TestAction::assert("keepsEveryItem(numbers(), () => NaN)"),
+        TestAction::assert("keepsEveryItem(Int32Array.from(numbers()), changing)"),
+        TestAction::assert("new Set(numbers().toSorted(changing)).size === 1000"),
+    ]);
+}
+
+#[test]
+fn array_sort_with_a_comparison_that_throws_gives_the_error_and_keeps_the_array() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const list = Array.from({ length: 1000 }, (_, index) => (index * 7919) % 1000);
+            const before = list.join();
+            let calls = 0;
+            let thrown;
+            try {
+                list.sort((a, b) => {
+                    calls += 1;
+                    if (calls > 700) throw new Error("stop");
+                    return a - b;
+                });
+            } catch (error) {
+                thrown = error.message;
+            }
+        "#}),
+        TestAction::assert_eq("thrown", js_str!("stop")),
+        TestAction::assert_eq("calls", 701),
+        TestAction::assert("list.join() === before"),
+    ]);
+}
+
+#[test]
 fn array_sort() {
     run_test_actions([
         TestAction::run_harness(),
