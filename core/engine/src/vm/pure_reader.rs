@@ -10,8 +10,8 @@
 
 use crate::{
     Context, JsObject, JsValue,
-    object::shape::slot::SlotAttributes,
-    vm::{CodeBlock, IndexedKind, Instruction, InstructionIterator, Opcode},
+    object::{IndexedProperties, shape::slot::SlotAttributes},
+    vm::{CodeBlock, Instruction, InstructionIterator, Opcode},
 };
 use boa_ast::scope::BindingLocatorScope;
 
@@ -234,7 +234,6 @@ pub(crate) struct PureIndexedReaderLoopPlan {
     function_ic_index: Option<u32>,
     array_binding_index: u32,
     array_ic_index: Option<u32>,
-    element_ic_index: u32,
     index: usize,
     limit: usize,
     sum: usize,
@@ -2287,8 +2286,7 @@ impl PureIndexedReaderLoopPlan {
         {
             return None;
         }
-        let element_ic_index = u32::from(*ic_index);
-        code.element_ic.get(element_ic_index as usize)?;
+        code.element_ic.get(usize::from(*ic_index))?;
 
         if !matches!(
             &instructions.get(argument_push_index)?.instruction,
@@ -2393,7 +2391,6 @@ impl PureIndexedReaderLoopPlan {
             function_ic_index,
             array_binding_index,
             array_ic_index,
-            element_ic_index,
             index,
             limit,
             sum,
@@ -2483,34 +2480,28 @@ impl PureIndexedReaderLoopPlan {
         if !array.is_array() || !array.uses_ordinary_property_reads() {
             return self.suppress_for_frame(context);
         }
-        {
-            let array = array.borrow();
-            let kind = caller_code
-                .element_ic
-                .get(self.element_ic_index as usize)?
-                .matches(array.shape());
-            if kind != Some(IndexedKind::DenseElement) {
-                return self.suppress_for_frame(context);
-            }
-        }
-
         let period = usize::from(self.mask) + 1;
         let mut values = [0i32; MAX_PURE_INDEXED_READER_PERIOD];
-        for (key, value) in values.iter_mut().enumerate().take(period) {
-            let Some(argument) = array
-                .borrow()
-                .properties()
-                .get_indexed_data_property(u32::try_from(key).ok()?)
+        {
+            // Direct array reads need not populate the element IC. Validate
+            // the current storage and require own data for the entire cycle.
+            let array = array.borrow();
+            let IndexedProperties::DenseElement(elements) = &array.properties().indexed_properties
             else {
                 return self.suppress_for_frame(context);
             };
-            let Some(argument) = argument.as_object() else {
+            let Some(elements) = elements.get(..period) else {
                 return self.suppress_for_frame(context);
             };
-            let Some(reader_value) = reader_code.pure_reader_i32(&argument) else {
-                return self.suppress_for_frame(context);
-            };
-            *value = reader_value;
+            for (value, element) in values.iter_mut().zip(elements) {
+                let Some(argument) = element.as_object_borrowed() else {
+                    return self.suppress_for_frame(context);
+                };
+                let Some(reader_value) = reader_code.pure_reader_i32(&argument) else {
+                    return self.suppress_for_frame(context);
+                };
+                *value = reader_value;
+            }
         }
 
         let count = u64::try_from(remaining).ok()?;
