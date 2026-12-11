@@ -2119,6 +2119,14 @@ impl JitBackend {
         // already accounts compilation time, so optimize retained artifacts
         // for execution speed.
         flags.set("opt_level", "speed").expect("valid flag");
+        // The verifier checks the IR that this backend builds. A build without
+        // debug assertions does not pay for the check on every compilation.
+        let verifier = if cfg!(debug_assertions) {
+            "true"
+        } else {
+            "false"
+        };
+        flags.set("enable_verifier", verifier).expect("valid flag");
         let isa = isa_builder.finish(settings::Flags::new(flags)).ok()?;
         Some(memory::new_jit_module(isa))
     }
