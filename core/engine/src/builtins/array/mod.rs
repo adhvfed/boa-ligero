@@ -1637,6 +1637,9 @@ impl Array {
         charge: impl Fn(&mut Context, u64) -> JsResult<()>,
         context: &mut Context,
     ) -> JsResult<Option<u32>> {
+        // Scan in bounded chunks so the budget and deadline are checked during long searches.
+        const SCAN_CHUNK: u32 = 1_024;
+
         // Arrays use ordinary reads even though defining a property on them is exotic.
         if !object.uses_ordinary_property_reads() {
             return Ok(None);
@@ -1645,8 +1648,6 @@ impl Array {
             return Ok(None);
         };
 
-        // Scan in bounded chunks so the budget and deadline are checked during long searches.
-        const SCAN_CHUNK: u32 = 1_024;
         while cursor < end {
             let chunk_end = cursor.saturating_add(SCAN_CHUNK).min(end);
             let result = object
