@@ -428,6 +428,40 @@ fn host_work_stops_at_a_deadline_and_at_an_interrupt() {
     assert_eq!(context.charge_host_work(LONG_WORK), Ok(()));
 }
 
+#[test]
+fn a_host_reads_the_clock_and_the_interrupt_flag_without_a_charge() {
+    let mut context = Context::default();
+    assert_eq!(context.check_deadline_and_interrupt(), Ok(()));
+
+    context.set_instruction_budget(1000);
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
+    for _ in 0..3 {
+        assert_eq!(context.check_deadline_and_interrupt(), Ok(()));
+    }
+    assert_eq!(context.instruction_budget_remaining(), Some(1000));
+    context.replace_execution_deadline(Some(Instant::now()));
+    for _ in 0..3 {
+        assert_eq!(
+            context.check_deadline_and_interrupt(),
+            Err(EngineError::ExecutionDeadlineExceeded)
+        );
+    }
+    context.replace_execution_deadline(None);
+    assert_eq!(context.check_deadline_and_interrupt(), Ok(()));
+
+    let handle = context.interrupt_handle();
+    handle.interrupt();
+    for _ in 0..3 {
+        assert_eq!(
+            context.check_deadline_and_interrupt(),
+            Err(EngineError::Interrupted)
+        );
+    }
+    handle.clear();
+    assert_eq!(context.check_deadline_and_interrupt(), Ok(()));
+    assert_eq!(context.instruction_budget_remaining(), Some(1000));
+}
+
 const _: () = {
     const fn send_and_sync<T: Send + Sync>() {}
     send_and_sync::<crate::context::InterruptHandle>();

@@ -45,8 +45,9 @@ impl Context {
     /// function. A script cannot catch it.
     ///
     /// The clock and the interrupt flag are read when the charge is worth
-    /// more than 128 instructions. A host that waits for either calls this
-    /// with that much work.
+    /// more than 128 instructions. A host that does not know yet how much
+    /// work it has done calls [`Self::check_deadline_and_interrupt`] while it
+    /// works.
     ///
     /// # Errors
     ///
@@ -54,6 +55,27 @@ impl Context {
     #[inline]
     pub fn charge_host_work(&mut self, units: u64) -> Result<(), EngineError> {
         self.charge_native_work(units)
+    }
+
+    /// Reads the clock and the interrupt flag now, and charges nothing. A
+    /// host calls this from time to time while a native function of its own
+    /// does long work, so that the work stops at the execution deadline and
+    /// after [`InterruptHandle::interrupt`](crate::context::InterruptHandle::interrupt).
+    ///
+    /// Costs one check of a flag when there is no deadline and no interrupt
+    /// handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stops the script.
+    pub fn check_deadline_and_interrupt(&mut self) -> Result<(), EngineError> {
+        if !self.requires_execution_checkpoints() {
+            return Ok(());
+        }
+        // The countdown to the next read counts the prepaid instructions.
+        self.give_back_prepaid_instructions();
+        self.execution_deadline_check_countdown = 0;
+        self.check_execution_deadline()
     }
 
     /// The units of host work that the remaining instruction budget covers, or
