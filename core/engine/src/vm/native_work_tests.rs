@@ -254,6 +254,15 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn array_includes_stops_and_charges_the_elements_it_scans() {
+    let setup = "var a = new Array(5000).fill(1);";
+    assert_stops_at_limits(setup, "a.includes(2)");
+    let hit = instructions_used(setup, "a.includes(1)");
+    let miss = instructions_used(setup, "a.includes(2)");
+    assert_eq!(miss - hit, 4999);
+}
+
+#[test]
 fn repeat_stops_and_charges_the_code_units_it_copies() {
     assert_stops_at_limits("", "'x'.repeat(2 ** 28)");
     assert_stops_at_limits("", "'\\u0100'.repeat(2 ** 27)");

@@ -1590,49 +1590,19 @@ impl Array {
 
         let search_element = args.get_or_undefined(0);
 
-        // Ordinary objects with a contiguous run of own indexed data can be
-        // scanned directly. This includes Web IDL collection snapshots whose
-        // getter-only indexed properties are correctly stored as readonly
-        // sparse descriptors. Bail out on the first hole or accessor so the
-        // generic path below preserves prototype and user-code observability.
-        // Arrays use an exotic define-own-property method but ordinary indexed
-        // reads, so they are safe under the same guard.
-        if o.uses_ordinary_property_reads()
-            && let (Ok(mut cursor), Ok(end)) = (u32::try_from(k), u32::try_from(len))
-        {
-            // Keep resource-limit enforcement close to the native work. The
-            // bounded chunk allows exact accounting (including early matches)
-            // without permitting a hostile array-like length to trigger an
-            // effectively uninterruptible Rust loop.
-            const SCAN_CHUNK: u32 = 1_024;
-            while cursor < end {
-                let chunk_end = cursor.saturating_add(SCAN_CHUNK).min(end);
-                match o.borrow().properties().index_of_contiguous_own_data(
-                    cursor,
-                    chunk_end,
-                    search_element,
-                ) {
-                    Ok((Some(found), scanned)) => {
-                        context.consume_loop_iterations(scanned)?;
-                        context.charge_native_work(scanned)?;
-                        return Ok(JsValue::from(found));
-                    }
-                    Ok((None, scanned)) => {
-                        context.consume_loop_iterations(scanned)?;
-                        context.charge_native_work(scanned)?;
-                        cursor = chunk_end;
-                    }
-                    Err((fallback_index, scanned)) => {
-                        context.consume_loop_iterations(scanned)?;
-                        context.charge_native_work(scanned)?;
-                        k = i64::from(fallback_index);
-                        break;
-                    }
-                }
-            }
-            if cursor == end {
-                return Ok(JsValue::new(-1));
-            }
+        if let Some(found) = Self::scan_own_indexed_data(
+            &o,
+            &mut k,
+            len,
+            search_element,
+            JsValue::strict_equals,
+            |context, scanned| {
+                context.consume_loop_iterations(scanned)?;
+                Ok(context.charge_native_work(scanned)?)
+            },
+            context,
+        )? {
+            return Ok(JsValue::from(found));
         }
 
         // 10. Repeat, while k < len,
@@ -1654,6 +1624,54 @@ impl Array {
         }
         // 11. Return -1𝔽.
         Ok(JsValue::new(-1))
+    }
+
+    /// Searches own indexed data without property lookups. If the search does not find
+    /// a match, `index` is the first position that still needs a generic lookup.
+    fn scan_own_indexed_data(
+        object: &JsObject,
+        index: &mut i64,
+        length: i64,
+        search: &JsValue,
+        matches: impl Fn(&JsValue, &JsValue) -> bool,
+        charge: impl Fn(&mut Context, u64) -> JsResult<()>,
+        context: &mut Context,
+    ) -> JsResult<Option<u32>> {
+        // Arrays use ordinary reads even though defining a property on them is exotic.
+        if !object.uses_ordinary_property_reads() {
+            return Ok(None);
+        }
+        let (Ok(mut cursor), Ok(end)) = (u32::try_from(*index), u32::try_from(length)) else {
+            return Ok(None);
+        };
+
+        // Scan in bounded chunks so the budget and deadline are checked during long searches.
+        const SCAN_CHUNK: u32 = 1_024;
+        while cursor < end {
+            let chunk_end = cursor.saturating_add(SCAN_CHUNK).min(end);
+            let result = object
+                .borrow()
+                .properties()
+                .find_contiguous_own_data(cursor, chunk_end, search, &matches);
+            match result {
+                Ok((found, scanned)) => {
+                    charge(context, scanned)?;
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                    cursor = chunk_end;
+                }
+                Err((fallback_index, scanned)) => {
+                    // A hole can read as undefined or pick up a prototype property.
+                    // An accessor can run JavaScript and change later properties.
+                    charge(context, scanned)?;
+                    cursor = fallback_index;
+                    break;
+                }
+            }
+        }
+        *index = i64::from(cursor);
+        Ok(None)
     }
 
     /// `Array.prototype.lastIndexOf( searchElement[, fromIndex ] )`
@@ -2310,6 +2328,20 @@ impl Array {
         }
 
         let search_element = args.get_or_undefined(0);
+
+        if Self::scan_own_indexed_data(
+            &o,
+            &mut k,
+            len,
+            search_element,
+            JsValue::same_value_zero,
+            Context::consume_native_loop_iterations,
+            context,
+        )?
+        .is_some()
+        {
+            return Ok(JsValue::new(true));
+        }
 
         // 10. Repeat, while k < len,
         while k < len {

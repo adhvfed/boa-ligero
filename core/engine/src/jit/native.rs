@@ -6538,7 +6538,7 @@ fn dense_array_index_of_at(
     Some(
         object
             .properties()
-            .index_of_contiguous_own_data(start, end, other),
+            .find_contiguous_own_data(start, end, other, JsValue::strict_equals),
     )
 }
 

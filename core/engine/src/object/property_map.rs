@@ -1617,18 +1617,18 @@ impl PropertyMap {
     /// Returns `Err((index, scanned))` when the range contains a hole or an
     /// accessor descriptor. Callers must then resume at `index` through the
     /// observable generic path so prototype getters and accessors retain their
-    /// exact semantics. A match before a later hole/accessor is final because
-    /// `indexOf` would return before observing that later property too.
-    pub(crate) fn index_of_contiguous_own_data(
+    /// exact semantics. `matches` must only compare the two values.
+    pub(crate) fn find_contiguous_own_data(
         &self,
         start: u32,
         end: u32,
         search: &JsValue,
+        matches: impl Fn(&JsValue, &JsValue) -> bool,
     ) -> Result<(Option<u32>, u64), (u32, u64)> {
         // The common browser-collection shape stores contiguous boxed values.
         // Match the storage kind once and compare borrowed values in place:
         // cloning every `JsValue` used to add one GC refcount increment and
-        // decrement per element even though strict equality only borrows it.
+        // decrement per element even though the comparison only borrows it.
         if let IndexedProperties::DenseElement(values)
         | IndexedProperties::DenseReadOnlyElement(values) = &self.indexed_properties
         {
@@ -1644,7 +1644,7 @@ impl PropertyMap {
             let mut scanned = 0u64;
             for (offset, value) in values[start as usize..scan_end as usize].iter().enumerate() {
                 scanned += 1;
-                if search.strict_equals(value) {
+                if matches(search, value) {
                     return Ok((Some(start + offset as u32), scanned));
                 }
             }
@@ -1695,7 +1695,7 @@ impl PropertyMap {
                 }
             };
             scanned += 1;
-            if search.strict_equals(&value) {
+            if matches(search, &value) {
                 return Ok((Some(index), scanned));
             }
         }

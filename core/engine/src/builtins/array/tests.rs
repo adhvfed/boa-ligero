@@ -457,6 +457,46 @@ fn includes_value() {
 }
 
 #[test]
+fn includes_scans_own_data_and_observes_getters_and_holes() {
+    run_test_actions([
+        TestAction::assert("[1.5, NaN].includes(NaN)"),
+        TestAction::assert("[1, 0].includes(-0)"),
+        TestAction::assert("[1, , 3].includes(undefined)"),
+        TestAction::run(indoc! {r#"
+            const includes = Array.prototype.includes;
+            const arrayLike = Object.create({ 1: "inherited" });
+            arrayLike.length = 2;
+            Object.defineProperty(arrayLike, "0", { value: "own" });
+
+            let reads = 0;
+            const accessor = {
+                length: 3,
+                0: "first",
+                get 1() { reads++; this[2] = "updated"; return "second"; },
+                2: "original",
+            };
+            const proxy = new Proxy([1, 2], {
+                get(target, key, receiver) {
+                    return key === "1" ? 3 : Reflect.get(target, key, receiver);
+                },
+                has() { throw new Error("includes must only use get"); },
+            });
+            const changedByFromIndex = [1, 2];
+            const fromIndex = { valueOf() { changedByFromIndex[0] = 3; return 0; } };
+        "#}),
+        TestAction::assert("includes.call(arrayLike, 'own')"),
+        TestAction::assert("includes.call(arrayLike, 'inherited')"),
+        TestAction::assert("includes.call(accessor, 'first')"),
+        TestAction::assert_eq("reads", 0),
+        TestAction::assert("includes.call(accessor, 'updated')"),
+        TestAction::assert_eq("reads", 1),
+        TestAction::assert("includes.call(proxy, 3)"),
+        TestAction::assert("changedByFromIndex.includes(3, fromIndex)"),
+        TestAction::assert("Array(1024).fill(1).concat(2).includes(2)"),
+    ]);
+}
+
+#[test]
 fn search_methods_respect_loop_iteration_limit() {
     run_test_actions([
         TestAction::inspect_context(|context| {
@@ -495,6 +535,11 @@ fn search_methods_respect_loop_iteration_limit() {
         TestAction::assert_eq("Array.prototype.indexOf.call(readonlySearchTarget, 'c')", 2),
         TestAction::assert_runtime_limit_error(
             "Array.prototype.indexOf.call(readonlySearchTarget, 'missing')",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert("[0, 1, 2, 3].includes(2)"),
+        TestAction::assert_runtime_limit_error(
+            "[0, 1, 2, 3].includes(3)",
             RuntimeLimitError::LoopIteration,
         ),
     ]);
