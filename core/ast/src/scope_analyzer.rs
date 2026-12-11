@@ -1681,13 +1681,11 @@ fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
         env.create_immutable_binding(local_name, true);
     }
     let var_declarations = var_scoped_declaration_refs(module);
-    let mut declared_var_names = Vec::new();
+    let mut declared_var_names = FxHashSet::default();
     for var in var_declarations {
         for name in var.bound_names() {
-            let name = name.to_js_string(interner);
-            if !declared_var_names.contains(&name) {
-                drop(env.create_mutable_binding(name.clone(), false));
-                declared_var_names.push(name);
+            if declared_var_names.insert(name) {
+                drop(env.create_mutable_binding(name.to_js_string(interner), false));
             }
         }
     }

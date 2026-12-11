@@ -461,3 +461,62 @@ fn test_dynamic_import_symbol_key() {
         PromiseState::Pending => panic!("Dynamic import is still pending"),
     }
 }
+
+/// Parses, links and runs `source` as a module, and returns the module.
+fn run_module(source: &str, context: &mut Context) -> Module {
+    let module = Module::parse(Source::from_bytes(source.as_bytes()), None, context).unwrap();
+    let promise = module.load_link_evaluate(context);
+    context.run_jobs().unwrap();
+    if let PromiseState::Rejected(error) = promise.state() {
+        panic!("the module threw: {:?}", error.to_string(context).unwrap());
+    }
+    module
+}
+
+#[test]
+fn a_module_that_declares_a_var_twice_has_one_binding_with_the_last_value() {
+    let mut context = Context::default();
+    let module = run_module(
+        "var count = 1; var other = 10; var count = count + other; export { count, other };",
+        &mut context,
+    );
+
+    let namespace = module.namespace(&mut context);
+    let count = namespace.get(js_string!("count"), &mut context).unwrap();
+    let other = namespace.get(js_string!("other"), &mut context).unwrap();
+    assert_eq!(count.as_number(), Some(11.0));
+    assert_eq!(other.as_number(), Some(10.0));
+}
+
+#[test]
+fn the_time_to_link_a_module_grows_with_its_vars_and_not_with_their_square() {
+    /// The shortest of three times to parse, link and run a module of `vars`
+    /// top-level `var` declarations.
+    fn shortest_link_time(vars: usize) -> std::time::Duration {
+        use std::fmt::Write;
+
+        let mut source = String::new();
+        for index in 0..vars {
+            writeln!(source, "var top_level_variable_{index} = {index};").unwrap();
+        }
+        (0..3)
+            .map(|_| {
+                let mut context = Context::default();
+                let started = std::time::Instant::now();
+                run_module(&source, &mut context);
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    let small = shortest_link_time(4_000);
+    let large = shortest_link_time(32_000);
+
+    // Eight times the vars take about eight times as long. A search through
+    // all earlier names for each new name takes sixty-four times as long.
+    assert!(
+        large < small * 16,
+        "4000 vars took {small:?} and 32000 vars took {large:?}"
+    );
+}
