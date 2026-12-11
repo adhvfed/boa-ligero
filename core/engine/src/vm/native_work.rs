@@ -31,6 +31,47 @@ pub(crate) const WORK_UNITS_PER_INSTRUCTION: u64 = 16;
 pub(crate) const NATIVE_WORK_CHUNK: usize = 1 << 20;
 
 impl Context {
+    /// Charges `units` of work that a native function of the host has done
+    /// without running bytecode, like [`Self::charge_native_work`] does for a
+    /// built-in. A host calls this for work whose length a page controls, such
+    /// as `WebAssembly` code that it runs. One unit is work of about a twentieth
+    /// of a nanosecond to a nanosecond: one byte copied, or one instruction of
+    /// that code.
+    ///
+    /// Fails when the instruction budget does not cover the work, when the
+    /// execution deadline has passed, and after
+    /// [`InterruptHandle::interrupt`](crate::context::InterruptHandle::interrupt).
+    /// The host then stops the work and returns the error from its native
+    /// function. A script cannot catch it.
+    ///
+    /// The clock and the interrupt flag are read when the charge is worth
+    /// more than 128 instructions. A host that waits for either calls this
+    /// with that much work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stops the script.
+    #[inline]
+    pub fn charge_host_work(&mut self, units: u64) -> Result<(), EngineError> {
+        self.charge_native_work(units)
+    }
+
+    /// The units of host work that the remaining instruction budget covers, or
+    /// `None` without a budget. A charge of this many units with
+    /// [`Self::charge_host_work`] leaves a budget of zero.
+    #[inline]
+    #[must_use]
+    pub const fn host_work_remaining(&self) -> Option<u64> {
+        match self.instruction_budget_remaining() {
+            Some(instructions) => Some(
+                (instructions as u64)
+                    .saturating_mul(WORK_UNITS_PER_INSTRUCTION)
+                    .saturating_sub(self.native_work_carry as u64),
+            ),
+            None => None,
+        }
+    }
+
     /// Charges `units` of work that a built-in does, or is about to do,
     /// without running bytecode. Fails with the error of the interpreter when
     /// the deadline has passed or the budget does not cover the work. Then the

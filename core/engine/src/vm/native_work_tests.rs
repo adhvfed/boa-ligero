@@ -369,6 +369,65 @@ fn an_interrupt_handle_keeps_the_requested_deadline() {
     );
 }
 
+#[test]
+fn host_work_spends_the_budget_at_the_rate_of_built_ins() {
+    let mut context = Context::default();
+    assert_eq!(context.host_work_remaining(), None);
+    assert_eq!(context.charge_host_work(u64::MAX), Ok(()));
+
+    context.set_instruction_budget(1000);
+    assert_eq!(
+        context.host_work_remaining(),
+        Some(1000 * WORK_UNITS_PER_INSTRUCTION)
+    );
+    assert_eq!(
+        context.charge_host_work(10 * WORK_UNITS_PER_INSTRUCTION + 3),
+        Ok(())
+    );
+    assert_eq!(context.instruction_budget_remaining(), Some(990));
+    // The three units that are not worth an instruction count later.
+    assert_eq!(
+        context.host_work_remaining(),
+        Some(990 * WORK_UNITS_PER_INSTRUCTION - 3)
+    );
+
+    let rest = context.host_work_remaining().unwrap();
+    assert_eq!(context.charge_host_work(rest), Ok(()));
+    assert_eq!(context.instruction_budget_remaining(), Some(0));
+    assert_eq!(context.host_work_remaining(), Some(0));
+    assert_eq!(
+        context.charge_host_work(WORK_UNITS_PER_INSTRUCTION),
+        Err(EngineError::NoInstructionsRemain)
+    );
+}
+
+#[test]
+fn host_work_stops_at_a_deadline_and_at_an_interrupt() {
+    /// Work that is worth more instructions than lie between two reads of
+    /// the clock.
+    const LONG_WORK: u64 = 1000 * WORK_UNITS_PER_INSTRUCTION;
+
+    let mut context = Context::default();
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
+    assert_eq!(context.charge_host_work(LONG_WORK), Ok(()));
+    context.replace_execution_deadline(Some(Instant::now()));
+    assert_eq!(
+        context.charge_host_work(LONG_WORK),
+        Err(EngineError::ExecutionDeadlineExceeded)
+    );
+
+    let mut context = Context::default();
+    let handle = context.interrupt_handle();
+    assert_eq!(context.charge_host_work(LONG_WORK), Ok(()));
+    handle.interrupt();
+    assert_eq!(
+        context.charge_host_work(LONG_WORK),
+        Err(EngineError::Interrupted)
+    );
+    handle.clear();
+    assert_eq!(context.charge_host_work(LONG_WORK), Ok(()));
+}
+
 const _: () = {
     const fn send_and_sync<T: Send + Sync>() {}
     send_and_sync::<crate::context::InterruptHandle>();
