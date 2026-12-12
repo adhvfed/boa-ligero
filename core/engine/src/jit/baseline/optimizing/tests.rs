@@ -3932,6 +3932,72 @@ fn depth_capped_cold_promotion_and_fast_refresh() {
 }
 
 #[test]
+fn loop_method_guards_recheck_inlined_targets_and_receiver_shapes() {
+    let stats = differential(
+        r#"
+        function Row(x) { this.x = x; }
+        Row.prototype.read = function() { return this.x; };
+        Row.prototype.at = function(i) { return this.read() + i; };
+        Row.prototype.bias = function() { return 2; };
+        function fold(rows, n, state) {
+            state.entered++;
+            let sum = 0;
+            for (let i = 0; i < n; ++i) {
+                const row = rows[i & 1];
+                sum += row.at(i) + row.bias();
+            }
+            return sum;
+        }
+        const rows = [new Row(1), new Row(4)], state = {entered: 0};
+        function drive(n) {
+            try { return fold(rows, n, state); } catch (e) { return e.message; }
+        }
+        for (let i = 0; i < 80; ++i) drive(16);
+        const before = drive(16);
+        Row.prototype.read = function() { return this.x * 3; };
+        const replaced = drive(16);
+        rows[1].bias = function() { return 10; };
+        const shadowed = drive(16);
+        let hits = 0;
+        Object.defineProperty(Row.prototype, "read", {
+            get() { ++hits; throw Error("read"); }
+        });
+        [before, replaced, shadowed, drive(0), hits, drive(1), hits, state.entered].join(",");
+        "#,
+        "192,272,336,0,0,read,1,85",
+    );
+    assert!(
+        stats.shape_dispatches > 1000 && stats.inlined > 1000,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn loop_method_guards_exclude_writes_through_a_prototype_alias() {
+    let stats = differential(
+        r#"
+        function first() { return 1; }
+        function second() { return 10; }
+        const proto = { value: first, left() { return 2; }, right() { return 3; } };
+        const item = { __proto__: proto };
+        function run(obj, alias, replacement) {
+            let sum = 0;
+            for (let i = 0; i < 16; i++) {
+                sum += obj.left() + obj.value() + obj.right();
+                if (i === 7) alias.value = replacement;
+            }
+            return sum;
+        }
+        function drive(f) { try { return run(item, proto, f); } finally {} }
+        for (let i = 0; i < 80; ++i) drive(first);
+        [drive(first), drive(second), drive(second), drive(first)].join(",");
+        "#,
+        "96,168,240,168",
+    );
+    assert!(stats.inlined > 1000 && stats.own_writes > 0, "{stats:?}");
+}
+
+#[test]
 fn inherited_valid_mask_method_elision_invalidation_and_deopt() {
     const SOURCE: &str = r#"
         function Box(x, y) {

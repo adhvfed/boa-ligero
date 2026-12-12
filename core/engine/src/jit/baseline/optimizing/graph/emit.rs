@@ -1241,6 +1241,15 @@ type GlobalValueKey = (HolderKey, u32);
 /// `Emitter::inherited_valid_mask` (up to 64 entries per compilation).
 type InheritedValueKey = (HolderKey, u32, u64);
 
+fn inherited_value_key(entry: &NativeInheritedSlot) -> InheritedValueKey {
+    let chain = entry
+        .chain_cell
+        .as_ref()
+        .map_or(0, |cell| cell.valid_ptr() as usize);
+    let holder = holder_key(entry.prototype, &entry.field, chain);
+    (holder, entry.field.index, entry.value_bits())
+}
+
 #[derive(Clone, Copy)]
 struct GlobalValueCache {
     valid: Variable,
@@ -1940,6 +1949,28 @@ struct MethodDispatch<'a> {
     arm_shapes: Vec<Option<usize>>,
     load_epoch: Cell<Option<u32>>,
     verified_ordinary_writes: Cell<bool>,
+}
+
+/// Follow only single-target inlined calls. A polymorphic child can have
+/// mutually exclusive targets, so it keeps its normal per-arm guards.
+fn visit_inline_methods<'a>(
+    function: &'a Gc<Function>,
+    selected: &'a Selected,
+    range: std::ops::RangeInclusive<u32>,
+    visit: &mut impl FnMut(&'a Gc<Function>, super::MethodLoad, &Function),
+) {
+    for (&pc, site) in &selected.calls {
+        if !range.contains(&pc) || site.boundary || site.fn_call.is_some() {
+            continue;
+        }
+        let [Call::Inline(callee, child)] = site.targets.as_slice() else {
+            continue;
+        };
+        if let Some(method) = site.method {
+            visit(function, method, callee);
+        }
+        visit_inline_methods(callee, child, 0..=u32::MAX, visit);
+    }
 }
 
 struct DirectMethodLoad {
@@ -6950,12 +6981,7 @@ impl Emitter<'_, '_> {
                             if !entry_owning {
                                 continue;
                             }
-                            let chain = entry
-                                .chain_cell
-                                .as_ref()
-                                .map_or(0, |cell| cell.valid_ptr() as usize);
-                            let hkey = holder_key(entry.prototype, &entry.field, chain);
-                            let key = (hkey, entry.field.index, entry_bits);
+                            let key = inherited_value_key(&entry);
                             let slot = counts
                                 .entry(key)
                                 .or_insert_with(|| (0, false, prop_name.clone()));
@@ -7022,6 +7048,113 @@ impl Emitter<'_, '_> {
                 .or_default() |= bit_mask;
             *self.inherited_by_name.entry(name).or_default() |= bit_mask;
         }
+    }
+
+    /// Check a fixed prototype and its slot without invoking any JavaScript.
+    /// A changed value can still be loaded from the verified slot by the caller.
+    fn verify_inherited_value(
+        &mut self,
+        entry: &NativeInheritedSlot,
+        miss: Block,
+        replaced: Block,
+    ) -> Value {
+        let slot = inherited_slot_cold(self.builder, miss, entry);
+        self.event(6);
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        let changed = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, bits, entry.value_bits() as i64);
+        let ok = self.builder.create_block();
+        self.builder.set_cold_block(ok);
+        self.builder.ins().brif(changed, replaced, &[], ok, &[]);
+        self.builder.switch_to_block(ok);
+        slot
+    }
+
+    fn mark_inherited_valid(&mut self, mask_var: Variable, bits: u64) {
+        let mask = self.builder.use_var(mask_var);
+        let updated = self.builder.ins().bor_imm(mask, bits as i64);
+        self.builder.def_var(mask_var, updated);
+        self.mark_const_mask_dirty();
+    }
+
+    /// Check the prototype slots of inlined methods together before entering
+    /// a loop. Only the holder and target are invariant. Each call still checks
+    /// its own receiver shape, including when the receiver changes every trip.
+    fn guard_loop_methods<'a>(
+        &mut self,
+        frame: &Frame<'a>,
+        mask_var: Variable,
+        clobbered: u64,
+    ) -> u64 {
+        let ops = &frame.function.plan.operations;
+        let mut guards = Vec::new();
+        let mut bits = 0;
+        let mut visit = |function: &'a Gc<Function>,
+                         method: super::MethodLoad,
+                         target: &Function| {
+            let ic = &function.code().ic[method.index];
+            if ic.megamorphic.get()
+                || self
+                    .ic_fallback_sites
+                    .contains(&(function.code().debug_id, method.pc))
+            {
+                return;
+            }
+            let mut slots = ic.native_inherited_slots();
+            if slots.len() != 1 || !ic.native_own_snapshots().is_empty() {
+                return;
+            }
+            let entry = slots.pop().expect("one inherited slot");
+            if let Some(&bit) = self.inherited_values.get(&inherited_value_key(&entry))
+                && bit & (clobbered | bits) == 0
+                && runtime::Key::from_value(&entry.value, target.key.arguments) == Some(target.key)
+            {
+                bits |= bit;
+                guards.push((function, method.pc, entry));
+            }
+        };
+        for op in ops {
+            if let Some(header) = op.target
+                && header <= op.pc
+            {
+                visit_inline_methods(frame.function, frame.selected, header..=op.pc, &mut visit);
+            }
+        }
+        // One distinct slot already has a one-bit fast path.
+        if guards.len() < 2 {
+            return 0;
+        }
+
+        let ready = self.create_block();
+        let verify = self.builder.create_block();
+        self.builder.set_cold_block(verify);
+        let mask = self.builder.use_var(mask_var);
+        let valid = self.builder.ins().band_imm(mask, bits as i64);
+        let all = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, valid, bits as i64);
+        self.builder.ins().brif(all, ready, &[], verify, &[]);
+        self.builder.switch_to_block(verify);
+        let mut failures = Vec::with_capacity(guards.len());
+        for (function, pc, entry) in guards {
+            let fail = self.builder.create_block();
+            self.builder.set_cold_block(fail);
+            self.verify_inherited_value(&entry, fail, fail);
+            self.dependencies.inherited_slots.push(entry);
+            failures.push((function, pc, fail));
+        }
+        self.mark_inherited_valid(mask_var, bits);
+        self.builder.ins().jump(ready, &[]);
+        for (function, pc, fail) in failures {
+            self.builder.switch_to_block(fail);
+            // Record the offending IC, but resume before any frame effects.
+            self.emit_ic_deopt(function, pc, true, frame.misses[&0]);
+        }
+        self.builder.switch_to_block(ready);
+        bits
     }
 
     fn create_block(&mut self) -> Block {
@@ -9003,11 +9136,7 @@ impl Emitter<'_, '_> {
     /// The variable holding the verified storage of an inherited prototype
     /// holder, including its prototype-chain validity cell.
     fn inherited_holder(&mut self, entry: &NativeInheritedSlot) -> Variable {
-        let chain = entry
-            .chain_cell
-            .as_ref()
-            .map_or(0, |cell| cell.valid_ptr() as usize);
-        let key = holder_key(entry.prototype, &entry.field, chain);
+        let (key, ..) = inherited_value_key(entry);
         *self
             .holders
             .entry(key)
@@ -10556,6 +10685,30 @@ impl Emitter<'_, '_> {
             has_vclosure_tail,
         );
         frame.loop_max_pc = loop_max_pc;
+        // An entry guard can reach every backedge, even a for-loop update
+        // skipped by the first trip. Require stability across the entire frame,
+        // including nested calls and writes through aliases.
+        let stable_methods = if !backward_targets.is_empty()
+            && let Some(mask) = self.inherited_valid_mask
+            && loop_sites.is_empty()
+            && opaque.is_empty()
+            && !selected.recursive
+            && selected.preserves_shapes
+            && selected.written_globals.is_empty()
+            && !has_vclosure_tail
+            && construct_miss.is_none()
+        {
+            let clobbered = self
+                .clobbered_masks_for_written(
+                    &selected.written_globals,
+                    &selected.written_properties,
+                )
+                .inherited;
+            self.guard_loop_methods(&frame, mask, clobbered)
+        } else {
+            0
+        };
+        self.known_valid_masks.inherited |= stable_methods;
         let mut saved_masks: FxHashMap<u32, KnownValidMasks> = FxHashMap::default();
         if !opaque.contains(&0) {
             saved_masks.insert(0, self.known_valid_masks);
@@ -10692,6 +10845,9 @@ impl Emitter<'_, '_> {
             } else {
                 saved_masks.remove(&operation.pc).unwrap_or_default()
             };
+            if backward_targets.contains(&operation.pc) {
+                self.known_valid_masks.inherited |= stable_methods;
+            }
             let check_preemption =
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
                     || backward_targets.contains(&operation.pc);
@@ -10815,9 +10971,15 @@ impl Emitter<'_, '_> {
                 && operation.target.is_none()
                 && let Step::Load(dst, src, index) = operation.step
                 && let Some(method) = frame.methods.get(&operation.pc)
-                && method.targets.len() >= 2
                 && self.can_direct_dispatch_method(
-                    &frame, op_index, operation, dst, src, index, method,
+                    &frame,
+                    op_index,
+                    operation,
+                    dst,
+                    src,
+                    index,
+                    method,
+                    stable_methods,
                 ) {
                 Self::find_direct_method_call_fusion(
                     &frame,
@@ -11459,8 +11621,17 @@ impl Emitter<'_, '_> {
         src: crate::vm::opcode::RegisterOperand,
         index: usize,
         method: &MethodDispatch<'_>,
+        stable_methods: u64,
     ) -> bool {
-        if u32::from(dst) == u32::from(src) || self.inherited_valid_mask.is_none() {
+        // A single inlined target needs no selector once its prototype
+        // check has moved to frame entry. Keep the usual load otherwise.
+        let eligible = match method.targets {
+            [Call::Inline(..)] => stable_methods & self.known_valid_masks.inherited,
+            [_, _, ..] => u64::MAX,
+            _ => 0,
+        };
+        if eligible == 0 || u32::from(dst) == u32::from(src) || self.inherited_valid_mask.is_none()
+        {
             return false;
         }
         let src_class = frame.classes.register(op_index, src);
@@ -11492,14 +11663,9 @@ impl Emitter<'_, '_> {
             if !matches_target {
                 return false;
             }
-            let entry_bits = entry.value_bits();
-            let chain = entry
-                .chain_cell
-                .as_ref()
-                .map_or(0, |cell| cell.valid_ptr() as usize);
-            let hkey = holder_key(entry.prototype, &entry.field, chain);
             self.inherited_values
-                .contains_key(&(hkey, entry.field.index, entry_bits))
+                .get(&inherited_value_key(entry))
+                .is_some_and(|bit| eligible & bit != 0)
         })
     }
 
@@ -11558,8 +11724,11 @@ impl Emitter<'_, '_> {
                     }
                     return Some(k);
                 }
-                Step::Push(_) => {
-                    if op.depth < load_op.depth {
+                Step::Push(reg) => {
+                    // Only the callee operand can use the elided method register.
+                    if op.depth < load_op.depth
+                        || (u32::from(reg) == u32::from(dst) && op.depth != load_op.depth + 1)
+                    {
                         return None;
                     }
                 }
@@ -16439,12 +16608,7 @@ impl Emitter<'_, '_> {
             let entry_owning =
                 (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG;
             let elide_callee = method.elided_target(target_idx, entry_bits);
-            let chain = entry
-                .chain_cell
-                .as_ref()
-                .map_or(0, |cell| cell.valid_ptr() as usize);
-            let hkey = holder_key(entry.prototype, &entry.field, chain);
-            let bit_mask = self.inherited_values[&(hkey, entry.field.index, entry_bits)];
+            let bit_mask = self.inherited_values[&inherited_value_key(entry)];
             if (self.known_valid_masks.inherited & bit_mask) == 0 {
                 if inherited.len() == 1 {
                     single_inherited_bit = Some(bit_mask);
@@ -16457,21 +16621,8 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
                 self.builder.switch_to_block(verify);
-                let slot = inherited_slot_cold(self.builder, fallback, entry);
-                self.event(6);
-                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                let changed = self
-                    .builder
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
-                let ok = self.builder.create_block();
-                self.builder.set_cold_block(ok);
-                self.builder.ins().brif(changed, fallback, &[], ok, &[]);
-                self.builder.switch_to_block(ok);
-                let cur_mask = self.builder.use_var(mask_var);
-                let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-                self.builder.def_var(mask_var, updated_mask);
-                self.mark_const_mask_dirty();
+                self.verify_inherited_value(entry, fallback, fallback);
+                self.mark_inherited_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(verified);
@@ -19471,13 +19622,8 @@ impl Emitter<'_, '_> {
             let elide_callee = method
                 .is_some_and(|m| method_index.is_some_and(|idx| m.elided_target(idx, entry_bits)));
             let cached_bit = if method_index.is_some() || entry_owning {
-                let chain = entry
-                    .chain_cell
-                    .as_ref()
-                    .map_or(0, |cell| cell.valid_ptr() as usize);
-                let hkey = holder_key(entry.prototype, &entry.field, chain);
                 self.inherited_values
-                    .get(&(hkey, entry.field.index, entry_bits))
+                    .get(&inherited_value_key(entry))
                     .copied()
             } else {
                 None
@@ -19520,23 +19666,10 @@ impl Emitter<'_, '_> {
                     self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
                     self.builder.switch_to_block(verify);
-                    let slot = inherited_slot_cold(self.builder, inherited_miss, entry);
-                    self.event(6);
-                    let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                    let changed =
-                        self.builder
-                            .ins()
-                            .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
                     let replaced = self.builder.create_block();
                     self.builder.set_cold_block(replaced);
-                    let ok = self.builder.create_block();
-                    self.builder.set_cold_block(ok);
-                    self.builder.ins().brif(changed, replaced, &[], ok, &[]);
-                    self.builder.switch_to_block(ok);
-                    let cur_mask = self.builder.use_var(mask_var);
-                    let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-                    self.builder.def_var(mask_var, updated_mask);
-                    self.mark_const_mask_dirty();
+                    let slot = self.verify_inherited_value(entry, inherited_miss, replaced);
+                    self.mark_inherited_valid(mask_var, bit_mask);
                     self.builder.ins().jump(verified, &[]);
 
                     self.builder.switch_to_block(replaced);
@@ -20041,13 +20174,8 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
         let cached_bit = if method_index.is_some() || entry_owning {
-            let chain = entry
-                .chain_cell
-                .as_ref()
-                .map_or(0, |cell| cell.valid_ptr() as usize);
-            let hkey = holder_key(entry.prototype, &entry.field, chain);
             self.inherited_values
-                .get(&(hkey, entry.field.index, entry_bits))
+                .get(&inherited_value_key(&entry))
                 .copied()
         } else {
             None
@@ -20082,23 +20210,10 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
                 self.builder.switch_to_block(verify);
-                let slot = inherited_slot_cold(self.builder, miss, &entry);
-                self.event(6);
-                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                let changed = self
-                    .builder
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, bits, entry_bits as i64);
                 let replaced = self.builder.create_block();
                 self.builder.set_cold_block(replaced);
-                let ok = self.builder.create_block();
-                self.builder.set_cold_block(ok);
-                self.builder.ins().brif(changed, replaced, &[], ok, &[]);
-                self.builder.switch_to_block(ok);
-                let cur_mask = self.builder.use_var(mask_var);
-                let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-                self.builder.def_var(mask_var, updated_mask);
-                self.mark_const_mask_dirty();
+                let slot = self.verify_inherited_value(&entry, miss, replaced);
+                self.mark_inherited_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(replaced);
