@@ -5,7 +5,7 @@
 
 use crate::{
     Context, JsError, JsString, JsValue,
-    builtins::Array,
+    builtins::{Array, OrdinaryObject},
     object::JsObject,
     property::PropertyKey,
     string::{JsStr, JsStrVariant},
@@ -208,7 +208,12 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     // `{`
                     self.position += 1;
                     self.skip_whitespace();
-                    let object = JsObject::with_object_proto(self.context.intrinsics());
+                    let object = self
+                        .context
+                        .intrinsics()
+                        .templates()
+                        .ordinary_object()
+                        .create(OrdinaryObject, []);
                     if self.peek() == Some(0x7D) {
                         self.position += 1;
                         self.count_value()?;
@@ -313,11 +318,21 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                         key_text,
                         entries,
                     }) => {
-                        object.create_data_property_or_throw(
-                            key.clone(),
-                            item.value,
-                            self.context,
-                        )?;
+                        // A parsed object is an extensible ordinary object until the
+                        // reviver runs. Use the literal path for new named properties,
+                        // including "__proto__", and ordinary definition for duplicates
+                        // and array indices.
+                        if !object
+                            .borrow_mut()
+                            .properties_mut()
+                            .try_insert_default_named(key, &item.value)
+                        {
+                            object.create_data_property_or_throw(
+                                key.clone(),
+                                item.value,
+                                self.context,
+                            )?;
+                        }
                         if let Some(node) = item.node {
                             entries.push((std::mem::take(key_text), node));
                         }

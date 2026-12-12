@@ -417,3 +417,27 @@ fn json_stringify_cyclic_nested_object_throws_type_error() {
         "cyclic object value",
     )]);
 }
+
+#[test]
+fn parsed_objects_keep_data_properties_when_layouts_repeat_or_diverge() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const input = '[{"k":1,"k":3,"__proto__":4,"01":8,"1":6},{"k":2,"__proto__":5},{"k":7,"other":9}]';
+            let calls = 0;
+            Object.defineProperty(Object.prototype, 'k', {set() { ++calls; }, configurable: true});
+            const [a,b,c] = JSON.parse(input);
+            delete Object.prototype.k;
+        "#,
+        ),
+        TestAction::assert("calls === 0 && a.k === 3 && b.k === 2 && c.k === 7"),
+        TestAction::assert("a.__proto__ === 4 && Object.getPrototypeOf(a) === Object.prototype"),
+        TestAction::assert(
+            "Object.keys(a).join() === '1,k,__proto__,01' && a['01'] === 8 && a[1] === 6",
+        ),
+        TestAction::assert("delete a.k && b.k === 2 && !Object.hasOwn(c, '__proto__')"),
+        TestAction::assert(
+            "Reflect.set(b,'__proto__',10) && b.__proto__ === 10 && a.__proto__ === 4",
+        ),
+    ]);
+}
