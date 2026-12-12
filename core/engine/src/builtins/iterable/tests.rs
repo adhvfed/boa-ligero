@@ -501,6 +501,7 @@ fn async_iterator_prototype_dispose() {
             const receiver = {
                 return(value) {
                     this.returnArgument = value;
+                    this.argumentCount = arguments.length;
                     return 42;
                 }
             };
@@ -515,6 +516,7 @@ fn async_iterator_prototype_dispose() {
         TestAction::assert("disposalPromise instanceof Promise"),
         TestAction::assert("receiver.hasOwnProperty('returnArgument')"),
         TestAction::assert_eq("receiver.returnArgument", JsValue::undefined()),
+        TestAction::assert_eq("receiver.argumentCount", 0),
         TestAction::inspect_context(|context| context.run_jobs().unwrap()),
         TestAction::assert_eq("disposalResult", JsValue::undefined()),
         TestAction::assert("!disposalRejected"),

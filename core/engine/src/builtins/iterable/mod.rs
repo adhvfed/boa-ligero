@@ -260,7 +260,7 @@ impl AsyncIterator {
         };
 
         let result = if_abrupt_reject_promise!(
-            return_method.call(this, &[JsValue::undefined()], context),
+            return_method.call(this, &[], context),
             promise_capability,
             context
         );
