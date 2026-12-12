@@ -347,17 +347,21 @@ fn main() -> Result<()> {
     }
 }
 
-/// Returns the commit hash and commit message of the provided branch name.
-fn get_last_branch_commit(branch: &str, verbose: u8) -> Result<(String, String)> {
+/// Resolve the revision in the suite itself, including linked and detached worktrees.
+fn test262_revision(path: &Path, revision: &str, verbose: u8) -> Result<(String, String)> {
+    // Otherwise Git may silently report the enclosing Boa checkout.
+    if !path.join(".git").exists() {
+        bail!("No Test262 Git checkout at {}", path.display());
+    }
     if verbose > 1 {
-        println!("Getting last commit on '{branch}' branch");
+        println!("Getting Test262 revision {revision}");
     }
     let result = Command::new("git")
         .arg("log")
         .args(["-n", "1"])
-        .arg("--pretty=format:%H %s")
-        .arg(branch)
-        .current_dir(DEFAULT_TEST262_DIRECTORY)
+        .arg("--pretty=format:%H%x00%s")
+        .arg(revision)
+        .current_dir(path)
         .output()?;
 
     if !result.status.success() {
@@ -367,23 +371,21 @@ fn get_last_branch_commit(branch: &str, verbose: u8) -> Result<(String, String)>
         );
     }
 
-    let output = std::str::from_utf8(&result.stdout)?.trim();
-
-    let (hash, message) = output
-        .split_once(' ')
-        .expect("git log output to contain hash and message");
+    let (hash, message) = std::str::from_utf8(&result.stdout)?
+        .split_once('\0')
+        .ok_or_else(|| eyre!("Invalid Git output for Test262 revision {revision}"))?;
 
     Ok((hash.into(), message.into()))
 }
 
-fn reset_test262_commit(commit: &str, verbose: u8) -> Result<()> {
+fn checkout_test262_commit(commit: &str, verbose: u8) -> Result<()> {
     if verbose != 0 {
-        println!("Reset test262 to commit: {commit}...");
+        println!("Check out Test262 commit: {commit}...");
     }
 
     let result = Command::new("git")
-        .arg("reset")
-        .arg("--hard")
+        .arg("checkout")
+        .arg("--detach")
         .arg(commit)
         .current_dir(DEFAULT_TEST262_DIRECTORY)
         .status()?;
@@ -401,11 +403,11 @@ fn reset_test262_commit(commit: &str, verbose: u8) -> Result<()> {
 fn clone_test262(commit: Option<&str>, verbose: u8) -> Result<()> {
     const TEST262_REPOSITORY: &str = "https://github.com/tc39/test262";
 
-    let update = commit.is_none();
+    let path = Path::new(DEFAULT_TEST262_DIRECTORY);
 
-    if Path::new(DEFAULT_TEST262_DIRECTORY).is_dir() {
+    if path.is_dir() {
         let (current_commit_hash, current_commit_message) =
-            get_last_branch_commit("HEAD", verbose)?;
+            test262_revision(path, "HEAD", verbose)?;
 
         if let Some(commit) = commit
             && current_commit_hash == commit
@@ -429,8 +431,7 @@ fn clone_test262(commit: Option<&str>, verbose: u8) -> Result<()> {
         }
 
         if let Some(commit) = commit {
-            println!("Test262 switching to commit {commit}...");
-            reset_test262_commit(commit, verbose)?;
+            checkout_test262_commit(commit, verbose)?;
             return Ok(());
         }
 
@@ -438,23 +439,13 @@ fn clone_test262(commit: Option<&str>, verbose: u8) -> Result<()> {
             println!("Checking latest Test262 with current HEAD...");
         }
         let (latest_commit_hash, latest_commit_message) =
-            get_last_branch_commit("origin/main", verbose)?;
+            test262_revision(path, "origin/main", verbose)?;
 
         if current_commit_hash != latest_commit_hash {
-            if update {
-                println!("Updating Test262 repository:");
-            } else {
-                println!(
-                    "Warning Test262 repository is not in sync, use '--test262-commit latest' to automatically update it:"
-                );
-            }
-
+            println!("Updating Test262 repository:");
             println!("    Current commit: {current_commit_hash} {current_commit_message}");
             println!("    Latest commit:  {latest_commit_hash} {latest_commit_message}");
-
-            if update {
-                reset_test262_commit(&latest_commit_hash, verbose)?;
-            }
+            checkout_test262_commit(&latest_commit_hash, verbose)?;
         }
 
         return Ok(());
@@ -475,11 +466,7 @@ fn clone_test262(commit: Option<&str>, verbose: u8) -> Result<()> {
     }
 
     if let Some(commit) = commit {
-        if verbose != 0 {
-            println!("Reset Test262 to commit: {commit}...");
-        }
-
-        reset_test262_commit(commit, verbose)?;
+        checkout_test262_commit(commit, verbose)?;
     }
 
     Ok(())

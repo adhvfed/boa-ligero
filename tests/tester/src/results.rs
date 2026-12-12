@@ -119,7 +119,9 @@ pub(crate) fn write_json(
 
     let new_results = ResultInfo {
         commit: env::var("GITHUB_SHA").unwrap_or_default().into_boxed_str(),
-        test262_commit: get_test262_commit(test262_path)?,
+        test262_commit: super::test262_revision(test262_path, "HEAD", verbose)?
+            .0
+            .into_boxed_str(),
         mode,
         results,
     };
@@ -166,15 +168,6 @@ pub(crate) fn write_json(
     }
 
     Ok(())
-}
-
-/// Gets the commit OID of the test262 submodule.
-fn get_test262_commit(test262_path: &Path) -> Result<Box<str>> {
-    let main_head_path = test262_path.join(".git/refs/heads/main");
-    let mut commit_id = fs::read_to_string(main_head_path)?;
-    // Remove newline.
-    commit_id.pop();
-    Ok(commit_id.into_boxed_str())
 }
 
 /// Compares the results of two test suite runs.
