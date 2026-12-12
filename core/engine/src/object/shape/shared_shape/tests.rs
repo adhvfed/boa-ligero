@@ -318,3 +318,39 @@ fn seal_and_freeze_take_one_shared_transition() {
         Some(SlotAttributes::ENUMERABLE)
     );
 }
+
+#[test]
+fn diverse_keys_keep_live_transitions_but_do_not_share_private_layouts() {
+    use crate::object::shape::Shape;
+
+    let parent = SharedShape::root();
+    let append = |i| {
+        let mut shape = Shape::from(parent.clone());
+        shape.insert_property_transition(TransitionKey {
+            property_key: crate::JsString::from(format!("key{i}")).into(),
+            attributes: SlotAttributes::WRITABLE,
+        });
+        shape
+    };
+    let live: Vec<_> = (0..256).map(append).collect();
+    assert!(live.iter().all(Shape::is_shared));
+    assert!(append(256).is_unique());
+    assert_eq!(append(0).to_addr_usize(), live[0].to_addr_usize());
+    let mut first = append(257);
+    let second = append(257);
+    let extra = PropertyKey::from(crate::js_string!("extra"));
+    first.insert_property_transition(TransitionKey {
+        property_key: extra.clone(),
+        attributes: SlotAttributes::WRITABLE,
+    });
+    assert!(first.lookup(&extra).is_some());
+    assert!(second.lookup(&extra).is_none());
+    assert_eq!(
+        parent.forward_transitions().property_transitions_count().0,
+        256
+    );
+
+    drop(live);
+    boa_gc::force_collect();
+    assert!((0..256).any(|_| append(258).is_shared()));
+}

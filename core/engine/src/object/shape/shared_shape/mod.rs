@@ -277,15 +277,35 @@ impl SharedShape {
 
     /// Create a [`SharedShape`] insert property transition.
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
-        // Check if we have already created such a transition, if so use it!
-        if let Some(shape) = self.forward_transitions().get_property(&key) {
-            if let Some(inner) = shape.upgrade() {
-                return Self { inner };
-            }
+        self.cached_insertion(&key)
+            .unwrap_or_else(|| self.new_insertion(key))
+    }
 
-            self.forward_transitions().prune_property_transitions();
+    /// Ordinary additions can fall back to a private table. Template
+    /// construction and replay above always require a shared result.
+    pub(super) fn try_insert_property_transition(
+        &self,
+        key: TransitionKey,
+    ) -> Result<Self, TransitionKey> {
+        if let Some(shape) = self.cached_insertion(&key) {
+            return Ok(shape);
         }
+        if !self.forward_transitions().has_property_capacity() {
+            return Err(key);
+        }
+        Ok(self.new_insertion(key))
+    }
 
+    fn cached_insertion(&self, key: &TransitionKey) -> Option<Self> {
+        let shape = self.forward_transitions().get_property(key)?;
+        if let Some(inner) = shape.upgrade() {
+            return Some(Self { inner });
+        }
+        self.forward_transitions().prune_property_transitions();
+        None
+    }
+
+    fn new_insertion(&self, key: TransitionKey) -> Self {
         let property_table = self.property_table().add_property_deep_clone_if_needed(
             key.property_key.clone(),
             key.attributes,

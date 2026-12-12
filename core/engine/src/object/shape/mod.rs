@@ -291,11 +291,16 @@ impl Shape {
     pub(crate) fn insert_property_transition(&mut self, key: TransitionKey) {
         match &self.inner {
             Inner::Shared(shape) => {
-                let shape = shape.insert_property_transition(key);
-                self.inner = if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    Inner::Unique(shape.to_unique())
-                } else {
-                    Inner::Shared(shape)
+                self.inner = match shape.try_insert_property_transition(key) {
+                    Ok(next) if next.transition_count() < Self::TRANSITION_COUNT_MAX => {
+                        Inner::Shared(next)
+                    }
+                    Ok(next) => Inner::Unique(next.to_unique()),
+                    Err(key) => {
+                        let unique = shape.to_unique();
+                        unique.insert_property_transition(key);
+                        Inner::Unique(unique)
+                    }
                 };
             }
             Inner::Unique(shape) => shape.insert_property_transition(key),

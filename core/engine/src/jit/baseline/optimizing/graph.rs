@@ -8323,7 +8323,10 @@ extern "C" fn write(
         let (_, shape_identity) = before.jit_identity();
         let epoch = watch.epoch();
         let invalidates = is_prototype || watch.contains_shape(shape_identity);
-        if let Some(chain_cell) = cached_chain
+        // A transition may cross a shape limit. A private layout must never
+        // be installed on a second receiver by a cached store.
+        if after.appends_to(&before)
+            && let Some(chain_cell) = cached_chain
             && let Ok(mut inner) = cache.inner.try_borrow_mut()
         {
             let before_addr = before.to_addr_usize();

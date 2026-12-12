@@ -36,7 +36,7 @@ impl PrototypeAddress {
 struct TransitionMap<T: Debug + Trace + Finalize> {
     map: FxHashMap<T, WeakGc<SharedShapeInner>>,
 
-    /// This counts the number of insertions after a prune operation.
+    /// Insertion attempts since the last prune, including rejected additions.
     insertion_count_since_prune: u8,
 }
 
@@ -50,14 +50,14 @@ impl<T: Debug + Trace + Finalize> Default for TransitionMap<T> {
 }
 
 impl<T: Debug + Trace + Finalize> TransitionMap<T> {
-    fn get_and_increment_count(&mut self) -> u8 {
-        let result = self.insertion_count_since_prune;
+    fn prune_if_due(&mut self) {
+        if self.insertion_count_since_prune == u8::MAX {
+            self.map.retain(|_, v| v.is_upgradable());
+        }
 
         // NOTE(HalidOdat): This is done so it overflows to 0, on every 256 insertion
         // operations. Fulfills the prune condition every 256 insertions.
         self.insertion_count_since_prune = self.insertion_count_since_prune.wrapping_add(1);
-
-        result
     }
 }
 
@@ -107,9 +107,7 @@ impl ForwardTransition {
         let mut this = self.inner.borrow_mut();
         let properties = this.properties.get_or_insert_with(Box::default);
 
-        if properties.get_and_increment_count() == u8::MAX {
-            properties.map.retain(|_, v| v.is_upgradable());
-        }
+        properties.prune_if_due();
 
         properties.map.insert(key, weak);
     }
@@ -120,9 +118,7 @@ impl ForwardTransition {
         let mut this = self.inner.borrow_mut();
         let prototypes = this.prototypes.get_or_insert_with(Box::default);
 
-        if prototypes.get_and_increment_count() == u8::MAX {
-            prototypes.map.retain(|_, v| v.is_upgradable());
-        }
+        prototypes.prune_if_due();
 
         prototypes.map.insert(PrototypeAddress::of(key), weak);
     }
@@ -146,6 +142,23 @@ impl ForwardTransition {
         let this = self.inner.borrow();
         let transitions = this.properties.as_ref()?;
         transitions.map.get(key).cloned()
+    }
+
+    /// A dynamic insertion may see a different key on every object.
+    /// Once a map is full, periodically retry pruning even if no new
+    /// transition can be inserted. Live transitions remain reusable.
+    pub(super) fn has_property_capacity(&self) -> bool {
+        // Allow one full pruning interval of distinct alternatives.
+        const LIMIT: usize = u8::MAX as usize + 1;
+        let mut this = self.inner.borrow_mut();
+        let Some(transitions) = this.properties.as_deref_mut() else {
+            return true;
+        };
+        if transitions.map.len() < LIMIT {
+            return true;
+        }
+        transitions.prune_if_due();
+        transitions.map.len() < LIMIT
     }
 
     /// Get the prototype transition recorded for the address of `key`, return [`None`] otherwise.
