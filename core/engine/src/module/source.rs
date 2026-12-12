@@ -465,7 +465,7 @@ impl SourceTextModule {
         }
 
         // 11. Let async be body Contains await.
-        let has_tla = contains(&source, ContainsSymbol::AwaitExpression);
+        let has_tla = contains(&source, ContainsSymbol::Await);
 
         // 12. Return Source Text Module Record {
         //     [[Realm]]: realm, [[Environment]]: empty, [[Namespace]]: empty, [[CycleRoot]]: empty,

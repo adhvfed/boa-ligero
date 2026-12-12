@@ -221,47 +221,49 @@ impl BuiltInConstructor for DateTimeFormat {
         // ChainDateTimeFormat ( dateTimeFormat, newTarget, this )
         // <https://tc39.es/ecma402/#sec-chaindatetimeformat>
 
-        let this = context.vm.stack.get_this(context.vm.frame());
-        let Some(this_obj) = this.as_object() else {
-            return Ok(date_time_format.into());
-        };
-
-        let constructor = context
-            .intrinsics()
-            .constructors()
-            .date_time_format()
-            .constructor();
-
         // 1. If newTarget is undefined and ? OrdinaryHasInstance(%Intl.DateTimeFormat%, this) is true, then
-        if new_target.is_undefined()
-            && JsValue::ordinary_has_instance(&constructor.into(), &this, context)?
-        {
-            let fallback_symbol = context
-                .intrinsics()
-                .objects()
-                .intl()
-                .borrow()
-                .data()
-                .fallback_symbol();
+        if new_target.is_undefined() {
+            let Some(this) = context.vm.native_constructor_this.clone() else {
+                return Ok(date_time_format.into());
+            };
+            let Some(this_obj) = this.as_object() else {
+                return Ok(date_time_format.into());
+            };
 
-            // a. Perform ? DefinePropertyOrThrow(this, %Intl%.[[FallbackSymbol]],
-            //    PropertyDescriptor{ [[Value]]: dateTimeFormat, [[Writable]]: false,
-            //    [[Enumerable]]: false, [[Configurable]]: false }).
-            this_obj.define_property_or_throw(
-                fallback_symbol,
-                PropertyDescriptor::builder()
-                    .value(date_time_format)
-                    .writable(false)
-                    .enumerable(false)
-                    .configurable(false),
-                context,
-            )?;
-            // b. Return this.
-            Ok(this)
-        } else {
-            // 4. Return dateTimeFormat.
-            Ok(date_time_format.into())
+            let constructor = context
+                .intrinsics()
+                .constructors()
+                .date_time_format()
+                .constructor();
+
+            if JsValue::ordinary_has_instance(&constructor.into(), &this, context)? {
+                let fallback_symbol = context
+                    .intrinsics()
+                    .objects()
+                    .intl()
+                    .borrow()
+                    .data()
+                    .fallback_symbol();
+
+                // a. Perform ? DefinePropertyOrThrow(this, %Intl%.[[FallbackSymbol]],
+                //    PropertyDescriptor{ [[Value]]: dateTimeFormat, [[Writable]]: false,
+                //    [[Enumerable]]: false, [[Configurable]]: false }).
+                this_obj.define_property_or_throw(
+                    fallback_symbol,
+                    PropertyDescriptor::builder()
+                        .value(date_time_format)
+                        .writable(false)
+                        .enumerable(false)
+                        .configurable(false),
+                    context,
+                )?;
+                // b. Return this.
+                return Ok(this);
+            }
         }
+
+        // 4. Return dateTimeFormat.
+        Ok(date_time_format.into())
     }
 }
 

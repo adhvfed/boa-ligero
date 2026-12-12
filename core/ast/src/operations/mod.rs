@@ -52,6 +52,8 @@ pub enum ContainsSymbol {
     YieldExpression,
     /// An await expression (`await 4`).
     AwaitExpression,
+    /// Any `await` construct (`await 4`, `for await`, `await using`) for `ModuleBody Contains await`.
+    Await,
     /// The new target expression (`new.target`).
     NewTarget,
     /// The body of a class definition.
@@ -150,6 +152,32 @@ where
                 return self.visit_contains_eval(
                     node.iterable_contains_direct_eval || node.contains_direct_eval,
                 );
+            }
+            if self.0 == ContainsSymbol::Await && node.r#await() {
+                return ControlFlow::Break(());
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_lexical_declaration(
+            &mut self,
+            node: &'ast LexicalDeclaration,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::Await && matches!(node, LexicalDeclaration::AwaitUsing(_))
+            {
+                return ControlFlow::Break(());
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_iterable_loop_initializer(
+            &mut self,
+            node: &'ast IterableLoopInitializer,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::Await
+                && matches!(node, IterableLoopInitializer::AwaitUsing(_))
+            {
+                return ControlFlow::Break(());
             }
             node.visit_with(self)
         }
@@ -385,7 +413,10 @@ where
         }
 
         fn visit_await(&mut self, node: &'ast Await) -> ControlFlow<Self::BreakTy> {
-            if self.0 == ContainsSymbol::AwaitExpression {
+            if matches!(
+                self.0,
+                ContainsSymbol::AwaitExpression | ContainsSymbol::Await
+            ) {
                 return ControlFlow::Break(());
             }
 

@@ -992,16 +992,19 @@ impl Locale {
 
         if let Some(nu) = loc.extensions.unicode.keywords.get(&key!("nu")) {
             let nu_str = nu.to_string();
-            if !nu_str.is_empty() {
-                return Ok(
-                    Array::create_array_from_list([js_string!(nu_str).into()], context).into(),
-                );
-            }
+            return Ok(Array::create_array_from_list([js_string!(nu_str).into()], context).into());
         }
 
         let prefs = icu_decimal::DecimalFormatterPreferences::from(loc);
         let ns = NumberFormat::resolve_numbering_system(context.intl_provider(), prefs)?;
-        Ok(Array::create_array_from_list([js_string!(ns.as_str()).into()], context).into())
+        let default_ns = ns.as_str();
+        let mut systems = vec![js_string!(default_ns).into()];
+        if let Some(native_ns) = info::native_numbering_system(loc)
+            && native_ns != default_ns
+        {
+            systems.push(js_string!(native_ns).into());
+        }
+        Ok(Array::create_array_from_list(systems, context).into())
     }
 
     /// [`Intl.Locale.prototype.getTextInfo ( )`][spec].
@@ -1021,11 +1024,10 @@ impl Locale {
                     "`Locale.prototype.getTextInfo` can only be called on a `Locale` object",
                 )
             })?;
-        let loc = &data.locale;
-
-        let dir = info::text_direction(loc, context.intl_provider())?;
+        let dir = info::text_direction(&data, context.intl_provider())?
+            .map_or(JsValue::undefined(), |d| js_string!(d).into());
         let obj = ObjectInitializer::new(context)
-            .property(js_string!("direction"), js_string!(dir), Attribute::all())
+            .property(js_string!("direction"), dir, Attribute::all())
             .build();
         Ok(obj.into())
     }

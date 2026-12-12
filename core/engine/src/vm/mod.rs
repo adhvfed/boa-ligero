@@ -211,6 +211,10 @@ pub struct Vm {
 
     pub(crate) shadow_stack: ShadowStack,
 
+    /// Original `this` value passed when a built-in constructor is invoked via `[[Call]]`
+    /// (e.g. `Intl.DateTimeFormat.call(obj)`), used by `ChainDateTimeFormat` / `ChainNumberFormat`.
+    pub(crate) native_constructor_this: Option<JsValue>,
+
     /// Where a JIT opcode shim stashes the [`CompletionRecord`] when an op
     /// returns `ControlFlow::Break` (the value can't cross the C ABI by return).
     /// The JIT trampoline retrieves it after a shim reports the break status.
@@ -979,6 +983,7 @@ impl Vm {
             host_call_depth: 0,
             nested_data_depth: 0,
             shadow_stack: ShadowStack::default(),
+            native_constructor_this: None,
             #[cfg(feature = "jit")]
             jit_pending: None,
             #[cfg(feature = "jit")]

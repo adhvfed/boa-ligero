@@ -380,15 +380,13 @@ impl DataView {
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(O, seq-cst).
-        // 5. If IsViewOutOfBounds(viewRecord) is true, throw a TypeError exception.
+        // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
         let buffer = view.viewed_array_buffer.as_buffer();
         let Some(slice) = buffer
             .bytes(Ordering::SeqCst)
             .filter(|s| !view.is_out_of_bounds(s.len()))
         else {
-            return Err(JsNativeError::typ()
-                .with_message("view out of bounds for its inner buffer")
-                .into());
+            return Ok(0.into());
         };
 
         // 6. Let size be GetViewByteLength(viewRecord).
@@ -425,15 +423,13 @@ impl DataView {
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
         let buffer = view.viewed_array_buffer.as_buffer();
         // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(O, seq-cst).
-        // 5. If IsViewOutOfBounds(viewRecord) is true, throw a TypeError exception.
+        // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
         if buffer
             .bytes(Ordering::SeqCst)
             .as_ref()
             .is_none_or(|b| view.is_out_of_bounds(b.len()))
         {
-            return Err(JsNativeError::typ()
-                .with_message("data view is outside the bounds of its inner buffer")
-                .into());
+            return Ok(0.into());
         }
 
         // 6. Let offset be O.[[ByteOffset]].

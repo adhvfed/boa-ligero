@@ -17,11 +17,49 @@ use icu_datetime::{
 };
 use icu_decimal::preferences::NumberingSystem;
 use icu_locale::{
-    Direction, Locale, LocaleExpander,
-    extensions::unicode::{Value, key},
-    subtags::{Region, language, region, script},
+    Direction, LanguageIdentifier, Locale, LocaleExpander,
+    extensions::unicode::{Key, Value, key},
+    subtags::{Language, Region, Variants, language, region, script},
 };
 use writeable::Writeable;
+
+use super::LocaleData;
+
+/// Extracts the region prefix from a Unicode subdivision keyword (`"rg"` or `"sd"`).
+fn subdivision_region(loc: &Locale, keyword: Key) -> Option<Region> {
+    let val = loc.extensions.unicode.keywords.get(&keyword)?;
+    let s = val.to_string();
+    let bytes = s.as_bytes();
+    let prefix = if bytes.len() >= 3 && bytes[0..3].iter().all(u8::is_ascii_digit) {
+        &s[..3]
+    } else if bytes.len() >= 2 && bytes[0..2].iter().all(u8::is_ascii_alphabetic) {
+        &s[..2]
+    } else {
+        return None;
+    };
+    prefix.parse::<Region>().ok()
+}
+
+/// Implements ECMA-402 `RegionPreference ( locale )`.
+fn region_preference(loc: &Locale, expander: &LocaleExpander) -> Region {
+    if let Some(rg_override) = subdivision_region(loc, key!("rg")) {
+        return rg_override;
+    }
+    if let Some(reg) = loc.id.region {
+        return reg;
+    }
+    if let Some(sd_region) = subdivision_region(loc, key!("sd")) {
+        return sd_region;
+    }
+    let mut id = loc.id.clone();
+    expander.maximize(&mut id);
+    if id.language.is_unknown() {
+        id.language = language!("en");
+        id.script.get_or_insert(script!("Latn"));
+        id.region.get_or_insert(region!("US"));
+    }
+    id.region.unwrap_or(region!("001"))
+}
 
 /// Returns the CLDR preferred calendar identifiers for `loc` when no explicit `-u-ca-`
 /// keyword is present.
@@ -29,32 +67,23 @@ pub(super) fn preferred_calendars(
     loc: &Locale,
     expander: &LocaleExpander,
 ) -> &'static [&'static str] {
-    let reg = loc.id.region.or_else(|| {
-        let mut id = loc.id.clone();
-        expander.maximize(&mut id);
-        if id.language.is_unknown() {
-            id.language = language!("en");
-            id.script.get_or_insert(script!("Latn"));
-            id.region.get_or_insert(region!("US"));
-        }
-        id.region
-    });
+    let reg = region_preference(loc, expander);
 
-    match reg.as_ref().map(Region::as_str) {
-        Some("TH") => &["buddhist", "gregory"],
-        Some("SA") => &["islamic-umalqura", "gregory"],
-        Some(
-            "AE" | "BH" | "DZ" | "EG" | "EH" | "IQ" | "JO" | "KW" | "LB" | "LY" | "MA" | "MR"
-            | "OM" | "PS" | "QA" | "SD" | "SY" | "TN" | "YE",
-        ) => &["gregory", "islamic-civil", "islamic-tbla"],
-        Some("AF" | "IR") => &["persian", "gregory", "islamic-civil", "islamic-tbla"],
-        Some("CN" | "CX" | "HK" | "MO" | "SG") => &["gregory", "chinese"],
-        Some("TW") => &["gregory", "roc", "chinese"],
-        Some("ET") => &["gregory", "ethiopic"],
-        Some("IL") => &["gregory", "hebrew"],
-        Some("IN") => &["gregory", "indian"],
-        Some("JP") => &["gregory", "japanese"],
-        Some("KR") => &["gregory", "dangi"],
+    match reg.as_str() {
+        "TH" => &["buddhist", "gregory"],
+        "SA" => &["islamic-umalqura", "gregory"],
+        "AE" | "BH" | "DZ" | "EG" | "EH" | "IQ" | "JO" | "KW" | "LB" | "LY" | "MA" | "MR"
+        | "OM" | "PS" | "QA" | "SD" | "SY" | "TN" | "YE" => {
+            &["gregory", "islamic-civil", "islamic-tbla"]
+        }
+        "AF" | "IR" => &["persian", "gregory", "islamic-civil", "islamic-tbla"],
+        "CN" | "CX" | "HK" | "MO" | "SG" => &["gregory", "chinese"],
+        "TW" => &["gregory", "roc", "chinese"],
+        "ET" => &["gregory", "ethiopic"],
+        "IL" => &["gregory", "hebrew"],
+        "IN" => &["gregory", "indian"],
+        "JP" => &["gregory", "japanese"],
+        "KR" => &["gregory", "dangi"],
         _ => &["gregory"],
     }
 }
@@ -116,7 +145,18 @@ impl writeable::PartsWrite for HourCycleProbe {
 
 /// Detects the preferred hour cycle for `loc` from bundled CLDR datetime patterns.
 pub(super) fn preferred_hour_cycle(loc: &Locale, provider: &IntlProvider) -> &'static str {
-    let mut prefs = DateTimeFormatterPreferences::from(loc);
+    let mut query_loc = loc.clone();
+    if let Ok(expander) = provider.locale_expander() {
+        let reg = region_preference(loc, expander);
+        if reg == region!("001") {
+            return "h23";
+        }
+        query_loc.id.region = Some(reg);
+    }
+    query_loc.extensions.unicode.keywords.remove(key!("rg"));
+    query_loc.extensions.unicode.keywords.remove(key!("sd"));
+
+    let mut prefs = DateTimeFormatterPreferences::from(&query_loc);
     prefs.hour_cycle = None;
     prefs.numbering_system = NumberingSystem::try_from(
         Value::try_from_str("latn").expect("'latn' is a valid BCP 47 value"),
@@ -153,13 +193,69 @@ pub(super) fn preferred_hour_cycle(loc: &Locale, provider: &IntlProvider) -> &'s
     }
 }
 
-/// Returns `"rtl"` or `"ltr"` for `loc` per ECMA-402 `CharacterDirectionOfLocale`.
-pub(super) fn text_direction(loc: &Locale, provider: &IntlProvider) -> JsResult<&'static str> {
+/// Returns `"rtl"`, `"ltr"`, or `None` for `data` per ECMA-402 `TextDirectionOfLocale`.
+pub(super) fn text_direction(
+    data: &LocaleData,
+    provider: &IntlProvider,
+) -> JsResult<Option<&'static str>> {
+    let resolved_script = if let Some(sc) = data.locale.id.script {
+        sc
+    } else if data.extended_language.is_some() {
+        return Ok(None);
+    } else {
+        let mut id = data.locale.id.clone();
+        let expander = provider.locale_expander()?;
+        expander.maximize(&mut id);
+        if id.language.is_unknown() {
+            id.language = language!("en");
+            id.script.get_or_insert(script!("Latn"));
+            id.region.get_or_insert(region!("US"));
+        }
+        let Some(sc) = id.script else {
+            return Ok(None);
+        };
+        sc
+    };
+
+    let script_only = LanguageIdentifier {
+        language: Language::UNKNOWN,
+        script: Some(resolved_script),
+        region: None,
+        variants: Variants::default(),
+    };
     let directionality = provider.locale_directionality()?;
-    Ok(match directionality.get(&loc.id) {
-        Some(Direction::RightToLeft) => "rtl",
-        _ => "ltr",
+    Ok(match directionality.get(&script_only) {
+        Some(Direction::RightToLeft) => Some("rtl"),
+        Some(Direction::LeftToRight) => Some("ltr"),
+        _ => None,
     })
+}
+
+/// Returns the CLDR native numbering system for `loc` when a locale defines a secondary
+/// native numbering system alongside its default.
+pub(super) fn native_numbering_system(loc: &Locale) -> Option<&'static str> {
+    if loc.id.region.is_some() {
+        return None;
+    }
+    match loc.id.language.as_str() {
+        "ar" => Some("arab"),
+        "hi" | "sa" => Some("deva"),
+        "fa" | "ps" | "ur" => Some("arabext"),
+        "bn" | "as" => Some("beng"),
+        "gu" => Some("gujr"),
+        "kn" => Some("knda"),
+        "ml" => Some("mlym"),
+        "or" => Some("orya"),
+        "pa" => Some("guru"),
+        "ta" => Some("tamldec"),
+        "te" => Some("telu"),
+        "th" => Some("thai"),
+        "lo" => Some("laoo"),
+        "km" => Some("khmr"),
+        "my" => Some("mymr"),
+        "bo" | "dz" => Some("tibt"),
+        _ => None,
+    }
 }
 
 const fn weekday_to_number(day: Weekday) -> u8 {
@@ -177,21 +273,10 @@ const fn weekday_to_number(day: Weekday) -> u8 {
 /// Returns `(first_day, weekend_days)` for `loc` per ECMA-402 `WeekInfoOfLocale`.
 pub(super) fn week_info(loc: &Locale, provider: &IntlProvider) -> JsResult<(u8, Vec<u8>)> {
     let mut query_loc = loc.clone();
-    if query_loc.id.region.is_none()
-        && !query_loc
-            .extensions
-            .unicode
-            .keywords
-            .contains_key(&key!("rg"))
-    {
-        let expander = provider.locale_expander()?;
-        expander.maximize(&mut query_loc.id);
-        if query_loc.id.language.is_unknown() {
-            query_loc.id.language = language!("en");
-            query_loc.id.script.get_or_insert(script!("Latn"));
-            query_loc.id.region.get_or_insert(region!("US"));
-        }
-    }
+    let expander = provider.locale_expander()?;
+    query_loc.id.region = Some(region_preference(loc, expander));
+    query_loc.extensions.unicode.keywords.remove(key!("rg"));
+    query_loc.extensions.unicode.keywords.remove(key!("sd"));
 
     let prefs = WeekPreferences::from(&query_loc);
     let info =

@@ -583,15 +583,20 @@ fn invoke_native(
         .shadow_stack
         .push_native(depth, function, caller_realm, native_source_info);
 
-    let this = if callee.is_constructor {
-        &JsValue::undefined()
+    let result = if callee.is_constructor {
+        let prev_this = context.vm.native_constructor_this.replace(this.clone());
+        let res = callee
+            .function
+            .call(&JsValue::undefined(), args, context)
+            .map_err(|err| context.native_function_threw(err));
+        context.vm.native_constructor_this = prev_this;
+        res
     } else {
-        this
+        callee
+            .function
+            .call(this, args, context)
+            .map_err(|err| context.native_function_threw(err))
     };
-    let result = callee
-        .function
-        .call(this, args, context)
-        .map_err(|err| context.native_function_threw(err));
 
     let mut caller_realm = context.vm.shadow_stack.pop_native();
     if switched {

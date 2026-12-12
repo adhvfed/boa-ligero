@@ -99,10 +99,19 @@ impl ClassSet {
         }
     }
 
-    fn union_operand(&mut self, operand: ClassSetOperand) {
+    fn union_operand(&mut self, operand: ClassSetOperand, icase: bool) {
         match operand {
             ClassSetOperand::ClassSetCharacter(c) => {
-                self.codepoints.add_one(c);
+                if icase {
+                    self.codepoints.add_set(unicode::add_icase_code_points(
+                        CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
+                            first: c,
+                            last: c,
+                        }])),
+                    ));
+                } else {
+                    self.codepoints.add_one(c);
+                }
             }
             ClassSetOperand::CharacterClassEscape(cps) => {
                 self.codepoints.add_set(cps);
@@ -111,15 +120,22 @@ impl ClassSet {
                 self.codepoints.add_set(class.codepoints);
                 self.alternatives.extend(class.alternatives);
             }
-            ClassSetOperand::ClassStringDisjunction(s) => {
-                self.alternatives.extend(s);
-            }
         }
     }
 
-    fn intersect_operand(&mut self, operand: ClassSetOperand) {
+    fn intersect_operand(&mut self, operand: ClassSetOperand, icase: bool) {
         match operand {
             ClassSetOperand::ClassSetCharacter(c) => {
+                if icase {
+                    let cps = unicode::add_icase_code_points(
+                        CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
+                            first: c,
+                            last: c,
+                        }])),
+                    );
+                    self.intersect_operand(ClassSetOperand::CharacterClassEscape(cps), false);
+                    return;
+                }
                 if self.codepoints.contains(c) {
                     self.codepoints =
                         CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
@@ -169,22 +185,22 @@ impl ClassSet {
                 self.alternatives.intersect(class.alternatives);
                 self.alternatives.extend(retained_alternatives);
             }
-            ClassSetOperand::ClassStringDisjunction(s) => {
-                let mut retained = CodePointSet::new();
-                for alternative in &s.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        retained.add_one(alternative[0]);
-                    }
-                }
-                self.codepoints = retained;
-                self.alternatives.intersect(s);
-            }
         }
     }
 
-    fn subtract_operand(&mut self, operand: ClassSetOperand) {
+    fn subtract_operand(&mut self, operand: ClassSetOperand, icase: bool) {
         match operand {
             ClassSetOperand::ClassSetCharacter(c) => {
+                if icase {
+                    let cps = unicode::add_icase_code_points(
+                        CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
+                            first: c,
+                            last: c,
+                        }])),
+                    );
+                    self.subtract_operand(ClassSetOperand::CharacterClassEscape(cps), false);
+                    return;
+                }
                 self.codepoints.remove(&[Interval { first: c, last: c }]);
                 self.alternatives
                     .remove(ClassSetAlternativeStrings(Vec::from([Vec::from([c])])));
@@ -217,16 +233,6 @@ impl ClassSet {
                 self.alternatives.remove(alternatives_removed);
                 self.alternatives.remove(class.alternatives);
             }
-            ClassSetOperand::ClassStringDisjunction(s) => {
-                let mut to_remove = CodePointSet::new();
-                for alternative in &s.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        to_remove.add_one(alternative[0]);
-                    }
-                }
-                self.codepoints.remove(to_remove.intervals());
-                self.alternatives.remove(s);
-            }
         }
     }
 }
@@ -237,7 +243,6 @@ enum ClassSetOperand {
     ClassSetCharacter(u32),
     CharacterClassEscape(CodePointSet),
     Class(ClassSet),
-    ClassStringDisjunction(ClassSetAlternativeStrings),
 }
 
 #[derive(Debug, Clone)]
@@ -1114,14 +1119,14 @@ where
         let op = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
-                result.union_operand(first);
+                result.union_operand(first, self.flags.icase);
                 return Ok(result);
             }
             Some(0x26 /* & */) => {
                 self.consume('&');
                 if self.peek() == Some(0x26 /* & */) {
                     self.consume('&');
-                    result.union_operand(first.clone());
+                    result.union_operand(first.clone(), self.flags.icase);
                     ClassSetOperator::Intersection
                 } else {
                     result.codepoints.add_one(0x26 /* & */);
@@ -1132,7 +1137,7 @@ where
                 self.consume('-');
                 if self.peek() == Some(0x2D /* - */) {
                     self.consume('-');
-                    result.union_operand(first.clone());
+                    result.union_operand(first.clone(), self.flags.icase);
                     ClassSetOperator::Subtraction
                 } else {
                     match first {
@@ -1145,7 +1150,14 @@ where
                             if first > last {
                                 return error("Invalid class set range");
                             }
-                            result.codepoints.add(Interval { first, last });
+                            let mut range_cps =
+                                CodePointSet::from_sorted_disjoint_intervals(Vec::from([
+                                    Interval { first, last },
+                                ]));
+                            if self.flags.icase {
+                                range_cps = unicode::add_icase_code_points(range_cps);
+                            }
+                            result.codepoints.add_set(range_cps);
                         }
                         _ => {
                             return error("Invalid class set range");
@@ -1155,7 +1167,7 @@ where
                 }
             }
             Some(_) => {
-                result.union_operand(first.clone());
+                result.union_operand(first.clone(), self.flags.icase);
                 ClassSetOperator::Union
             }
             None => {
@@ -1186,14 +1198,21 @@ where
                                 if first > last {
                                     return error("Invalid class set range");
                                 }
-                                result.codepoints.add(Interval { first, last });
+                                let mut range_cps =
+                                    CodePointSet::from_sorted_disjoint_intervals(Vec::from([
+                                        Interval { first, last },
+                                    ]));
+                                if self.flags.icase {
+                                    range_cps = unicode::add_icase_code_points(range_cps);
+                                }
+                                result.codepoints.add_set(range_cps);
                             }
                             _ => {
                                 return error("Invalid class set range");
                             }
                         };
                     } else {
-                        result.union_operand(operand);
+                        result.union_operand(operand, self.flags.icase);
                     }
                 }
             }
@@ -1201,7 +1220,7 @@ where
             ClassSetOperator::Intersection => {
                 loop {
                     let operand = self.consume_class_set_operand(negate_set)?;
-                    result.intersect_operand(operand);
+                    result.intersect_operand(operand, self.flags.icase);
                     match self.next() {
                         Some(0x5D /* ] */) => return Ok(result),
                         Some(0x26 /* & */) => {}
@@ -1217,7 +1236,7 @@ where
             ClassSetOperator::Subtraction => {
                 loop {
                     let operand = self.consume_class_set_operand(negate_set)?;
-                    result.subtract_operand(operand);
+                    result.subtract_operand(operand, self.flags.icase);
                     match self.next() {
                         Some(0x5D /* ] */) => return Ok(result),
                         Some(0x2D /* - */) => {}
@@ -1243,9 +1262,9 @@ where
             0x5B /* [ */ => {
                 self.consume('[');
                 let negate_set = self.try_consume('^');
-                let result = self.consume_class_set_expression(negate_set)?;
+                let mut result = self.consume_class_set_expression(negate_set)?;
                 if negate_set {
-                    result.codepoints.inverted();
+                    result.codepoints = result.codepoints.inverted();
                 }
                 Ok(Class(result))
             }
@@ -1265,24 +1284,33 @@ where
                         if !self.try_consume('{') {
                             return error("Invalid class set escape: expected {");
                         }
-                        let mut alternatives = Vec::new();
+                        let mut cs = ClassSet::new();
                         let mut alternative = Vec::new();
+                        let push_alt = |cs: &mut ClassSet, alt: &mut Vec<u32>, icase: bool| {
+                            if alt.len() == 1 {
+                                cs.codepoints.add_one(alt[0]);
+                            } else if !alt.is_empty() {
+                                let folded: Vec<u32> = if icase {
+                                    alt.iter().map(|&c| unicode::fold(c)).collect()
+                                } else {
+                                    alt.clone()
+                                };
+                                if !cs.alternatives.0.contains(&folded) {
+                                    cs.alternatives.0.push(folded);
+                                }
+                            }
+                            alt.clear();
+                        };
                         loop {
                             match self.peek() {
                                 Some(0x7D /* } */) => {
                                     self.consume('}');
-                                    if !alternative.is_empty() {
-                                        alternatives.push(alternative.clone());
-                                        alternative.clear();
-                                    }
+                                    push_alt(&mut cs, &mut alternative, self.flags.icase);
                                     break;
                                 }
                                 Some(0x7C /* | */) => {
                                     self.consume('|');
-                                    if !alternative.is_empty() {
-                                        alternatives.push(alternative.clone());
-                                        alternative.clear();
-                                    }
+                                    push_alt(&mut cs, &mut alternative, self.flags.icase);
                                 }
                                 Some(_) => {
                                     alternative.push(self.consume_class_set_character()?);
@@ -1292,7 +1320,10 @@ where
                                 }
                             }
                         }
-                        Ok(ClassStringDisjunction(ClassSetAlternativeStrings(alternatives)))
+                        if self.flags.icase && !cs.codepoints.is_empty() {
+                            cs.codepoints = unicode::add_icase_code_points(cs.codepoints);
+                        }
+                        Ok(Class(cs))
                     }
                     // CharacterClassEscape :: d
                     0x64 /* d */ => {
@@ -1317,7 +1348,11 @@ where
                     // CharacterClassEscape :: w
                     0x77 /* w */ => {
                         self.consume('w');
-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, true)))
+                        let mut cps = codepoints_from_class_positive(CharacterClassType::Words);
+                        if self.flags.icase {
+                            cps = unicode::add_icase_code_points(cps);
+                        }
+                        Ok(CharacterClassEscape(cps))
                     }
                     // CharacterClassEscape :: W
                     0x57 /* W */ => {
@@ -1332,12 +1367,33 @@ where
                     0x70 /* p */ => {
                         self.consume('p');
                         match self.try_consume_unicode_property_escape()? {
-                            PropertyEscapeKind::CharacterClass(cps) => {
+                            PropertyEscapeKind::CharacterClass(mut cps) => {
+                                if self.flags.icase {
+                                    cps = unicode::add_icase_code_points(cps);
+                                }
                                 Ok(CharacterClassEscape(cps))
                             }
                             PropertyEscapeKind::StringSet(_) if negate_set => error("Invalid character escape"),
                             PropertyEscapeKind::StringSet(strings) => {
-                                Ok(ClassStringDisjunction(ClassSetAlternativeStrings(strings.iter().map(|s| s.to_vec()).collect())))
+                                let mut cs = ClassSet::new();
+                                for s in strings {
+                                    if s.len() == 1 {
+                                        cs.codepoints.add_one(s[0]);
+                                    } else {
+                                        let folded: Vec<u32> = if self.flags.icase {
+                                            s.iter().map(|&c| unicode::fold(c)).collect()
+                                        } else {
+                                            s.to_vec()
+                                        };
+                                        if !cs.alternatives.0.contains(&folded) {
+                                            cs.alternatives.0.push(folded);
+                                        }
+                                    }
+                                }
+                                if self.flags.icase && !cs.codepoints.is_empty() {
+                                    cs.codepoints = unicode::add_icase_code_points(cs.codepoints);
+                                }
+                                Ok(Class(cs))
                             }
                         }
                     }
