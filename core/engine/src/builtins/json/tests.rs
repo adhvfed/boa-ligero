@@ -441,3 +441,62 @@ fn parsed_objects_keep_data_properties_when_layouts_repeat_or_diverge() {
         ),
     ]);
 }
+
+#[test]
+fn reviver_sources_follow_original_values_and_containers() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const seen = [];
+            JSON.parse('{"a":1,"b":-0,"c":{"v":42},"d":[7],"k":3,"k":3.0,"1":2e0}', function (key, value, ctx) {
+                if (key === "a") {
+                    this.b = 0;
+                    this.c = {v:42};
+                    this.d = [7];
+                }
+                if (typeof value === "number") seen.push([key, ctx.source]);
+                return value;
+            });
+        "#,
+        ),
+        TestAction::assert_eq(
+            "JSON.stringify(seen)",
+            js_str!(r#"[["1","2e0"],["a","1"],["b",null],["v",null],["0",null],["k","3.0"]]"#),
+        ),
+    ]);
+}
+
+#[test]
+fn json_preserves_lone_surrogates_and_distinct_keys() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const literal = '"\ud800"';
+            const escaped = '"\\ud800"';
+            const source = text => JSON.parse(text, (_, v, ctx) => ctx.source);
+            const seen = [];
+            JSON.parse('{"\\ud800":1.0,"\\\\uD800":1e0}', (key, value, ctx) => {
+                if (key) seen.push(ctx.source);
+                return value;
+            });
+        "#,
+        ),
+        TestAction::assert("source(literal) === literal && source(escaped) === escaped"),
+        TestAction::assert("seen.join() === '1.0,1e0'"),
+        TestAction::assert("JSON.stringify(JSON.rawJSON(literal)) === literal"),
+        TestAction::assert("JSON.stringify(JSON.rawJSON(escaped)) === escaped"),
+        TestAction::assert("JSON.stringify(JSON.rawJSON('1e500')) === '1e500'"),
+    ]);
+}
+
+#[test]
+fn raw_json_observes_the_execution_budget() {
+    let mut context = crate::Context::default();
+    context.set_instruction_budget(0);
+    let result = super::Json::raw_json(
+        &JsValue::undefined(),
+        &[js_string!("42").into()],
+        &mut context,
+    );
+    assert!(result.unwrap_err().as_engine().is_some());
+}

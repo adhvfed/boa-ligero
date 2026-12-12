@@ -13,6 +13,7 @@ use crate::{
 };
 
 use super::JsonNode;
+use rustc_hash::FxHashMap;
 
 /// Why the parser stopped.
 pub(super) enum Failure {
@@ -40,6 +41,10 @@ pub(super) struct Parsed {
 /// How many values the parser reads between two charges to the instruction
 /// budget.
 const CHARGE_INTERVAL: usize = 128;
+
+pub(super) const fn is_whitespace(unit: u32) -> bool {
+    matches!(unit, 0x09 | 0x0A | 0x0D | 0x20)
+}
 
 /// A code unit of the text. The text is Latin1 or UTF-16.
 trait Unit: Copy {
@@ -107,9 +112,7 @@ enum Open {
         object: JsObject,
         /// The key whose value is being read.
         key: PropertyKey,
-        /// The key as the reviver sees it.
-        key_text: String,
-        entries: Vec<(String, JsonNode)>,
+        entries: FxHashMap<PropertyKey, JsonNode>,
     },
 }
 
@@ -155,7 +158,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
 
     #[inline]
     fn skip_whitespace(&mut self) {
-        while let Some(0x09 | 0x0A | 0x0D | 0x20) = self.peek() {
+        while self.peek().is_some_and(is_whitespace) {
             self.position += 1;
         }
     }
@@ -218,16 +221,17 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                         self.position += 1;
                         self.count_value()?;
                         Item {
+                            node: self
+                                .want_source
+                                .then(|| JsonNode::Object(object.clone(), FxHashMap::default())),
                             value: object.into(),
-                            node: self.want_source.then(|| JsonNode::Object(Vec::new())),
                         }
                     } else {
-                        let (key, key_text) = self.read_key()?;
+                        let key = self.read_key()?;
                         open.push(Open::Object {
                             object,
                             key,
-                            key_text,
-                            entries: Vec::new(),
+                            entries: FxHashMap::default(),
                         });
                         continue;
                     }
@@ -244,8 +248,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             self.context,
                         );
                         Item {
+                            node: self
+                                .want_source
+                                .then(|| JsonNode::Array(array.clone(), Vec::new())),
                             value: array.into(),
-                            node: self.want_source.then(|| JsonNode::Array(Vec::new())),
                         }
                     } else {
                         open.push(Open::Array {
@@ -259,19 +265,13 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     let start = self.position;
                     let string = self.read_string()?;
                     self.count_value()?;
-                    Item {
-                        value: string.into(),
-                        node: self.source_of(start),
-                    }
+                    self.primitive(start, string.into())
                 }
                 Some(0x2D | 0x30..=0x39) => {
                     let start = self.position;
                     let number = self.read_number()?;
                     self.count_value()?;
-                    Item {
-                        value: number,
-                        node: self.source_of(start),
-                    }
+                    self.primitive(start, number)
                 }
                 Some(0x74) => self.read_literal(b"true", JsValue::from(true))?,
                 Some(0x66) => self.read_literal(b"false", JsValue::from(false))?,
@@ -305,8 +305,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 let array = Array::create_array_from_list(values, self.context);
                                 self.count_value()?;
                                 item = Item {
+                                    node: self
+                                        .want_source
+                                        .then(|| JsonNode::Array(array.clone(), nodes)),
                                     value: array.into(),
-                                    node: self.want_source.then_some(JsonNode::Array(nodes)),
                                 };
                             }
                             _ => return Err(Failure::Syntax),
@@ -315,7 +317,6 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     Some(Open::Object {
                         object,
                         key,
-                        key_text,
                         entries,
                     }) => {
                         // A parsed object is an extensible ordinary object until the
@@ -334,7 +335,8 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             )?;
                         }
                         if let Some(node) = item.node {
-                            entries.push((std::mem::take(key_text), node));
+                            // The last occurrence of a duplicate name supplies its source.
+                            entries.insert(key.clone(), node);
                         }
                         self.skip_whitespace();
                         match self.peek() {
@@ -342,13 +344,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 // `,`
                                 self.position += 1;
                                 self.skip_whitespace();
-                                let (next_key, next_text) = self.read_key()?;
-                                let Some(Open::Object { key, key_text, .. }) = open.last_mut()
-                                else {
-                                    unreachable!("the last open item is an object");
-                                };
-                                *key = next_key;
-                                *key_text = next_text;
+                                *key = self.read_key()?;
                                 break;
                             }
                             Some(0x7D) => {
@@ -362,8 +358,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 };
                                 self.count_value()?;
                                 item = Item {
+                                    node: self
+                                        .want_source
+                                        .then(|| JsonNode::Object(object.clone(), entries)),
                                     value: object.into(),
-                                    node: self.want_source.then_some(JsonNode::Object(entries)),
                                 };
                             }
                             _ => return Err(Failure::Syntax),
@@ -386,18 +384,16 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         })
     }
 
-    /// The source text of the primitive value that starts at `start` and ends
-    /// at the position, if the caller wants it.
-    fn source_of(&self, start: usize) -> Option<JsonNode> {
-        self.want_source.then(|| {
-            let mut text = Vec::with_capacity(self.position - start);
-            T::append(&self.text[start..self.position], &mut text);
-            JsonNode::Primitive(String::from_utf16_lossy(&text))
-        })
+    /// Preserve the exact code units, including escapes and lone surrogates.
+    fn primitive(&self, start: usize, value: JsValue) -> Item {
+        let node = self.want_source.then(|| {
+            JsonNode::Primitive(value.clone(), T::string(&self.text[start..self.position]))
+        });
+        Item { value, node }
     }
 
     /// Reads `"key":` and the white space after it.
-    fn read_key(&mut self) -> Result<(PropertyKey, String), Failure> {
+    fn read_key(&mut self) -> Result<PropertyKey, Failure> {
         if self.peek() != Some(0x22) {
             return Err(Failure::Syntax);
         }
@@ -407,12 +403,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             return Err(Failure::Syntax);
         }
         self.position += 1;
-        let key_text = if self.want_source {
-            key.to_std_string_escaped()
-        } else {
-            String::new()
-        };
-        Ok((PropertyKey::from(key), key_text))
+        Ok(PropertyKey::from(key))
     }
 
     fn read_literal(&mut self, word: &[u8], value: JsValue) -> Result<Item, Failure> {
@@ -430,10 +421,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         let start = self.position;
         self.position = end;
         self.count_value()?;
-        Ok(Item {
-            value,
-            node: self.source_of(start),
-        })
+        Ok(self.primitive(start, value))
     }
 
     /// Reads a string, and the quotes around it. The position is at the

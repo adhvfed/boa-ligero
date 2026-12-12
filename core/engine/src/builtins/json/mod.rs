@@ -15,7 +15,7 @@
 
 use std::{borrow::Cow, iter::once};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use boa_gc::{Finalize, Trace};
 use boa_macros::utf16;
@@ -30,7 +30,7 @@ use crate::{
     error::JsNativeError,
     js_string,
     object::{IntegrityLevel, JsObject, internal_methods::InternalMethodPropertyContext},
-    property::{Attribute, PropertyNameKind},
+    property::{Attribute, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::{CodePoint, StaticJsStrings},
     symbol::JsSymbol,
@@ -54,17 +54,13 @@ mod tests;
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct RawJson;
 
-/// A tree node representing the structure of parsed JSON, preserving source
-/// text spans for primitive values. Used to provide `context.source` to
-/// the reviver function in `JSON.parse`.
+/// Snapshot of the parsed value for a reviver. An earlier callback may
+/// replace an entire subtree, even with one containing identical leaves.
 #[derive(Debug)]
 enum JsonNode {
-    /// A primitive value (string, number, boolean, null) with its original source text.
-    Primitive(String),
-    /// An array of child nodes.
-    Array(Vec<JsonNode>),
-    /// An object with key-value pairs.
-    Object(Vec<(String, JsonNode)>),
+    Primitive(JsValue, JsString),
+    Array(JsObject, Vec<JsonNode>),
+    Object(JsObject, FxHashMap<PropertyKey, JsonNode>),
 }
 
 impl Drop for JsonNode {
@@ -82,9 +78,9 @@ impl Drop for JsonNode {
 /// Moves the children of `node` to `pending`.
 fn take_children(node: &mut JsonNode, pending: &mut Vec<JsonNode>) {
     match node {
-        JsonNode::Primitive(_) => {}
-        JsonNode::Array(children) => pending.append(children),
-        JsonNode::Object(entries) => pending.extend(entries.drain(..).map(|(_, child)| child)),
+        JsonNode::Primitive(..) => {}
+        JsonNode::Array(_, children) => pending.append(children),
+        JsonNode::Object(_, entries) => pending.extend(entries.drain().map(|(_, child)| child)),
     }
 }
 
@@ -156,11 +152,7 @@ impl Json {
         //
         // The parser builds the value directly. It keeps the arrays and objects that it has
         // opened in the heap, so the nesting of the text does not use native stack.
-        let parsed = match parse::parse(json_string.as_str(), has_reviver, context) {
-            Ok(parsed) => parsed,
-            Err(parse::Failure::Syntax) => return Err(syntax_error(&json_string)),
-            Err(parse::Failure::Engine(error)) => return Err(error),
-        };
+        let parsed = Self::parse_text(&json_string, has_reviver, context)?;
         let unfiltered = parsed.value;
         let source_tree = parsed.source;
 
@@ -187,6 +179,18 @@ impl Json {
             // a. Return unfiltered.
             Ok(unfiltered)
         }
+    }
+
+    /// Use the same ECMAScript grammar and execution limits for both JSON entry points.
+    fn parse_text(
+        text: &JsString,
+        want_source: bool,
+        context: &mut Context,
+    ) -> JsResult<parse::Parsed> {
+        parse::parse(text.as_str(), want_source, context).map_err(|error| match error {
+            parse::Failure::Syntax => syntax_error(text),
+            parse::Failure::Engine(error) => error,
+        })
     }
 
     /// `25.5.1.1 InternalizeJSONProperty ( holder, name, reviver )`
@@ -227,7 +231,11 @@ impl Json {
                 // iii. Repeat, while I < len,
                 let len = obj.length_of_array_like(context)? as i64;
                 let children = match source_node {
-                    Some(JsonNode::Array(children)) => Some(children),
+                    Some(JsonNode::Array(original, children))
+                        if JsObject::equals(original, &obj) =>
+                    {
+                        Some(children)
+                    }
                     _ => None,
                 };
                 for i in 0..len {
@@ -262,7 +270,11 @@ impl Json {
                 // i. Let keys be ? EnumerableOwnPropertyNames(val, key).
                 let keys = obj.enumerable_own_property_names(PropertyNameKind::Key, context)?;
                 let entries = match source_node {
-                    Some(JsonNode::Object(entries)) => Some(entries),
+                    Some(JsonNode::Object(original, entries))
+                        if JsObject::equals(original, &obj) =>
+                    {
+                        Some(entries)
+                    }
                     _ => None,
                 };
 
@@ -273,9 +285,7 @@ impl Json {
                         .as_string()
                         .js_expect("EnumerableOwnPropertyNames only returns strings")?;
 
-                    let p_std = p.to_std_string_escaped();
-                    let child_node =
-                        entries.and_then(|e| e.iter().rfind(|(k, _)| k == &p_std).map(|(_, v)| v));
+                    let child_node = entries.and_then(|e| e.get(&PropertyKey::from(p.clone())));
 
                     // 1. Let newElement be ? InternalizeJSONProperty(val, P, reviver).
                     let new_element = Self::internalize_json_property(
@@ -309,41 +319,10 @@ impl Json {
         // Per spec, source is only provided when the value is still the same
         // primitive that was produced by parsing the original JSON text.
         let ctx_obj = JsObject::with_object_proto(context.intrinsics());
-        if let Some(JsonNode::Primitive(source_text)) = source_node {
-            // Check if the current value matches what the source text produces.
-            // If the reviver modified the value, it won't match and we skip source.
-            let value_matches = match source_text.as_str() {
-                "null" => val.is_null(),
-                "true" => val.as_boolean() == Some(true),
-                "false" => val.as_boolean() == Some(false),
-                s if s.starts_with('"') => {
-                    // String: compare parsed string value
-                    if let Some(js_str) = val.as_string() {
-                        serde_json::from_str::<String>(s)
-                            .is_ok_and(|parsed| js_str.to_std_string_escaped() == parsed)
-                    } else {
-                        false
-                    }
-                }
-                s => {
-                    // Number: compare parsed number value
-                    // Exact comparison is intentional: we want to detect if the
-                    // value was replaced by the reviver, not approximate equality.
-                    #[allow(clippy::float_cmp)]
-                    if let Some(n) = val.as_number() {
-                        s.parse::<f64>().is_ok_and(|parsed| n == parsed)
-                    } else {
-                        false
-                    }
-                }
-            };
-            if value_matches {
-                ctx_obj.create_data_property_or_throw(
-                    js_string!("source"),
-                    JsValue::from(js_string!(source_text.as_str())),
-                    context,
-                )?;
-            }
+        if let Some(JsonNode::Primitive(original, source)) = source_node
+            && JsValue::same_value(original, &val)
+        {
+            ctx_obj.create_data_property_or_throw(js_string!("source"), source.clone(), context)?;
         }
 
         // 3. Return ? Call(reviver, holder, « name, val, context »).
@@ -374,41 +353,27 @@ impl Json {
         //    either the first or last code unit of jsonString is any of 0x0009
         //    (CHARACTER TABULATION), 0x000A (LINE FEED), 0x000D (CARRIAGE RETURN), or
         //    0x0020 (SPACE).
-        let std_string = json_string
-            .to_std_string()
-            .map_err(|e| JsNativeError::syntax().with_message(e.to_string()))?;
-
-        if std_string.is_empty() {
+        let Some(first) = json_string.code_unit_at(0) else {
             return Err(JsNativeError::syntax()
                 .with_message("JSON.rawJSON text must not be the empty string")
                 .into());
-        }
-
-        let first = std_string.as_bytes()[0];
-        let last = std_string.as_bytes()[std_string.len() - 1];
-        if matches!(first, b'\t' | b'\n' | b'\r' | b' ')
-            || matches!(last, b'\t' | b'\n' | b'\r' | b' ')
-        {
+        };
+        let last = json_string
+            .code_unit_at(json_string.len() - 1)
+            .expect("nonempty JSON text");
+        if parse::is_whitespace(u32::from(first)) || parse::is_whitespace(u32::from(last)) {
             return Err(JsNativeError::syntax()
                 .with_message("JSON.rawJSON text must not start or end with whitespace")
                 .into());
         }
 
-        // 3. Parse StringToCodePoints(jsonString) as a JSON text as specified in ECMA-404.
-        //    Throw a SyntaxError exception if it is not a valid JSON text as defined in that
-        //    specification, or if its outermost value is an object or array.
-        let parsed: serde_json::Value = serde_json::from_str(&std_string)
-            .map_err(|e| JsNativeError::syntax().with_message(e.to_string()))?;
-
-        // Must not be an object or array
-        match parsed {
-            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                return Err(JsNativeError::syntax()
-                    .with_message("JSON.rawJSON text must not be an object or array")
-                    .into());
-            }
-            _ => {}
+        // With leading whitespace excluded, reject containers before allocating them.
+        if matches!(first, 0x7B | 0x5B) {
+            return Err(JsNativeError::syntax()
+                .with_message("JSON.rawJSON text must not be an object or array")
+                .into());
         }
+        Self::parse_text(&json_string, false, context)?;
 
         // 3. Let internalSlotsList be « [[IsRawJSON]] ».
         // 4. Let obj be OrdinaryObjectCreate(null, internalSlotsList).
