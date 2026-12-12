@@ -1,6 +1,4 @@
-// Sum a numeric array. Tests:
-//  - dense array element access (no IC needed; index op)
-//  - Smi arithmetic in the accumulator
+// Sum dense integer elements with signed 32-bit arithmetic.
 
 const SIZE = 10_000;
 const arr = new Array(SIZE);
@@ -15,7 +13,8 @@ function main() {
     for (let i = 0; i < SIZE; i++) {
       sum = (sum + arr[i]) | 0;
     }
-    total = (total ^ sum) | 0;
+    // XOR cancels identical sums in pairs. Keep every run in the checksum.
+    total = (total + sum) | 0;
   }
   return total;
 }
