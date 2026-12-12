@@ -560,8 +560,9 @@ where
                 cursor.advance(interner);
                 return Ok((None, None));
             }
-            TokenKind::IdentifierName((Sym::STATIC, ContainsEscapeSequence(contains_escape))) => {
-                let contains_escape = *contains_escape;
+            // Escaped names are ordinary property names. Field parsing below
+            // handles semicolon insertion, including after a line break.
+            TokenKind::IdentifierName((Sym::STATIC, ContainsEscapeSequence(false))) => {
                 let token = cursor.peek(1, interner).or_abrupt()?;
                 match token.kind() {
                     TokenKind::IdentifierName(_)
@@ -574,12 +575,6 @@ where
                     | TokenKind::Punctuator(
                         Punctuator::OpenBracket | Punctuator::Mul | Punctuator::OpenBlock,
                     ) => {
-                        if contains_escape {
-                            return Err(Error::general(
-                                "keyword must not contain escaped characters",
-                                token.span().start(),
-                            ));
-                        }
                         // this "static" is a keyword.
                         cursor.advance(interner);
                         true
@@ -590,15 +585,29 @@ where
             _ => false,
         };
 
-        let is_keyword = !matches!(
-            cursor.peek(1, interner).or_abrupt()?.kind(),
-            TokenKind::Punctuator(
-                Punctuator::Assign
-                    | Punctuator::CloseBlock
-                    | Punctuator::OpenParen
-                    | Punctuator::Semicolon
+        // Only async methods disallow a line terminator after the modifier.
+        // A newline can still precede the parameters of a method named async.
+        let following = match cursor.peek(0, interner).or_abrupt()?.kind() {
+            TokenKind::Keyword((Keyword::Async, false)) => {
+                cursor.peek_following_no_skip_line_term(interner)?
+            }
+            TokenKind::IdentifierName((Sym::GET | Sym::SET, ContainsEscapeSequence(false))) => {
+                cursor.peek(1, interner)?
+            }
+            _ => None,
+        };
+        let is_keyword = following.is_some_and(|token| {
+            !matches!(
+                token.kind(),
+                TokenKind::LineTerminator
+                    | TokenKind::Punctuator(
+                        Punctuator::Assign
+                            | Punctuator::CloseBlock
+                            | Punctuator::OpenParen
+                            | Punctuator::Semicolon
+                    )
             )
-        );
+        });
 
         let token = cursor.peek(0, interner).or_abrupt()?;
         let start_linear_span = token.linear_span();
@@ -780,15 +789,8 @@ where
                     start_linear_pos,
                 ))
             }
-            TokenKind::Keyword((Keyword::Async, true)) if is_keyword => {
-                return Err(Error::general(
-                    "Keyword must not contain escaped characters",
-                    token.span().start(),
-                ));
-            }
             TokenKind::Keyword((Keyword::Async, false)) if is_keyword => {
                 cursor.advance(interner);
-                cursor.peek_expect_no_lineterminator(0, "Async object methods", interner)?;
                 let token = cursor.peek(0, interner).or_abrupt()?;
                 match token.kind() {
                     TokenKind::Punctuator(Punctuator::Mul) => {
@@ -895,14 +897,6 @@ where
                         ))
                     }
                 }
-            }
-            TokenKind::IdentifierName((Sym::GET | Sym::SET, ContainsEscapeSequence(true)))
-                if is_keyword =>
-            {
-                return Err(Error::general(
-                    "keyword must not contain escaped characters",
-                    token.span().start(),
-                ));
             }
             TokenKind::IdentifierName((Sym::GET, ContainsEscapeSequence(false))) if is_keyword => {
                 cursor.advance(interner);

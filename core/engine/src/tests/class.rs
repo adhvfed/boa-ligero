@@ -445,3 +445,48 @@ fn super_in_an_instance_field_initializer_reads_the_parent_prototype() {
         TestAction::assert("new Base().x"),
     ]);
 }
+
+#[test]
+fn class_fields_with_escaped_modifier_names() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class C {
+                g\u0065t /*
+                */ value = 1
+                s\u0065t
+                *items() { yield this.value }
+                static \u0061sync
+                ["next"] = 2
+                stati\u{63}
+                #private = 3
+                read() { return this.#private }
+            }
+            const c = new C();
+        "#}),
+        TestAction::assert_eq(
+            "Object.keys(c).join()",
+            js_str!("get,value,set,next,static"),
+        ),
+        TestAction::assert_eq("Object.keys(C).join()", js_str!("async")),
+        TestAction::assert_eq("c.items().next().value + c.next + c.read()", 6),
+    ]);
+}
+
+#[test]
+fn class_method_modifier_line_breaks() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            class C {
+                async
+                *items() { yield 1 }
+                static async
+                () { return 2 }
+                get
+                value() { return 3 }
+            }
+            const c = new C();
+        "#}),
+        TestAction::assert_eq("Object.keys(c).join()", js_str!("async")),
+        TestAction::assert_eq("c.items().next().value + C.async() + c.value", 6),
+    ]);
+}

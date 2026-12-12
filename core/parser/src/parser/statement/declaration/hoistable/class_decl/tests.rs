@@ -260,3 +260,10 @@ fn check_non_reserved_keyword_as_identifier() {
         interner,
     );
 }
+
+#[test]
+fn escaped_class_modifiers_require_field_separator() {
+    for name in [r"g\u0065t", r"s\u0065t", r"\u0061sync", r"stati\u{63}"] {
+        crate::parser::tests::check_invalid_script(&format!("class C {{ {name} method() {{}} }}"));
+    }
+}
