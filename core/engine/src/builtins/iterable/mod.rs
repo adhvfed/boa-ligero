@@ -702,8 +702,7 @@ impl IteratorRecord {
 
     /// `IteratorStepValue ( iteratorRecord )`
     ///
-    /// Updates the `IteratorRecord` and returns `Some(value)` if the next result record returned
-    /// `done: true`, otherwise returns `None`.
+    /// Returns `Some(value)` for a yielded value and `None` when the iterator is done.
     ///
     /// More information:
     ///  - [ECMA reference][spec]

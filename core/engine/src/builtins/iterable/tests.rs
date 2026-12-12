@@ -778,3 +778,98 @@ fn iterator_join_errors() {
         ),
     ]);
 }
+
+#[test]
+#[cfg(feature = "experimental")]
+fn chunks_and_windows_grow_lazily_and_yield_independent_arrays() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const values = [1, 2, 3, 4, 5];
+            const chunks = values.values().chunks(2);
+            const windows = values.values().windows(3, "allow-partial");
+            const first = windows.next().value;
+            first[1] = 99;
+        "#,
+        ),
+        TestAction::assert_eq(
+            "JSON.stringify(chunks.toArray())",
+            js_str!("[[1,2],[3,4],[5]]"),
+        ),
+        TestAction::assert_eq(
+            "JSON.stringify(windows.toArray())",
+            js_str!("[[2,3,4],[3,4,5]]"),
+        ),
+        TestAction::assert("values.values().windows(2 ** 32 - 1).next().done"),
+        TestAction::assert_eq("values.values().chunks(2 ** 32 - 1).next().value.length", 5),
+        TestAction::assert_eq(
+            "values.values().windows(2 ** 32 - 1, 'allow-partial').next().value.length",
+            5,
+        ),
+    ]);
+}
+
+#[test]
+#[cfg(feature = "experimental")]
+fn chunking_closes_only_active_sources() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            let closed = 0;
+            function source() {
+                let i = 0;
+                return {
+                    __proto__: Iterator.prototype,
+                    next() { return { done: i === 2, value: i++ }; },
+                    return() { ++closed; return {}; }
+                };
+            }
+            let partial = source().windows(3, "allow-partial");
+            partial.next();
+            partial.return();
+            let chunk = source().chunks(3);
+            chunk.next();
+            chunk.return();
+        "#,
+        ),
+        TestAction::assert_eq("closed", 0),
+        TestAction::run(
+            "let full = source().windows(2); full.next(); full.return(); full.return();",
+        ),
+        TestAction::assert_eq("closed", 1),
+        TestAction::run("source().chunks(2).return()"),
+        TestAction::assert_eq("closed", 2),
+    ]);
+}
+
+#[test]
+#[cfg(feature = "experimental")]
+fn chunking_charges_each_step_and_closes_on_loop_limit() {
+    use crate::error::RuntimeLimitError;
+
+    run_test_actions([
+        TestAction::run(
+            r#"
+            let closed = 0;
+            const source = {
+                __proto__: Iterator.prototype,
+                next() { return { done: false, value: 1 }; },
+                return() { ++closed; return {}; }
+            };
+        "#,
+        ),
+        TestAction::inspect_context(|context| {
+            context.runtime_limits_mut().set_loop_iteration_limit(3);
+        }),
+        TestAction::assert_eq("source.windows(3).next().value.length", 3),
+        TestAction::assert_runtime_limit_error(
+            "source.chunks(4).next()",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_runtime_limit_error(
+            "source.windows(4).next()",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_eq("closed", 2),
+    ]);
+}

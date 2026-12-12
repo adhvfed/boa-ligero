@@ -49,6 +49,8 @@ macro_rules! if_abrupt_close_iterator {
     };
 }
 
+#[cfg(feature = "experimental")]
+mod chunking;
 mod concat;
 mod drop;
 mod filter;
@@ -57,6 +59,8 @@ mod map;
 mod take;
 mod zip;
 
+#[cfg(feature = "experimental")]
+pub(crate) use chunking::Chunking;
 pub(crate) use concat::{Concat, IterableRecord};
 pub(crate) use drop::Drop;
 pub(crate) use filter::Filter;
@@ -336,7 +340,7 @@ impl IteratorHelper {
 
     /// Creates a new `IteratorHelper` object.
     pub(crate) fn create(op: NativeCoroutine, context: &mut Context) -> JsObject {
-        // All eager iterators follow the following steps:
+        // Lazy iterator helpers follow the following steps:
         //
         // i. Let result be CreateIteratorFromClosure(
         //         closure, "Iterator Helper",

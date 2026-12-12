@@ -68,6 +68,8 @@ impl IntrinsicObject for Iterator {
 
         #[cfg(feature = "experimental")]
         let builder = builder
+            .static_method(Self::chunks, js_string!("chunks"), 1)
+            .static_method(Self::windows, js_string!("windows"), 1)
             .static_method(Self::includes, js_string!("includes"), 1)
             .static_method(Self::join, js_string!("join"), 1);
 
@@ -485,6 +487,71 @@ impl Iterator {
 
         // 9. Return result.
         Ok(helper.into())
+    }
+
+    /// [`Iterator.prototype.chunks ( chunkSize )`](https://tc39.es/proposal-iterator-chunking/#sec-iterator.prototype.chunks)
+    #[cfg(feature = "experimental")]
+    fn chunks(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        Self::chunked(this, args.get_or_undefined(0), None, context)
+    }
+
+    /// [`Iterator.prototype.windows ( windowSize [ , undersized ] )`](https://tc39.es/proposal-iterator-chunking/#sec-iterator.prototype.windows)
+    #[cfg(feature = "experimental")]
+    fn windows(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        Self::chunked(
+            this,
+            args.get_or_undefined(0),
+            Some(args.get_or_undefined(1)),
+            context,
+        )
+    }
+
+    /// Only windows have an undersized mode. Validate it after the size and
+    /// before reading `next`, even if either argument is an object.
+    #[cfg(feature = "experimental")]
+    fn chunked(
+        this: &JsValue,
+        size: &JsValue,
+        window_mode: Option<&JsValue>,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        use iterator_helper::Chunking;
+
+        let obj = this
+            .as_object()
+            .ok_or_else(|| js_error!(TypeError: "Iterator receiver must be an object"))?;
+        let iterated = IteratorRecord::new(obj, JsValue::undefined());
+        let Some(size) = size.as_number().filter(|&n| Number::is_float_integer(n)) else {
+            return iterated.close(
+                Err(js_error!(TypeError: "Size must be an integral number")),
+                context,
+            );
+        };
+        if !(1.0..=f64::from(u32::MAX)).contains(&size) {
+            return iterated.close(
+                Err(js_error!(RangeError: "Size must be between 1 and 2^32 - 1")),
+                context,
+            );
+        }
+
+        let policy = match window_mode {
+            None => Chunking::Chunks,
+            Some(mode) if mode.is_undefined() || *mode == js_string!("only-full").into() => {
+                Chunking::Windows {
+                    allow_partial: false,
+                }
+            }
+            Some(mode) if *mode == js_string!("allow-partial").into() => Chunking::Windows {
+                allow_partial: true,
+            },
+            Some(_) => {
+                let error =
+                    js_error!(TypeError: "Window mode must be 'only-full' or 'allow-partial'");
+                return iterated.close(Err(error), context);
+            }
+        };
+        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        Ok(IteratorHelper::create(policy.coroutine(iterated, size as usize), context).into())
     }
 
     // ==================== Prototype Methods — Eager (Consuming) ====================
