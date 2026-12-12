@@ -676,7 +676,7 @@ impl CascadeSink {
         let node: GcErasedPointer = gc.inner_ptr.cast();
         let cur = self.cur.get();
         if cur < self.end {
-            prefetch_write(node.as_ptr().cast::<u8>());
+            prefetch_cascade_target(node);
             // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
             unsafe {
                 cur.write(node);
@@ -701,6 +701,17 @@ impl CascadeSink {
             end: self.end,
         }
     }
+}
+
+/// The drain updates the header and, for the last reference, immediately
+/// visits the payload. Fetch both while processing the parent. As in the
+/// tracer, the second hint may point past a small box and is never dereferenced.
+#[inline]
+fn prefetch_cascade_target(node: GcErasedPointer) {
+    let header = node.as_ptr().cast::<u8>();
+    prefetch_write(header);
+    #[cfg(target_arch = "x86_64")]
+    prefetch_read(header.wrapping_add(64));
 }
 
 /// Register-resident write cursor into [`CascadeSink`].
@@ -773,7 +784,7 @@ impl CascadeCursor<'_> {
     #[inline(always)]
     fn finalize_erased_ptr(&mut self, node: GcErasedPointer) {
         if self.cur < self.end {
-            prefetch_write(node.as_ptr().cast::<u8>());
+            prefetch_cascade_target(node);
             // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer.
             unsafe {
                 self.cur.write(node);

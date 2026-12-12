@@ -154,6 +154,40 @@ fn weak_js_object_upgrades_with_the_original_type() {
 }
 
 #[test]
+fn shared_tails_survive_collection_and_slot_reuse() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function chain(tail, length) {
+                for (let i = 0; i < length; ++i) tail = { value: i, next: tail };
+                return tail;
+            }
+            const sentinel = {};
+            const kept = [];
+            for (let i = 0; i < 128; ++i) {
+                const tail = chain(sentinel, 4);
+                kept.push(chain(tail, 2));
+                chain(tail, 32);
+            }
+        "#}),
+        TestAction::inspect_context(|_| boa_gc::force_collect_young()),
+        // Refill the slots released by the discarded branches, keeping the
+        // replacements live while checking the original shared tails.
+        TestAction::run("const replacement = chain(null, 4096);"),
+        TestAction::inspect_context(|_| boa_gc::force_collect()),
+        TestAction::assert(indoc! {r#"
+            kept.every(node => {
+                for (const value of [1, 0, 3, 2, 1, 0]) {
+                    if (node.value !== value) return false;
+                    node = node.next;
+                }
+                return node === sentinel;
+            })
+        "#}),
+        TestAction::assert("replacement.value === 4095 && replacement.next.value === 4094"),
+    ]);
+}
+
+#[test]
 fn from_shape_and_values_exact_inline_slots_growth_and_sweep() {
     use crate::{
         Context, JsString, JsSymbol, JsValue,

@@ -608,6 +608,10 @@ impl Arena {
             let slot = NonNull::new(ptr)?;
             // SAFETY: The slot is the first of the class's free list (A2).
             alloc.ptr = unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+            // Fetch the next free slot while initializing this box. At the end
+            // of the list the non-faulting hint receives a null pointer.
+            #[cfg(target_arch = "x86_64")]
+            crate::prefetch_write(alloc.ptr);
             return Some(slot);
         }
         None
