@@ -31,7 +31,9 @@ use crate::{
 use super::{
     BuiltInBuilder, IntrinsicObject,
     array_buffer::{BufferObject, BufferRef},
-    typed_array::{Atomic, ContentType, Element, TypedArray, TypedArrayElement, TypedArrayKind},
+    typed_array::{
+        AccessMode, Atomic, ContentType, Element, TypedArray, TypedArrayElement, TypedArrayKind,
+    },
 };
 
 /// Javascript `Atomics` object.
@@ -87,7 +89,7 @@ macro_rules! atomic_op {
             // <https://tc39.es/ecma262/#sec-atomicreadmodifywrite>
 
             // 1. Let buffer be ? ValidateIntegerTypedArray(typedArray).
-            let (ta, buf_len) = validate_integer_typed_array(array, false)?;
+            let (ta, buf_len) = validate_integer_typed_array(array, false, AccessMode::Write)?;
 
             // 2. Let indexedPosition be ? ValidateAtomicAccess(typedArray, index).
             let access = validate_atomic_access(&ta, buf_len, index, context)?;
@@ -104,16 +106,17 @@ macro_rules! atomic_op {
             let ta = ta.borrow();
             let ta = ta.data();
             let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-            let Some(mut data) = buffer.bytes_with_len(buf_len) else {
+            let Some(mut data) = buffer.bytes(Ordering::Relaxed) else {
                 return Err(JsNativeError::typ()
                 .with_message("cannot execute atomic operation in detached buffer")
                 .into());
             };
+            access.revalidate(ta, data.len())?;
             let data = data.subslice_mut(access.byte_offset..);
 
             // 8. Return GetModifySetValueInBuffer(buffer, indexedPosition, elementType, v, op).
             // SAFETY: The integer indexed object guarantees that the buffer is aligned.
-            // The call to `validate_atomic_access` guarantees that the index is in-bounds.
+            // The revalidated access fits in the current buffer.
             let value: TypedArrayElement = unsafe {
                 match value {
                     TypedArrayElement::Int8(num) => {
@@ -189,25 +192,26 @@ impl Atomics {
         let index = args.get_or_undefined(1);
 
         // 1. Let indexedPosition be ? ValidateAtomicAccessOnIntegerTypedArray(typedArray, index).
-        let (ta, buf_len) = validate_integer_typed_array(array, false)?;
+        let (ta, buf_len) = validate_integer_typed_array(array, false, AccessMode::Read)?;
         let access = validate_atomic_access(&ta, buf_len, index, context)?;
 
         // 2. Perform ? RevalidateAtomicAccess(typedArray, indexedPosition).
         let ta = ta.borrow();
         let ta = ta.data();
         let buffer = ta.viewed_array_buffer().as_buffer();
-        let Some(data) = buffer.bytes_with_len(buf_len) else {
+        let Some(data) = buffer.bytes(Ordering::Relaxed) else {
             return Err(JsNativeError::typ()
                 .with_message("cannot execute atomic operation in detached buffer")
                 .into());
         };
+        access.revalidate(ta, data.len())?;
         let data = data.subslice(access.byte_offset..);
 
         // 3. Let buffer be typedArray.[[ViewedArrayBuffer]].
         // 4. Let elementType be TypedArrayElementType(typedArray).
         // 5. Return GetValueFromBuffer(buffer, indexedPosition, elementType, true, seq-cst).
         // SAFETY: The integer indexed object guarantees that the buffer is aligned.
-        // The call to `validate_atomic_access` guarantees that the index is in-bounds.
+        // The revalidated access fits in the current buffer.
         let value = unsafe { data.get_value(access.kind, Ordering::SeqCst) };
 
         Ok(value.into())
@@ -222,7 +226,7 @@ impl Atomics {
         let value = args.get_or_undefined(2);
 
         // 1. Let indexedPosition be ? ValidateAtomicAccessOnIntegerTypedArray(typedArray, index).
-        let (ta, buf_len) = validate_integer_typed_array(array, false)?;
+        let (ta, buf_len) = validate_integer_typed_array(array, false, AccessMode::Write)?;
         let access = validate_atomic_access(&ta, buf_len, index, context)?;
 
         // bit of a hack to preserve the converted value
@@ -244,18 +248,19 @@ impl Atomics {
         let ta = ta.borrow();
         let ta = ta.data();
         let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-        let Some(mut buffer) = buffer.bytes_with_len(buf_len) else {
+        let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
             return Err(JsNativeError::typ()
                 .with_message("cannot execute atomic operation in detached buffer")
                 .into());
         };
+        access.revalidate(ta, buffer.len())?;
         let mut data = buffer.subslice_mut(access.byte_offset..);
 
         // 5. Let buffer be typedArray.[[ViewedArrayBuffer]].
         // 6. Let elementType be TypedArrayElementType(typedArray).
         // 7. Perform SetValueInBuffer(buffer, indexedPosition, elementType, v, true, seq-cst).
         // SAFETY: The integer indexed object guarantees that the buffer is aligned.
-        // The call to `validate_atomic_access` guarantees that the index is in-bounds.
+        // The revalidated access fits in the current buffer.
         unsafe {
             data.set_value(value, Ordering::SeqCst);
         }
@@ -276,7 +281,7 @@ impl Atomics {
         // 1. Let indexedPosition be ? ValidateAtomicAccessOnIntegerTypedArray(typedArray, index).
         // 2. Let buffer be typedArray.[[ViewedArrayBuffer]].
         // 3. Let block be buffer.[[ArrayBufferData]].
-        let (ta, buf_len) = validate_integer_typed_array(array, false)?;
+        let (ta, buf_len) = validate_integer_typed_array(array, false, AccessMode::Write)?;
         let access = validate_atomic_access(&ta, buf_len, index, context)?;
 
         // 4. If typedArray.[[ContentType]] is bigint, then
@@ -292,11 +297,12 @@ impl Atomics {
         let ta = ta.borrow();
         let ta = ta.data();
         let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-        let Some(mut buffer) = buffer.bytes_with_len(buf_len) else {
+        let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
             return Err(JsNativeError::typ()
                 .with_message("cannot execute atomic operation in detached buffer")
                 .into());
         };
+        access.revalidate(ta, buffer.len())?;
         let data = buffer.subslice_mut(access.byte_offset..);
 
         // 7. Let elementType be TypedArrayElementType(typedArray).
@@ -313,7 +319,7 @@ impl Atomics {
         // 14. Return RawBytesToNumeric(elementType, rawBytesRead, isLittleEndian).
 
         // SAFETY: The integer indexed object guarantees that the buffer is aligned.
-        // The call to `validate_atomic_access` guarantees that the index is in-bounds.
+        // The revalidated access fits in the current buffer.
         let value: TypedArrayElement = unsafe {
             match access.kind {
                 TypedArrayKind::Int8 => i8::read_mut(data)
@@ -413,7 +419,7 @@ impl Atomics {
         let timeout = args.get_or_undefined(3);
 
         // 1. Let taRecord be ? ValidateIntegerTypedArray(typedArray, true).
-        let (ta, buf_len) = validate_integer_typed_array(array, true)?;
+        let (ta, buf_len) = validate_integer_typed_array(array, true, AccessMode::Read)?;
 
         // 2. Let buffer be taRecord.[[Object]].[[ViewedArrayBuffer]].
         // 3. If IsSharedArrayBuffer(buffer) is false, throw a TypeError exception.
@@ -536,7 +542,7 @@ impl Atomics {
         let count = args.get_or_undefined(2);
 
         // 1. Let indexedPosition be ? ValidateAtomicAccessOnIntegerTypedArray(typedArray, index, true).
-        let (ta, buf_len) = validate_integer_typed_array(array, true)?;
+        let (ta, buf_len) = validate_integer_typed_array(array, true, AccessMode::Read)?;
         let access = validate_atomic_access(&ta, buf_len, index, context)?;
 
         // 2. If count is undefined, then
@@ -620,10 +626,11 @@ impl Atomics {
 fn validate_integer_typed_array(
     array: &JsValue,
     waitable: bool,
+    mode: AccessMode,
 ) -> JsResult<(JsObject<TypedArray>, usize)> {
     // 1. Let taRecord be ? ValidateTypedArray(typedArray, unordered).
     // 2. NOTE: Bounds checking is not a synchronizing operation when typedArray's backing buffer is a growable SharedArrayBuffer.
-    let ta_record = TypedArray::validate(array, Ordering::Relaxed)?;
+    let ta_record = TypedArray::validate_with_access(array, Ordering::Relaxed, mode)?;
 
     {
         let array = ta_record.0.borrow();
@@ -658,6 +665,24 @@ fn validate_integer_typed_array(
 struct AtomicAccess {
     byte_offset: usize,
     kind: TypedArrayKind,
+}
+
+impl AtomicAccess {
+    /// `RevalidateAtomicAccess` after index and value coercion. A resizable
+    /// backing buffer may now be smaller than the initial witness.
+    fn revalidate(self, array: &TypedArray, len: usize) -> JsResult<()> {
+        if array.is_out_of_bounds(len) {
+            return Err(JsNativeError::typ()
+                .with_message("typed array is out of bounds")
+                .into());
+        }
+        if self.byte_offset + self.kind.element_size() as usize > len {
+            return Err(JsNativeError::range()
+                .with_message("atomic index is out of bounds")
+                .into());
+        }
+        Ok(())
+    }
 }
 
 /// [`ValidateAtomicAccess ( taRecord, requestIndex )`][spec]

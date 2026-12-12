@@ -1,11 +1,12 @@
 use std::{rc::Rc, time::Duration};
 
 use crate::{
-    Context, JsValue,
+    Context, JsNativeErrorKind, JsValue, TestAction,
     builtins::atomics::Atomics,
     js_string,
     module::IdleModuleLoader,
     object::{JsInt32Array, JsPromise, JsSharedArrayBuffer},
+    run_test_actions,
     value::TryFromJs,
 };
 
@@ -129,4 +130,38 @@ fn waiterlist_block_indexedposition_wake() {
             );
         }
     });
+}
+
+#[test]
+fn revalidate_after_index_and_value_coercion() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const buf = new ArrayBuffer(8, { maxByteLength: 8 });
+            const tracking = new Int32Array(buf);
+            const fixed = new Int32Array(buf, 0, 2);
+            const shrink = { valueOf() { buf.resize(4); return 1; } };
+            "#,
+        ),
+        TestAction::assert_native_error(
+            "Atomics.load(tracking, shrink)",
+            JsNativeErrorKind::Range,
+            "atomic index is out of bounds",
+        ),
+        TestAction::run("buf.resize(8)"),
+        TestAction::assert_native_error(
+            "Atomics.store(fixed, 0, shrink)",
+            JsNativeErrorKind::Type,
+            "typed array is out of bounds",
+        ),
+        TestAction::run("buf.resize(8)"),
+        TestAction::assert_native_error(
+            "Atomics.compareExchange(tracking, 1, 0, shrink)",
+            JsNativeErrorKind::Range,
+            "atomic index is out of bounds",
+        ),
+        TestAction::run("buf.resize(8)"),
+        TestAction::assert("Atomics.add(tracking, 0, shrink) === 0"),
+        TestAction::assert("tracking.length === 1 && tracking[0] === 1"),
+    ]);
 }
