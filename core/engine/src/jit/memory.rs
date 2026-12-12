@@ -1595,9 +1595,38 @@ mod tests {
         unsafe { live_module.free_memory() };
     }
 
-    #[cfg(target_os = "macos")]
+    // Another test can map a new slab at the very same address between
+    // munmap and the OS query. Run the mapping checks in their own process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn macos_vm_region_protections_and_free_memory_release() {
+    fn slab_protections_and_free_memory_release() {
+        const CHILD: &str = "BOA_TEST_SLAB_MAPPINGS";
+        const DONE: &str = "slab mapping checks completed";
+        if std::env::var_os(CHILD).is_some() {
+            check_slab_mappings();
+            eprintln!("{DONE}");
+            return;
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{module}::slab_protections_and_free_memory_release"
+            ))
+            .output()
+            .expect("run isolated slab mapping test");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains(DONE),
+            "isolated mapping test failed or did not run: {}\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_slab_mappings() {
         const VM_REGION_BASIC_INFO_64: i32 = 9;
         const VM_PROT_READ: i32 = 0x01;
         const VM_PROT_WRITE: i32 = 0x02;
@@ -1704,10 +1733,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_proc_maps_strict_wx_and_free_memory_release() {
+    fn check_slab_mappings() {
         fn perms_for(addr: usize) -> Option<String> {
-            let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+            let maps = std::fs::read_to_string("/proc/self/maps").expect("read process mappings");
             for line in maps.lines() {
                 let mut parts = line.split_whitespace();
                 let range = parts.next()?;
@@ -1743,9 +1771,11 @@ mod tests {
         assert_eq!(perms_for(readonly_ptr.addr()).as_deref(), Some("r--p"));
         assert_eq!(perms_for(writable_ptr.addr()).as_deref(), Some("rw-p"));
 
-        let freed_addr = code_ptr.addr();
+        let addresses = [code_ptr.addr(), readonly_ptr.addr(), writable_ptr.addr()];
         // SAFETY: no code or data pointers are used after freeing.
         unsafe { provider.free_memory() };
-        assert_eq!(perms_for(freed_addr), None);
+        for addr in addresses {
+            assert_eq!(perms_for(addr), None);
+        }
     }
 }
