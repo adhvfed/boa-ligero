@@ -933,7 +933,9 @@ impl Locale {
             );
         }
 
-        let list = data.collations(context.intl_provider());
+        let provider = context.intl_provider();
+        let list =
+            provider.locale_collations(&loc.id, || info::preferred_collations(loc, provider));
         Ok(Array::create_array_from_list(list.iter().cloned().map(JsValue::from), context).into())
     }
 

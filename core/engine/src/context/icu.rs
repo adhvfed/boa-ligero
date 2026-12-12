@@ -1,8 +1,13 @@
-use std::{cell::OnceCell, fmt::Debug, rc::Rc};
+use indexmap::IndexMap;
+use std::{
+    cell::{OnceCell, RefCell},
+    fmt::Debug,
+    rc::Rc,
+};
 
 use icu_casemap::CaseMapper;
 use icu_decimal::provider::DecimalDigitsV1;
-use icu_locale::{LocaleCanonicalizer, LocaleDirectionality, LocaleExpander};
+use icu_locale::{LanguageIdentifier, LocaleCanonicalizer, LocaleDirectionality, LocaleExpander};
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 use icu_provider::prelude::*;
 use serde::Deserialize;
@@ -10,7 +15,7 @@ use thiserror::Error;
 use yoke::Yokeable;
 use zerofrom::ZeroFrom;
 
-use crate::{JsError, JsNativeError, builtins::string::StringNormalizers};
+use crate::{JsError, JsNativeError, JsString, builtins::string::StringNormalizers};
 
 /// Error thrown when the engine cannot initialize the ICU4X utilities from a data provider.
 #[derive(Debug, Error, Copy, Clone)]
@@ -42,9 +47,7 @@ pub(crate) struct IntlProvider {
     locale_directionality: OnceCell<LocaleDirectionality>,
     string_normalizers: OnceCell<StringNormalizers>,
     case_mapper: OnceCell<CaseMapper>,
-    // An embedding can pass the same JS object to contexts with different
-    // providers. A cache key must stay unique even if a context moves or dies.
-    identity: Rc<()>,
+    collations: RefCell<IndexMap<LanguageIdentifier, Rc<[JsString]>>>,
 }
 
 fn locale_independent_request(req: DataRequest<'_>) -> DataRequest<'_> {
@@ -143,14 +146,35 @@ impl IntlProvider {
             locale_directionality: OnceCell::new(),
             string_normalizers: OnceCell::new(),
             case_mapper: OnceCell::new(),
-            identity: Rc::new(()),
+            collations: RefCell::default(),
             inner_provider: Box::new(provider),
         }
     }
 
-    /// A stable identity for provider-dependent data cached on JS objects.
-    pub(crate) const fn identity(&self) -> &Rc<()> {
-        &self.identity
+    /// Share immutable names between locale objects using this provider.
+    /// Callers create a new JS array for every request.
+    pub(crate) fn locale_collations(
+        &self,
+        id: &LanguageIdentifier,
+        resolve: impl FnOnce() -> Rc<[JsString]>,
+    ) -> Rc<[JsString]> {
+        // Bound retained data even for arbitrary user-supplied identifiers.
+        // Variants are variable-length, so leave those requests uncached.
+        const MAX_LOCALES: usize = 128;
+        if !id.variants.is_empty() {
+            return resolve();
+        }
+        if let Some(names) = self.collations.borrow().get(id) {
+            return Rc::clone(names);
+        }
+        let names = resolve();
+        let mut cache = self.collations.borrow_mut();
+        if cache.len() == MAX_LOCALES {
+            // Evict only the oldest identifier, keeping other locales warm.
+            cache.shift_remove_index(0);
+        }
+        cache.insert(id.clone(), Rc::clone(&names));
+        names
     }
 
     /// Gets the [`LocaleCanonicalizer`] tool.
@@ -216,5 +240,51 @@ impl IntlProvider {
     /// Gets this provider with its data marker erased.
     pub(crate) fn erased_provider(&self) -> &dyn DynamicDryDataProvider<BufferMarker> {
         self
+    }
+}
+
+#[cfg(all(test, feature = "intl_bundled"))]
+mod tests {
+    use super::IntlProvider;
+    use crate::js_string;
+    use icu_locale::locale;
+    use std::rc::Rc;
+
+    #[test]
+    fn collation_cache_is_shared_only_within_a_provider() {
+        let first = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
+        let second = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
+        let names = first.locale_collations(&locale!("de").id, || [js_string!("phonebk")].into());
+        let hit = first.locale_collations(&locale!("de").id, || panic!("unexpected cache miss"));
+        assert!(Rc::ptr_eq(&names, &hit));
+        let other = second.locale_collations(&locale!("de").id, || [js_string!("eor")].into());
+        assert_ne!(names, other);
+
+        let variant = locale!("de-1901").id;
+        first.locale_collations(&variant, || Rc::clone(&names));
+        assert!(!first.collations.borrow().contains_key(&variant));
+    }
+
+    #[test]
+    fn collation_cache_evicts_one_locale_at_a_time() {
+        let provider = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
+        let names = [js_string!("emoji")].into();
+        let mut previous = None;
+        for a in 'a'..='z' {
+            for b in 'a'..='z' {
+                let id = format!("q{a}{b}").parse().unwrap();
+                provider.locale_collations(&id, || Rc::clone(&names));
+                if let Some(prior) = previous {
+                    assert!(provider.collations.borrow().contains_key(&prior));
+                }
+                previous = Some(id);
+            }
+        }
+        assert!(
+            !provider
+                .collations
+                .borrow()
+                .contains_key(&locale!("qaa").id)
+        );
     }
 }

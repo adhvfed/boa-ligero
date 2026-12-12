@@ -1,9 +1,7 @@
-use std::{borrow::Cow, cell::OnceCell, rc::Rc};
-
 use boa_gc::{Finalize, Trace};
 
 use crate::{
-    Context, JsData, JsNativeError, JsResult, JsString, JsValue,
+    Context, JsData, JsNativeError, JsResult, JsValue,
     builtins::{
         Array,
         intl::{
@@ -140,48 +138,14 @@ pub(super) fn canonicalize_locale_extensions(tag: &mut Locale) {
 ///
 /// Wraps [`icu_locale::Locale`] and preserves UTS #35 5–8 letter `unicode_language_subtag`
 /// values (such as `"posix"`) that ICU4X's narrow 2–3 letter `Language` type cannot store.
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize, JsData)]
 #[boa_gc(unsafe_empty_trace)]
 pub(crate) struct LocaleData {
     pub(crate) locale: Locale,
     pub(crate) extended_language: Option<String>,
-    collations: OnceCell<Collations>,
-}
-
-#[derive(Debug)]
-struct Collations {
-    provider: Rc<()>,
-    names: Box<[JsString]>,
-}
-
-// The constructor, maximize and minimize can change the cloned identifier.
-// Its derived locale data must be resolved again.
-impl Clone for LocaleData {
-    fn clone(&self) -> Self {
-        Self {
-            locale: self.locale.clone(),
-            extended_language: self.extended_language.clone(),
-            collations: OnceCell::new(),
-        }
-    }
 }
 
 impl LocaleData {
-    /// Cache only immutable names for this identifier. A different embedding
-    /// provider can supply different sort data for the same locale.
-    pub(super) fn collations(&self, provider: &IntlProvider) -> Cow<'_, [JsString]> {
-        let resolve = || super::info::preferred_collations(&self.locale, provider);
-        let cached = self.collations.get_or_init(|| Collations {
-            provider: Rc::clone(provider.identity()),
-            names: resolve().into_boxed_slice(),
-        });
-        if Rc::ptr_eq(&cached.provider, provider.identity()) {
-            Cow::Borrowed(&cached.names)
-        } else {
-            Cow::Owned(resolve())
-        }
-    }
-
     pub(crate) fn language_string(&self) -> String {
         self.extended_language
             .clone()
@@ -281,7 +245,6 @@ pub(crate) fn locale_data_from_value(tag: &JsValue, context: &mut Context) -> Js
     Ok(LocaleData {
         locale: parsed,
         extended_language,
-        collations: OnceCell::new(),
     })
 }
 
@@ -800,27 +763,6 @@ mod tests {
         },
         context::icu::IntlProvider,
     };
-
-    #[test]
-    fn collations_are_scoped_to_the_locale_and_provider() {
-        use std::borrow::Cow;
-        let first = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
-        let second = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
-        let data = super::LocaleData {
-            locale: locale!("de"),
-            extended_language: None,
-            collations: std::cell::OnceCell::new(),
-        };
-        let names = data.collations(&first);
-        assert!(matches!(names, Cow::Borrowed(_)));
-        assert!(matches!(data.collations(&second), Cow::Owned(_)));
-        assert_eq!(data.collations(&first), names);
-
-        let mut cloned = data.clone();
-        assert!(cloned.collations.get().is_none());
-        cloned.locale = locale!("es");
-        assert_ne!(cloned.collations(&first), names);
-    }
 
     #[test]
     fn host_default_locale_is_canonical_and_deterministic() {

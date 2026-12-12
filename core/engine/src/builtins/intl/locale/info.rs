@@ -1,5 +1,7 @@
 //! Helper data and CLDR queries for ECMA-402 `Intl.Locale` info methods.
 
+use std::rc::Rc;
+
 use crate::{
     JsResult, JsString,
     builtins::intl::{Collator, collator},
@@ -59,7 +61,7 @@ pub(super) fn preferred_calendars(
 
 /// `CollationsOfLocale` uses prefix matching without host locale fallback.
 /// Extended languages use the same unknown ICU language as und.
-pub(super) fn preferred_collations(loc: &Locale, provider: &IntlProvider) -> Vec<JsString> {
+pub(super) fn preferred_collations(loc: &Locale, provider: &IntlProvider) -> Rc<[JsString]> {
     if !loc.id.language.is_unknown()
         && let Some(found) =
             super::lookup_matching_locale_by_prefix::<Collator>([loc.id.clone().into()], provider)
@@ -68,7 +70,7 @@ pub(super) fn preferred_collations(loc: &Locale, provider: &IntlProvider) -> Vec
             .map(|co| js_string!(co))
             .collect();
     }
-    vec![js_string!("emoji"), js_string!("eor")]
+    [js_string!("emoji"), js_string!("eor")].into()
 }
 
 /// Minimal `PartsWrite` sink that detects whether a formatted midnight time has a
