@@ -359,6 +359,10 @@ impl Drop for StrongBuf {
     }
 }
 
+// Start with room for a burst of long-lived allocations. When most objects
+// die young, a smaller working set lets allocation and reclamation reuse
+// the same cache lines.
+const SMALL_NURSERY_STEP: usize = 2 * 1024 * 1024;
 const NURSERY_CAPACITY: usize = 24 * 1024 * 1024;
 const INITIAL_MAJOR_THRESHOLD: usize = 64 * 1024 * 1024;
 
@@ -368,16 +372,32 @@ struct GcConfig {
     threshold: usize,
     /// High-water mark for collections that visit both generations.
     major_threshold: usize,
-    /// Current young-generation allocation budget between minor collections; widens temporarily
-    /// up to `major_threshold` when a minor collection sees high survival (>= 75%).
+    /// Allocation budget until the next collection, adjusted for young survival.
     nursery_step: usize,
     /// The percentage of used space at which the garbage collector will trigger a collection.
     used_space_percentage: usize,
 }
 
-// Setting the defaults to an arbitrary value currently.
-//
-// TODO: Add a configure later
+impl GcConfig {
+    fn adjust_nursery(&mut self, allocated: usize, survived: usize) {
+        self.nursery_step = if allocated < 1024 {
+            // A small sample (for example a forced collection) is not predictive.
+            NURSERY_CAPACITY
+        } else if survived.saturating_mul(4) >= allocated.saturating_mul(3) {
+            // Avoid repeatedly scanning a mostly live generation. Bound the
+            // next allocation interval by the existing full collection limit.
+            self.nursery_step
+                .saturating_mul(4)
+                .max(NURSERY_CAPACITY)
+                .min(self.major_threshold)
+        } else if survived <= allocated / 2 {
+            SMALL_NURSERY_STEP
+        } else {
+            NURSERY_CAPACITY
+        };
+    }
+}
+
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
@@ -1856,8 +1876,6 @@ impl Collector {
         young_survived: usize,
         can_retain_young: bool,
     ) {
-        let high_young_survival = young_count_before >= 1024
-            && young_survived.saturating_mul(4) >= young_count_before.saturating_mul(3);
         if young_only {
             // Keep a small surviving cohort in the nursery. A collection can interrupt a
             // burst of temporary allocations while their last owner is still on the stack.
@@ -1890,18 +1908,7 @@ impl Collector {
                 gc.strongs.with_vec(|vec| vec.extend_from_slice(slice));
                 gc.old_strongs.truncate(start);
             }
-            if high_young_survival {
-                // High young-generation survival (>= 75%): widen the next minor step up to
-                // `major_threshold` to avoid repeated futile minor scans without raising peak
-                // heap limits.
-                gc.config.nursery_step = gc
-                    .config
-                    .nursery_step
-                    .saturating_mul(4)
-                    .min(gc.config.major_threshold);
-            } else {
-                gc.config.nursery_step = NURSERY_CAPACITY;
-            }
+            gc.config.adjust_nursery(young_count_before, young_survived);
         } else {
             if gc.old_strongs.capacity() > gc.old_strongs.len().saturating_mul(2).max(4096) {
                 gc.old_strongs.shrink_to_fit();
@@ -1923,18 +1930,12 @@ impl Collector {
                 && live >= INITIAL_MAJOR_THRESHOLD
                 && gc.config.nursery_step > NURSERY_CAPACITY
             {
-                // A minor collection in this large heap already found mostly survivors.
-                // Preserve its signal across the full collection and let the existing major
-                // threshold bound the next allocation interval.
+                // Preserve the signal of an earlier high-survival collection in a large heap.
                 gc.config.nursery_step = gc.config.major_threshold;
-            } else if high_young_survival && !shrunk_major {
-                gc.config.nursery_step = gc
-                    .config
-                    .nursery_step
-                    .saturating_mul(4)
-                    .min(gc.config.major_threshold);
-            } else {
+            } else if shrunk_major {
                 gc.config.nursery_step = NURSERY_CAPACITY;
+            } else {
+                gc.config.adjust_nursery(young_count_before, young_survived);
             }
         }
         gc.config.threshold = gc.config.major_threshold.min(

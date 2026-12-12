@@ -10,6 +10,62 @@ use crate::{
     Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap, force_collect, force_collect_young,
 };
 
+#[test]
+fn nursery_budget_responds_to_survival_and_respects_the_major_limit() {
+    use crate::{GcConfig, NURSERY_CAPACITY, SMALL_NURSERY_STEP};
+
+    let mut config = GcConfig::default();
+    for (allocated, survived, expected) in [
+        (1023, 0, NURSERY_CAPACITY),
+        (1024, 512, SMALL_NURSERY_STEP),
+        (1024, 513, NURSERY_CAPACITY),
+        (1024, 767, NURSERY_CAPACITY),
+        (1024, 768, config.major_threshold),
+        (1024, 0, SMALL_NURSERY_STEP),
+        (1024, 1024, NURSERY_CAPACITY),
+    ] {
+        config.adjust_nursery(allocated, survived);
+        assert_eq!(config.nursery_step, expected);
+    }
+}
+
+#[test]
+fn a_burst_of_temporary_objects_shortens_the_next_allocation_interval() {
+    use crate::{BOA_GC, NURSERY_CAPACITY, SMALL_NURSERY_STEP};
+
+    run_test(|| {
+        without_stress();
+        let live = Gc::new(42_u32);
+        for i in 0..2048 {
+            drop(Gc::new(i));
+        }
+        force_collect_young();
+        BOA_GC.with(|heap| {
+            let gc = heap.borrow();
+            assert_eq!(
+                gc.config.threshold,
+                gc.runtime.bytes_allocated + SMALL_NURSERY_STEP
+            );
+        });
+
+        // A subsequent long-lived cohort must restore the larger interval.
+        let retained: Vec<_> = (0..2048).map(Gc::new).collect();
+        force_collect_young();
+        BOA_GC.with(|heap| {
+            let gc = heap.borrow();
+            assert_eq!(
+                gc.config.threshold,
+                gc.runtime.bytes_allocated + NURSERY_CAPACITY
+            );
+        });
+        assert_eq!(*live, 42);
+        assert_eq!(*retained[2047], 2047);
+        drop((live, retained));
+        force_collect();
+        super::Harness::assert_empty_gc();
+    });
+}
+
 /// A value that records when it is dropped, so a test can see a box freed too early.
 #[derive(Trace, Finalize)]
 struct Probe {
