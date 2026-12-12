@@ -596,6 +596,37 @@ fn later_constructor_exit_resumes_after_the_first_constructor() {
 }
 
 #[test]
+fn optimized_additions_do_not_share_private_layouts_after_many_distinct_keys() {
+    let stats = differential(
+        r#"
+        function add(record, value) {
+            record.extra = value;
+            return record.extra;
+        }
+        // Keep the transitions alive while filling the alternatives after "id".
+        const rows = [];
+        for (let i = 0; i < 300; ++i) {
+            const row = { id: i };
+            row["key" + i] = i;
+            rows.push(row);
+        }
+
+        const fresh = [];
+        let sum = 0;
+        for (let i = 0; i < 128; ++i) {
+            const row = { id: i };
+            sum += add(row, i);
+            fresh.push(row);
+        }
+        fresh[126].onlyHere = 1;
+        [sum, fresh[127].extra, Object.hasOwn(fresh[127], "onlyHere"), rows[255].key255].join();
+        "#,
+        "8128,127,false,255",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
 fn optimized_additions_recheck_the_prototype_and_extensibility() {
     let stats = differential(
         r#"
