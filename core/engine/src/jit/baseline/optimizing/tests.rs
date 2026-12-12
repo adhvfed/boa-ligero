@@ -664,6 +664,38 @@ fn optimized_additions_recheck_the_prototype_and_extensibility() {
 }
 
 #[test]
+fn optimized_property_copy_preserves_proxy_traps_and_order() {
+    let stats = differential(
+        r#"
+        function copy(src, dst) {
+            'use strict';
+            dst.value = src.value;
+            return dst.value;
+        }
+        function drive(src, dst) { try { return copy(src, dst); } finally {} }
+        const source = { value: 42 }, target = { value: 0 };
+        for (let i = 0; i < 80; ++i) drive(source, target);
+
+        const log = [];
+        const from = new Proxy(source, {
+            get(t, key) { log.push('read'); return t[key] + 1; }
+        });
+        const to = new Proxy(target, {
+            set(t, key, v) { log.push('write'); t[key] = v * 2; return true; },
+            get(t, key) { log.push('result'); return t[key] - 1; }
+        });
+        const result = drive(from, to);
+        let rejected = false;
+        try { drive(source, Object.freeze(target)); }
+        catch (error) { rejected = error instanceof TypeError; }
+        [result, target.value, log.join('/'), rejected].join(',');
+        "#,
+        "85,86,read/write/result,true",
+    );
+    assert!(stats.entries > 60, "{stats:?}");
+}
+
+#[test]
 fn optimized_length_observes_array_updates_strings_and_getters() {
     let stats = differential(
         r#"

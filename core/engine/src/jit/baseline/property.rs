@@ -212,14 +212,9 @@ impl ReadReceiver {
             cold: false,
         };
         let object = emitter.object_checked(boxed, known_object, check_tag);
-        let shape = emitter.shape_identity(object);
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.ordinary_reads(vtable);
-        Self {
-            shape,
-            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
-            vtable,
-        }
+        let receiver = emitter.receiver_fields(object);
+        emitter.ordinary_reads(receiver.vtable);
+        receiver
     }
 
     /// Verify receiver uses ordinary internal methods (supporting both reads and
@@ -237,14 +232,12 @@ impl ReadReceiver {
             cold: false,
         };
         let object = emitter.object_checked(boxed, known_object, check_tag);
-        let shape = emitter.shape_identity(object);
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
-        Self {
-            shape,
-            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
-            vtable,
-        }
+        let receiver = emitter.receiver_fields(object);
+        emitter.require(
+            receiver.vtable,
+            (&raw const ORDINARY_INTERNAL_METHODS) as i64,
+        );
+        receiver
     }
 
     /// Verify receiver and load only its shared shape and vtable, skipping storage
@@ -488,19 +481,9 @@ impl WriteReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Self {
-        let mut emitter = Emitter {
-            builder,
-            miss,
-            cold: false,
-        };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
-        let shape = emitter.shape_identity(object);
-        Self {
-            shape,
-            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
-        }
+        let receiver =
+            ReadReceiver::emit_ordinary_writes(builder, miss, boxed, known_object, check_tag);
+        Self::known(receiver.shape, receiver.data)
     }
 
     /// A receiver that an earlier guard verified for writes.
@@ -834,6 +817,17 @@ impl Emitter<'_, '_> {
     fn require_unborrowed(&mut self, object: Value) {
         let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
         self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
+    }
+
+    /// Load the header fields together so Cranelift can reuse the unboxed
+    /// address within one block. The borrow guard must already have passed.
+    /// The caller checks the internal methods before using any slot.
+    fn receiver_fields(&mut self, object: Value) -> ReadReceiver {
+        ReadReceiver {
+            shape: self.shape_identity(object),
+            vtable: self.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET),
+            data: self.storage(object, ObjectStorage::DATA_OFFSET),
+        }
     }
 
     fn shape_identity(&mut self, object: Value) -> Value {

@@ -22206,20 +22206,22 @@ impl Emitter<'_, '_> {
 
         let object =
             self.guard_array_object(receiver.bits, known_object, known_array, record_var, slow);
+        // Load both storage fields from the same unboxed address. Only
+        // dereference the data pointer after checking the slot exists.
         let len = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             object,
             STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
         );
-        let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
-        self.check(empty, slow);
         let data = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             object,
             STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
         );
+        let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
+        self.check(empty, slow);
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
         let no_owner = self.word(0);
         self.builder
