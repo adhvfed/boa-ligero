@@ -740,6 +740,27 @@ fn native_predicates_keep_number_and_reference_semantics() {
 }
 
 #[test]
+fn loose_integer_equality_distinguishes_nullish_values_and_coercions() {
+    let stats = differential(
+        r#"
+        function compare(x) {
+            return (x == 1 ? 1 : 0) + (0 == x ? 2 : 0) + (x != -1 ? 4 : 0);
+        }
+        function drive(x) { try { return compare(x); } finally {} }
+        for (let i = 0; i < 80; ++i) drive(i % 3);
+        const inputs = [null, undefined, -1, 0, 1, -0, 0.5, NaN, Infinity,
+                        false, true, '1', 0n, Symbol()];
+        const results = inputs.map(drive);
+        let calls = 0;
+        const coerced = drive({ valueOf() { ++calls; return -1; } });
+        [results.join(','), coerced, calls].join('|');
+        "#,
+        "4,4,0,6,5,6,4,4,4,6,5,5,6,4|0|3",
+    );
+    assert!(stats.entries > 60, "{stats:?}");
+}
+
+#[test]
 fn loose_word_equality_leaves_coercions_to_the_interpreter() {
     let stats = differential(
         r#"

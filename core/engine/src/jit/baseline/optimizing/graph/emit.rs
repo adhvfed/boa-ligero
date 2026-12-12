@@ -24845,7 +24845,7 @@ impl Emitter<'_, '_> {
         let is_nullish =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::null().jit_bits() as i64);
+                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_NULLISH_TAG as i64);
         if !cfg!(feature = "annex-b") {
             return is_nullish;
         }
@@ -24868,7 +24868,7 @@ impl Emitter<'_, '_> {
 
     fn truth(&mut self, value: Pair) -> Value {
         let kind = self.kind(value.bits);
-        let null = JsValue::null().jit_bits();
+        let null = JsValue::JIT_NULLISH_TAG;
         let object = JsValue::JIT_FIRST_POINTER_TAG;
         let last = if cfg!(feature = "annex-b") {
             null
@@ -25033,6 +25033,15 @@ impl Emitter<'_, '_> {
                 return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
             }
             if left_ty.is_int32() || right_ty.is_int32() {
+                // Int32 and nullish tags differ by one bit. Ignoring only
+                // that bit admits exactly those two kinds. Word equality
+                // handles both because null and undefined never equal an
+                // integer. Booleans and other coercions still use the helper.
+                const MASK: u64 = {
+                    let difference = JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG;
+                    assert!(difference.is_power_of_two());
+                    JsValue::JIT_KIND_MASK & !difference
+                };
                 let left = left_slot.get_pair(self.builder);
                 let right = right_slot.get_pair(self.builder);
                 let (known_slot, known_ty, other) = if left_ty.is_int32() {
@@ -25040,18 +25049,12 @@ impl Emitter<'_, '_> {
                 } else {
                     (right_slot, right_ty, left)
                 };
-                let other_kind = self.kind(other.bits);
-                let is_i32 = self.builder.ins().icmp_imm(
+                let tag = self.builder.ins().band_imm(other.bits, MASK as i64);
+                let fast = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    other_kind,
-                    JsValue::JIT_INT32_TAG as i64,
+                    tag,
+                    (JsValue::JIT_INT32_TAG & MASK) as i64,
                 );
-                let is_nullish = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    other_kind,
-                    JsValue::null().jit_bits() as i64,
-                );
-                let fast = self.builder.ins().bor(is_i32, is_nullish);
                 let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
                 let check_float = self.builder.create_block();
                 let float_block = self.builder.create_block();
@@ -25063,6 +25066,7 @@ impl Emitter<'_, '_> {
                     .ins()
                     .brif(fast, joined, &[result.into()], check_float, &[]);
                 self.builder.switch_to_block(check_float);
+                let other_kind = self.kind(other.bits);
                 let is_float = self.builder.ins().icmp_imm(
                     IntCC::UnsignedLessThan,
                     other_kind,
@@ -25105,7 +25109,7 @@ impl Emitter<'_, '_> {
                 let is_nullish = self.builder.ins().icmp_imm(
                     IntCC::Equal,
                     other_kind,
-                    JsValue::null().jit_bits() as i64,
+                    JsValue::JIT_NULLISH_TAG as i64,
                 );
                 let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
                 if !cfg!(feature = "annex-b") {
@@ -25146,7 +25150,7 @@ impl Emitter<'_, '_> {
         }
         let left_kind = self.kind(left.bits);
         let right_kind = self.kind(right.bits);
-        let null_tag = JsValue::null().jit_bits() as i64;
+        let null_tag = JsValue::JIT_NULLISH_TAG as i64;
         let obj_tag = JsValue::JIT_FIRST_POINTER_TAG as i64;
         let left_nullish = self
             .builder
