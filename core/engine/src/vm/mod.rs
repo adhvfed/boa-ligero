@@ -2149,6 +2149,8 @@ impl Context {
             self.preemption_countdown = JIT_PREEMPTION_IDLE_COUNTDOWN;
             return Ok(());
         }
+        #[cfg(test)]
+        clock_probe::jit_poll();
         if self
             .interrupt
             .as_ref()

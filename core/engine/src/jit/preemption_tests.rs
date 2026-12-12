@@ -5,8 +5,10 @@ use std::{
 
 use crate::{
     Context, Source,
+    context::InterruptHandle,
     error::EngineError,
     jit::{JitThresholds, baseline::OptimizingTier},
+    vm::clock_probe,
 };
 
 fn build_jit_context(optimizing: Option<Box<OptimizingTier>>) -> Context {
@@ -19,6 +21,18 @@ fn build_jit_context(optimizing: Option<Box<OptimizingTier>>) -> Context {
         loop_backedges: 1,
     });
     context
+}
+
+// Arm the watchdog before evaluation, but wait for the JIT loop itself.
+// On timeout still request interruption so a missed notification fails the test.
+fn interrupt_during_loop(handle: &InterruptHandle) -> thread::JoinHandle<()> {
+    let ready = clock_probe::wait_for_jit_loop();
+    let handle = handle.clone();
+    thread::spawn(move || {
+        let result = ready.recv_timeout(Duration::from_secs(2));
+        handle.interrupt();
+        result.expect("compiled loop must reach the JIT preemption check");
+    })
 }
 
 #[test]
@@ -101,11 +115,7 @@ fn interrupt_handle_preempts_baseline_infinite_loop() {
         "function should be compiled to baseline/native JIT"
     );
 
-    let bg_handle = handle.clone();
-    let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        bg_handle.interrupt();
-    });
+    let trigger = interrupt_during_loop(&handle);
 
     let start = Instant::now();
     let err = context
@@ -159,11 +169,7 @@ fn interrupt_handle_preempts_optimizing_infinite_loop() {
         "expected optimizing tier to be active before interrupt: {before:?}"
     );
 
-    let bg_handle = handle.clone();
-    let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        bg_handle.interrupt();
-    });
+    let trigger = interrupt_during_loop(&handle);
 
     let err = context
         .eval(Source::from_bytes("run(1e15);"))
@@ -224,11 +230,7 @@ fn interrupt_handle_preempts_numeric_loop_kernel() {
         "expected numeric loop kernel to be compiled and entered: {before:?}"
     );
 
-    let bg_handle = handle.clone();
-    let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        bg_handle.interrupt();
-    });
+    let trigger = interrupt_during_loop(&handle);
 
     let err = context
         .eval(Source::from_bytes("runLoop(arr, 2147483647);"))
@@ -369,11 +371,7 @@ fn interrupt_handle_attached_after_jit_compilation() {
 
     // 1. Preempt the already-compiled optimizing function.
     let before_opt = context.jit_stats().expect("stats").optimizing.entries;
-    let bg1 = handle.clone();
-    let t1 = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        bg1.interrupt();
-    });
+    let t1 = interrupt_during_loop(&handle);
     let err1 = context
         .eval(Source::from_bytes("runOptSpin(1e15);"))
         .expect_err("already-compiled optimizing loop must be interrupted");
@@ -386,16 +384,17 @@ fn interrupt_handle_attached_after_jit_compilation() {
 
     // 2. Clear and preempt the already-compiled numeric loop kernel.
     handle.clear();
-    let bg2 = handle.clone();
-    let t2 = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        bg2.interrupt();
-    });
+    let before_loop = context.jit_stats().expect("stats").optimizing.loop_entries;
+    let t2 = interrupt_during_loop(&handle);
     let err2 = context
         .eval(Source::from_bytes("loopSpin(arr, 2147483647);"))
         .expect_err("already-compiled loop kernel must be interrupted");
     t2.join().expect("thread 2");
     assert_eq!(err2.as_engine(), Some(&EngineError::Interrupted));
+    assert!(
+        context.jit_stats().expect("stats").optimizing.loop_entries > before_loop,
+        "expected already-compiled loop kernel to run during preemption"
+    );
 }
 
 #[test]
@@ -463,11 +462,19 @@ fn execution_deadline_preempts_is_uncatchable_and_recovers_without_retiring() {
         .expect("read caught flag");
     assert_eq!(caught.as_boolean(), Some(false));
 
-    // Expire deadline inside optimizing tier, then reset and confirm it stays enabled.
-    context.replace_execution_deadline(Some(Instant::now() + Duration::from_millis(20)));
+    // The first call exercises the real deadline. For the tier assertion,
+    // expire the clock during the loop, independently of scheduler delays.
+    let before = context.jit_stats().expect("stats").optimizing;
+    let reached_loop = clock_probe::wait_for_jit_loop();
+    clock_probe::start(Some(4));
+    context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(2)));
     let err = context
         .eval(Source::from_bytes("runHotOpt(1e15);"))
         .expect_err("deadline should abort optimizing loop");
+    clock_probe::finish();
+    reached_loop
+        .try_recv()
+        .expect("the deadline must allow the compiled loop to start");
     assert_eq!(
         err.as_engine(),
         Some(&EngineError::ExecutionDeadlineExceeded)

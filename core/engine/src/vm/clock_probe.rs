@@ -136,3 +136,28 @@ pub(crate) fn give_back(unspent: u32) {
         }
     });
 }
+
+// The first poll can be the entry check. The next one happens after compiled
+// code has consumed the active countdown, even if the test thread was delayed.
+#[cfg(feature = "jit")]
+thread_local! {
+    static JIT_POLL: Cell<Option<(bool, std::sync::mpsc::Sender<()>)>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn wait_for_jit_loop() -> std::sync::mpsc::Receiver<()> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    JIT_POLL.set(Some((false, sender)));
+    receiver
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn jit_poll() {
+    match JIT_POLL.take() {
+        Some((false, sender)) => JIT_POLL.set(Some((true, sender))),
+        Some((true, sender)) => {
+            let _ = sender.send(());
+        }
+        None => {}
+    }
+}
