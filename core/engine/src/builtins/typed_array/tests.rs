@@ -295,3 +295,26 @@ fn uint8array_from_base64_rejects_trailing_non_whitespace_after_padding() {
         "Invalid base64 string",
     )]);
 }
+
+#[test]
+fn missing_bigint_elements_throw_during_copy() {
+    run_test_actions([
+        TestAction::run(
+            "const buf = new ArrayBuffer(24, { maxByteLength: 24 });
+             const src = new BigInt64Array(buf);
+             let calls = 0;",
+        ),
+        TestAction::assert_native_error(
+            "src.filter(() => { calls++; buf.resize(8); return true; })",
+            JsNativeErrorKind::Type,
+            "cannot convert undefined to a BigInt",
+        ),
+        TestAction::assert("calls === 3"),
+        TestAction::run("buf.resize(24)"),
+        TestAction::assert_native_error(
+            "src.with(0, { valueOf() { buf.resize(8); return 1n; } })",
+            JsNativeErrorKind::Type,
+            "cannot convert undefined to a BigInt",
+        ),
+    ]);
+}
