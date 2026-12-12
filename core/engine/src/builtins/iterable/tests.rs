@@ -669,17 +669,48 @@ fn iterator_includes_errors() {
         TestAction::assert_native_error(
             "gen().includes(1, NaN)",
             JsNativeErrorKind::Type,
-            "skippedElements must be a number",
+            "skippedElements must be an integer or infinity",
         ),
         TestAction::assert_native_error(
             "gen().includes(1, 'a string')",
             JsNativeErrorKind::Type,
-            "skippedElements must be a number",
+            "skippedElements must be an integer or infinity",
         ),
         TestAction::assert_native_error(
             "gen().includes(1, -1)",
             JsNativeErrorKind::Range,
-            "skippedElements must be a positive number",
+            "skippedElements must be a non-negative safe integer or positive infinity",
+        ),
+    ]);
+}
+
+#[test]
+#[cfg(feature = "experimental")]
+fn iterator_includes_validates_before_reading_next() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            let effects = [];
+            const source = {
+                __proto__: Iterator.prototype,
+                get next() { effects.push("next"); return () => ({ done: true }); },
+                return() { effects.push("return"); throw Error("close"); }
+            };
+            function check(skip) {
+                try { source.includes(0, skip); }
+                catch (e) { return e.name; }
+            }
+        "#,
+        ),
+        TestAction::assert_eq("check(-0.1)", js_str!("TypeError")),
+        TestAction::assert_eq("check(0.1)", js_str!("TypeError")),
+        TestAction::assert_eq("check(2 ** 53)", js_str!("RangeError")),
+        TestAction::assert_eq("check(-Infinity)", js_str!("RangeError")),
+        TestAction::assert_eq("source.includes(0, Number.MAX_SAFE_INTEGER)", false),
+        TestAction::assert_eq("source.includes(0, Infinity)", false),
+        TestAction::assert_eq(
+            "effects.join()",
+            js_str!("return,return,return,return,next,next"),
         ),
     ]);
 }

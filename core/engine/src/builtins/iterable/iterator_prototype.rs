@@ -490,7 +490,9 @@ impl Iterator {
     // ==================== Prototype Methods — Eager (Consuming) ====================
 
     /// `Iterator.prototype.includes ( searchElement [, skippedElements ] )`
-    #[cfg(feature = "experimental")] // Stage 2.7 iterator-includes proposal
+    ///
+    /// [Specification](https://tc39.es/proposal-iterator-includes/)
+    #[cfg(feature = "experimental")]
     fn includes(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. If O is not an Object, throw a TypeError exception.
@@ -499,62 +501,35 @@ impl Iterator {
         )?;
 
         // 3. Let iterated be the Iterator Record { [[Iterator]]: O, [[NextMethod]]: undefined, [[Done]]: false }.
-        let iterated = IteratorRecord::new(obj.clone(), JsValue::undefined());
-
+        let iterated = IteratorRecord::new(obj, JsValue::undefined());
         let search_element = args.get_or_undefined(0);
 
-        // 4. If skippedElements is undefined, then
-        // a. Let toSkip be 0.
-        // 5. Else,
-        // a. If skippedElements is not one of +∞𝔽, -∞𝔽, or an integral Number, then
-        // i. Let error be ThrowCompletion(a newly created TypeError object).
-        // ii. Return ? IteratorClose(iterated, error).
-        // b. Let toSkip be the extended mathematical value of skippedElements.
-        let to_skip = match args.get_or_undefined(1).map(JsValue::as_number) {
-            // Step 4.a
-            None => 0,
-            // Step 5.b
-            Some(Some(number)) if !number.is_nan() => {
-                number.clamp(i64::MIN as f64, i64::MAX as f64) as i64
-            }
-            // Step 5.a
+        // 4-7. Validate before reading next. Positive infinity skips the
+        // entire input but still has to observe every iterator step.
+        let mut remaining = match args.get_or_undefined(1).map(JsValue::as_number) {
+            None => 0.0,
+            Some(Some(n)) if n.is_infinite() || Number::is_float_integer(n) => n,
             _ => {
-                let error = js_error!(TypeError: "skippedElements must be a number");
+                let error = js_error!(TypeError: "skippedElements must be an integer or infinity");
                 return iterated.close(Err(error), context);
             }
         };
-
-        // 6. If toSkip < 0, then
-        if to_skip < 0 {
-            // a. Let error be ThrowCompletion(a newly created RangeError object).
-            let error = js_error!(RangeError: "skippedElements must be a positive number");
-            // b. Return ? IteratorClose(iterated, error).
+        if remaining < 0.0 || (remaining.is_finite() && remaining > Number::MAX_SAFE_INTEGER) {
+            let error = js_error!(RangeError: "skippedElements must be a non-negative safe integer or positive infinity");
             return iterated.close(Err(error), context);
         }
 
-        // 7. Let skipped be 0.
-        let mut skipped = 0;
-
-        // 8. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(&obj, context)?;
-
-        // 9. Repeat,
+        // 8-10. Every finite count is exact, and subtracting one from
+        // positive infinity leaves it unchanged.
+        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
         while let Some(value) = iterated.step_value(context)? {
             iterated.consume_loop_iteration(context)?;
-
-            // a. Let value be ? IteratorStepValue(iterated).
-            // b. If value is done, return false.
-            // c. If skipped < toSkip, then
-            if skipped < to_skip {
-                // i. Set skipped to skipped + 1.
-                skipped += 1;
-            // d. Else if SameValueZero(value, searchElement) is true, then
+            if remaining > 0.0 {
+                remaining -= 1.0;
             } else if JsValue::same_value_zero(&value, search_element) {
-                // i. Return ? IteratorClose(iterated, NormalCompletion(true)).
                 return iterated.close(Ok(true.into()), context);
             }
         }
-        // Step 9.b. return false
         Ok(false.into())
     }
 
