@@ -1600,3 +1600,32 @@ fn a_plain_array_builds_the_result_of_map_and_filter_without_species_lookups() {
         TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 2),
     ]);
 }
+
+#[test]
+fn array_iterator_getters_can_advance_the_same_iterator() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            let nestedKey, nestedEntry;
+            const keys = Array.prototype.keys.call({
+                get length() {
+                    if (nestedKey === undefined) {
+                        nestedKey = null;
+                        nestedKey = keys.next().value;
+                    }
+                    return 2;
+                }
+            });
+            const entries = Array.prototype.entries.call({
+                length: 2,
+                get 0() { nestedEntry = entries.next().value; return "first"; },
+                1: "second"
+            });
+        "#}),
+        TestAction::assert_eq("keys.next().value", 0),
+        TestAction::assert_eq("nestedKey", 0),
+        TestAction::assert_eq("keys.next().value", 1),
+        TestAction::assert_eq("entries.next().value.join()", js_str!("0,first")),
+        TestAction::assert_eq("nestedEntry.join()", js_str!("1,second")),
+        TestAction::assert("entries.next().done"),
+    ]);
+}
