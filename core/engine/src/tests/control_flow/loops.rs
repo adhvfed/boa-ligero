@@ -888,3 +888,40 @@ fn for_in_of_assigns_to_an_undeclared_name_like_an_assignment() {
         ),
     ]);
 }
+
+#[test]
+fn consecutive_labels_share_the_loop_continuation() {
+    run_test_actions([
+        TestAction::assert_eq(
+            indoc! {r#"
+                let starts = 0, trace = "";
+                first: middle: last: for (let i = (++starts, 0); i < 3; i++) {
+                    if (starts !== 1) throw Error("restarted initializer");
+                    try {
+                        if (i === 0) continue first;
+                        if (i === 1) continue middle;
+                        break last;
+                    } finally { trace += i; }
+                }
+                trace
+            "#},
+            js_str!("012"),
+        ),
+        TestAction::assert_eq(
+            indoc! {r#"
+                let closed = "";
+                function* values(name) {
+                    try { yield 1; yield 2; } finally { closed += name; }
+                }
+                a: b: for (const x of values("outer")) {
+                    if (closed.includes("outer")) throw Error("restarted iterator");
+                    for (const y of values("inner")) {
+                        continue a;
+                    }
+                }
+                closed
+            "#},
+            js_str!("innerinnerouter"),
+        ),
+    ]);
+}

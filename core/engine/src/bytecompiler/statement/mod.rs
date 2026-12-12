@@ -3,6 +3,7 @@ use super::jump_control::{
 };
 use crate::{bytecompiler::ByteCompiler, vm::CallFrame};
 use boa_ast::{Expression, Statement};
+use thin_vec::ThinVec;
 
 mod block;
 mod r#break;
@@ -30,19 +31,19 @@ impl ByteCompiler<'_> {
             Statement::Var(var) => self.compile_var_decl(var),
             Statement::If(node) => self.compile_if(node, use_expr),
             Statement::ForLoop(for_loop) => {
-                self.compile_for_loop(for_loop, None, use_expr);
+                self.compile_for_loop(for_loop, ThinVec::new(), use_expr);
             }
             Statement::ForInLoop(for_in_loop) => {
-                self.compile_for_in_loop(for_in_loop, None, use_expr);
+                self.compile_for_in_loop(for_in_loop, ThinVec::new(), use_expr);
             }
             Statement::ForOfLoop(for_of_loop) => {
-                self.compile_for_of_loop(for_of_loop, None, use_expr);
+                self.compile_for_of_loop(for_of_loop, ThinVec::new(), use_expr);
             }
             Statement::WhileLoop(while_loop) => {
-                self.compile_while_loop(while_loop, None, use_expr);
+                self.compile_while_loop(while_loop, ThinVec::new(), use_expr);
             }
             Statement::DoWhileLoop(do_while_loop) => {
-                self.compile_do_while_loop(do_while_loop, None, use_expr);
+                self.compile_do_while_loop(do_while_loop, ThinVec::new(), use_expr);
             }
             Statement::Block(block) => {
                 self.compile_block(block, use_expr);

@@ -3,34 +3,37 @@ use boa_ast::{
     Statement,
     statement::{Labelled, LabelledItem},
 };
+use thin_vec::ThinVec;
 
 impl ByteCompiler<'_> {
     /// Compile a [`Labelled`] `boa_ast` node
     pub(crate) fn compile_labelled(&mut self, labelled: &Labelled, use_expr: bool, block: bool) {
-        let labelled_loc = self.next_opcode_location();
-        self.push_labelled_control_info(labelled.label(), labelled_loc, use_expr);
+        // Consecutive labels belong to one statement. In particular every
+        // continue must target the loop update, not its initializer, and must
+        // leave the target loop's iterator open.
+        let mut labels = ThinVec::new();
+        let mut current = labelled;
+        let item = loop {
+            labels.push(current.label());
+            match current.item() {
+                LabelledItem::Statement(Statement::Labelled(inner)) => current = inner,
+                item => break item,
+            }
+        };
 
-        match labelled.item() {
+        match item {
             LabelledItem::Statement(stmt) => match stmt {
-                Statement::ForLoop(for_loop) => {
-                    self.compile_for_loop(for_loop, Some(labelled.label()), use_expr);
+                Statement::ForLoop(node) => self.compile_for_loop(node, labels, use_expr),
+                Statement::ForInLoop(node) => self.compile_for_in_loop(node, labels, use_expr),
+                Statement::ForOfLoop(node) => self.compile_for_of_loop(node, labels, use_expr),
+                Statement::WhileLoop(node) => self.compile_while_loop(node, labels, use_expr),
+                Statement::DoWhileLoop(node) => self.compile_do_while_loop(node, labels, use_expr),
+                stmt => {
+                    let start = self.next_opcode_location();
+                    self.push_labelled_control_info(labels, start, use_expr);
+                    self.compile_stmt(stmt, use_expr, true);
+                    self.pop_labelled_control_info();
                 }
-                Statement::ForInLoop(for_in_loop) => {
-                    self.compile_for_in_loop(for_in_loop, Some(labelled.label()), use_expr);
-                }
-                Statement::ForOfLoop(for_of_loop) => {
-                    self.compile_for_of_loop(for_of_loop, Some(labelled.label()), use_expr);
-                }
-                Statement::WhileLoop(while_loop) => {
-                    self.compile_while_loop(while_loop, Some(labelled.label()), use_expr);
-                }
-                Statement::DoWhileLoop(do_while_loop) => {
-                    self.compile_do_while_loop(do_while_loop, Some(labelled.label()), use_expr);
-                }
-                Statement::Labelled(inner) => {
-                    self.compile_labelled(inner, use_expr, block);
-                }
-                stmt => self.compile_stmt(stmt, use_expr, true),
             },
             #[cfg(feature = "annex-b")]
             LabelledItem::FunctionDeclaration(f) => {
@@ -43,7 +46,5 @@ impl ByteCompiler<'_> {
                 let _ = block;
             }
         }
-
-        self.pop_labelled_control_info();
     }
 }

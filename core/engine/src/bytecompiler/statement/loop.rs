@@ -7,6 +7,7 @@ use boa_ast::{
     },
 };
 use boa_interner::Sym;
+use thin_vec::ThinVec;
 
 use crate::{
     bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, ToJsString},
@@ -17,7 +18,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_for_loop(
         &mut self,
         for_loop: &ForLoop,
-        label: Option<Sym>,
+        labels: ThinVec<Sym>,
         use_expr: bool,
     ) {
         let resource_hint = match for_loop.init() {
@@ -31,14 +32,14 @@ impl ByteCompiler<'_> {
 
         if let Some(asynchronous) = resource_hint {
             self.compile_resource_scope(use_expr, asynchronous, |compiler| {
-                compiler.compile_for_loop_body(for_loop, label, use_expr);
+                compiler.compile_for_loop_body(for_loop, labels, use_expr);
             });
         } else {
-            self.compile_for_loop_body(for_loop, label, use_expr);
+            self.compile_for_loop_body(for_loop, labels, use_expr);
         }
     }
 
-    fn compile_for_loop_body(&mut self, for_loop: &ForLoop, label: Option<Sym>, use_expr: bool) {
+    fn compile_for_loop_body(&mut self, for_loop: &ForLoop, labels: ThinVec<Sym>, use_expr: bool) {
         let mut let_binding_indices = None;
         let mut outer_scope_local = None;
         let mut outer_scope = None;
@@ -85,7 +86,7 @@ impl ByteCompiler<'_> {
             }
         }
 
-        self.push_empty_loop_jump_control(use_expr);
+        self.push_loop_control_info(labels, Self::DUMMY_ADDRESS, use_expr);
 
         // Hoist loop-invariant constants from the condition (e.g. `10` in `i < 10`)
         // so the value is loaded into a register once, not on every iteration.
@@ -116,9 +117,6 @@ impl ByteCompiler<'_> {
         let initial_jump = self.jump();
         let start_address = self.next_opcode_location();
 
-        self.current_jump_control_mut()
-            .expect("jump_control must exist as it was just pushed")
-            .set_label(label);
         self.current_jump_control_mut()
             .expect("jump_control must exist as it was just pushed")
             .set_start_address(start_address);
@@ -177,7 +175,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_for_in_loop(
         &mut self,
         for_in_loop: &ForInLoop,
-        label: Option<Sym>,
+        labels: ThinVec<Sym>,
         use_expr: bool,
     ) {
         // Handle https://tc39.es/ecma262/#prod-annexB-ForInOfStatement
@@ -203,7 +201,7 @@ impl ByteCompiler<'_> {
         self.register_allocator.dealloc(value);
 
         let start_address = self.next_opcode_location();
-        self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
+        self.push_loop_control_info_for_of_in_loop(labels, start_address, use_expr);
 
         self.bytecode.emit_iterator_next();
 
@@ -295,7 +293,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_for_of_loop(
         &mut self,
         for_of_loop: &ForOfLoop,
-        label: Option<Sym>,
+        labels: ThinVec<Sym>,
         use_expr: bool,
     ) {
         let outer_scope = self.push_declarative_scope(for_of_loop.iterable_scope());
@@ -313,9 +311,9 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
         if for_of_loop.r#await() {
-            self.push_loop_control_info_for_await_of_loop(label, start_address, use_expr);
+            self.push_loop_control_info_for_await_of_loop(labels, start_address, use_expr);
         } else {
-            self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
+            self.push_loop_control_info_for_of_in_loop(labels, start_address, use_expr);
         }
 
         self.bytecode.emit_iterator_next();
@@ -487,14 +485,14 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_while_loop(
         &mut self,
         while_loop: &WhileLoop,
-        label: Option<Sym>,
+        labels: ThinVec<Sym>,
         use_expr: bool,
     ) {
         // Hoist loop-invariant constants from the condition.
         let hoisted = self.try_hoist_loop_condition(Some(while_loop.condition()), true);
 
         let start_address = self.next_opcode_location();
-        self.push_loop_control_info(label, start_address, use_expr);
+        self.push_loop_control_info(labels, start_address, use_expr);
 
         let exit = self.compile_condition_and_branch(while_loop.condition(), hoisted.as_ref());
 
@@ -517,7 +515,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_do_while_loop(
         &mut self,
         do_while_loop: &DoWhileLoop,
-        label: Option<Sym>,
+        labels: ThinVec<Sym>,
         use_expr: bool,
     ) {
         // Hoist loop-invariant constants from the condition.
@@ -527,7 +525,7 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
 
-        self.push_loop_control_info(label, start_address, use_expr);
+        self.push_loop_control_info(labels, start_address, use_expr);
 
         let condition_label_address = self.next_opcode_location();
 
