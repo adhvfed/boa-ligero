@@ -1,3 +1,5 @@
+#![allow(unused_crate_dependencies)]
+
 //! Tests for deeply nested source text, JSON and data.
 //!
 //! Without limits, code that follows the nesting runs the native stack out and

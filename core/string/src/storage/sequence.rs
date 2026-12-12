@@ -613,3 +613,21 @@ impl SequenceString<crate::Latin1> {
         concat_cached_miss(cell_ptr, a, b, entry, reuse)
     }
 }
+
+#[test]
+fn short_byte_equality_checks_every_position() {
+    let a = [42; 65];
+    let mut b = a;
+    for len in 0..=64 {
+        let equal = |bytes: &[u8; 65]| {
+            // SAFETY: Both slices have at least 64 readable bytes, including at offset 1.
+            unsafe { eq_short_bytes_le64(a[1..].as_ptr(), bytes.as_ptr(), len) }
+        };
+        assert!(equal(&b));
+        for i in 0..=len {
+            b[i] ^= 1;
+            assert_eq!(equal(&b), i == len, "length {len}, offset {i}");
+            b[i] ^= 1;
+        }
+    }
+}

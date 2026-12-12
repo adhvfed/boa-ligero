@@ -1,3 +1,5 @@
+#![allow(unused_crate_dependencies)]
+
 //! Tests for scripts that recurse through native code, run with the limits that the Ligero
 //! browser sets, on threads with a known size of native stack.
 //!

@@ -1,5 +1,6 @@
 //! Runs a fixed set of generated programs in the interpreter and the JIT.
 
+use boa_engine as _; // Used by the library target.
 use boa_jit_fuzz::{INTERPRETER, JIT_MODES, check, program, run, run_with_use};
 
 #[test]

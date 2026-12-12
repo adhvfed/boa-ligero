@@ -175,25 +175,25 @@ fn issue_2609() {
 #[test]
 fn to_locale_string() {
     #[cfg(feature = "intl")]
-    let negative_25 = js_str!("−25");
-    #[cfg(not(feature = "intl"))]
-    let negative_25 = js_str!("-25");
-    #[cfg(feature = "intl")]
-    let infinity = js_str!("∞");
-    #[cfg(not(feature = "intl"))]
-    let infinity = js_str!("Infinity");
-    #[cfg(feature = "intl")]
-    let negative_infinity = js_str!("−∞");
-    #[cfg(not(feature = "intl"))]
-    let negative_infinity = js_str!("-Infinity");
+    run_test_actions([
+        // The default locale comes from the host, including its signs and digits.
+        TestAction::assert(
+            "[0, 5, -25, NaN, Infinity, -Infinity].every(n => n.toLocaleString() === new Intl.NumberFormat().format(n))",
+        ),
+        TestAction::assert_eq("(-25).toLocaleString('en-US')", js_str!("-25")),
+        TestAction::assert_eq("(-25).toLocaleString('sv-SE')", js_str!("−25")),
+        TestAction::assert_eq("Infinity.toLocaleString('en-US')", js_str!("∞")),
+        TestAction::assert_eq("(-Infinity).toLocaleString('sv-SE')", js_str!("−∞")),
+    ]);
 
+    #[cfg(not(feature = "intl"))]
     run_test_actions([
         TestAction::assert_eq("Number().toLocaleString()", js_str!("0")),
         TestAction::assert_eq("Number(5).toLocaleString()", js_str!("5")),
-        TestAction::assert_eq("Number(-25).toLocaleString()", negative_25),
+        TestAction::assert_eq("Number(-25).toLocaleString()", js_str!("-25")),
         TestAction::assert_eq("NaN.toLocaleString()", js_str!("NaN")),
-        TestAction::assert_eq("Infinity.toLocaleString()", infinity),
-        TestAction::assert_eq("(-Infinity).toLocaleString()", negative_infinity),
+        TestAction::assert_eq("Infinity.toLocaleString()", js_str!("Infinity")),
+        TestAction::assert_eq("(-Infinity).toLocaleString()", js_str!("-Infinity")),
     ]);
 }
 

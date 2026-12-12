@@ -3585,7 +3585,7 @@ fn compute_frame_transient_shared_loads(
             }
             Step::Global(dst, _, cache) | Step::CaptureGlobalLocator(Some(dst), _, cache) => {
                 let dst_m = 1_u64 << u32::from(dst);
-                if cache.is_some_and(&is_const_global) {
+                if cache.is_some_and(is_const_global) {
                     // Const-snapshot globals are permanently rooted in `dependencies.global_values`
                     // (or immediate primitives) and never use transient unrooted pointers.
                     ureg &= !dst_m;

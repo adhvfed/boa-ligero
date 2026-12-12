@@ -23,6 +23,7 @@
 
 use std::{env, fs, process::ExitCode};
 
+use boa_engine as _; // Used by the library target.
 use boa_jit_fuzz::{check, program, reduce};
 
 fn main() -> ExitCode {

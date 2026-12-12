@@ -985,13 +985,15 @@ fn direct_eval_in_arrow_functions() {
         "function f() { return () => { { eval('a'); } }; }",
         "function f() { return [() => 1, () => eval('a')]; }",
         "function f() { return () => function () { eval('a'); }; }",
+        // A nested method can still reach bindings in f through direct eval.
+        "function f() { return () => ({ m() { eval('a'); } }); }",
     ] {
         assert!(function_declaration_contains_direct_eval(js), "{js}");
     }
     for js in [
         "function f() { return () => () => (0, eval)('a'); }",
         "function f() { return () => () => a; }",
-        "function f() { return () => ({ m() { eval('a'); } }); }",
+        "function f() { return () => ({ m() { (0, eval)('a'); } }); }",
     ] {
         assert!(!function_declaration_contains_direct_eval(js), "{js}");
     }

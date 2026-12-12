@@ -1,3 +1,5 @@
+#![allow(unused_crate_dependencies)]
+
 //! A thread can keep a `Context` and its objects in a thread-local that is destroyed after the
 //! collector's own thread-local. Dropping them then must not touch the collector's memory.
 

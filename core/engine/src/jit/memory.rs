@@ -467,15 +467,17 @@ mod unix {
             branch_protection: BranchProtection,
         ) -> io::Result<()> {
             let pg = page_size();
-            let mut prot = libc::PROT_READ | libc::PROT_EXEC;
+            let prot = libc::PROT_READ | libc::PROT_EXEC;
 
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            if branch_protection == BranchProtection::BTI
+            let prot = if branch_protection == BranchProtection::BTI
                 && std::arch::is_aarch64_feature_detected!("bti")
             {
                 const PROT_BTI: libc::c_int = 0x10;
-                prot |= PROT_BTI;
-            }
+                prot | PROT_BTI
+            } else {
+                prot
+            };
             #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
             let _ = branch_protection;
 
