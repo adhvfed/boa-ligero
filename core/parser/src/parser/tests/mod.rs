@@ -624,7 +624,14 @@ fn spread_in_object() {
                         interner.get_or_intern_static("x", utf16!("x")),
                         Span::new((1, 5), (1, 6)),
                     ),
-                    Some(ObjectLiteral::new(object_properties, Span::new((1, 9), (4, 2))).into()),
+                    Some(
+                        ObjectLiteral::new_with_trailing_comma(
+                            object_properties,
+                            true,
+                            Span::new((1, 9), (4, 2)),
+                        )
+                        .into(),
+                    ),
                 )]
                 .try_into()
                 .unwrap(),

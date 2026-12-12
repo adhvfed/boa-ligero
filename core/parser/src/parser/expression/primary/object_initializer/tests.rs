@@ -478,6 +478,32 @@ fn check_object_shorthand_multiple_properties() {
 }
 
 #[test]
+fn object_rest_cannot_have_a_trailing_comma() {
+    for invalid in [
+        "0, {...rest,} = {};",
+        "({x, ...obj.rest, /* comment */} = source);",
+        "({nested: {...rest,}} = source);",
+        "for ({...rest,} of list) {}",
+        "const f = ({...rest,}) => rest;",
+    ] {
+        check_invalid_script(invalid);
+    }
+    for valid in [
+        "const value = {...source,};",
+        "({x,} = source);",
+        "({nested: {...rest}} = source);",
+        "for ({...rest} of list) {}",
+    ] {
+        crate::Parser::new(crate::Source::from_bytes(valid))
+            .parse_script(
+                &boa_ast::scope::Scope::new_global(),
+                &mut Interner::default(),
+            )
+            .expect("valid object spread or assignment pattern");
+    }
+}
+
+#[test]
 fn check_object_spread() {
     let interner = &mut Interner::default();
 

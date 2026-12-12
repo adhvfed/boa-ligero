@@ -86,9 +86,9 @@ where
         let mut has_proto = false;
         let mut duplicate_proto_position = None;
 
-        let end = loop {
+        let (end, trailing_comma) = loop {
             if let Some(token) = cursor.next_if(Punctuator::CloseBlock, interner)? {
-                break token.span().end();
+                break (token.span().end(), !elements.is_empty());
             }
 
             let position = cursor.peek(0, interner).or_abrupt()?.span().start();
@@ -109,7 +109,7 @@ where
             elements.push(property);
 
             if let Some(token) = cursor.next_if(Punctuator::CloseBlock, interner)? {
-                break token.span().end();
+                break (token.span().end(), false);
             }
 
             if cursor.next_if(Punctuator::Comma, interner)?.is_none() {
@@ -136,7 +136,11 @@ where
         }
 
         let start = open_block_token.span().start();
-        Ok(literal::ObjectLiteral::new(elements, Span::new(start, end)))
+        Ok(literal::ObjectLiteral::new_with_trailing_comma(
+            elements,
+            trailing_comma,
+            Span::new(start, end),
+        ))
     }
 }
 

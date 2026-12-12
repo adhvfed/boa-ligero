@@ -42,6 +42,8 @@ use core::{fmt::Write as _, ops::ControlFlow};
 pub struct ObjectLiteral {
     properties: Box<[PropertyDefinition]>,
     span: Span,
+    #[cfg_attr(feature = "serde", serde(default))]
+    has_trailing_comma_spread: bool,
 }
 
 impl ObjectLiteral {
@@ -52,9 +54,22 @@ impl ObjectLiteral {
     where
         T: Into<Box<[PropertyDefinition]>>,
     {
+        Self::new_with_trailing_comma(properties, false, span)
+    }
+
+    /// Preserve a comma after a final spread for later pattern validation.
+    #[must_use]
+    pub fn new_with_trailing_comma<T>(properties: T, trailing_comma: bool, span: Span) -> Self
+    where
+        T: Into<Box<[PropertyDefinition]>>,
+    {
+        let properties = properties.into();
+        let has_trailing_comma_spread = trailing_comma
+            && matches!(properties.last(), Some(PropertyDefinition::SpreadObject(_)));
         Self {
-            properties: properties.into(),
+            properties,
             span,
+            has_trailing_comma_spread,
         }
     }
 
@@ -214,6 +229,9 @@ impl ObjectLiteral {
                     _ => return None,
                 },
                 PropertyDefinition::SpreadObject(spread) => {
+                    if i + 1 != self.properties.len() || self.has_trailing_comma_spread {
+                        return None;
+                    }
                     match spread {
                         Expression::Identifier(ident) => {
                             if strict && (*ident == Sym::EVAL || *ident == Sym::ARGUMENTS) {
@@ -247,9 +265,6 @@ impl ObjectLiteral {
                         }
                         _ => return None,
                     }
-                    if i + 1 != self.properties.len() {
-                        return None;
-                    }
                 }
                 PropertyDefinition::MethodDefinition(_) => return None,
                 PropertyDefinition::CoverInitializedName(ident, expr) => {
@@ -282,7 +297,7 @@ impl ToIndentedString for ObjectLiteral {
     fn to_indented_string(&self, interner: &Interner, indent_n: usize) -> String {
         let mut buf = "{\n".to_owned();
         let indentation = "    ".repeat(indent_n + 1);
-        for property in &*self.properties {
+        for (i, property) in self.properties.iter().enumerate() {
             match property {
                 PropertyDefinition::IdentifierReference(ident) => {
                     let _ = writeln!(
@@ -300,7 +315,17 @@ impl ToIndentedString for ObjectLiteral {
                     );
                 }
                 PropertyDefinition::SpreadObject(key) => {
-                    let _ = writeln!(buf, "{indentation}...{},", key.to_interned_string(interner));
+                    let comma = if i + 1 != self.properties.len() || self.has_trailing_comma_spread
+                    {
+                        ","
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        buf,
+                        "{indentation}...{}{comma}",
+                        key.to_interned_string(interner)
+                    );
                 }
                 PropertyDefinition::MethodDefinition(m) => {
                     buf.push_str(&m.to_indented_string(interner, indent_n));

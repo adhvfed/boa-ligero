@@ -137,6 +137,20 @@ fn object() {
 }
 
 #[test]
+fn object_final_spread_comma() {
+    test_formatting(
+        r"
+        const first = {
+            ...source
+        };
+        const second = {
+            ...source,
+        };
+        ",
+    );
+}
+
+#[test]
 fn object_non_identifier_keys() {
     // Property keys that are not a valid `IdentifierName` must round-trip as quoted
     // string literals, otherwise the emitted source is not parsable (see issue #3975).
