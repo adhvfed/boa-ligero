@@ -1615,6 +1615,28 @@ impl PropertyMap {
         }
     }
 
+    /// Compare four independent object identities per branch. Only dense own
+    /// data is inspected, so looking past a match cannot invoke user code.
+    fn find_object(values: &[JsValue], search: &JsValue) -> Option<usize> {
+        let (chunks, tail) = values.as_chunks::<4>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let [a, b, c, d] = chunk;
+            if search.same_object(a)
+                | search.same_object(b)
+                | search.same_object(c)
+                | search.same_object(d)
+            {
+                return chunk
+                    .iter()
+                    .position(|v| search.same_object(v))
+                    .map(|j| i * 4 + j);
+            }
+        }
+        tail.iter()
+            .position(|v| search.same_object(v))
+            .map(|j| chunks.len() * 4 + j)
+    }
+
     /// Search a contiguous range of own indexed data properties without going
     /// through the generic internal-method machinery for every element.
     ///
@@ -1695,7 +1717,7 @@ impl PropertyMap {
                     if reverse {
                         values.rposition(matches)
                     } else {
-                        values.position(matches)
+                        Self::find_object(values.as_slice(), search)
                     }
                 } else if reverse {
                     values.rposition(|v| kind.matches(search, v))
@@ -2232,6 +2254,36 @@ mod tests {
             keys(&properties),
             (0..4096).step_by(512).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn dense_identity_search_preserves_the_first_match_and_scan_count() {
+        use crate::{JsObject, builtins::array::ArraySearch};
+
+        let needle = JsValue::from(JsObject::with_null_proto());
+        let other = JsValue::from(JsObject::with_null_proto());
+        for first in 0..=13 {
+            let mut values = thin_vec![other.clone(); 14];
+            values[first] = needle.clone();
+            values[13] = needle.clone();
+            let properties = PropertyMap {
+                indexed_properties: IndexedProperties::DenseElement(values),
+                ..PropertyMap::default()
+            };
+            for start in 0..=14_u32 {
+                for end in start..=14 {
+                    let found = (start..end).find(|&i| i as usize == first || i == 13);
+                    let scanned = found.map_or(end - start, |i| i - start + 1);
+                    for kind in [ArraySearch::IndexOf, ArraySearch::Includes] {
+                        assert_eq!(
+                            properties.find_contiguous_own_data(start, end, &needle, kind),
+                            Ok((found, u64::from(scanned))),
+                            "range {start}..{end}, first match at {first}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

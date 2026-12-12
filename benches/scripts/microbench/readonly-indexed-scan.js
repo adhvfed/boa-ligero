@@ -1,7 +1,6 @@
-// Scan a contiguous array-like object whose indexed data properties are
-// readonly. Web IDL getter-only collections (including NodeList) have this
-// shape, so Boa stores their indices as sparse property descriptors rather
-// than dense array elements.
+// Scan an array-like object with contiguous read-only indexed properties.
+// Boa stores these values in dense read-only storage. This models a manual
+// indexOf call on a Web IDL collection such as NodeList.
 
 const SIZE = 100;
 const RUNS = 5_000;
