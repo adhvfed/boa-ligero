@@ -88,7 +88,14 @@ pub(crate) fn prefetch_read<T: ?Sized>(ptr: *const T) {
             options(nostack, preserves_flags, readonly),
         );
     }
-    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: x86-64 includes SSE. PREFETCHT0 only hints that the cache
+    // line will be used soon and does not read the pointed-to value.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+    }
+    #[cfg(any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     let _ = ptr;
 }
 
@@ -105,7 +112,7 @@ pub(crate) fn prefetch_write<T: ?Sized>(ptr: *const T) {
         );
     }
     #[cfg(not(all(target_arch = "aarch64", not(miri))))]
-    let _ = ptr;
+    prefetch_read(ptr);
 }
 
 // On Apple Silicon, track the sole active sweeper by its even `apple_thread_token()` so
