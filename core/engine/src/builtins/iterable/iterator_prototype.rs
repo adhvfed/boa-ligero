@@ -12,7 +12,7 @@ use crate::{
     context::intrinsics::Intrinsics,
     js_error, js_string,
     object::{CONSTRUCTOR, JsFunction},
-    property::{Attribute, PropertyKey},
+    property::Attribute,
     realm::Realm,
     value::{IntegerOrInfinity, TryFromJs},
 };
@@ -129,8 +129,7 @@ impl Iterator {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Self::setter_that_ignores_prototype_properties(
-            this,
+        this.setter_that_ignores_prototype_properties(
             &context.intrinsics().constructors().iterator().prototype(),
             js_string!("constructor"),
             args.get_or_undefined(0),
@@ -166,58 +165,12 @@ impl Iterator {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Self::setter_that_ignores_prototype_properties(
-            this,
+        this.setter_that_ignores_prototype_properties(
             &context.intrinsics().constructors().iterator().prototype(),
             JsSymbol::to_string_tag(),
             args.get_or_undefined(0),
             context,
         )
-    }
-
-    /// `SetterThatIgnoresPrototypeProperties ( this, home, p, v )`
-    ///
-    /// More information:
-    ///  - [ECMAScript reference][spec]
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-SetterThatIgnoresPrototypeProperties
-    fn setter_that_ignores_prototype_properties<K: Into<PropertyKey>>(
-        this: &JsValue,
-        home: &JsObject,
-        p: K,
-        v: &JsValue,
-        context: &mut Context,
-    ) -> JsResult<JsValue> {
-        let p = p.into();
-
-        // 1. If this is not an Object, then
-        let Some(this_obj) = this.as_object() else {
-            // a. Throw a TypeError exception.
-            return Err(js_error!(TypeError: "Cannot set property on a non-object"));
-        };
-
-        // 2. If this is home, then
-        if JsObject::equals(&this_obj, home) {
-            // a. NOTE: Throwing here emulates the behavior of a Set handler ...
-            // b. Throw a TypeError exception.
-            return Err(js_error!(TypeError: "Cannot set property directly on the prototype"));
-        }
-
-        // 3. Let desc be ? this.[[GetOwnProperty]](p).
-        let desc = this_obj.__get_own_property__(&p, &mut context.into())?;
-
-        // 4. If desc is undefined, then
-        if desc.is_none() {
-            // a. Perform ? CreateDataPropertyOrThrow(this, p, v).
-            this_obj.create_data_property_or_throw(p, v.clone(), context)?;
-        } else {
-            // 5. Else,
-            //    a. Perform ? Set(this, p, v, true).
-            this_obj.set(p, v.clone(), true, context)?;
-        }
-
-        // 6. Return undefined.
-        Ok(JsValue::undefined())
     }
 
     // ==================== Prototype Methods — Lazy ====================

@@ -195,6 +195,7 @@ impl IntrinsicObject for Error {
 
         let set_stack = BuiltInBuilder::callable(realm, Self::set_stack)
             .name(js_string!("set stack"))
+            .length(1)
             .build();
 
         let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
@@ -296,31 +297,16 @@ impl Error {
         Ok(())
     }
 
-    /// `get Error.prototype.stack`
-    ///
-    /// The accessor property of Error instances represents the stack trace
-    /// when the error was created.
-    ///
-    /// More information:
-    ///  - [Proposal][spec]
-    ///
-    /// [spec]: https://tc39.es/proposal-error-stacks/
-    #[allow(clippy::unnecessary_wraps)]
+    /// [`get Error.prototype.stack`](https://tc39.es/proposal-error-stack-accessor/#sec-get-error.prototype.stack)
     fn get_stack(this: &JsValue, _: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-        // 1. Let E be the this value.
-        // 2. If E is not an Object, return undefined.
-        let Some(e) = this.as_object() else {
-            return Ok(JsValue::undefined());
-        };
+        let e = this.as_object().ok_or_else(|| {
+            JsNativeError::typ().with_message("Error.prototype.stack getter requires an object")
+        })?;
 
-        // 3. Let errorData be the value of the [[ErrorData]] internal slot of E.
-        // 4. If errorData is undefined, return undefined.
         let Some(error_data) = e.downcast_ref::<Error>() else {
             return Ok(JsValue::undefined());
         };
 
-        // 5. Let stackString be an implementation-defined String value representing the call stack.
-        // 6. Return stackString.
         if let Some(backtrace) = error_data.stack.0.backtrace() {
             let stack_string = backtrace
                 .iter()
@@ -332,39 +318,28 @@ impl Error {
             return Ok(js_string!(stack_string).into());
         }
 
-        // 7. If no stack trace is available, return undefined.
         Ok(JsValue::undefined())
     }
 
-    /// `set Error.prototype.stack`
-    ///
-    /// The setter for the stack property.
-    ///
-    /// More information:
-    ///  - [Proposal][spec]
-    ///
-    /// [spec]: https://tc39.es/proposal-error-stacks/
+    /// [`set Error.prototype.stack`](https://tc39.es/proposal-error-stack-accessor/#sec-set-error.prototype.stack)
     fn set_stack(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        // 1. Let E be the this value.
-        // 2. If Type(E) is not Object, throw a TypeError exception.
-        let e = this.as_object().ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Error.prototype.stack setter requires that 'this' be an Object")
-        })?;
-
-        // 3. Let numberOfArgs be the number of arguments passed to this function call.
-        // 4. If numberOfArgs is 0, throw a TypeError exception.
-        let Some(value) = args.first() else {
+        if !this.is_object() {
             return Err(JsNativeError::typ()
-                .with_message(
-                    "Error.prototype.stack setter requires at least 1 argument, but only 0 were passed",
-                )
+                .with_message("Error.prototype.stack setter requires an object")
                 .into());
-        };
-
-        // 5. Return ? CreateDataPropertyOrThrow(E, "stack", value).
-        e.create_data_property_or_throw(js_string!("stack"), value.clone(), context)
-            .map(Into::into)
+        }
+        let value = args.get_or_undefined(0);
+        if !value.is_string() {
+            return Err(JsNativeError::typ()
+                .with_message("Error.prototype.stack must be a string")
+                .into());
+        }
+        this.setter_that_ignores_prototype_properties(
+            &context.intrinsics().constructors().error().prototype(),
+            js_string!("stack"),
+            value,
+            context,
+        )
     }
 
     /// `Error.prototype.toString()`

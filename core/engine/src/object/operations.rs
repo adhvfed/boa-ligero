@@ -1622,6 +1622,51 @@ impl JsObject {
 }
 
 impl JsValue {
+    /// `SetterThatIgnoresPrototypeProperties ( this, home, p, v )`
+    ///
+    /// More information:
+    ///  - [ECMAScript reference][spec]
+    ///
+    /// [spec]: https://tc39.es/ecma262/#sec-SetterThatIgnoresPrototypeProperties
+    pub(crate) fn setter_that_ignores_prototype_properties<K: Into<PropertyKey>>(
+        &self,
+        home: &JsObject,
+        p: K,
+        v: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let p = p.into();
+
+        // 1. If this is not an Object, then
+        let Some(this_obj) = self.as_object() else {
+            // a. Throw a TypeError exception.
+            return Err(js_error!(TypeError: "Cannot set property on a non-object"));
+        };
+
+        // 2. If this is home, then
+        if JsObject::equals(&this_obj, home) {
+            // a. NOTE: Throwing here emulates the behavior of a Set handler ...
+            // b. Throw a TypeError exception.
+            return Err(js_error!(TypeError: "Cannot set property directly on the prototype"));
+        }
+
+        // 3. Let desc be ? this.[[GetOwnProperty]](p).
+        let desc = this_obj.__get_own_property__(&p, &mut context.into())?;
+
+        // 4. If desc is undefined, then
+        if desc.is_none() {
+            // a. Perform ? CreateDataPropertyOrThrow(this, p, v).
+            this_obj.create_data_property_or_throw(p, v.clone(), context)?;
+        } else {
+            // 5. Else,
+            //    a. Perform ? Set(this, p, v, true).
+            this_obj.set(p, v.clone(), true, context)?;
+        }
+
+        // 6. Return undefined.
+        Ok(JsValue::undefined())
+    }
+
     /// Abstract operation `GetV ( V, P )`.
     ///
     /// Retrieves the value of a specific property of an ECMAScript language value. If the value is

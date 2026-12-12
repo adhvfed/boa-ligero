@@ -88,3 +88,39 @@ fn suppressed_error_properties() {
         TestAction::assert_eq("new SuppressedError(1, 2, 3).suppressed", 2),
     ]);
 }
+
+#[test]
+fn stack_accessor_validates_before_traps_and_preserves_existing_descriptors() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const {get, set} = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+            const error = new Error();
+            Object.defineProperty(error, "stack", { value: "initial", writable: true });
+            const traps = [];
+            const receiver = new Proxy(error, {
+                getOwnPropertyDescriptor(target, key) {
+                    traps.push("getOwn");
+                    return Reflect.getOwnPropertyDescriptor(target, key);
+                },
+                set(target, key, value) {
+                    traps.push("set");
+                    return Reflect.set(target, key, value);
+                }
+            });
+            function throwsTypeError(f) {
+                try { f(); } catch (e) { return e instanceof TypeError; }
+                return false;
+            }
+        "#,
+        ),
+        TestAction::assert("set.length === 1 && get.length === 0"),
+        TestAction::assert("throwsTypeError(() => get.call(0))"),
+        TestAction::assert("throwsTypeError(() => set.call(Error.prototype, 'bad'))"),
+        TestAction::assert("throwsTypeError(() => set.call(receiver, new String('bad')))"),
+        TestAction::assert("traps.length === 0"),
+        TestAction::assert("set.call(receiver, 'ok') === undefined"),
+        TestAction::assert("traps.join() === 'getOwn,set' && error.stack === 'ok'"),
+        TestAction::assert("!Object.getOwnPropertyDescriptor(error, 'stack').enumerable"),
+    ]);
+}
