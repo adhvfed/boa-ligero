@@ -41,6 +41,13 @@ pub(crate) use element::Float16;
 pub(crate) use element::{Atomic, ClampedU8, Element};
 pub use object::TypedArray;
 
+/// Access requested by the operation validating a typed array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessMode {
+    Read,
+    Write,
+}
+
 pub(crate) trait TypedArrayMarker {
     type Element: Element;
     const ERASED: TypedArrayKind;

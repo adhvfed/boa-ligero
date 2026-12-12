@@ -1,5 +1,5 @@
 use crate::object::JsArrayBuffer;
-use crate::{TestAction, run_test_actions};
+use crate::{JsNativeErrorKind, TestAction, run_test_actions};
 
 #[test]
 fn create_byte_data_block() {
@@ -348,12 +348,63 @@ fn immutable_array_buffer() {
         TestAction::assert("immDv.getUint8(2) === 30"),
         TestAction::assert("throwsTypeError(() => imm.resize(2))"),
         TestAction::assert("throwsTypeError(() => imm.transferToImmutable())"),
-        TestAction::assert("throwsTypeError(() => { immView[0] = 99; })"),
+        TestAction::run("immView[0] = 99;"),
+        TestAction::assert("throwsTypeError(() => { 'use strict'; immView[0] = 99; })"),
         TestAction::assert("throwsTypeError(() => immView.set([1, 2]))"),
         TestAction::assert("throwsTypeError(() => immView.copyWithin(0, 1))"),
         TestAction::assert("throwsTypeError(() => immDv.setUint8(0, 99))"),
         TestAction::assert("throwsTypeError(() => Atomics.store(immView, 0, 1))"),
+        TestAction::assert("Atomics.load(immView, 0) === 10"),
+        TestAction::assert("immView.subarray(1)[0] === 20"),
+        TestAction::run(
+            r#"
+            let calls = 0;
+            const value = { valueOf() { calls++; return 0; } };
+            const inherited = Object.create(immView);
+            const descriptor = Object.getOwnPropertyDescriptor(immView, '0');
+            function ImmutableResult() { return immView; }
+            const src = new Uint8Array(1);
+            src.constructor = { [Symbol.species]: ImmutableResult };
+            "#,
+        ),
+        TestAction::assert(
+            "!descriptor.writable && !descriptor.configurable && descriptor.enumerable",
+        ),
+        TestAction::assert("Reflect.defineProperty(immView, '0', descriptor)"),
+        TestAction::assert("!Reflect.defineProperty(immView, '0', { value })"),
+        TestAction::assert("!Reflect.set(immView, '0', value)"),
+        TestAction::assert("!Reflect.set(inherited, '0', value) && !Object.hasOwn(inherited, '0')"),
+        TestAction::assert("!Reflect.set(immView, '-0', value)"),
+        TestAction::assert("Reflect.set(immView, '01', value) && immView['01'] === value"),
+        TestAction::assert("throwsTypeError(() => immView.set([], value))"),
+        TestAction::assert("throwsTypeError(() => immView.fill(value))"),
+        TestAction::assert("throwsTypeError(() => Atomics.add(immView, value, value))"),
+        TestAction::assert("throwsTypeError(() => Uint8Array.from.call(ImmutableResult, [value]))"),
+        TestAction::assert("throwsTypeError(() => src.map(() => { calls++; return 1; }))"),
+        TestAction::assert("calls === 0"),
         TestAction::assert("immView[0] === 10"),
+    ]);
+}
+
+#[test]
+fn immutable_slice_rechecks_original_bounds_after_coercion() {
+    run_test_actions([
+        TestAction::run(
+            "const source = new ArrayBuffer(8, { maxByteLength: 8 });
+             const shrink = { valueOf() { source.resize(2); return 6; } };",
+        ),
+        TestAction::assert("source.sliceToImmutable(shrink, 1).byteLength === 0"),
+        TestAction::run("source.resize(8)"),
+        TestAction::assert_native_error(
+            "source.sliceToImmutable(0, shrink)",
+            JsNativeErrorKind::Range,
+            "ArrayBuffer shrank below the end of the requested slice",
+        ),
+        TestAction::assert_native_error(
+            "source.sliceToImmutable(0, { valueOf() { source.transfer(); return 1; } })",
+            JsNativeErrorKind::Type,
+            "ArrayBuffer detached while ArrayBuffer.sliceToImmutable was running",
+        ),
     ]);
 }
 
@@ -551,4 +602,16 @@ mod external {
             drop(buffer);
         })]);
     }
+}
+
+#[test]
+fn data_view_coercion_can_modify_the_view() {
+    run_test_actions([
+        TestAction::run(
+            "const view = new DataView(new ArrayBuffer(1));
+             view.setUint8(0, { valueOf() { view.written = true; return 42; } });",
+        ),
+        TestAction::assert("view.getUint8({ valueOf() { view.read = true; return 0; } }) === 42"),
+        TestAction::assert("view.written && view.read"),
+    ]);
 }

@@ -91,6 +91,16 @@ where
             Self::SharedBuffer(_) => false,
         }
     }
+
+    /// Reject a write before converting arguments that can run JavaScript.
+    pub(crate) fn require_writable(&self) -> JsResult<()> {
+        if self.is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot modify an immutable ArrayBuffer")
+                .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -1023,10 +1033,9 @@ impl ArrayBuffer {
         let final_ = Array::get_relative_end(context, args.get_or_undefined(1), len)?;
         let new_len = final_.saturating_sub(first);
 
-        // Allocate the new data block first, then re-verify O is not detached.
-        let mut block = create_byte_data_block(new_len, None, context)?;
-
-        {
+        // Coercing either bound can resize or detach the source. Use the
+        // original bounds, but require the entire resolved range to survive.
+        let block = {
             let buf = buf.borrow();
             let Some(from_buf) = buf.data().bytes() else {
                 return Err(JsNativeError::typ()
@@ -1035,12 +1044,17 @@ impl ArrayBuffer {
                     )
                     .into());
             };
-
-            let first = first as usize;
-            let new_len = new_len as usize;
-            let copy_len = from_buf.len().saturating_sub(first).min(new_len);
-            block[..copy_len].copy_from_slice(&from_buf[first..first + copy_len]);
-        }
+            if final_ > from_buf.len() as u64 {
+                return Err(JsNativeError::range()
+                    .with_message("ArrayBuffer shrank below the end of the requested slice")
+                    .into());
+            }
+            let mut block = create_byte_data_block(new_len, None, context)?;
+            if new_len != 0 {
+                block.copy_from_slice(&from_buf[first as usize..final_ as usize]);
+            }
+            block
+        };
 
         let prototype = context
             .intrinsics()

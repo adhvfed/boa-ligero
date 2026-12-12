@@ -43,6 +43,18 @@ pub struct DataView {
 }
 
 impl DataView {
+    // Copy the internal slots so index and value coercion can reenter
+    // JavaScript and change properties on the view.
+    fn view_for_access(view: &JsValue) -> JsResult<Self> {
+        view.as_object()
+            .and_then(|object| object.downcast_ref::<Self>().map(|data| data.clone()))
+            .ok_or_else(|| {
+                JsNativeError::typ()
+                    .with_message("`this` is not a DataView")
+                    .into()
+            })
+    }
+
     /// Abstract operation [`GetViewByteLength ( viewRecord )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getviewbytelength
@@ -448,13 +460,7 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
-
-        // 3. Let getIndex be ? ToIndex(requestIndex).
+        let view = Self::view_for_access(view)?;
         let get_index = request_index.to_index(context)?;
 
         // 4. Set isLittleEndian to ToBoolean(isLittleEndian).
@@ -790,20 +796,8 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
-
-        // 3. If IsImmutableBuffer(view.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
-        if view.viewed_array_buffer.as_buffer().is_immutable() {
-            return Err(JsNativeError::typ()
-                .with_message("Cannot modify an immutable ArrayBuffer")
-                .into());
-        }
-
-        // 4. Let getIndex be ? ToIndex(requestIndex).
+        let view = Self::view_for_access(view)?;
+        view.viewed_array_buffer.as_buffer().require_writable()?;
         let get_index = request_index.to_index(context)?;
 
         // 4. If IsBigIntElementType(type) is true, let numberValue be ? ToBigInt(value).

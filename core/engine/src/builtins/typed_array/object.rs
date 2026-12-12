@@ -9,8 +9,9 @@ use crate::{
         JsData, JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
-            ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
-            ordinary_has_property, ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
+            is_compatible_property_descriptor, ordinary_define_own_property, ordinary_delete,
+            ordinary_get, ordinary_get_own_property, ordinary_has_property,
+            ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
@@ -18,7 +19,7 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 use boa_macros::js_str;
 
-use super::{TypedArrayKind, is_valid_integer_index};
+use super::{AccessMode, TypedArrayKind, is_valid_integer_index};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -197,10 +198,18 @@ impl TypedArray {
     ///
     /// [spec]: https://tc39.es/ecma262/sec-validatetypedarray
     pub(crate) fn validate(this: &JsValue, order: Ordering) -> JsResult<(JsObject<Self>, usize)> {
+        Self::validate_with_access(this, order, AccessMode::Read)
+    }
+
+    pub(crate) fn validate_with_access(
+        this: &JsValue,
+        order: Ordering,
+        mode: AccessMode,
+    ) -> JsResult<(JsObject<Self>, usize)> {
         // 1. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         let obj = this
             .as_object()
-            .and_then(|o| o.clone().downcast::<Self>().ok())
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -208,6 +217,9 @@ impl TypedArray {
         let len = {
             let array = obj.borrow();
             let buffer = array.data().viewed_array_buffer().as_buffer();
+            if mode == AccessMode::Write {
+                buffer.require_writable()?;
+            }
             // 2. Assert: O has a [[ViewedArrayBuffer]] internal slot.
             // 3. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, order).
             // 4. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
@@ -353,6 +365,13 @@ fn canonical_numeric_index_string(argument: &JsString) -> Option<f64> {
     None
 }
 
+fn has_immutable_buffer(obj: &JsObject) -> JsResult<bool> {
+    let array = obj
+        .downcast_ref::<TypedArray>()
+        .js_expect("typed array internal methods require a typed array")?;
+    Ok(array.viewed_array_buffer().as_buffer().is_immutable())
+}
+
 /// `[[GetOwnProperty]]` internal method for `TypedArray` exotic objects.
 ///
 /// More information:
@@ -379,16 +398,16 @@ pub(crate) fn typed_array_exotic_get_own_property(
         // i. Let value be IntegerIndexedElementGet(O, numericIndex).
         let value = typed_array_get_element(obj, numeric_index)?;
 
-        // ii. If value is undefined, return undefined.
-        // iii. Return the PropertyDescriptor { [[Value]]: value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }.
-        return Ok(value.map(|v| {
+        let Some(value) = value else { return Ok(None) };
+        let mutable = !has_immutable_buffer(obj)?;
+        return Ok(Some(
             PropertyDescriptor::builder()
-                .value(v)
-                .writable(true)
+                .value(value)
+                .writable(mutable)
                 .enumerable(true)
-                .configurable(true)
-                .build()
-        }));
+                .configurable(mutable)
+                .build(),
+        ));
     }
 
     // 2. Return OrdinaryGetOwnProperty(O, P).
@@ -452,6 +471,11 @@ pub(crate) fn typed_array_exotic_define_own_property(
         // i. If IsValidIntegerIndex(O, numericIndex) is false, return false.
         if !is_valid_integer_index(obj, numeric_index)? {
             return Ok(false);
+        }
+
+        if has_immutable_buffer(obj)? {
+            let current = typed_array_exotic_get_own_property(obj, key, context)?;
+            return Ok(is_compatible_property_descriptor(false, desc, current));
         }
 
         // ii. If Desc has a [[Configurable]] field and Desc.[[Configurable]] is false, return false.
@@ -580,6 +604,11 @@ pub(crate) fn typed_array_exotic_set(
     // 1. If P is a String, then
     // 1.b. If numericIndex is not undefined, then
     if let Some(numeric_index) = p {
+        // Reject even invalid canonical numeric indices before converting
+        // the value or delegating to a distinct receiver.
+        if has_immutable_buffer(obj)? {
+            return Ok(false);
+        }
         // i. If SameValue(O, Receiver) is true, then
         if JsValue::same_value(&obj.clone().into(), &receiver) {
             // 1. Perform ? IntegerIndexedElementSet(O, numericIndex, V).
@@ -748,16 +777,14 @@ pub(crate) fn typed_array_set_element(
 
     // 3. If IsValidIntegerIndex(O, index) is true, then
     let array = obj.borrow();
-    if array
-        .data()
-        .viewed_array_buffer()
-        .as_buffer()
-        .is_immutable()
-    {
-        return Err(JsNativeError::typ()
-            .with_message("Cannot modify an immutable ArrayBuffer")
-            .into());
-    }
+    // The caller checked writability before any observable value coercion.
+    debug_assert!(
+        !array
+            .data()
+            .viewed_array_buffer()
+            .as_buffer()
+            .is_immutable()
+    );
     let mut buffer = array.data().viewed_array_buffer().as_buffer_mut();
     let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
         return Ok(());
