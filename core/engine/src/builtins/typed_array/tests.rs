@@ -297,6 +297,34 @@ fn uint8array_from_base64_rejects_trailing_non_whitespace_after_padding() {
 }
 
 #[test]
+fn base64_observes_the_target_after_option_getters() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const buffer = new ArrayBuffer(5, { maxByteLength: 5 });
+            const tracking = new Uint8Array(buffer, 1);
+            const fixed = new Uint8Array(buffer, 1, 4);
+            const resizeTo = length => ({
+                get alphabet() { buffer.resize(length); return 'base64'; }
+            });
+            const result = tracking.setFromBase64('YWJj', resizeTo(4));
+            "#,
+        ),
+        TestAction::assert("result.read === 4 && result.written === 3"),
+        TestAction::assert("tracking.toHex() === '616263'"),
+        TestAction::run("buffer.resize(5)"),
+        TestAction::assert_native_error(
+            "fixed.setFromBase64('YWJj', resizeTo(4))",
+            JsNativeErrorKind::Type,
+            "TypedArray is out of bounds",
+        ),
+        TestAction::assert("tracking.setFromBase64('YWJj', resizeTo(1)).written === 0"),
+        TestAction::assert("tracking.setFromBase64('YWJj', resizeTo(5)).written === 3"),
+        TestAction::assert("tracking.toBase64(resizeTo(4)) === 'YWJj'"),
+    ]);
+}
+
+#[test]
 fn missing_bigint_elements_throw_during_copy() {
     run_test_actions([
         TestAction::run(
@@ -316,5 +344,21 @@ fn missing_bigint_elements_throw_during_copy() {
             JsNativeErrorKind::Type,
             "cannot convert undefined to a BigInt",
         ),
+    ]);
+}
+
+#[test]
+fn shared_byte_encodings_preserve_view_boundaries() {
+    run_test_actions([
+        TestAction::run(
+            "const bytes = new Uint8Array(new SharedArrayBuffer(5));
+             bytes.fill(255);
+             const view = bytes.subarray(1, 4);",
+        ),
+        TestAction::assert("view.setFromHex('61626364').written === 3"),
+        TestAction::assert("view.toBase64() === 'YWJj'"),
+        TestAction::assert("view.setFromBase64('REVG').written === 3"),
+        TestAction::assert("view.toHex() === '444546'"),
+        TestAction::assert("bytes.toHex() === 'ff444546ff'"),
     ]);
 }

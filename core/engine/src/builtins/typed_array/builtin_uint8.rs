@@ -11,14 +11,15 @@
 use std::{cmp::min, sync::atomic::Ordering};
 
 use super::{
-    TypedArray, TypedArrayKind, Uint8Array,
+    AccessMode, TypedArray, TypedArrayKind, Uint8Array,
     base64::{self, Alphabet as Base64Alphabet, LastChunkHandling as Base64LastChunkHandling},
     hex,
 };
 use crate::{
     Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue,
     builtins::array_buffer::{
-        ArrayBuffer, BufferObject, create_byte_data_block, utils::SliceRefMut,
+        ArrayBuffer, BufferObject, create_byte_data_block,
+        utils::{SliceRef, SliceRefMut},
     },
     js_string,
 };
@@ -154,45 +155,7 @@ impl BuiltinUint8Array {
     ) -> JsResult<JsValue> {
         // 1. Let into be the this value.
         // 2. Perform ? ValidateUint8Array(into).
-        let uint8array = this
-            .as_object()
-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
-            .ok_or_else(|| JsNativeError::typ().with_message("Value is not a Uint8Array object"))?;
-
-        let uint8array_borrow = uint8array.borrow();
-        let uint8array_data = uint8array_borrow.data();
-
-        // Verify it's a Uint8Array
-        if uint8array_data.kind() != TypedArrayKind::Uint8 {
-            return Err(JsNativeError::typ()
-                .with_message("Value is not a Uint8Array object")
-                .into());
-        }
-
-        // Check if detached or immutable
-        let buffer = uint8array_data.viewed_array_buffer();
-        let buf_ref = buffer.as_buffer();
-        if buf_ref.is_immutable() {
-            return Err(JsNativeError::typ()
-                .with_message("Cannot modify an immutable ArrayBuffer")
-                .into());
-        }
-        let Some(buf_len) = buf_ref.bytes(Ordering::SeqCst).map(|s| s.len()) else {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is detached")
-                .into());
-        };
-        drop(buf_ref);
-
-        if uint8array_data.is_out_of_bounds(buf_len) {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is out of bounds")
-                .into());
-        }
-
-        let array_length = uint8array_data.array_length(buf_len);
-        let byte_offset = uint8array_data.byte_offset() as usize;
-        drop(uint8array_borrow);
+        let uint8array = Self::validate(this, AccessMode::Write)?;
 
         // 3. If string is not a String, throw a TypeError exception.
         let input = args.get_or_undefined(0);
@@ -206,6 +169,8 @@ impl BuiltinUint8Array {
         // 4. Let opts be ? GetOptionsObject(options).
         let options = args.get_or_undefined(1);
         let (alphabet, last_chunk_handling) = Self::get_base64_options(options, context)?;
+
+        let array_length = Self::with_bytes(&uint8array, |bytes| bytes.len())?;
 
         // If array length is 0, return early
         if array_length == 0 {
@@ -221,33 +186,12 @@ impl BuiltinUint8Array {
             &mut output,
             alphabet,
             last_chunk_handling,
-            Some(array_length as usize),
+            Some(array_length),
         );
 
         // FromBase64 does not invoke user code, so the backing buffer cannot be detached or shrunk
         // between the bounds check above and the copy below.
-        {
-            let uint8array_mut = uint8array.borrow_mut();
-            let uint8array_data = uint8array_mut.data();
-            let mut buffer = uint8array_data.viewed_array_buffer().as_buffer_mut();
-            let Some(mut data) = buffer.bytes(Ordering::SeqCst) else {
-                return Err(JsNativeError::typ()
-                    .with_message("Cannot access buffer data")
-                    .into());
-            };
-
-            let mut subslice = data.subslice_mut(byte_offset..byte_offset + array_length as usize);
-            match &mut subslice {
-                SliceRefMut::Slice(slice) => {
-                    slice[..result.written].copy_from_slice(&output[..result.written]);
-                }
-                SliceRefMut::AtomicSlice(slice) => {
-                    for (dst, src) in slice.iter().zip(&output[..result.written]) {
-                        dst.store(*src, Ordering::SeqCst);
-                    }
-                }
-            }
-        }
+        Self::write_bytes(&uint8array, &output[..result.written])?;
 
         if result.error.is_some() {
             return Err(JsNativeError::syntax()
@@ -273,60 +217,15 @@ impl BuiltinUint8Array {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? ValidateUint8Array(O).
-        let uint8array = this
-            .as_object()
-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
-            .ok_or_else(|| JsNativeError::typ().with_message("Value is not a Uint8Array object"))?;
-
-        let uint8array_borrow = uint8array.borrow();
-        let uint8array_data = uint8array_borrow.data();
-
-        // Verify it's a Uint8Array
-        if uint8array_data.kind() != TypedArrayKind::Uint8 {
-            return Err(JsNativeError::typ()
-                .with_message("Value is not a Uint8Array object")
-                .into());
-        }
-
-        // Get buffer info but don't check detached yet
-        let byte_offset = uint8array_data.byte_offset() as usize;
-        drop(uint8array_borrow);
-
+        let uint8array = Self::validate(this, AccessMode::Read)?;
         // 3. Let opts be ? GetOptionsObject(options).
         // Get options first (this may trigger side effects that detach the buffer)
         let options = args.get_or_undefined(0);
         let (alphabet, omit_padding) = Self::get_base64_encode_options(options, context)?;
 
-        // After getting options, check if buffer is detached
-        let uint8array_borrow = uint8array.borrow();
-        let uint8array_data = uint8array_borrow.data();
-        let buffer = uint8array_data.viewed_array_buffer();
-        let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is detached")
-                .into());
-        };
-
-        if uint8array_data.is_out_of_bounds(buf_len) {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is out of bounds")
-                .into());
-        }
-
-        let byte_length = uint8array_data.array_length(buf_len) as usize;
-
-        // Get the data
-        let buffer_data = buffer.as_buffer();
-        let Some(data) = buffer_data.bytes(Ordering::SeqCst) else {
-            return Err(JsNativeError::typ()
-                .with_message("Cannot access buffer data")
-                .into());
-        };
-
-        let input = data
-            .subslice(byte_offset..byte_offset + byte_length)
-            .to_vec();
-        Ok(JsString::from(base64::encode(&input, alphabet, omit_padding)).into())
+        Self::encode(&uint8array, |input| {
+            base64::encode(input, alphabet, omit_padding)
+        })
     }
 
     /// `Uint8Array.fromHex ( string )`
@@ -420,45 +319,7 @@ impl BuiltinUint8Array {
     ) -> JsResult<JsValue> {
         // 1. Let into be the this value.
         // 2. Perform ? ValidateUint8Array(into).
-        let uint8array = this
-            .as_object()
-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
-            .ok_or_else(|| JsNativeError::typ().with_message("Value is not a Uint8Array object"))?;
-
-        let uint8array_borrow = uint8array.borrow();
-        let uint8array_data = uint8array_borrow.data();
-
-        // Verify it's a Uint8Array
-        if uint8array_data.kind() != TypedArrayKind::Uint8 {
-            return Err(JsNativeError::typ()
-                .with_message("Value is not a Uint8Array object")
-                .into());
-        }
-
-        // Check if detached or immutable
-        let buffer = uint8array_data.viewed_array_buffer();
-        let buf_ref = buffer.as_buffer();
-        if buf_ref.is_immutable() {
-            return Err(JsNativeError::typ()
-                .with_message("Cannot modify an immutable ArrayBuffer")
-                .into());
-        }
-        let Some(buf_len) = buf_ref.bytes(Ordering::SeqCst).map(|s| s.len()) else {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is detached")
-                .into());
-        };
-        drop(buf_ref);
-
-        if uint8array_data.is_out_of_bounds(buf_len) {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is out of bounds")
-                .into());
-        }
-
-        let array_length = uint8array_data.array_length(buf_len);
-        let byte_offset = uint8array_data.byte_offset() as usize;
-        drop(uint8array_borrow);
+        let uint8array = Self::validate(this, AccessMode::Write)?;
 
         // 3. If string is not a String, throw a TypeError exception.
         let input = args.get_or_undefined(0);
@@ -468,6 +329,8 @@ impl BuiltinUint8Array {
                 .with_message("input must be a string")
                 .into());
         };
+
+        let array_length = Self::with_bytes(&uint8array, |bytes| bytes.len())?;
 
         let input_bytes = Self::encoded_input_bytes(&input_string);
         let input_len = input_bytes.len();
@@ -504,32 +367,11 @@ impl BuiltinUint8Array {
         // 16. Perform ! CreateDataPropertyOrThrow(resultObject, "written", 𝔽(written)).
         // 17. Return resultObject.
 
-        let output_len = min(input_len / 2, array_length as usize);
+        let output_len = min(input_len / 2, array_length);
         let mut output = vec![0; output_len];
-        let result = hex::decode_mut(&input_bytes, &mut output, Some(array_length as usize));
+        let result = hex::decode_mut(&input_bytes, &mut output, Some(array_length));
 
-        {
-            let uint8array_mut = uint8array.borrow_mut();
-            let uint8array_data = uint8array_mut.data();
-            let mut buffer = uint8array_data.viewed_array_buffer().as_buffer_mut();
-            let Some(mut data) = buffer.bytes(Ordering::SeqCst) else {
-                return Err(JsNativeError::typ()
-                    .with_message("Cannot access buffer data")
-                    .into());
-            };
-
-            let mut subslice = data.subslice_mut(byte_offset..byte_offset + array_length as usize);
-            match &mut subslice {
-                SliceRefMut::Slice(slice) => {
-                    slice[..result.written].copy_from_slice(&output[..result.written]);
-                }
-                SliceRefMut::AtomicSlice(slice) => {
-                    for (dst, src) in slice.iter().zip(&output[..result.written]) {
-                        dst.store(*src, Ordering::SeqCst);
-                    }
-                }
-            }
-        }
+        Self::write_bytes(&uint8array, &output[..result.written])?;
 
         if result.error.is_some() {
             return Err(JsNativeError::syntax()
@@ -555,53 +397,78 @@ impl BuiltinUint8Array {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? ValidateUint8Array(O).
-        let uint8array = this
-            .as_object()
-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
-            .ok_or_else(|| JsNativeError::typ().with_message("Value is not a Uint8Array object"))?;
-
-        let uint8array_borrow = uint8array.borrow();
-        let uint8array_data = uint8array_borrow.data();
-
-        // Verify it's a Uint8Array
-        if uint8array_data.kind() != TypedArrayKind::Uint8 {
-            return Err(JsNativeError::typ()
-                .with_message("Value is not a Uint8Array object")
-                .into());
-        }
-
-        // Check if detached
-        let buffer = uint8array_data.viewed_array_buffer();
-        let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is detached")
-                .into());
-        };
-
-        if uint8array_data.is_out_of_bounds(buf_len) {
-            return Err(JsNativeError::typ()
-                .with_message("TypedArray is out of bounds")
-                .into());
-        }
-
-        let byte_offset = uint8array_data.byte_offset() as usize;
-        let byte_length = uint8array_data.array_length(buf_len) as usize;
-
-        // Get the data
-        let buffer_data = buffer.as_buffer();
-        let Some(data) = buffer_data.bytes(Ordering::SeqCst) else {
-            return Err(JsNativeError::typ()
-                .with_message("Cannot access buffer data")
-                .into());
-        };
-
-        let input = data
-            .subslice(byte_offset..byte_offset + byte_length)
-            .to_vec();
-        Ok(JsString::from(hex::encode(&input)).into())
+        let uint8array = Self::validate(this, AccessMode::Read)?;
+        Self::encode(&uint8array, hex::encode)
     }
 
     // ===== Private helpers =====
+
+    // Validate the receiver before reading options. Bounds must be observed
+    // separately afterwards, since getters can resize or detach the buffer.
+    fn validate(this: &JsValue, mode: AccessMode) -> JsResult<JsObject<TypedArray>> {
+        let array = this
+            .as_object()
+            .and_then(|object| object.downcast::<TypedArray>().ok())
+            .filter(|array| array.borrow().data().kind() == TypedArrayKind::Uint8)
+            .ok_or_else(|| JsNativeError::typ().with_message("Value is not a Uint8Array object"))?;
+        if mode == AccessMode::Write {
+            array
+                .borrow()
+                .data()
+                .viewed_array_buffer()
+                .as_buffer()
+                .require_writable()?;
+        }
+        Ok(array)
+    }
+
+    fn with_bytes<R>(
+        array: &JsObject<TypedArray>,
+        f: impl FnOnce(SliceRef<'_>) -> R,
+    ) -> JsResult<R> {
+        let array = array.borrow();
+        let array = array.data();
+        let buffer = array.viewed_array_buffer().as_buffer();
+        let data = buffer
+            .bytes(Ordering::SeqCst)
+            .filter(|data| !array.is_out_of_bounds(data.len()))
+            .ok_or_else(|| JsNativeError::typ().with_message("TypedArray is out of bounds"))?;
+        let start = array.byte_offset() as usize;
+        let len = array.array_length(data.len()) as usize;
+        Ok(f(data.subslice(start..start + len)))
+    }
+
+    // Ordinary buffers can be encoded in place. Shared bytes require atomic reads.
+    fn encode(
+        array: &JsObject<TypedArray>,
+        encode: impl FnOnce(&[u8]) -> String,
+    ) -> JsResult<JsValue> {
+        let result = Self::with_bytes(array, |data| match data {
+            SliceRef::Slice(bytes) => encode(bytes),
+            SliceRef::AtomicSlice(_) => encode(&data.to_vec()),
+        })?;
+        Ok(JsString::from(result).into())
+    }
+
+    // Neither decoder runs user code between observing the length and writing.
+    fn write_bytes(array: &JsObject<TypedArray>, bytes: &[u8]) -> JsResult<()> {
+        let array = array.borrow();
+        let array = array.data();
+        let start = array.byte_offset() as usize;
+        let mut buffer = array.viewed_array_buffer().as_buffer_mut();
+        let mut data = buffer
+            .bytes(Ordering::SeqCst)
+            .ok_or_else(|| JsNativeError::typ().with_message("Cannot access buffer data"))?;
+        match data.subslice_mut(start..start + bytes.len()) {
+            SliceRefMut::Slice(slice) => slice.copy_from_slice(bytes),
+            SliceRefMut::AtomicSlice(slice) => {
+                for (dst, src) in slice.iter().zip(bytes) {
+                    dst.store(*src, Ordering::SeqCst);
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn encoded_input_bytes(input: &JsString) -> Vec<u8> {
         if let Some(bytes) = input.as_str().as_latin1() {
