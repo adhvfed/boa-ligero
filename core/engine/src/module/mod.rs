@@ -878,23 +878,20 @@ impl Module {
 
     /// Abstract operation `ReadyForSyncExecution ( module [ , seen ] )`.
     pub(crate) fn ready_for_sync_execution(&self, seen: &mut Vec<Module>) -> bool {
-        if seen.contains(self) {
+        let ModuleKind::SourceText(src) = self.kind() else {
+            return true;
+        };
+        if src.is_cycle_evaluated() || seen.contains(self) {
             return true;
         }
         seen.push(self.clone());
-        match self.kind() {
-            ModuleKind::SourceText(src) => src.ready_for_sync_execution(seen),
-            ModuleKind::Synthetic(_) => true,
-        }
+        src.ready_for_sync_execution(seen)
     }
 
     /// Abstract operation `EvaluateModuleSync ( module )` (including the `ReadyForSyncExecution`
     /// precondition from `GetModuleExportsList`).
     pub(crate) fn evaluate_sync(&self, context: &mut Context) -> JsResult<()> {
-        if let ModuleKind::SourceText(src) = self.kind()
-            && !src.is_evaluated()
-            && !self.ready_for_sync_execution(&mut Vec::new())
-        {
+        if !self.ready_for_sync_execution(&mut Vec::new()) {
             return Err(JsNativeError::typ()
                 .with_message("Cannot synchronously evaluate module")
                 .into());
@@ -1358,5 +1355,63 @@ fn module_evaluation_survives_hijacked_promise_species() {
     assert_eq!(
         promise.state(),
         PromiseState::Fulfilled(JsValue::undefined())
+    );
+}
+
+#[test]
+fn deferred_import_waits_for_the_async_cycle_root() {
+    let loader = Rc::new(MapModuleLoader::default());
+    let mut context = Context::builder()
+        .module_loader(loader.clone())
+        .build()
+        .unwrap();
+    for (name, source) in [
+        (
+            "root",
+            "import 'member'; started.resolve(); await gate.promise; log += 'R';",
+        ),
+        ("member", "import 'root'; log += 'M';"),
+        (
+            "deferred",
+            "import 'member'; log += 'D'; export const value = 'V';",
+        ),
+        (
+            "consumer",
+            "import defer * as ns from 'deferred'; log += 'C'; const value = ns.value; log += value;",
+        ),
+        ("release", "log += 'G'; gate.resolve();"),
+        ("entry", "import 'consumer'; import 'release';"),
+    ] {
+        loader.insert(
+            name,
+            Module::parse(Source::from_bytes(source), None, &mut context).unwrap(),
+        );
+    }
+    let main = Module::parse(
+        Source::from_bytes(
+            r"
+                globalThis.log = '';
+                globalThis.started = Promise.withResolvers();
+                globalThis.gate = Promise.withResolvers();
+                const root = import('root');
+                await started.promise;
+                await Promise.all([root, import('entry')]);
+                export const order = log;
+            ",
+        ),
+        None,
+        &mut context,
+    )
+    .unwrap();
+    let result = main.load_link_evaluate(&mut context);
+    context.run_jobs().unwrap();
+    assert!(
+        matches!(result.state(), PromiseState::Fulfilled(_)),
+        "{:?}",
+        result.state()
+    );
+    assert_eq!(
+        main.get_value(js_string!("order"), &mut context).unwrap(),
+        js_string!("MGRCDV").into()
     );
 }

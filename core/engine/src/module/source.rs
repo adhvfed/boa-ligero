@@ -1072,19 +1072,23 @@ impl SourceTextModule {
         Ok(index)
     }
 
-    /// Returns `true` if this module is already in the `Evaluated` state.
-    pub(super) fn is_evaluated(&self) -> bool {
-        matches!(&*self.status.borrow(), ModuleStatus::Evaluated { .. })
+    /// `IsModuleSCCEvaluated`. A synchronous member can finish while its
+    /// cycle root is still suspended on top-level await.
+    pub(super) fn is_cycle_evaluated(&self) -> bool {
+        let status = self.status.borrow();
+        let Some(root) = status.cycle_root() else {
+            return false;
+        };
+        let root = root
+            .kind()
+            .as_source_text()
+            .expect("cycle roots are source text modules");
+        matches!(&*root.status.borrow(), ModuleStatus::Evaluated { .. })
     }
 
     /// Abstract operation `ReadyForSyncExecution ( module [ , seen ] )` for a Cyclic Module Record.
     pub(super) fn ready_for_sync_execution(&self, seen: &mut Vec<Module>) -> bool {
-        match &*self.status.borrow() {
-            ModuleStatus::Evaluated { .. } => return true,
-            ModuleStatus::Linked { .. } => {}
-            _ => return false,
-        }
-        if self.code.has_tla {
+        if !matches!(&*self.status.borrow(), ModuleStatus::Linked { .. }) || self.code.has_tla {
             return false;
         }
         let requested: Vec<Module> = {
@@ -1111,10 +1115,9 @@ impl SourceTextModule {
         seen: &mut Vec<Module>,
     ) -> Vec<Module> {
         let mut result = Vec::new();
-        if matches!(
-            &*self.status.borrow(),
-            ModuleStatus::Evaluating { .. } | ModuleStatus::Evaluated { .. }
-        ) {
+        if matches!(&*self.status.borrow(), ModuleStatus::Evaluating { .. })
+            || self.is_cycle_evaluated()
+        {
             return result;
         }
         if self.code.has_tla {
