@@ -22,7 +22,7 @@ impl ByteCompiler<'_> {
                     .emit_value_not_null_or_undefined(object.variable());
 
                 let mut excluded_keys_registers = Vec::new();
-                let rest_exits = pattern.has_rest();
+                let rest_exists = pattern.has_rest();
 
                 for binding in pattern.bindings() {
                     use ObjectPatternElement::{
@@ -69,7 +69,7 @@ impl ByteCompiler<'_> {
                                                 );
                                             }
                                             (PropertyName::Computed(_), Some(key)) => {
-                                                if rest_exits {
+                                                if rest_exists {
                                                     compiler.emit_get_property_by_value_push_ic(
                                                         dst.variable(),
                                                         key.variable(),
@@ -115,7 +115,7 @@ impl ByteCompiler<'_> {
                                     PropertyName::Computed(node) => {
                                         let key = self.register_allocator.alloc();
                                         self.compile_expr(node, &key);
-                                        if rest_exits {
+                                        if rest_exists {
                                             self.emit_get_property_by_value_push_ic(
                                                 dst.variable(),
                                                 key.variable(),
@@ -220,7 +220,7 @@ impl ByteCompiler<'_> {
                                             compiler.register_allocator.dealloc(key);
                                         }
                                         PropertyName::Computed(_) => {
-                                            if rest_exits {
+                                            if rest_exists {
                                                 compiler.emit_get_property_by_value_push_ic(
                                                     dst.variable(),
                                                     key.variable(),
@@ -258,22 +258,12 @@ impl ByteCompiler<'_> {
                         } => {
                             let dst = self.register_allocator.alloc();
 
-                            match name {
-                                PropertyName::Literal(ident) => {
-                                    self.emit_get_property_by_name(&dst, None, object, ident.sym());
-                                }
-                                PropertyName::Computed(node) => {
-                                    let key = self.register_allocator.alloc();
-                                    self.compile_expr(node, &key);
-                                    self.emit_get_property_by_value_ic(
-                                        dst.variable(),
-                                        key.variable(),
-                                        object.variable(),
-                                        object.variable(),
-                                    );
-                                    self.register_allocator.dealloc(key);
-                                }
-                            }
+                            self.emit_get_pattern_property(
+                                name,
+                                &dst,
+                                object,
+                                rest_exists.then_some(&mut excluded_keys_registers),
+                            );
 
                             if let Some(init) = default_init {
                                 let skip = self.jump_if_not_undefined(&dst);
@@ -325,6 +315,46 @@ impl ByteCompiler<'_> {
                 self.patch_jump(no_exception_thrown);
 
                 self.iterator_close(false);
+            }
+        }
+    }
+
+    fn emit_get_pattern_property(
+        &mut self,
+        name: &PropertyName,
+        dst: &Register,
+        object: &Register,
+        excluded_keys: Option<&mut Vec<Register>>,
+    ) {
+        match name {
+            PropertyName::Literal(ident) => {
+                self.emit_get_property_by_name(dst, None, object, ident.sym());
+                if let Some(excluded_keys) = excluded_keys {
+                    let key = self.register_allocator.alloc();
+                    self.emit_store_interned_string(ident.sym(), &key);
+                    excluded_keys.push(key);
+                }
+            }
+            PropertyName::Computed(expr) => {
+                let key = self.register_allocator.alloc();
+                self.compile_expr(expr, &key);
+                if let Some(excluded_keys) = excluded_keys {
+                    self.emit_get_property_by_value_push_ic(
+                        dst.variable(),
+                        key.variable(),
+                        object.variable(),
+                        object.variable(),
+                    );
+                    excluded_keys.push(key);
+                } else {
+                    self.emit_get_property_by_value_ic(
+                        dst.variable(),
+                        key.variable(),
+                        object.variable(),
+                        object.variable(),
+                    );
+                    self.register_allocator.dealloc(key);
+                }
             }
         }
     }
