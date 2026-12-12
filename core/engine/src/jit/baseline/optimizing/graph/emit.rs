@@ -14699,6 +14699,21 @@ impl Emitter<'_, '_> {
                     let undefined = self.immediate(JsValue::undefined().jit_bits());
                     frame.accumulator.set(self.builder, undefined);
                 } else if frame.selected.boundary_calls.contains(&op.pc) && callers.is_empty() {
+                    if op.is_tail_call {
+                        let cur_depth = frame.current_depth(self.builder);
+                        let depth = self.builder.ins().iadd_imm(cur_depth, 1);
+                        let tail_limit = self.builder.ins().load(
+                            WORD,
+                            MemFlags::trusted(),
+                            self.activation,
+                            offset_of!(Activation, tail_call_depth_limit) as i32,
+                        );
+                        let overflow =
+                            self.builder
+                                .ins()
+                                .icmp(IntCC::UnsignedGreaterThan, depth, tail_limit);
+                        self.check(overflow, miss);
+                    }
                     self.runtime_call(
                         frame,
                         op_index,
@@ -16387,7 +16402,7 @@ impl Emitter<'_, '_> {
                     inputs: &arm_inputs,
                     ..arm_base_entry
                 };
-                self.one_call(target, arm_entry, &saved, arm_miss);
+                self.one_call(target, arm_entry, &saved, arm_miss, op.is_tail_call);
                 self.builder.switch_to_block(arm_miss);
                 let mut arm_miss_snap = frame.snapshot(self.builder, op_index, op.pc, op.depth);
                 arm_miss_snap.state[frame.registers.len() + first + 1] =
@@ -16426,11 +16441,11 @@ impl Emitter<'_, '_> {
                         .ins()
                         .brif(same_callee, tail_jump, &[], slow_self, &[]);
                     self.builder.switch_to_block(tail_jump);
-                    self.emit_self_tail_call(frame, tco, arm_entry.inputs, miss);
+                    self.emit_self_tail_call(frame, tco, arm_entry.inputs, miss, op.is_tail_call);
                     self.builder.switch_to_block(slow_self);
-                    self.one_call(target, arm_entry, &saved, miss);
+                    self.one_call(target, arm_entry, &saved, miss, op.is_tail_call);
                 } else {
-                    self.one_call(target, arm_entry, &saved, miss);
+                    self.one_call(target, arm_entry, &saved, miss, op.is_tail_call);
                 }
             }
             self.collect_next_return_slot_cache = false;
@@ -16455,6 +16470,21 @@ impl Emitter<'_, '_> {
         self.emit_caller_exit_block(frame, &call_exit, &saved, frame.caller_exit);
         if let Some(fallback) = fallback {
             self.builder.switch_to_block(fallback);
+            if op.is_tail_call {
+                let cur_depth = frame.current_depth(self.builder);
+                let depth = self.builder.ins().iadd_imm(cur_depth, 1);
+                let tail_limit = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    self.activation,
+                    offset_of!(Activation, tail_call_depth_limit) as i32,
+                );
+                let overflow =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThan, depth, tail_limit);
+                self.check(overflow, miss);
+            }
             self.runtime_call(
                 frame,
                 op_index,
@@ -16665,32 +16695,38 @@ impl Emitter<'_, '_> {
         tco: &SelfTailCallState,
         new_inputs: &[Pair],
         miss: Block,
+        is_tail_call: bool,
     ) {
         const HIGH_WATER: i64 = (runtime::MAX_ROOTS / 2) as i64;
         const URGENT_WATER: i64 = (runtime::MAX_ROOTS - 128) as i64;
         const MIN_GROWTH: i64 = 128;
 
         let cur_depth = self.builder.use_var(tco.depth_var);
-        let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
-        let inline_depth = max_inline_depth(frame.selected);
-        let check_depth = if inline_depth > 1 {
-            self.builder
-                .ins()
-                .iadd_imm(next_depth, (inline_depth - 1) as i64)
+        let next_depth = if is_tail_call {
+            cur_depth
         } else {
+            let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            let inline_depth = max_inline_depth(frame.selected);
+            let check_depth = if inline_depth > 1 {
+                self.builder
+                    .ins()
+                    .iadd_imm(next_depth, (inline_depth - 1) as i64)
+            } else {
+                next_depth
+            };
+            let max_depth = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, max_depth) as i32,
+            );
+            let overflow =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, check_depth, max_depth);
+            self.check(overflow, miss);
             next_depth
         };
-        let max_depth = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            offset_of!(Activation, max_depth) as i32,
-        );
-        let overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, check_depth, max_depth);
-        self.check(overflow, miss);
 
         #[cfg(test)]
         if !self.no_gc {
@@ -16966,25 +17002,30 @@ impl Emitter<'_, '_> {
         let vclosure_frame_depth = target.vclosure_frame_depth;
 
         let cur_depth = frame.current_depth(self.builder);
-        let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
-        let check_depth = if inline_depth > 1 {
-            self.builder
-                .ins()
-                .iadd_imm(next_depth, (inline_depth - 1) as i64)
+        let next_depth = if op.is_tail_call {
+            cur_depth
         } else {
+            let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            let check_depth = if inline_depth > 1 {
+                self.builder
+                    .ins()
+                    .iadd_imm(next_depth, (inline_depth - 1) as i64)
+            } else {
+                next_depth
+            };
+            let max_depth = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, max_depth) as i32,
+            );
+            let overflow =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, check_depth, max_depth);
+            self.check(overflow, miss);
             next_depth
         };
-        let max_depth = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            offset_of!(Activation, max_depth) as i32,
-        );
-        let overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, check_depth, max_depth);
-        self.check(overflow, miss);
 
         #[cfg(test)]
         {
@@ -18476,7 +18517,14 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn one_call(&mut self, target: &Call, entry: FrameEntry<'_>, saved: &Snapshot, miss: Block) {
+    fn one_call(
+        &mut self,
+        target: &Call,
+        entry: FrameEntry<'_>,
+        saved: &Snapshot,
+        miss: Block,
+        is_tail_call: bool,
+    ) {
         let FrameEntry {
             inputs,
             depth: caller_depth,
@@ -18487,12 +18535,15 @@ impl Emitter<'_, '_> {
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         if !matches!(target, Call::Inline(..)) {
-            let max_depth = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                self.activation,
-                offset_of!(Activation, max_depth) as i32,
-            );
+            let limit_offset = if is_tail_call {
+                offset_of!(Activation, tail_call_depth_limit) as i32
+            } else {
+                offset_of!(Activation, max_depth) as i32
+            };
+            let max_depth =
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), self.activation, limit_offset);
             let overflow = self
                 .builder
                 .ins()

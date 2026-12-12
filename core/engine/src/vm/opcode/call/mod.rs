@@ -22,7 +22,11 @@ use crate::{
         is_native_function_object, leaf_of, run_leaf,
     },
     object::{FunctionObjectBuilder, internal_methods::InternalMethodCallContext},
-    vm::{ResultPlace, opcode::Operation, source_info::NativeSourceInfo},
+    vm::{
+        ResultPlace,
+        opcode::{IntoCompletionRecord, Operation},
+        source_info::NativeSourceInfo,
+    },
 };
 
 /// `CallEval` implements the Opcode Operation for `Opcode::CallEval`
@@ -1152,6 +1156,279 @@ impl Operation for CallSpread {
     const COST: u8 = 3;
 }
 
+/// Executes a proper tail call with `argument_count` arguments already staged on the stack
+/// as `[this, func, arg_0, ..., arg_{n-1}]`.
+fn execute_tail_call(
+    argument_count: usize,
+    context: &mut Context,
+) -> ControlFlow<crate::vm::CompletionRecord> {
+    #[cfg(not(feature = "trace"))]
+    let forward_apply = context.vm.forward_apply_arguments;
+    #[cfg(feature = "trace")]
+    let forward_apply = false;
+    if context.vm.frame().construct() || forward_apply {
+        let result = Call::operation(IndexOperand::from(argument_count as u32), context);
+        return IntoCompletionRecord::into_completion_record(result, context);
+    }
+
+    let func = context
+        .vm
+        .stack
+        .calling_convention_get_function(argument_count);
+
+    let Some(object) = func.as_object().filter(JsObject::is_callable) else {
+        return context.handle_error(
+            JsNativeError::typ()
+                .with_message("not a callable function")
+                .into(),
+        );
+    };
+
+    let frame = context.vm.frame();
+    let exit_early = frame.exit_early();
+    let frame_pointer = frame.frame_pointer();
+    let result_place = frame.result_place;
+    let caller_active_runnable = (*frame.active_runnable).clone();
+    let mut caller_realm = (*frame.realm).clone();
+
+    let saved_exit_frame = if exit_early {
+        context.vm.pop_frame()
+    } else {
+        context.vm.discard_frame();
+        None
+    };
+
+    context
+        .vm
+        .stack
+        .shift_tail_call_frame(frame_pointer, argument_count + 2);
+
+    let base_depth = context.vm.frames.len();
+    let switched_realm = *context.vm.frames[base_depth - 1].realm != caller_realm;
+    if switched_realm {
+        context.vm.frames[base_depth - 1].swap_realm(&mut caller_realm);
+    }
+    let call_res = match object.__call__(argument_count).resolve(context) {
+        Err(err) if switched_realm => Err(match err.into_opaque(context) {
+            Ok(val) => JsError::from_opaque(val),
+            Err(e) => e,
+        }),
+        other => other,
+    };
+    if switched_realm {
+        context.vm.frames[base_depth - 1].swap_realm(&mut caller_realm);
+    }
+
+    match call_res {
+        Ok(false) => {
+            if let Some(new_frame) = context.vm.frames.get_mut(base_depth) {
+                if new_frame.active_runnable.is_none() && !caller_active_runnable.is_none() {
+                    new_frame.set_active_runnable(caller_active_runnable);
+                }
+                new_frame.result_place = result_place;
+                if exit_early {
+                    new_frame.set_exit_early(true);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        Ok(true) => {
+            let result = context.vm.stack.pop();
+            if exit_early {
+                if let Some(mut frame) = saved_exit_frame {
+                    frame.set_exit_early(true);
+                    context.vm.restore_exit_frame(frame);
+                }
+                return ControlFlow::Break(crate::vm::CompletionRecord::Return(result));
+            }
+            if result_place == ResultPlace::STACK {
+                context.vm.stack.push(result);
+            } else {
+                context.deliver_call_result(result_place, result);
+            }
+            ControlFlow::Continue(())
+        }
+        Err(err) => {
+            if exit_early && let Some(mut frame) = saved_exit_frame {
+                frame.set_exit_early(true);
+                context.vm.restore_exit_frame(frame);
+            }
+            context.handle_error(err)
+        }
+    }
+}
+
+/// `CallTail` implements the Opcode Operation for `Opcode::CallTail`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTail;
+
+impl CallTail {
+    #[inline(always)]
+    pub(crate) fn operation(
+        argument_count: IndexOperand,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        execute_tail_call(argument_count.into(), context)
+    }
+}
+
+impl Operation for CallTail {
+    const NAME: &'static str = "CallTail";
+    const INSTRUCTION: &'static str = "INST - CallTail";
+    const COST: u8 = 3;
+}
+
+/// `CallTailSpread` implements the Opcode Operation for `Opcode::CallTailSpread`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTailSpread;
+
+impl CallTailSpread {
+    #[inline(always)]
+    pub(super) fn operation(
+        (): (),
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        let arguments_array = context.vm.stack.pop();
+        let arguments_array_object = match arguments_array
+            .as_object()
+            .js_expect("arguments array in call tail spread function must be an object")
+        {
+            Ok(obj) => obj,
+            Err(err) => return context.handle_error(err.into()),
+        };
+        let arguments = match arguments_array_object
+            .borrow()
+            .properties()
+            .to_dense_indexed_properties()
+            .js_expect("arguments array in call tail spread function must be dense")
+        {
+            Ok(args) => args,
+            Err(err) => return context.handle_error(err.into()),
+        };
+
+        let argument_count = arguments.len();
+        context
+            .vm
+            .stack
+            .calling_convention_push_arguments(&arguments);
+
+        execute_tail_call(argument_count, context)
+    }
+}
+
+impl Operation for CallTailSpread {
+    const NAME: &'static str = "CallTailSpread";
+    const INSTRUCTION: &'static str = "INST - CallTailSpread";
+    const COST: u8 = 3;
+}
+
+/// `CallTailEval` implements the Opcode Operation for `Opcode::CallTailEval`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTailEval;
+
+impl CallTailEval {
+    #[inline(always)]
+    pub(super) fn operation(
+        (argument_count, scope_index): (IndexOperand, IndexOperand),
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        let func = context
+            .vm
+            .stack
+            .calling_convention_get_function(argument_count.into());
+
+        if let Some(object) = func.as_object() {
+            let eval = context.intrinsics().objects().eval();
+            if JsObject::equals(&object, &eval) {
+                let result = CallEval::operation((argument_count, scope_index), context);
+                return IntoCompletionRecord::into_completion_record(result, context);
+            }
+        }
+
+        execute_tail_call(argument_count.into(), context)
+    }
+}
+
+impl Operation for CallTailEval {
+    const NAME: &'static str = "CallTailEval";
+    const INSTRUCTION: &'static str = "INST - CallTailEval";
+    const COST: u8 = 5;
+}
+
+/// `CallTailEvalSpread` implements the Opcode Operation for `Opcode::CallTailEvalSpread`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTailEvalSpread;
+
+impl CallTailEvalSpread {
+    #[inline(always)]
+    pub(super) fn operation(
+        scope_index: IndexOperand,
+        context: &mut Context,
+    ) -> ControlFlow<crate::vm::CompletionRecord> {
+        let arguments_array = context.vm.stack.pop();
+        let arguments_array_object = match arguments_array
+            .as_object()
+            .js_expect("arguments array in call tail eval spread function must be an object")
+        {
+            Ok(obj) => obj,
+            Err(err) => return context.handle_error(err.into()),
+        };
+        let arguments = match arguments_array_object
+            .borrow()
+            .properties()
+            .to_dense_indexed_properties()
+            .js_expect("arguments array in call tail eval spread function must be dense")
+        {
+            Ok(args) => args,
+            Err(err) => return context.handle_error(err.into()),
+        };
+
+        let func = context.vm.stack.calling_convention_get_function(0);
+        if let Some(object) = func.as_object() {
+            let eval = context.intrinsics().objects().eval();
+            if JsObject::equals(&object, &eval) {
+                let _func = context.vm.stack.pop();
+                let _this = context.vm.stack.pop();
+                if let Some(x) = arguments.first() {
+                    let strict = context.vm.frame().code_block.strict();
+                    let scope = context
+                        .vm
+                        .frame()
+                        .code_block()
+                        .constant_scope(scope_index.into());
+                    match crate::builtins::eval::Eval::perform_eval(
+                        x,
+                        true,
+                        Some(scope),
+                        strict,
+                        context,
+                    ) {
+                        Ok(result) => context.vm.stack.push(result),
+                        Err(err) => return context.handle_error(err),
+                    }
+                } else {
+                    context.vm.stack.push(JsValue::undefined());
+                }
+                return ControlFlow::Continue(());
+            }
+        }
+
+        let argument_count = arguments.len();
+        context
+            .vm
+            .stack
+            .calling_convention_push_arguments(&arguments);
+
+        execute_tail_call(argument_count, context)
+    }
+}
+
+impl Operation for CallTailEvalSpread {
+    const NAME: &'static str = "CallTailEvalSpread";
+    const INSTRUCTION: &'static str = "INST - CallTailEvalSpread";
+    const COST: u8 = 5;
+}
+
 /// Parses the import attributes from the options object.
 fn parse_import_attributes(
     specifier: JsString,
@@ -1723,5 +2000,109 @@ mod tests {
             return;
         }
         super::super::metering_tests::assert_fused_matches_canonical(FUNCTIONS, "drive(4)");
+    }
+
+    #[test]
+    fn proper_tail_calls_preserve_stack_and_semantics() {
+        const SCRIPT: &str = r#"
+            "use strict";
+            function sum(n, acc) {
+                if (n === 0) return acc;
+                return sum(n - 1, acc + 1);
+            }
+            function isEven(n) {
+                return n === 0 ? true : isOdd(n - 1);
+            }
+            function isOdd(n) {
+                return n === 0 ? false : isEven(n - 1);
+            }
+            function viaLogical(n, acc) {
+                return n === 0 && acc || viaLogical(n - 1, acc + 1);
+            }
+            function viaCommaSpread(n, acc) {
+                if (n === 0) return acc;
+                return (0, viaCommaSpread)(...[n - 1, acc + 1]);
+            }
+            function viaTemplate(strings, n, acc) {
+                if (n === 0) return acc + strings[0].length;
+                return viaTemplate`x${n - 1}${acc + 1}`;
+            }
+            function tryCatchNotTail() {
+                try {
+                    return (() => { throw new Error("caught"); })();
+                } catch (e) {
+                    return e.message;
+                }
+            }
+            let finallyRan = 0;
+            function tryFinallyRuns() {
+                try {
+                    return (() => 7)();
+                } finally {
+                    finallyRan += 1;
+                }
+            }
+            function finallyTail(n, acc) {
+                try {
+                    if (n === 0) return acc;
+                } finally {
+                    if (n > 0) return finallyTail(n - 1, acc + 1);
+                }
+            }
+            function Ctor(x) {
+                this.x = x;
+                return (() => 42)();
+            }
+            function tailRevokedProxy() {
+                const { proxy, revoke } = Proxy.revocable(() => 1, {});
+                revoke();
+                return proxy();
+            }
+            let proxyCaught = false;
+            try {
+                tailRevokedProxy();
+            } catch (e) {
+                proxyCaught = e instanceof TypeError;
+            }
+            [
+                sum(25000, 0),
+                isEven(25000),
+                isOdd(25001),
+                viaLogical(25000, 1),
+                viaCommaSpread(5000, 0),
+                viaTemplate`x${10000}${0}`,
+                tryCatchNotTail(),
+                tryFinallyRuns(),
+                finallyRan,
+                finallyTail(10000, 0),
+                new Ctor(99).x,
+                proxyCaught,
+            ].join(",");
+        "#;
+
+        let expected = JsValue::from(crate::js_string!(
+            "25000,true,true,25001,5000,10001,caught,7,1,10000,99,true"
+        ));
+
+        let mut interp = interpreter();
+        assert_eq!(
+            interp.eval(Source::from_bytes(SCRIPT)).unwrap(),
+            expected,
+            "interpreter PTC mismatch"
+        );
+
+        #[cfg(feature = "jit")]
+        {
+            let mut jit = Context::default();
+            jit.set_jit_thresholds(crate::jit::JitThresholds {
+                function_entries: 1,
+                loop_backedges: 1,
+            });
+            assert_eq!(
+                jit.eval(Source::from_bytes(SCRIPT)).unwrap(),
+                expected,
+                "JIT PTC mismatch"
+            );
+        }
     }
 }

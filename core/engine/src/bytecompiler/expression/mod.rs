@@ -253,89 +253,7 @@ impl ByteCompiler<'_> {
                 self.patch_jump(resume_exit);
             }
             Expression::TaggedTemplate(template) => {
-                let this = self.register_allocator.alloc();
-                let function = self.register_allocator.alloc();
-
-                match template.tag() {
-                    Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
-                        self.compile_expr(access.target(), &this);
-                        match access.field() {
-                            PropertyAccessField::Const(ident) => {
-                                self.emit_get_property_by_name(&function, None, &this, ident.sym());
-                            }
-                            PropertyAccessField::Expr(field) => {
-                                let key = self.register_allocator.alloc();
-                                self.compile_expr(field, &key);
-                                self.emit_get_property_by_value_ic(
-                                    function.variable(),
-                                    key.variable(),
-                                    this.variable(),
-                                    this.variable(),
-                                );
-                                self.register_allocator.dealloc(key);
-                            }
-                        }
-                    }
-                    Expression::PropertyAccess(PropertyAccess::Private(access)) => {
-                        let index = self.get_or_insert_private_name_cache(access.field());
-                        self.compile_expr(access.target(), &this);
-                        self.bytecode.emit_get_private_field(
-                            function.variable(),
-                            this.variable(),
-                            index.into(),
-                        );
-                    }
-                    expr => {
-                        self.bytecode.emit_store_undefined(this.variable());
-                        self.compile_expr(expr, &function);
-                    }
-                }
-
-                self.push_from_register(&this);
-                self.push_from_register(&function);
-
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(function);
-
-                let site = template.identifier();
-                let count = template.cookeds().len() as u32;
-                let jump_label = self.template_lookup(dst, site);
-
-                let mut part_registers = Vec::with_capacity(count as usize * 2);
-
-                for (cooked, raw) in template.cookeds().iter().zip(template.raws()) {
-                    let value = self.register_allocator.alloc();
-                    if let Some(cooked) = cooked {
-                        self.emit_store_interned_string(*cooked, &value);
-                    } else {
-                        self.bytecode.emit_store_undefined(value.variable());
-                    }
-                    part_registers.push(value);
-                    let value = self.register_allocator.alloc();
-                    self.emit_store_interned_string(*raw, &value);
-                    part_registers.push(value);
-                }
-
-                let mut values = ThinVec::with_capacity(count as usize * 2);
-                for r in &part_registers {
-                    values.push(r.index());
-                }
-                self.bytecode
-                    .emit_template_create(site, dst.variable(), values);
-                for r in part_registers {
-                    self.register_allocator.dealloc(r);
-                }
-
-                self.patch_jump(jump_label);
-                self.push_from_register(dst);
-
-                for expr in template.exprs() {
-                    self.compile_expr_to_stack(expr);
-                }
-
-                self.bytecode
-                    .emit_call((template.exprs().len() as u32 + 1).into());
-                self.pop_into_register(dst);
+                self.compile_tagged_template(template, dst, false);
             }
             Expression::ClassExpression(class) => {
                 self.compile_class(class.deref().into(), Some(dst));
@@ -424,6 +342,102 @@ impl ByteCompiler<'_> {
             Expression::Parenthesized(parenthesized) => {
                 self.compile_expr(parenthesized.expression(), dst);
             }
+        }
+    }
+
+    pub(crate) fn compile_tagged_template(
+        &mut self,
+        template: &boa_ast::expression::TaggedTemplate,
+        dst: &Register,
+        tail: bool,
+    ) {
+        let this = self.register_allocator.alloc();
+        let function = self.register_allocator.alloc();
+
+        match template.tag() {
+            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
+                self.compile_expr(access.target(), &this);
+                match access.field() {
+                    PropertyAccessField::Const(ident) => {
+                        self.emit_get_property_by_name(&function, None, &this, ident.sym());
+                    }
+                    PropertyAccessField::Expr(field) => {
+                        let key = self.register_allocator.alloc();
+                        self.compile_expr(field, &key);
+                        self.emit_get_property_by_value_ic(
+                            function.variable(),
+                            key.variable(),
+                            this.variable(),
+                            this.variable(),
+                        );
+                        self.register_allocator.dealloc(key);
+                    }
+                }
+            }
+            Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+                let index = self.get_or_insert_private_name_cache(access.field());
+                self.compile_expr(access.target(), &this);
+                self.bytecode.emit_get_private_field(
+                    function.variable(),
+                    this.variable(),
+                    index.into(),
+                );
+            }
+            expr => {
+                self.bytecode.emit_store_undefined(this.variable());
+                self.compile_expr(expr, &function);
+            }
+        }
+
+        self.push_from_register(&this);
+        self.push_from_register(&function);
+
+        self.register_allocator.dealloc(this);
+        self.register_allocator.dealloc(function);
+
+        let site = template.identifier();
+        let count = template.cookeds().len() as u32;
+        let jump_label = self.template_lookup(dst, site);
+
+        let mut part_registers = Vec::with_capacity(count as usize * 2);
+
+        for (cooked, raw) in template.cookeds().iter().zip(template.raws()) {
+            let value = self.register_allocator.alloc();
+            if let Some(cooked) = cooked {
+                self.emit_store_interned_string(*cooked, &value);
+            } else {
+                self.bytecode.emit_store_undefined(value.variable());
+            }
+            part_registers.push(value);
+            let value = self.register_allocator.alloc();
+            self.emit_store_interned_string(*raw, &value);
+            part_registers.push(value);
+        }
+
+        let mut values = ThinVec::with_capacity(count as usize * 2);
+        for r in &part_registers {
+            values.push(r.index());
+        }
+        self.bytecode
+            .emit_template_create(site, dst.variable(), values);
+        for r in part_registers {
+            self.register_allocator.dealloc(r);
+        }
+
+        self.patch_jump(jump_label);
+        self.push_from_register(dst);
+
+        for expr in template.exprs() {
+            self.compile_expr_to_stack(expr);
+        }
+
+        if tail {
+            self.bytecode
+                .emit_call_tail((template.exprs().len() as u32 + 1).into());
+        } else {
+            self.bytecode
+                .emit_call((template.exprs().len() as u32 + 1).into());
+            self.pop_into_register(dst);
         }
     }
 }

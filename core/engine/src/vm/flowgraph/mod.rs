@@ -367,6 +367,10 @@ impl CodeBlock {
                 | Instruction::ImportMeta { .. }
                 | Instruction::CallEvalSpread { .. }
                 | Instruction::CallSpread
+                | Instruction::CallTail { .. }
+                | Instruction::CallTailSpread
+                | Instruction::CallTailEval { .. }
+                | Instruction::CallTailEvalSpread { .. }
                 | Instruction::NewSpread
                 | Instruction::SuperCallSpread
                 | Instruction::SetPrototype { .. }
@@ -426,10 +430,6 @@ impl CodeBlock {
                 | Instruction::Reserved43
                 | Instruction::Reserved44
                 | Instruction::Reserved45
-                | Instruction::Reserved46
-                | Instruction::Reserved47
-                | Instruction::Reserved48
-                | Instruction::Reserved49
                 | Instruction::Reserved50
                 | Instruction::Reserved51
                 | Instruction::Reserved52

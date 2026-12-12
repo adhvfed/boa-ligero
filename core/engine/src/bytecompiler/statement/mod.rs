@@ -1,8 +1,14 @@
-use super::jump_control::{
-    JumpControlInfo, JumpRecord, JumpRecordAction, JumpRecordKind, ReturnValueLocation,
+use super::{
+    CallResultDest, Callable,
+    jump_control::{
+        JumpControlInfo, JumpRecord, JumpRecordAction, JumpRecordKind, ReturnValueLocation,
+    },
 };
 use crate::{bytecompiler::ByteCompiler, vm::CallFrame};
-use boa_ast::{Expression, Statement};
+use boa_ast::{
+    Expression, Statement,
+    expression::operator::binary::{BinaryOp, LogicalOp},
+};
 use thin_vec::ThinVec;
 
 mod block;
@@ -79,6 +85,13 @@ impl ByteCompiler<'_> {
             Statement::Return(ret) => {
                 let slot = self.finally_return_slot();
                 let target = ret.target().map(Expression::flatten);
+                if let Some(expr) = target
+                    && self.allows_tail_call()
+                    && Self::expr_has_tail_call(expr)
+                {
+                    self.compile_tail_expr(expr);
+                    return;
+                }
                 // Iterator closing can run JavaScript before the return. Calls and
                 // constructions already produce their result on the operand stack.
                 if slot.is_none()
@@ -151,6 +164,87 @@ impl ByteCompiler<'_> {
             }
             Statement::With(with) => self.compile_with(with, use_expr),
             Statement::Empty | Statement::Debugger => {}
+        }
+    }
+
+    fn allows_tail_call(&self) -> bool {
+        self.strict()
+            && !self.is_async()
+            && !self.is_generator()
+            && !self
+                .jump_info
+                .iter()
+                .any(|info| info.is_try_with_finally_block() && !info.in_finally())
+            && !self.jump_info.iter().any(JumpControlInfo::iterator_loop)
+            && !self.handlers.iter().any(|h| h.end == Self::DUMMY_ADDRESS)
+    }
+
+    fn expr_has_tail_call(expr: &Expression) -> bool {
+        match expr.flatten() {
+            Expression::Call(_) | Expression::TaggedTemplate(_) => true,
+            Expression::Conditional(cond) => {
+                Self::expr_has_tail_call(cond.if_true())
+                    || Self::expr_has_tail_call(cond.if_false())
+            }
+            Expression::Binary(binary)
+                if matches!(binary.op(), BinaryOp::Logical(_) | BinaryOp::Comma) =>
+            {
+                Self::expr_has_tail_call(binary.rhs())
+            }
+            _ => false,
+        }
+    }
+
+    fn compile_tail_expr(&mut self, expr: &Expression) {
+        match expr.flatten() {
+            Expression::Call(call) => {
+                self.call(Callable::CallTail(call), CallResultDest::Stack);
+                self.r#return(ReturnValueLocation::OnStack);
+            }
+            Expression::TaggedTemplate(template) => {
+                let tmp = self.register_allocator.alloc();
+                self.compile_tagged_template(template, &tmp, true);
+                self.register_allocator.dealloc(tmp);
+                self.r#return(ReturnValueLocation::OnStack);
+            }
+            Expression::Conditional(cond) => {
+                let test = self.register_allocator.alloc();
+                self.compile_expr(cond.condition(), &test);
+                let jelse = self.jump_if_false(&test);
+                self.register_allocator.dealloc(test);
+                self.compile_tail_expr(cond.if_true());
+                self.patch_jump(jelse);
+                self.compile_tail_expr(cond.if_false());
+            }
+            Expression::Binary(binary) if matches!(binary.op(), BinaryOp::Comma) => {
+                self.compile_expr_for_side_effects(binary.lhs());
+                self.compile_tail_expr(binary.rhs());
+            }
+            Expression::Binary(binary) if let BinaryOp::Logical(op) = binary.op() => {
+                let lhs = self.register_allocator.alloc();
+                self.compile_expr(binary.lhs(), &lhs);
+                let eval_rhs = match op {
+                    LogicalOp::And => self.jump_if_true(&lhs),
+                    LogicalOp::Or => self.jump_if_false(&lhs),
+                    LogicalOp::Coalesce => self.jump_if_null_or_undefined(&lhs),
+                };
+                self.bytecode
+                    .emit_take_register_to_accumulator(lhs.variable());
+                self.register_allocator.dealloc(lhs);
+                self.r#return(ReturnValueLocation::InAccumulator);
+                self.patch_jump(eval_rhs);
+                self.compile_tail_expr(binary.rhs());
+            }
+            other => {
+                self.compile_expr_operand(other, |compiler, value| {
+                    if compiler.register_allocator.is_temporary(value) {
+                        compiler.bytecode.emit_take_register_to_accumulator(value);
+                    } else {
+                        compiler.bytecode.emit_set_accumulator(value);
+                    }
+                });
+                self.r#return(ReturnValueLocation::InAccumulator);
+            }
         }
     }
 

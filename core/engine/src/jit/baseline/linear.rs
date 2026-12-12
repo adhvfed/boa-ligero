@@ -10,7 +10,7 @@ use cranelift_module::Module;
 
 use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direct_call};
 use crate::vm::opcode::{
-    Call, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
+    Call, CallTail, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
     LogicalNot, Move, New, Opcode, Pop, PopIntoRegister, PushFromRegister, RegisterTransfer,
     SetAccumulator, SetRegisterFromAccumulator, StoreLiteral, This, try_read_by_name_or_chain,
     try_write_by_name,
@@ -62,6 +62,7 @@ pub(in crate::jit) struct BoxedCallSite {
     argument_count: u32,
     pc: u32,
     next: u32,
+    tail: bool,
     pub(super) probe: Cell<u8>,
     #[cfg(all(
         target_pointer_width = "64",
@@ -72,11 +73,12 @@ pub(in crate::jit) struct BoxedCallSite {
 }
 
 impl BoxedCallSite {
-    pub(super) const fn new(argument_count: u32, pc: u32, next: u32) -> Self {
+    pub(super) const fn new(argument_count: u32, pc: u32, next: u32, tail: bool) -> Self {
         Self {
             argument_count,
             pc,
             next,
+            tail,
             probe: Cell::new(0),
             #[cfg(all(
                 target_pointer_width = "64",
@@ -97,6 +99,7 @@ impl BoxedCallSite {
             argument_count: 0,
             pc: 0,
             next: 0,
+            tail: false,
             probe: Cell::new(0),
             fused_loop: Some(Box::new(fused)),
         }
@@ -736,6 +739,7 @@ impl LinearHelpers {
             let helper = match opcode {
                 Opcode::Call => call::<false>,
                 Opcode::New => call::<true>,
+                Opcode::CallTail => call_tail,
                 _ => unreachable!("linear call opcode"),
             };
             let helper = builder
@@ -790,9 +794,16 @@ extern "C" fn call_optimizing(
             argument_count,
             pc,
             next,
+            tail,
             probe,
             ..
         } = unsafe { &*site };
+        if *tail {
+            let tail_cap = (context.runtime_limits().recursion_limit() / 4).min(32);
+            if context.vm.frames.len() >= tail_cap {
+                return 0;
+            }
+        }
         let state = probe.get();
         let mut viable = false;
         let status = super::optimizing::try_call_with_viability(
@@ -841,9 +852,44 @@ extern "C" fn call_optimizing(
             site.argument_count,
             site.pc,
             site.next,
+            site.tail,
         );
     }
     0
+}
+
+extern "C" fn call_tail(
+    context: *mut Context,
+    register_slot: *mut *mut JsValue,
+    argument_count: u32,
+    pc: u32,
+    next: u32,
+) -> u64 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let status = context.jit_execute_operation_with_call::<false>(
+        pc,
+        Opcode::CallTail,
+        |context, _| {
+            context.vm.frame_mut().pc = next;
+            CallTail::operation(argument_count.into(), context)
+        },
+        |context, depth, pc, _| context.jit_finish_call(depth, pc),
+    );
+    if status != u64::from(next) {
+        return status;
+    }
+    if context.requires_exact_instruction_budget() {
+        return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
+    }
+    if context.preemption_countdown <= 0
+        && let Err(error) = context.check_jit_preemption()
+    {
+        return context.jit_handle_preemption(error, next);
+    }
+    // SAFETY: the unmetered activation supplies a live, aligned register slot.
+    unsafe { register_slot.write(context.vm.jit_registers()) };
+    status
 }
 
 #[inline]

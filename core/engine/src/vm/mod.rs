@@ -421,6 +421,16 @@ impl Stack {
         self.stack.len()
     }
 
+    /// Shifts the top `count` slots (`[this, callee, arg0..argN]`) down to
+    /// `frame_pointer`, dropping the caller frame's dead slots in between.
+    #[inline]
+    pub(crate) fn shift_tail_call_frame(&mut self, frame_pointer: usize, count: usize) {
+        let tail_start = self.stack.len() - count;
+        if tail_start > frame_pointer {
+            self.stack.drain(frame_pointer..tail_start);
+        }
+    }
+
     /// Release the values at and after `len`.
     #[inline]
     fn truncate(&mut self, len: usize) {
@@ -1453,6 +1463,14 @@ impl Vm {
         self.push_frame(frame);
     }
 
+    /// Restores a previously popped `EXIT_EARLY` frame without altering the value stack
+    /// or accumulator, used when a tail call from an `EXIT_EARLY` frame completes natively
+    /// or throws before entering a new JavaScript frame.
+    #[inline]
+    pub(crate) fn restore_exit_frame(&mut self, frame: CallFrame) {
+        self.add_frame(frame);
+    }
+
     pub(crate) fn pop_frame(&mut self) -> Option<CallFrame> {
         // Don't pop the dummy frame (index 0).
         if self.frames.len() <= 1 {
@@ -1801,15 +1819,25 @@ impl Context {
             return JIT_BREAK_BIT;
         }
 
+        let is_tail_call = matches!(
+            opcode,
+            Opcode::CallTail
+                | Opcode::CallTailSpread
+                | Opcode::CallTailEval
+                | Opcode::CallTailEvalSpread
+        );
         match self.vm.frames.len().cmp(&depth) {
             std::cmp::Ordering::Greater => enter_callee(self, depth, pc, code_id),
+            std::cmp::Ordering::Equal if is_tail_call && self.vm.frame().pc <= pc => {
+                JitExit::encode_with_reason(JitExitKind::Return, JitExitReason::Return, pc)
+            }
             std::cmp::Ordering::Equal
                 if self.vm.frame().code_block.debug_id == code_id
                     && self.vm.pending_exception.is_none() =>
             {
                 u64::from(self.vm.frame().pc)
             }
-            _ if opcode == Opcode::Return => {
+            _ if opcode == Opcode::Return || is_tail_call => {
                 JitExit::encode_with_reason(JitExitKind::Return, JitExitReason::Return, pc)
             }
             _ => JitExit::encode_with_reason(JitExitKind::Call, JitExitReason::Exception, pc),
@@ -2945,7 +2973,8 @@ impl Context {
         opcode: Opcode,
         pc: u32,
     ) {
-        let observe_call = backend.observes_call_sites() && opcode == Opcode::Call;
+        let observe_call =
+            backend.observes_call_sites() && matches!(opcode, Opcode::Call | Opcode::CallTail);
         let observe_storage = backend.observes_storage_sites()
             && matches!(
                 opcode,
@@ -2968,7 +2997,9 @@ impl Context {
         let code = self.vm.frame().code_block.clone();
 
         match instruction {
-            Instruction::Call { argument_count } if observe_call => {
+            Instruction::Call { argument_count } | Instruction::CallTail { argument_count }
+                if observe_call =>
+            {
                 backend.observe_call_site(&code, pc, self, usize::from(argument_count));
             }
             Instruction::GetLengthProperty { .. } if observe_storage => {

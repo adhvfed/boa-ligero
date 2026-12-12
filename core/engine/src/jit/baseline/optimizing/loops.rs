@@ -389,7 +389,12 @@ fn effects(instruction: &Instruction) -> (u64, u64) {
         | I::SetRegisterFromAccumulator { dst } => (0, bit(dst)),
         I::PushFromRegister { src } | I::SetAccumulator { src } => (bit(src), 0),
         I::SetPropertyByName { object, value, .. } => (bit(object) | bit(value), 0),
-        I::Call { .. } | I::New { .. } | I::Pop | I::CheckReturn | I::Return => (0, 0),
+        I::Call { .. }
+        | I::CallTail { .. }
+        | I::New { .. }
+        | I::Pop
+        | I::CheckReturn
+        | I::Return => (0, 0),
         _ => (u64::MAX, 0),
     }
 }
@@ -528,7 +533,7 @@ impl Step {
             I::PushFromRegister { src } if allow_calls => Some(Self::Push(reg(src)?)),
             I::PopIntoRegister { dst } if allow_calls => Some(Self::Pop(Some(reg(dst)?))),
             I::Pop if allow_calls => Some(Self::Pop(None)),
-            I::Call { argument_count }
+            I::Call { argument_count } | I::CallTail { argument_count }
                 if allow_calls && usize::from(argument_count) <= MAX_CALL_ARGS =>
             {
                 Some(Self::Call(u32::from(argument_count) as u8))
@@ -3024,6 +3029,7 @@ impl Site {
             (&raw mut (*ptr).active_frame).write(ptr::null());
             (&raw mut (*ptr).active_environments).write(ptr::null());
             (&raw mut (*ptr).max_depth).write(0);
+            (&raw mut (*ptr).tail_call_depth_limit).write(0);
             (&raw mut (*ptr).recursion_budget).write(0);
             (&raw mut (*ptr).remaining_stack).write(0);
             (&raw mut (*ptr).stack_base_depth).write(0);

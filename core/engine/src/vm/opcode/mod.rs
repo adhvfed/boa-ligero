@@ -2983,14 +2983,29 @@ generate_opcodes! {
     Reserved44 => Reserved,
     /// Reserved [`Opcode`].
     Reserved45 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved46 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved47 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved48 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved49 => Reserved,
+    /// Tail-call a function, reusing the current call frame when not constructing.
+    ///
+    /// - Operands:
+    ///   - argument_count: `IndexOperand`
+    /// - Stack: this, func, argument_1, ... argument_n **=>** result
+    CallTail { argument_count: IndexOperand },
+    /// Tail-call a function where the arguments contain spreads.
+    ///
+    /// - Stack: this, func, arguments_array **=>** result
+    CallTailSpread,
+    /// Tail-call a function named "eval" (falls back to direct eval if callee is `%eval%`).
+    ///
+    /// - Operands:
+    ///   - argument_count: `IndexOperand`
+    ///   - scope_index: `IndexOperand`
+    /// - Stack: this, func, argument_1, ... argument_n **=>** result
+    CallTailEval { argument_count: IndexOperand, scope_index: IndexOperand },
+    /// Tail-call a function named "eval" with spread arguments.
+    ///
+    /// - Operands:
+    ///   - scope_index: `IndexOperand`
+    /// - Stack: this, func, arguments_array **=>** result
+    CallTailEvalSpread { scope_index: IndexOperand },
     /// Reserved [`Opcode`].
     Reserved50 => Reserved,
     /// Reserved [`Opcode`].

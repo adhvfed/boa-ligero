@@ -145,7 +145,9 @@ impl ApplyForward {
                     operands.try_push(registers[usize::from(src)]).ok()?;
                     continue;
                 }
-                Instruction::Call { argument_count } if usize::from(argument_count) == 2 => {
+                Instruction::Call { argument_count } | Instruction::CallTail { argument_count }
+                    if usize::from(argument_count) == 2 =>
+                {
                     let [target, method, receiver, arguments] = operands.into_inner().ok()?;
                     let Value::Property(base, ic) = values[method] else {
                         return None;

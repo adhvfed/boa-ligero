@@ -189,13 +189,18 @@ impl ForwardCall {
                     operands.push(registers[usize::from(src)]);
                     continue;
                 }
-                Instruction::Call { argument_count } | Instruction::New { argument_count } => {
-                    let direct =
-                        if matches!(instruction, Instruction::Call { .. }) && operands.len() >= 2 {
-                            DirectForward::parse(&nodes, &operands)
-                        } else {
-                            None
-                        };
+                Instruction::Call { argument_count }
+                | Instruction::CallTail { argument_count }
+                | Instruction::New { argument_count } => {
+                    let direct = if matches!(
+                        instruction,
+                        Instruction::Call { .. } | Instruction::CallTail { .. }
+                    ) && operands.len() >= 2
+                    {
+                        DirectForward::parse(&nodes, &operands)
+                    } else {
+                        None
+                    };
                     if operands.len() != usize::from(argument_count) + 2 {
                         return None;
                     }

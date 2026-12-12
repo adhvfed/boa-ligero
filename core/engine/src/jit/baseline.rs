@@ -322,6 +322,13 @@ impl Plan {
                         argument_count.into(),
                         operation.pc,
                         operation.next,
+                        false,
+                    )),
+                    Instruction::CallTail { argument_count } => Some(BoxedCallSite::new(
+                        argument_count.into(),
+                        operation.pc,
+                        operation.next,
+                        true,
                     )),
                     _ => None,
                 })
@@ -359,7 +366,7 @@ impl Plan {
             None
         };
         for (index, operation) in self.operations.iter().enumerate() {
-            let call_site = if operation.opcode == Opcode::Call {
+            let call_site = if matches!(operation.opcode, Opcode::Call | Opcode::CallTail) {
                 sites.next()
             } else {
                 None
@@ -607,8 +614,9 @@ impl Plan {
                 {
                     continue;
                 }
-                if let Instruction::Call { argument_count } | Instruction::New { argument_count } =
-                    operation.instruction
+                if let Instruction::Call { argument_count }
+                | Instruction::CallTail { argument_count }
+                | Instruction::New { argument_count } = operation.instruction
                 {
                     // A built-in call whose result is popped can skip the `Pop`.
                     let discarded = self
@@ -760,6 +768,10 @@ fn opcode_can_call(opcode: Opcode) -> bool {
             | Opcode::CallSpread
             | Opcode::CallEval
             | Opcode::CallEvalSpread
+            | Opcode::CallTail
+            | Opcode::CallTailSpread
+            | Opcode::CallTailEval
+            | Opcode::CallTailEvalSpread
             | Opcode::New
             | Opcode::NewSpread
             | Opcode::SuperCall

@@ -116,6 +116,7 @@ struct Activation {
     active_frame: *const ActiveFrame,
     active_environments: *const EnvironmentStack,
     max_depth: usize,
+    tail_call_depth_limit: usize,
     recursion_budget: usize,
     remaining_stack: usize,
     stack_base_depth: usize,
@@ -5412,6 +5413,7 @@ impl PreparedEntry {
         let entry_has_dynamic = artifact.dependencies.has_dynamic_target();
         let entry_per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
         let max_depth = recursion_budget;
+        let tail_call_depth_limit = (limits.recursion_limit() / 4).min(32).saturating_sub(depth);
         if max_depth == 0
             || (!artifact.recursive && artifact.depth > max_depth)
             || remaining_stack < artifact.inline_stack
@@ -5458,6 +5460,7 @@ impl PreparedEntry {
             (&raw mut (*ptr).active_frame).write(ptr::null());
             (&raw mut (*ptr).active_environments).write(ptr::null());
             (&raw mut (*ptr).max_depth).write(max_depth);
+            (&raw mut (*ptr).tail_call_depth_limit).write(tail_call_depth_limit);
             (&raw mut (*ptr).recursion_budget).write(recursion_budget);
             (&raw mut (*ptr).remaining_stack).write(remaining_stack);
             (&raw mut (*ptr).stack_base_depth).write(0);

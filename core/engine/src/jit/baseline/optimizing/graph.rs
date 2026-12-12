@@ -626,7 +626,9 @@ impl Step {
             } => Self::CaseBranch(value, condition),
             I::Jump { .. } => Self::Jump,
             I::IncrementLoopIteration => Self::LoopIteration,
-            I::Call { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
+            I::Call { argument_count } | I::CallTail { argument_count }
+                if usize::from(argument_count) <= MAX_ARGUMENTS =>
+            {
                 Self::Call(argument_count.into())
             }
             I::New { argument_count } if usize::from(argument_count) <= MAX_ARGUMENTS => {
@@ -738,6 +740,7 @@ struct Operation {
     depth: usize,
     bindings: ArrayVec<BindingRef, MAX_BINDINGS>,
     step: Step,
+    is_tail_call: bool,
     reads: u64,
     writes: u64,
     live: u64,
@@ -979,6 +982,10 @@ impl Plan {
         !self.needs_vm_frame && self.bytecodes <= MAX_INLINE_BYTECODES
     }
 
+    pub(super) fn has_tail_call(&self) -> bool {
+        self.operations.iter().any(|op| op.is_tail_call)
+    }
+
     pub(super) fn is_tiny_leaf(&self) -> bool {
         !self.needs_vm_frame
             && !self.has_nested_calls
@@ -1199,6 +1206,7 @@ impl Plan {
             );
             plan.needs_vm_frame |= step_needs_vm_frame;
             plan.materializes |= matches!(step, Step::Construct(_)) || step_needs_vm_frame;
+            let is_tail_call = matches!(op.instruction, Instruction::CallTail { .. });
             let (reads, writes) = step.register_effects(&op.instruction);
             operations[index] = Some(Operation {
                 pc: op.pc,
@@ -1207,6 +1215,7 @@ impl Plan {
                 depth,
                 bindings,
                 step,
+                is_tail_call,
                 reads,
                 writes,
                 live: 0,
@@ -1943,6 +1952,7 @@ impl Plan {
                         depth: start.depth,
                         bindings: start.bindings.clone(),
                         step: Step::NewI32Array(arr, array_index, (tmp, last_val)),
+                        is_tail_call: false,
                         reads: 0,
                         writes,
                         live: 0,
@@ -2012,6 +2022,7 @@ impl Plan {
                             depth: op.depth,
                             bindings: op.bindings.clone(),
                             step: Step::Concat3(dst, a, b, ConcatThird::Literal(c, lit_idx)),
+                            is_tail_call: false,
                             reads,
                             writes,
                             live: 0,
@@ -2048,6 +2059,7 @@ impl Plan {
                             depth: op.depth,
                             bindings: op.bindings.clone(),
                             step: Step::Concat3(dst, a, b, ConcatThird::Register(rhs2)),
+                            is_tail_call: false,
                             reads,
                             writes,
                             live: 0,
@@ -7590,6 +7602,7 @@ fn choose(
                     let inline = if ancestors.len() <= max_depth
                         && (callee.plan.inlineable() || mono_inlineable || poly_inlineable)
                         && !compiling.contains(&key)
+                        && (!op.is_tail_call || !callee.plan.has_tail_call())
                     {
                         ancestors.push(key);
                         let mut inline_budget = *budget;

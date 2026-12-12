@@ -1342,14 +1342,20 @@ impl CodeBlock {
             Instruction::CallEval {
                 argument_count,
                 scope_index,
+            }
+            | Instruction::CallTailEval {
+                argument_count,
+                scope_index,
             } => {
                 format!("argument_count:{argument_count}, scope_index:{scope_index}")
             }
             Instruction::CallEvalSpread { scope_index }
+            | Instruction::CallTailEvalSpread { scope_index }
             | Instruction::PushScope { scope_index } => {
                 format!("scope_index:{scope_index}")
             }
             Instruction::Call { argument_count }
+            | Instruction::CallTail { argument_count }
             | Instruction::New { argument_count }
             | Instruction::SuperCall { argument_count } => {
                 format!("argument_count:{argument_count}")
@@ -1764,6 +1770,7 @@ impl CodeBlock {
             | Instruction::IteratorNext
             | Instruction::SuperCallDerived
             | Instruction::CallSpread
+            | Instruction::CallTailSpread
             | Instruction::NewSpread
             | Instruction::SuperCallSpread
             | Instruction::PopPrivateEnvironment
@@ -1802,10 +1809,6 @@ impl CodeBlock {
             | Instruction::Reserved43
             | Instruction::Reserved44
             | Instruction::Reserved45
-            | Instruction::Reserved46
-            | Instruction::Reserved47
-            | Instruction::Reserved48
-            | Instruction::Reserved49
             | Instruction::Reserved50
             | Instruction::Reserved51
             | Instruction::Reserved52

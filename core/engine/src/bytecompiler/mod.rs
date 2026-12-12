@@ -371,6 +371,7 @@ pub(crate) enum MethodKind {
 #[derive(Debug, Clone, Copy)]
 enum Callable<'a> {
     Call(&'a Call),
+    CallTail(&'a Call),
     New(&'a New),
 }
 
@@ -3321,17 +3322,21 @@ impl<'ctx> ByteCompiler<'ctx> {
         #[derive(PartialEq)]
         enum CallKind {
             CallEval,
+            CallTailEval,
             Call,
+            CallTail,
             New,
         }
 
         let (call, mut kind) = match callable {
             Callable::Call(call) => (call, CallKind::Call),
+            Callable::CallTail(call) => (call, CallKind::CallTail),
             Callable::New(new) => (new.call(), CallKind::New),
         };
+        let is_call = matches!(kind, CallKind::Call | CallKind::CallTail);
 
         match call.function().flatten() {
-            Expression::PropertyAccess(access) if kind == CallKind::Call => {
+            Expression::PropertyAccess(access) if is_call => {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_access_preserve_this(access, &this, &dst);
@@ -3340,17 +3345,21 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.register_allocator.dealloc(this);
                 self.register_allocator.dealloc(dst);
             }
-            Expression::Optional(opt) if kind == CallKind::Call => {
+            Expression::Optional(opt) if is_call => {
                 let this = self.register_allocator.alloc();
                 let dst = self.register_allocator.alloc();
                 self.compile_optional_preserve_this(opt, &this, &dst);
                 self.push_temporary(this);
                 self.push_temporary(dst);
             }
-            expr if kind == CallKind::Call => {
+            expr if is_call => {
                 if let Expression::Identifier(ident) = expr {
                     if ident.sym() == Sym::EVAL {
-                        kind = CallKind::CallEval;
+                        kind = if kind == CallKind::CallTail {
+                            CallKind::CallTailEval
+                        } else {
+                            CallKind::CallEval
+                        };
                     }
 
                     if self.in_with {
@@ -3438,6 +3447,24 @@ impl<'ctx> ByteCompiler<'ctx> {
                         .emit_call_eval((call.args().len() as u32).into(), scope_index.into());
                 }
             }
+            CallKind::CallTailEval => {
+                let scope_index = compiler.constants.len() as u32;
+                let lexical_scope = compiler.lexical_scope.clone();
+                compiler.constants.push(Constant::Scope(lexical_scope));
+                if contains_spread {
+                    compiler
+                        .bytecode
+                        .emit_call_tail_eval_spread(scope_index.into());
+                } else {
+                    compiler
+                        .bytecode
+                        .emit_call_tail_eval((call.args().len() as u32).into(), scope_index.into());
+                }
+            }
+            CallKind::CallTail if contains_spread => compiler.bytecode.emit_call_tail_spread(),
+            CallKind::CallTail => compiler
+                .bytecode
+                .emit_call_tail((call.args().len() as u32).into()),
             CallKind::Call if contains_spread => compiler.bytecode.emit_call_spread(),
             CallKind::New if contains_spread => compiler.bytecode.emit_new_spread(),
             CallKind::Call | CallKind::New => compiler
