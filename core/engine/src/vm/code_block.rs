@@ -42,6 +42,8 @@ pub(crate) enum JitAdmissionState {
     AllowedBoxed,
     /// This backend can neither compile the function nor enter a retained artifact.
     Suppressed,
+    /// A specialized entry can fuse an indexed loop after the first hot call.
+    AllowedIndexedLoop,
 }
 
 #[cfg(feature = "jit")]
@@ -77,12 +79,15 @@ pub(crate) struct PureNumericLoopCache {
 
 #[cfg(feature = "jit")]
 impl JitTieringCache {
+    const STATE_BITS: u32 = 4;
+    const STATE_MASK: u64 = (1 << Self::STATE_BITS) - 1;
+
     const fn scoped(self, backend_id: u64) -> Self {
-        if self.tagged >> 3 == backend_id {
+        if self.tagged >> Self::STATE_BITS == backend_id {
             self
         } else {
             Self {
-                tagged: backend_id << 3,
+                tagged: backend_id << Self::STATE_BITS,
                 function_entries: 0,
                 loop_backedges: 0,
             }
@@ -90,10 +95,10 @@ impl JitTieringCache {
     }
 
     const fn state(self, backend_id: u64) -> JitAdmissionState {
-        if self.tagged >> 3 != backend_id {
+        if self.tagged >> Self::STATE_BITS != backend_id {
             return JitAdmissionState::Unknown;
         }
-        match self.tagged & 0b111 {
+        match self.tagged & Self::STATE_MASK {
             1 => JitAdmissionState::Allowed,
             2 => JitAdmissionState::Denied,
             3 => JitAdmissionState::DeniedLeaf,
@@ -101,13 +106,14 @@ impl JitTieringCache {
             5 => JitAdmissionState::DeniedNoLoop,
             6 => JitAdmissionState::AllowedBoxed,
             7 => JitAdmissionState::Suppressed,
+            8 => JitAdmissionState::AllowedIndexedLoop,
             _ => JitAdmissionState::Unknown,
         }
     }
 
     const fn with_state(self, backend_id: u64, state: JitAdmissionState) -> Self {
         let mut scoped = self.scoped(backend_id);
-        scoped.tagged = (backend_id << 3) | state as u64;
+        scoped.tagged = (backend_id << Self::STATE_BITS) | state as u64;
         scoped
     }
 

@@ -79,7 +79,7 @@ pub(super) struct NativeRejection {
 pub(super) fn admission_profile(
     code: &CodeBlock,
     collect_diagnostic_metadata: bool,
-) -> Result<NativeStaticProfile, NativeRejection> {
+) -> Result<(NativeStaticProfile, bool), NativeRejection> {
     if let Some(kind) = eligibility_blocker(code) {
         let bytecode_instructions = if collect_diagnostic_metadata {
             match decode(code, true, MAX_FUNCTION_BYTECODE_INSTRUCTIONS) {
@@ -97,12 +97,19 @@ pub(super) fn admission_profile(
             bytecode_instructions,
         ));
     }
-    decode(
+    let instructions = decode(
         code,
         collect_diagnostic_metadata,
         MAX_FUNCTION_BYTECODE_INSTRUCTIONS,
-    )
-    .map(|instructions| instructions.static_profile())
+    )?;
+    let profile = instructions.static_profile();
+    // A call-free loop can amortize a second compilation if the specialized
+    // entry replaces its indexed accesses with a guarded range operation.
+    let bulk = profile.backward_branches != 0
+        && profile.call_instructions == 0
+        && !code.element_ic.is_empty()
+        && instructions.has_indexed_fusion(code);
+    Ok((profile, bulk))
 }
 
 const MAX_LOOP_REGION_INSTRUCTIONS: usize = 128;
@@ -766,6 +773,44 @@ struct DecodedInstructions {
 }
 
 impl DecodedInstructions {
+    fn has_indexed_fusion(&self, code: &CodeBlock) -> bool {
+        let Some(analysis) = analyze_registers(self, code.register_count as usize) else {
+            return false;
+        };
+        let mode = select_mode(self);
+        self.instructions
+            .iter()
+            .enumerate()
+            .any(|(current_instruction, (_, _, op))| {
+                let proof = LoopFusion {
+                    code,
+                    instructions: self,
+                    current_instruction,
+                    analysis: &analysis,
+                    mode,
+                    accounting: NativeAccounting {
+                        execution_checkpoints: false,
+                        loop_iterations: false,
+                    },
+                };
+                match op {
+                    Instruction::GetLengthProperty { dst, value, .. } => proof
+                        .indexed_scan_step_fusion(usize::from(*dst), usize::from(*value))
+                        .is_some(),
+                    Instruction::JumpIfNotLessThan { lhs, rhs, .. } => {
+                        proof
+                            .indexed_wrapping_sum_fusion(usize::from(*lhs), usize::from(*rhs))
+                            .and_then(|fusion| {
+                                code.element_ic.get(fusion.property_ic_index as usize)
+                            })
+                            .and_then(crate::vm::ElementIC::indexed_kind)
+                            == Some(IndexedKind::DenseI32)
+                    }
+                    _ => false,
+                }
+            })
+    }
+
     fn static_profile(&self) -> NativeStaticProfile {
         let mut profile = NativeStaticProfile {
             bytecode_instructions: self.instructions.len() as u32,
@@ -2249,6 +2294,14 @@ impl<'a> NativeCompiler<'a> {
             &[ctx, pc],
         );
         let status = bcx.inst_results(status)[0];
+        Self::emit_break_check(bcx, status, break_block);
+    }
+
+    fn emit_break_check(
+        bcx: &mut FunctionBuilder<'_>,
+        status: cranelift_codegen::ir::Value,
+        break_block: Block,
+    ) {
         let break_mask = bcx.ins().iconst(types::I64, JIT_BREAK_BIT as i64);
         let failed = bcx.ins().band(status, break_mask);
         let continuation = bcx.create_block();
@@ -2576,7 +2629,10 @@ impl<'a> NativeCompiler<'a> {
                 }
                 let dst = register(*dst);
                 let scan_step = matches!(instruction, Instruction::GetLengthProperty { .. })
-                    .then(|| self.indexed_scan_step_fusion(dst, object_register))
+                    .then(|| {
+                        self.loop_fusion()
+                            .indexed_scan_step_fusion(dst, object_register)
+                    })
                     .flatten();
                 if let Some(fusion) = scan_step {
                     let Some(index) = self.use_register(bcx, fusion.index) else {
@@ -2620,6 +2676,7 @@ impl<'a> NativeCompiler<'a> {
                         ],
                     );
                     let result = bcx.inst_results(result)[0];
+                    Self::emit_break_check(bcx, result, break_block);
 
                     let named_deopt = bcx.create_block();
                     let dense_check = bcx.create_block();
@@ -3226,7 +3283,10 @@ impl<'a> NativeCompiler<'a> {
                 bcx.ins().brif(is_true, fallthrough, &[], target, &[]);
             }
             Instruction::JumpIfNotLessThan { address, lhs, rhs } => {
-                if let Some(fusion) = self.pure_reader_loop_fusion(register(*lhs), register(*rhs)) {
+                if let Some(fusion) = self
+                    .loop_fusion()
+                    .pure_reader_loop_fusion(register(*lhs), register(*rhs))
+                {
                     for instruction_index in fusion.body_start_index..fusion.back_edge_index {
                         if !self.fused_instruction_skips.insert(instruction_index) {
                             return false;
@@ -3314,8 +3374,9 @@ impl<'a> NativeCompiler<'a> {
                     bcx.ins().jump(target, &[]);
                     return true;
                 }
-                if let Some(fusion) =
-                    self.wrapping_affine_loop_fusion(register(*lhs), register(*rhs))
+                if let Some(fusion) = self
+                    .loop_fusion()
+                    .wrapping_affine_loop_fusion(register(*lhs), register(*rhs))
                 {
                     for instruction_index in fusion.body_start_index..fusion.back_edge_index {
                         if !self.fused_instruction_skips.insert(instruction_index) {
@@ -3361,8 +3422,9 @@ impl<'a> NativeCompiler<'a> {
                     bcx.ins().jump(target, &[]);
                     return true;
                 }
-                if let Some(fusion) =
-                    self.indexed_wrapping_sum_fusion(register(*lhs), register(*rhs))
+                if let Some(fusion) = self
+                    .loop_fusion()
+                    .indexed_wrapping_sum_fusion(register(*lhs), register(*rhs))
                 {
                     for index in fusion.object_load_index..=fusion.result_move_index {
                         if !self.fused_instruction_skips.insert(index) {
@@ -3411,6 +3473,7 @@ impl<'a> NativeCompiler<'a> {
                         ],
                     );
                     let result = bcx.inst_results(result)[0];
+                    Self::emit_break_check(bcx, result, break_block);
 
                     let binding_deopt = bcx.create_block();
                     let dense_check = bcx.create_block();
@@ -3745,6 +3808,30 @@ impl<'a> NativeCompiler<'a> {
         i32_arithmetic_coercion(&self.instructions, self.current_instruction, instruction)
     }
 
+    fn loop_fusion(&self) -> LoopFusion<'_> {
+        LoopFusion {
+            code: self.code,
+            instructions: &self.instructions,
+            mode: self.mode,
+            analysis: &self.analysis,
+            current_instruction: self.current_instruction,
+            accounting: self.options.accounting,
+        }
+    }
+}
+
+/// Bytecode and register proofs shared by tier selection and native lowering.
+/// Admission is a hint only. Lowering repeats the proof with live accounting.
+struct LoopFusion<'a> {
+    code: &'a CodeBlock,
+    instructions: &'a DecodedInstructions,
+    mode: NativeMode,
+    analysis: &'a RegisterAnalysis,
+    current_instruction: usize,
+    accounting: NativeAccounting,
+}
+
+impl LoopFusion<'_> {
     /// Prove that the back edge updates the index and that only a successful
     /// bounds test reaches the loop's iteration charge.
     fn canonical_for_loop_step(
@@ -3812,8 +3899,8 @@ impl<'a> NativeCompiler<'a> {
     /// first body bytecode.
     fn pure_reader_loop_fusion(&self, index: usize, limit: usize) -> Option<PureReaderLoopFusion> {
         if self.mode != NativeMode::I32
-            || self.options.accounting.execution_checkpoints
-            || self.options.accounting.loop_iterations
+            || self.accounting.execution_checkpoints
+            || self.accounting.loop_iterations
         {
             return None;
         }
@@ -4070,8 +4157,8 @@ impl<'a> NativeCompiler<'a> {
         limit: usize,
     ) -> Option<WrappingAffineLoopFusion> {
         if self.mode != NativeMode::I32
-            || self.options.accounting.execution_checkpoints
-            || self.options.accounting.loop_iterations
+            || self.accounting.execution_checkpoints
+            || self.accounting.loop_iterations
         {
             return None;
         }
@@ -4395,8 +4482,7 @@ impl<'a> NativeCompiler<'a> {
         index: usize,
         limit: usize,
     ) -> Option<IndexedWrappingSumFusion> {
-        if self.options.accounting.execution_checkpoints || self.options.accounting.loop_iterations
-        {
+        if self.accounting.execution_checkpoints || self.accounting.loop_iterations {
             return None;
         }
         let object_load_index = self.current_instruction.checked_add(2)?;
@@ -4638,8 +4724,8 @@ impl<'a> NativeCompiler<'a> {
         length_dst: usize,
         object: usize,
     ) -> Option<IndexedScanStepFusion> {
-        if self.options.accounting.execution_checkpoints
-            || self.options.accounting.loop_iterations
+        if self.accounting.execution_checkpoints
+            || self.accounting.loop_iterations
             || self.mode != NativeMode::I32
         {
             return None;
@@ -4946,7 +5032,9 @@ impl<'a> NativeCompiler<'a> {
             other_binding_index,
         })
     }
+}
 
+impl NativeCompiler<'_> {
     fn register_kind(&self, register: usize) -> RegisterKind {
         self.analysis
             .before
@@ -6516,6 +6604,23 @@ extern "C" fn jit_dense_array_boxed_f64_guarded(
     1
 }
 
+/// Fused ranges replace scalar backedges. Charge their iterations against
+/// the live countdown, including when a host attaches an interrupt handle
+/// after compilation. Never hold a VM borrow across a preemption check.
+fn indexed_chunk_end(context: &mut Context, start: u32, end: u32) -> Result<u32, u64> {
+    if !context.has_execution_deadline() {
+        return Ok(end);
+    }
+    if context.preemption_countdown <= 0
+        && let Err(error) = context.check_jit_preemption()
+    {
+        return Err(context.jit_handle_preemption(error, context.vm.frame().pc));
+    }
+    let count = (end - start).min(context.preemption_countdown as u32);
+    context.preemption_countdown -= count as i32;
+    Ok(start + count)
+}
+
 type IndexedScanResult = Result<(Option<u32>, u64), (u32, u64)>;
 
 fn dense_array_index_of_at(
@@ -6716,27 +6821,39 @@ extern "C" fn jit_diagnostic_pure_reader_range_i32_guarded(
 }
 
 fn dense_array_wrapping_sum_i32(
-    context: &Context,
+    context: &mut Context,
     value: &JsValue,
     start: u32,
     end: u32,
     initial: i32,
     ic_index: u32,
-) -> Option<i32> {
-    let object = value.as_object_borrowed()?;
-    let object = object.borrow();
-    let ic = context
-        .vm
-        .frame()
-        .code_block()
-        .element_ic
-        .get(ic_index as usize)?;
-    if ic.matches(object.shape())? != IndexedKind::DenseI32 {
-        return None;
+) -> Option<u64> {
+    let mut cursor = start;
+    let mut sum = initial;
+    while cursor < end {
+        let next = match indexed_chunk_end(context, cursor, end) {
+            Ok(next) => next,
+            Err(status) => return Some(status),
+        };
+        let object = value.as_object_borrowed()?;
+        let object = object.borrow();
+        let ic = context
+            .vm
+            .frame()
+            .code_block()
+            .element_ic
+            .get(ic_index as usize)?;
+        if ic.matches(object.shape())? != IndexedKind::DenseI32 {
+            return None;
+        }
+        // Only publish the reduction when the entire range succeeded. A
+        // later hole can safely replay all earlier ordinary dense reads.
+        sum = object
+            .properties()
+            .wrapping_sum_contiguous_i32(cursor, next, sum)?;
+        cursor = next;
     }
-    object
-        .properties()
-        .wrapping_sum_contiguous_i32(start, end, initial)
+    Some(encode_indexed_sum_result(sum, u64::from(end - start), true))
 }
 
 fn materialize_global_indexed_property_operands(
@@ -6784,7 +6901,7 @@ extern "C" fn jit_indexed_wrapping_sum_i32_guarded(
         );
         return JIT_SCAN_DENSE_FAIL_BIT | u64::from(sum as u32);
     };
-    let Some(reduced) =
+    let Some(result) =
         dense_array_wrapping_sum_i32(context, &object, start, end, sum, property_ic_index)
     else {
         materialize_global_indexed_property_operands(
@@ -6796,7 +6913,7 @@ extern "C" fn jit_indexed_wrapping_sum_i32_guarded(
         );
         return JIT_SCAN_DENSE_FAIL_BIT | u64::from(sum as u32);
     };
-    encode_indexed_sum_result(reduced, u64::from(end - start), true)
+    result
 }
 
 extern "C" fn jit_indexed_wrapping_sum_f64_guarded(
@@ -6843,7 +6960,7 @@ extern "C" fn jit_indexed_wrapping_sum_f64_guarded(
         );
         return JIT_SCAN_DENSE_FAIL_BIT;
     }
-    let Some(reduced) =
+    let Some(result) =
         dense_array_wrapping_sum_i32(context, &object, start, end, initial, property_ic_index)
     else {
         materialize_global_indexed_property_operands(
@@ -6855,7 +6972,7 @@ extern "C" fn jit_indexed_wrapping_sum_f64_guarded(
         );
         return JIT_SCAN_DENSE_FAIL_BIT;
     };
-    encode_indexed_sum_result(reduced, u64::from(end - start), true)
+    result
 }
 
 type WrappingMatrix3 = [[u32; 3]; 3];
@@ -6971,12 +7088,14 @@ extern "C" fn jit_indexed_scan_step_i32_guarded(
         };
         Some(value)
     };
-    let other = global_other
-        .as_ref()
-        .unwrap_or_else(|| context.vm.get_register(other as usize));
-    let Some(length) =
-        named_property_value(context, register, length_ic_index).and_then(|value| value.as_i32())
-    else {
+    // The interpreter reads an array's length directly, without seeding a
+    // named property IC. Use the same reader for arrays and array-like objects.
+    let Some(length) = crate::vm::opcode::try_read_by_name_or_chain::<true>(
+        context.vm.get_register(register as usize),
+        context,
+        length_ic_index.into(),
+    )
+    .and_then(|value| value.as_i32()) else {
         return JIT_GUARD_FAIL_BIT;
     };
     if index >= length {
@@ -6996,38 +7115,47 @@ extern "C" fn jit_indexed_scan_step_i32_guarded(
         );
         return JIT_SCAN_DENSE_FAIL_BIT | u64::from(index as u32);
     };
-    let Some(result) = dense_array_index_of_at(
-        context,
-        register,
-        start,
-        length as u32,
-        property_ic_index,
-        other,
-    ) else {
+    let end = length as u32;
+    let mut cursor = start;
+    loop {
+        let next = match indexed_chunk_end(context, cursor, end) {
+            Ok(next) => next,
+            Err(status) => return status,
+        };
+        let other = global_other
+            .as_ref()
+            .unwrap_or_else(|| context.vm.get_register(other as usize));
+        let scanned_before = u64::from(cursor - start);
+        let (failed, scanned) = match dense_array_index_of_at(
+            context,
+            register,
+            cursor,
+            next,
+            property_ic_index,
+            other,
+        ) {
+            Some(Ok((Some(found), scanned))) => {
+                return encode_indexed_scan_result(found as i32, scanned_before + scanned, true);
+            }
+            Some(Ok((None, _))) if next < end => {
+                cursor = next;
+                continue;
+            }
+            Some(Ok((None, _))) => {
+                return encode_indexed_scan_result(length, u64::from(end - start), false);
+            }
+            Some(Err(failure)) => failure,
+            None => (cursor, 0),
+        };
         materialize_indexed_scan_property_operands(
             context,
             register,
-            index,
+            failed as i32,
             property_object_dst,
             property_key_dst,
         );
-        return JIT_SCAN_DENSE_FAIL_BIT | u64::from(index as u32);
-    };
-
-    match result {
-        Ok((Some(found), scanned)) => encode_indexed_scan_result(found as i32, scanned, true),
-        Ok((None, scanned)) => encode_indexed_scan_result(length, scanned, false),
-        Err((failed, scanned)) => {
-            let failed = failed as i32;
-            materialize_indexed_scan_property_operands(
-                context,
-                register,
-                failed,
-                property_object_dst,
-                property_key_dst,
-            );
-            JIT_SCAN_DENSE_FAIL_BIT | encode_indexed_scan_result(failed, scanned, false)
-        }
+        return JIT_SCAN_DENSE_FAIL_BIT
+            | encode_indexed_scan_result(failed as i32, scanned_before + scanned, false);
     }
 }
 
@@ -7132,6 +7260,9 @@ extern "C" fn jit_diagnostic_indexed_scan_step_i32_guarded(
         property_object_dst,
         property_key_dst,
     );
+    if result & JIT_BREAK_BIT != 0 {
+        return result;
+    }
     // SAFETY: generated code receives an exclusively borrowed live context,
     // and the delegated helper's borrows ended before this update.
     let counters = unsafe { &mut (*context).vm.jit_native_storage };
@@ -7171,7 +7302,7 @@ extern "C" fn jit_diagnostic_indexed_wrapping_sum_i32_guarded(
         object_dst,
         key_dst,
     );
-    if result & JIT_GUARD_FAIL_BIT != 0 {
+    if result & (JIT_GUARD_FAIL_BIT | JIT_BREAK_BIT) != 0 {
         return result;
     }
     // SAFETY: generated code receives an exclusively borrowed live context,
@@ -7209,7 +7340,7 @@ extern "C" fn jit_diagnostic_indexed_wrapping_sum_f64_guarded(
         object_dst,
         key_dst,
     );
-    if result & JIT_GUARD_FAIL_BIT != 0 {
+    if result & (JIT_GUARD_FAIL_BIT | JIT_BREAK_BIT) != 0 {
         return result;
     }
     // SAFETY: generated code receives an exclusively borrowed live context,

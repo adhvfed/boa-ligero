@@ -2995,7 +2995,9 @@ impl JitBackend {
         use crate::vm::JitAdmissionState;
 
         match code.jit_admission(self.id) {
-            JitAdmissionState::Allowed | JitAdmissionState::AllowedBoxed => return true,
+            JitAdmissionState::Allowed
+            | JitAdmissionState::AllowedIndexedLoop
+            | JitAdmissionState::AllowedBoxed => return true,
             JitAdmissionState::Denied
             | JitAdmissionState::DeniedLeaf
             | JitAdmissionState::DeniedSmall
@@ -3006,21 +3008,25 @@ impl JitBackend {
 
         let analysis = native::admission_profile(code, false);
         let (allowed, mut state, reason, profile, rejection) = match analysis {
-            Ok(profile) if profile.backward_branches > 0 => (
+            Ok((profile, bulk)) if profile.backward_branches > 0 => (
                 true,
-                JitAdmissionState::Allowed,
+                if bulk {
+                    JitAdmissionState::AllowedIndexedLoop
+                } else {
+                    JitAdmissionState::Allowed
+                },
                 JitAdmissionReason::AllowedBackwardBranch,
                 profile,
                 None,
             ),
-            Ok(profile) if profile.call_instructions > 0 => (
+            Ok((profile, _)) if profile.call_instructions > 0 => (
                 true,
                 JitAdmissionState::AllowedBoxed,
                 JitAdmissionReason::AllowedBoxed,
                 profile,
                 None,
             ),
-            Ok(profile)
+            Ok((profile, _))
                 if profile.bytecode_instructions
                     >= self.admission_min_straight_line_instructions =>
             {
@@ -3032,7 +3038,7 @@ impl JitBackend {
                     None,
                 )
             }
-            Ok(profile) => {
+            Ok((profile, _)) => {
                 let state = if profile.call_instructions == 0 {
                     if profile.property_instructions == 0 {
                         JitAdmissionState::DeniedLeaf
@@ -3461,11 +3467,17 @@ impl JitBackend {
     }
 
     pub(crate) fn is_function_hot(&self, code: &CodeBlock) -> bool {
+        use crate::vm::JitAdmissionState;
         let (entries, backedges) = code.jit_hotness(self.id);
+        // After boxed OSR, reuse the boxed entry or enter a proven bulk loop
+        // at PC zero. Other specializations still need repeated calls.
         entries >= self.thresholds.function_entries
             || (self.thresholds.function_entries != u32::MAX
                 && backedges >= self.thresholds.loop_backedges
-                && code.jit_admission(self.id) == crate::vm::JitAdmissionState::AllowedBoxed)
+                && matches!(
+                    code.jit_admission(self.id),
+                    JitAdmissionState::AllowedIndexedLoop | JitAdmissionState::AllowedBoxed
+                ))
     }
 
     /// Return a cached entry if one exists, compiling and caching it otherwise.
@@ -3550,7 +3562,11 @@ impl JitBackend {
                     loop_iterations: charge_loop_iterations,
                 },
                 diagnostic,
-                code.jit_admission(self.id) == crate::vm::JitAdmissionState::Allowed,
+                matches!(
+                    code.jit_admission(self.id),
+                    crate::vm::JitAdmissionState::Allowed
+                        | crate::vm::JitAdmissionState::AllowedIndexedLoop
+                ),
             )
         };
         let (compile_ns, compiler_cpu_ns) = started.finish();
@@ -3723,7 +3739,8 @@ impl JitBackend {
         } else {
             let mut key = JitCacheKey::function_with_loop_mode(code_id, false, false, true);
             match frame.code_block.jit_admission(self.id) {
-                crate::vm::JitAdmissionState::Allowed => {}
+                crate::vm::JitAdmissionState::Allowed
+                | crate::vm::JitAdmissionState::AllowedIndexedLoop => {}
                 crate::vm::JitAdmissionState::AllowedBoxed => {
                     key.entry_point = JitEntryPoint::Boxed;
                 }
@@ -9004,6 +9021,144 @@ mod tests {
     }
 
     #[test]
+    fn backedge_heat_requires_compatible_indexed_feedback_or_boxed_code() {
+        use crate::vm::JitAdmissionState::{Allowed, AllowedBoxed};
+
+        let mut backend = JitBackend::new();
+        backend.thresholds.loop_backedges = 1;
+        for (body, state) in [
+            // A cold IC alone cannot justify an early dense integer specialization.
+            ("sum = (sum + values[i]) | 0;", Allowed),
+            ("sum = (sum + i) | 0;", Allowed),
+            ("sum = (sum + values[i + 1]) | 0;", Allowed),
+            ("sum = (sum + values[i & 1]) | 0;", AllowedBoxed),
+        ] {
+            let code = first_function_code(&format!(
+                "const values = [1, 2]; const n = 2;
+                 function run() {{
+                     let sum = 0;
+                     for (let i = 0; i < n; i++) {{ {body} }}
+                     return sum;
+                 }}"
+            ));
+            assert!(backend.admit_function_entry(&code));
+            backend.thresholds.function_entries = 32;
+            assert!(!backend.is_function_hot(&code));
+            code.record_jit_loop_backedge(backend.id);
+            assert_eq!(code.jit_admission(backend.id), state, "{body}");
+            assert_eq!(backend.is_function_hot(&code), state != Allowed, "{body}");
+            backend.thresholds.function_entries = u32::MAX;
+            assert!(!backend.is_function_hot(&code));
+        }
+    }
+
+    fn indexed_sum_context(values: &str) -> Context {
+        let mut context = Context::default();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        context
+            .eval(crate::Source::from_bytes(&format!(
+                "const values = {values}; const n = values.length;
+                 function sum() {{
+                     let checksum = 0;
+                     for (let r = 0; r < 1500; r++) {{
+                         let s = 0;
+                         for (let i = 0; i < n; i++) s = (s + values[i]) | 0;
+                         checksum = (checksum + s) | 0;
+                     }}
+                     return checksum;
+                 }}"
+            )))
+            .unwrap();
+        context
+    }
+
+    #[test]
+    fn hot_indexed_sum_keeps_non_integer_arrays_on_the_boxed_path() {
+        let mut context = indexed_sum_context("[1.5, 2.5]");
+        let result = context
+            .eval(crate::Source::from_bytes("sum() + sum()"))
+            .unwrap();
+        assert_eq!(result.as_i32(), Some(9000));
+        let stats = context.jit_diagnostic_snapshot().unwrap();
+        assert_eq!(stats.osr.entries, 2);
+        assert_eq!(stats.native_storage.dense_guard_misses, 0);
+    }
+
+    #[test]
+    fn hot_indexed_sum_fuses_on_second_call_and_resumes_at_holes() {
+        let mut context = indexed_sum_context("[2147483647, 1, 7, -2]");
+        for _ in 0..2 {
+            let result = context.eval(crate::Source::from_bytes("sum()")).unwrap();
+            assert_eq!(result.as_i32(), Some(7500));
+        }
+        let storage = context.jit_diagnostic_snapshot().unwrap().native_storage;
+        assert_eq!(storage.dense_guard_hits, 1500);
+        assert_eq!(storage.dense_loads, 6000);
+
+        let result = context
+            .eval(crate::Source::from_bytes(
+                "delete values[2];
+                 let reads = 0;
+                 Object.setPrototypeOf(values, { get 2() { reads++; return 9; } });
+                 sum() + reads",
+            ))
+            .unwrap();
+        assert_eq!(result.as_i32(), Some(12000));
+    }
+
+    #[test]
+    fn hot_indexed_ranges_can_stop_inside_one_fused_loop() {
+        use crate::{Source, vm::clock_probe};
+        use std::time::{Duration, Instant};
+
+        let mut context = Context::default();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        context
+            .eval(Source::from_bytes(
+                "const n = 16384;
+                 const values = [];
+                 for (let i = 0; i < n; i++) values[i] = i;
+                 const needle = n - 1;
+                 function sum() {
+                     let s = 0;
+                     for (let i = 0; i < n; i++) s = (s + values[i]) | 0;
+                     return s;
+                 }
+                 function find() {
+                     let found = 0;
+                     for (let i = 0; i < values.length; i++) {
+                         if (values[i] === needle) { found += i; break; }
+                     }
+                     return found;
+                 }",
+            ))
+            .unwrap();
+
+        for (call, expected) in [("sum()", 134_209_536), ("find()", 16_383)] {
+            let evaluate = |context: &mut Context| context.eval(Source::from_bytes(call));
+            assert_eq!(evaluate(&mut context).unwrap().as_i32(), Some(expected));
+            let before = context.jit_diagnostic_snapshot().unwrap().native_storage;
+            assert_eq!(evaluate(&mut context).unwrap().as_i32(), Some(expected));
+            let after = context.jit_diagnostic_snapshot().unwrap().native_storage;
+            assert_eq!(after.dense_loads - before.dense_loads, 16_384, "{call}");
+
+            let poll = clock_probe::wait_for_jit_loop();
+            clock_probe::start(Some(4));
+            context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(10)));
+            let result = evaluate(&mut context);
+            clock_probe::finish();
+            context.replace_execution_deadline(None);
+            poll.try_recv()
+                .expect("must poll inside the compiled range");
+            assert_eq!(
+                result.unwrap_err().as_engine(),
+                Some(&EngineError::ExecutionDeadlineExceeded)
+            );
+            assert_eq!(evaluate(&mut context).unwrap().as_i32(), Some(expected));
+        }
+    }
+
+    #[test]
     fn context_owned_jit_bulk_sums_dense_integer_array() {
         let mut context = Context::default();
         context.enable_jit_diagnostics(JitDiagnosticLimits::default());
@@ -9329,6 +9484,62 @@ mod tests {
             diagnostics.native_storage.dense_guard_hits,
             diagnostics.native_storage.named_loads
         );
+    }
+
+    #[test]
+    fn hot_indexed_scan_promotes_after_osr_and_polls_after_late_interrupt_attachment() {
+        let mut context = Context::default();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        context
+            .eval(crate::Source::from_bytes(
+                "const list = {length: 64};
+                 for (let i = 0; i < list.length; i++) {
+                     Object.defineProperty(list, i, {value: {index: i}, configurable: true});
+                 }
+                 const needle = list[50];
+                 function find() {
+                     let checksum = 0;
+                     for (let r = 0; r < 100; r++) {
+                         for (let i = 0; i < list.length; i++) {
+                             if (list[i] === needle) { checksum += i; break; }
+                         }
+                     }
+                     return checksum;
+                 }",
+            ))
+            .unwrap();
+        let find = |context: &mut Context| {
+            let result = context.eval(crate::Source::from_bytes("find()")).unwrap();
+            assert_eq!(result.as_i32(), Some(5000));
+        };
+        find(&mut context);
+        let first = context.jit_diagnostic_snapshot().unwrap();
+        assert_eq!(first.osr.entries, 1);
+        assert_eq!(first.native_storage.dense_loads, 0);
+
+        boa_gc::force_collect();
+        find(&mut context);
+        let second = context.jit_diagnostic_snapshot().unwrap();
+        assert_eq!(second.osr.entries, first.osr.entries);
+        assert_eq!(second.native_storage.dense_guard_hits, 100);
+        assert_eq!(second.native_storage.dense_loads, 5100);
+
+        let _handle = context.interrupt_handle();
+        let poll = crate::vm::clock_probe::wait_for_jit_loop();
+        find(&mut context);
+        poll.try_recv()
+            .expect("bulk scans must consume the JIT countdown");
+        let third = context.jit_diagnostic_snapshot().unwrap();
+        assert_eq!(third.native_storage.dense_loads, 10200);
+
+        let result = context
+            .eval(crate::Source::from_bytes(
+                "let reads = 0;
+                 Object.defineProperty(list, 17, {get() { reads++; return needle; }});
+                 find() + reads",
+            ))
+            .unwrap();
+        assert_eq!(result.as_i32(), Some(1800));
     }
 
     #[test]

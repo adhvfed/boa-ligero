@@ -5754,6 +5754,14 @@ pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
     const MIN_WARM_LOOP_CALL_ITERATIONS: u64 = 4;
     let frame = ctx.vm.frame();
     let count = frame.loop_iteration_count;
+    // A boxed continuation has not tried the specialized entry yet. Give
+    // its guarded range operation priority over compiling a scalar loop.
+    if frame.jit_osr_closed()
+        && frame.code_block().jit_admission(ctx.active_jit_backend_id)
+            == crate::vm::JitAdmissionState::AllowedIndexedLoop
+    {
+        return;
+    }
     if count >= MIN_WARM_LOOP_CALL_ITERATIONS
         && frame.realm.addr() == ctx.active_jit_realm_addr
         && !frame.construct()
