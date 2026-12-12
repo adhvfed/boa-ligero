@@ -484,6 +484,66 @@ fn fixed_slots_recheck_unique_prototypes_and_global_properties() {
 }
 
 #[test]
+fn dense_indices_preserve_negative_names_and_boundary_effects() {
+    let stats = differential(
+        r#"
+        function read(a, i) { return a[i]; }
+        function write(a, i, v) { a[i] = v; }
+        function get(a, i) { try { return read(a, i); } finally {} }
+        function set(a, i, v) { try { write(a, i, v); } finally {} }
+        const arrays = [[0, 1], [0.5, 1.5], [{}, {}]];
+        for (let n = 0; n < 80; ++n) {
+            for (const a of arrays) set(a, n % 2, get(a, n % 2));
+        }
+        const a = arrays[0], log = [];
+        Object.defineProperty(a, '-1', {
+            get() { log.push('get'); return 7; },
+            set(x) { log.push(x); }
+        });
+        set(a, -1, get(a, -1) + 1);
+        set(a, -2147483648, 17);
+        const missing = get(a, a.length);
+        set(a, a.length, 23);
+        set(a, -0, 42);
+        [log.join('/'), get(a, -2147483648), missing === undefined,
+         a.length, get(a, 0), get(a, 2), get(a, 2147483647) === undefined].join(',');
+        "#,
+        "get/8,17,true,3,42,23,true",
+    );
+    assert!(stats.entries > 100 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn boxed_writes_preserve_ownership_across_value_kinds() {
+    let stats = differential(
+        r#"
+        function copy(dst, src) {
+            const old = dst.value;
+            dst.value = src.value;
+            return old;
+        }
+        function drive(dst, src) { try { return copy(dst, src); } finally {} }
+        const dst = { value: 0 }, src = { value: 1 };
+        for (let i = 0; i < 80; ++i) { src.value = i; drive(dst, src); }
+        const values = [-0, -1.25, -Infinity, NaN, 1, false, null, undefined,
+                        {}, {}, 'a'.repeat(64), Symbol(), 12345678901234567890n];
+        let checked = 0;
+        for (const before of values) {
+            for (const after of values) {
+                dst.value = before;
+                src.value = after;
+                const old = drive(dst, src);
+                if (Object.is(old, before) && Object.is(dst.value, after)) ++checked;
+            }
+        }
+        String(checked);
+        "#,
+        "169",
+    );
+    assert!(stats.own_writes > 100, "{stats:?}");
+}
+
+#[test]
 fn optimized_stores_preserve_references_and_recheck_descriptors() {
     let stats = differential(
         r#"

@@ -36,10 +36,10 @@ use crate::{
 };
 
 use super::super::super::{
-    primitive::{Binary, Primitive, checked_integer_arithmetic},
+    primitive::{Binary, Primitive, checked_integer_arithmetic, is_owning},
     property::{
         ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, fixed_named_slot_cold,
-        inherited_slot_cached, inherited_slot_cold, is_owning, unique_own_slot,
+        guard_unborrowed_object, inherited_slot_cached, inherited_slot_cold, unique_own_slot,
         verified_storage_data,
     },
 };
@@ -16010,29 +16010,13 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(other);
                 }
             }
-            let kind = self.kind(function.bits);
-            let not_object = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
+            let object = guard_unborrowed_object(
+                self.builder,
+                dispatch_miss,
+                function.bits,
+                false,
+                self.cold,
             );
-            self.check(not_object, dispatch_miss);
-            let object = self
-                .builder
-                .ins()
-                .band_imm(function.bits, JsValue::JIT_POINTER_MASK as i64);
-            let borrow = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                object,
-                JsObject::JIT_BORROW_OFFSET as i32,
-            );
-            let borrowed = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                borrow,
-                GcRefCell::<ErasedObject>::UNBORROWED as i64,
-            );
-            self.check(borrowed, dispatch_miss);
             let vtable = self.builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
@@ -17359,29 +17343,8 @@ impl Emitter<'_, '_> {
                         .brif(is_primary, matched, &[], other, &[]);
                     self.builder.switch_to_block(other);
                 }
-                let kind = self.kind(callee.bits);
-                let not_object = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
-                self.check(not_object, miss);
-                let object = self
-                    .builder
-                    .ins()
-                    .band_imm(callee.bits, JsValue::JIT_POINTER_MASK as i64);
-                let borrow = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    object,
-                    JsObject::JIT_BORROW_OFFSET as i32,
-                );
-                let borrowed = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    borrow,
-                    GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                );
-                self.check(borrowed, miss);
+                let object =
+                    guard_unborrowed_object(self.builder, miss, callee.bits, false, self.cold);
                 let vtable = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
@@ -20211,6 +20174,14 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
+    /// Non-object pointers (strings, symbols and big integers) need the Rust
+    /// ownership path. As in `is_owning`, compare the signed boxed word.
+    fn primitive_or_object(&mut self, bits: Value) -> Value {
+        self.builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThan, bits, JsValue::JIT_STRING_TAG as i64)
+    }
+
     fn emit_write_slot(
         &mut self,
         slot: Value,
@@ -20274,17 +20245,12 @@ impl Emitter<'_, '_> {
                     return;
                 }
                 WriteSrcKind::Any => {
-                    let src_kind_tag = self.kind(src.bits);
-                    let src_prim = self.builder.ins().icmp_imm(
-                        IntCC::UnsignedLessThan,
-                        src_kind_tag,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
-                    );
+                    let src_owns = is_owning(self.builder, src.bits);
                     let primitive = self.builder.create_block();
                     let owned = self.builder.create_block();
                     self.builder
                         .ins()
-                        .brif(src_prim, primitive, &[], owned, &[]);
+                        .brif(src_owns, owned, &[], primitive, &[]);
 
                     self.builder.switch_to_block(primitive);
                     self.builder
@@ -20293,11 +20259,7 @@ impl Emitter<'_, '_> {
                     self.builder.ins().jump(done, &[]);
 
                     self.builder.switch_to_block(owned);
-                    let src_is_obj = self.builder.ins().icmp_imm(
-                        IntCC::Equal,
-                        src_kind_tag,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
-                    );
+                    let src_is_obj = self.primitive_or_object(src.bits);
                     let inc_src = self.builder.create_block();
                     let slow_owned = self.builder.create_block();
                     self.builder.set_cold_block(slow_owned);
@@ -20358,12 +20320,7 @@ impl Emitter<'_, '_> {
 
         match src_kind {
             WriteSrcKind::Object => {
-                let prev_kind = self.kind(previous);
-                let prev_fast = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThanOrEqual,
-                    prev_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let prev_fast = self.primitive_or_object(previous);
                 let fast_object = self.builder.create_block();
                 let slow_owned = self.builder.create_block();
                 self.builder.set_cold_block(slow_owned);
@@ -20403,11 +20360,7 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
-                let prev_is_obj = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    prev_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let prev_is_obj = is_owning(self.builder, previous);
                 let dec_prev = self.builder.create_block();
                 self.builder
                     .ins()
@@ -20442,12 +20395,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(done, &[]);
             }
             WriteSrcKind::NonOwning | WriteSrcKind::Nullish => {
-                let prev_kind = self.kind(previous);
-                let may_own = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    prev_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let may_own = is_owning(self.builder, previous);
                 let owned = self.builder.create_block();
                 if src_kind == WriteSrcKind::NonOwning {
                     self.builder.set_cold_block(owned);
@@ -20461,13 +20409,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(done, &[]);
 
                 self.builder.switch_to_block(owned);
-                // `previous` is owning (`>= JIT_FIRST_POINTER_TAG`), so `== JIT_FIRST_POINTER_TAG`
-                // uniquely identifies a fast-path `JsObject`.
-                let prev_is_obj = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    prev_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let prev_is_obj = self.primitive_or_object(previous);
                 let fast_object = self.builder.create_block();
                 if src_kind == WriteSrcKind::NonOwning {
                     self.builder.set_cold_block(fast_object);
@@ -20510,25 +20452,14 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(done, &[]);
             }
             WriteSrcKind::Any => {
-                // `max_kind = umax(src_kind_tag, prev_kind)` partitions all cases in one
-                // comparison without `bor` false positives or dual `<= FIRST_POINTER_TAG` checks:
-                // - `< FIRST_POINTER_TAG`: both non-owning primitives (plain store).
-                // - `== FIRST_POINTER_TAG`: neither is String/BigInt/Symbol, and at least one is
-                //   `JsObject` (so if `src` is not an object, `previous` is guaranteed `JsObject`).
-                // - `> FIRST_POINTER_TAG`: at least one is String/BigInt/Symbol (`slow_owned`).
-                let src_kind_tag = self.kind(src.bits);
-                let prev_kind = self.kind(previous);
-                let max_kind = self.builder.ins().umax(src_kind_tag, prev_kind);
-                let both_prim = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThan,
-                    max_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                // Signed order puts all non-owning values below the first
+                // pointer tag, including negative doubles. Compare whole
+                // words here and defer subtype checks to the owning path.
+                let largest = self.builder.ins().smax(src.bits, previous);
+                let owns = is_owning(self.builder, largest);
                 let primitive = self.builder.create_block();
                 let owned = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(both_prim, primitive, &[], owned, &[]);
+                self.builder.ins().brif(owns, owned, &[], primitive, &[]);
 
                 self.builder.switch_to_block(primitive);
                 self.builder
@@ -20537,11 +20468,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(done, &[]);
 
                 self.builder.switch_to_block(owned);
-                let fast_ok = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    max_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let fast_ok = self.primitive_or_object(largest);
                 let fast_object = self.builder.create_block();
                 let slow_owned = self.builder.create_block();
                 self.builder.set_cold_block(slow_owned);
@@ -20550,11 +20477,8 @@ impl Emitter<'_, '_> {
                     .brif(fast_ok, fast_object, &[], slow_owned, &[]);
 
                 self.builder.switch_to_block(fast_object);
-                let src_is_obj = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    src_kind_tag,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                // At least one object and no other pointer subtypes.
+                let src_is_obj = is_owning(self.builder, src.bits);
                 let inc_src = self.builder.create_block();
                 let store_prim_over_obj = self.builder.create_block();
                 self.builder
@@ -20600,11 +20524,7 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
-                let prev_is_obj = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    prev_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
+                let prev_is_obj = is_owning(self.builder, previous);
                 self.builder
                     .ins()
                     .brif(prev_is_obj, dec_prev, &[], done, &[]);
@@ -22117,6 +22037,11 @@ impl Emitter<'_, '_> {
         record_var: Option<Variable>,
         fail: Block,
     ) -> Value {
+        if let Some(var) = record_var {
+            let zero = self.builder.ins().iconst(types::I8, 0);
+            self.builder.def_var(var, zero);
+        }
+
         match known_array {
             Some(KnownArray::Static) => self
                 .builder
@@ -22131,31 +22056,8 @@ impl Emitter<'_, '_> {
                     .band_imm(bits, JsValue::JIT_POINTER_MASK as i64)
             }
             None => {
-                if !known_object {
-                    let kind = self.kind(bits);
-                    let not_object = self.builder.ins().icmp_imm(
-                        IntCC::NotEqual,
-                        kind,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
-                    );
-                    self.check(not_object, fail);
-                }
-                let object = self
-                    .builder
-                    .ins()
-                    .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
-                let borrow = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    object,
-                    JsObject::JIT_BORROW_OFFSET as i32,
-                );
-                let borrowed = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    borrow,
-                    GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                );
-                self.check(borrowed, fail);
+                let object =
+                    guard_unborrowed_object(self.builder, fail, bits, known_object, self.cold);
                 let vtable = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
@@ -22190,11 +22092,6 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         const STORAGE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
-
-        if let Some(var) = record_var {
-            let zero = self.builder.ins().iconst(types::I8, 0);
-            self.builder.def_var(var, zero);
-        }
 
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
@@ -22317,43 +22214,13 @@ impl Emitter<'_, '_> {
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
 
-        if receiver_ty != KnownType::Object {
-            let kind = self.kind(receiver.bits);
-            let not_object = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
-            self.check(not_object, fallback);
-        }
-        let obj_ptr = self
-            .builder
-            .ins()
-            .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
-        let borrow = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_BORROW_OFFSET as i32,
+        let obj_ptr = self.guard_array_object(
+            receiver.bits,
+            receiver_ty == KnownType::Object,
+            None,
+            None,
+            fallback,
         );
-        let borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-        );
-        self.check(borrowed, fallback);
-        let vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_VTABLE_OFFSET as i32,
-        );
-        let not_array = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            vtable,
-            JsObject::jit_array_vtable() as usize as i64,
-        );
-        self.check(not_array, fallback);
         let shape_tag =
             self.builder
                 .ins()
@@ -22707,43 +22574,13 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(done, WORD);
         self.builder.append_block_param(done, WORD);
 
-        if receiver_ty != KnownType::Object {
-            let kind = self.kind(receiver.bits);
-            let not_object = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
-            self.check(not_object, fallback);
-        }
-        let obj_ptr = self
-            .builder
-            .ins()
-            .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
-        let borrow = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_BORROW_OFFSET as i32,
+        let obj_ptr = self.guard_array_object(
+            receiver.bits,
+            receiver_ty == KnownType::Object,
+            None,
+            None,
+            fallback,
         );
-        let borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-        );
-        self.check(borrowed, fallback);
-        let vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_VTABLE_OFFSET as i32,
-        );
-        let not_array = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            vtable,
-            JsObject::jit_array_vtable() as usize as i64,
-        );
-        self.check(not_array, fallback);
         let shape_tag =
             self.builder
                 .ins()
@@ -22962,36 +22799,21 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, done)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn load_indexed(
+    /// Check an indexed read or overwrite without changing the array layout.
+    fn dense_index(
         &mut self,
-        object: Pair,
+        object: Value,
         known_object: bool,
         known_array: Option<KnownArray>,
         record_var: Option<Variable>,
         index: Value,
-        transient: bool,
-        no_gc_object: bool,
-        miss: Block,
-    ) -> Pair {
+        fallback: Block,
+    ) -> (Value, Value, Value) {
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
 
-        if let Some(var) = record_var {
-            let zero = self.builder.ins().iconst(types::I8, 0);
-            self.builder.def_var(var, zero);
-        }
-
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
-
-        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
-        self.check(negative, fallback);
         let obj_ptr =
-            self.guard_array_object(object.bits, known_object, known_array, record_var, fallback);
+            self.guard_array_object(object, known_object, known_array, record_var, fallback);
         let tag = self
             .builder
             .ins()
@@ -23014,12 +22836,44 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        let idx64 = self.builder.ins().uextend(WORD, index);
+        // A negative i32 sign-extends above every valid ThinVec length,
+        // so the unsigned comparison rejects both ends of the range.
+        let idx64 = self.builder.ins().sextend(WORD, index);
         let oob = self
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
         self.check(oob, fallback);
+
+        (tag, hdr, idx64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_indexed(
+        &mut self,
+        object: Pair,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        index: Value,
+        transient: bool,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+
+        let (tag, hdr, idx64) = self.dense_index(
+            object.bits,
+            known_object,
+            known_array,
+            record_var,
+            index,
+            fallback,
+        );
 
         let is_i32 =
             self.builder
@@ -23117,14 +22971,6 @@ impl Emitter<'_, '_> {
         src_ty: KnownType,
         miss: Block,
     ) {
-        const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
-
-        if let Some(var) = record_var {
-            let zero = self.builder.ins().iconst(types::I8, 0);
-            self.builder.def_var(var, zero);
-        }
-
         let meta = Box::new(ArrayProtoMeta::new(realm));
         let meta_addr = std::ptr::from_ref(&*meta) as usize;
         self.dependencies.array_proto_metas.push(meta);
@@ -23133,38 +22979,14 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
 
-        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
-        self.check(negative, fallback);
-        let obj_ptr =
-            self.guard_array_object(object.bits, known_object, known_array, record_var, fallback);
-        let tag = self
-            .builder
-            .ins()
-            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
-        let not_dense = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThan,
-            tag,
-            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        let (tag, hdr, idx64) = self.dense_index(
+            object.bits,
+            known_object,
+            known_array,
+            record_var,
+            index,
+            fallback,
         );
-        self.check(not_dense, fallback);
-        let hdr = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-        );
-        let len = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            hdr,
-            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
-        );
-        let idx64 = self.builder.ins().uextend(WORD, index);
-        let oob = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
-        self.check(oob, fallback);
 
         let is_i32 =
             self.builder
@@ -23939,18 +23761,13 @@ impl Emitter<'_, '_> {
     ) {
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         if no_gc_object {
-            let kind = self.kind(bits);
-            let needs_clone = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
+            let fast = self.primitive_or_object(bits);
             let clone = self.builder.create_block();
             self.builder.set_cold_block(clone);
             let none = self.word(0);
             self.builder
                 .ins()
-                .brif(needs_clone, clone, &[], joined, &[bits.into(), none.into()]);
+                .brif(fast, joined, &[bits.into(), none.into()], clone, &[]);
             self.builder.switch_to_block(clone);
             let owner = self.helper(
                 self.signatures.clone,
@@ -23973,11 +23790,7 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(owns, root, &[], joined, &[bits.into(), none.into()]);
         self.builder.switch_to_block(root);
-        let kind = self.kind(bits);
-        let is_object =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let is_object = self.primitive_or_object(bits);
         let borrowed = self.builder.create_block();
         if cold {
             self.builder.set_cold_block(borrowed);
@@ -24010,22 +23823,13 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
         if self.no_gc || no_gc_object {
-            let kind = self.kind(cached.bits);
-            let needs_clone = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
-            );
+            let fast = self.primitive_or_object(cached.bits);
             let clone = self.builder.create_block();
             self.builder.set_cold_block(clone);
             let none = self.word(0);
-            self.builder.ins().brif(
-                needs_clone,
-                clone,
-                &[],
-                joined,
-                &[cached.bits.into(), none.into()],
-            );
+            self.builder
+                .ins()
+                .brif(fast, joined, &[cached.bits.into(), none.into()], clone, &[]);
             self.builder.switch_to_block(clone);
             self.require_nonzero(cached.owner, miss);
             let owner = self.helper(
@@ -24047,11 +23851,7 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(owns, root, &[], joined, &[cached.bits.into(), none.into()]);
         self.builder.switch_to_block(root);
-        let kind = self.kind(cached.bits);
-        let is_object =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+        let is_object = self.primitive_or_object(cached.bits);
         let borrowed = self.builder.create_block();
         let clone = self.builder.create_block();
         self.builder.set_cold_block(clone);

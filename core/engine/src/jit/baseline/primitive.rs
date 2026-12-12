@@ -13,6 +13,18 @@ use crate::vm::opcode::RegisterOperand;
 
 use super::Operation;
 
+/// Test one valid NaN-boxed value. Pointer tags have a clear sign bit
+/// and follow all non-owning tags. Signed order also puts every negative
+/// double below the first pointer, without masking off its sign or payload.
+/// For a bitwise OR of values use `property::may_contain_pointer` instead.
+pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+    builder.ins().icmp_imm(
+        IntCC::SignedGreaterThanOrEqual,
+        bits,
+        JsValue::JIT_FIRST_POINTER_TAG as i64,
+    )
+}
+
 /// A straight-line run whose connected i32 operations can share unboxed values.
 pub(super) struct IntegerChain {
     steps: ArrayVec<(IntegerStep, u32), 8>,
@@ -438,7 +450,7 @@ impl Primitive {
         // A raw store is sufficient when the previous value is non-owning.
         // Otherwise keep the computed result and let Rust drop the old value.
         let previous = emitter.load(dst);
-        let owning = emitter.is_owning(previous);
+        let owning = is_owning(emitter.builder, previous);
         let replace = emitter.builder.create_block();
         let raw = emitter.builder.create_block();
         emitter.builder.ins().brif(owning, replace, &[], raw, &[]);
@@ -497,17 +509,8 @@ impl Emitter<'_, '_> {
     }
 
     fn guard_non_owning(&mut self, value: Value) {
-        let owning = self.is_owning(value);
+        let owning = is_owning(self.builder, value);
         self.guard_unless(owning);
-    }
-
-    fn is_owning(&mut self, value: Value) -> Value {
-        let kind = self.kind(value);
-        self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            kind,
-            JsValue::JIT_FIRST_POINTER_TAG as i64,
-        )
     }
 
     fn integer(&mut self, register: RegisterOperand) -> Value {

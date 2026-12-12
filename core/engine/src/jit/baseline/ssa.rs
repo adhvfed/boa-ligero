@@ -24,7 +24,7 @@ use crate::{
 use super::{
     Operation,
     primitive::{Binary, Primitive, checked_integer_arithmetic, register_offset},
-    property::{ReadReceiver, is_owning},
+    property::{ReadReceiver, may_contain_pointer},
 };
 
 const MAX_BYTECODES: usize = 12;
@@ -461,7 +461,7 @@ impl Emitter<'_, '_> {
         let owned = builder.create_block();
         let primitive = builder.create_block();
         let done = builder.create_block();
-        let has_owner = is_owning(builder, combined);
+        let has_owner = may_contain_pointer(builder, combined);
         builder.ins().brif(has_owner, owned, &[], primitive, &[]);
         builder.switch_to_block(primitive);
         for &(offset, bits, _) in &writes {

@@ -158,7 +158,7 @@ impl Access {
         // Joining the bits can send non-owning values to Rust. All tag bits
         // from either value are still present, so it cannot miss a pointer.
         let combined = emitter.builder.ins().bor(incoming, previous);
-        let may_own = is_owning(emitter.builder, combined);
+        let may_own = may_contain_pointer(emitter.builder, combined);
         let owned = emitter.builder.create_block();
         let primitive = emitter.builder.create_block();
         emitter
@@ -772,13 +772,32 @@ fn verified_holder_storage(
     emitter.storage(holder, ObjectStorage::DATA_OFFSET)
 }
 
-pub(super) fn is_owning(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+/// A bitwise OR of several values can set the sign bit even when one is
+/// a pointer. Mask off both the sign and the payload before testing it.
+pub(super) fn may_contain_pointer(builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
     let kind = builder.ins().band_imm(bits, JsValue::JIT_KIND_MASK as i64);
     builder.ins().icmp_imm(
         IntCC::UnsignedGreaterThanOrEqual,
         kind,
         JsValue::JIT_FIRST_POINTER_TAG as i64,
     )
+}
+
+/// Unbox a receiver and check its borrow state before any access to
+/// the object data. The caller still verifies the required internal methods.
+pub(super) fn guard_unborrowed_object(
+    builder: &mut FunctionBuilder<'_>,
+    miss: Block,
+    boxed: Value,
+    known_object: bool,
+    cold: bool,
+) -> Value {
+    Emitter {
+        builder,
+        miss,
+        cold,
+    }
+    .object_checked(boxed, known_object, false)
 }
 
 struct Emitter<'a, 'b> {
@@ -795,17 +814,27 @@ impl Emitter<'_, '_> {
     }
 
     fn object_checked(&mut self, boxed: Value, known_object: bool, check_tag: bool) -> Value {
-        if !known_object {
-            let kind = self
+        let object = if known_object {
+            self.builder
+                .ins()
+                .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64)
+        } else {
+            // A boxed object occupies the contiguous range from its tag
+            // through tag | POINTER_MASK. Wrapping subtraction gives the
+            // address on success and an out-of-range word for every other
+            // value, including those below the tag that wrap around.
+            let address = self
                 .builder
                 .ins()
-                .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
-            self.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
-        }
-        let object = self
-            .builder
-            .ins()
-            .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
+                .iadd_imm(boxed, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+            let valid = self.builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                address,
+                JsValue::JIT_POINTER_MASK as i64,
+            );
+            self.guard(valid);
+            address
+        };
         self.require_unborrowed(object);
         if check_tag {
             let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
