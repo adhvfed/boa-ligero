@@ -25,6 +25,19 @@ impl JsValue {
         self.deep_strict_equals_inner(other, &mut HashSet::new(), context)
     }
 
+    /// Whether both values refer to the same object.
+    #[inline]
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.same_object(&other.0)
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            self.is_object() && self.strict_equals(other)
+        }
+    }
+
     /// Strict equality comparison.
     ///
     /// This method is executed when doing strict equality comparisons with the `===` operator.

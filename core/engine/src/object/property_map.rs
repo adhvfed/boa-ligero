@@ -7,7 +7,11 @@ use super::{
         slot::{Slot, SlotAttributes, SlotIndex},
     },
 };
-use crate::{JsValue, property::PropertyDescriptorBuilder};
+use crate::{
+    JsValue,
+    builtins::{Number, array::ArraySearch},
+    property::PropertyDescriptorBuilder,
+};
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
 use std::{collections::hash_map, iter::FusedIterator};
@@ -1617,89 +1621,114 @@ impl PropertyMap {
     /// Returns `Err((index, scanned))` when the range contains a hole or an
     /// accessor descriptor. Callers must then resume at `index` through the
     /// observable generic path so prototype getters and accessors retain their
-    /// exact semantics. `matches` must only compare the two values.
+    /// exact semantics. The range is half-open in both directions.
     pub(crate) fn find_contiguous_own_data(
         &self,
         start: u32,
         end: u32,
         search: &JsValue,
-        matches: impl Fn(&JsValue, &JsValue) -> bool,
+        kind: ArraySearch,
     ) -> Result<(Option<u32>, u64), (u32, u64)> {
-        // The common browser-collection shape stores contiguous boxed values.
-        // Match the storage kind once and compare borrowed values in place:
-        // cloning every `JsValue` used to add one GC refcount increment and
-        // decrement per element even though the comparison only borrows it.
-        if let IndexedProperties::DenseElement(values)
-        | IndexedProperties::DenseReadOnlyElement(values) = &self.indexed_properties
-        {
-            if start == end {
-                return Ok((None, 0));
-            }
+        let reverse = kind == ArraySearch::LastIndexOf;
+        let scanned_before = |index| {
+            u64::from(if reverse {
+                end - 1 - index
+            } else {
+                index - start
+            })
+        };
+        if start >= end {
+            return Ok((None, 0));
+        }
 
-            let dense_len = u32::try_from(values.len()).unwrap_or(u32::MAX);
-            if start >= dense_len {
+        // Search unboxed numbers in place. A non-number cannot match a
+        // number under either strict equality or SameValueZero.
+        let dense = |len: usize| {
+            let len = u32::try_from(len).unwrap_or(u32::MAX);
+            if reverse && end > len {
+                return Err((end - 1, 0));
+            }
+            if start >= len {
                 return Err((start, 0));
             }
-            let scan_end = end.min(dense_len);
-            let mut scanned = 0u64;
-            for (offset, value) in values[start as usize..scan_end as usize].iter().enumerate() {
-                scanned += 1;
-                if matches(search, value) {
-                    return Ok((Some(start + offset as u32), scanned));
-                }
-            }
-            if scan_end < end {
-                return Err((scan_end, scanned));
-            }
-            return Ok((None, scanned));
-        }
-
-        let mut scanned = 0u64;
-        for index in start..end {
-            let value = match &self.indexed_properties {
-                IndexedProperties::DenseI32(values) => {
-                    let Some(value) = values.get(index as usize) else {
-                        return Err((index, scanned));
-                    };
-                    JsValue::from(*value)
-                }
-                IndexedProperties::DenseF64(values) => {
-                    let Some(value) = values.get(index as usize) else {
-                        return Err((index, scanned));
-                    };
-                    JsValue::from(*value)
-                }
-                IndexedProperties::DenseElement(_) | IndexedProperties::DenseReadOnlyElement(_) => {
-                    unreachable!("dense boxed storage returned through its borrowed fast path")
-                }
-                IndexedProperties::HoleyElement(values) => {
-                    let Some(value) = values.get(index) else {
-                        return Err((index, scanned));
-                    };
-                    value
-                }
-                IndexedProperties::SparseElement(values) => {
-                    let Some(value) = values.get(&index) else {
-                        return Err((index, scanned));
-                    };
-                    value.clone()
-                }
-                IndexedProperties::SparseProperty(properties) => {
-                    let Some(descriptor) = properties.get(&index) else {
-                        return Err((index, scanned));
-                    };
-                    if descriptor.is_accessor_descriptor() {
-                        return Err((index, scanned));
+            Ok(end.min(len))
+        };
+        let (limit, offset) = match &self.indexed_properties {
+            IndexedProperties::DenseI32(values) => {
+                let limit = dense(values.len())?;
+                let offset = search.as_number().and_then(|number| {
+                    let needle = number as i32;
+                    // Includes -0, which is equal to integer zero in both comparisons.
+                    if !Number::equal(f64::from(needle), number) {
+                        return None;
                     }
-                    descriptor.value().cloned().unwrap_or_default()
-                }
-            };
-            scanned += 1;
-            if matches(search, &value) {
-                return Ok((Some(index), scanned));
+                    let mut values = values[start as usize..limit as usize].iter();
+                    if reverse {
+                        values.rposition(|&n| n == needle)
+                    } else {
+                        values.position(|&n| n == needle)
+                    }
+                });
+                (limit, offset)
             }
+            IndexedProperties::DenseF64(values) => {
+                let limit = dense(values.len())?;
+                let offset = search.as_number().and_then(|number| {
+                    let mut values = values[start as usize..limit as usize].iter();
+                    if reverse {
+                        values.rposition(|&n| Number::equal(n, number))
+                    } else if kind == ArraySearch::Includes && number.is_nan() {
+                        values.position(|n| n.is_nan())
+                    } else {
+                        values.position(|&n| Number::equal(n, number))
+                    }
+                });
+                (limit, offset)
+            }
+            IndexedProperties::DenseElement(values)
+            | IndexedProperties::DenseReadOnlyElement(values) => {
+                let limit = dense(values.len())?;
+                let mut values = values[start as usize..limit as usize].iter();
+                // Strict equality and SameValueZero both use identity for objects.
+                let offset = if search.is_object() {
+                    let matches = |v: &JsValue| search.same_object(v);
+                    if reverse {
+                        values.rposition(matches)
+                    } else {
+                        values.position(matches)
+                    }
+                } else if reverse {
+                    values.rposition(|v| kind.matches(search, v))
+                } else {
+                    values.position(|v| kind.matches(search, v))
+                };
+                (limit, offset)
+            }
+            _ => {
+                let mut indices = start..end;
+                while let Some(index) = if reverse {
+                    indices.next_back()
+                } else {
+                    indices.next()
+                } {
+                    let Some(value) = self.indexed_properties.other_data_value(index) else {
+                        return Err((index, scanned_before(index)));
+                    };
+                    if kind.matches(search, &value) {
+                        return Ok((Some(index), scanned_before(index) + 1));
+                    }
+                }
+                return Ok((None, u64::from(end - start)));
+            }
+        };
+        if let Some(offset) = offset {
+            let found = start + offset as u32;
+            return Ok((Some(found), scanned_before(found) + 1));
         }
-        Ok((None, scanned))
+        if limit < end {
+            return Err((limit, u64::from(limit - start)));
+        }
+        Ok((None, u64::from(end - start)))
     }
 
     /// Add a fully available range of dense i32 elements with wrapping i32

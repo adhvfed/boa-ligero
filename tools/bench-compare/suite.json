@@ -11,6 +11,11 @@
     }
   },
   "benchmarks": {
+    "array-search": {
+      "category": "arrays",
+      "headline": false,
+      "reason": "diagnostic for forward and reverse searches of packed numeric arrays"
+    },
     "array-numeric-sum": { "category": "arrays", "headline": true },
     "closure-capture": { "category": "calls", "headline": true },
     "float-arith": { "category": "arithmetic", "headline": true },

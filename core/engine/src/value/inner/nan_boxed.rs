@@ -683,6 +683,12 @@ impl NanBoxedValue {
         bits::is_object(self.value())
     }
 
+    /// An object has one tagged pointer representation, distinct from all primitives.
+    #[inline]
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        self.is_object() && self.value() == other.value()
+    }
+
     /// Returns true if a value is a boxed Symbol.
     #[must_use]
     #[inline(always)]

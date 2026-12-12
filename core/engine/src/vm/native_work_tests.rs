@@ -254,12 +254,14 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
-fn array_includes_stops_and_charges_the_elements_it_scans() {
+fn array_searches_stop_and_charge_the_elements_they_scan() {
     let setup = "var a = new Array(5000).fill(1);";
-    assert_stops_at_limits(setup, "a.includes(2)");
-    let hit = instructions_used(setup, "a.includes(1)");
-    let miss = instructions_used(setup, "a.includes(2)");
-    assert_eq!(miss - hit, 4999);
+    for method in ["includes", "lastIndexOf"] {
+        let miss = format!("a.{method}(2)");
+        assert_stops_at_limits(setup, &miss);
+        let hit = instructions_used(setup, &format!("a.{method}(1)"));
+        assert_eq!(instructions_used(setup, &miss) - hit, 4999);
+    }
 }
 
 #[test]

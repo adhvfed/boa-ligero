@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use boa_ast::scope::BindingLocatorScope;
 
+use crate::builtins::array::ArraySearch;
 use crate::builtins::function::OrdinaryFunction;
 use crate::builtins::number::f64_to_int32;
 use crate::object::internal_methods::InternalMethodCallContext;
@@ -6527,6 +6528,9 @@ fn dense_array_index_of_at(
 ) -> Option<IndexedScanResult> {
     let value = context.vm.get_register(register as usize);
     let object = value.as_object_borrowed()?;
+    if !object.uses_ordinary_property_reads() {
+        return None;
+    }
     let object = object.borrow();
     let ic = context
         .vm
@@ -6538,7 +6542,7 @@ fn dense_array_index_of_at(
     Some(
         object
             .properties()
-            .find_contiguous_own_data(start, end, other, JsValue::strict_equals),
+            .find_contiguous_own_data(start, end, other, ArraySearch::IndexOf),
     )
 }
 

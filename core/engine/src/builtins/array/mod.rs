@@ -56,6 +56,23 @@ pub(crate) enum Direction {
     Descending,
 }
 
+/// The comparison and traversal order for a search of indexed data.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ArraySearch {
+    IndexOf,
+    LastIndexOf,
+    Includes,
+}
+
+impl ArraySearch {
+    pub(crate) fn matches(self, search: &JsValue, value: &JsValue) -> bool {
+        match self {
+            Self::Includes => JsValue::same_value_zero(search, value),
+            Self::IndexOf | Self::LastIndexOf => search.strict_equals(value),
+        }
+    }
+}
+
 /// JavaScript `Array` built-in implementation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Array;
@@ -1595,11 +1612,7 @@ impl Array {
             &mut k,
             len,
             search_element,
-            JsValue::strict_equals,
-            |context, scanned| {
-                context.consume_loop_iterations(scanned)?;
-                Ok(context.charge_native_work(scanned)?)
-            },
+            ArraySearch::IndexOf,
             context,
         )? {
             return Ok(JsValue::from(found));
@@ -1633,45 +1646,50 @@ impl Array {
         index: &mut i64,
         length: i64,
         search: &JsValue,
-        matches: impl Fn(&JsValue, &JsValue) -> bool,
-        charge: impl Fn(&mut Context, u64) -> JsResult<()>,
+        kind: ArraySearch,
         context: &mut Context,
     ) -> JsResult<Option<u32>> {
-        // Scan in bounded chunks so the budget and deadline are checked during long searches.
-        const SCAN_CHUNK: u32 = 1_024;
+        // Keep checks for interruption, budgets and deadlines bounded in both directions.
+        const SCAN_CHUNK: i64 = 1_024;
 
-        // Arrays use ordinary reads even though defining a property on them is exotic.
-        if !object.uses_ordinary_property_reads() {
+        if !object.uses_ordinary_property_reads() || length > i64::from(u32::MAX) {
             return Ok(None);
         }
-        let (Ok(mut cursor), Ok(end)) = (u32::try_from(*index), u32::try_from(length)) else {
-            return Ok(None);
-        };
-
-        while cursor < end {
-            let chunk_end = cursor.saturating_add(SCAN_CHUNK).min(end);
-            let result = object
-                .borrow()
-                .properties()
-                .find_contiguous_own_data(cursor, chunk_end, search, &matches);
-            match result {
+        while (0..length).contains(index) {
+            let (start, end, next) = if kind == ArraySearch::LastIndexOf {
+                let start = (*index + 1 - SCAN_CHUNK).max(0);
+                (start, *index + 1, start - 1)
+            } else {
+                let end = (*index + SCAN_CHUNK).min(length);
+                (*index, end, end)
+            };
+            let result = object.borrow().properties().find_contiguous_own_data(
+                start as u32,
+                end as u32,
+                search,
+                kind,
+            );
+            let (found, scanned) = match result {
                 Ok((found, scanned)) => {
-                    charge(context, scanned)?;
-                    if found.is_some() {
-                        return Ok(found);
-                    }
-                    cursor = chunk_end;
+                    *index = next;
+                    (found, scanned)
                 }
-                Err((fallback_index, scanned)) => {
-                    // A hole can read as undefined or pick up a prototype property.
-                    // An accessor can run JavaScript and change later properties.
-                    charge(context, scanned)?;
-                    cursor = fallback_index;
-                    break;
+                Err((fallback, scanned)) => {
+                    // Resume at the first hole or accessor. Its getter may change later elements.
+                    *index = i64::from(fallback);
+                    (None, scanned)
                 }
+            };
+            if kind == ArraySearch::IndexOf {
+                context.consume_loop_iterations(scanned)?;
+                context.charge_native_work(scanned)?;
+            } else {
+                context.consume_native_loop_iterations(scanned)?;
+            }
+            if found.is_some() || result.is_err() {
+                return Ok(found);
             }
         }
-        *index = i64::from(cursor);
         Ok(None)
     }
 
@@ -1729,6 +1747,17 @@ impl Array {
         };
 
         let search_element = args.get_or_undefined(0);
+
+        if let Some(found) = Self::scan_own_indexed_data(
+            &o,
+            &mut k,
+            len,
+            search_element,
+            ArraySearch::LastIndexOf,
+            context,
+        )? {
+            return Ok(JsValue::from(found));
+        }
 
         // 8. Repeat, while k ≥ 0,
         while k >= 0 {
@@ -2335,8 +2364,7 @@ impl Array {
             &mut k,
             len,
             search_element,
-            JsValue::same_value_zero,
-            Context::consume_native_loop_iterations,
+            ArraySearch::Includes,
             context,
         )?
         .is_some()

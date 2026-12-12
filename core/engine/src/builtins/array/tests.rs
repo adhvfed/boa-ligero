@@ -537,6 +537,11 @@ fn search_methods_respect_loop_iteration_limit() {
             "Array.prototype.indexOf.call(readonlySearchTarget, 'missing')",
             RuntimeLimitError::LoopIteration,
         ),
+        TestAction::assert_eq("[0, 1, 2, 3].lastIndexOf(1)", 1),
+        TestAction::assert_runtime_limit_error(
+            "[0, 1, 2, 3].lastIndexOf(0)",
+            RuntimeLimitError::LoopIteration,
+        ),
         TestAction::assert("[0, 1, 2, 3].includes(2)"),
         TestAction::assert_runtime_limit_error(
             "[0, 1, 2, 3].includes(3)",
@@ -1627,5 +1632,62 @@ fn array_iterator_getters_can_advance_the_same_iterator() {
         TestAction::assert_eq("entries.next().value.join()", js_str!("0,first")),
         TestAction::assert_eq("nestedEntry.join()", js_str!("1,second")),
         TestAction::assert("entries.next().done"),
+    ]);
+}
+
+#[test]
+fn packed_search_compares_numbers_without_coercing_the_needle() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const ints = [0, 1, 2147483647, -2147483648];
+            const floats = [1.5, -0, NaN, Infinity, NaN];
+        "#}),
+        TestAction::assert_eq("ints.indexOf(-0)", 0),
+        TestAction::assert_eq("ints.lastIndexOf(-0)", 0),
+        TestAction::assert("ints.includes(-0)"),
+        TestAction::assert("!ints.includes(1.5) && !ints.includes('1') && !ints.includes(1n)"),
+        TestAction::assert_eq("ints.indexOf(Infinity)", -1),
+        TestAction::assert_eq("ints.lastIndexOf(-2147483649)", -1),
+        TestAction::assert_eq("floats.indexOf(0)", 1),
+        TestAction::assert_eq("floats.lastIndexOf(Infinity)", 3),
+        TestAction::assert("floats.includes(NaN, 3)"),
+        TestAction::assert_eq("floats.lastIndexOf(NaN)", -1),
+        TestAction::assert_eq("floats.indexOf(NaN)", -1),
+    ]);
+}
+
+#[test]
+fn last_index_of_resumes_at_the_first_observable_lookup() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const last = Array.prototype.lastIndexOf;
+            const events = [];
+            const proxy = new Proxy([1, , 3], {
+                has(target, key) { events.push("has " + key); return key in target; },
+                get(target, key) { events.push("get " + key); return target[key]; }
+            });
+            const inherited = Object.create({ 2: "prototype" });
+            Object.assign(inherited, { 0: "a", 1: "b", length: 3 });
+            const getter = {
+                length: 4, 0: 0, 1: 1, 3: 3,
+                get 2() { this[1] = 42; return 2; }
+            };
+            const changed = [1, 2, 3];
+            const from = { valueOf() { changed.pop(); return 2; } };
+            const many = Array(2050).fill(0);
+            many[1] = many[1025] = 1;
+        "#}),
+        TestAction::assert_eq("last.call(proxy, 1)", 0),
+        TestAction::assert_eq(
+            "events.join()",
+            js_str!("get length,has 2,get 2,has 1,has 0,get 0"),
+        ),
+        TestAction::assert_eq("last.call(inherited, 'prototype')", 2),
+        TestAction::assert_eq("last.call(getter, 42)", 1),
+        TestAction::assert_eq("changed.lastIndexOf(3, from)", -1),
+        TestAction::assert_eq("[1, , 3].lastIndexOf(undefined)", -1),
+        TestAction::assert_eq("many.lastIndexOf(1)", 1025),
+        TestAction::assert_eq("many.lastIndexOf(1, 1024)", 1),
+        TestAction::assert_eq("many.lastIndexOf(2)", -1),
     ]);
 }
