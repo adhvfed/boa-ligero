@@ -216,7 +216,7 @@ enum Cli {
 
         /// Override both JIT hotness thresholds for conformance stress runs.
         #[cfg(feature = "jit")]
-        #[arg(long, requires = "jit", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, requires = "jit", conflicts_with = "no_jit", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
         jit_threshold: Option<u32>,
 
         /// Run with the bytecode interpreter and do not create a JIT backend.
@@ -689,6 +689,7 @@ mod tests {
         assert!(run("--jit", "1").is_ok());
         assert!(run("--jit", "0").is_err());
         assert!(run("--no-jit", "1").is_err());
+        assert!(Cli::try_parse_from(["boa_tester", "run", "--jit-threshold", "1"]).is_err());
     }
 
     #[cfg(feature = "jit")]
