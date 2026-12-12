@@ -1,6 +1,11 @@
 //! Helper data and CLDR queries for ECMA-402 `Intl.Locale` info methods.
 
-use crate::{JsResult, context::icu::IntlProvider};
+use crate::{
+    JsResult, JsString,
+    builtins::intl::{Collator, collator},
+    context::icu::IntlProvider,
+    js_string,
+};
 use icu_calendar::{
     types::Weekday,
     week::{WeekInformation, WeekPreferences},
@@ -52,28 +57,18 @@ pub(super) fn preferred_calendars(
     }
 }
 
-/// Returns the CLDR preferred collation identifiers for `loc` (excluding `"standard"` and
-/// `"search"` per ECMA-402 `CollationsOfLocale`).
-pub(super) fn preferred_collations(loc: &Locale) -> &'static [&'static str] {
-    match loc.id.language.as_str() {
-        "de" => &["phonebk", "emoji", "eor"],
-        "es" => &["trad", "emoji", "eor"],
-        "zh" => {
-            let traditional = loc.id.script.is_some_and(|s| s.as_str() == "Hant")
-                || loc
-                    .id
-                    .region
-                    .is_some_and(|r| matches!(r.as_str(), "TW" | "HK" | "MO"));
-            if traditional {
-                &["stroke", "pinyin", "zhuyin", "unihan", "emoji", "eor"]
-            } else {
-                &["pinyin", "stroke", "zhuyin", "unihan", "emoji", "eor"]
-            }
-        }
-        "ja" | "ko" => &["unihan", "emoji", "eor"],
-        "sv" => &["reformed", "emoji", "eor"],
-        _ => &["emoji", "eor"],
+/// `CollationsOfLocale` uses prefix matching without host locale fallback.
+/// Extended languages use the same unknown ICU language as und.
+pub(super) fn preferred_collations(loc: &Locale, provider: &IntlProvider) -> Vec<JsString> {
+    if !loc.id.language.is_unknown()
+        && let Some(found) =
+            super::lookup_matching_locale_by_prefix::<Collator>([loc.id.clone().into()], provider)
+    {
+        return collator::supported_collations(&[found.id], provider)
+            .map(|co| js_string!(co))
+            .collect();
     }
+    vec![js_string!("emoji"), js_string!("eor")]
 }
 
 /// Minimal `PartsWrite` sink that detects whether a formatted midnight time has a

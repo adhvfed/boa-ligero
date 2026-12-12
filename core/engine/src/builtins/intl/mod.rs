@@ -317,24 +317,9 @@ impl Intl {
                     langid!("sv"),
                     langid!("zh"),
                 ];
-                [
-                    "big5han", "compat", "dict", "direct", "ducet", "emoji", "eor", "gb2312",
-                    "phonebk", "phonetic", "pinyin", "reformed", "searchjl", "stroke", "trad",
-                    "unihan", "zhuyin",
-                ]
-                .into_iter()
-                .filter(|co| {
-                    let attr = DataMarkerAttributes::from_str_or_panic(co);
-                    probe_locales.iter().any(|lang| {
-                        locale::validate_extension::<icu_collator::provider::CollationMetadataV1>(
-                            lang,
-                            attr,
-                            context.intl_provider(),
-                        )
-                    })
-                })
-                .map(|s| js_string!(s).into())
-                .collect()
+                collator::supported_collations(&probe_locales, context.intl_provider())
+                    .map(|s| js_string!(s).into())
+                    .collect()
             }
             "currency" => [
                 "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",

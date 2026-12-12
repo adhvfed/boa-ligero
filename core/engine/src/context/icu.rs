@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, fmt::Debug};
+use std::{cell::OnceCell, fmt::Debug, rc::Rc};
 
 use icu_casemap::CaseMapper;
 use icu_decimal::provider::DecimalDigitsV1;
@@ -42,6 +42,9 @@ pub(crate) struct IntlProvider {
     locale_directionality: OnceCell<LocaleDirectionality>,
     string_normalizers: OnceCell<StringNormalizers>,
     case_mapper: OnceCell<CaseMapper>,
+    // An embedding can pass the same JS object to contexts with different
+    // providers. A cache key must stay unique even if a context moves or dies.
+    identity: Rc<()>,
 }
 
 fn locale_independent_request(req: DataRequest<'_>) -> DataRequest<'_> {
@@ -120,7 +123,7 @@ impl Debug for IntlProvider {
             .field("locale_expander", &self.locale_expander)
             .field("locale_directionality", &self.locale_directionality)
             .field("string_normalizers", &self.string_normalizers)
-            .field("string_normalizercase_mapper", &self.case_mapper)
+            .field("case_mapper", &self.case_mapper)
             .finish_non_exhaustive()
     }
 }
@@ -140,8 +143,14 @@ impl IntlProvider {
             locale_directionality: OnceCell::new(),
             string_normalizers: OnceCell::new(),
             case_mapper: OnceCell::new(),
+            identity: Rc::new(()),
             inner_provider: Box::new(provider),
         }
+    }
+
+    /// A stable identity for provider-dependent data cached on JS objects.
+    pub(crate) const fn identity(&self) -> &Rc<()> {
+        &self.identity
     }
 
     /// Gets the [`LocaleCanonicalizer`] tool.

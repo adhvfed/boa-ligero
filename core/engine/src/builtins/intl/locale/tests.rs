@@ -144,3 +144,64 @@ fn locale_resolution() {
         resolve_locale::<TestService>([locale!("bn-Arab")], &mut options, &provider).unwrap();
     assert_eq!(locale, "bn-u-nu-beng".parse().unwrap());
 }
+
+#[test]
+fn locale_collations_are_sorted_and_selectable() {
+    use crate::{TestAction, run_test_actions};
+
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const supported = Intl.supportedValuesOf("collation");
+            function checkCollations(tag) {
+                const locale = new Intl.Locale(tag);
+                const list = locale.getCollations();
+                if (!list.length || list === locale.getCollations()) return false;
+                return list.every((co, i) =>
+                    (!i || list[i - 1] < co) && supported.includes(co) &&
+                    new Intl.Collator(tag, {collation: co}).resolvedOptions().collation === co
+                );
+            }
+        "#,
+        ),
+        TestAction::assert(r#"["ar", "de", "es", "ja", "ko", "sv", "zh"].every(checkCollations)"#),
+        TestAction::assert(r#"new Intl.Locale("qfz-DE").getCollations().join() === "emoji,eor""#),
+        TestAction::assert(
+            r#"["search", "standard", "true", "abcdef"].every(co => {
+            const locale = new Intl.Locale("de-u-co-" + co);
+            const list = locale.getCollations();
+            return list.length === 1 && list[0] === locale.collation;
+        })"#,
+        ),
+    ]);
+}
+
+#[test]
+fn cached_collations_do_not_share_arrays_or_mask_extensions() {
+    use crate::{TestAction, run_test_actions};
+
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const locale = new Intl.Locale("de");
+            const expected = locale.getCollations().join();
+            locale.getCollations().splice(0, 10, "changed");
+        "#,
+        ),
+        TestAction::assert("locale.getCollations().join() === expected"),
+        TestAction::assert(
+            r#"new Intl.Locale("de-u-co-search").getCollations().join() === "search""#,
+        ),
+        TestAction::assert(
+            r#"new Intl.Locale("de-u-nu-latn").getCollations().join() === expected"#,
+        ),
+        TestAction::assert(
+            r#"new Intl.Locale(locale, {language: "es"}).getCollations().join() ===
+               new Intl.Locale("es").getCollations().join()"#,
+        ),
+        TestAction::assert(
+            r#"new Intl.Locale(locale, {collation: "search"}).getCollations().join() === "search""#,
+        ),
+        TestAction::assert("locale.getCollations().join() === expected"),
+    ]);
+}

@@ -109,13 +109,47 @@ impl OptionType for CollationCaseFirst {
     }
 }
 
+fn supports_sort_collation(
+    co: CollationType,
+    id: &LanguageIdentifier,
+    provider: &IntlProvider,
+) -> bool {
+    !matches!(co, CollationType::Search | CollationType::Standard)
+        && validate_extension::<CollationMetadataV1>(
+            id,
+            DataMarkerAttributes::from_str_or_panic(co.as_str()),
+            provider,
+        )
+}
+
+/// ICU sort collations in code unit order. Use the same provider check for
+/// enumeration and option resolution so every advertised value can be selected.
+pub(in crate::builtins::intl) fn supported_collations<'a>(
+    locales: &'a [LanguageIdentifier],
+    provider: &'a IntlProvider,
+) -> impl Iterator<Item = &'static str> + 'a {
+    use CollationType::{
+        Compat, Dict, Ducet, Emoji, Eor, Phonebk, Phonetic, Pinyin, Searchjl, Stroke, Trad, Unihan,
+        Zhuyin,
+    };
+    [
+        Compat, Dict, Ducet, Emoji, Eor, Phonebk, Phonetic, Pinyin, Searchjl, Stroke, Trad, Unihan,
+        Zhuyin,
+    ]
+    .into_iter()
+    .filter(move |co| {
+        locales
+            .iter()
+            .any(|id| supports_sort_collation(*co, id, provider))
+    })
+    .map(|co| co.as_str())
+}
+
 impl ServicePreferences for CollatorPreferences {
     fn validate(&mut self, id: &LanguageIdentifier, provider: &IntlProvider) {
-        self.collation_type = self.collation_type.take().filter(|co| {
-            let attr = DataMarkerAttributes::from_str_or_panic(co.as_str());
-            co != &CollationType::Search
-                && validate_extension::<CollationMetadataV1>(id, attr, provider)
-        });
+        self.collation_type = self
+            .collation_type
+            .filter(|co| supports_sort_collation(*co, id, provider));
     }
 
     impl_service_preferences!(collation_type, numeric_ordering, case_first);

@@ -928,19 +928,13 @@ impl Locale {
         let loc = &data.locale;
 
         if let Some(co) = loc.extensions.unicode.keywords.get(&key!("co")) {
-            let co_str = co.to_string();
-            if !co_str.is_empty() && co_str != "standard" && co_str != "search" {
-                return Ok(
-                    Array::create_array_from_list([js_string!(co_str).into()], context).into(),
-                );
-            }
+            return Ok(
+                Array::create_array_from_list([js_string!(co.to_string()).into()], context).into(),
+            );
         }
 
-        let list = info::preferred_collations(loc);
-        Ok(
-            Array::create_array_from_list(list.iter().map(|s| js_string!(*s).into()), context)
-                .into(),
-        )
+        let list = data.collations(context.intl_provider());
+        Ok(Array::create_array_from_list(list.iter().cloned().map(JsValue::from), context).into())
     }
 
     /// [`Intl.Locale.prototype.getHourCycles ( )`][spec].
