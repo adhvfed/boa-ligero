@@ -287,3 +287,65 @@ fn from_shape_and_values_exact_inline_slots_growth_and_sweep() {
     // Exercise fused GC sweep over all newly created inline & out-of-line objects.
     boa_gc::force_collect();
 }
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
+    use crate::{
+        Context, JsString, JsValue,
+        builtins::OrdinaryObject,
+        object::shape::{shared_shape::TransitionKey, slot::SlotAttributes},
+        property::PropertyKey,
+    };
+    let context = &mut Context::default();
+    let mut shape = context
+        .intrinsics()
+        .templates()
+        .ordinary_object()
+        .create(OrdinaryObject, Vec::default())
+        .borrow()
+        .shape()
+        .clone();
+    for i in 0..3 {
+        shape.insert_property_transition(TransitionKey {
+            property_key: PropertyKey::from(JsString::from(format!("f{i}"))),
+            attributes: SlotAttributes::WRITABLE
+                | SlotAttributes::ENUMERABLE
+                | SlotAttributes::CONFIGURABLE,
+        });
+        let count = i + 1;
+        let tpl = JsObject::jit_inline_ordinary_template(&shape, count)
+            .expect("inline ordinary template");
+        let vals: Vec<JsValue> = (0..count).map(|k| JsValue::from((k + 10) as i32)).collect();
+        let obj = JsObject::from_shape_and_values(shape.clone(), vals.into_iter(), OrdinaryObject);
+        let raw = obj.into_raw();
+        let base = raw.as_ptr().cast::<u8>();
+        let live_words = unsafe { std::slice::from_raw_parts(base.cast::<u64>(), tpl.words.len()) };
+        for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
+            let off = idx * size_of::<u64>();
+            if off == 0 {
+                // Template is unrooted (ref_count == 0); live `Gc` handle has ref_count == 1.
+                assert_eq!(tpl_word, 0);
+                assert_eq!(live_word, 1);
+            } else if off == size_of::<u64>() {
+                // `GcBox.vtable`: promoted `&'static VTable` may live in different CGUs with identical contents.
+                assert_ne!(tpl_word, 0);
+                assert_ne!(live_word, 0);
+            } else if off == tpl.storage_data_offset {
+                assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
+            } else {
+                assert_eq!(
+                    tpl_word, live_word,
+                    "word mismatch at count={count}, byte offset={off:#x}: tpl={tpl_word:#x} live={live_word:#x}"
+                );
+            }
+        }
+        // Re-wrap and drop cleanly so GC state stays balanced.
+        drop(unsafe { JsObject::from_raw(raw) });
+    }
+    boa_gc::force_collect();
+}

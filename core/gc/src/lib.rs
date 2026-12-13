@@ -53,6 +53,120 @@ pub use roots::with_roots;
 pub use trailing::release_dropped_head_from_payload;
 pub use trailing::{RawTrailingStorage, TrailingStorage};
 
+/// Low-level GC layout constants and prototype helpers for JIT fast-path allocation.
+#[doc(hidden)]
+pub mod jit {
+    use std::{cell::Cell, ptr::NonNull};
+
+    use crate::{BoaGc, GcBox, Trace, arena, trailing};
+
+    pub const BOX_ALIGNMENT: usize = arena::BOX_ALIGNMENT;
+
+    /// Size class and offsets for an extended arena `GcBox<T>` with fixed trailing bytes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ExtendedBoxLayout {
+        pub class: usize,
+        pub element_size: usize,
+        pub payload_offset: usize,
+    }
+
+    /// Computes the arena layout of an extended `GcBox<T>` with `trailing_bytes` bytes of trailing
+    /// storage, or `None` if it does not fit in an arena slot.
+    #[must_use]
+    pub const fn extended_box_layout<T: Trace + 'static>(
+        trailing_bytes: usize,
+    ) -> Option<ExtendedBoxLayout> {
+        if !trailing::ExtendedBox::<T>::fits_bytes(trailing_bytes) {
+            return None;
+        }
+        let payload_offset = trailing::payload_offset::<T>();
+        let size = payload_offset + trailing_bytes;
+        let class = size.div_ceil(arena::BOX_ALIGNMENT);
+        Some(ExtendedBoxLayout {
+            class,
+            element_size: size_of::<GcBox<T>>(),
+            payload_offset,
+        })
+    }
+
+    /// Returns a raw pointer to the calling thread's `BoaGc` state for JIT inline arena
+    /// allocation, or null if GC stress mode is active or the heap is currently borrowed.
+    #[inline]
+    #[must_use]
+    pub fn fast_gc_ptr() -> *mut u8 {
+        crate::with_gc(|state| {
+            #[cfg(feature = "gc-stress")]
+            {
+                // SAFETY: Reading `stress.is_some()` does not allocate or reenter the collector.
+                let stressed = unsafe { state.try_with_unchecked(|gc| gc.stress.is_some()) };
+                if stressed != Some(false) {
+                    return std::ptr::null_mut();
+                }
+            }
+            state.value_ptr_if_unborrowed().cast::<u8>()
+        })
+    }
+
+    /// Reserves an arena slot for a non-resurrecting box of size class `class`, appends it to
+    /// `strongs`, and accounts for `element_size` bytes using the thread-local `fast_gc_ptr()`.
+    ///
+    /// # Safety
+    ///
+    /// `gc_ptr` must be a non-null pointer returned by [`fast_gc_ptr`] on the current thread,
+    /// and the thread-local `BOA_GC` must not be borrowed.
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn try_alloc_fast_slot(
+        gc_ptr: *mut u8,
+        class: usize,
+        element_size: usize,
+    ) -> Option<NonNull<u8>> {
+        // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
+        let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
+        let cur = gc.strongs.cur;
+        let end = gc.strongs.end;
+        if gc.runtime.bytes_allocated > gc.config.threshold || cur == end {
+            return None;
+        }
+        let slot = gc.arena.try_reserve_box_class(class)?;
+        // SAFETY: `cur < end` was verified above.
+        unsafe {
+            cur.write(slot.cast());
+            gc.strongs.cur = cur.add(1);
+        }
+        gc.runtime.bytes_allocated += element_size;
+        Some(slot)
+    }
+
+    /// Writes the canonical unrooted extended `GcBox<T>` header, vtable, and trailing `owner_word`
+    /// into a prototype buffer of at least `payload_offset::<T>()` bytes aligned to `BOX_ALIGNMENT`,
+    /// returning a pointer to the uninitialized `T` field inside `buf`.
+    ///
+    /// # Safety
+    ///
+    /// - `buf` must be aligned to `BOX_ALIGNMENT` and valid for writes of `payload_offset::<T>()`
+    ///   bytes.
+    /// - `GcBox<T>` must be layout- and GC-semantics-identical to `GcBox<C>`.
+    #[must_use]
+    pub unsafe fn write_extended_prototype_header_canonical_unrooted<
+        T: Trace + 'static,
+        C: Trace + 'static,
+    >(
+        buf: NonNull<u8>,
+    ) -> *mut T {
+        let owner_off = trailing::owner_offset::<T>();
+        // SAFETY: Caller guarantees `buf` is valid for writes of `payload_offset::<T>()` bytes.
+        unsafe {
+            let head = buf.cast::<GcBox<T>>();
+            let value_ptr = GcBox::write_header_in_extended_canonical_unrooted::<C>(head);
+            let owner_ptr = buf.byte_add(owner_off).cast::<Cell<usize>>();
+            owner_ptr.as_ptr().write(Cell::new(owner_off));
+            value_ptr
+        }
+    }
+}
+
 type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
@@ -374,6 +488,7 @@ const NURSERY_CAPACITY: usize = 24 * 1024 * 1024;
 const INITIAL_MAJOR_THRESHOLD: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 struct GcConfig {
     /// The threshold at which the garbage collector will trigger a collection.
     threshold: usize,
@@ -417,6 +532,7 @@ impl Default for GcConfig {
 }
 
 #[derive(Default, Debug, Clone, Copy)]
+#[repr(C)]
 struct GcRuntimeData {
     collections: usize,
     bytes_allocated: usize,

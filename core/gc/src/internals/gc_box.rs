@@ -177,6 +177,26 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
+    /// Like [`Self::write_header_in_extended_canonical`], but initializes `ref_count` to 0
+    /// for a prototype header whose live instances are rooted directly in a `with_roots` table.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, writable memory valid for a `GcBox<T>`, and
+    /// `GcBox<T>` must be layout- and GC-semantics-identical to `GcBox<C>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_in_extended_canonical_unrooted<C: Trace + 'static>(
+        slot: std::ptr::NonNull<Self>,
+    ) -> *mut T {
+        let raw = slot.as_ptr();
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new_unrooted());
+            std::ptr::addr_of_mut!((*raw).vtable).write(extended_vtable_of_canonical::<T, C>());
+            std::ptr::addr_of_mut!((*raw).value)
+        }
+    }
+
     /// Initializes an uninitialized extended arena slot with a `GcBox<T>` in place.
     ///
     /// # Safety

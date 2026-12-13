@@ -148,6 +148,7 @@ struct Activation {
     deopted_ic_allow_retry: u8,
     const_gen: *mut u64,
     pub(super) const_watch: *const ConstWatch,
+    fast_gc: *mut u8,
     roots: RootSlots,
 }
 
@@ -256,6 +257,28 @@ impl ObjectRoots {
         drop(unsafe { JsObject::from_raw(raw) });
         address
     }
+
+    /// Stores an already-unrooted (`ref_count == 0`) tagged object word directly into
+    /// `ObjectRoots` without bouncing `Gc` reference counts.
+    ///
+    /// # Safety
+    ///
+    /// `obj_bits` must be a valid `JsValue::JIT_FIRST_POINTER_TAG`-tagged pointer to a live,
+    /// initialized `GcBox<ErasedVTableObject>` whose `ref_count` is already 0, and
+    /// `!self.is_full()` must hold.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn push_object_bits_unrooted(&self, obj_bits: u64) -> *const JsValue {
+        let index = self.len.get();
+        debug_assert!(index < MAX_ROOTS);
+        // SAFETY: Caller guarantees `index < MAX_ROOTS`.
+        let slot = unsafe { self.slots.get_unchecked(index) };
+        let address = slot.get().cast::<JsValue>();
+        // SAFETY: `JsValue` on 64-bit NaN-boxed builds has the same layout as `u64`.
+        unsafe { address.cast::<u64>().write(obj_bits) };
+        self.len.set(index + 1);
+        address
+    }
 }
 
 impl Activation {
@@ -284,6 +307,18 @@ impl Activation {
     fn push_object(&self, object: JsObject) -> *const JsValue {
         // SAFETY: `objects` remains valid for the duration of the activation.
         unsafe { (*self.objects).push_object(object) }
+    }
+
+    /// Pushes an already-unrooted (`ref_count == 0`) tagged `JsObject` word into `ObjectRoots`.
+    ///
+    /// # Safety
+    ///
+    /// See [`ObjectRoots::push_object_bits_unrooted`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn push_object_bits_unrooted(&self, obj_bits: u64) -> *const JsValue {
+        // SAFETY: `objects` remains valid for the duration of the activation.
+        unsafe { (*self.objects).push_object_bits_unrooted(obj_bits) }
     }
 
     fn push_root(&self, value: JsValue) -> *const JsValue {
@@ -5490,6 +5525,7 @@ impl PreparedEntry {
             *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
             (&raw mut (*ptr).const_gen).write(self.const_gen);
             (&raw mut (*ptr).const_watch).write(self.const_watch);
+            (&raw mut (*ptr).fast_gc).write(boa_gc::jit::fast_gc_ptr());
             (&raw mut (*ptr).roots.len).write(Cell::new(0));
             activation_slot.0.assume_init_mut()
         };

@@ -59,6 +59,16 @@ impl GcHeader {
         }
     }
 
+    /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 0 (for an allocation
+    /// rooted solely by an external `with_roots` table such as JIT `ObjectRoots`).
+    #[inline]
+    pub(crate) const fn new_unrooted() -> Self {
+        Self {
+            ref_count: Cell::new(0),
+            non_root_count: Cell::new(0),
+        }
+    }
+
     /// Creates a new [`GcHeader`] with a ref count of 1 and `CAN_RESURRECT_BIT` set iff
     /// `can_resurrect` is `true`.
     #[inline]

@@ -247,7 +247,7 @@ mod system {
 /// header stays out of it, so that a stray write to the reference count of a dead box cannot
 /// break a free list. Nothing reads the vtable of a dead box: the sweep reads it before it drops
 /// the value, and no handle reaches the box afterwards (A4).
-const LINK_OFFSET: usize = std::mem::offset_of!(GcBox<NonTraceable>, vtable);
+pub(crate) const LINK_OFFSET: usize = std::mem::offset_of!(GcBox<NonTraceable>, vtable);
 /// The smallest raw class: a free slot holds its link at `LINK_OFFSET`.
 const MIN_RAW_CLASS: usize = (LINK_OFFSET + size_of::<Option<Slot>>()).div_ceil(BOX_ALIGNMENT);
 /// The largest raw slot, in bytes.
@@ -461,9 +461,10 @@ pub(crate) struct ArenaUsage {
 /// - **Free-list mode** (`end` null): `ptr` is the head of a linked list of recycled slots from
 ///   a partial page or from slots released back into the current page, or null when empty.
 #[derive(Debug, Clone, Copy)]
-struct FastAlloc {
-    ptr: *mut u8,
-    end: *mut u8,
+#[repr(C)]
+pub(crate) struct FastAlloc {
+    pub(crate) ptr: *mut u8,
+    pub(crate) end: *mut u8,
 }
 
 impl FastAlloc {
@@ -490,10 +491,11 @@ impl FastAlloc {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct Arena {
     /// Fast allocation cursors of each box class's current page, separated from page metadata so
     /// hot allocation indexes by `class << 4` with no multiply.
-    box_alloc: [FastAlloc; CLASSES],
+    pub(crate) box_alloc: [FastAlloc; CLASSES],
     box_pages: [PageList; CLASSES],
     /// The classes of raw slots (A10). Their pages hold no boxes.
     raw_alloc: [FastAlloc; CLASSES],

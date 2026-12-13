@@ -50,7 +50,7 @@ pub use holey::{HoleyElements, HoleyIter};
 #[repr(C, u8)]
 pub enum IndexedProperties {
     /// Dense [`i32`] storage.
-    DenseI32(ThinVec<i32>) = 0,
+    DenseI32(crate::object::DenseI32Vec) = 0,
 
     /// Dense [`f64`] storage.
     DenseF64(ThinVec<f64>) = 1,
@@ -163,12 +163,7 @@ impl IndexedProperties {
     #[inline]
     #[cfg(not(feature = "trace"))]
     pub(super) fn is_empty_dense_i32(&self) -> bool {
-        // `ThinVec::new()` points at `thin_vec`'s static empty header, so comparing data pointers
-        // avoids dereferencing the header on the hot sweep path for ordinary objects.
-        matches!(
-            self,
-            Self::DenseI32(vec) if std::ptr::eq(vec.as_ptr(), ThinVec::<i32>::new().as_ptr())
-        )
+        matches!(self, Self::DenseI32(vec) if vec.is_empty_unallocated())
     }
 
     /// Drops all non-GC-object resources owned by `self` during GC sweep
@@ -443,7 +438,7 @@ unsafe impl Trace for IndexedProperties {
 impl Default for IndexedProperties {
     #[inline]
     fn default() -> Self {
-        Self::DenseI32(ThinVec::new())
+        Self::DenseI32(crate::object::DenseI32Vec::new())
     }
 }
 
@@ -556,9 +551,10 @@ impl IndexedProperties {
     }
 
     /// Helper function for converting from a dense storage type to sparse storage type.
-    fn convert_dense_to_sparse<T>(vec: &mut ThinVec<T>) -> FxHashMap<u32, PropertyDescriptor>
+    fn convert_dense_to_sparse<V>(vec: &mut V) -> FxHashMap<u32, PropertyDescriptor>
     where
-        T: Into<JsValue>,
+        V: Default + IntoIterator,
+        V::Item: Into<JsValue>,
     {
         let data = std::mem::take(vec);
 
@@ -578,9 +574,10 @@ impl IndexedProperties {
             .collect()
     }
 
-    fn convert_dense_to_sparse_values<T>(vec: &mut ThinVec<T>) -> FxHashMap<u32, JsValue>
+    fn convert_dense_to_sparse_values<V>(vec: &mut V) -> FxHashMap<u32, JsValue>
     where
-        T: Into<JsValue>,
+        V: Default + IntoIterator,
+        V::Item: Into<JsValue>,
     {
         let data = std::mem::take(vec);
 
@@ -2289,7 +2286,9 @@ mod tests {
     #[test]
     fn contiguous_i32_sum_requires_an_exact_dense_range_and_wraps() {
         let properties = PropertyMap {
-            indexed_properties: IndexedProperties::DenseI32(thin_vec![i32::MAX, 1, 7, -2]),
+            indexed_properties: IndexedProperties::DenseI32(
+                crate::object::DenseI32Vec::from_slice(&[i32::MAX, 1, 7, -2]),
+            ),
             ..PropertyMap::default()
         };
 
@@ -2327,14 +2326,15 @@ mod tests {
         }
 
         // Empty DenseI32
-        let empty_i32 = IndexedProperties::DenseI32(super::ThinVec::new());
+        let empty_i32 = IndexedProperties::DenseI32(crate::object::DenseI32Vec::new());
         unsafe {
             assert_eq!(read_tag(&empty_i32), IndexedProperties::JIT_DENSE_I32_TAG);
             assert_eq!(read_len(read_hdr(&empty_i32)), 0);
         }
 
         // Non-empty DenseI32
-        let dense_i32 = IndexedProperties::DenseI32(thin_vec![11, -22, 33]);
+        let dense_i32 =
+            IndexedProperties::DenseI32(crate::object::DenseI32Vec::from_slice(&[11, -22, 33]));
         unsafe {
             assert_eq!(read_tag(&dense_i32), IndexedProperties::JIT_DENSE_I32_TAG);
             let hdr = read_hdr(&dense_i32);

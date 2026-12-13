@@ -45,6 +45,21 @@ impl ObjectStorage {
     ))]
     pub(crate) const LENGTH_OFFSET: usize = std::mem::offset_of!(Self, length);
 
+    /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates.
+    /// The `data` field is filled in dynamically with `slot + payload_offset` by generated code.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const fn jit_inline_prototype(inline_slots: usize) -> Self {
+        Self {
+            data: NonNull::dangling(),
+            length: inline_slots,
+            capacity: Self::inline_capacity(inline_slots),
+        }
+    }
+
     /// The largest number of values in a block from the collector's arena.
     const ARENA_VALUES: usize = boa_gc::raw::MAX_BYTES / size_of::<JsValue>();
 

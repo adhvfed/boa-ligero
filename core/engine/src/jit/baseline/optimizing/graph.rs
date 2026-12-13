@@ -10,7 +10,6 @@ use arrayvec::ArrayVec;
 use boa_ast::scope::BindingLocatorScope;
 use boa_gc::{Finalize, Gc, GcRefCell, Trace};
 use rustc_hash::{FxHashMap, FxHashSet};
-use thin_vec::ThinVec;
 
 #[cfg(not(feature = "trace"))]
 use crate::builtins::function::BuiltInFunctionObject;
@@ -8409,7 +8408,7 @@ extern "C" fn new_empty_object(
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
-    shape: OnceCell<Shape>,
+    cached: OnceCell<(Shape, Option<crate::object::JitInlineOrdinaryTemplate>)>,
     array_values: *const i32,
     array_len: usize,
     array_slot: u8,
@@ -8417,10 +8416,11 @@ pub(super) struct ObjectLiteralMeta {
 
 impl Finalize for ObjectLiteralMeta {}
 
-// SAFETY: `keys` and `array_values` contain no GC pointers; `shape` is traced if initialized.
+// SAFETY: `keys`, `array_values`, and `JitInlineOrdinaryTemplate` contain no owned GC handles
+// beyond `cached.0` (`Shape`), which is traced when initialized.
 unsafe impl Trace for ObjectLiteralMeta {
     boa_gc::custom_trace!(this, mark, {
-        if let Some(shape) = this.shape.get() {
+        if let Some((shape, _)) = this.cached.get() {
             mark(shape);
         }
     });
@@ -8430,7 +8430,7 @@ impl ObjectLiteralMeta {
     pub(super) fn new(keys: Box<[PropertyKey]>) -> Self {
         Self {
             keys,
-            shape: OnceCell::new(),
+            cached: OnceCell::new(),
             array_values: ptr::null(),
             array_len: 0,
             array_slot: 0,
@@ -8445,11 +8445,126 @@ impl ObjectLiteralMeta {
     ) -> Self {
         Self {
             keys,
-            shape: OnceCell::new(),
+            cached: OnceCell::new(),
             array_values,
             array_len,
             array_slot,
         }
+    }
+
+    #[inline]
+    fn get_or_init(
+        &self,
+        func: &Function,
+    ) -> Option<&(Shape, Option<crate::object::JitInlineOrdinaryTemplate>)> {
+        if let Some(entry) = self.cached.get() {
+            return Some(entry);
+        }
+        let empty = func
+            .realm
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .create(OrdinaryObject, Vec::default());
+        let base = empty.try_borrow().ok()?.shape().clone();
+        let shape = build_final_shape(&base, &self.keys)?;
+        let inline_alloc = JsObject::jit_inline_ordinary_template(&shape, self.keys.len());
+        drop(self.cached.set((shape, inline_alloc)));
+        self.cached.get()
+    }
+}
+
+/// Fast-path allocation for an object literal whose `count` inline slots are all initialized
+/// to `undefined`.
+#[allow(clippy::cast_ptr_alignment)]
+#[inline]
+unsafe fn try_alloc_ordinary_fast_undefined(
+    activation: &Activation,
+    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    count: usize,
+) -> Option<*const JsValue> {
+    let gc = activation.fast_gc;
+    if gc.is_null() {
+        return None;
+    }
+    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `meta`.
+    let shape_rc = unsafe { *shape_rc_ptr };
+    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
+        return None;
+    }
+    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
+    let slot =
+        unsafe { boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size) }?;
+    // SAFETY: `slot` holds `payload_offset + count * 8` bytes aligned to `BOX_ALIGNMENT`, and
+    // `!activation.objects_is_full()` was checked by the caller.
+    unsafe {
+        *shape_rc_ptr = shape_rc + 1;
+        ptr::copy_nonoverlapping(
+            tpl.words.as_ptr().cast::<u8>(),
+            slot.as_ptr(),
+            tpl.layout.payload_offset,
+        );
+        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
+        slot.as_ptr()
+            .add(tpl.storage_data_offset)
+            .cast::<*mut u8>()
+            .write(payload);
+        let undef = JsValue::undefined().jit_bits();
+        let dst_slots = payload.cast::<u64>();
+        for idx in 0..count {
+            dst_slots.add(idx).write(undef);
+        }
+        let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+        Some(activation.push_object_bits_unrooted(obj_bits))
+    }
+}
+
+/// Fast-path allocation for a 2-field ordinary object taking ownership of `[v0, v1]` without
+/// cloning or refcount-bouncing the moved values.
+#[allow(clippy::cast_ptr_alignment)]
+#[inline]
+unsafe fn try_alloc_ordinary_fast_move2(
+    activation: &Activation,
+    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    v0: JsValue,
+    v1: JsValue,
+) -> Result<*const JsValue, (JsValue, JsValue)> {
+    let gc = activation.fast_gc;
+    if gc.is_null() {
+        return Err((v0, v1));
+    }
+    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `meta`.
+    let shape_rc = unsafe { *shape_rc_ptr };
+    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
+        return Err((v0, v1));
+    }
+    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
+    let Some(slot) = (unsafe {
+        boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size)
+    }) else {
+        return Err((v0, v1));
+    };
+    // SAFETY: `slot` holds `payload_offset + 2 * 8` bytes; ownership of `v0` and `v1` transfers
+    // directly into the object's inline `ObjectStorage`.
+    unsafe {
+        *shape_rc_ptr = shape_rc + 1;
+        ptr::copy_nonoverlapping(
+            tpl.words.as_ptr().cast::<u8>(),
+            slot.as_ptr(),
+            tpl.layout.payload_offset,
+        );
+        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
+        slot.as_ptr()
+            .add(tpl.storage_data_offset)
+            .cast::<*mut u8>()
+            .write(payload);
+        let dst_slots = payload.cast::<JsValue>();
+        dst_slots.write(v0);
+        dst_slots.add(1).write(v1);
+        let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+        Ok(activation.push_object_bits_unrooted(obj_bits))
     }
 }
 
@@ -8462,35 +8577,27 @@ extern "C" fn new_object_literal(
 ) -> *const JsValue {
     // SAFETY: activation, function metadata and the boxed literal metadata
     // stay live for the native call.
-    if unsafe { (*activation).objects_is_full() } {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
         return ptr::null();
     }
     let meta = unsafe { &*meta };
-    let object = (|| {
-        let shape = if let Some(shape) = meta.shape.get() {
-            shape.clone()
-        } else {
-            let empty = unsafe { &*function }
-                .realm
-                .intrinsics()
-                .templates()
-                .ordinary_object()
-                .create(OrdinaryObject, Vec::default());
-            let base = empty.try_borrow().ok()?.shape().clone();
-            let shape = build_final_shape(&base, &meta.keys)?;
-            drop(meta.shape.set(shape.clone()));
-            shape
-        };
-        Some(JsObject::from_shape_and_values(
-            shape,
-            std::iter::repeat_n(JsValue::undefined(), meta.keys.len()),
-            OrdinaryObject,
-        ))
-    })();
-    let Some(object) = object else {
+    let func = unsafe { &*function };
+    let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return ptr::null();
     };
-    unsafe { (&*activation).push_object(object) }
+    if let Some(tpl) = inline_alloc
+        && let Some(ptr) =
+            unsafe { try_alloc_ordinary_fast_undefined(activation_ref, tpl, meta.keys.len()) }
+    {
+        return ptr;
+    }
+    let object = JsObject::from_shape_and_values(
+        shape.clone(),
+        std::iter::repeat_n(JsValue::undefined(), meta.keys.len()),
+        OrdinaryObject,
+    );
+    activation_ref.push_object(object)
 }
 
 /// Creates a 2-property object literal in its final shape with one constant
@@ -8511,7 +8618,8 @@ extern "C" fn new_object_literal_i32_array_concat3(
     // SAFETY: activation, function metadata, boxed literal metadata (whose
     // static i32 slice lives inside `function.plan.i32_arrays`), and non-null
     // owners stay live for the native call.
-    if unsafe { (*activation).objects_is_full() } {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
         return ptr::null();
     }
     // Validate and build the concatenated string before allocating any GC
@@ -8523,48 +8631,39 @@ extern "C" fn new_object_literal_i32_array_concat3(
     };
     let meta = unsafe { &*meta };
     let func = unsafe { &*function };
-    let object = (|| {
-        let shape = if let Some(shape) = meta.shape.get() {
-            shape.clone()
-        } else {
-            let empty = func
-                .realm
-                .intrinsics()
-                .templates()
-                .ordinary_object()
-                .create(OrdinaryObject, Vec::default());
-            let base = empty.try_borrow().ok()?.shape().clone();
-            let shape = build_final_shape(&base, &meta.keys)?;
-            drop(meta.shape.set(shape.clone()));
-            shape
-        };
-        let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
-        let dense = ThinVec::from(slice);
-        let array = func
-            .realm
-            .intrinsics()
-            .templates()
-            .array()
-            .create_with_indexed_properties(
-                Array,
-                [JsValue::new(slice.len() as u32)],
-                IndexedProperties::DenseI32(dense),
-            );
-        let values = if meta.array_slot == 0 {
-            [JsValue::from(array), JsValue::from(string)]
-        } else {
-            [JsValue::from(string), JsValue::from(array)]
-        };
-        Some(JsObject::from_shape_and_values(
-            shape,
-            values.into_iter(),
-            OrdinaryObject,
-        ))
-    })();
-    let Some(object) = object else {
+    let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return ptr::null();
     };
-    unsafe { (&*activation).push_object(object) }
+    let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
+    let dense = crate::object::DenseI32Vec::from_slice(slice);
+    let array = func
+        .realm
+        .intrinsics()
+        .templates()
+        .array()
+        .create_with_indexed_properties(
+            Array,
+            [JsValue::new(slice.len() as u32)],
+            IndexedProperties::DenseI32(dense),
+        );
+    let (v0, v1) = if meta.array_slot == 0 {
+        (JsValue::from(array), JsValue::from(string))
+    } else {
+        (JsValue::from(string), JsValue::from(array))
+    };
+    let (v0, v1) = if let Some(tpl) = inline_alloc
+        && meta.keys.len() == 2
+    {
+        match unsafe { try_alloc_ordinary_fast_move2(activation_ref, tpl, v0, v1) } {
+            Ok(ptr) => return ptr,
+            Err(vals) => vals,
+        }
+    } else {
+        (v0, v1)
+    };
+    let object =
+        JsObject::from_shape_and_values(shape.clone(), [v0, v1].into_iter(), OrdinaryObject);
+    activation_ref.push_object(object)
 }
 
 extern "C" fn define_own_property(
@@ -8694,7 +8793,7 @@ extern "C" fn new_i32_array(
         return ptr::null();
     }
     let slice = unsafe { std::slice::from_raw_parts(values, len) };
-    let dense = ThinVec::from(slice);
+    let dense = crate::object::DenseI32Vec::from_slice(slice);
     let array = unsafe { &*function }
         .realm
         .intrinsics()
@@ -8718,7 +8817,7 @@ extern "C" fn new_i32_array_into_slot(
     // into an unescaped object literal rooted by the activation whose storage
     // is never reallocated and currently holds `undefined`.
     let slice = unsafe { std::slice::from_raw_parts(values, len) };
-    let dense = ThinVec::from(slice);
+    let dense = crate::object::DenseI32Vec::from_slice(slice);
     let array = unsafe { &*function }
         .realm
         .intrinsics()
@@ -11757,6 +11856,8 @@ pub(super) struct MaterializeTemplate {
     pub(super) final_shape_addr: usize,
     #[unsafe_ignore_trace]
     pub(super) keys: Rc<[PropertyKey]>,
+    #[unsafe_ignore_trace]
+    pub(super) inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
 }
 
 /// Guard metadata for validating an allocation-elided `FinalShapeInit`
@@ -11916,11 +12017,13 @@ impl VirtualConstructMeta {
         let base_shape_addr =
             base_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
+        let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
+                inline_alloc,
             },
             base_shape,
             base_shape_addr,
@@ -12065,11 +12168,13 @@ impl VirtualConstructMeta {
         let target_obj_ptr = (expected_target_bits & JsValue::JIT_POINTER_MASK) as usize;
         let fn_proto_obj_ptr = (JsValue::from(expected_fn_proto.clone()).jit_bits()
             & JsValue::JIT_POINTER_MASK) as usize;
+        let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
+                inline_alloc,
             },
             base_shape,
             base_shape_addr,
@@ -12227,6 +12332,88 @@ pub(super) extern "C" fn materialize_virtual_object_state(
     ptr
 }
 
+/// Fast-path allocation for a 1..=8-field ordinary object using the activation's
+/// thread-local `fast_gc` pointer and pre-baked `JitInlineOrdinaryTemplate` words.
+///
+/// Avoids TLS lookups, `HeapCell` borrow checks, `finalizer_safe()`, iterator/storage
+/// setup, and the `ref_count 1 -> 0` drop bounce in `ObjectRoots::push_object`, while
+/// keeping x86-64 free-list prefetching in `Arena::try_reserve_box_class`.
+#[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+#[inline(always)]
+unsafe fn try_alloc_ordinary_fast<const N: usize>(
+    activation: &Activation,
+    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    bits: [u64; N],
+) -> Option<*const JsValue> {
+    let gc = activation.fast_gc;
+    if gc.is_null() {
+        return None;
+    }
+    let mut max_bits = bits[0].cast_signed();
+    for &b in &bits[1..] {
+        let sb = b.cast_signed();
+        if sb > max_bits {
+            max_bits = sb;
+        }
+    }
+    if max_bits >= JsValue::JIT_STRING_TAG.cast_signed() {
+        return None;
+    }
+    let has_obj = max_bits >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed();
+    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `template`.
+    let shape_rc = unsafe { *shape_rc_ptr };
+    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
+        return None;
+    }
+    if has_obj {
+        let limit = JsObject::JIT_REF_COUNT_MASK - N as u32;
+        for &b in &bits {
+            if b.cast_signed() >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed() {
+                let p = ((b & JsValue::JIT_POINTER_MASK) as usize + JsObject::JIT_REF_COUNT_OFFSET)
+                    as *const u32;
+                // SAFETY: `b` is a live `JsObject` tagged pointer.
+                if (unsafe { *p } & JsObject::JIT_REF_COUNT_MASK) >= limit {
+                    return None;
+                }
+            }
+        }
+    }
+    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
+    let slot =
+        unsafe { boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size) }?;
+    // SAFETY: Preconditions above guarantee zero rollback; `slot` has `layout.payload_offset + N * 8`
+    // bytes aligned to `BOX_ALIGNMENT`, and `!activation.objects_is_full()` was checked by caller.
+    unsafe {
+        *shape_rc_ptr = shape_rc + 1;
+        if has_obj {
+            for &b in &bits {
+                if b.cast_signed() >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed() {
+                    let p = ((b & JsValue::JIT_POINTER_MASK) as usize
+                        + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+                    *p += 1;
+                }
+            }
+        }
+        ptr::copy_nonoverlapping(
+            tpl.words.as_ptr().cast::<u8>(),
+            slot.as_ptr(),
+            tpl.layout.payload_offset,
+        );
+        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
+        slot.as_ptr()
+            .add(tpl.storage_data_offset)
+            .cast::<*mut u8>()
+            .write(payload);
+        let dst_slots = payload.cast::<u64>();
+        for (idx, &b) in bits.iter().enumerate() {
+            dst_slots.add(idx).write(b);
+        }
+        let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+        Some(activation.push_object_bits_unrooted(obj_bits))
+    }
+}
+
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
 /// `JsValue` into `activation.roots` and returning null if the root table is
@@ -12245,6 +12432,39 @@ pub(super) extern "C" fn materialize_live_virtual_object(
         return ptr::null();
     }
     let template = unsafe { &*template };
+    if let Some(ref tpl) = template.inline_alloc {
+        // SAFETY: `values` holds `count` initialized `Value` pairs.
+        let fast = unsafe {
+            match count {
+                1 => try_alloc_ordinary_fast(activation_ref, tpl, [(*values).bits]),
+                4 => try_alloc_ordinary_fast(
+                    activation_ref,
+                    tpl,
+                    [
+                        (*values).bits,
+                        (*values.add(1)).bits,
+                        (*values.add(2)).bits,
+                        (*values.add(3)).bits,
+                    ],
+                ),
+                5 => try_alloc_ordinary_fast(
+                    activation_ref,
+                    tpl,
+                    [
+                        (*values).bits,
+                        (*values.add(1)).bits,
+                        (*values.add(2)).bits,
+                        (*values.add(3)).bits,
+                        (*values.add(4)).bits,
+                    ],
+                ),
+                _ => None,
+            }
+        };
+        if let Some(ptr) = fast {
+            return ptr;
+        }
+    }
     let obj = unsafe { alloc_initialized_ordinary(template.final_shape.clone(), values, count) };
     activation_ref.push_object(obj)
 }
@@ -12267,6 +12487,12 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
         return ptr::null();
     }
     let template = unsafe { &*template };
+    if let Some(ref tpl) = template.inline_alloc
+        && let Some(ptr) =
+            unsafe { try_alloc_ordinary_fast(activation_ref, tpl, [v0_bits, v1_bits]) }
+    {
+        return ptr;
+    }
     let v0 = unsafe {
         Value {
             bits: v0_bits,
@@ -12310,6 +12536,12 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         return ptr::null();
     }
     let template = unsafe { &*template };
+    if let Some(ref tpl) = template.inline_alloc
+        && let Some(ptr) =
+            unsafe { try_alloc_ordinary_fast(activation_ref, tpl, [v0_bits, v1_bits, v2_bits]) }
+    {
+        return ptr;
+    }
     let v0 = unsafe {
         Value {
             bits: v0_bits,

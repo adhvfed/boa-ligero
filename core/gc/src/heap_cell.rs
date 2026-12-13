@@ -52,6 +52,16 @@ impl<T> HeapCell<T> {
         // for the entire lifetime of this exclusive reference.
         Some(f(unsafe { &mut *self.value.get() }))
     }
+
+    /// Returns a raw pointer to the inner value if no guarded borrow is active.
+    #[inline]
+    pub(crate) fn value_ptr_if_unborrowed(&self) -> *mut T {
+        if self.borrowed.get() {
+            std::ptr::null_mut()
+        } else {
+            self.value.get()
+        }
+    }
 }
 
 pub(crate) struct HeapBorrow<'a, T> {

@@ -565,6 +565,86 @@ impl JsObject {
     pub(crate) const JIT_ORDINARY_REALM_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
         + std::mem::offset_of!(OrdinaryFunction, realm)
         + crate::realm::Realm::JIT_INNER_OFFSET;
+
+    /// Builds a compile-time byte template for JIT-inlined allocation of an ordinary object
+    /// with `inline_slots` inline properties in `shape`.
+    pub(crate) fn jit_inline_ordinary_template(
+        shape: &Shape,
+        inline_slots: usize,
+    ) -> Option<JitInlineOrdinaryTemplate> {
+        #[repr(C, align(16))]
+        struct PrototypeBuf([u64; 32]);
+        const _: () = assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<PrototypeBuf>());
+
+        if inline_slots == 0
+            || inline_slots > ObjectStorage::MAX_INLINE_VALUES
+            || !VTableObject::<OrdinaryObject>::is_plain_zst()
+        {
+            return None;
+        }
+        let (shape_tag, shape_gc_ptr) = shape.jit_identity();
+        if shape_tag != Shape::JIT_SHARED_TAG || shape_gc_ptr == 0 {
+            return None;
+        }
+        let trailing_bytes = inline_slots * size_of::<JsValue>();
+        let layout =
+            boa_gc::jit::extended_box_layout::<VTableObject<OrdinaryObject>>(trailing_bytes)?;
+        let storage_data_offset = Self::JIT_PROPERTIES_OFFSET
+            + std::mem::offset_of!(PropertyMap, storage)
+            + ObjectStorage::DATA_OFFSET;
+        if layout.payload_offset > size_of::<PrototypeBuf>()
+            || !layout.payload_offset.is_multiple_of(size_of::<u64>())
+            || !storage_data_offset.is_multiple_of(size_of::<u64>())
+            || storage_data_offset >= layout.payload_offset
+        {
+            return None;
+        }
+        let mut buf = PrototypeBuf([0u64; 32]);
+        let base = NonNull::from(&mut buf).cast::<u8>();
+        // SAFETY: `buf` is 16-byte aligned and holds at least `layout.payload_offset` bytes.
+        // `VTableObject<OrdinaryObject>` is a plain ZST with identical layout and GC semantics
+        // to `ErasedVTableObject`. `shape_copy` is bitwise-copied into the raw byte template and
+        // never dropped, leaving `shape`'s reference count unchanged; `IndexedProperties::default()`
+        // is an empty static `ThinVec` with no heap allocation.
+        unsafe {
+            let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
+                VTableObject<OrdinaryObject>,
+                ErasedVTableObject,
+            >(base);
+            let shape_copy = std::ptr::read(shape);
+            VTableObject::write_parts_in_place(
+                dst,
+                &ORDINARY_INTERNAL_METHODS,
+                shape_copy,
+                ObjectStorage::jit_inline_prototype(inline_slots),
+                IndexedProperties::default(),
+                true,
+                OrdinaryObject,
+            );
+        }
+        let word_count = layout.payload_offset / size_of::<u64>();
+        let words = buf.0[..word_count].to_vec().into_boxed_slice();
+        Some(JitInlineOrdinaryTemplate {
+            layout,
+            storage_data_offset,
+            shape_gc_ptr,
+            words,
+        })
+    }
+}
+
+/// Pre-baked header words and GC arena metadata for JIT-inlined allocation of an ordinary
+/// `VTableObject<OrdinaryObject>` with inline trailing property slots.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) struct JitInlineOrdinaryTemplate {
+    pub(crate) layout: boa_gc::jit::ExtendedBoxLayout,
+    pub(crate) storage_data_offset: usize,
+    pub(crate) shape_gc_ptr: usize,
+    pub(crate) words: Box<[u64]>,
 }
 
 impl JsObject {
