@@ -1180,7 +1180,7 @@ impl ByteCompiler<'_> {
                 // ii. If replacing the FunctionDeclaration f with a VariableStatement that has F
                 //     as a BindingIdentifier would not produce any Early Errors
                 //     for func and parameterNames does not contain F, then
-                if !lexical_names.contains(&f) && !parameter_bindings.contains(&f) {
+                if !lexical_names.contains(&f) && !parameter_names.contains(&f) {
                     // 1. NOTE: A var binding for F is only instantiated here if it is neither a
                     //    VarDeclaredName, the name of a formal parameter, or another FunctionDeclaration.
 

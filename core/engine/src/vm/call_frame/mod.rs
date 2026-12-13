@@ -886,6 +886,14 @@ impl CallFrame {
         self.cold_mut().disposable_resources.get_or_insert_default()
     }
 
+    /// Returns `true` if the currently executing instruction is in strict mode
+    /// (including strict subranges such as class bodies inside sloppy code).
+    #[inline]
+    pub(crate) fn is_strict(&self) -> bool {
+        self.code_block.strict()
+            || (self.code_block.has_strict_ranges() && self.code_block.is_strict_pc(self.pc))
+    }
+
     /// Returns the index of `this` in the stack.
     pub(crate) fn this_index(&self) -> usize {
         self.fp as usize + self.this_offset as usize

@@ -112,9 +112,9 @@ impl SetName {
             return Ok(());
         };
 
+        let strict = context.vm.frame().is_strict();
         let code_block = context.vm.frame().code_block();
         let mut binding_locator = code_block.bindings[usize::from(index)].clone();
-        let strict = code_block.strict();
 
         context.find_runtime_binding(&mut binding_locator)?;
 
@@ -176,7 +176,7 @@ impl SetNameGlobal {
         // Binding now lives outside the global object (a `with` scope rebound
         // it). Defer to the ordinary slow path so the spec semantics hold.
         let value = context.vm.get_register(value.into()).clone();
-        let strict = context.vm.frame().code_block().strict();
+        let strict = context.vm.frame().is_strict();
         verify_initialized(&binding_locator, context)?;
         context.set_binding(&binding_locator, value, strict)?;
         Ok(())
@@ -216,7 +216,7 @@ impl SetNameGlobal {
         // Slow path: missing IC entry, accessor slot, or prototype slot.
         // Run the ordinary `[[Set]]` so the cache can be seeded for a
         // subsequent fast path.
-        let strict = context.vm.frame().code_block().strict();
+        let strict = context.vm.frame().is_strict();
         let name = ic.name.clone();
         let key: PropertyKey = name.clone().into();
 
@@ -281,7 +281,7 @@ impl SetNameByLocator {
                 SetNameGlobal::set_global(value, ic_index.into(), context)
             }
             BindingReference::Locator(mut binding_locator) => {
-                let strict = context.vm.frame().code_block.strict();
+                let strict = context.vm.frame().is_strict();
                 let value = context.vm.get_register(value.into()).clone();
 
                 if context.is_absent_binding(&binding_locator) {
@@ -347,7 +347,7 @@ fn verify_initialized(locator: &BindingLocator, context: &mut Context) -> JsResu
 
     if !context.is_initialized_binding(locator)? {
         let key = locator.name();
-        let strict = context.vm.frame().code_block.strict();
+        let strict = context.vm.frame().is_strict();
 
         let message = match locator.scope() {
             BindingLocatorScope::GlobalObject if strict => Some(format!(

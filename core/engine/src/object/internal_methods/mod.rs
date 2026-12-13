@@ -867,6 +867,13 @@ pub(crate) fn ordinary_get(
                     // 5. Assert: IsAccessorDescriptor(desc) is true.
                     // 6. Let getter be desc.[[Get]].
                     DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+                        if let Some(res) =
+                            crate::builtins::function::try_legacy_function_property_get(
+                                current, key, get, &receiver, context,
+                            )
+                        {
+                            return res;
+                        }
                         // 8. Return ? Call(getter, Receiver).
                         get.call(&receiver, &[], context)
                     }
@@ -981,6 +988,13 @@ pub(crate) fn ordinary_try_get(
                     // 5. Assert: IsAccessorDescriptor(desc) is true.
                     // 6. Let getter be desc.[[Get]].
                     DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+                        if let Some(res) =
+                            crate::builtins::function::try_legacy_function_property_get(
+                                current, key, get, &receiver, context,
+                            )
+                        {
+                            return res.map(Some);
+                        }
                         // 8. Return ? Call(getter, Receiver).
                         get.call(&receiver, &[], context).map(Some)
                     }

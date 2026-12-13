@@ -313,6 +313,7 @@ impl Eval {
             // TODO: Could give more information from previous shadow stack.
             SourcePath::Eval,
         );
+        compiler.code_block_flags |= crate::vm::CodeBlockFlags::IS_EVAL;
 
         // The code of a direct `eval` has the `this` of the code that calls it, which the
         // environments hold. An indirect `eval` runs in the global environment.

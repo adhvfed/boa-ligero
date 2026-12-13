@@ -302,6 +302,14 @@ impl<R> Parser<'_, R> {
     {
         self.cursor.set_identifier(identifier);
     }
+
+    /// Sets a base UTF-16 offset added to all reported linear positions.
+    pub fn set_linear_offset(&mut self, offset: usize)
+    where
+        R: ReadChar,
+    {
+        self.cursor.set_linear_offset(offset);
+    }
 }
 
 /// Parses a full script.

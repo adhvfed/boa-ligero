@@ -321,6 +321,12 @@ where
         self.identifier = identifier;
     }
 
+    /// Sets a base UTF-16 offset added to all reported linear positions.
+    #[inline]
+    pub(super) fn set_linear_offset(&mut self, offset: usize) {
+        self.buffered_lexer.set_linear_offset(offset);
+    }
+
     /// Get the identifier for a tagged template.
     #[inline]
     pub(super) fn tagged_template_identifier(&mut self) -> u64 {

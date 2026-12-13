@@ -74,6 +74,56 @@ impl UnmappedArguments {
         // 9. Return obj.
         obj
     }
+
+    /// Creates a legacy `Function.prototype.arguments` unmapped Arguments object with
+    /// a writable, configurable, non-enumerable `callee` data property pointing to `func`.
+    pub(crate) fn new_legacy(
+        func: &JsObject,
+        arguments_list: &[JsValue],
+        context: &mut Context,
+    ) -> JsObject {
+        use crate::{JsSymbol, js_string, property::Attribute};
+
+        let len = arguments_list.len();
+        let values_function = context.intrinsics().objects().array_prototype_values();
+        let obj = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            context.intrinsics().constructors().object().prototype(),
+            Self,
+        );
+        let non_enum = Attribute::WRITABLE | Attribute::CONFIGURABLE;
+        obj.insert_property(
+            js_string!("length"),
+            PropertyDescriptor::builder()
+                .value(len)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true)
+                .build(),
+        );
+        obj.insert_property(
+            JsSymbol::iterator(),
+            PropertyDescriptor::builder()
+                .value(values_function)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true)
+                .build(),
+        );
+        obj.insert_property(
+            js_string!("callee"),
+            PropertyDescriptor::builder()
+                .value(func.clone())
+                .writable(non_enum.writable())
+                .enumerable(false)
+                .configurable(non_enum.configurable())
+                .build(),
+        );
+        obj.borrow_mut()
+            .properties_mut()
+            .override_indexed_properties(arguments_list.iter().cloned().collect());
+        obj.upcast()
+    }
 }
 
 /// `MappedArguments` represents an Arguments exotic object.

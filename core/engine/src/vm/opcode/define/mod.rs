@@ -83,7 +83,7 @@ impl DefInitVar {
     ) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let frame = context.vm.frame();
-        let strict = frame.code_block.strict();
+        let strict = frame.is_strict();
         let mut binding_locator = frame.code_block.bindings[usize::from(index)].clone();
 
         if context.is_absent_binding(&binding_locator) {

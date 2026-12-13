@@ -126,6 +126,10 @@ impl<R> Lexer<R> {
         self.cursor.set_module(module);
     }
 
+    pub(super) fn set_linear_offset(&mut self, offset: usize) {
+        self.cursor.set_linear_offset(offset);
+    }
+
     /// Creates a new lexer.
     pub fn new(reader: R) -> Self
     where

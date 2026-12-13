@@ -414,6 +414,11 @@ where
         self.last_linear_pos
     }
 
+    pub(super) fn set_linear_offset(&mut self, offset: usize) {
+        self.lexer.set_linear_offset(offset);
+        self.last_linear_pos = LinearPosition::new(offset);
+    }
+
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.lexer.take_source()
     }

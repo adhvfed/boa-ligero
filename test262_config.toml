@@ -18,9 +18,6 @@ features = [
     # Source Phase Imports
     # test262 special specifier
     "source-phase-imports-module-source",
-
-    ### Non-standard
-    "caller",
 ]
 
 tests = [

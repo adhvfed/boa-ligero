@@ -281,6 +281,7 @@ impl ByteCompiler<'_> {
         // 11.2.2 Strict Mode Code - <https://tc39.es/ecma262/#sec-strict-mode-code>
         //  - All parts of a ClassDeclaration or a ClassExpression are strict mode code.
         let strict = self.strict();
+        let strict_range_start = (!strict).then(|| self.next_opcode_location().as_u32());
         self.code_block_flags |= CodeBlockFlags::STRICT;
 
         let class_name = class
@@ -978,6 +979,13 @@ impl ByteCompiler<'_> {
             self.bytecode.emit_throw(error.variable());
             self.register_allocator.dealloc(error);
             self.patch_jump(class_defined);
+        }
+
+        if let Some(start) = strict_range_start {
+            let end = self.next_opcode_location().as_u32();
+            if end > start {
+                self.strict_ranges.push((start, end));
+            }
         }
 
         if let Some(dst) = dst {

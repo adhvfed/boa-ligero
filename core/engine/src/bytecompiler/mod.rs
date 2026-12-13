@@ -535,7 +535,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) lexical_scope: Scope,
 
     pub(crate) current_open_environments_count: u32,
-    code_block_flags: CodeBlockFlags,
+    pub(crate) code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
     pub(crate) ic: Vec<InlineCache>,
     pub(crate) element_ic: Vec<ElementIC>,
@@ -594,6 +594,10 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) global_lexs: Vec<u32>,
     pub(crate) global_fns: Vec<GlobalFunctionBinding>,
     pub(crate) global_vars: Vec<u32>,
+
+    /// Strict bytecode PC subranges `(start, end)` emitted inside a sloppy code block
+    /// (for class heritage expressions and computed property names).
+    pub(crate) strict_ranges: ThinVec<(u32, u32)>,
 
     #[cfg(feature = "annex-b")]
     pub(crate) annex_b_function_names: Vec<Sym>,
@@ -729,6 +733,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_lexs: Vec::new(),
             global_fns: Vec::new(),
             global_vars: Vec::new(),
+            strict_ranges: ThinVec::new(),
         }
     }
 
@@ -3508,6 +3513,10 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
 
+        if !self.strict_ranges.is_empty() {
+            self.code_block_flags |= CodeBlockFlags::HAS_STRICT_RANGES;
+        }
+
         let mut code = CodeBlock {
             length: self.length,
             register_count,
@@ -3522,6 +3531,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             constants: self.constants,
             bindings: self.bindings.into_boxed_slice(),
             handlers: self.handlers,
+            strict_ranges: self.strict_ranges,
             flags: Cell::new(self.code_block_flags),
             ic: self.ic.into_boxed_slice(),
             pure_function_plan: std::cell::OnceCell::new(),

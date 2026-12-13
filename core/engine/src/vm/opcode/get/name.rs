@@ -312,7 +312,7 @@ impl GetLocator {
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
         context.find_runtime_binding(&mut binding_locator)?;
 
-        if context.vm.frame().code_block.strict() && binding_locator.is_global() {
+        if context.vm.frame().is_strict() && binding_locator.is_global() {
             let name = binding_locator.name().clone();
             let object = context.global_object();
             if !object.has_property(PropertyKey::from(name.clone()), context)? {
@@ -351,7 +351,7 @@ impl GetLocatorGlobal {
             && binding.is_global()
             && !frame.realm.is_global_lex_shadowed(binding.name())
         {
-            if context.vm.frame().code_block.strict() {
+            if context.vm.frame().is_strict() {
                 let object = context.global_object();
                 let ic = &context.vm.frame().code_block.ic[ic_index as usize];
                 let found_in_ic = ic.get(object.borrow().shape()).is_some();
@@ -373,7 +373,7 @@ impl GetLocatorGlobal {
 
         let mut binding_locator = context.vm.frame().code_block.bindings[binding_index].clone();
         context.find_runtime_binding(&mut binding_locator)?;
-        if context.vm.frame().code_block.strict() && binding_locator.is_global() {
+        if context.vm.frame().is_strict() && binding_locator.is_global() {
             let name = binding_locator.name().clone();
             let object = context.global_object();
             if !object.has_property(PropertyKey::from(name.clone()), context)? {

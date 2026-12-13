@@ -13,6 +13,7 @@ pub(super) struct Cursor<R> {
     strict: bool,
     peeked: [Option<u32>; 4],
     source_collector: SourceText,
+    linear_offset: usize,
     identifier_buffer: String,
     string_buffer: Vec<u16>,
 }
@@ -33,7 +34,13 @@ impl<R> Cursor<R> {
     /// Gets the current linear position of the cursor in the source code.
     #[inline]
     pub(super) fn linear_pos(&self) -> LinearPosition {
-        self.source_collector.cur_linear_position()
+        LinearPosition::new(self.linear_offset + self.source_collector.cur_linear_position().pos())
+    }
+
+    /// Sets a base UTF-16 offset added to all reported linear positions.
+    #[inline]
+    pub(super) fn set_linear_offset(&mut self, offset: usize) {
+        self.linear_offset = offset;
     }
 
     pub(super) fn take_source(&mut self) -> SourceText {
@@ -88,6 +95,7 @@ impl<R: ReadChar> Cursor<R> {
                 0 => SourceText::default(),
                 len => SourceText::with_capacity(len),
             },
+            linear_offset: 0,
             identifier_buffer: String::new(),
             string_buffer: Vec::new(),
             iter: inner,

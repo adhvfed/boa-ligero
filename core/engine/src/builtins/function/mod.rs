@@ -734,12 +734,14 @@ impl BuiltInFunctionObject {
     #[inline(never)]
     fn parse_dynamic_parameters(
         source: &[u16],
+        linear_offset: usize,
         generator: bool,
         r#async: bool,
         context: &mut Context,
     ) -> JsResult<FormalParameterList> {
         let mut parser = Parser::new(Source::from_utf16(source));
         parser.set_identifier(context.next_parser_identifier());
+        parser.set_linear_offset(linear_offset);
         Ok(parser
             .parse_formal_parameters(&mut context.interner_mut(), generator, r#async)
             .map_err(|e| match e {
@@ -755,12 +757,14 @@ impl BuiltInFunctionObject {
     #[inline(never)]
     fn parse_dynamic_body(
         source: &[u16],
+        linear_offset: usize,
         generator: bool,
         r#async: bool,
         context: &mut Context,
     ) -> JsResult<FunctionBody> {
         let mut parser = Parser::new(Source::from_utf16(source));
         parser.set_identifier(context.next_parser_identifier());
+        parser.set_linear_offset(linear_offset);
         Ok(parser
             .parse_function_body(&mut context.interner_mut(), generator, r#async)
             .map_err(|e| match e {
@@ -849,6 +853,14 @@ impl BuiltInFunctionObject {
             context,
         )?;
 
+        let prefix = match (r#async, generator) {
+            (true, true) => "async function*",
+            (true, false) => "async function",
+            (false, true) => "function*",
+            (false, false) => "function",
+        };
+        let param_linear_offset = prefix.len() + " anonymous(".len();
+
         let (param_u16, parameters) = if param_list.is_empty() {
             (Vec::new(), FormalParameterList::default())
         } else {
@@ -871,8 +883,13 @@ impl BuiltInFunctionObject {
             .collect::<Vec<_>>();
             // 17. Let parameters be ParseText(StringToCodePoints(P), parameterSym).
             // 18. If parameters is a List of errors, throw a SyntaxError exception.
-            let parameters =
-                Self::parse_dynamic_parameters(&param_u16, generator, r#async, context)?;
+            let parameters = Self::parse_dynamic_parameters(
+                &param_u16,
+                param_linear_offset,
+                generator,
+                r#async,
+                context,
+            )?;
 
             // It is a Syntax Error if FormalParameters Contains YieldExpression is true.
             if generator && contains(&parameters, ContainsSymbol::YieldExpression) {
@@ -912,7 +929,14 @@ impl BuiltInFunctionObject {
 
             // 19. Let body be ParseText(StringToCodePoints(bodyParseString), bodySym).
             // 20. If body is a List of errors, throw a SyntaxError exception.
-            let body = Self::parse_dynamic_body(&body_parse, generator, r#async, context)?;
+            let body_linear_offset = param_linear_offset + param_u16.len() + "\n) {".len();
+            let body = Self::parse_dynamic_body(
+                &body_parse,
+                body_linear_offset,
+                generator,
+                r#async,
+                context,
+            )?;
 
             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with argument « »
             // is false unless the source text containing ScriptBody is eval code that is being
@@ -1018,12 +1042,6 @@ impl BuiltInFunctionObject {
         }
 
         let in_with = context.vm.frame().environments.has_object_environment();
-        let prefix = match (r#async, generator) {
-            (true, true) => "async function*",
-            (true, false) => "async function",
-            (false, true) => "function*",
-            (false, false) => "function",
-        };
         let mut source_u16 = Vec::with_capacity(
             prefix.len()
                 + " anonymous(".len()
@@ -1771,4 +1789,149 @@ fn function_construct(
     );
 
     Ok(CallValue::Ready)
+}
+
+/// Legacy sloppy-mode reflection for `Function.prototype.caller` and `Function.prototype.arguments`.
+///
+/// Keeps `Function.prototype.caller` and `Function.prototype.arguments` as `%ThrowTypeError%`
+/// accessors (preserving all ECMA-262 descriptor and invariant checks) while returning the legacy
+/// `caller` / `arguments` values when accessed on an ordinary non-strict, non-arrow, non-method,
+/// non-async, non-generator, non-class function through `Function.prototype`.
+pub(crate) fn try_legacy_function_property_get(
+    holder: &JsObject,
+    key: &PropertyKey,
+    getter: &JsValue,
+    receiver: &JsValue,
+    context: &mut crate::object::internal_methods::InternalMethodPropertyContext<'_>,
+) -> Option<JsResult<JsValue>> {
+    use crate::object::shape::slot::SlotAttributes;
+    use boa_macros::js_str;
+
+    let PropertyKey::String(key_str) = key else {
+        return None;
+    };
+    let is_caller = *key_str == js_str!("caller");
+    let is_arguments = !is_caller && *key_str == js_str!("arguments");
+    if !is_caller && !is_arguments {
+        return None;
+    }
+
+    let getter_obj = getter.as_object()?;
+    let current_thrower = context.intrinsics().objects().throw_type_error();
+    let recv_realm_if_eligible = receiver.as_object().and_then(|recv_obj| {
+        let func = recv_obj.downcast_ref::<OrdinaryFunction>()?;
+        let code = func.codeblock();
+        let eligible = code.has_prototype_property()
+            && !code.strict()
+            && !code.is_class_constructor()
+            && !code.is_async()
+            && !code.is_generator();
+        eligible.then(|| func.realm().clone())
+    });
+
+    let is_thrower = JsObject::equals(&getter_obj, &current_thrower)
+        || recv_realm_if_eligible.as_ref().is_some_and(|realm| {
+            JsObject::equals(
+                &getter_obj,
+                &realm.intrinsics().objects().throw_type_error(),
+            )
+        });
+    if !is_thrower {
+        return None;
+    }
+
+    // Never cache `Function.prototype`'s `caller`/`arguments` getter in inline caches so
+    // polymorphic sites mixing strict and sloppy functions always re-check eligibility.
+    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+
+    let recv_realm = recv_realm_if_eligible?;
+    let is_func_proto = JsObject::equals(
+        holder,
+        &context.intrinsics().constructors().function().prototype(),
+    ) || JsObject::equals(
+        holder,
+        &recv_realm
+            .intrinsics()
+            .constructors()
+            .function()
+            .prototype(),
+    );
+    if !is_func_proto {
+        return None;
+    }
+
+    let recv_obj = receiver.as_object()?;
+    if is_caller {
+        Some(Ok(legacy_function_caller(&recv_obj, &recv_realm, context)))
+    } else {
+        Some(Ok(legacy_function_arguments(&recv_obj, context)))
+    }
+}
+
+fn legacy_function_caller(
+    target_fn: &JsObject,
+    target_realm: &Realm,
+    context: &Context,
+) -> JsValue {
+    let mut frames = context.vm.frames.iter().rev();
+
+    // Find the most recent (innermost) active invocation of `target_fn`.
+    let mut found = false;
+    for frame in &mut frames {
+        if let Some(func_obj) = context.vm.stack.get_function(frame)
+            && JsObject::equals(&func_obj, target_fn)
+        {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return JsValue::null();
+    }
+
+    // Inspect the caller frame directly below `target_fn`, skipping `eval` frames.
+    for caller_frame in frames {
+        if caller_frame.code_block.is_eval() {
+            continue;
+        }
+        let Some(caller_obj) = context.vm.stack.get_function(caller_frame) else {
+            return JsValue::null();
+        };
+        let Some(caller_func) = caller_obj.downcast_ref::<OrdinaryFunction>() else {
+            return JsValue::null();
+        };
+        let caller_code = caller_func.codeblock();
+        if caller_code.strict()
+            || caller_code.is_async()
+            || caller_code.is_generator()
+            || caller_code.is_class_constructor()
+            || *caller_func.realm() != *target_realm
+        {
+            return JsValue::null();
+        }
+        drop(caller_func);
+        return caller_obj.into();
+    }
+
+    JsValue::null()
+}
+
+fn legacy_function_arguments(target_fn: &JsObject, context: &mut Context) -> JsValue {
+    let args_vec = {
+        let mut matched_args = None;
+        for frame in context.vm.frames.iter().rev() {
+            if let Some(func_obj) = context.vm.stack.get_function(frame)
+                && JsObject::equals(&func_obj, target_fn)
+            {
+                matched_args = Some(context.vm.stack.get_arguments(frame).to_vec());
+                break;
+            }
+        }
+        matched_args
+    };
+
+    match args_vec {
+        Some(args) => arguments::UnmappedArguments::new_legacy(target_fn, &args, context).into(),
+        None => JsValue::null(),
+    }
 }

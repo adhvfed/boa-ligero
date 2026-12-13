@@ -185,6 +185,12 @@ bitflags! {
         /// [`DeclarativeEnvironment`](crate::environments::DeclarativeEnvironment).
         const HAS_SLOPPY_DIRECT_EVAL = 0b100_0000_0000;
 
+        /// This code block was compiled for `eval` (direct or indirect).
+        const IS_EVAL = 0b1000_0000_0000;
+
+        /// This sloppy code block contains strict bytecode PC ranges (e.g. class bodies).
+        const HAS_STRICT_RANGES = 0b1_0000_0000_0000;
+
         /// Trace instruction execution to `stdout`.
         #[cfg(feature = "trace")]
         const TRACEABLE = 0b1000_0000_0000_0000;
@@ -334,6 +340,11 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) handlers: ThinVec<Handler>,
 
+    /// Strict bytecode PC ranges `(start_pc, end_pc)` inside an otherwise sloppy code block
+    /// (e.g. class heritage expressions and computed property names).
+    #[unsafe_ignore_trace]
+    pub(crate) strict_ranges: ThinVec<(u32, u32)>,
+
     /// Named-property inline caches (by-name PIC, 4-way polymorphic).
     pub(crate) ic: Box<[InlineCache]>,
 
@@ -466,6 +477,7 @@ impl CodeBlock {
             #[cfg(not(feature = "trace"))]
             call_entry: Cell::new(CallEntry::default()),
             handlers: ThinVec::default(),
+            strict_ranges: ThinVec::default(),
             ic: Box::default(),
             pure_function_plan: OnceCell::new(),
             pure_loop_plans: OnceCell::new(),
@@ -562,6 +574,23 @@ impl CodeBlock {
     /// Check if the function is in strict mode.
     pub(crate) fn strict(&self) -> bool {
         self.flags.get().contains(CodeBlockFlags::STRICT)
+    }
+
+    /// Check if this code block was compiled for `eval`.
+    pub(crate) fn is_eval(&self) -> bool {
+        self.flags.get().contains(CodeBlockFlags::IS_EVAL)
+    }
+
+    /// Check if this sloppy code block has strict bytecode PC subranges.
+    pub(crate) fn has_strict_ranges(&self) -> bool {
+        self.flags.get().contains(CodeBlockFlags::HAS_STRICT_RANGES)
+    }
+
+    /// Check if bytecode execution at `pc` (post-decode) lies inside a strict subrange.
+    pub(crate) fn is_strict_pc(&self, pc: u32) -> bool {
+        self.strict_ranges
+            .iter()
+            .any(|&(start, end)| start < pc && pc <= end)
     }
 
     /// Indicates if the function is an expression and has a binding identifier.
