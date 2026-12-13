@@ -110,7 +110,7 @@ pub(super) unsafe fn return_register<const TAKE: bool>(
     completion: &mut Option<CompletionRecord>,
 ) -> bool {
     #[cfg(test)]
-    if context.vm.fused_register_returns_disabled {
+    if context.vm.disabled.fused_register_returns {
         return dispatch_canonical_cold(context, pc, completion);
     }
     if use_canonical(context) || context.vm.frame().construct() || !charge_extra(context, 2) {
@@ -336,7 +336,7 @@ mod tests {
     fn drive_with_budget(budget: usize, fused: bool) -> (bool, Option<JsValue>, Option<usize>) {
         let mut context = interpreter();
         eval(&mut context, RETURNS);
-        context.vm.fused_register_returns_disabled = !fused;
+        context.vm.disabled.fused_register_returns = !fused;
         context.set_instruction_budget(budget);
         let result = context.eval(Source::from_bytes("drive(3)"));
         let used = context.vm.fused_register_returns;

@@ -411,7 +411,7 @@ fn call_target(
     prepared: &Prepared,
 ) -> Option<ControlFlow<CompletionRecord>> {
     #[cfg(test)]
-    if context.vm.direct_forwarded_apply_disabled {
+    if context.vm.disabled.direct_forwarded_apply {
         return None;
     }
     let [target, _, receiver] = &prepared.operands;
@@ -768,7 +768,7 @@ mod tests {
         eval(&mut context, WRAPPERS);
         eval(&mut context, FORWARDERS);
         eval(&mut context, "build(2); forward(2)");
-        context.vm.direct_forwarded_apply_disabled = !direct;
+        context.vm.disabled.direct_forwarded_apply = !direct;
         context.set_instruction_budget(budget);
         let before = context.vm.direct_forwarded_apply_calls;
         let result = context.eval(Source::from_bytes("build(3) + forward(3)"));

@@ -9,7 +9,9 @@
 
 use std::time::{Duration, Instant};
 
+use cow_utils::CowUtils;
 use std::cell::Cell;
+use std::fmt::Write;
 
 use boa_gc::{Finalize, Trace};
 
@@ -78,22 +80,22 @@ fn run(program: &str, lean: bool, limits: Limits) -> Outcome {
         context.runtime_limits_mut().set_loop_iteration_limit(limit);
     }
     // With the collector running at every allocation, the programs get fewer values.
+    let filtered;
     let program = if STRESS {
-        program
-            .replace(
+        filtered = program.cow_replace(
                 "// Constants in an array literal",
                 "values = values.filter(function (v, i) { return i % 3 == 0 || i == 24; });\n// Constants in an array literal",
-            )
-            .replace("ints.length", "Math.min(ints.length, 8)")
+            );
+        filtered.cow_replace("ints.length", "Math.min(ints.length, 8)")
     } else {
-        program.to_owned()
+        std::borrow::Cow::Borrowed(program)
     };
     let source = format!("{PRELUDE}\n{program}\n;out.join('\\n');");
     let result = match context.eval(Source::from_bytes(&source)) {
-        Ok(value) => value
-            .to_string(&mut context)
-            .map(|text| text.to_std_string_escaped())
-            .unwrap_or_else(|error| format!("string conversion failed: {error}")),
+        Ok(value) => value.to_string(&mut context).map_or_else(
+            |error| format!("string conversion failed: {error}"),
+            |text| text.to_std_string_escaped(),
+        ),
         Err(error) => format!("uncaught: {error}"),
     };
     let outcome = Outcome {
@@ -501,10 +503,15 @@ fn random_program(seed: u64) -> String {
     for _ in 0..(3 + random.next(6)) {
         let variable = random.pick(&["a", "b", "c", "d"]);
         match random.next(5) {
-            0 => statements += &format!("{variable} = {};\n", random_expression(&mut random, 3)),
+            0 => writeln!(
+                statements,
+                "{variable} = {};",
+                random_expression(&mut random, 3)
+            ),
             1 => {
-                statements += &format!(
-                    "if ({}) {{ {variable} = {}; }} else {{ {} }}\n",
+                writeln!(
+                    statements,
+                    "if ({}) {{ {variable} = {}; }} else {{ {} }}",
                     random_expression(&mut random, 2),
                     random_expression(&mut random, 2),
                     format_args!(
@@ -515,22 +522,25 @@ fn random_program(seed: u64) -> String {
                 )
             }
             2 => {
-                statements += &format!(
-                    "for (var i = 0; i < {}; i++) {{ {variable} = {}; if ({}) break; }}\n",
+                writeln!(
+                    statements,
+                    "for (var i = 0; i < {}; i++) {{ {variable} = {}; if ({}) break; }}",
                     1 + random.next(12),
                     random_expression(&mut random, 2),
                     random_expression(&mut random, 1)
                 )
             }
-            3 => statements += &format!("r.push({});\n", random_expression(&mut random, 3)),
+            3 => writeln!(statements, "r.push({});", random_expression(&mut random, 3)),
             _ => {
-                statements += &format!(
-                    "{variable} = {variable} {} {};\n",
+                writeln!(
+                    statements,
+                    "{variable} = {variable} {} {};",
                     random.pick(OPERATORS),
                     random.pick(LITERALS)
                 )
             }
         }
+        .expect("writing to a string cannot fail");
     }
     let mode = if random.next(2) == 0 {
         "'use strict';"

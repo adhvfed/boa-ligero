@@ -151,6 +151,17 @@ pub(crate) const JIT_PREEMPTION_ACTIVE_COUNTDOWN: i32 = 4_096;
 )]
 pub(crate) mod clock_probe;
 
+/// Interpreter fast paths disabled individually by differential tests.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct DisabledFastPaths {
+    #[cfg(not(feature = "trace"))]
+    pub(crate) fused_register_returns: bool,
+    #[cfg(not(feature = "trace"))]
+    pub(crate) direct_forwarded_apply: bool,
+    pub(crate) leaves: bool,
+}
+
 /// Virtual Machine.
 #[derive(Debug)]
 pub struct Vm {
@@ -262,8 +273,6 @@ pub struct Vm {
     pub(crate) direct_host_calls: u64,
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) fused_register_returns: u64,
-    #[cfg(all(test, not(feature = "trace")))]
-    pub(crate) fused_register_returns_disabled: bool,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
     pub(crate) boxed_register_hits: u64,
     #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -292,9 +301,6 @@ pub struct Vm {
     /// Forwarded `apply` calls that the entry made without the native `apply`.
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) direct_forwarded_apply_calls: u64,
-    /// Makes forwarded `apply` calls go through the native `apply`.
-    #[cfg(all(test, not(feature = "trace")))]
-    pub(crate) direct_forwarded_apply_disabled: bool,
 
     #[cfg(test)]
     pub(crate) pure_affine_loop_reductions: u64,
@@ -366,9 +372,8 @@ pub struct Vm {
     #[cfg(test)]
     pub(crate) pristine_species_results: std::cell::Cell<u64>,
 
-    /// Makes calls skip the leaf functions of built-ins, so that a test can compare them.
     #[cfg(test)]
-    pub(crate) leaves_disabled: bool,
+    pub(crate) disabled: DisabledFastPaths,
 
     #[cfg(test)]
     pub(crate) emotion_hash_fast_calls: u64,
@@ -1020,8 +1025,6 @@ impl Vm {
             direct_host_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             fused_register_returns: 0,
-            #[cfg(all(test, not(feature = "trace")))]
-            fused_register_returns_disabled: false,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
             boxed_register_hits: 0,
             #[cfg(all(test, feature = "jit", not(feature = "trace")))]
@@ -1044,8 +1047,6 @@ impl Vm {
             forwarded_initializer_calls: 0,
             #[cfg(all(test, not(feature = "trace")))]
             direct_forwarded_apply_calls: 0,
-            #[cfg(all(test, not(feature = "trace")))]
-            direct_forwarded_apply_disabled: false,
             #[cfg(test)]
             pure_affine_loop_reductions: 0,
             #[cfg(test)]
@@ -1091,7 +1092,7 @@ impl Vm {
             #[cfg(test)]
             pristine_species_results: std::cell::Cell::new(0),
             #[cfg(test)]
-            leaves_disabled: false,
+            disabled: DisabledFastPaths::default(),
             #[cfg(test)]
             emotion_hash_fast_calls: 0,
         }

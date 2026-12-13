@@ -397,7 +397,7 @@ pub(crate) fn run_leaf(
     context: &mut Context,
 ) -> bool {
     #[cfg(test)]
-    if context.vm.leaves_disabled {
+    if context.vm.disabled.leaves {
         return false;
     }
     // The same limits as for a call that runs the built-in.

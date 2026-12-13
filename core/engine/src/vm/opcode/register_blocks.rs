@@ -656,8 +656,7 @@ mod tests {
             .expect("the hot loop installs register blocks");
         let interpreter_bytes = code.bytecode.interpreter_bytes();
         let mut method_reads = 0;
-        let mut iter = InstructionIterator::new(&code.bytecode);
-        while let Some((pc, _, _)) = iter.next() {
+        for (pc, _, _) in InstructionIterator::new(&code.bytecode) {
             if super::super::call_operands::is_method_read(Opcode::decode(interpreter_bytes[pc])) {
                 method_reads += 1;
                 for run in &blocks.runs {

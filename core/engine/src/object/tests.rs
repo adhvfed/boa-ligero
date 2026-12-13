@@ -323,7 +323,7 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
         let vals: Vec<JsValue> = (0..count).map(|k| JsValue::from((k + 10) as i32)).collect();
         let obj = JsObject::from_shape_and_values(shape.clone(), vals.into_iter(), OrdinaryObject);
         let raw = obj.into_raw();
-        let base = raw.as_ptr().cast::<u8>();
+        let base = raw.as_ptr();
         let live_words = unsafe { std::slice::from_raw_parts(base.cast::<u64>(), tpl.words.len()) };
         for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
             let off = idx * size_of::<u64>();
@@ -371,7 +371,7 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
         IndexedProperties::dense_i32(DenseI32Vec::new()),
     );
     let raw = obj.into_raw();
-    let base = raw.as_ptr().cast::<u8>();
+    let base = raw.as_ptr();
     let live_words = unsafe { std::slice::from_raw_parts(base.cast::<u64>(), tpl.words.len()) };
     for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
         let off = idx * size_of::<u64>();

@@ -60,7 +60,7 @@ pub(crate) fn run_with_and_without_leaves(script: &str) -> u64 {
         .eval(Source::from_bytes(script))
         .expect("the script must not throw");
     let mut without = Context::default();
-    without.vm.leaves_disabled = true;
+    without.vm.disabled.leaves = true;
     let actual = without
         .eval(Source::from_bytes(script))
         .expect("the script must not throw");

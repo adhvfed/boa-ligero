@@ -2828,15 +2828,12 @@ mod tests {
         unsafe fn read_tag(props: &IndexedProperties) -> i64 {
             (unsafe { read_raw(props) } as i64) & IndexedProperties::JIT_TAG_MASK
         }
-        unsafe fn read_hdr(props: &IndexedProperties) -> *const u8 {
+        unsafe fn read_hdr(props: &IndexedProperties) -> *const usize {
             ((unsafe { read_raw(props) } as i64) & IndexedProperties::JIT_PTR_MASK) as usize
-                as *const u8
+                as *const usize
         }
-        unsafe fn read_len(hdr: *const u8) -> usize {
-            unsafe {
-                *hdr.add(IndexedProperties::JIT_THIN_VEC_LEN_OFFSET)
-                    .cast::<usize>()
-            }
+        unsafe fn read_len(hdr: *const usize) -> usize {
+            unsafe { *hdr.byte_add(IndexedProperties::JIT_THIN_VEC_LEN_OFFSET) }
         }
 
         // Empty DenseI32
@@ -2854,7 +2851,7 @@ mod tests {
             let hdr = read_hdr(&dense_i32);
             assert_eq!(read_len(hdr), 3);
             let data = hdr
-                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .byte_add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
                 .cast::<i32>();
             assert_eq!(*data.add(0), 11);
             assert_eq!(*data.add(1), -22);
@@ -2862,18 +2859,21 @@ mod tests {
         }
 
         // Empty & non-empty DenseF64
-        let empty_f64 = IndexedProperties::dense_f64(super::ThinVec::new());
+        let empty_floats = IndexedProperties::dense_f64(super::ThinVec::new());
         unsafe {
-            assert_eq!(read_tag(&empty_f64), IndexedProperties::JIT_DENSE_F64_TAG);
-            assert_eq!(read_len(read_hdr(&empty_f64)), 0);
+            assert_eq!(
+                read_tag(&empty_floats),
+                IndexedProperties::JIT_DENSE_F64_TAG
+            );
+            assert_eq!(read_len(read_hdr(&empty_floats)), 0);
         }
-        let dense_f64 = IndexedProperties::dense_f64(thin_vec![1.5, -2.25]);
+        let floats = IndexedProperties::dense_f64(thin_vec![1.5, -2.25]);
         unsafe {
-            assert_eq!(read_tag(&dense_f64), IndexedProperties::JIT_DENSE_F64_TAG);
-            let hdr = read_hdr(&dense_f64);
+            assert_eq!(read_tag(&floats), IndexedProperties::JIT_DENSE_F64_TAG);
+            let hdr = read_hdr(&floats);
             assert_eq!(read_len(hdr), 2);
             let data = hdr
-                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .byte_add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
                 .cast::<f64>();
             assert_eq!((*data.add(0)).to_bits(), 1.5_f64.to_bits());
             assert_eq!((*data.add(1)).to_bits(), (-2.25_f64).to_bits());
@@ -2900,7 +2900,7 @@ mod tests {
             let hdr = read_hdr(&dense_el);
             assert_eq!(read_len(hdr), 2);
             let data = hdr
-                .add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
+                .byte_add(IndexedProperties::JIT_THIN_VEC_DATA_OFFSET)
                 .cast::<u64>();
             assert_eq!(*data.add(0), JsValue::new(7).jit_bits());
             assert_eq!(*data.add(1), JsValue::from(true).jit_bits());
