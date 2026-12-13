@@ -236,10 +236,52 @@ pub(crate) fn get_relative_to_option(
             .into());
     };
     // Steps 7-12 are handled by temporal_rs
+    let s = relative_to_str.to_std_string_escaped();
+    validate_temporal_iso_annotations(&s)?;
     Ok(Some(RelativeTo::try_from_str_with_provider(
-        &relative_to_str.to_std_string_escaped(),
+        &s,
         context.timezone_provider(),
     )?))
+}
+
+/// Validates ISO 8601 bracketed annotations against ECMA-262 Temporal grammar rules:
+/// 1. Rejects legacy `"islamic"` / `"islamic-rgsa"` calendar annotations (only allowed in
+///    `Intl.DateTimeFormat`, not Temporal).
+/// 2. Ensures every `/`-separated component of a `TimeZoneIANAName` starts with `TZLeadingChar`
+///    (`[A-Za-z._]`), rejecting numeric-leading components like `[Bad/IANA/00]`.
+pub(crate) fn validate_temporal_iso_annotations(s: &str) -> JsResult<()> {
+    if calendar::is_unsupported_islamic_calendar(s) {
+        return Err(JsNativeError::range()
+            .with_message("Calendar identifier is not supported in Temporal.")
+            .into());
+    }
+    let Some(open) = s.find('[') else {
+        return Ok(());
+    };
+    let rest = &s[open + 1..];
+    let Some(close) = rest.find(']') else {
+        return Ok(());
+    };
+    let first = &rest[..close];
+    // The first annotation is a TimeZoneAnnotation iff it contains no `=` (key=value annotations
+    // always contain `=`).
+    if !first.contains('=') {
+        let tz = first.strip_prefix('!').unwrap_or(first);
+        if !tz.starts_with('+') && !tz.starts_with('-') && !tz.is_empty() {
+            for component in tz.split('/') {
+                let valid_lead = component
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'.' || *b == b'_');
+                if !valid_lead {
+                    return Err(JsNativeError::range()
+                        .with_message("Invalid IANA time zone annotation in Temporal string.")
+                        .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // 13.26 IsPartialTemporalObject ( object )

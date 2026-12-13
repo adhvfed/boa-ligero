@@ -104,6 +104,7 @@ pub(crate) struct DateTimeFormat {
     fieldset: CompositeFieldSet,
     formatter_preferences: DateTimeFormatterPreferences,
     formatter: DateTimeFormatter<CompositeFieldSet>,
+    weekday_formatter: Option<DateTimeFormatter<icu_datetime::fieldsets::DE>>,
     range_formatter: Option<DateRangeFormatter<CompositeFieldSet>>,
     day_period_names: Option<FixedCalendarDateTimeNames<Gregorian, TimeFieldSet>>,
     short_two_digit_year: bool,
@@ -811,6 +812,20 @@ pub(crate) fn create_date_time_format_with_tz(
     )
     .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
 
+    let weekday_formatter = if date_style.is_none()
+        && let Some(wd) = format_options.week_day
+        && format_options.to_length() != Some(wd.to_length())
+    {
+        DateTimeFormatter::try_new_with_buffer_provider(
+            context.intl_provider().erased_provider(),
+            formatter_preferences,
+            icu_datetime::fieldsets::DE::for_length(wd.to_length()),
+        )
+        .ok()
+    } else {
+        None
+    };
+
     let day_period_names =
         load_day_period_names(format_options.day_period, formatter_preferences, context)?;
 
@@ -833,6 +848,7 @@ pub(crate) fn create_date_time_format_with_tz(
         fieldset,
         formatter_preferences,
         formatter,
+        weekday_formatter,
         range_formatter: None,
         day_period_names,
         short_two_digit_year,
@@ -1416,14 +1432,48 @@ fn normalize_zero_offset_gmt(
     }
 }
 
+/// Normalize narrow no-break space (`\u{202f}`) before `dayPeriod` (`AM`/`PM`) to ASCII space
+/// consistently across all `DateTimeFormat` modes so skeleton and style formatters agree.
+fn normalize_day_period_space(parts: &mut [(&'static str, &'static str, String)]) {
+    for i in 1..parts.len() {
+        if parts[i].0 == "dayPeriod" && parts[i - 1].0 == LITERAL && parts[i - 1].2 == "\u{202f}" {
+            parts[i - 1].2 = " ".to_string();
+        }
+    }
+}
+
 /// Apply post-processing to single-datetime parts for ECMA-402 features that ICU4X's
 /// composite field sets don't express directly (flexible `dayPeriod`, partial time
 /// options without `hour`, expanded partial date+time options, 2-digit years, `h24` midnight).
 fn postprocess_single_parts(
     dtf: &DateTimeFormat,
+    date: Date<Iso>,
     time: Time,
     mut parts: Vec<(&'static str, &'static str, String)>,
 ) -> Vec<(&'static str, &'static str, String)> {
+    use writeable::Writeable;
+
+    // 0. Override weekday text when an explicit `weekday` length differs from the composite
+    //    date fieldset's length (e.g. `{ weekday: "short", month: "long", day: "numeric" }`).
+    if let Some(wd_formatter) = &dtf.weekday_formatter {
+        let mut wd_recorder = DateTimePartsRecorder::new();
+        if wd_formatter
+            .format(&date)
+            .write_to_parts(&mut wd_recorder)
+            .is_ok()
+            && let Some((_, _, wd_text)) = wd_recorder
+                .into_owned_parts()
+                .into_iter()
+                .find(|(k, _, _)| *k == "weekday")
+        {
+            for (kind, _, value) in &mut parts {
+                if *kind == "weekday" {
+                    value.clone_from(&wd_text);
+                }
+            }
+        }
+    }
+
     // 1. Flexible dayPeriod replacement / insertion.
     if let Some(dp_text) = dtf.format_day_period_text(time) {
         let mut replaced = false;
@@ -1520,6 +1570,27 @@ fn postprocess_single_parts(
     // 7. CLDR gmtZeroFormat ("GMT" instead of "GMT+0") for zero-offset localized GMT short.
     normalize_zero_offset_gmt(dtf, &mut parts);
 
+    // 8. Normalize narrow no-break space before `dayPeriod` (`AM`/`PM`) to ASCII space.
+    normalize_day_period_space(&mut parts);
+
+    // 9. When formatting explicit `numeric` month/day (not `dateStyle` and not `2-digit`),
+    //    strip a leading zero that ICU4X's short-date pattern may emit (e.g. `de`: `02.01.1970` -> `2.1.1970`).
+    if dtf.date_style.is_none() {
+        let strip_month = dtf.format_options.month == Some(options::Month::Numeric);
+        let strip_day = dtf.format_options.day == Some(options::Day::Numeric);
+        if strip_month || strip_day {
+            for (kind, _, value) in &mut parts {
+                if ((*kind == "month" && strip_month) || (*kind == "day" && strip_day))
+                    && value.len() == 2
+                    && value.as_bytes()[0] == b'0'
+                    && value.as_bytes()[1].is_ascii_digit()
+                {
+                    value.remove(0);
+                }
+            }
+        }
+    }
+
     parts
 }
 
@@ -1542,6 +1613,7 @@ fn partition_date_time_parts(
         .map_err(|_| js_error!(RangeError: "could not format date"))?;
     Ok(postprocess_single_parts(
         dtf,
+        zdt.date,
         zdt.time,
         recorder.into_owned_parts(),
     ))
@@ -1569,6 +1641,7 @@ fn partition_date_time_range_parts(
     // expanded partial date+time), compose startRange + locale range separator + endRange directly.
     let needs_custom_range = dtf.is_day_period_only()
         || dtf.expanded_date_fields
+        || dtf.weekday_formatter.is_some()
         || dtf.format_options.day_period.is_some()
         || (dtf.time_style.is_none()
             && dtf.format_options.hour.is_none()
@@ -1798,6 +1871,7 @@ fn partition_date_time_range_parts(
 
     normalize_fractional_second_separator(dtf, &mut parts);
     normalize_zero_offset_gmt(dtf, &mut parts);
+    normalize_day_period_space(&mut parts);
 
     Ok(parts)
 }
@@ -2176,6 +2250,20 @@ fn build_temporal_dtf(
     )
     .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
 
+    let weekday_formatter = if eff_date_style.is_none()
+        && let Some(wd) = eff_options.week_day
+        && eff_options.to_length() != Some(wd.to_length())
+    {
+        DateTimeFormatter::try_new_with_buffer_provider(
+            context.intl_provider().erased_provider(),
+            dtf.formatter_preferences,
+            icu_datetime::fieldsets::DE::for_length(wd.to_length()),
+        )
+        .ok()
+    } else {
+        None
+    };
+
     let day_period_names =
         load_day_period_names(eff_options.day_period, dtf.formatter_preferences, context)?;
 
@@ -2198,6 +2286,7 @@ fn build_temporal_dtf(
         fieldset,
         formatter_preferences: dtf.formatter_preferences,
         formatter,
+        weekday_formatter,
         range_formatter: None,
         day_period_names,
         short_two_digit_year,

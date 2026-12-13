@@ -949,7 +949,9 @@ pub(crate) fn to_temporal_time(
         JsVariant::String(str) => {
             // b. Let result be ? ParseTemporalTimeString(item).
             // c. Assert: IsValidTime(result.[[Hour]], result.[[Minute]], result.[[Second]], result.[[Millisecond]], result.[[Microsecond]], result.[[Nanosecond]]) is true.
-            let result = str.to_std_string_escaped().parse::<PlainTimeInner>()?;
+            let s = str.to_std_string_escaped();
+            super::validate_temporal_iso_annotations(&s)?;
+            let result = parse_plain_time_str(&s)?;
 
             let options = get_options_object(options)?;
             let _overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
@@ -963,6 +965,27 @@ pub(crate) fn to_temporal_time(
     }
 
     // 4. Return ! CreateTemporalTime(result.[[Hour]], result.[[Minute]], result.[[Second]], result.[[Millisecond]], result.[[Microsecond]], result.[[Nanosecond]]).
+}
+
+fn parse_plain_time_str(s: &str) -> JsResult<PlainTimeInner> {
+    match s.parse::<PlainTimeInner>() {
+        Ok(time) => Ok(time),
+        Err(err) => {
+            let msg = err.to_string();
+            let is_ambiguous = msg.contains("Time is ambiguous with MonthDay")
+                || msg.contains("Time is ambiguous with YearMonth");
+            if is_ambiguous
+                && !s.starts_with([' ', 'T', 't'])
+                && temporal_rs::parsed_intermediates::ParsedDate::month_day_from_utf8(s.as_bytes())
+                    .is_err()
+                && s.parse::<temporal_rs::PlainYearMonth>().is_err()
+                && let Ok(time) = format!("T{s}").parse::<PlainTimeInner>()
+            {
+                return Ok(time);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 /// A `PartialTime` represents partially filled `Time` fields.

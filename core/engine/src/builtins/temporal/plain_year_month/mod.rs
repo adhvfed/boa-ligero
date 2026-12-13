@@ -907,6 +907,15 @@ fn to_temporal_year_month(
         let resolved_options = get_options_object(&options)?;
         // e. Let overflow be ? GetTemporalOverflowOption(resolvedOptions).
         let overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?;
+        // ECMA-262 CalendarResolveFields: validate required fields (TypeError) before year range (RangeError).
+        let cf = &partial.calendar_fields;
+        if (cf.month.is_none() && cf.month_code.is_none())
+            || (cf.year.is_none() && (cf.era.is_none() || cf.era_year.is_none()))
+        {
+            return Err(JsNativeError::typ()
+                .with_message("Missing required calendar fields for PlainYearMonth.")
+                .into());
+        }
         // f. Let isoDate be ? CalendarYearMonthFromFields(calendar, fields, overflow).
         // g. Return ! CreateTemporalYearMonth(isoDate, calendar).
         return Ok(InnerYearMonth::from_partial(partial, overflow)?);
@@ -920,7 +929,9 @@ fn to_temporal_year_month(
     };
 
     // 4. Let result be ? ParseISODateTime(item, « TemporalYearMonthString »).
-    let result = InnerYearMonth::from_str(&ym_string.to_std_string_escaped())?;
+    let s = ym_string.to_std_string_escaped();
+    super::validate_temporal_iso_annotations(&s)?;
+    let result = InnerYearMonth::from_str(&s)?;
     // 5. Let calendar be result.[[Calendar]].
     // 6. If calendar is empty, set calendar to "iso8601".
     // 7. Set calendar to ? CanonicalizeCalendar(calendar).
@@ -998,7 +1009,9 @@ fn add_or_subtract_duration(
     let duration: Duration = if duration_like.is_object() {
         to_temporal_duration(duration_like, context)?
     } else if let Some(duration_string) = duration_like.as_string() {
-        Duration::from_str(duration_string.to_std_string_escaped().as_str())?
+        let s = duration_string.to_std_string_escaped();
+        super::duration::validate_duration_string(&s)?;
+        Duration::from_str(&s)?
     } else {
         return Err(JsNativeError::typ()
             .with_message("cannot handler string durations yet.")

@@ -1715,6 +1715,16 @@ pub(crate) fn to_temporal_datetime(
         let resolved_options = get_options_object(&options.unwrap_or_default())?;
         // g. Let result be ? InterpretTemporalDateTimeFields(calendarRec, fields, resolvedOptions).
         let overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?;
+        // ECMA-262 CalendarResolveFields: validate required fields (TypeError) before year/day range (RangeError).
+        let cf = &partial_dt.fields.calendar_fields;
+        if (cf.month.is_none() && cf.month_code.is_none())
+            || cf.day.is_none()
+            || (cf.year.is_none() && (cf.era.is_none() || cf.era_year.is_none()))
+        {
+            return Err(JsNativeError::typ()
+                .with_message("Missing required calendar fields for PlainDateTime.")
+                .into());
+        }
         return InnerDateTime::from_partial(partial_dt, overflow).map_err(Into::into);
     }
     // 4. Else,
@@ -1732,7 +1742,9 @@ pub(crate) fn to_temporal_datetime(
     // f. If calendar is empty, set calendar to "iso8601".
     // g. If IsBuiltinCalendar(calendar) is false, throw a RangeError exception.
     // h. Set calendar to CanonicalizeUValue("ca", calendar).
-    let date = string.to_std_string_escaped().parse::<InnerDateTime>()?;
+    let s = string.to_std_string_escaped();
+    super::validate_temporal_iso_annotations(&s)?;
+    let date = s.parse::<InnerDateTime>()?;
     // i. Perform ? GetTemporalOverflowOption(resolvedOptions).
     let resolved_options = get_options_object(&options.unwrap_or_default())?;
     let _ = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?;

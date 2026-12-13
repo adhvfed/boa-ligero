@@ -1393,8 +1393,9 @@ pub(crate) fn to_temporal_date(
     };
 
     // 4. Let result be ? ParseISODateTime(item, « TemporalDateTimeString[~Zoned] »).
-    let result = date_like_string
-        .to_std_string_escaped()
+    let s = date_like_string.to_std_string_escaped();
+    super::validate_temporal_iso_annotations(&s)?;
+    let result = s
         .parse::<InnerDate>()
         .map_err(|err| JsNativeError::range().with_message(err.to_string()))?;
 

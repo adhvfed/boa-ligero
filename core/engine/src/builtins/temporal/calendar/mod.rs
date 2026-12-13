@@ -76,7 +76,7 @@ pub(crate) fn to_temporal_calendar_identifier(calendar_like: &JsValue) -> JsResu
     Ok(calendar)
 }
 
-fn is_unsupported_islamic_calendar(s: &str) -> bool {
+pub(crate) fn is_unsupported_islamic_calendar(s: &str) -> bool {
     if s.eq_ignore_ascii_case("islamic") || s.eq_ignore_ascii_case("islamic-rgsa") {
         return true;
     }

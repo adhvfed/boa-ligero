@@ -664,7 +664,17 @@ fn to_temporal_month_day(
             .get(js_string!("year"), context)?
             .map(|v| {
                 let finite = v.to_finitef64(context)?;
-                Ok::<i32, JsError>(finite.as_integer_with_truncation::<i32>())
+                let y = finite.as_inner().trunc();
+                if calendar.kind() == AnyCalendarKind::Iso
+                    && (y < f64::from(i32::MIN) || y > f64::from(i32::MAX))
+                {
+                    // For ISO PlainMonthDay, `year` is only used to validate leap-year day overflow;
+                    // folding modulo 400 preserves exact ISO leap-year status without i32 saturation.
+                    let folded = (y.rem_euclid(400.0) as i32) + 2000;
+                    Ok::<i32, JsError>(folded)
+                } else {
+                    Ok::<i32, JsError>(finite.as_integer_with_truncation::<i32>())
+                }
             })
             .transpose()?;
 
@@ -696,8 +706,9 @@ fn to_temporal_month_day(
     // 5. Let calendar be result.[[Calendar]].
     // 6. If calendar is empty, set calendar to "iso8601".
     // 7. Set calendar to ? CanonicalizeCalendar(calendar).
-    let parse_record =
-        ParsedDate::month_day_from_utf8(md_string.to_std_string_escaped().as_bytes())?;
+    let s = md_string.to_std_string_escaped();
+    super::validate_temporal_iso_annotations(&s)?;
+    let parse_record = ParsedDate::month_day_from_utf8(s.as_bytes())?;
     // 8. Let resolvedOptions be ? GetOptionsObject(options).
     let options = get_options_object(options)?;
     // 9. Perform ? GetTemporalOverflowOption(resolvedOptions).

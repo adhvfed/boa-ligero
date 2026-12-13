@@ -1193,6 +1193,84 @@ pub(crate) fn to_temporal_duration(
     Ok(result)
 }
 
+/// Validates ISO 8601 duration strings for duplicate/out-of-order unit designators (e.g. `P1M2M`)
+/// and out-of-range integer components that would wrap `u64 -> i64` in `temporal_rs`.
+pub(crate) fn validate_duration_string(s: &str) -> JsResult<()> {
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .or_else(|| s.strip_prefix('\u{2212}'))
+        .unwrap_or(s);
+    let Some(mut body) = rest.strip_prefix('P').or_else(|| rest.strip_prefix('p')) else {
+        return Ok(());
+    };
+    let mut in_time = false;
+    let mut last_order: u8 = 0;
+    while !body.is_empty() {
+        if let Some(after_t) = body.strip_prefix('T').or_else(|| body.strip_prefix('t')) {
+            if in_time {
+                return Err(JsNativeError::range()
+                    .with_message("Invalid duration string: duplicate time designator.")
+                    .into());
+            }
+            in_time = true;
+            last_order = 0;
+            body = after_t;
+            continue;
+        }
+        let digit_end = body
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(body.len());
+        let int_digits = &body[..digit_end];
+        body = &body[digit_end..];
+        if body.starts_with('.') || body.starts_with(',') {
+            body = &body[1..];
+            let frac_end = body
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(body.len());
+            body = &body[frac_end..];
+        }
+        let Some(unit) = body.as_bytes().first().copied() else {
+            break;
+        };
+        body = &body[1..];
+        let order = if in_time {
+            match unit.to_ascii_uppercase() {
+                b'H' => 1,
+                b'M' => 2,
+                b'S' => 3,
+                _ => return Ok(()),
+            }
+        } else {
+            match unit.to_ascii_uppercase() {
+                b'Y' => 1,
+                b'M' => 2,
+                b'W' => 3,
+                b'D' => 4,
+                _ => return Ok(()),
+            }
+        };
+        if !int_digits.is_empty()
+            && int_digits
+                .parse::<u128>()
+                .map_or(true, |v| v > i64::MAX as u128)
+        {
+            return Err(JsNativeError::range()
+                .with_message("Duration component is out of range.")
+                .into());
+        }
+        if order <= last_order {
+            return Err(JsNativeError::range()
+                .with_message("Invalid duration string: duplicate or out-of-order designator.")
+                .into());
+        }
+        last_order = order;
+    }
+    Ok(())
+}
+
 /// 7.5.13 `ToTemporalDurationRecord ( temporalDurationLike )`
 pub(crate) fn to_temporal_duration_record(
     temporal_duration_like: &JsValue,
@@ -1208,10 +1286,9 @@ pub(crate) fn to_temporal_duration_record(
         };
 
         // b. Return ? ParseTemporalDurationString(temporalDurationLike).
-        return duration_string
-            .to_std_string_escaped()
-            .parse::<InnerDuration>()
-            .map_err(Into::into);
+        let s = duration_string.to_std_string_escaped();
+        validate_duration_string(&s)?;
+        return s.parse::<InnerDuration>().map_err(Into::into);
     };
 
     // 2. If temporalDurationLike has an [[InitializedTemporalDuration]] internal slot, then

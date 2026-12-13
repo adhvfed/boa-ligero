@@ -1972,6 +1972,16 @@ pub(crate) fn to_temporal_zoneddatetime(
                 get_option::<OffsetDisambiguation>(&options, js_string!("offset"), context)?;
             // j. Let overflow be ? GetTemporalOverflowOption(resolvedOptions).
             let overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
+            // ECMA-262 CalendarResolveFields: validate required fields (TypeError) before year range (RangeError).
+            let cf = &partial.fields.calendar_fields;
+            if (cf.month.is_none() && cf.month_code.is_none())
+                || cf.day.is_none()
+                || (cf.year.is_none() && (cf.era.is_none() || cf.era_year.is_none()))
+            {
+                return Err(JsNativeError::typ()
+                    .with_message("Missing required calendar fields for ZonedDateTime.")
+                    .into());
+            }
             // k. Let result be ? InterpretTemporalDateTimeFields(calendar, fields, overflow).
             // l. Let isoDate be result.[[ISODate]].
             // m. Let time be result.[[Time]].
@@ -1985,8 +1995,10 @@ pub(crate) fn to_temporal_zoneddatetime(
         }
         JsVariant::String(zdt_source) => {
             // b. Let result be ? ParseISODateTime(item, « TemporalDateTimeString[+Zoned] »).
+            let s = zdt_source.to_std_string_escaped();
+            super::validate_temporal_iso_annotations(&s)?;
             let parsed = ParsedZonedDateTime::from_utf8_with_provider(
-                zdt_source.to_std_string_escaped().as_bytes(),
+                s.as_bytes(),
                 context.timezone_provider(),
             )?;
             // c. Let annotation be result.[[TimeZone]].[[TimeZoneAnnotation]].
