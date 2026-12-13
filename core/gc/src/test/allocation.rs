@@ -428,3 +428,30 @@ fn pre_sweep_tip_pop_and_young_before_old_cascade() {
         Harness::assert_empty_gc();
     });
 }
+
+#[test]
+fn weak_map_registration_does_not_keep_the_thread_heap_alive() {
+    use crate::{Finalize, Gc, Trace, WeakMap, force_collect};
+    use std::sync::Arc;
+
+    #[derive(Trace, Finalize)]
+    struct Value(#[unsafe_ignore_trace] Arc<()>);
+
+    for promote in [false, true] {
+        let witness = Arc::new(());
+        let value = Arc::clone(&witness);
+        std::thread::spawn(move || {
+            let key = Gc::new(1_u32);
+            let mut map = WeakMap::new();
+            map.insert(&key, Value(value));
+            if promote {
+                force_collect();
+            }
+            let entry = map.get(&key).expect("live weak key");
+            assert_eq!(Arc::strong_count(&entry.value().unwrap().0), 2);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(Arc::strong_count(&witness), 1, "promote = {promote}");
+    }
+}

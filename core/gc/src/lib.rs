@@ -3751,12 +3751,21 @@ impl Collector {
 
     // Clean up the heap when BoaGc is dropped
     fn dump(gc: &mut BoaGc) {
+        // Each registration owns a WeakGc, hence an ephemeron handle outside
+        // the traced boxes. Release these collector-owned handles before
+        // testing for roots that really do outlive the thread heap.
+        for node in mem::take(&mut gc.weak_maps).into_iter().flatten() {
+            // SAFETY: The registry uniquely owns each Box::into_raw allocation.
+            // Its weak handle drops while all ephemerons are still allocated.
+            drop(unsafe { Box::from_raw(node.as_ptr()) });
+        }
+
         Self::dump_pre_drop_zero_rc(gc);
         if Self::has_external_handles(gc) {
             // A handle outside the heap outlives it: for example, a `Context` kept in a
             // thread-local that is destroyed after `BOA_GC`. Its `Gc` and `Ephemeron` handles
             // still drop later, and each drop writes the reference count in its box. So the heap
-            // is leaked whole: no box, ephemeron or weak map is dropped or freed, and the arena's
+            // is leaked whole: no remaining box or ephemeron is dropped or freed, and the arena's
             // chunks stay mapped. Those later drops then touch only boxes that are still
             // allocated. Each remaining drop only changes counts, since nothing collects anymore.
             mem::forget(mem::take(&mut gc.arena));
@@ -3764,18 +3773,8 @@ impl Collector {
             mem::forget(mem::take(&mut gc.old_strongs));
             mem::forget(mem::take(&mut gc.weaks));
             mem::forget(mem::take(&mut gc.old_weaks));
-            mem::forget(mem::take(&mut gc.weak_maps));
             raw::heap_is_gone();
             return;
-        }
-
-        // Weak maps have to be dropped first, since the process dereferences GcBoxes.
-        // This can be done without initializing a dropguard since no GcBox's are being dropped.
-        for node in mem::take(&mut gc.weak_maps).into_iter().flatten() {
-            // SAFETY:
-            // The `Allocator` must always ensure its start node is a valid, non-null pointer that
-            // was allocated by `Box::from_raw(Box::new(..))`.
-            let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
 
         // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.

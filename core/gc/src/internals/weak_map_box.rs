@@ -42,6 +42,6 @@ impl<K: Trace + ?Sized, V: Trace> ErasedWeakMapBox for WeakMapBox<K, V> {
     }
 
     fn is_live(&self) -> bool {
-        self.map.upgrade().is_some()
+        self.map.is_upgradable()
     }
 }
