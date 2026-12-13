@@ -1,0 +1,659 @@
+//! Loose and strict equality.
+
+use super::*;
+
+impl Emitter<'_, '_> {
+    pub(super) fn equality_typed(
+        &mut self,
+        left_slot: RegSlot,
+        left_ty: KnownType,
+        right_slot: RegSlot,
+        right_ty: KnownType,
+        mode: Equality,
+        miss: Block,
+    ) -> Value {
+        if left_ty.is_int32() && right_ty.is_int32() {
+            let left = self.read_i32(left_slot, left_ty, miss);
+            let right = self.read_i32(right_slot, right_ty, miss);
+            return self.builder.ins().icmp(IntCC::Equal, left, right);
+        }
+        if left_ty.is_bool() && right_ty.is_bool() {
+            let left = self.read_bool_truth(left_slot, left_ty);
+            let right = self.read_bool_truth(right_slot, right_ty);
+            return self.builder.ins().icmp(IntCC::Equal, left, right);
+        }
+        if left_ty == KnownType::TypeName && right_ty == KnownType::TypeName {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        }
+        if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
+            let left = self.read_f64(left_slot, left_ty, miss);
+            let right = self.read_f64(right_slot, right_ty, miss);
+            return self.builder.ins().fcmp(FloatCC::Equal, left, right);
+        }
+        if matches!(mode, Equality::Strict | Equality::Value)
+            && (left_ty.is_word_eq() || right_ty.is_word_eq())
+        {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        }
+        if matches!(mode, Equality::Strict) && (left_ty.is_number() || right_ty.is_number()) {
+            let (known_slot, known_ty, other_slot) = if left_ty.is_number() {
+                (left_slot, left_ty, right_slot)
+            } else {
+                (right_slot, right_ty, left_slot)
+            };
+            let other = other_slot.get_pair(self.builder);
+            let other_kind = self.kind(other.bits);
+            let is_num = self.builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                other_kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            let num_block = self.builder.create_block();
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, types::I8);
+            let zero = self.builder.ins().iconst(types::I8, 0);
+            self.builder
+                .ins()
+                .brif(is_num, num_block, &[], joined, &[zero.into()]);
+            self.builder.switch_to_block(num_block);
+            let known_f64 = self.read_f64(known_slot, known_ty, miss);
+            let other_f64 = self.number_unchecked(other);
+            let eq = self
+                .builder
+                .ins()
+                .fcmp(FloatCC::Equal, known_f64, other_f64);
+            self.builder.ins().jump(joined, &[eq.into()]);
+            self.builder.switch_to_block(joined);
+            return self.builder.block_params(joined)[0];
+        }
+        if matches!(mode, Equality::Loose) {
+            if left_ty.is_nullish() {
+                return self.loose_eq_nullish(right_slot, right_ty);
+            }
+            if right_ty.is_nullish() {
+                return self.loose_eq_nullish(left_slot, left_ty);
+            }
+            if left_ty.is_object() && right_ty.is_object() {
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            }
+            if left_ty.is_int32() || right_ty.is_int32() {
+                // Int32 and nullish tags differ by one bit. Ignoring only
+                // that bit admits exactly those two kinds. Word equality
+                // handles both because null and undefined never equal an
+                // integer. Booleans and other coercions still use the helper.
+                const MASK: u64 = {
+                    let difference = JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG;
+                    assert!(difference.is_power_of_two());
+                    JsValue::JIT_KIND_MASK & !difference
+                };
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                let (known_slot, known_ty, other) = if left_ty.is_int32() {
+                    (left_slot, left_ty, right)
+                } else {
+                    (right_slot, right_ty, left)
+                };
+                let tag = self.builder.ins().band_imm(other.bits, MASK as i64);
+                let fast = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    (JsValue::JIT_INT32_TAG & MASK) as i64,
+                );
+                let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+                let check_float = self.builder.create_block();
+                let float_block = self.builder.create_block();
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let joined = self.builder.create_block();
+                self.builder.append_block_param(joined, types::I8);
+                self.builder
+                    .ins()
+                    .brif(fast, joined, &[result.into()], check_float, &[]);
+                self.builder.switch_to_block(check_float);
+                let other_kind = self.kind(other.bits);
+                let is_float = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThan,
+                    other_kind,
+                    JsValue::JIT_INT32_TAG as i64,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_float, float_block, &[], slow, &[]);
+                self.builder.switch_to_block(float_block);
+                let known_f64 = self.read_f64(known_slot, known_ty, miss);
+                let other_f64 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::F64, MemFlags::new(), other.bits);
+                let eq = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::Equal, known_f64, other_f64);
+                self.builder.ins().jump(joined, &[eq.into()]);
+                self.builder.switch_to_block(slow);
+                let helper_res = self.equality_helper(left, right, mode, miss);
+                self.builder.ins().jump(joined, &[helper_res.into()]);
+                self.builder.switch_to_block(joined);
+                return self.builder.block_params(joined)[0];
+            }
+            if left_ty.is_object() || right_ty.is_object() {
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                let (obj, other) = if left_ty.is_object() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let other_kind = self.kind(other.bits);
+                let is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    other_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                let is_nullish = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    other_kind,
+                    JsValue::JIT_NULLISH_TAG as i64,
+                );
+                let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+                if !cfg!(feature = "annex-b") {
+                    let fast = self.builder.ins().bor(is_obj, is_nullish);
+                    return self.guarded_equality(left, right, mode, miss, fast, same_word);
+                }
+                let not_obj = self.builder.create_block();
+                let null_block = self.builder.create_block();
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let joined = self.builder.create_block();
+                self.builder.append_block_param(joined, types::I8);
+                self.builder
+                    .ins()
+                    .brif(is_obj, joined, &[same_word.into()], not_obj, &[]);
+                self.builder.switch_to_block(not_obj);
+                self.builder
+                    .ins()
+                    .brif(is_nullish, null_block, &[], slow, &[]);
+                self.builder.switch_to_block(null_block);
+                let is_dda = self.object_is_html_dda(obj.bits);
+                self.builder.ins().jump(joined, &[is_dda.into()]);
+                self.builder.switch_to_block(slow);
+                let helper_res = self.equality_helper(left, right, mode, miss);
+                self.builder.ins().jump(joined, &[helper_res.into()]);
+                self.builder.switch_to_block(joined);
+                return self.builder.block_params(joined)[0];
+            }
+        }
+        let left = left_slot.get_pair(self.builder);
+        let right = right_slot.get_pair(self.builder);
+        self.equality(left, right, mode, miss)
+    }
+
+    pub(super) fn equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        miss: Block,
+    ) -> Value {
+        if !matches!(mode, Equality::Loose) {
+            return self.word_equality(left, right, mode, miss);
+        }
+        let left_kind = self.kind(left.bits);
+        let right_kind = self.kind(right.bits);
+        let null_tag = JsValue::JIT_NULLISH_TAG as i64;
+        let obj_tag = JsValue::JIT_FIRST_POINTER_TAG as i64;
+        let left_nullish = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, left_kind, null_tag);
+        let right_nullish = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, right_kind, null_tag);
+        let both_nullish = self.builder.ins().band(left_nullish, right_nullish);
+        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_kind, right_kind);
+        let word_kind = self.kind_range(
+            left_kind,
+            JsValue::JIT_INT32_TAG,
+            JsValue::JIT_FIRST_POINTER_TAG,
+        );
+        let mut fast = self.builder.ins().band(same_kind, word_kind);
+        let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        let non_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let identical_non_float = self.builder.ins().band(same_word, non_float);
+        fast = self.builder.ins().bor(fast, identical_non_float);
+        let result = self.builder.ins().bor(same_word, both_nullish);
+        if !cfg!(feature = "annex-b") {
+            let nullish = self.builder.ins().bor(left_nullish, right_nullish);
+            fast = self.builder.ins().bor(fast, nullish);
+            return self.guarded_numeric_equality(
+                left, right, left_kind, right_kind, mode, miss, fast, result,
+            );
+        }
+        let left_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, left_kind, obj_tag);
+        let right_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, right_kind, obj_tag);
+        let left_non_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, left_kind, obj_tag);
+        let right_non_obj = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, right_kind, obj_tag);
+        let left_null_non_obj = self.builder.ins().band(left_nullish, right_non_obj);
+        let right_null_non_obj = self.builder.ins().band(right_nullish, left_non_obj);
+        let null_non_obj = self
+            .builder
+            .ins()
+            .bor(left_null_non_obj, right_null_non_obj);
+        fast = self.builder.ins().bor(fast, null_non_obj);
+
+        let fallback = self.builder.create_block();
+        let num_block = self.builder.create_block();
+        let check_dda = self.builder.create_block();
+        let dda_block = self.builder.create_block();
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[result.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let left_num = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let right_num = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            right_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let both_num = self.builder.ins().band(left_num, right_num);
+        self.builder
+            .ins()
+            .brif(both_num, num_block, &[], check_dda, &[]);
+        self.builder.switch_to_block(num_block);
+        let l_f64 = self.number_unchecked(left);
+        let r_f64 = self.number_unchecked(right);
+        let num_eq = self.builder.ins().fcmp(FloatCC::Equal, l_f64, r_f64);
+        self.builder.ins().jump(joined, &[num_eq.into()]);
+        self.builder.switch_to_block(check_dda);
+        let left_null_obj = self.builder.ins().band(left_nullish, right_obj);
+        let right_null_obj = self.builder.ins().band(right_nullish, left_obj);
+        let null_vs_obj = self.builder.ins().bor(left_null_obj, right_null_obj);
+        self.builder
+            .ins()
+            .brif(null_vs_obj, dda_block, &[], slow, &[]);
+        self.builder.switch_to_block(dda_block);
+        let obj_bits = self
+            .builder
+            .ins()
+            .select(left_null_obj, right.bits, left.bits);
+        let is_dda = self.object_is_html_dda(obj_bits);
+        self.builder.ins().jump(joined, &[is_dda.into()]);
+        self.builder.switch_to_block(slow);
+        let helper_res = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[helper_res.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
+    }
+
+    pub(super) fn word_equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        miss: Block,
+    ) -> Value {
+        let left_kind = self.kind(left.bits);
+        let right_kind = self.kind(right.bits);
+        // Either boolean, nullish or object operand determines equality by
+        // its exact word. Any non-number (boolean..=bigint) paired with a
+        // different kind is also unequal without calling the helper.
+        // Numbers can use exact word equality when both are int32.
+        let boolean = JsValue::from(false).jit_bits();
+        let object = JsValue::JIT_FIRST_POINTER_TAG;
+        let non_num_max = JsValue::JIT_STRING_TAG
+            + (JsValue::JIT_STRING_TAG - JsValue::JIT_FIRST_POINTER_TAG) * 2;
+        let left_word = self.kind_range(left_kind, boolean, object);
+        let right_word = self.kind_range(right_kind, boolean, object);
+        let word = self.builder.ins().bor(left_word, right_word);
+        let left_non_num = self.kind_range(left_kind, boolean, non_num_max);
+        let right_non_num = self.kind_range(right_kind, boolean, non_num_max);
+        let any_non_num = self.builder.ins().bor(left_non_num, right_non_num);
+        let diff_kind = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, left_kind, right_kind);
+        let diff_non_num = self.builder.ins().band(any_non_num, diff_kind);
+        let left_int =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, left_kind, JsValue::JIT_INT32_TAG as i64);
+        let right_int =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, right_kind, JsValue::JIT_INT32_TAG as i64);
+        let both_int = self.builder.ins().band(left_int, right_int);
+        let fast = self.builder.ins().bor(word, diff_non_num);
+        let fast = self.builder.ins().bor(fast, both_int);
+        let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+        let non_float = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let identical_non_float = self.builder.ins().band(result, non_float);
+        let fast = self.builder.ins().bor(fast, identical_non_float);
+        if matches!(mode, Equality::Strict) {
+            self.guarded_numeric_equality(
+                left, right, left_kind, right_kind, mode, miss, fast, result,
+            )
+        } else {
+            self.guarded_equality(left, right, mode, miss, fast, result)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn guarded_numeric_equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        left_kind: Value,
+        right_kind: Value,
+        mode: Equality,
+        miss: Block,
+        fast: Value,
+        result: Value,
+    ) -> Value {
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let num_block = self.builder.create_block();
+        self.builder.set_cold_block(num_block);
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[result.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let left_num = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            left_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let right_num = self.builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            right_kind,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let both_num = self.builder.ins().band(left_num, right_num);
+        self.builder.ins().brif(both_num, num_block, &[], slow, &[]);
+        self.builder.switch_to_block(num_block);
+        let l_f64 = self.number_unchecked(left);
+        let r_f64 = self.number_unchecked(right);
+        let num_eq = self.builder.ins().fcmp(FloatCC::Equal, l_f64, r_f64);
+        self.builder.ins().jump(joined, &[num_eq.into()]);
+        self.builder.switch_to_block(slow);
+        let helper_res = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[helper_res.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
+    }
+
+    pub(super) fn guarded_equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        miss: Block,
+        fast: Value,
+        result: Value,
+    ) -> Value {
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder
+            .ins()
+            .brif(fast, joined, &[result.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let result = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[result.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
+    }
+
+    pub(super) fn equality_helper(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        miss: Block,
+    ) -> Value {
+        let mode = self.builder.ins().iconst(types::I8, mode as i64);
+        let result = self.helper(
+            self.signatures.equal,
+            equal as *const () as usize,
+            &[left.bits, left.owner, right.bits, right.owner, mode],
+        );
+        let coercion = self.builder.ins().icmp_imm(IntCC::Equal, result, 2);
+        self.check(coercion, miss);
+        result
+    }
+
+    pub(super) fn primitive(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        primitive: Primitive,
+        miss: Block,
+    ) -> Option<(Value, bool)> {
+        let reg =
+            |operand: crate::vm::opcode::RegisterOperand| frame.registers[usize::from(operand)];
+        let reg_ty =
+            |operand: crate::vm::opcode::RegisterOperand| frame.reg_type(op_index, operand);
+        match primitive {
+            Primitive::Constant(dst, bits) => {
+                reg(dst).set_const(self.builder, bits);
+            }
+            Primitive::Move(dst, src) => {
+                if let RegSlot::F64(var) = reg(dst)
+                    && let Some(i) = reg_ty(src).as_const_i32()
+                {
+                    let f = self.builder.ins().f64const(f64::from(i));
+                    self.builder.def_var(var, f);
+                } else {
+                    reg(dst).move_from(self.builder, reg(src));
+                }
+            }
+            Primitive::Update(dst, src, delta) => {
+                let src_class = frame.classes.register(op_index, src);
+                let src = self.read_i32(reg(src), reg_ty(src), miss);
+                self.mark_slot_cache_non_owning(frame, src_class);
+                let delta = self.builder.ins().iconst(types::I32, i64::from(delta));
+                let (result, failed) = self.builder.ins().sadd_overflow(src, delta);
+                self.check(failed, miss);
+                reg(dst).set_i32(self.builder, result);
+            }
+            Primitive::Binary(dst, lhs, rhs, operation) => {
+                let lhs_class = frame.classes.register(op_index, lhs);
+                let rhs_class = frame.classes.register(op_index, rhs);
+                let lhs_slot = reg(lhs);
+                let rhs_slot = reg(rhs);
+                let lhs_ty = reg_ty(lhs);
+                let rhs_ty = reg_ty(rhs);
+                match operation {
+                    Binary::And
+                    | Binary::Or
+                    | Binary::Xor
+                    | Binary::ShiftLeft
+                    | Binary::ShiftRight
+                    | Binary::UnsignedShiftRight => {
+                        let lhs = self.read_numeric_int32(lhs_slot, lhs_ty, miss);
+                        let rhs = self.read_numeric_int32(rhs_slot, rhs_ty, miss);
+                        self.mark_slot_cache_non_owning(frame, lhs_class);
+                        self.mark_slot_cache_non_owning(frame, rhs_class);
+                        let result = self.bitwise_i32(operation, lhs, rhs, miss);
+                        reg(dst).set_i32(self.builder, result);
+                    }
+                    Binary::Compare(condition) => {
+                        let result = self.compare_numbers_typed(
+                            lhs_slot, lhs_ty, rhs_slot, rhs_ty, condition, false, miss,
+                        );
+                        self.mark_slot_cache_non_owning(frame, lhs_class);
+                        self.mark_slot_cache_non_owning(frame, rhs_class);
+                        reg(dst).set_bool(self.builder, result);
+                    }
+                    Binary::Add => {
+                        let force_f64 = frame.types.is_float_demanded(op_index);
+                        self.add_typed(
+                            reg(dst),
+                            lhs_slot,
+                            lhs_ty,
+                            rhs_slot,
+                            rhs_ty,
+                            force_f64,
+                            miss,
+                        );
+                        if force_f64 || (lhs_ty.is_number() && rhs_ty.is_number()) {
+                            self.mark_slot_cache_non_owning(frame, lhs_class);
+                            self.mark_slot_cache_non_owning(frame, rhs_class);
+                        }
+                    }
+                    _ => {
+                        let force_f64 = frame.types.is_float_demanded(op_index);
+                        self.arithmetic_typed(
+                            operation,
+                            reg(dst),
+                            lhs_slot,
+                            lhs_ty,
+                            rhs_slot,
+                            rhs_ty,
+                            force_f64,
+                            miss,
+                        );
+                        self.mark_slot_cache_non_owning(frame, lhs_class);
+                        self.mark_slot_cache_non_owning(frame, rhs_class);
+                    }
+                }
+            }
+            Primitive::IntegerBranch(lhs, rhs, condition) => {
+                if condition == IntCC::NotEqual {
+                    let equal = self.equality_typed(
+                        reg(lhs),
+                        reg_ty(lhs),
+                        reg(rhs),
+                        reg_ty(rhs),
+                        Equality::Value,
+                        miss,
+                    );
+                    return Some((equal, false));
+                }
+                let lhs_class = frame.classes.register(op_index, lhs);
+                let rhs_class = frame.classes.register(op_index, rhs);
+                let result = self.compare_numbers_typed(
+                    reg(lhs),
+                    reg_ty(lhs),
+                    reg(rhs),
+                    reg_ty(rhs),
+                    condition,
+                    true,
+                    miss,
+                );
+                self.mark_slot_cache_non_owning(frame, lhs_class);
+                self.mark_slot_cache_non_owning(frame, rhs_class);
+                return Some((result, true));
+            }
+            Primitive::BooleanBranch(src, sense) => {
+                if frame
+                    .virtual_of(frame.classes.register(op_index, src))
+                    .is_some()
+                {
+                    return Some((self.builder.ins().iconst(types::I8, i64::from(sense)), true));
+                }
+                let truth = self.read_bool_truth(reg(src), reg_ty(src));
+                return Some((truth, sense));
+            }
+            Primitive::NullishBranch(src, include_null) => {
+                if frame
+                    .virtual_of(frame.classes.register(op_index, src))
+                    .is_some()
+                {
+                    return Some((
+                        self.builder
+                            .ins()
+                            .iconst(types::I8, i64::from(!include_null)),
+                        true,
+                    ));
+                }
+                let ty = reg_ty(src);
+                if ty.is_nullish() {
+                    if include_null {
+                        return Some((self.builder.ins().iconst(types::I8, 1), true));
+                    }
+                    if let Some(bits) = ty.as_const_bits() {
+                        return Some((
+                            self.builder.ins().iconst(
+                                types::I8,
+                                i64::from(bits != JsValue::undefined().jit_bits()),
+                            ),
+                            true,
+                        ));
+                    }
+                } else if ty.is_number()
+                    || ty.is_bool()
+                    || ty.is_object()
+                    || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
+                {
+                    return Some((
+                        self.builder
+                            .ins()
+                            .iconst(types::I8, i64::from(!include_null)),
+                        true,
+                    ));
+                }
+                let value = reg(src).get_pair(self.builder);
+                if include_null {
+                    let kind = self.kind(value.bits);
+                    return Some((
+                        self.builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            kind,
+                            JsValue::null().jit_bits() as i64,
+                        ),
+                        true,
+                    ));
+                }
+                return Some((
+                    self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        value.bits,
+                        JsValue::undefined().jit_bits() as i64,
+                    ),
+                    true,
+                ));
+            }
+        }
+        None
+    }
+}

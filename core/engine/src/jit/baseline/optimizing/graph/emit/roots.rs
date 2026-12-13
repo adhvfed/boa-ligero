@@ -1,0 +1,449 @@
+//! Keeps objects alive for the garbage collector.
+
+use super::*;
+
+impl Emitter<'_, '_> {
+    pub(super) fn retain_slot(&mut self, slot: Value, joined: Block, miss: Block) {
+        self.retain_slot_impl(slot, joined, miss, self.cold, self.no_gc);
+    }
+
+    pub(super) fn retain_slot_no_gc(
+        &mut self,
+        slot: Value,
+        no_gc_object: bool,
+        joined: Block,
+        miss: Block,
+    ) {
+        self.retain_slot_impl(slot, joined, miss, self.cold, self.no_gc || no_gc_object);
+    }
+
+    pub(super) fn retain_slot_impl(
+        &mut self,
+        slot: Value,
+        joined: Block,
+        miss: Block,
+        cold: bool,
+        no_gc_object: bool,
+    ) {
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        if no_gc_object {
+            let fast = self.primitive_or_object(bits);
+            let clone = self.builder.create_block();
+            self.builder.set_cold_block(clone);
+            let none = self.word(0);
+            self.builder
+                .ins()
+                .brif(fast, joined, &[bits.into(), none.into()], clone, &[]);
+            self.builder.switch_to_block(clone);
+            let owner = self.helper(
+                self.signatures.clone,
+                runtime::clone_root as *const () as usize,
+                &[self.activation, slot],
+            );
+            self.require_nonzero(owner, miss);
+            self.builder
+                .ins()
+                .jump(joined, &[bits.into(), owner.into()]);
+            return;
+        }
+        let owns = is_owning(self.builder, bits);
+        let root = self.builder.create_block();
+        if cold {
+            self.builder.set_cold_block(root);
+        }
+        let none = self.word(0);
+        self.builder
+            .ins()
+            .brif(owns, root, &[], joined, &[bits.into(), none.into()]);
+        self.builder.switch_to_block(root);
+        let is_object = self.primitive_or_object(bits);
+        let borrowed = self.builder.create_block();
+        if cold {
+            self.builder.set_cold_block(borrowed);
+        }
+        let clone = self.builder.create_block();
+        self.builder.set_cold_block(clone);
+        self.builder
+            .ins()
+            .brif(is_object, borrowed, &[], clone, &[]);
+        self.builder.switch_to_block(borrowed);
+        let owner = self.borrow_object(bits, miss);
+        self.event(5);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), owner.into()]);
+        self.builder.switch_to_block(clone);
+        let owner = self.helper(
+            self.signatures.clone,
+            runtime::clone_root as *const () as usize,
+            &[self.activation, slot],
+        );
+        self.require_nonzero(owner, miss);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), owner.into()]);
+    }
+
+    pub(super) fn retain_cached_pair(
+        &mut self,
+        cached: Pair,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+        if self.no_gc || no_gc_object {
+            let fast = self.primitive_or_object(cached.bits);
+            let clone = self.builder.create_block();
+            self.builder.set_cold_block(clone);
+            let none = self.word(0);
+            self.builder
+                .ins()
+                .brif(fast, joined, &[cached.bits.into(), none.into()], clone, &[]);
+            self.builder.switch_to_block(clone);
+            self.require_nonzero(cached.owner, miss);
+            let owner = self.helper(
+                self.signatures.clone,
+                runtime::clone_root as *const () as usize,
+                &[self.activation, cached.owner],
+            );
+            self.require_nonzero(owner, miss);
+            self.builder
+                .ins()
+                .jump(joined, &[cached.bits.into(), owner.into()]);
+            self.builder.switch_to_block(joined);
+            return Pair::block_params(self.builder, joined);
+        }
+        let owns = is_owning(self.builder, cached.bits);
+        let root = self.builder.create_block();
+        let none = self.word(0);
+        self.builder
+            .ins()
+            .brif(owns, root, &[], joined, &[cached.bits.into(), none.into()]);
+        self.builder.switch_to_block(root);
+        let is_object = self.primitive_or_object(cached.bits);
+        let borrowed = self.builder.create_block();
+        let clone = self.builder.create_block();
+        self.builder.set_cold_block(clone);
+        self.builder
+            .ins()
+            .brif(is_object, borrowed, &[], clone, &[]);
+        self.builder.switch_to_block(borrowed);
+        let owner = self.borrow_object(cached.bits, miss);
+        self.event(5);
+        self.builder
+            .ins()
+            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.builder.switch_to_block(clone);
+        self.require_nonzero(cached.owner, miss);
+        let owner = self.helper(
+            self.signatures.clone,
+            runtime::clone_root as *const () as usize,
+            &[self.activation, cached.owner],
+        );
+        self.require_nonzero(owner, miss);
+        self.builder
+            .ins()
+            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    pub(super) fn object_roots_ptr(&mut self) -> Value {
+        self.objects
+    }
+
+    pub(super) fn root_count<const OBJECTS: bool>(&mut self) -> Value {
+        if OBJECTS {
+            let objects = self.object_roots_ptr();
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                objects,
+                offset_of!(ObjectRoots, len) as i32,
+            )
+        } else {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                (offset_of!(Activation, roots) + offset_of!(RootSlots, len)) as i32,
+            )
+        }
+    }
+
+    pub(super) fn root_slot<const OBJECTS: bool>(&mut self, index: Value) -> Value {
+        let offset = self
+            .builder
+            .ins()
+            .imul_imm(index, size_of::<JsValue>() as i64);
+        let slots = if OBJECTS {
+            let objects = self.object_roots_ptr();
+            self.builder
+                .ins()
+                .iadd_imm(objects, offset_of!(ObjectRoots, slots) as i64)
+        } else {
+            self.builder.ins().iadd_imm(
+                self.activation,
+                (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64,
+            )
+        };
+        self.builder.ins().iadd(slots, offset)
+    }
+
+    pub(super) fn set_object_count(&mut self, count: Value) {
+        let objects = self.object_roots_ptr();
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            count,
+            objects,
+            offset_of!(ObjectRoots, len) as i32,
+        );
+    }
+
+    pub(super) fn release_loop_roots(
+        &mut self,
+        frame: &Frame<'_>,
+        target: u32,
+        depth: usize,
+        object_base: Value,
+        owned_base: Value,
+    ) {
+        const HIGH_WATER: i64 = (runtime::MAX_ROOTS / 2) as i64;
+        const URGENT_WATER: i64 = (runtime::MAX_ROOTS - 128) as i64;
+        const MIN_GROWTH: i64 = 128;
+        const _: () = assert!((runtime::MAX_ROOTS / 2).is_power_of_two());
+
+        let obj_count = self.root_count::<true>();
+        let owned_count = self.root_count::<false>();
+        let combined = self.builder.ins().bor(obj_count, owned_count);
+        let any_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, combined, HIGH_WATER);
+        let done = self.builder.create_block();
+        let check_compact = self.builder.create_block();
+        self.builder.set_cold_block(check_compact);
+        self.builder
+            .ins()
+            .brif(any_high, check_compact, &[], done, &[]);
+
+        self.builder.switch_to_block(check_compact);
+        let obj_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, HIGH_WATER);
+        let obj_grew = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, obj_count, object_base);
+        let obj_diff = self.builder.ins().isub(obj_count, object_base);
+        let obj_batch =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_diff, MIN_GROWTH);
+        let obj_urgent =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, URGENT_WATER);
+        let obj_trigger = self.builder.ins().bor(obj_batch, obj_urgent);
+        let obj_need = self.builder.ins().band(obj_high, obj_grew);
+        let obj_need = self.builder.ins().band(obj_need, obj_trigger);
+        let owned_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, HIGH_WATER);
+        let owned_grew =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
+        let owned_diff = self.builder.ins().isub(owned_count, owned_base);
+        let owned_batch =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_diff, MIN_GROWTH);
+        let owned_urgent = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            owned_count,
+            URGENT_WATER,
+        );
+        let owned_trigger = self.builder.ins().bor(owned_batch, owned_urgent);
+        let owned_need = self.builder.ins().band(owned_high, owned_grew);
+        let owned_need = self.builder.ins().band(owned_need, owned_trigger);
+        let needs_compact = self.builder.ins().bor(obj_need, owned_need);
+        let compact = self.builder.create_block();
+        self.builder.set_cold_block(compact);
+        self.builder
+            .ins()
+            .brif(needs_compact, compact, &[], done, &[]);
+
+        // Callers and the frame's inputs own only slots below the bases. Compact
+        // any live owners in `[base..count)` down to `[base..base + k)` and
+        // update their owner variables in place.
+        self.builder.switch_to_block(compact);
+        let live = frame.function.plan.live_registers(target);
+        let target_idx = frame
+            .function
+            .plan
+            .operations
+            .binary_search_by_key(&target, |op| op.pc)
+            .expect("loop compaction target");
+        let target_classes = frame.classes.state(target_idx);
+        let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
+        let mut seen_virtuals: FxHashSet<u32> = FxHashSet::default();
+        let push_vobj_boxed_fields = |slots: &mut Vec<Slot>, vobj: &VirtualObject| {
+            slots.extend(vobj.fields.borrow().iter().filter_map(|f| match *f {
+                FieldSlot::Boxed(s) => Some(s),
+                FieldSlot::F64(_) => None,
+            }));
+            if let Some(ref def) = vobj.deferred {
+                slots.extend(def.fields.iter().copied());
+            }
+        };
+        for (index, slot) in frame.registers.iter().enumerate() {
+            if live & (1_u64 << index) != 0 {
+                if let Some(vobj) = frame.virtual_of(target_classes[index]) {
+                    if seen_virtuals.insert(vobj.id) {
+                        push_vobj_boxed_fields(&mut slots, vobj);
+                    }
+                } else if let RegSlot::Boxed(slot) = *slot {
+                    slots.push(slot);
+                }
+            }
+        }
+        for (slot_idx, &slot) in frame.operands[..depth].iter().enumerate() {
+            if let Some(vobj) = frame.virtual_of(target_classes[MAX_REGISTERS + slot_idx]) {
+                if seen_virtuals.insert(vobj.id) {
+                    push_vobj_boxed_fields(&mut slots, vobj);
+                }
+            } else {
+                slots.push(slot);
+            }
+        }
+        if let Some(vobj) = frame.virtual_of(target_classes[ACCUMULATOR_LOCATION]) {
+            if seen_virtuals.insert(vobj.id) {
+                push_vobj_boxed_fields(&mut slots, vobj);
+            }
+        } else {
+            slots.push(frame.accumulator);
+        }
+        for vobj in frame.input_virtuals.iter().flatten() {
+            if seen_virtuals.insert(vobj.id) {
+                push_vobj_boxed_fields(&mut slots, vobj);
+            }
+        }
+        let lazy_own_count = frame.lazy_vm_env.as_ref().map_or(0, |lazy| lazy.own_count);
+        let ancestor_end = if frame.vclosure_frame_pushed {
+            self.vclosure_frames.len().saturating_sub(1)
+        } else {
+            self.vclosure_frames.len()
+        };
+        let ancestor_lazies: Vec<LazyVmEnvState> = self.vclosure_frames[..ancestor_end]
+            .iter()
+            .filter_map(|vf| vf.lazy_vm_env.clone())
+            .collect();
+        let ancestor_own_count: usize = ancestor_lazies.iter().map(|l| l.own_count).sum();
+        let total_owners = slots.len() + lazy_own_count + ancestor_own_count;
+        if total_owners > MAX_LIVE_OWNERS {
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(done);
+            return;
+        }
+        let buf = self.builder.ins().stack_addr(WORD, frame.spill, 0);
+        for (index, slot) in slots.iter().enumerate() {
+            let owner = self.builder.use_var(slot.1);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                owner,
+                buf,
+                (index * size_of::<*const JsValue>()) as i32,
+            );
+        }
+        let mut cursor = slots.len();
+        if let Some(ref lazy) = frame.lazy_vm_env {
+            for bidx in 0..lazy.own_count {
+                let owner = self.builder.ins().stack_load(
+                    WORD,
+                    lazy.values_slot,
+                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                );
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    owner,
+                    buf,
+                    (cursor * size_of::<*const JsValue>()) as i32,
+                );
+                cursor += 1;
+            }
+        }
+        for lazy in &ancestor_lazies {
+            for bidx in 0..lazy.own_count {
+                let owner = self.builder.ins().stack_load(
+                    WORD,
+                    lazy.values_slot,
+                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                );
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    owner,
+                    buf,
+                    (cursor * size_of::<*const JsValue>()) as i32,
+                );
+                cursor += 1;
+            }
+        }
+        debug_assert_eq!(cursor, total_owners);
+        let len = self.word(total_owners);
+        self.invoke(
+            self.signatures.compact_roots,
+            runtime::compact_loop_roots as *const () as usize,
+            &[self.activation, object_base, owned_base, buf, len],
+        );
+        for (index, slot) in slots.iter().enumerate() {
+            let updated = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                buf,
+                (index * size_of::<*const JsValue>()) as i32,
+            );
+            self.builder.def_var(slot.1, updated);
+        }
+        let mut cursor = slots.len();
+        if let Some(ref lazy) = frame.lazy_vm_env {
+            for bidx in 0..lazy.own_count {
+                let updated = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    buf,
+                    (cursor * size_of::<*const JsValue>()) as i32,
+                );
+                self.builder.ins().stack_store(
+                    updated,
+                    lazy.values_slot,
+                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                );
+                cursor += 1;
+            }
+        }
+        for lazy in &ancestor_lazies {
+            for bidx in 0..lazy.own_count {
+                let updated = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    buf,
+                    (cursor * size_of::<*const JsValue>()) as i32,
+                );
+                self.builder.ins().stack_store(
+                    updated,
+                    lazy.values_slot,
+                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                );
+                cursor += 1;
+            }
+        }
+        self.clobber_global_value_slots();
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+}

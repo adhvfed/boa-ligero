@@ -1,0 +1,435 @@
+//! Allocates virtual objects when real ones are needed.
+
+use super::*;
+
+impl Emitter<'_, '_> {
+    pub(super) fn ensure_deferred_materialized(&mut self, vobj: &VirtualObject, miss: Block) {
+        let Some(ref def) = vobj.deferred else {
+            return;
+        };
+        let active = self.builder.use_var(def.active);
+        let mat_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.set_cold_block(mat_block);
+        self.builder.ins().brif(active, mat_block, &[], done, &[]);
+        self.builder.switch_to_block(mat_block);
+        let count = def.fields.len();
+        let values_ptr = self.values(count);
+        for (index, slot) in def.fields.iter().enumerate() {
+            let field_val = slot.get(self.builder);
+            field_val.store(self.builder, values_ptr, index);
+        }
+        let template_word = self.word(def.template_ptr);
+        let count_word = self.word(count);
+        let owner = self.helper(
+            self.signatures.read,
+            materialize_live_virtual_object as *const () as usize,
+            &[self.activation, template_word, values_ptr, count_word],
+        );
+        self.require_nonzero(owner, miss);
+        let child_pair = self.root_value(owner);
+        let FieldSlot::Boxed(parent_slot) = vobj.fields.borrow()[def.field_idx] else {
+            unreachable!("deferred field must stay boxed");
+        };
+        parent_slot.set(self.builder, child_pair);
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder.def_var(def.active, zero);
+        let undef = self.immediate(JsValue::undefined().jit_bits());
+        for slot in def.fields.iter() {
+            slot.set(self.builder, undef);
+        }
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_growing_virtual(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        pc: u32,
+        index: usize,
+        src_class: u32,
+        vobj: &VirtualObject,
+        layout: &VirtualStateLayout,
+        key: &PropertyKey,
+        miss: Block,
+    ) -> Pair {
+        let mask = frame
+            .virtual_op_states
+            .get(&(op_index, src_class))
+            .copied()
+            .expect("growing virtual load must have state mask");
+        let own_slot = vobj.slot_of(key);
+        let mut own_states: Vec<usize> = Vec::new();
+        let mut missing_states: Vec<usize> = Vec::new();
+        let mut bits = mask;
+        while bits != 0 {
+            let s = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if own_slot.is_some() && layout.state_keys[s].contains(key) {
+                own_states.push(s);
+            } else {
+                missing_states.push(s);
+            }
+        }
+        let method = frame.methods.get(&pc);
+        if missing_states.is_empty() {
+            let slot_idx = own_slot.expect("own states require union slot");
+            if let Some(method) = method {
+                let no_target = self.word(0);
+                self.builder.def_var(method.selector, no_target);
+            }
+            if vobj
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.field_idx == slot_idx)
+            {
+                self.ensure_deferred_materialized(vobj, miss);
+            }
+            return vobj.fields.borrow()[slot_idx].get_pair(self.builder);
+        }
+
+        let ic = &frame.function.code().ic[index];
+        let inherited_slots = ic.native_inherited_slots();
+        let mut cached_missing: Vec<usize> = Vec::new();
+        let mut has_uncached_missing = false;
+        for &s in &missing_states {
+            let shape_addr = layout.state_shape_addrs[s];
+            if inherited_slots
+                .iter()
+                .any(|entry| entry.receiver_shape() == shape_addr)
+            {
+                cached_missing.push(s);
+            } else {
+                has_uncached_missing = true;
+            }
+        }
+
+        if own_states.is_empty() {
+            if cached_missing.len() == 1 && !has_uncached_missing {
+                return self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[cached_missing[0]],
+                    method,
+                    miss,
+                );
+            }
+            let cur_state = self.builder.use_var(layout.state_var);
+            let done = self.builder.create_block();
+            self.builder.append_block_param(done, WORD);
+            self.builder.append_block_param(done, WORD);
+            for &s in &cached_missing {
+                let hit = self.builder.create_block();
+                let next = self.builder.create_block();
+                let matches = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, s as i64);
+                self.builder.ins().brif(matches, hit, &[], next, &[]);
+                self.builder.switch_to_block(hit);
+                let val = self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[s],
+                    method,
+                    miss,
+                );
+                self.builder
+                    .ins()
+                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.switch_to_block(next);
+            }
+            self.builder.ins().jump(miss, &[]);
+            self.builder.switch_to_block(done);
+            return Pair::block_params(self.builder, done);
+        }
+
+        // Mixed own and missing states.
+        if let Some(method) = method {
+            let no_target = self.word(0);
+            self.builder.def_var(method.selector, no_target);
+        }
+        let slot_idx = own_slot.expect("own states require union slot");
+        let cur_state = self.builder.use_var(layout.state_var);
+        let own_block = self.builder.create_block();
+        let missing_block = self.builder.create_block();
+        if cached_missing.is_empty() {
+            self.builder.set_cold_block(missing_block);
+        }
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        self.builder.append_block_param(done, WORD);
+
+        if missing_states.len() == 1 {
+            let is_missing =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, missing_states[0] as i64);
+            self.builder
+                .ins()
+                .brif(is_missing, missing_block, &[], own_block, &[]);
+        } else if own_states.len() == 1 {
+            let is_own = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, cur_state, own_states[0] as i64);
+            self.builder
+                .ins()
+                .brif(is_own, own_block, &[], missing_block, &[]);
+        } else {
+            let own_mask = own_states.iter().fold(0u32, |m, &s| m | (1u32 << s));
+            let one = self.builder.ins().iconst(types::I32, 1);
+            let bit = self.builder.ins().ishl(one, cur_state);
+            let is_own = self.builder.ins().band_imm(bit, i64::from(own_mask));
+            self.builder
+                .ins()
+                .brif(is_own, own_block, &[], missing_block, &[]);
+        }
+
+        self.builder.switch_to_block(own_block);
+        if vobj
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.field_idx == slot_idx)
+        {
+            self.ensure_deferred_materialized(vobj, miss);
+        }
+        let own_val = vobj.fields.borrow()[slot_idx].get_pair(self.builder);
+        self.builder
+            .ins()
+            .jump(done, &[own_val.bits.into(), own_val.owner.into()]);
+
+        self.builder.switch_to_block(missing_block);
+        if cached_missing.len() == 1 && !has_uncached_missing {
+            let val = self.load_virtual_inherited_for_shape(
+                frame.function,
+                index,
+                layout.state_shape_addrs[cached_missing[0]],
+                method,
+                miss,
+            );
+            self.builder
+                .ins()
+                .jump(done, &[val.bits.into(), val.owner.into()]);
+        } else {
+            for &s in &cached_missing {
+                let hit = self.builder.create_block();
+                let next = self.builder.create_block();
+                let matches = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cur_state, s as i64);
+                self.builder.ins().brif(matches, hit, &[], next, &[]);
+                self.builder.switch_to_block(hit);
+                let val = self.load_virtual_inherited_for_shape(
+                    frame.function,
+                    index,
+                    layout.state_shape_addrs[s],
+                    method,
+                    miss,
+                );
+                self.builder
+                    .ins()
+                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.switch_to_block(next);
+            }
+            self.builder.ins().jump(miss, &[]);
+        }
+
+        self.builder.switch_to_block(done);
+        Pair::block_params(self.builder, done)
+    }
+
+    pub(super) fn emit_materialize_live_virtual(
+        &mut self,
+        vobj: &VirtualObject,
+        miss: Block,
+    ) -> Pair {
+        self.ensure_deferred_materialized(vobj, miss);
+        let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
+        let count = vfields.len();
+        let owner = if let Some(ref layout) = vobj.states {
+            let values_ptr = self.values(count);
+            for (index, slot) in vfields.iter().enumerate() {
+                let field_val = slot.get_pair(self.builder);
+                field_val.store(self.builder, values_ptr, index);
+            }
+            let table_word = self.word(layout.table_ptr);
+            let state_val = self.builder.use_var(layout.state_var);
+            let state_word = self.builder.ins().uextend(WORD, state_val);
+            self.helper(
+                self.signatures.read,
+                materialize_live_virtual_object_state as *const () as usize,
+                &[self.activation, table_word, state_word, values_ptr],
+            )
+        } else if count == 2 {
+            let template_word = self.word(vobj.template_ptr);
+            let v0 = vfields[0].get_pair(self.builder);
+            let v1 = vfields[1].get_pair(self.builder);
+            self.helper(
+                self.signatures.materialize_live_2,
+                materialize_live_virtual_object_2 as *const () as usize,
+                &[
+                    self.activation,
+                    template_word,
+                    v0.bits,
+                    v0.owner,
+                    v1.bits,
+                    v1.owner,
+                ],
+            )
+        } else if count == 3 {
+            let template_word = self.word(vobj.template_ptr);
+            let v0 = vfields[0].get_pair(self.builder);
+            let v1 = vfields[1].get_pair(self.builder);
+            let v2 = vfields[2].get_pair(self.builder);
+            self.helper(
+                self.signatures.materialize_live_3,
+                materialize_live_virtual_object_3 as *const () as usize,
+                &[
+                    self.activation,
+                    template_word,
+                    v0.bits,
+                    v0.owner,
+                    v1.bits,
+                    v1.owner,
+                    v2.bits,
+                    v2.owner,
+                ],
+            )
+        } else {
+            let values_ptr = self.values(count);
+            for (index, slot) in vfields.iter().enumerate() {
+                let field_val = slot.get_pair(self.builder);
+                field_val.store(self.builder, values_ptr, index);
+            }
+            let template_word = self.word(vobj.template_ptr);
+            let count_word = self.word(count);
+            self.helper(
+                self.signatures.read,
+                materialize_live_virtual_object as *const () as usize,
+                &[self.activation, template_word, values_ptr, count_word],
+            )
+        };
+        self.require_nonzero(owner, miss);
+        self.event(12);
+        self.root_value(owner)
+    }
+
+    pub(super) fn emit_edge_actions(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        succ_pc: u32,
+        miss: Block,
+    ) {
+        enum CopyVal {
+            Pair(Pair),
+            F64(Value),
+        }
+
+        let Some(actions) = frame.virtual_edges.get(&(op_index, succ_pc)) else {
+            return;
+        };
+        // 1. Materialize all merge-loss virtuals before mutating any slots or
+        //    virtual fields, deduplicating by `vobj.id` to preserve `===`.
+        let mut materialized_ids: FxHashMap<u32, Pair> = FxHashMap::default();
+        let mut mat_writes: Vec<(usize, Pair)> = Vec::new();
+        for action in actions {
+            if let &VirtualEdgeAction::Materialize { src, loc } = action {
+                let vobj = frame
+                    .virtual_of(src)
+                    .expect("materialized edge source must be virtual");
+                let pair = if let Some(&existing) = materialized_ids.get(&vobj.id) {
+                    existing
+                } else {
+                    let pair = self.emit_materialize_live_virtual(vobj, miss);
+                    materialized_ids.insert(vobj.id, pair);
+                    pair
+                };
+                mat_writes.push((loc, pair));
+            }
+        }
+        // 2. Read all `Copy` source fields, deferred children, and state vars
+        //    before writing destinations (parallel-copy semantics).
+        let mut copy_reads = Vec::new();
+        for action in actions {
+            if let &VirtualEdgeAction::Copy { src, dst } = action {
+                let src_vobj = frame
+                    .virtual_of(src)
+                    .expect("copy edge source must be virtual");
+                let dst_vobj = frame
+                    .virtual_of(dst)
+                    .expect("copy edge destination must be virtual");
+                let src_fields = src_vobj.fields.borrow();
+                debug_assert_eq!(src_fields.len(), dst_vobj.fields.borrow().len());
+                let values: Vec<CopyVal> = src_fields
+                    .iter()
+                    .map(|slot| match *slot {
+                        FieldSlot::Boxed(s) => CopyVal::Pair(s.get(self.builder)),
+                        FieldSlot::F64(v) => CopyVal::F64(self.builder.use_var(v)),
+                    })
+                    .collect();
+                let deferred_read = match (&src_vobj.deferred, &dst_vobj.deferred) {
+                    (Some(sdef), Some(ddef)) => {
+                        debug_assert_eq!(sdef.fields.len(), ddef.fields.len());
+                        let active = self.builder.use_var(sdef.active);
+                        let def_vals: Vec<Pair> = sdef
+                            .fields
+                            .iter()
+                            .map(|slot| slot.get(self.builder))
+                            .collect();
+                        Some((active, def_vals))
+                    }
+                    _ => None,
+                };
+                let state_read = match (&src_vobj.states, &dst_vobj.states) {
+                    (Some(sl), Some(_)) => Some(self.builder.use_var(sl.state_var)),
+                    _ => None,
+                };
+                copy_reads.push((dst_vobj, values, deferred_read, state_read));
+            }
+        }
+        // 3. Store materialized boxed values into destination locations.
+        let reg_count = frame.registers.len();
+        for (loc, pair) in mat_writes {
+            if loc < reg_count {
+                frame.registers[loc].set_pair(self.builder, pair);
+            } else if loc == ACCUMULATOR_LOCATION {
+                frame.accumulator.set(self.builder, pair);
+            } else {
+                frame.operands[loc - MAX_REGISTERS].set(self.builder, pair);
+            }
+        }
+        // 4. Write all parallel virtual copies.
+        for (dst_vobj, values, deferred_read, state_read) in copy_reads {
+            let dst_fields: Vec<FieldSlot> = dst_vobj.fields.borrow().iter().copied().collect();
+            for (slot, val) in dst_fields.into_iter().zip(values) {
+                match (slot, val) {
+                    (FieldSlot::Boxed(d), CopyVal::Pair(p)) => d.set(self.builder, p),
+                    (FieldSlot::Boxed(d), CopyVal::F64(v)) => {
+                        let bits = self.float_bits(v);
+                        let zero = self.word(0);
+                        d.set(self.builder, Pair { bits, owner: zero });
+                    }
+                    (FieldSlot::F64(d), CopyVal::F64(v)) => self.builder.def_var(d, v),
+                    (FieldSlot::F64(d), CopyVal::Pair(p)) => {
+                        let v = self.number_unchecked(p);
+                        self.builder.def_var(d, v);
+                    }
+                }
+            }
+            if let (Some(ddef), Some((active, def_vals))) = (&dst_vobj.deferred, deferred_read) {
+                self.builder.def_var(ddef.active, active);
+                for (slot, pair) in ddef.fields.iter().zip(def_vals) {
+                    slot.set(self.builder, pair);
+                }
+            }
+            if let (Some(dl), Some(state_val)) = (&dst_vobj.states, state_read) {
+                self.builder.def_var(dl.state_var, state_val);
+            }
+        }
+    }
+}

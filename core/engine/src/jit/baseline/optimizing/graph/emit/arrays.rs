@@ -1,0 +1,1053 @@
+//! Array and typed array access.
+
+use super::*;
+
+impl Emitter<'_, '_> {
+    pub(super) fn guard_array_object(
+        &mut self,
+        bits: Value,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        fail: Block,
+    ) -> Value {
+        if let Some(var) = record_var {
+            let zero = self.builder.ins().iconst(types::I8, 0);
+            self.builder.def_var(var, zero);
+        }
+
+        match known_array {
+            Some(KnownArray::Static) => self
+                .builder
+                .ins()
+                .band_imm(bits, JsValue::JIT_POINTER_MASK as i64),
+            Some(KnownArray::Guarded(var)) => {
+                let ok = self.builder.use_var(var);
+                let not_ok = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+                self.check(not_ok, fail);
+                self.builder
+                    .ins()
+                    .band_imm(bits, JsValue::JIT_POINTER_MASK as i64)
+            }
+            None => {
+                let object =
+                    guard_unborrowed_object(self.builder, fail, bits, known_object, self.cold);
+                let vtable = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    object,
+                    JsObject::JIT_VTABLE_OFFSET as i32,
+                );
+                let not_array = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    vtable,
+                    JsObject::jit_array_vtable() as usize as i64,
+                );
+                self.check(not_array, fail);
+                if let Some(var) = record_var {
+                    let one = self.builder.ins().iconst(types::I8, 1);
+                    self.builder.def_var(var, one);
+                }
+                object
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_length(
+        &mut self,
+        function: &Gc<Function>,
+        index: usize,
+        receiver: Pair,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        miss: Block,
+    ) -> Pair {
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+
+        let object =
+            self.guard_array_object(receiver.bits, known_object, known_array, record_var, slow);
+        // Load both storage fields from the same unboxed address. Only
+        // dereference the data pointer after checking the slot exists.
+        let len = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            object,
+            STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
+        );
+        let data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
+        self.check(empty, slow);
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
+        let no_owner = self.word(0);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(slow);
+        let bits = self.helper(
+            self.signatures.length,
+            length as *const () as usize,
+            &[receiver.bits, receiver.owner],
+        );
+        let missing =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+        let no_owner = self.word(0);
+        self.builder.ins().brif(
+            missing,
+            fallback,
+            &[],
+            joined,
+            &[bits.into(), no_owner.into()],
+        );
+        self.builder.switch_to_block(fallback);
+        let prev_cold = std::mem::replace(&mut self.cold, true);
+        let value = self.load(
+            function,
+            None,
+            index,
+            receiver,
+            known_object,
+            None,
+            None,
+            false,
+            false,
+            false,
+            miss,
+        );
+        self.cold = prev_cold;
+        self.builder
+            .ins()
+            .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_array_push(
+        &mut self,
+        receiver: Pair,
+        receiver_ty: KnownType,
+        argument: Pair,
+        arg_ty: KnownType,
+        fast_ptrs: Option<(usize, usize, usize, usize)>,
+        meta_addr: usize,
+        miss: Block,
+    ) -> Pair {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+        const THIN_VEC_CAP_OFFSET: i32 = size_of::<usize>() as i32;
+
+        let Some((array_shape_addr, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) =
+            fast_ptrs
+        else {
+            let meta_ptr = self.word(meta_addr);
+            let bits = self.helper(
+                self.signatures.array_push,
+                array_push as *const () as usize,
+                &[receiver.bits, argument.bits, argument.owner, meta_ptr],
+            );
+            let failed =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+            self.check(failed, miss);
+            self.clobber_array_proto_clean();
+            return Pair {
+                bits,
+                owner: self.word(0),
+            };
+        };
+
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+
+        let obj_ptr = self.guard_array_object(
+            receiver.bits,
+            receiver_ty == KnownType::Object,
+            None,
+            None,
+            fallback,
+        );
+        let shape_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let wrong_shape =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, shape_ptr, array_shape_addr as i64);
+        self.check(wrong_shape, fallback);
+        let storage_cap = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::CAPACITY_OFFSET as i32,
+        );
+        let non_ext_bits = self.builder.ins().band_imm(
+            storage_cap,
+            i64::from(ObjectStorage::JIT_NON_EXTENSIBLE_TAG),
+        );
+        let not_extensible = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, non_ext_bits, 0);
+        self.check(not_extensible, fallback);
+
+        let cached_clean_var = self
+            .array_proto_clean
+            .filter(|&(key, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
+            .map(|(_, flag)| flag);
+        let proto_ok = cached_clean_var.map(|flag| {
+            let verify_proto = self.builder.create_block();
+            self.builder.set_cold_block(verify_proto);
+            let ok = self.builder.create_block();
+            let is_clean = self.builder.use_var(flag);
+            self.builder
+                .ins()
+                .brif(is_clean, ok, &[], verify_proto, &[]);
+            self.builder.switch_to_block(verify_proto);
+            (flag, ok)
+        });
+
+        let valid_addr = self.word(chain_valid_ptr);
+        let valid = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+        let chain_invalid = self.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
+        self.check(chain_invalid, fallback);
+
+        for proto_addr in [array_proto_ptr, object_proto_ptr] {
+            let proto = self.word(proto_addr);
+            let p_borrow = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                proto,
+                JsObject::JIT_BORROW_OFFSET as i32,
+            );
+            let p_borrowed = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                p_borrow,
+                GcRefCell::<ErasedObject>::UNBORROWED as i64,
+            );
+            self.check(p_borrowed, fallback);
+            let p_raw = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
+            let p_tag = self
+                .builder
+                .ins()
+                .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
+            let p_not_dense = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                p_tag,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+            );
+            self.check(p_not_dense, fallback);
+            let p_hdr = self
+                .builder
+                .ins()
+                .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
+            let p_len = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                p_hdr,
+                IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+            );
+            let p_nonempty = self.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
+            self.check(p_nonempty, fallback);
+        }
+
+        if let Some((flag, ok)) = proto_ok {
+            let one = self.word(1);
+            self.builder.def_var(flag, one);
+            self.builder.ins().jump(ok, &[]);
+            self.builder.switch_to_block(ok);
+        }
+
+        let storage_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let len_bits = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), storage_data, 0);
+        let len_kind = self.kind(len_bits);
+        let len_not_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+        self.check(len_not_i32, fallback);
+        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+        let len_invalid = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            len32,
+            i64::from(i32::MAX),
+        );
+        self.check(len_invalid, fallback);
+        let len64 = self.builder.ins().uextend(WORD, len32);
+
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let tag = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let vec_len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let len_mismatch = self.builder.ins().icmp(IntCC::NotEqual, vec_len, len64);
+        self.check(len_mismatch, fallback);
+
+        let new_len32 = self.builder.ins().iadd_imm(len32, 1);
+        let new_len64 = self.builder.ins().iadd_imm(len64, 1);
+        let new_len_bits = self.integer_value(new_len32).bits;
+
+        let dense_grow = self.builder.create_block();
+        self.builder.set_cold_block(dense_grow);
+
+        let vec_cap = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), hdr, THIN_VEC_CAP_OFFSET);
+        let full = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, len64, vec_cap);
+        self.check(full, dense_grow);
+
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let check_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], check_i32, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let arg_known_prim = matches!(
+            arg_ty,
+            KnownType::Int32
+                | KnownType::Float
+                | KnownType::Number
+                | KnownType::Bool
+                | KnownType::Nullish
+        ) || matches!(
+            arg_ty,
+            KnownType::Const(c) if (c & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+        );
+        if !arg_known_prim {
+            let store_el = self.builder.create_block();
+            if arg_ty != KnownType::Object {
+                let owns = is_owning(self.builder, argument.bits);
+                let retain_obj = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(owns, retain_obj, &[], store_el, &[]);
+
+                self.builder.switch_to_block(retain_obj);
+                let arg_kind = self.kind(argument.bits);
+                let arg_not_obj = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    arg_kind,
+                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                );
+                self.check(arg_not_obj, dense_grow);
+            }
+            let arg_ptr = self
+                .builder
+                .ins()
+                .band_imm(argument.bits, JsValue::JIT_POINTER_MASK as i64);
+            let rc = self.builder.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                arg_ptr,
+                JsObject::JIT_REF_COUNT_OFFSET as i32,
+            );
+            let new_rc = self.builder.ins().iadd_imm(rc, 1);
+            let masked_rc = self
+                .builder
+                .ins()
+                .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
+            let rc_overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
+            self.check(rc_overflow, dense_grow);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_rc,
+                arg_ptr,
+                JsObject::JIT_REF_COUNT_OFFSET as i32,
+            );
+            self.builder.ins().jump(store_el, &[]);
+            self.builder.switch_to_block(store_el);
+        }
+
+        let offset = self.builder.ins().ishl_imm(len64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            argument.bits,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().jump(done, &[new_len_bits.into()]);
+
+        self.builder.switch_to_block(check_i32);
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], dense_grow, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        if arg_ty != KnownType::Int32 {
+            let arg_kind = self.kind(argument.bits);
+            let arg_not_i32 = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                arg_kind,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(arg_not_i32, dense_grow);
+        }
+        let val32 = self.builder.ins().ireduce(types::I32, argument.bits);
+        let offset = self.builder.ins().ishl_imm(len64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val32,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().jump(done, &[new_len_bits.into()]);
+
+        self.builder.switch_to_block(dense_grow);
+        let grow_bits = self.helper(
+            self.signatures.array_push,
+            array_push_dense_grow as *const () as usize,
+            &[receiver.bits, argument.bits, argument.owner, new_len_bits],
+        );
+        let grow_failed =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, grow_bits, JsValue::null().jit_bits() as i64);
+        self.check(grow_failed, miss);
+        self.builder.ins().jump(done, &[grow_bits.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let meta_ptr = self.word(meta_addr);
+        let bits = self.helper(
+            self.signatures.array_push,
+            array_push as *const () as usize,
+            &[receiver.bits, argument.bits, argument.owner, meta_ptr],
+        );
+        let failed =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+        self.check(failed, miss);
+        self.clobber_array_proto_clean();
+        self.builder.ins().jump(done, &[bits.into()]);
+
+        self.builder.switch_to_block(done);
+        let bits = self.builder.block_params(done)[0];
+        Pair {
+            bits,
+            owner: self.word(0),
+        }
+    }
+
+    pub(super) fn emit_array_pop(
+        &mut self,
+        receiver: Pair,
+        receiver_ty: KnownType,
+        array_shape_addr: usize,
+        miss: Block,
+    ) -> Pair {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        const STORAGE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+        const ROOTS_LEN_OFFSET: i32 =
+            (offset_of!(Activation, roots) + offset_of!(RootSlots, len)) as i32;
+        const ROOTS_SLOTS_OFFSET: i64 =
+            (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64;
+
+        self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+        self.builder.append_block_param(done, WORD);
+
+        let obj_ptr = self.guard_array_object(
+            receiver.bits,
+            receiver_ty == KnownType::Object,
+            None,
+            None,
+            fallback,
+        );
+        let shape_ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+        );
+        let wrong_shape = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            shape_ptr,
+            (array_shape_addr - SharedShape::JIT_VALUE_OFFSET) as i64,
+        );
+        self.check(wrong_shape, fallback);
+
+        let storage_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+        );
+        let len_bits = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), storage_data, 0);
+        let len_kind = self.kind(len_bits);
+        let len_not_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+        self.check(len_not_i32, fallback);
+        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+        let len_negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, len32, 0);
+        self.check(len_negative, fallback);
+        let len64 = self.builder.ins().uextend(WORD, len32);
+
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let tag = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let vec_len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let len_mismatch = self.builder.ins().icmp(IntCC::NotEqual, vec_len, len64);
+        self.check(len_mismatch, fallback);
+
+        let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, len64, 0);
+        let non_empty = self.builder.create_block();
+        let undef = self.word(JsValue::undefined().jit_bits() as usize);
+        let no_owner = self.word(0);
+        self.builder.ins().brif(
+            is_empty,
+            done,
+            &[undef.into(), no_owner.into()],
+            non_empty,
+            &[],
+        );
+
+        self.builder.switch_to_block(non_empty);
+        let new_len32 = self.builder.ins().iadd_imm(len32, -1);
+        let new_len64 = self.builder.ins().iadd_imm(len64, -1);
+        let new_len_bits = self.integer_value(new_len32).bits;
+
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let check_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], check_i32, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let offset = self.builder.ins().ishl_imm(new_len64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let elem_bits = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let owns = is_owning(self.builder, elem_bits);
+        let root_elem = self.builder.create_block();
+        let prim_elem = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(owns, root_elem, &[], prim_elem, &[]);
+
+        self.builder.switch_to_block(root_elem);
+        let roots_len =
+            self.builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), self.activation, ROOTS_LEN_OFFSET);
+        let roots_full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            roots_len,
+            runtime::MAX_ROOTS as i64,
+        );
+        self.check(roots_full, fallback);
+        let root_off = self.builder.ins().ishl_imm(roots_len, 3);
+        let roots_base = self
+            .builder
+            .ins()
+            .iadd_imm(self.activation, ROOTS_SLOTS_OFFSET);
+        let root_slot = self.builder.ins().iadd(roots_base, root_off);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), elem_bits, root_slot, 0);
+        let next_roots_len = self.builder.ins().iadd_imm(roots_len, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_roots_len,
+            self.activation,
+            ROOTS_LEN_OFFSET,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder
+            .ins()
+            .jump(done, &[elem_bits.into(), root_slot.into()]);
+
+        self.builder.switch_to_block(prim_elem);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder
+            .ins()
+            .jump(done, &[elem_bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(check_i32);
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], fallback, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let offset = self.builder.ins().ishl_imm(new_len64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let elem32 = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        let boxed = self.integer_value(elem32);
+        self.builder
+            .ins()
+            .jump(done, &[boxed.bits.into(), boxed.owner.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let array_shape = self.word(array_shape_addr);
+        let slot = self.stack(size_of::<NativeValue>());
+        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let ok = self.helper(
+            self.signatures.array_pop,
+            array_pop as *const () as usize,
+            &[self.activation, receiver.bits, array_shape, out],
+        );
+        self.require_nonzero(ok, miss);
+        let pair = Pair::load(self.builder, out, 0);
+        self.builder
+            .ins()
+            .jump(done, &[pair.bits.into(), pair.owner.into()]);
+
+        self.builder.switch_to_block(done);
+        Pair::block_params(self.builder, done)
+    }
+
+    /// Check an indexed read or overwrite without changing the array layout.
+    pub(super) fn dense_index(
+        &mut self,
+        object: Value,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        index: Value,
+        fallback: Block,
+    ) -> (Value, Value, Value) {
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+
+        let obj_ptr =
+            self.guard_array_object(object, known_object, known_array, record_var, fallback);
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let tag = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+        let not_dense = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(not_dense, fallback);
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        // A negative i32 sign-extends above every valid ThinVec length,
+        // so the unsigned comparison rejects both ends of the range.
+        let idx64 = self.builder.ins().sextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, fallback);
+
+        (tag, hdr, idx64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_indexed(
+        &mut self,
+        object: Pair,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        index: Value,
+        transient: bool,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.builder.append_block_param(joined, WORD);
+
+        let (tag, hdr, idx64) = self.dense_index(
+            object.bits,
+            known_object,
+            known_array,
+            record_var,
+            index,
+            fallback,
+        );
+
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        let not_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let offset = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let value = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let boxed = self.integer_value(value);
+        self.builder
+            .ins()
+            .jump(joined, &[boxed.bits.into(), boxed.owner.into()]);
+
+        self.builder.switch_to_block(not_i32);
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let dense_float = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], dense_float, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let slot = self
+            .builder
+            .ins()
+            .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        if transient {
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+        } else {
+            self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
+        }
+
+        self.builder.switch_to_block(dense_float);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let value = self.builder.ins().load(
+            types::F64,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        let bits = self.float_bits(value);
+        let no_owner = self.word(0);
+        self.builder
+            .ins()
+            .jump(joined, &[bits.into(), no_owner.into()]);
+
+        self.builder.switch_to_block(fallback);
+        let slot = self.stack(size_of::<NativeValue>());
+        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let ok = self.helper(
+            self.signatures.read_indexed,
+            read_indexed as *const () as usize,
+            &[self.activation, object.bits, index, out],
+        );
+        self.require_nonzero(ok, miss);
+        let value = Pair::load(self.builder, out, 0);
+        self.builder
+            .ins()
+            .jump(joined, &[value.bits.into(), value.owner.into()]);
+
+        self.builder.switch_to_block(joined);
+        Pair::block_params(self.builder, joined)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_indexed(
+        &mut self,
+        realm: &crate::realm::Realm,
+        object: Pair,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        index: Value,
+        src_slot: RegSlot,
+        src_ty: KnownType,
+        miss: Block,
+    ) {
+        let meta = Box::new(ArrayProtoMeta::new(realm));
+        let meta_addr = std::ptr::from_ref(&*meta) as usize;
+        self.dependencies.array_proto_metas.push(meta);
+
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+
+        let (tag, hdr, idx64) = self.dense_index(
+            object.bits,
+            known_object,
+            known_array,
+            record_var,
+            index,
+            fallback,
+        );
+
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
+        let dense_i32 = self.builder.create_block();
+        let not_i32 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+
+        self.builder.switch_to_block(dense_i32);
+        let val = self.read_i32(src_slot, src_ty, fallback);
+        let offset = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(not_i32);
+        let is_el = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        let dense_el = self.builder.create_block();
+        let dense_float = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_el, dense_el, &[], dense_float, &[]);
+
+        self.builder.switch_to_block(dense_el);
+        let src_pair = src_slot.get_pair(self.builder);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        let slot = self
+            .builder
+            .ins()
+            .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        self.emit_write_slot(
+            slot,
+            src_pair,
+            WriteSrcKind::from_reg_type(src_ty),
+            false,
+            done,
+        );
+
+        self.builder.switch_to_block(dense_float);
+        let val = self.read_f64(src_slot, src_ty, fallback);
+        let offset = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(hdr, offset);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            val,
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(fallback);
+        let src_fallback = src_slot.get_pair(self.builder);
+        let meta_ptr = self.word(meta_addr);
+        let wrote = self.helper(
+            self.signatures.write_indexed,
+            write_indexed as *const () as usize,
+            &[
+                self.activation,
+                object.bits,
+                index,
+                src_fallback.bits,
+                src_fallback.owner,
+                meta_ptr,
+            ],
+        );
+        self.require_nonzero(wrote, miss);
+        self.clobber_array_proto_clean();
+        let dirty_write = self.builder.create_block();
+        self.builder.set_cold_block(dirty_write);
+        let is_dirty = self.builder.ins().icmp_imm(IntCC::NotEqual, wrote, 1);
+        self.builder
+            .ins()
+            .brif(is_dirty, dirty_write, &[], done, &[]);
+        self.builder.switch_to_block(dirty_write);
+        self.clobber_local_inherited_values();
+        self.clobber_local_vconstruct_values();
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(done);
+    }
+}

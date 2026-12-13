@@ -1,0 +1,851 @@
+//! What a step or a loop can write, and whether it can allocate.
+
+use super::*;
+
+impl Emitter<'_, '_> {
+    pub(super) fn clobbered_masks_for_written(
+        &self,
+        written_globals: &WrittenGlobals,
+        written_properties: &WrittenProperties,
+    ) -> KnownValidMasks {
+        let mut const_global = match written_globals {
+            WrittenGlobals::All => u64::MAX,
+            WrittenGlobals::Slots(slots) => {
+                let mut mask = 0u64;
+                for slot in slots {
+                    if let Some(&bits) = self.const_global_by_object_slot.get(slot) {
+                        mask |= bits;
+                    }
+                }
+                mask
+            }
+        };
+        if !written_properties.is_empty() {
+            const_global |= self.const_global_shared_mask;
+        }
+        let mut inherited = match written_properties {
+            WrittenProperties::All => u64::MAX,
+            WrittenProperties::Names(names) => {
+                let mut mask = 0u64;
+                for name in names {
+                    if let Some(&bits) = self.inherited_by_name.get(name) {
+                        mask |= bits;
+                    }
+                }
+                mask
+            }
+        };
+        if !written_properties.is_empty() {
+            inherited |= self.inherited_shared_mask;
+        }
+        match written_globals {
+            WrittenGlobals::All => inherited = u64::MAX,
+            WrittenGlobals::Slots(slots) => {
+                for slot in slots {
+                    if let Some(&bits) = self.inherited_by_object_slot.get(slot) {
+                        inherited |= bits;
+                    }
+                }
+            }
+        }
+        let instanceof = if written_properties.contains(&PROTOTYPE) {
+            u64::MAX
+        } else {
+            0
+        };
+        let mut vconstruct = match written_properties {
+            WrittenProperties::All => u64::MAX,
+            WrittenProperties::Names(names) => {
+                let mut mask = 0u64;
+                for name in names {
+                    if let Some(&bits) = self.vconstruct_by_name.get(name) {
+                        mask |= bits;
+                    }
+                }
+                mask
+            }
+        };
+        if !written_properties.is_empty() {
+            vconstruct |= self.vconstruct_shared_mask;
+        }
+        match written_globals {
+            WrittenGlobals::All => vconstruct = u64::MAX,
+            WrittenGlobals::Slots(slots) => {
+                for slot in slots {
+                    if let Some(&bits) = self.vconstruct_by_object_slot.get(slot) {
+                        vconstruct |= bits;
+                    }
+                }
+            }
+        }
+        KnownValidMasks {
+            const_global,
+            inherited,
+            instanceof,
+            vconstruct,
+            realm_poison_clear: false,
+        }
+    }
+
+    pub(super) fn step_clobbered_masks(
+        &self,
+        function: &Gc<Function>,
+        selected: &Selected,
+        op: &Operation,
+        loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
+    ) -> KnownValidMasks {
+        if loop_sites.contains_key(&op.pc) {
+            return KnownValidMasks::ALL;
+        }
+        match op.step {
+            Step::This(_)
+            | Step::Argument(..)
+            | Step::Accumulator(_)
+            | Step::FromAccumulator(_)
+            | Step::Push(_)
+            | Step::Pop(_)
+            | Step::Load(..)
+            | Step::Length(..)
+            | Step::EmptyObject(_)
+            | Step::NewArray(_)
+            | Step::NewI32Array(..)
+            | Step::Concat3(..)
+            | Step::LoadIndexed(..)
+            | Step::Global(..)
+            | Step::CaptureGlobalLocator(..)
+            | Step::PopBinding
+            | Step::Captured(..)
+            | Step::StoreCaptured(..)
+            | Step::CaptureCapturedLocator(..)
+            | Step::GetFunction(..)
+            | Step::VirtualArguments(..)
+            | Step::Literal(..)
+            | Step::TypeOf(_)
+            | Step::Remainder(..)
+            | Step::Equal(..)
+            | Step::Not(_)
+            | Step::Negate(_)
+            | Step::Int32(..)
+            | Step::CaseBranch(..)
+            | Step::Primitive(_)
+            | Step::Jump
+            | Step::LoopIteration
+            | Step::CheckReturn
+            | Step::Return
+            | Step::StoreCapturedGlobal(_, BindingRef::Captured { .. }) => {
+                KnownValidMasks::default()
+            }
+            Step::InstanceOf(..) => KnownValidMasks {
+                const_global: 0,
+                inherited: 0,
+                instanceof: u64::MAX,
+                vconstruct: 0,
+                realm_poison_clear: false,
+            },
+            Step::StoreGlobal(_, _, Some(cache)) => {
+                let (const_global, vconstruct, realm_poison_clear) =
+                    if let Some(access) = function.global_writable_slot(cache) {
+                        (
+                            self.const_global_by_object_slot
+                                .get(&(access.object, access.field.index))
+                                .copied()
+                                .unwrap_or(0),
+                            self.vconstruct_by_object_slot
+                                .get(&(access.object, access.field.index))
+                                .copied()
+                                .unwrap_or(0),
+                            false,
+                        )
+                    } else {
+                        (u64::MAX, u64::MAX, true)
+                    };
+                KnownValidMasks {
+                    const_global,
+                    inherited: 0,
+                    instanceof: 0,
+                    vconstruct,
+                    realm_poison_clear,
+                }
+            }
+            Step::StoreGlobal(_, _, None) => KnownValidMasks {
+                const_global: u64::MAX,
+                inherited: 0,
+                instanceof: 0,
+                vconstruct: u64::MAX,
+                realm_poison_clear: true,
+            },
+            Step::StoreCapturedGlobal(_, BindingRef::Global { ic_index }) => {
+                let (const_global, vconstruct, realm_poison_clear) =
+                    if let Some(access) = function.global_writable_slot(ic_index as usize) {
+                        (
+                            self.const_global_by_object_slot
+                                .get(&(access.object, access.field.index))
+                                .copied()
+                                .unwrap_or(0),
+                            self.vconstruct_by_object_slot
+                                .get(&(access.object, access.field.index))
+                                .copied()
+                                .unwrap_or(0),
+                            false,
+                        )
+                    } else {
+                        (u64::MAX, u64::MAX, true)
+                    };
+                KnownValidMasks {
+                    const_global,
+                    inherited: 0,
+                    instanceof: 0,
+                    vconstruct,
+                    realm_poison_clear,
+                }
+            }
+            Step::Store(_, _, index) => {
+                if self.allow_speculate_ic
+                    && is_speculative_store_ic(&self.ic_fallback_sites, function, op.pc, index)
+                {
+                    let name = &function.code().ic[index].name;
+                    KnownValidMasks {
+                        const_global: self.const_global_shared_mask,
+                        inherited: self.inherited_by_name.get(name).copied().unwrap_or(0),
+                        instanceof: if *name == PROTOTYPE { u64::MAX } else { 0 },
+                        vconstruct: self.vconstruct_by_name.get(name).copied().unwrap_or(0),
+                        realm_poison_clear: false,
+                    }
+                } else {
+                    KnownValidMasks::ALL
+                }
+            }
+            Step::StoreIndexed(..) => KnownValidMasks {
+                const_global: self.const_global_shared_mask,
+                inherited: self
+                    .inherited_by_name
+                    .get(&StaticJsStrings::LENGTH)
+                    .copied()
+                    .unwrap_or(0),
+                instanceof: 0,
+                vconstruct: self
+                    .vconstruct_by_name
+                    .get(&StaticJsStrings::LENGTH)
+                    .copied()
+                    .unwrap_or(0),
+                realm_poison_clear: false,
+            },
+            Step::Call(_) => {
+                if let Some(site) = selected.calls.get(&op.pc) {
+                    if site.boundary {
+                        return KnownValidMasks::ALL;
+                    }
+                    let mut clobbered = KnownValidMasks::default();
+                    for target in &site.targets {
+                        let target_clobber = match target {
+                            Call::Inline(_, callee_sel) => {
+                                if callee_sel.preserves_shapes {
+                                    self.clobbered_masks_for_written(
+                                        &callee_sel.written_globals,
+                                        &callee_sel.written_properties,
+                                    )
+                                } else {
+                                    KnownValidMasks::ALL
+                                }
+                            }
+                            Call::SelfRecursive(..) => {
+                                if self.self_preserves_shapes {
+                                    self.clobbered_masks_for_written(
+                                        &self.self_written_globals,
+                                        &self.self_written_properties,
+                                    )
+                                } else {
+                                    KnownValidMasks::ALL
+                                }
+                            }
+                            Call::Native(_, _, _, shape_target, _) => {
+                                if let Some(st) = shape_target {
+                                    self.clobbered_masks_for_written(
+                                        &st.written_globals,
+                                        &st.written_properties,
+                                    )
+                                } else {
+                                    KnownValidMasks::ALL
+                                }
+                            }
+                            Call::NativeVmFrame(..) => KnownValidMasks::ALL,
+                        };
+                        clobbered = clobbered.union(target_clobber);
+                    }
+                    clobbered
+                } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                        KnownValidMasks {
+                            const_global: self.const_global_shared_mask,
+                            inherited: self
+                                .inherited_by_name
+                                .get(&StaticJsStrings::LENGTH)
+                                .copied()
+                                .unwrap_or(0),
+                            instanceof: 0,
+                            vconstruct: self
+                                .vconstruct_by_name
+                                .get(&StaticJsStrings::LENGTH)
+                                .copied()
+                                .unwrap_or(0),
+                            realm_poison_clear: false,
+                        }
+                    } else {
+                        KnownValidMasks::default()
+                    }
+                } else {
+                    KnownValidMasks::ALL
+                }
+            }
+            Step::Construct(_) => {
+                if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                    && let Call::Inline(_, callee_sel) = &site.target
+                    && callee_sel.preserves_shapes
+                {
+                    self.clobbered_masks_for_written(
+                        &callee_sel.written_globals,
+                        &callee_sel.written_properties,
+                    )
+                } else {
+                    KnownValidMasks::ALL
+                }
+            }
+            Step::DefineOwnProperty(..) if function.plan.literal_slots.contains_key(&op.pc) => {
+                KnownValidMasks::default()
+            }
+            Step::StoreCapturedGlobal(_, BindingRef::Declarative { .. })
+            | Step::DefineOwnProperty(..)
+            | Step::PushArray(..)
+            | Step::PutLexical(..)
+            | Step::DefInitVar(..)
+            | Step::DefVar(_)
+            | Step::Interpret => KnownValidMasks::ALL,
+        }
+    }
+
+    pub(super) fn step_loop_slot_mutation(
+        &self,
+        function: &Gc<Function>,
+        selected: &Selected,
+        op: &Operation,
+        loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
+        mutated: &mut SlotCacheMutation,
+        clobbers_shapes: &mut bool,
+    ) {
+        if matches!(mutated, SlotCacheMutation::All) {
+            *clobbers_shapes = true;
+            return;
+        }
+        if loop_sites.contains_key(&op.pc) {
+            mutated.record_all();
+            *clobbers_shapes = true;
+            return;
+        }
+        match op.step {
+            Step::This(_)
+            | Step::Argument(..)
+            | Step::Accumulator(_)
+            | Step::FromAccumulator(_)
+            | Step::Push(_)
+            | Step::Pop(_)
+            | Step::Load(..)
+            | Step::Length(..)
+            | Step::EmptyObject(_)
+            | Step::NewArray(_)
+            | Step::NewI32Array(..)
+            | Step::Concat3(..)
+            | Step::LoadIndexed(..)
+            | Step::Global(..)
+            | Step::CaptureGlobalLocator(..)
+            | Step::PopBinding
+            | Step::Captured(..)
+            | Step::StoreCaptured(..)
+            | Step::CaptureCapturedLocator(..)
+            | Step::GetFunction(..)
+            | Step::VirtualArguments(..)
+            | Step::Literal(..)
+            | Step::TypeOf(_)
+            | Step::InstanceOf(..)
+            | Step::Remainder(..)
+            | Step::Equal(..)
+            | Step::Not(_)
+            | Step::Negate(_)
+            | Step::Int32(..)
+            | Step::CaseBranch(..)
+            | Step::Primitive(_)
+            | Step::Jump
+            | Step::LoopIteration
+            | Step::CheckReturn
+            | Step::Return
+            | Step::StoreCapturedGlobal(_, BindingRef::Captured { .. }) => {}
+            Step::Store(_, _, index) => {
+                if self.allow_speculate_ic
+                    && is_speculative_store_ic(&self.ic_fallback_sites, function, op.pc, index)
+                {
+                    mutated.record_key(&function.code().ic[index].name);
+                } else {
+                    mutated.record_all();
+                    *clobbers_shapes = true;
+                }
+            }
+            Step::StoreIndexed(..) => {
+                mutated.record_index_or_length();
+            }
+            Step::StoreGlobal(_, _, Some(cache)) => {
+                if self.allow_speculate_ic
+                    && !self
+                        .ic_fallback_sites
+                        .contains(&(function.code().debug_id, op.pc))
+                    && function.global_writable_slot(cache).is_some()
+                {
+                    mutated.record_key(&function.code().ic[cache].name);
+                } else {
+                    mutated.record_all();
+                    *clobbers_shapes = true;
+                }
+            }
+            Step::StoreCapturedGlobal(_, BindingRef::Global { ic_index }) => {
+                let ic_index = ic_index as usize;
+                if self.allow_speculate_ic
+                    && !self
+                        .ic_fallback_sites
+                        .contains(&(function.code().debug_id, op.pc))
+                    && function.global_writable_slot(ic_index).is_some()
+                {
+                    mutated.record_key(&function.code().ic[ic_index].name);
+                } else {
+                    mutated.record_all();
+                    *clobbers_shapes = true;
+                }
+            }
+            Step::Call(_) => {
+                if let Some(site) = selected.calls.get(&op.pc) {
+                    if site.boundary || site.targets.is_empty() {
+                        mutated.record_all();
+                        *clobbers_shapes = true;
+                        return;
+                    }
+                    for target in &site.targets {
+                        match target {
+                            Call::Inline(_, callee_sel)
+                                if callee_sel.preserves_shapes
+                                    && callee_sel.written_globals.is_empty() =>
+                            {
+                                mutated.record_written_properties(&callee_sel.written_properties);
+                            }
+                            Call::SelfRecursive(..)
+                                if !self.self_materializes
+                                    && self.self_preserves_shapes
+                                    && self.self_written_globals.is_empty() =>
+                            {
+                                mutated.record_written_properties(&self.self_written_properties);
+                            }
+                            Call::Native(_, _, _, Some(st), _) if st.written_globals.is_empty() => {
+                                mutated.record_written_properties(&st.written_properties);
+                            }
+                            _ => {
+                                mutated.record_all();
+                                *clobbers_shapes = true;
+                                return;
+                            }
+                        }
+                    }
+                } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                        mutated.record_index_or_length();
+                    }
+                } else {
+                    mutated.record_all();
+                    *clobbers_shapes = true;
+                }
+            }
+            Step::Construct(_) => {
+                if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                    && let Call::Inline(_, callee_sel) = &site.target
+                    && callee_sel.preserves_shapes
+                    && callee_sel.written_globals.is_empty()
+                {
+                    mutated.record_written_properties(&callee_sel.written_properties);
+                } else {
+                    mutated.record_all();
+                    *clobbers_shapes = true;
+                }
+            }
+            Step::DefineOwnProperty(..) if function.plan.literal_slots.contains_key(&op.pc) => {}
+            Step::StoreGlobal(_, _, None)
+            | Step::StoreCapturedGlobal(_, BindingRef::Declarative { .. })
+            | Step::DefineOwnProperty(..)
+            | Step::PushArray(..)
+            | Step::PutLexical(..)
+            | Step::DefInitVar(..)
+            | Step::DefVar(_)
+            | Step::Interpret => {
+                mutated.record_all();
+                *clobbers_shapes = true;
+            }
+        }
+    }
+
+    pub(super) fn step_may_allocate_gc(
+        selected: &Selected,
+        op: &Operation,
+        loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
+    ) -> bool {
+        if loop_sites.contains_key(&op.pc) {
+            return true;
+        }
+        match op.step {
+            Step::VirtualArguments(..)
+            | Step::Primitive(Primitive::Binary(_, _, _, Binary::Add))
+            | Step::StoreIndexed(..)
+            | Step::StoreGlobal(..)
+            | Step::StoreCapturedGlobal(..)
+            | Step::EmptyObject(..)
+            | Step::NewArray(..)
+            | Step::NewI32Array(..)
+            | Step::Concat3(..)
+            | Step::GetFunction(..)
+            | Step::Construct(..)
+            | Step::DefineOwnProperty(..)
+            | Step::PushArray(..)
+            | Step::PutLexical(..)
+            | Step::DefInitVar(..)
+            | Step::DefVar(..)
+            | Step::Interpret => true,
+            Step::This(..)
+            | Step::Argument(..)
+            | Step::Push(..)
+            | Step::Pop(..)
+            | Step::Accumulator(..)
+            | Step::FromAccumulator(..)
+            | Step::Load(..)
+            | Step::Length(..)
+            | Step::LoadIndexed(..)
+            | Step::Global(..)
+            | Step::CaptureGlobalLocator(..)
+            | Step::Captured(..)
+            | Step::CaptureCapturedLocator(..)
+            | Step::StoreCaptured(..)
+            | Step::PopBinding
+            | Step::InstanceOf(..)
+            | Step::TypeOf(..)
+            | Step::Equal(..)
+            | Step::Not(..)
+            | Step::Negate(..)
+            | Step::Int32(..)
+            | Step::Remainder(..)
+            | Step::CaseBranch(..)
+            | Step::Jump
+            | Step::LoopIteration
+            | Step::CheckReturn
+            | Step::Return
+            | Step::Literal(..)
+            | Step::Primitive(_)
+            | Step::Store(..) => false,
+            Step::Call(_) => {
+                if let Some(site) = selected.calls.get(&op.pc) {
+                    site.boundary
+                        || site.targets.is_empty()
+                        || site.targets.iter().any(|target| match target {
+                            Call::Inline(_, callee_sel) => callee_sel.may_allocate_gc,
+                            Call::Native(_, _, _, _, callee_no_gc) => !*callee_no_gc,
+                            _ => true,
+                        })
+                } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                    matches!(kind, Intrinsic::String | Intrinsic::ArrayPush)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn compute_loop_effects(
+        &self,
+        function: &Gc<Function>,
+        selected: &Selected,
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
+        has_self_tail_call: bool,
+        has_vclosure_tail: bool,
+        can_return: &[bool],
+        virtual_edges: &FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
+        allow_peel: bool,
+    ) -> (
+        FxHashMap<u32, KnownValidMasks>,
+        FxHashMap<u32, (SlotCacheMutation, bool, bool)>,
+        FxHashMap<u32, u32>,
+        FxHashMap<u32, u32>,
+        FxHashMap<usize, ForLoopPeel>,
+    ) {
+        let mut masks_result = FxHashMap::default();
+        let mut slots_result = FxHashMap::default();
+        let mut max_pc_result = FxHashMap::default();
+        let mut for_loop_entries = FxHashMap::default();
+        let mut for_loop_peels = FxHashMap::default();
+        if backward_targets.is_empty() {
+            return (
+                masks_result,
+                slots_result,
+                max_pc_result,
+                for_loop_entries,
+                for_loop_peels,
+            );
+        }
+        let ops = &function.plan.operations;
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); ops.len()];
+        for (idx, op) in ops.iter().enumerate() {
+            if let Some(target_pc) = op.target
+                && let Ok(t_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc)
+            {
+                preds[t_idx].push(idx);
+            }
+            if op.step.falls_through()
+                && let Ok(n_idx) = ops.binary_search_by_key(&op.next, |o| o.pc)
+            {
+                preds[n_idx].push(idx);
+            }
+        }
+        for &header_pc in backward_targets {
+            if opaque.contains(&header_pc) {
+                continue;
+            }
+            let Ok(header_idx) = ops.binary_search_by_key(&header_pc, |o| o.pc) else {
+                continue;
+            };
+            if header_pc == 0 && (has_self_tail_call || has_vclosure_tail) {
+                let clobbered = if has_vclosure_tail {
+                    KnownValidMasks::ALL
+                } else {
+                    let mut c = KnownValidMasks::default();
+                    for op in ops {
+                        c = c.union(self.step_clobbered_masks(function, selected, op, loop_sites));
+                    }
+                    c
+                };
+                masks_result.insert(header_pc, clobbered);
+                slots_result.insert(header_pc, (SlotCacheMutation::All, true, true));
+                continue;
+            }
+            // Recognize canonical Boa `for (init; cond; update)` loops: an unconditional
+            // `Jump -> cond_pc` immediately before `header_pc` skips `update` on the first
+            // trip. When that jump is the sole edge entering the loop from `pc < header_pc`
+            // and `header_pc` itself is only reached from backedges, the loop is single-entry
+            // with `cond_pc` as its dominating entry.
+            let for_entry_idx = header_idx.checked_sub(1).filter(|&prev_idx| {
+                matches!(ops[prev_idx].step, Step::Jump)
+                    && ops[prev_idx].target.is_some_and(|t| t > header_pc)
+                    && preds[header_idx].iter().all(|&p| ops[p].pc >= header_pc)
+            });
+            let mut visited = vec![false; ops.len()];
+            let mut work = Vec::new();
+            visited[header_idx] = true;
+            for &pred in &preds[header_idx] {
+                if ops[pred].pc >= header_pc && !visited[pred] {
+                    visited[pred] = true;
+                    work.push(pred);
+                }
+            }
+            let mut irreducible = false;
+            let mut saw_for_entry = false;
+            while let Some(idx) = work.pop() {
+                if Some(idx) == for_entry_idx {
+                    saw_for_entry = true;
+                    continue;
+                }
+                if ops[idx].pc < header_pc {
+                    irreducible = true;
+                    break;
+                }
+                for &pred in &preds[idx] {
+                    if Some(pred) == for_entry_idx {
+                        saw_for_entry = true;
+                        continue;
+                    }
+                    if !visited[pred] {
+                        visited[pred] = true;
+                        work.push(pred);
+                    }
+                }
+            }
+            if irreducible {
+                masks_result.insert(header_pc, KnownValidMasks::ALL);
+                slots_result.insert(header_pc, (SlotCacheMutation::All, true, true));
+                continue;
+            }
+            let cond_idx_opt = if saw_for_entry
+                && let Some(cond_pc) = for_entry_idx.and_then(|idx| ops[idx].target)
+                && !opaque.contains(&cond_pc)
+                && let Ok(cidx) = ops.binary_search_by_key(&cond_pc, |o| o.pc)
+                && visited[cidx]
+            {
+                for_loop_entries.insert(header_pc, cond_pc);
+                Some(cidx)
+            } else {
+                None
+            };
+            let mut clobbered = KnownValidMasks::default();
+            let mut slot_mutated = SlotCacheMutation::None;
+            let mut clobbers_shapes = false;
+            let mut loop_may_allocate_gc = false;
+            let mut max_pc = header_pc;
+            for (idx, &in_loop) in visited.iter().enumerate() {
+                if in_loop {
+                    max_pc = max_pc.max(ops[idx].pc);
+                    clobbered = clobbered.union(
+                        self.step_clobbered_masks(function, selected, &ops[idx], loop_sites),
+                    );
+                    self.step_loop_slot_mutation(
+                        function,
+                        selected,
+                        &ops[idx],
+                        loop_sites,
+                        &mut slot_mutated,
+                        &mut clobbers_shapes,
+                    );
+                    loop_may_allocate_gc |=
+                        Self::step_may_allocate_gc(selected, &ops[idx], loop_sites);
+                }
+            }
+            if allow_peel
+                && !clobbers_shapes
+                && !matches!(slot_mutated, SlotCacheMutation::All)
+                && let (Some(entry_idx), Some(cond_idx)) = (for_entry_idx, cond_idx_opt)
+                && !backward_targets.contains(&ops[entry_idx].pc)
+                && !loop_sites.contains_key(&ops[entry_idx].pc)
+                && !virtual_edges.contains_key(&(entry_idx, ops[cond_idx].pc))
+                && can_return[entry_idx]
+            {
+                // Scan a straight-line pure condition prefix starting at `cond_idx`
+                // ending at a loop-exit conditional branch.
+                let mut has_cacheable_read = false;
+                let mut branch_idx = None;
+                let limit = (cond_idx + 16).min(ops.len());
+                for k in cond_idx..limit {
+                    let op = &ops[k];
+                    if !can_return[k]
+                        || opaque.contains(&op.pc)
+                        || backward_targets.contains(&op.pc)
+                        || loop_sites.contains_key(&op.pc)
+                        || (k > cond_idx && preds[k].len() != 1)
+                        || (k > cond_idx && ops[k - 1].next != op.pc)
+                    {
+                        break;
+                    }
+                    if matches!(
+                        op.step,
+                        Step::Primitive(
+                            Primitive::BooleanBranch(..)
+                                | Primitive::NullishBranch(..)
+                                | Primitive::IntegerBranch(..)
+                        )
+                    ) && let Some(exit_pc) = op.target
+                        && !virtual_edges.contains_key(&(k, exit_pc))
+                        && !virtual_edges.contains_key(&(k, op.next))
+                        && let Ok(exit_idx) = ops.binary_search_by_key(&exit_pc, |o| o.pc)
+                        && !visited[exit_idx]
+                        && let Ok(body_idx) = ops.binary_search_by_key(&op.next, |o| o.pc)
+                        && visited[body_idx]
+                    {
+                        branch_idx = Some((k, op.next, exit_pc));
+                        break;
+                    }
+                    if op.target.is_some()
+                        || !op.step.falls_through()
+                        || virtual_edges.contains_key(&(k, op.next))
+                    {
+                        break;
+                    }
+                    let pure_cond_step = match op.step {
+                        Step::Load(..) | Step::Length(..) => {
+                            has_cacheable_read = true;
+                            true
+                        }
+                        Step::Call(_) => {
+                            if let Some(site) = selected.calls.get(&op.pc)
+                                && !site.boundary
+                                && !site.targets.is_empty()
+                                && site.targets.iter().all(|t| {
+                                    matches!(
+                                        t,
+                                        Call::Inline(_, sub)
+                                            if !sub.materializes
+                                                && !sub.may_allocate_gc
+                                                && sub.preserves_shapes
+                                                && sub.written_properties.is_empty()
+                                                && sub.written_globals.is_empty()
+                                    )
+                                })
+                            {
+                                has_cacheable_read = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Step::This(..)
+                        | Step::Argument(..)
+                        | Step::Push(..)
+                        | Step::Pop(..)
+                        | Step::Accumulator(..)
+                        | Step::FromAccumulator(..)
+                        | Step::Global(..)
+                        | Step::Equal(..)
+                        | Step::Not(..)
+                        | Step::Negate(..)
+                        | Step::Int32(..)
+                        | Step::Primitive(
+                            Primitive::Constant(..) | Primitive::Move(..) | Primitive::Binary(..),
+                        ) => !Self::step_may_allocate_gc(selected, op, loop_sites),
+                        _ => false,
+                    };
+                    if !pure_cond_step {
+                        break;
+                    }
+                }
+                if has_cacheable_read && let Some((b_idx, body_pc, exit_pc)) = branch_idx {
+                    for_loop_peels.insert(
+                        entry_idx,
+                        ForLoopPeel {
+                            header_pc,
+                            cond_idx,
+                            branch_idx: b_idx,
+                            body_pc,
+                            exit_pc,
+                        },
+                    );
+                }
+            }
+            masks_result.insert(header_pc, clobbered);
+            slots_result.insert(
+                header_pc,
+                (slot_mutated, clobbers_shapes, loop_may_allocate_gc),
+            );
+            max_pc_result.insert(header_pc, max_pc);
+        }
+        (
+            masks_result,
+            slots_result,
+            max_pc_result,
+            for_loop_entries,
+            for_loop_peels,
+        )
+    }
+
+    pub(super) fn copy_receiver_facts(&mut self, src: ReceiverFacts, dst: ReceiverFacts) {
+        let shape = self.builder.use_var(src.shape);
+        let data = self.builder.use_var(src.data);
+        self.builder.def_var(dst.shape, shape);
+        self.builder.def_var(dst.data, data);
+        if let Some(dst_write) = dst.write_shape {
+            let write = if let Some(src_write) = src.write_shape {
+                self.builder.use_var(src_write)
+            } else {
+                self.word(0)
+            };
+            self.builder.def_var(dst_write, write);
+        }
+    }
+}
