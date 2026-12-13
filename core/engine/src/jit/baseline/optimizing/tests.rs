@@ -6360,3 +6360,53 @@ fn native_callee_no_gc_invalidation_keeps_live_objects_rooted() {
         "expected optimizing JIT execution, got {stats:?}"
     );
 }
+
+#[test]
+fn compiled_exponentiation_returns_nan_for_a_nan_exponent() {
+    // The optimizing tier does not take `**`, so this is the baseline tier's code.
+    const SOURCE: &str = r#"
+        function power(b, e) { return b ** e; }
+        function toNaN(b) { return b ** NaN; }
+        function assign(b, e) { b **= e; return b; }
+        for (let i = 0; i < 80; ++i) {
+            power(2, 3); power(1.5, 2.5); toNaN(2); assign(2, 3);
+        }
+        [
+            power(1, NaN), power(-1, NaN), power(1.5, NaN),
+            toNaN(1), toNaN(1.5), assign(1, NaN),
+        ].join();
+    "#;
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let result = context
+        .eval(Source::from_bytes(SOURCE))
+        .expect("compiled program");
+    assert_eq!(result, JsValue::from(js_string!("NaN,NaN,NaN,NaN,NaN,NaN")));
+    let stats = context.jit_stats().expect("JIT counters");
+    assert!(stats.compilations >= 3, "{stats:?}");
+}
+
+#[test]
+fn compiled_string_index_past_the_end_reads_the_prototype() {
+    const SOURCE: &str = r#"
+        function at(s, i) { return s[i]; }
+        function last(s) {
+            let found;
+            for (let i = 0; i < 4; ++i) found = s[i];
+            return found;
+        }
+        for (let i = 0; i < 80; ++i) {
+            at("abc", 1); at("abc", 3); last("abc");
+        }
+        const before = [at("abc", 3), last("abc")];
+        String.prototype[3] = "p";
+        const after = [at("abc", 3), last("abc")];
+        delete String.prototype[3];
+        before.concat(after).map(String).join();
+    "#;
+    let stats = differential(SOURCE, "undefined,undefined,p,p");
+    assert!(stats.compiled >= 1, "{stats:?}");
+}
