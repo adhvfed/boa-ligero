@@ -195,6 +195,8 @@ pub(super) struct CapturedSlotsCache {
     #[unsafe_ignore_trace]
     pub(super) generation: Cell<u64>,
     #[unsafe_ignore_trace]
+    pub(super) gc_epoch: Cell<u64>,
+    #[unsafe_ignore_trace]
     last_miss_callee: Cell<u64>,
     #[unsafe_ignore_trace]
     binding_count: usize,
@@ -202,7 +204,6 @@ pub(super) struct CapturedSlotsCache {
     promote_immediately: bool,
     #[unsafe_ignore_trace]
     slots: Box<[Cell<*const JsValue>]>,
-    callee_owner: GcRefCell<Option<JsObject>>,
 }
 
 impl CapturedSlotsCache {
@@ -213,11 +214,11 @@ impl CapturedSlotsCache {
         Self {
             callee_bits: Cell::new(0),
             generation: Cell::new(0),
+            gc_epoch: Cell::new(0),
             last_miss_callee: Cell::new(0),
             binding_count,
             promote_immediately,
             slots,
-            callee_owner: GcRefCell::new(None),
         }
     }
 
@@ -10127,7 +10128,7 @@ extern "C" fn fetch_captured_slots_batch_cached(
     let clear_on_fail = |cache: &CapturedSlotsCache, out_slots: &mut [*const JsValue]| {
         if !use_local || cache.callee_bits.get() == callee_bits {
             cache.callee_bits.set(0);
-            *cache.callee_owner.borrow_mut() = None;
+            cache.gc_epoch.set(0);
         }
         out_slots.fill(ptr::null());
     };
@@ -10180,23 +10181,24 @@ extern "C" fn fetch_captured_slots_batch_cached(
         out_slots[count] = poison_flag.cast::<JsValue>();
     }
     let generation = unsafe { *(*activation).const_gen };
+    let gc_epoch = boa_gc::jit::collection_epoch();
     if use_local {
         if cache.promote_immediately || cache.last_miss_callee.get() == callee_bits {
             // Promote into the shared cache so future / recursive invocations
             // hit inline without calling Rust.
             let cache_slots = unsafe { std::slice::from_raw_parts_mut(cache.slots_ptr(), total) };
             cache_slots.copy_from_slice(out_slots);
-            *cache.callee_owner.borrow_mut() = Some(JsObject::clone(&object));
             cache.callee_bits.set(callee_bits);
             cache.generation.set(generation);
+            cache.gc_epoch.set(gc_epoch);
         } else {
             cache.last_miss_callee.set(callee_bits);
         }
         local_slots_ptr as usize
     } else {
-        *cache.callee_owner.borrow_mut() = Some(JsObject::clone(&object));
         cache.callee_bits.set(callee_bits);
         cache.generation.set(generation);
+        cache.gc_epoch.set(gc_epoch);
         cache.slots_ptr() as usize
     }
 }

@@ -107,6 +107,24 @@ pub mod jit {
         })
     }
 
+    /// Monotonic per-thread collection counter incremented at the start of every GC cycle
+    /// (both minor and full, including `gc-stress`). Used by JIT inline caches to detect
+    /// collection boundaries without strongly rooting ephemeral closures.
+    #[inline]
+    #[must_use]
+    pub fn collection_epoch() -> u64 {
+        crate::GC_EPOCH.with(Cell::get)
+    }
+
+    /// Returns a stable pointer to the calling thread's monotonic GC collection epoch counter.
+    ///
+    /// The returned pointer remains valid for the lifetime of the current thread.
+    #[inline]
+    #[must_use]
+    pub fn collection_epoch_ptr() -> *const u64 {
+        crate::GC_EPOCH.with(|cell| cell.as_ptr().cast_const())
+    }
+
     /// Reserves an arena slot for a non-resurrecting box of size class `class`, appends it to
     /// `strongs`, and accounts for `element_size` bytes using the thread-local `fast_gc_ptr()`.
     ///
@@ -326,6 +344,7 @@ pub(crate) fn with_gc<R>(f: impl FnOnce(&HeapCell<BoaGc>) -> R) -> R {
 }
 
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
+thread_local!(static GC_EPOCH: Cell<u64> = const { Cell::new(1) });
 thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     config: GcConfig::default(),
     runtime: GcRuntimeData::default(),
@@ -1579,6 +1598,7 @@ impl Collector {
     #[allow(clippy::too_many_lines)]
     fn collect(gc: &mut BoaGc, young_only: bool, tight_raw_trim: bool) {
         gc.runtime.collections += 1;
+        GC_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         let young_count_before = gc.strongs.len();
 
         if young_only {

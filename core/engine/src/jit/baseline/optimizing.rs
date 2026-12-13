@@ -730,13 +730,41 @@ impl Function {
         &self.code
     }
 
-    fn is_constant_namespace_object(obj: &JsObject) -> bool {
-        obj.uses_ordinary_property_reads()
-            && obj.is_ordinary()
-            && obj.try_borrow().is_ok_and(|borrowed| {
-                borrowed.properties().indexed_properties.is_known_empty()
-                    && borrowed.properties().storage.len() <= 64
-            })
+    fn is_constant_namespace_object(&self, obj: &JsObject, depth: u8) -> bool {
+        if depth == 0 || !obj.uses_ordinary_property_reads() || !obj.is_ordinary() {
+            return false;
+        }
+        let object_proto = self.realm.intrinsics().constructors().object().prototype();
+        let Ok(borrowed) = obj.try_borrow() else {
+            return false;
+        };
+        if !borrowed
+            .prototype()
+            .as_ref()
+            .is_some_and(|proto| JsObject::equals(proto, &object_proto))
+        {
+            return false;
+        }
+        let props = borrowed.properties();
+        if !props.indexed_properties.is_known_empty() || props.storage.len() > 64 {
+            return false;
+        }
+        // Only treat plain namespace objects (e.g. `Flog.RayTracer`, `Direction`) as constant
+        // snapshots; never pin arbitrary mutable data graphs (like a global tree or cache) in
+        // compiled JIT artifacts, which would leak them after the global is cleared.
+        props.storage.iter().all(|value| {
+            value.is_null_or_undefined()
+                || value.is_boolean()
+                || value.is_number()
+                || value.is_string()
+                || value.is_symbol()
+                || value.as_object_borrowed().is_some_and(|child| {
+                    child.is_callable()
+                        || JsObject::equals(&child, &self.realm.intrinsics().objects().math())
+                        || (!JsObject::equals(&child, obj)
+                            && self.is_constant_namespace_object(&child, depth - 1))
+                })
+        })
     }
 
     fn snapshot_constant_value(&self, value: &JsValue) -> Option<Box<JsValue>> {
@@ -745,7 +773,7 @@ impl Function {
             || value.as_object_borrowed().is_some_and(|obj| {
                 obj.is_callable()
                     || JsObject::equals(&obj, &self.realm.intrinsics().objects().math())
-                    || Self::is_constant_namespace_object(&obj)
+                    || self.is_constant_namespace_object(&obj, 3)
             });
         keep.then(|| Box::new(value.clone()))
     }

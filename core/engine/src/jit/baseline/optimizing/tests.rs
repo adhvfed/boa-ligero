@@ -6151,3 +6151,73 @@ fn loop_preguards_handle_polymorphic_method_const_global_and_eval_poison_mutatio
     assert!(stats.compiled >= 2, "{stats:?}");
     assert!(stats.entries >= 80, "{stats:?}");
 }
+
+#[test]
+fn captured_slots_cache_does_not_retain_ephemeral_closures_or_this() {
+    let mut context = Context::default();
+    context.enable_jit();
+    context.set_jit_thresholds(crate::jit::JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+
+    context
+        .eval(Source::from_bytes(
+            r#"
+            function Node(key, next) {
+                this.key = key;
+                this.next = next;
+            }
+            Node.prototype.walk = function (f) {
+                var cur = this;
+                while (cur) {
+                    f(cur);
+                    cur = cur.next;
+                }
+            };
+            function Tree() {
+                this.root = null;
+            }
+            Tree.prototype.exportKeys = function () {
+                var out = [];
+                if (this.root) {
+                    this.root.walk(function (n) {
+                        out.push(n.key);
+                    });
+                }
+                return out;
+            };
+            var globalTree = new Tree();
+            for (var i = 0; i < 400; i++) {
+                globalTree.root = new Node(i, globalTree.root);
+            }
+            var treeRef = new WeakRef(globalTree);
+            var rootRef = new WeakRef(globalTree.root);
+            var firstLen = globalTree.exportKeys().length;
+            globalTree = null;
+            "#,
+        ))
+        .expect("setup and first export");
+
+    // Clear KeptAlive (`WeakRef` stays live within the same turn per ECMAScript spec).
+    context.clear_kept_objects();
+    boa_gc::force_collect();
+    boa_gc::force_collect();
+
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+            var collected = (treeRef.deref() === undefined) && (rootRef.deref() === undefined);
+            // Re-run with fresh allocations that may reuse the exact same arena slot addresses
+            // to ensure GC-epoch invalidation prevents ABA on `CapturedSlotsCache`.
+            var t2 = new Tree();
+            for (var j = 1000; j < 1050; j++) {
+                t2.root = new Node(j, t2.root);
+            }
+            var keys2 = t2.exportKeys();
+            firstLen === 400 && collected && keys2.length === 50 && keys2[0] === 1049 && keys2[49] === 1000;
+            "#,
+        ))
+        .expect("verify collection and post-GC ABA safety");
+    assert_eq!(result.as_boolean(), Some(true));
+}

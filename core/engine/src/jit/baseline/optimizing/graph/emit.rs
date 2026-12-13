@@ -24420,17 +24420,30 @@ impl Emitter<'_, '_> {
             cache_ptr,
             offset_of!(CapturedSlotsCache, generation) as i32,
         );
+        let cached_gc = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cache_ptr,
+            offset_of!(CapturedSlotsCache, gc_epoch) as i32,
+        );
         let gen_ptr = self.word(self.const_gen_addr);
         let cur_gen = self
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let gc_epoch_ptr = self.word(boa_gc::jit::collection_epoch_ptr() as usize);
+        let cur_gc = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gc_epoch_ptr, 0);
         let callee_eq = self
             .builder
             .ins()
             .icmp(IntCC::Equal, cached_callee, callee.bits);
         let gen_eq = self.builder.ins().icmp(IntCC::Equal, cached_gen, cur_gen);
-        let hit_cond = self.builder.ins().band(callee_eq, gen_eq);
+        let gc_eq = self.builder.ins().icmp(IntCC::Equal, cached_gc, cur_gc);
+        let callee_gen_eq = self.builder.ins().band(callee_eq, gen_eq);
+        let hit_cond = self.builder.ins().band(callee_gen_eq, gc_eq);
         let cache_hit = self.builder.create_block();
         let cache_miss = self.builder.create_block();
         self.builder.set_cold_block(cache_miss);
