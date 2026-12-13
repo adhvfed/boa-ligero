@@ -4,7 +4,8 @@ use rustc_hash::FxHashSet;
 
 use super::{BindingName, ResolveExportError, ResolvedBinding};
 use crate::{
-    Context, JsExpect, JsNativeError, JsResult, JsString, JsValue, Module, SpannedSourceText,
+    Context, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
+    SpannedSourceText,
     builtins::promise::ResolvingFunctions,
     bytecompiler::ByteCompiler,
     class::{Class, ClassBuilder},
@@ -176,6 +177,7 @@ pub struct SyntheticModule {
     export_names: FxHashSet<JsString>,
     eval_steps: SyntheticModuleInitializer,
     state: GcRefCell<ModuleStatus>,
+    module_source: Option<JsObject>,
 }
 
 impl std::fmt::Debug for SyntheticModule {
@@ -246,11 +248,26 @@ impl SyntheticModule {
 
     /// Creates a new synthetic module.
     pub(super) fn new(names: FxHashSet<JsString>, eval_steps: SyntheticModuleInitializer) -> Self {
+        Self::new_with_source(names, eval_steps, None)
+    }
+
+    /// Creates a new synthetic module with an optional `[[ModuleSource]]` object.
+    pub(super) fn new_with_source(
+        names: FxHashSet<JsString>,
+        eval_steps: SyntheticModuleInitializer,
+        module_source: Option<JsObject>,
+    ) -> Self {
         Self {
             export_names: names,
             eval_steps,
             state: GcRefCell::default(),
+            module_source,
         }
+    }
+
+    /// Returns the `[[ModuleSource]]` object of this synthetic module, if present.
+    pub(crate) fn module_source(&self) -> Option<JsObject> {
+        self.module_source.clone()
     }
 
     /// Concrete method [`LoadRequestedModules ( )`][spec].

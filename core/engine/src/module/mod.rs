@@ -296,6 +296,8 @@ pub(crate) enum BindingName {
     Namespace,
     /// The deferred namespace of the containing module.
     DeferredNamespace,
+    /// The module source object of the containing module.
+    Source,
 }
 
 impl ResolvedBinding {
@@ -391,6 +393,78 @@ impl Module {
                 path,
             }),
         }
+    }
+
+    /// Creates a new Synthetic Module with a `[[ModuleSource]]` object for source-phase imports.
+    #[inline]
+    pub fn synthetic_with_source(
+        export_names: &[JsString],
+        evaluation_steps: SyntheticModuleInitializer,
+        module_source: JsObject,
+        path: Option<PathBuf>,
+        realm: Option<Realm>,
+        context: &mut Context,
+    ) -> Self {
+        let names = export_names.iter().cloned().collect();
+        let realm = realm.unwrap_or_else(|| context.realm().clone());
+        let synth = SyntheticModule::new_with_source(names, evaluation_steps, Some(module_source));
+
+        Self {
+            inner: Gc::new(ModuleRepr {
+                realm,
+                namespace: GcRefCell::default(),
+                deferred_namespace: GcRefCell::default(),
+                kind: ModuleKind::Synthetic(Box::new(synth)),
+                host_defined: HostDefined::default(),
+                path,
+            }),
+        }
+    }
+
+    /// Creates a Module Source Object whose prototype's prototype is `%AbstractModuleSource%.prototype`
+    /// and whose `[[ModuleSourceClassName]]` internal slot is `class_name`.
+    #[must_use]
+    pub fn create_module_source_object(class_name: JsString, context: &mut Context) -> JsObject {
+        let abstract_proto = context
+            .intrinsics()
+            .constructors()
+            .abstract_module_source()
+            .prototype();
+        let source_proto = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            abstract_proto,
+            builtins::OrdinaryObject,
+        )
+        .upcast();
+        JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            source_proto,
+            abstract_module_source::ModuleSourceObject::new(class_name),
+        )
+        .upcast()
+    }
+
+    /// Returns the `[[ModuleSource]]` object of this module, or `None` if not available.
+    #[must_use]
+    pub fn module_source(&self) -> Option<JsObject> {
+        match self.kind() {
+            ModuleKind::SourceText(_) => None,
+            ModuleKind::Synthetic(synth) => synth.module_source(),
+        }
+    }
+
+    /// Abstract method [`GetModuleSource ( )`][spec].
+    ///
+    /// Returns the `[[ModuleSource]]` object of this module, or throws a `SyntaxError`
+    /// if a source-phase representation is not available for this module kind.
+    ///
+    /// [spec]: https://tc39.es/proposal-source-phase-imports/#sec-source-text-module-record-getmodulesource
+    pub fn get_module_source(&self) -> JsResult<JsObject> {
+        self.module_source().ok_or_else(|| {
+            JsNativeError::syntax()
+                .with_message("source phase import is not available for this module")
+                .into()
+        })
     }
 
     /// Create a [`Module`] from a `JsValue`, exporting that value as the default export.

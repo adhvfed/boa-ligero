@@ -268,6 +268,8 @@ pub enum ReExportImportName {
     Star,
     /// Deferred namespace object of the module.
     DeferredStar,
+    /// Module source object of the module.
+    Source,
 }
 
 /// [`ExportEntry`][spec] record.

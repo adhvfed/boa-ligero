@@ -1601,19 +1601,22 @@ fn continue_dyn_import(
         }
     }
 
-    // TODO: For source phase (phase == 2), implement GetModuleSource()
-    // 16.2.1.7.2 GetModuleSource ( )
-    // Source Text Module Record provides a GetModuleSource implementation
-    // that always returns an abrupt completion indicating that a source phase import is not available.
-    // 1. Throw a SyntaxError exception.
+    // Source phase (phase == 2): resolve with `module.GetModuleSource()`,
+    // or reject with a SyntaxError if not available for this module kind.
     if phase == 2 {
-        let err = JsNativeError::syntax()
-            .with_message("source phase import is not available for this module")
-            .into();
-        let err = JsError::into_opaque(err, context)?;
-        cap.reject()
-            .call(&JsValue::undefined(), &[err], context)
-            .expect("default `reject` function cannot throw");
+        match module.get_module_source() {
+            Ok(source_obj) => {
+                cap.resolve()
+                    .call(&JsValue::undefined(), &[source_obj.into()], context)
+                    .expect("default `resolve` function cannot throw");
+            }
+            Err(err) => {
+                let err = JsError::into_opaque(err, context)?;
+                cap.reject()
+                    .call(&JsValue::undefined(), &[err], context)
+                    .expect("default `reject` function cannot throw");
+            }
+        }
         return Ok(());
     }
 

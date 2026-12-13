@@ -36,6 +36,11 @@ pub enum ImportKind {
         /// Binding for the deferred namespace created from the exports of the imported module.
         binding: Identifier,
     },
+    /// Source phase import (`import source name from "module-name"`).
+    Source {
+        /// Binding for the module source object of the imported module.
+        binding: Identifier,
+    },
     /// Import list (`import { export1, export2 as alias2 } from "module-name"`).
     Named {
         /// List of the required exports of the imported module.
@@ -50,9 +55,9 @@ impl VisitWith for ImportKind {
     {
         match self {
             Self::DefaultOrUnnamed => ControlFlow::Continue(()),
-            Self::Namespaced { binding } | Self::DeferredNamespaced { binding } => {
-                visitor.visit_identifier(binding)
-            }
+            Self::Namespaced { binding }
+            | Self::DeferredNamespaced { binding }
+            | Self::Source { binding } => visitor.visit_identifier(binding),
             Self::Named { names } => {
                 for name in &**names {
                     visitor.visit_import_specifier(name)?;
@@ -68,9 +73,9 @@ impl VisitWith for ImportKind {
     {
         match self {
             Self::DefaultOrUnnamed => ControlFlow::Continue(()),
-            Self::Namespaced { binding } | Self::DeferredNamespaced { binding } => {
-                visitor.visit_identifier_mut(binding)
-            }
+            Self::Namespaced { binding }
+            | Self::DeferredNamespaced { binding }
+            | Self::Source { binding } => visitor.visit_identifier_mut(binding),
             Self::Named { names } => {
                 for name in &mut **names {
                     visitor.visit_import_specifier_mut(name)?;
@@ -244,6 +249,8 @@ pub enum ImportName {
     Namespace,
     /// The deferred namespace object of the imported module.
     DeferredNamespace,
+    /// The module source object of the imported module.
+    Source,
     /// A binding of the imported module.
     Name(Sym),
 }

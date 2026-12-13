@@ -9,15 +9,9 @@ features = [
 
     # https://github.com/tc39/proposal-decorators
     "decorators",
-
-    # Source Phase Imports
-    # test262 special specifier
-    "source-phase-imports-module-source",
 ]
 
 tests = [
     # Should throw an OOM error instead of filling the whole RAM.
     "test/staging/sm/String/replace-math.js",
-    # Source Phase Imports: static `import source` not yet implemented.
-    "test/language/module-code/source-phase-import/import-source.js",
 ]

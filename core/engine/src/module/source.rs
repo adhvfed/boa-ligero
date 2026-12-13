@@ -296,10 +296,10 @@ impl<'ast> boa_ast::visitor::Visitor<'ast> for ModuleRequestsVisitor<'_> {
         node: &'ast boa_ast::declaration::ImportDeclaration,
     ) -> std::ops::ControlFlow<Self::BreakTy> {
         let specifier = node.specifier().sym().to_js_string(self.interner);
-        let phase = if matches!(node.kind(), ImportKind::DeferredNamespaced { .. }) {
-            ImportPhase::Defer
-        } else {
-            ImportPhase::Evaluation
+        let phase = match node.kind() {
+            ImportKind::DeferredNamespaced { .. } => ImportPhase::Defer,
+            ImportKind::Source { .. } => ImportPhase::Source,
+            _ => ImportPhase::Evaluation,
         };
         self.requests.insert((
             super::ModuleRequest::from_ast(specifier, node.attributes(), self.interner),
@@ -421,6 +421,14 @@ impl SourceTextModule {
                                     ie.attributes().to_vec().into_boxed_slice(),
                                 ));
                             }
+                            ImportName::Source => {
+                                indirect_export_entries.push(IndirectExportEntry::new(
+                                    ie.module_request(),
+                                    ReExportImportName::Source,
+                                    entry.export_name(),
+                                    ie.attributes().to_vec().into_boxed_slice(),
+                                ));
+                            }
                             // 4. Else,
                             ImportName::Name(import) => {
                                 // a. NOTE: This is a re-export of a single name.
@@ -519,10 +527,24 @@ impl SourceTextModule {
         /// [load]: https://tc39.es/ecma262/#sec-HostLoadImportedModule
         /// [finish]: https://tc39.es/ecma262/#sec-FinishLoadingImportedModule
         /// [continue]: https://tc39.es/ecma262/#sec-ContinueModuleLoading
+        fn complete_source_only_load(state: &Rc<GraphLoadingState>, context: &mut Context) {
+            assert!(state.pending_modules.get() >= 1);
+            state.pending_modules.set(state.pending_modules.get() - 1);
+            if state.pending_modules.get() == 0 {
+                state.loading.set(false);
+                state
+                    .capability
+                    .resolve()
+                    .call(&JsValue::undefined(), &[], context)
+                    .expect("marking a module as loaded should not fail");
+            }
+        }
+
         fn finish_loading_imported_module_completion(
             request: super::ModuleRequest,
             src: &Module,
             state: &Rc<GraphLoadingState>,
+            recurse_load: bool,
             completion: JsResult<Module>,
             context: &mut Context,
         ) -> JsResult<()> {
@@ -561,8 +583,12 @@ impl SourceTextModule {
             // 2. If moduleCompletion is a normal completion, then
             match completion {
                 Ok(m) => {
-                    // a. Perform InnerModuleLoading(state, moduleCompletion.[[Value]]).
-                    m.inner_load(state, context);
+                    if recurse_load {
+                        // a. Perform InnerModuleLoading(state, moduleCompletion.[[Value]]).
+                        m.inner_load(state, context);
+                    } else {
+                        complete_source_only_load(state, context);
+                    }
                 }
                 // 3. Else,
                 Err(err) => {
@@ -588,6 +614,7 @@ impl SourceTextModule {
             request: super::ModuleRequest,
             src: Module,
             state: Rc<GraphLoadingState>,
+            recurse_load: bool,
             context: &RefCell<&mut Context>,
         ) -> JsResult<()> {
             let loader = context.borrow().module_loader();
@@ -603,6 +630,7 @@ impl SourceTextModule {
                 request,
                 &src,
                 &state,
+                recurse_load,
                 completion,
                 &mut context.borrow_mut(),
             )
@@ -614,25 +642,36 @@ impl SourceTextModule {
         if matches!(&*self.status.borrow(), ModuleStatus::Unlinked { .. })
             && state.visited.borrow_mut().insert(module_self.clone())
         {
-            // b. Let requestedModulesCount be the number of unique ModuleRequests in module.[[RequestedModules]].
-            let unique_requests: IndexSet<&super::ModuleRequest, BuildHasherDefault<FxHasher>> =
-                self.code
-                    .requested_modules
-                    .iter()
-                    .map(|(req, _)| req)
-                    .collect();
+            // b. Collect unique ModuleRequests, tracking whether any request requires
+            //    full graph loading (evaluation or defer) vs source-only loading.
+            let mut unique_requests: indexmap::IndexMap<
+                &super::ModuleRequest,
+                bool,
+                BuildHasherDefault<FxHasher>,
+            > = indexmap::IndexMap::default();
+            for (req, phase) in &self.code.requested_modules {
+                let needs_graph_load = *phase != ImportPhase::Source;
+                unique_requests
+                    .entry(req)
+                    .and_modify(|recurse| *recurse |= needs_graph_load)
+                    .or_insert(needs_graph_load);
+            }
             // c. Set state.[[PendingModulesCount]] to state.[[PendingModulesCount]] + requestedModulesCount.
             state
                 .pending_modules
                 .set(state.pending_modules.get() + unique_requests.len());
             // d. For each ModuleRequest required of module.[[RequestedModules]], do
-            for required in unique_requests {
+            for (required, recurse_load) in unique_requests {
                 // i. If module.[[LoadedModules]] contains a Record whose [[Specifier]] is required, then
                 let loaded = self.loaded_modules.borrow().get(required).cloned();
                 if let Some(loaded) = loaded {
-                    // 1. Let record be that Record.
-                    // 2. Perform InnerModuleLoading(state, record.[[Module]]).
-                    loaded.inner_load(state, context);
+                    if recurse_load {
+                        // 1. Let record be that Record.
+                        // 2. Perform InnerModuleLoading(state, record.[[Module]]).
+                        loaded.inner_load(state, context);
+                    } else {
+                        complete_source_only_load(state, context);
+                    }
                 } else {
                     //    ii. Else,
                     //       1. Perform HostLoadImportedModule(module, required, state.[[HostDefined]], state).
@@ -654,7 +693,12 @@ impl SourceTextModule {
                             move |completion, context| {
                                 let completion = completion.call(context);
                                 finish_loading_imported_module_completion(
-                                    request, &src, &state, completion, context,
+                                    request,
+                                    &src,
+                                    &state,
+                                    recurse_load,
+                                    completion,
+                                    context,
                                 )?;
                                 Ok(JsValue::undefined())
                             },
@@ -663,8 +707,14 @@ impl SourceTextModule {
                     } else {
                         NativeAsyncJob::with_realm(
                             async move |context| {
-                                finish_loading_imported_module(request, src, state, context)
-                                    .await?;
+                                finish_loading_imported_module(
+                                    request,
+                                    src,
+                                    state,
+                                    recurse_load,
+                                    context,
+                                )
+                                .await?;
                                 Ok(JsValue::undefined())
                             },
                             realm,
@@ -802,6 +852,10 @@ impl SourceTextModule {
                     ReExportImportName::DeferredStar => Ok(ResolvedBinding {
                         module: imported_module,
                         binding_name: BindingName::DeferredNamespace,
+                    }),
+                    ReExportImportName::Source => Ok(ResolvedBinding {
+                        module: imported_module,
+                        binding_name: BindingName::Source,
                     }),
                     // iii. Else,
                     //    1. Assert: module imports a specific binding for this export.
@@ -968,7 +1022,10 @@ impl SourceTextModule {
         stack.push(module_self.clone());
 
         // 9. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for (required, _phase) in &self.code.requested_modules {
+        for (required, phase) in &self.code.requested_modules {
+            if *phase == ImportPhase::Source {
+                continue;
+            }
             // a. Let requiredModule be GetImportedModule(module, required).
             let required_module = self.loaded_modules.borrow()[required].clone();
 
@@ -1096,6 +1153,7 @@ impl SourceTextModule {
             self.code
                 .requested_modules
                 .iter()
+                .filter(|(_, phase)| *phase != ImportPhase::Source)
                 .map(|(req, _)| loaded[req].clone())
                 .collect()
         };
@@ -1129,6 +1187,7 @@ impl SourceTextModule {
             self.code
                 .requested_modules
                 .iter()
+                .filter(|(_, phase)| *phase != ImportPhase::Source)
                 .map(|(req, _)| loaded[req].clone())
                 .collect()
         };
@@ -1371,6 +1430,9 @@ impl SourceTextModule {
         // 12. For each ModuleRequest Record required of module.[[RequestedModules]], do
         let mut evaluation_list = Vec::new();
         for (required, phase) in &self.code.requested_modules {
+            if *phase == ImportPhase::Source {
+                continue;
+            }
             // a. Let requiredModule be GetImportedModule(module, required).
             let required_module = self.loaded_modules.borrow()[required].clone();
             // b. If required.[[Phase]] is defer, then
@@ -1734,6 +1796,10 @@ impl SourceTextModule {
                 module: Module,
                 deferred: bool,
             },
+            Source {
+                locator: BindingLocator,
+                source: JsObject,
+            },
             Single {
                 locator: BindingLocator,
                 export_locator: ResolvedBinding,
@@ -1873,6 +1939,12 @@ impl SourceTextModule {
                                     deferred: true,
                                 });
                             }
+                            BindingName::Source => {
+                                // 1. Let moduleSourceObject be resolution.[[Module]].[[ModuleSource]].
+                                // 2. If moduleSourceObject is empty, throw a SyntaxError exception.
+                                let source = resolution.module().get_module_source()?;
+                                imports.push(ImportBinding::Source { locator, source });
+                            }
                         }
                     }
                     ImportName::Namespace | ImportName::DeferredNamespace => {
@@ -1889,6 +1961,15 @@ impl SourceTextModule {
                             module: imported_module.clone(),
                             deferred: matches!(entry.import_name(), ImportName::DeferredNamespace),
                         });
+                    }
+                    ImportName::Source => {
+                        // c. Else if in.[[ImportName]] is source, then
+                        //    i. Let moduleSourceObject be importedModule.[[ModuleSource]].
+                        //    ii. If moduleSourceObject is empty, throw a SyntaxError exception.
+                        let source = imported_module.get_module_source()?;
+                        let name = entry.local_name().to_js_string(compiler.interner());
+                        let locator = env.get_binding(&name).js_expect("binding must exist")?;
+                        imports.push(ImportBinding::Source { locator, source });
                     }
                 }
             }
@@ -2037,6 +2118,16 @@ impl SourceTextModule {
                         );
                     }
                 }
+                ImportBinding::Source { locator, source } => {
+                    let (environments, global) =
+                        context.vm.frame_mut().environments_and_global_mut();
+                    environments.put_lexical_value(
+                        locator.scope(),
+                        locator.binding_index(),
+                        source.into(),
+                        global,
+                    );
+                }
                 ImportBinding::Single {
                     locator,
                     export_locator,
@@ -2073,6 +2164,9 @@ impl SourceTextModule {
                             namespace.into(),
                             global,
                         );
+                    }
+                    BindingName::Source => {
+                        unreachable!("source bindings are resolved eagerly above");
                     }
                 },
             }

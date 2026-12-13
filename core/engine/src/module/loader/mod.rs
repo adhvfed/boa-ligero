@@ -416,6 +416,13 @@ impl SimpleModuleLoader {
         })
     }
 
+    /// Gets the canonicalized root directory of this module loader.
+    #[inline]
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Inserts a new module onto the module map.
     #[inline]
     pub fn insert(&self, path: PathBuf, module: Module) {

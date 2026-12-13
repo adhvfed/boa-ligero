@@ -447,6 +447,15 @@ fn module_namespace_exotic_try_get(
         BindingName::DeferredNamespace => {
             Ok(Some(target_module.deferred_namespace(context).into()))
         }
+        // 9c. If binding.[[BindingName]] is source, return targetModule.[[ModuleSource]] or throw ReferenceError.
+        BindingName::Source => {
+            let source = target_module.module_source().ok_or_else(|| {
+                let import = export_name.to_std_string_escaped();
+                JsNativeError::reference()
+                    .with_message(format!("cannot get source-phase export `{import}`"))
+            })?;
+            Ok(Some(source.into()))
+        }
     }
 }
 
@@ -544,6 +553,15 @@ fn module_namespace_exotic_get(
         BindingName::Namespace => Ok(target_module.namespace(context).into()),
         // 9b. If binding.[[BindingName]] is deferred-namespace, return GetModuleNamespace(targetModule, defer).
         BindingName::DeferredNamespace => Ok(target_module.deferred_namespace(context).into()),
+        // 9c. If binding.[[BindingName]] is source, return targetModule.[[ModuleSource]] or throw ReferenceError.
+        BindingName::Source => {
+            let source = target_module.module_source().ok_or_else(|| {
+                let import = export_name.to_std_string_escaped();
+                JsNativeError::reference()
+                    .with_message(format!("cannot get source-phase export `{import}`"))
+            })?;
+            Ok(source.into())
+        }
     }
 }
 

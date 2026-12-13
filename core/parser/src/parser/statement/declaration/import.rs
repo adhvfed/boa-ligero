@@ -109,19 +109,49 @@ where
             }
             TokenKind::IdentifierName(_)
             | TokenKind::Keyword((Keyword::Await | Keyword::Yield, _)) => {
-                if matches!(
+                let is_defer = matches!(
                     tok.kind(),
                     TokenKind::IdentifierName((
                         Sym::DEFER,
                         crate::lexer::token::ContainsEscapeSequence(false)
                     ))
-                ) && cursor
-                    .peek(1, interner)?
-                    .is_some_and(|next| *next.kind() == TokenKind::Punctuator(Punctuator::Mul))
+                );
+                let is_source = matches!(
+                    tok.kind(),
+                    TokenKind::IdentifierName((
+                        Sym::SOURCE,
+                        crate::lexer::token::ContainsEscapeSequence(false)
+                    ))
+                );
+                if is_defer
+                    && cursor
+                        .peek(1, interner)?
+                        .is_some_and(|next| *next.kind() == TokenKind::Punctuator(Punctuator::Mul))
                 {
                     cursor.advance(interner);
                     let alias = NameSpaceImport.parse(cursor, interner)?;
                     ImportClause::DeferredNamespace(alias)
+                } else if is_source
+                    && cursor.peek(1, interner)?.is_some_and(|next| {
+                        matches!(
+                            next.kind(),
+                            TokenKind::IdentifierName(_)
+                                | TokenKind::Keyword((Keyword::Await | Keyword::Yield, _))
+                        )
+                    })
+                    && cursor.peek(2, interner)?.is_some_and(|after| {
+                        matches!(
+                            after.kind(),
+                            TokenKind::IdentifierName((
+                                Sym::FROM,
+                                crate::lexer::token::ContainsEscapeSequence(false)
+                            ))
+                        )
+                    })
+                {
+                    cursor.advance(interner);
+                    let binding = ImportedBinding.parse(cursor, interner)?;
+                    ImportClause::Source(binding)
                 } else {
                     let imported_binding = ImportedBinding.parse(cursor, interner)?;
 
@@ -278,6 +308,7 @@ where
 enum ImportClause {
     Namespace(Option<Identifier>, Identifier),
     DeferredNamespace(Identifier),
+    Source(Identifier),
     ImportList(Option<Identifier>, Box<[AstImportSpecifier]>),
 }
 
@@ -298,6 +329,12 @@ impl ImportClause {
             Self::DeferredNamespace(binding) => AstImportDeclaration::new(
                 None,
                 ImportKind::DeferredNamespaced { binding },
+                specifier,
+                attributes,
+            ),
+            Self::Source(binding) => AstImportDeclaration::new(
+                None,
+                ImportKind::Source { binding },
                 specifier,
                 attributes,
             ),

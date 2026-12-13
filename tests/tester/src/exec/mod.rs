@@ -9,8 +9,8 @@ use crate::{
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeErrorKind, JsResult, JsValue, Source,
     builtins::promise::PromiseState,
-    js_str,
-    module::{Module, SimpleModuleLoader},
+    js_str, js_string,
+    module::{Module, SimpleModuleLoader, SyntheticModuleInitializer},
     native_function::NativeFunction,
     object::FunctionObjectBuilder,
     parser::source::ReadChar,
@@ -522,6 +522,19 @@ impl Test {
         execution_options.apply_jit_threshold(&mut context);
 
         context.set_optimizer_options(execution_options.optimizer_options);
+
+        // Register the synthetic test262 `<module source>` module for source-phase-imports tests.
+        let module_source_obj =
+            Module::create_module_source_object(js_string!("ModuleSource"), &mut context);
+        let module_source_mod = Module::synthetic_with_source(
+            &[],
+            SyntheticModuleInitializer::from_copy_closure(|_, _| Ok(())),
+            module_source_obj,
+            None,
+            None,
+            &mut context,
+        );
+        loader.insert(loader.root().join("<module source>"), module_source_mod);
 
         // Register the print() function.
         register_print_fn(&mut context, async_result.clone());

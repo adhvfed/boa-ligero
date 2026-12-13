@@ -5,14 +5,33 @@
 //!
 //! [spec]: https://tc39.es/proposal-source-phase-imports/#sec-%abstractmodulesource%-intrinsic-object
 
+use boa_gc::{Finalize, Trace};
+
 use crate::{
     Context, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
+    object::JsData,
     property::Attribute,
     realm::Realm,
 };
+
+/// An instance of a concrete subclass of `%AbstractModuleSource%` carrying the
+/// `[[ModuleSourceClassName]]` internal slot.
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) struct ModuleSourceObject {
+    class_name: JsString,
+}
+
+impl JsData for ModuleSourceObject {}
+
+impl ModuleSourceObject {
+    /// Creates a new `ModuleSourceObject` with the given `[[ModuleSourceClassName]]`.
+    pub(crate) const fn new(class_name: JsString) -> Self {
+        Self { class_name }
+    }
+}
 
 /// The JavaScript `%AbstractModuleSource%` intrinsic object.
 #[derive(Debug, Clone, Copy)]
@@ -65,13 +84,19 @@ impl BuiltInConstructor for AbstractModuleSource {
 impl AbstractModuleSource {
     /// `get %AbstractModuleSource%.prototype [ @@toStringTag ]`
     #[allow(clippy::unnecessary_wraps)]
-    fn to_string_tag(_this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    fn to_string_tag(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. If O is not an Object, return undefined.
+        let Some(obj) = this.as_object() else {
+            return Ok(JsValue::undefined());
+        };
         // 3. If O does not have a [[ModuleSourceClassName]] internal slot, return undefined.
+        let Some(source) = obj.downcast_ref::<ModuleSourceObject>() else {
+            return Ok(JsValue::undefined());
+        };
         // 4. Let name be O.[[ModuleSourceClassName]].
         // 5. Assert: name is a String.
         // 6. Return name.
-        Ok(JsValue::undefined())
+        Ok(source.class_name.clone().into())
     }
 }
