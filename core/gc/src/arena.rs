@@ -452,6 +452,23 @@ pub(crate) struct ArenaUsage {
     pub(crate) free: usize,
 }
 
+/// Result of reserving a batch of raw slots from [`Arena::reserve_raw_batch`].
+pub(crate) enum RawBatch {
+    /// A contiguous bump region `[spare_ptr, spare_end)` holding `cached` unlinked spare slots.
+    Bump {
+        first: Slot,
+        spare_ptr: *mut u8,
+        spare_end: *mut u8,
+        cached: usize,
+    },
+    /// A linked list of `cached` recycled free-list slots.
+    FreeList {
+        first: Slot,
+        head: Option<Slot>,
+        cached: usize,
+    },
+}
+
 /// Per-class fast allocation cursor for the current page.
 ///
 /// A class is in one of two modes:
@@ -663,6 +680,62 @@ impl Arena {
         };
         self.raw_live += 1;
         slot
+    }
+
+    /// Reserves one raw slot immediately plus up to `max_slots - 1` additional spare slots
+    /// from the same page in O(1) for bump pages or in a tight loop for free-list pages.
+    pub(crate) fn reserve_raw_batch(&mut self, class: usize, max_slots: usize) -> RawBatch {
+        debug_assert!((MIN_RAW_CLASS..CLASSES).contains(&class));
+        debug_assert!(max_slots >= 1);
+        let first = self.reserve_raw(class);
+        if max_slots == 1 {
+            return RawBatch::Bump {
+                first,
+                spare_ptr: std::ptr::null_mut(),
+                spare_end: std::ptr::null_mut(),
+                cached: 0,
+            };
+        }
+        let stride = class * BOX_ALIGNMENT;
+        // SAFETY: Callers only pass valid raw size classes `MIN_RAW_CLASS..CLASSES`.
+        let alloc = unsafe { self.raw_alloc.get_unchecked_mut(class) };
+        if alloc.ptr.addr() < alloc.end.addr() {
+            let avail = (alloc.end.addr() - alloc.ptr.addr()) / stride;
+            let take = avail.min(max_slots - 1);
+            let spare_ptr = alloc.ptr;
+            // SAFETY: `take * stride <= end - ptr`, staying within the current bump page.
+            let spare_end = unsafe { spare_ptr.add(take * stride) };
+            alloc.ptr = spare_end;
+            self.raw_live += take;
+            return RawBatch::Bump {
+                first,
+                spare_ptr,
+                spare_end,
+                cached: take,
+            };
+        }
+        let mut head: Option<Slot> = None;
+        let mut cached = 0usize;
+        if alloc.end.is_null() {
+            while cached < max_slots - 1 {
+                let Some(slot) = NonNull::new(alloc.ptr) else {
+                    break;
+                };
+                // SAFETY: `slot` is the head of this class's free list.
+                alloc.ptr =
+                    unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+                // SAFETY: `slot` is unused and holds room for the intrusive link.
+                unsafe { set_next_free(slot, head) };
+                head = Some(slot);
+                cached += 1;
+            }
+            self.raw_live += cached;
+        }
+        RawBatch::FreeList {
+            first,
+            head,
+            cached,
+        }
     }
 
     /// The fast allocation cursors of boxes or of raw slots.

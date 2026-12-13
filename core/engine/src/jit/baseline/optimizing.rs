@@ -985,8 +985,10 @@ enum ConstSlotValue {
 struct NativeTarget {
     entry: Cell<usize>,
     pure_entry: Cell<usize>,
+    no_gc_entry: Cell<usize>,
     recursive: Cell<bool>,
     materializes: Cell<bool>,
+    allocates_gc: Cell<bool>,
 }
 
 impl NativeTarget {
@@ -994,8 +996,10 @@ impl NativeTarget {
         Self {
             entry: Cell::new(0),
             pure_entry: Cell::new(0),
+            no_gc_entry: Cell::new(0),
             recursive: Cell::new(false),
             materializes: Cell::new(false),
+            allocates_gc: Cell::new(false),
         }
     }
 
@@ -1007,12 +1011,20 @@ impl NativeTarget {
         self.pure_entry.as_ptr()
     }
 
+    fn no_gc_entry_ptr(&self) -> *const usize {
+        self.no_gc_entry.as_ptr()
+    }
+
     fn is_active(&self) -> bool {
         self.entry.get() != 0
     }
 
     fn is_pure_active(&self) -> bool {
         self.pure_entry.get() != 0
+    }
+
+    fn is_no_gc_active(&self) -> bool {
+        self.no_gc_entry.get() != 0
     }
 }
 
@@ -1143,6 +1155,7 @@ impl WrittenProperties {
 struct ShapeTarget {
     entry: Cell<usize>,
     retired: Cell<bool>,
+    may_allocate_gc: bool,
     written_globals: WrittenGlobals,
     written_properties: WrittenProperties,
     written_captured: WrittenProperties,
@@ -1159,6 +1172,7 @@ impl ShapeTarget {
         Self {
             entry: Cell::new(0),
             retired: Cell::new(false),
+            may_allocate_gc: true,
             written_globals,
             written_properties,
             written_captured,
@@ -1168,6 +1182,7 @@ impl ShapeTarget {
 
     const fn with_entry(
         entry: usize,
+        may_allocate_gc: bool,
         written_globals: WrittenGlobals,
         written_properties: WrittenProperties,
         written_captured: WrittenProperties,
@@ -1176,6 +1191,7 @@ impl ShapeTarget {
         Self {
             entry: Cell::new(entry),
             retired: Cell::new(false),
+            may_allocate_gc,
             written_globals,
             written_properties,
             written_captured,
@@ -1215,6 +1231,7 @@ struct Artifact {
     inline_stack: usize,
     recursive: bool,
     materializes: bool,
+    may_allocate_gc: bool,
     needs_vm_frame: bool,
     lazy_vm_env: bool,
     unvirtualized_local_closures: bool,
@@ -1261,6 +1278,9 @@ impl Artifact {
         }
         if self.target.pure_entry.get() == self.entry as usize {
             self.target.pure_entry.set(0);
+        }
+        if self.target.no_gc_entry.get() == self.entry as usize {
+            self.target.no_gc_entry.set(0);
         }
         if let Some(shape_target) = self.shape_target.get()
             && shape_target.entry.get() == self.entry as usize
@@ -4895,6 +4915,7 @@ impl Tier {
             return None;
         };
         let may_materialize = artifact.may_materialize();
+        let may_allocate_gc = may_materialize || artifact.may_allocate_gc;
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
         candidate.versions += 1;
         candidate.artifact = Some(Gc::clone(&artifact));
@@ -4904,15 +4925,25 @@ impl Tier {
         } else {
             artifact.entry as usize
         });
+        candidate.target.no_gc_entry.set(if may_allocate_gc {
+            0
+        } else {
+            artifact.entry as usize
+        });
         candidate.target.recursive.set(artifact.recursive);
         let became_materializing = may_materialize && !candidate.target.materializes.get();
         if became_materializing {
             candidate.target.materializes.set(true);
         }
+        let became_allocating = may_allocate_gc && !candidate.target.allocates_gc.get();
+        if became_allocating {
+            candidate.target.allocates_gc.set(true);
+        }
         let mut shape_target_retired = false;
         if !may_materialize && artifact.preserves_shapes && artifact.stable_shape_preservation {
             let reuse = candidate.shape_target.as_ref().is_some_and(|existing| {
                 !existing.retired.get()
+                    && (!artifact.may_allocate_gc || existing.may_allocate_gc)
                     && artifact
                         .written_globals
                         .is_subset_of(&existing.written_globals)
@@ -4939,6 +4970,7 @@ impl Tier {
                 }
                 let st = Rc::new(ShapeTarget::with_entry(
                     artifact.entry as usize,
+                    artifact.may_allocate_gc,
                     artifact.written_globals.clone(),
                     artifact.written_properties.clone(),
                     artifact.written_captured.clone(),
@@ -4958,6 +4990,19 @@ impl Tier {
                 if let Some(other_artifact) = &other.artifact
                     && other_artifact.enabled.get() != 0
                     && other_artifact.dependencies.has_materialized_pure_target()
+                {
+                    other_artifact.refresh_call_targets();
+                    other.dependency_refresh = true;
+                    other.allow_feedback_refresh();
+                    other.next_compile = other.calls.saturating_add(1);
+                }
+            }
+        }
+        if became_allocating {
+            for other in self.functions.values_mut().flatten() {
+                if let Some(other_artifact) = &other.artifact
+                    && other_artifact.enabled.get() != 0
+                    && other_artifact.dependencies.has_allocating_no_gc_target()
                 {
                     other_artifact.refresh_call_targets();
                     other.dependency_refresh = true;
@@ -5055,6 +5100,7 @@ impl Tier {
 
     fn refresh_retired_callees(&mut self, artifact: &Artifact) -> bool {
         if artifact.dependencies.has_materialized_pure_target()
+            || artifact.dependencies.has_allocating_no_gc_target()
             || artifact.dependencies.has_retired_shape_target()
         {
             return false;

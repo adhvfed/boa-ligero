@@ -4094,7 +4094,7 @@ impl Plan {
                                             .return_type()
                                     }
                                 }
-                                Call::Native(_, _, _, Some(st)) => {
+                                Call::Native(_, _, _, Some(st), _) => {
                                     if has_call_virtuals && let Some(ref mut vc) = vctx {
                                         for (_, vt) in &call_virtual_inputs {
                                             if !vt.growing
@@ -4138,7 +4138,7 @@ impl Plan {
                                     st.return_type.get()
                                 }
                                 Call::SelfRecursive(_) => self_return_type,
-                                Call::Native(_, _, _, None) | Call::NativeVmFrame(..) => {
+                                Call::Native(_, _, _, None, _) | Call::NativeVmFrame(..) => {
                                     if has_call_virtuals && let Some(ref mut vc) = vctx {
                                         for (_, vt) in &call_virtual_inputs {
                                             if !vt.growing
@@ -5108,6 +5108,7 @@ enum Call {
         Rc<NativeTarget>,
         bool,
         Option<Rc<ShapeTarget>>,
+        bool,
     ),
     NativeVmFrame(Gc<Function>, Rc<NativeTarget>),
     SelfRecursive(Gc<Function>),
@@ -7152,6 +7153,7 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 None,
+                                false,
                             ),
                             artifact.depth,
                             artifact.stack,
@@ -7171,6 +7173,7 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 None,
+                                false,
                             ),
                             1,
                             callee.frame_stack(),
@@ -7508,7 +7511,6 @@ fn choose(
                         continue;
                     }
                     if is_ancestor {
-                        may_allocate_gc = true;
                         if let Some(artifact) = &candidate.artifact
                             && artifact.enabled.get() != 0
                         {
@@ -7522,6 +7524,14 @@ fn choose(
                                         .cloned()
                                 })
                                 .flatten();
+                            let callee_no_gc = !callee_materializes
+                                && !artifact.may_allocate_gc
+                                && !candidate.target.allocates_gc.get()
+                                && candidate.target.is_no_gc_active()
+                                && shape_target.as_ref().is_none_or(|st| !st.may_allocate_gc);
+                            if !callee_no_gc {
+                                may_allocate_gc = true;
+                            }
                             if let Some(ref st) = shape_target {
                                 written_globals.union_with(&st.written_globals);
                                 written_properties.union_with(&st.written_properties);
@@ -7543,8 +7553,10 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 shape_target,
+                                callee_no_gc,
                             ));
                         } else if compiling.contains(&key) {
+                            may_allocate_gc = true;
                             let callee_materializes = tier.has_boundary_call(callee)
                                 || tier.has_unresolved_construct(callee)
                                 || candidate.target.materializes.get()
@@ -7579,6 +7591,7 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 shape_target,
+                                false,
                             ));
                         } else if ancestors.len() > 1 {
                             return None;
@@ -7676,7 +7689,6 @@ fn choose(
                     } else if let Some(artifact) = &candidate.artifact
                         && artifact.enabled.get() != 0
                     {
-                        may_allocate_gc = true;
                         let callee_materializes = artifact.may_materialize();
                         let shape_target = (!callee_materializes)
                             .then(|| {
@@ -7687,6 +7699,14 @@ fn choose(
                                     .cloned()
                             })
                             .flatten();
+                        let callee_no_gc = !callee_materializes
+                            && !artifact.may_allocate_gc
+                            && !candidate.target.allocates_gc.get()
+                            && candidate.target.is_no_gc_active()
+                            && shape_target.as_ref().is_none_or(|st| !st.may_allocate_gc);
+                        if !callee_no_gc {
+                            may_allocate_gc = true;
+                        }
                         if let Some(ref st) = shape_target {
                             written_globals.union_with(&st.written_globals);
                             written_properties.union_with(&st.written_properties);
@@ -7705,6 +7725,7 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 shape_target,
+                                callee_no_gc,
                             ),
                             artifact.depth,
                             artifact.stack,
@@ -7746,6 +7767,7 @@ fn choose(
                                 Rc::clone(&candidate.target),
                                 callee_materializes,
                                 shape_target,
+                                false,
                             ),
                             1,
                             callee.frame_stack(),

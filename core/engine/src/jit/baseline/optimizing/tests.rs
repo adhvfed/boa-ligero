@@ -6297,3 +6297,66 @@ fn strict_tail_call_depth_bounce_preserves_ptc_and_does_not_disable_artifacts() 
         "expected zero speculation exits after tail-call depth bounces, before={before:?}, after={after:?}"
     );
 }
+
+#[test]
+fn native_callee_no_gc_invalidation_keeps_live_objects_rooted() {
+    // Warm a non-inlined native callee on a GC-free path so its caller compiles
+    // with `no_gc_entry` (no_gc = true), then flip the callee onto an allocating
+    // path (triggering `became_allocating` and caller refresh) under GC stress.
+    let source = r#"
+        "use strict";
+        function Holder(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        let mode = 0;
+        function largeCallee(h, k) {
+            // Large enough to stay out-of-line (`Call::Native`) rather than inlined.
+            let x = h.a.v + h.b.v + k;
+            let s = 0;
+            s += (x ^ 1) + (x & 3);
+            s += (x ^ 2) + (x & 5);
+            s += (x ^ 3) + (x & 7);
+            s += (x ^ 4) + (x & 9);
+            s += (x ^ 5) + (x & 11);
+            s += (x ^ 6) + (x & 13);
+            s += (x ^ 7) + (x & 15);
+            s += (x ^ 8) + (x & 17);
+            s += (x ^ 9) + (x & 19);
+            s += (x ^ 10) + (x & 21);
+            if (mode !== 0) {
+                // Triggers property-addition shape transition + heap allocation.
+                let tmp = { p0: s, p1: k, p2: h.a };
+                h["extra_" + (k & 7)] = tmp.p0;
+                return tmp.p0 + tmp.p2.v;
+            }
+            return s;
+        }
+        function caller(h, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                let obj = h.a;
+                let r = largeCallee(h, i);
+                total += obj.v + r;
+            }
+            return total;
+        }
+        let h = new Holder({ v: 7 }, { v: 11 });
+        let r1 = caller(h, 80);
+        mode = 1;
+        let r2 = caller(h, 40);
+        String(r1) + ":" + String(r2);
+    "#;
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let expected = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpreted")
+        .as_string()
+        .expect("string")
+        .to_std_string_escaped();
+    let stats = differential(source, &expected);
+    assert!(
+        stats.entries > 0,
+        "expected optimizing JIT execution, got {stats:?}"
+    );
+}

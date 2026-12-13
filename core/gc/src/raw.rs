@@ -7,7 +7,7 @@
 use std::{cell::Cell, ptr::NonNull};
 
 use crate::{
-    arena::{self, Arena, CLASSES, ReleaseBatch, Slot},
+    arena::{self, Arena, CLASSES, RawBatch, ReleaseBatch, Slot},
     with_gc,
 };
 
@@ -31,9 +31,13 @@ const KEEP_BYTES_AUTO: usize = 16 * 1024 * 1024;
 struct Cache {
     /// The free slots of each class, linked through the slots at `LINK_OFFSET`.
     lists: [Cell<Option<Slot>>; CLASSES],
-    /// The length of each list.
+    /// The length of each free list.
     counts: [Cell<usize>; CLASSES],
-    /// Total bytes currently held across all free lists in this cache.
+    /// Contiguous bump cursor of unlinked spare slots reserved from the arena.
+    bump_ptr: [Cell<*mut u8>; CLASSES],
+    /// End of each class's contiguous bump slice.
+    bump_end: [Cell<*mut u8>; CLASSES],
+    /// Total bytes currently held across all free lists and bump slices in this cache.
     cached_bytes: Cell<usize>,
     /// The bytes of the slots that owners hold, for [`crate::stats`].
     in_use: Cell<usize>,
@@ -48,6 +52,8 @@ thread_local! {
         Cache {
             lists: [const { Cell::new(None) }; CLASSES],
             counts: [const { Cell::new(0) }; CLASSES],
+            bump_ptr: [const { Cell::new(std::ptr::null_mut()) }; CLASSES],
+            bump_end: [const { Cell::new(std::ptr::null_mut()) }; CLASSES],
             cached_bytes: Cell::new(0),
             in_use: Cell::new(0),
             deferred_boxes: Cell::new(None),
@@ -182,7 +188,19 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
                 .set(cache.cached_bytes.get() - slot_bytes);
             slot
         } else {
-            refill(cache, class)
+            let ptr = cache.bump_ptr[class].get();
+            let end = cache.bump_end[class].get();
+            if ptr.addr() < end.addr() {
+                // SAFETY: `ptr < end` lies within the bump slice reserved from the arena.
+                cache.bump_ptr[class].set(unsafe { ptr.add(slot_bytes) });
+                cache
+                    .cached_bytes
+                    .set(cache.cached_bytes.get() - slot_bytes);
+                // SAFETY: `ptr` is non-null and aligned to `slot_bytes`.
+                unsafe { NonNull::new_unchecked(ptr) }
+            } else {
+                refill(cache, class)
+            }
         }
     })
 }
@@ -199,20 +217,39 @@ fn refill(cache: &Cache, class: usize) -> Slot {
         let mut gc = gc
             .try_borrow_mut()
             .expect("raw memory was requested while the collector runs");
-        let slot = gc.arena.reserve_raw(class);
-        let mut head = cache.lists[class].get();
-        for _ in 1..BATCH {
-            let spare = gc.arena.reserve_raw(class);
-            // SAFETY: Nothing else uses the slot, and a raw slot has room for the link.
-            unsafe { arena::set_next_free(spare, head) };
-            head = Some(spare);
+        let slot_bytes = class * arena::BOX_ALIGNMENT;
+        match gc.arena.reserve_raw_batch(class, BATCH) {
+            RawBatch::Bump {
+                first,
+                spare_ptr,
+                spare_end,
+                cached,
+            } => {
+                if cached > 0 {
+                    cache.bump_ptr[class].set(spare_ptr);
+                    cache.bump_end[class].set(spare_end);
+                    cache
+                        .cached_bytes
+                        .set(cache.cached_bytes.get() + cached * slot_bytes);
+                }
+                first
+            }
+            RawBatch::FreeList {
+                first,
+                head,
+                cached,
+            } => {
+                if cached > 0 {
+                    debug_assert!(cache.lists[class].get().is_none());
+                    cache.lists[class].set(head);
+                    cache.counts[class].set(cache.counts[class].get() + cached);
+                    cache
+                        .cached_bytes
+                        .set(cache.cached_bytes.get() + cached * slot_bytes);
+                }
+                first
+            }
         }
-        cache.lists[class].set(head);
-        cache.counts[class].set(cache.counts[class].get() + (BATCH - 1));
-        cache
-            .cached_bytes
-            .set(cache.cached_bytes.get() + (BATCH - 1) * class * arena::BOX_ALIGNMENT);
-        slot
     })
 }
 
@@ -284,26 +321,50 @@ pub(crate) fn trim(arena: &mut Arena, keep: usize) {
                 let slot_bytes = class * arena::BOX_ALIGNMENT;
                 let max_keep = keep / slot_bytes;
                 let mut count = cache.counts[class].get();
-                if count <= max_keep {
+                let mut bptr = cache.bump_ptr[class].get();
+                let bend = cache.bump_end[class].get();
+                let mut bump_count = (bend.addr() - bptr.addr()) / slot_bytes;
+                if count + bump_count <= max_keep {
                     continue;
                 }
-                let mut head = cache.lists[class].get();
-                let to_release = count - max_keep;
-                while count > max_keep {
-                    let slot = head.expect("the count matches the list");
-                    // SAFETY: A slot in the cache is free and holds its link.
-                    head = unsafe { arena::next_free(slot) };
-                    #[cfg(all(target_arch = "x86_64", not(miri)))]
-                    if let Some(next_slot) = head {
-                        crate::prefetch_read(next_slot.as_ptr());
+                if count > max_keep {
+                    let mut head = cache.lists[class].get();
+                    let to_release = count - max_keep;
+                    while count > max_keep {
+                        let slot = head.expect("the count matches the list");
+                        // SAFETY: A slot in the cache is free and holds its link.
+                        head = unsafe { arena::next_free(slot) };
+                        #[cfg(all(target_arch = "x86_64", not(miri)))]
+                        if let Some(next_slot) = head {
+                            crate::prefetch_read(next_slot.as_ptr());
+                        }
+                        count -= 1;
+                        // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
+                        unsafe { batch.release_raw(arena, slot) };
                     }
-                    count -= 1;
-                    // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
-                    unsafe { batch.release_raw(arena, slot) };
+                    cache.lists[class].set(head);
+                    cache.counts[class].set(count);
+                    released_bytes += to_release * slot_bytes;
                 }
-                cache.lists[class].set(head);
-                cache.counts[class].set(count);
-                released_bytes += to_release * slot_bytes;
+                let allowed_bump = max_keep.saturating_sub(count);
+                if bump_count > allowed_bump {
+                    let to_release = bump_count - allowed_bump;
+                    while bump_count > allowed_bump {
+                        // SAFETY: `bptr < bend` lies within the arena bump slice.
+                        let slot = unsafe { NonNull::new_unchecked(bptr) };
+                        bptr = unsafe { bptr.add(slot_bytes) };
+                        bump_count -= 1;
+                        // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
+                        unsafe { batch.release_raw(arena, slot) };
+                    }
+                    if bump_count == 0 {
+                        cache.bump_ptr[class].set(std::ptr::null_mut());
+                        cache.bump_end[class].set(std::ptr::null_mut());
+                    } else {
+                        cache.bump_ptr[class].set(bptr);
+                    }
+                    released_bytes += to_release * slot_bytes;
+                }
             }
             cache.cached_bytes.set(total_cached - released_bytes);
         }

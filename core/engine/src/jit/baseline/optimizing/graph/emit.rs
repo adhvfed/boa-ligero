@@ -182,6 +182,8 @@ pub(in super::super) struct Dependencies {
     #[unsafe_ignore_trace]
     pure_targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
+    no_gc_targets: Vec<Rc<NativeTarget>>,
+    #[unsafe_ignore_trace]
     shape_targets: Vec<Rc<ShapeTarget>>,
     #[unsafe_ignore_trace]
     inlined_callers: Vec<runtime::Key>,
@@ -228,6 +230,10 @@ impl Dependencies {
                 .pure_targets
                 .iter()
                 .any(|target| !target.is_pure_active())
+            || self
+                .no_gc_targets
+                .iter()
+                .any(|target| !target.is_no_gc_active())
             || self.shape_targets.iter().any(|target| !target.is_active())
     }
 
@@ -249,6 +255,12 @@ impl Dependencies {
         self.pure_targets
             .iter()
             .any(|target| target.materializes.get())
+    }
+
+    pub(in super::super) fn has_allocating_no_gc_target(&self) -> bool {
+        self.no_gc_targets
+            .iter()
+            .any(|target| target.allocates_gc.get())
     }
 
     pub(in super::super) fn has_retired_shape_target(&self) -> bool {
@@ -731,6 +743,7 @@ pub(in super::super) fn compile(
         inline_stack: max_inline_stack(function, selected),
         recursive: selected.recursive,
         materializes: selected.materializes,
+        may_allocate_gc: selected.may_allocate_gc,
         needs_vm_frame: function.plan.needs_vm_frame,
         lazy_vm_env: function.plan.lazy_vm_env,
         unvirtualized_local_closures: !function.plan.local_closures.is_empty()
@@ -3154,8 +3167,8 @@ fn compute_frame_transient_shared_loads(
                                         }
                                     }
                             }
-                            Call::Native(_, _, materializes, shape_target) => {
-                                can_cross_gc
+                            Call::Native(_, _, materializes, shape_target, callee_no_gc) => {
+                                (can_cross_gc || *callee_no_gc)
                                     && !materializes
                                     && shape_target.as_ref().is_some_and(|st| match kind {
                                         TransientKind::Captured(name) => {
@@ -3232,7 +3245,7 @@ fn compute_frame_transient_shared_loads(
                                         Call::Inline(_, ctor_sel) => {
                                             !ctor_sel.written_captured.contains(name)
                                         }
-                                        Call::Native(_, _, _, Some(st)) => {
+                                        Call::Native(_, _, _, Some(st), _) => {
                                             !st.written_captured.contains(name)
                                         }
                                         Call::SelfRecursive(_) => {
@@ -3247,7 +3260,7 @@ fn compute_frame_transient_shared_loads(
                                                     .written_properties_as_staged_ctor
                                                     .contains(name)
                                         }
-                                        Call::Native(_, _, _, Some(st)) => {
+                                        Call::Native(_, _, _, Some(st), _) => {
                                             !st.written_globals.contains(slot)
                                                 && !st.written_properties.contains(name)
                                         }
@@ -4246,9 +4259,10 @@ fn compute_frame_no_gc_object_loads(
                     } else if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
                         && !site.targets.is_empty()
-                        && site.targets.iter().all(
-                            |target| matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc),
-                        )
+                        && site.targets.iter().all(|target| {
+                            matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc)
+                                || matches!(target, Call::Native(_, _, _, _, true))
+                        })
                     {
                         !types.call_result(op.pc).is_non_owning()
                     } else {
@@ -6015,7 +6029,7 @@ fn find_escaped_classes(
                     || matches!(
                         selected.constructs.get(&op.pc),
                         Some(ConstructSite::Ordinary(site))
-                            if matches!(site.target, Call::Native(_, _, true, _))
+                            if matches!(site.target, Call::Native(_, _, true, _, _))
                     );
                 if materializes {
                     escape_live_state(
@@ -6045,7 +6059,7 @@ fn find_escaped_classes(
                         || site.targets.iter().any(|target| {
                             matches!(
                                 target,
-                                Call::Native(_, _, true, _) | Call::NativeVmFrame(..)
+                                Call::Native(_, _, true, _, _) | Call::NativeVmFrame(..)
                             ) || (matches!(target, Call::SelfRecursive(_)) && self_materializes)
                         });
                     if materializes {
@@ -8320,7 +8334,7 @@ impl Emitter<'_, '_> {
                                     KnownValidMasks::ALL
                                 }
                             }
-                            Call::Native(_, _, _, shape_target) => {
+                            Call::Native(_, _, _, shape_target, _) => {
                                 if let Some(st) = shape_target {
                                     self.clobbered_masks_for_written(
                                         &st.written_globals,
@@ -8502,7 +8516,7 @@ impl Emitter<'_, '_> {
                             {
                                 mutated.record_written_properties(&self.self_written_properties);
                             }
-                            Call::Native(_, _, _, Some(st)) if st.written_globals.is_empty() => {
+                            Call::Native(_, _, _, Some(st), _) if st.written_globals.is_empty() => {
                                 mutated.record_written_properties(&st.written_properties);
                             }
                             _ => {
@@ -8610,6 +8624,7 @@ impl Emitter<'_, '_> {
                         || site.targets.is_empty()
                         || site.targets.iter().any(|target| match target {
                             Call::Inline(_, callee_sel) => callee_sel.may_allocate_gc,
+                            Call::Native(_, _, _, _, callee_no_gc) => !*callee_no_gc,
                             _ => true,
                         })
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
@@ -16978,7 +16993,7 @@ impl Emitter<'_, '_> {
             && fallback.is_none()
             && !targets.is_empty()
             && targets.iter().all(|target| match target {
-                Call::Inline(..) | Call::Native(_, _, _, Some(_)) => true,
+                Call::Inline(..) | Call::Native(_, _, _, Some(_), _) => true,
                 Call::SelfRecursive(_) => !self.self_materializes && self.self_preserves_shapes,
                 _ => false,
             });
@@ -18579,7 +18594,7 @@ impl Emitter<'_, '_> {
         // For out-of-line native constructors, verify target availability and
         // machine stack headroom before allocating the receiver object.
         let native_dispatch = match target {
-            Call::Native(ctor_fn, ctor_target, callee_materializes, _) => {
+            Call::Native(ctor_fn, ctor_target, callee_materializes, _, _) => {
                 self.dependencies.functions.push(Gc::clone(ctor_fn));
                 self.dependencies.targets.push(Rc::clone(ctor_target));
                 let entry_slot = if *callee_materializes {
@@ -19236,7 +19251,10 @@ impl Emitter<'_, '_> {
             }
         }
         #[cfg(test)]
-        if !self.no_gc && !matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc) {
+        if !self.no_gc
+            && !matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc)
+            && !matches!(target, Call::Native(_, _, _, _, true))
+        {
             let marker = self.builder.ins().iconst(types::I8, 0);
             self.invoke(
                 self.signatures.event,
@@ -19260,7 +19278,7 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
-            Call::Native(function, target, callee_materializes, shape_target) => {
+            Call::Native(function, target, callee_materializes, shape_target, callee_no_gc) => {
                 self.dependencies.functions.push(Gc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
                 let (entry_slot, clobber) = if let Some(st) = shape_target {
@@ -19271,6 +19289,12 @@ impl Emitter<'_, '_> {
                     )
                 } else if *callee_materializes {
                     (self.word(target.entry_ptr() as usize), CallClobber::Full)
+                } else if *callee_no_gc {
+                    self.dependencies.no_gc_targets.push(Rc::clone(target));
+                    (
+                        self.word(target.no_gc_entry_ptr() as usize),
+                        CallClobber::Full,
+                    )
                 } else {
                     self.dependencies.pure_targets.push(Rc::clone(target));
                     (
@@ -19283,12 +19307,13 @@ impl Emitter<'_, '_> {
                         .ins()
                         .load(WORD, MemFlags::trusted(), entry_slot, 0);
                 self.require_nonzero(callee_entry, miss);
-                let reclaim_roots = self.self_recursive
-                    || self.reclaims_roots
-                    || target.recursive.get()
-                    || !target.is_active()
-                    || saved.loop_iterations.is_some()
-                    || function.plan.has_loop_count;
+                let reclaim_roots = !self.no_gc
+                    && (self.self_recursive
+                        || self.reclaims_roots
+                        || target.recursive.get()
+                        || !target.is_active()
+                        || saved.loop_iterations.is_some()
+                        || function.plan.has_loop_count);
                 self.emit_native_call(
                     Some(callee_entry),
                     *callee_materializes,
@@ -19314,7 +19339,7 @@ impl Emitter<'_, '_> {
                 self.emit_native_call(
                     None,
                     self.self_materializes,
-                    true,
+                    !self.no_gc,
                     clobber,
                     inputs,
                     caller_depth,
