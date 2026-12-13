@@ -259,7 +259,7 @@ pub(crate) fn alloc_sequence_raw(layout: Layout) -> *mut u8 {
             // SAFETY: Cache miss for this class; `layout.size() > 0`.
             return unsafe { alloc(layout) };
         }
-        return alloc_sequence_raw_slow(layout);
+        alloc_sequence_raw_slow(layout)
     }
     #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
     {
@@ -294,7 +294,7 @@ fn alloc_sequence_non_null(layout: Layout) -> NonNull<u8> {
                 return ptr;
             }
         }
-        return alloc_sequence_non_null_slow(layout);
+        alloc_sequence_non_null_slow(layout)
     }
     #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
     {
@@ -334,7 +334,6 @@ pub(crate) unsafe fn dealloc_sequence_raw(ptr: *mut u8, layout: Layout) {
         }
         // SAFETY: Caller owns the allocation and supplies its exact original layout.
         unsafe { dealloc_sequence_slow(ptr, layout) };
-        return;
     }
     #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
     {
