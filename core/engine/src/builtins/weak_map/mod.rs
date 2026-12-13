@@ -101,11 +101,7 @@ impl NativeWeakMap {
     }
 }
 
-impl Finalize for NativeWeakMap {
-    fn finalize(&self) {
-        self.objects.finalize();
-    }
-}
+impl Finalize for NativeWeakMap {}
 
 // SAFETY: `objects` is traced directly, and every entry remaining in `symbols` is
 // consistently counted in `trace_non_roots` and marked in `trace`. Dead symbol entries
@@ -142,6 +138,12 @@ unsafe impl Trace for NativeWeakMap {
 
     fn run_finalizer(&self) {
         Finalize::finalize(self);
+        // Release the same GC edges counted in trace_non_roots. Ordinary
+        // handle drops do not decrement reference counts during a sweep.
+        self.objects.run_finalizer();
+        for (_, value) in self.symbols.borrow().values() {
+            value.run_finalizer();
+        }
     }
 }
 

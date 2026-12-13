@@ -352,3 +352,21 @@ fn young_collections_keep_the_entries_of_live_keys() {
         TestAction::assert_eq("wm.get(young)", 4),
     ]);
 }
+
+#[test]
+fn collecting_a_native_weak_map_releases_its_backing_table() {
+    use boa_gc::{Gc, force_collect, stats};
+
+    let before = stats().bytes_allocated;
+    let key = super::JsSymbol::new(None).unwrap();
+    let mut map = super::NativeWeakMap::new();
+    map.insert_symbol(&key, super::JsObject::with_null_proto().into());
+    let map = Gc::new(map);
+    force_collect();
+    drop(map);
+    // The map owns a handle to a separately allocated table. A second
+    // collection must be able to reclaim it after the map is finalized.
+    force_collect();
+    force_collect();
+    assert_eq!(stats().bytes_allocated, before);
+}
