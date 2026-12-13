@@ -128,6 +128,15 @@ impl SequenceCache {
         // bytes storing its next free-list pointer at offset 0.
         #[allow(clippy::cast_ptr_alignment)]
         let next = unsafe { *head.cast::<*mut u8>() };
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if !next.is_null() {
+            // SAFETY: Read-only hardware prefetch hint on the next cached free-list node.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    next.cast::<i8>(),
+                );
+            }
+        }
         self.heads[idx] = next;
         self.cached_bytes -= size;
         Some(ptr)
@@ -217,6 +226,7 @@ fn alloc_sequence_non_null_slow(layout: Layout) -> NonNull<u8> {
     NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout))
 }
 
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
 #[cold]
 #[inline(never)]
 unsafe fn dealloc_sequence_slow(ptr: *mut u8, layout: Layout) {
@@ -249,8 +259,22 @@ pub(crate) fn alloc_sequence_raw(layout: Layout) -> *mut u8 {
             // SAFETY: Cache miss for this class; `layout.size() > 0`.
             return unsafe { alloc(layout) };
         }
+        return alloc_sequence_raw_slow(layout);
     }
-    alloc_sequence_raw_slow(layout)
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && let Ok(Some(ptr)) = SEQ_CACHE.try_with(|cell| {
+                // SAFETY: Thread-local and non-reentrant (`pop` only manipulates intrusive pointers).
+                unsafe { &mut *cell.get() }.pop(idx, size)
+            })
+        {
+            return ptr.as_ptr();
+        }
+        // SAFETY: Caller guarantees `layout.size() > 0`.
+        unsafe { alloc(layout) }
+    }
 }
 
 /// Allocates a non-null sequence-string backing block with `layout` (align 8), handling OOM on the
@@ -270,8 +294,21 @@ fn alloc_sequence_non_null(layout: Layout) -> NonNull<u8> {
                 return ptr;
             }
         }
+        return alloc_sequence_non_null_slow(layout);
     }
-    alloc_sequence_non_null_slow(layout)
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && let Ok(Some(ptr)) = SEQ_CACHE.try_with(|cell| {
+                // SAFETY: Thread-local and non-reentrant (`pop` only manipulates intrusive pointers).
+                unsafe { &mut *cell.get() }.pop(idx, size)
+            })
+        {
+            return ptr;
+        }
+        alloc_sequence_non_null_slow(layout)
+    }
 }
 
 /// Returns a sequence-string backing block of `layout` (align 8) to the thread-local cache, or
@@ -295,9 +332,26 @@ pub(crate) unsafe fn dealloc_sequence_raw(ptr: *mut u8, layout: Layout) {
                 return;
             }
         }
+        // SAFETY: Caller owns the allocation and supplies its exact original layout.
+        unsafe { dealloc_sequence_slow(ptr, layout) };
+        return;
     }
-    // SAFETY: Caller owns the allocation and supplies its exact original layout.
-    unsafe { dealloc_sequence_slow(ptr, layout) };
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+    {
+        let size = layout.size();
+        if let Some(idx) = SequenceCache::class_index(size)
+            && SEQ_CACHE
+                .try_with(|cell| {
+                    // SAFETY: Thread-local and non-reentrant (`push` only manipulates intrusive pointers).
+                    unsafe { &mut *cell.get() }.push(idx, ptr, size)
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
+        // SAFETY: Caller owns the allocation and supplies its exact original layout.
+        unsafe { dealloc(ptr, layout) };
+    }
 }
 
 #[cold]

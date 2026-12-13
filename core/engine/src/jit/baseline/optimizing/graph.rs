@@ -8604,6 +8604,67 @@ extern "C" fn new_object_literal(
 /// `i32` array property and one 3-part string concatenation property in a
 /// single helper call.
 #[allow(clippy::too_many_arguments)]
+/// Fast-path allocation of a 1-slot (`length`) `Array` with `DenseI32` indexed storage using
+/// the activation's `fast_gc` pointer and `Function.array_alloc`.
+///
+/// When `rooted` is `false`, the returned GC box has `ref_count == 0` ready for
+/// `activation.push_object_bits_unrooted`; when `rooted` is `true`, it has `ref_count == 1`
+/// ready for `JsObject::from_raw`.
+#[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+#[inline(always)]
+unsafe fn try_alloc_array_fast_raw(
+    activation: &Activation,
+    tpl: &crate::object::JitInlineArrayTemplate,
+    len_u32: u32,
+    dense: crate::object::DenseI32Vec,
+    rooted: bool,
+) -> Result<ptr::NonNull<u8>, crate::object::DenseI32Vec> {
+    let gc = activation.fast_gc;
+    if gc.is_null() {
+        return Err(dense);
+    }
+    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+    // SAFETY: `tpl.shape_gc_ptr` points to the realm's live Array `SharedShape` `GcBox`.
+    let shape_rc = unsafe { *shape_rc_ptr };
+    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
+        return Err(dense);
+    }
+    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
+    let Some(slot) = (unsafe {
+        boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size)
+    }) else {
+        return Err(dense);
+    };
+    // SAFETY: `slot` holds `payload_offset + size_of::<JsValue>()` bytes aligned to `BOX_ALIGNMENT`.
+    // `tpl.words` encodes an unallocated `IndexedProperties::default()`, so overwriting
+    // `indexed_properties_offset` with `IndexedProperties::DenseI32(dense)` leaks nothing.
+    unsafe {
+        *shape_rc_ptr = shape_rc + 1;
+        ptr::copy_nonoverlapping(
+            tpl.words.as_ptr().cast::<u8>(),
+            slot.as_ptr(),
+            tpl.layout.payload_offset,
+        );
+        if rooted {
+            slot.as_ptr()
+                .add(JsObject::JIT_REF_COUNT_OFFSET)
+                .cast::<u32>()
+                .write(1);
+        }
+        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
+        slot.as_ptr()
+            .add(tpl.storage_data_offset)
+            .cast::<*mut u8>()
+            .write(payload);
+        payload.cast::<JsValue>().write(JsValue::new(len_u32));
+        slot.as_ptr()
+            .add(tpl.indexed_properties_offset)
+            .cast::<IndexedProperties>()
+            .write(IndexedProperties::DenseI32(dense));
+    }
+    Ok(slot)
+}
+
 extern "C" fn new_object_literal_i32_array_concat3(
     activation: *mut Activation,
     function: *const Function,
@@ -8636,16 +8697,34 @@ extern "C" fn new_object_literal_i32_array_concat3(
     };
     let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
     let dense = crate::object::DenseI32Vec::from_slice(slice);
-    let array = func
-        .realm
-        .intrinsics()
-        .templates()
-        .array()
-        .create_with_indexed_properties(
-            Array,
-            [JsValue::new(slice.len() as u32)],
-            IndexedProperties::DenseI32(dense),
-        );
+    let array = if let Some(ref arr_tpl) = func.array_alloc {
+        match unsafe {
+            try_alloc_array_fast_raw(activation_ref, arr_tpl, slice.len() as u32, dense, true)
+        } {
+            // SAFETY: `slot` is a freshly initialized `VTableObject<Array>` with `ref_count == 1`.
+            Ok(slot) => unsafe { JsObject::from_raw(slot.cast()) },
+            Err(dense) => func
+                .realm
+                .intrinsics()
+                .templates()
+                .array()
+                .create_with_indexed_properties(
+                    Array,
+                    [JsValue::new(slice.len() as u32)],
+                    IndexedProperties::DenseI32(dense),
+                ),
+        }
+    } else {
+        func.realm
+            .intrinsics()
+            .templates()
+            .array()
+            .create_with_indexed_properties(
+                Array,
+                [JsValue::new(slice.len() as u32)],
+                IndexedProperties::DenseI32(dense),
+            )
+    };
     let (v0, v1) = if meta.array_slot == 0 {
         (JsValue::from(array), JsValue::from(string))
     } else {
@@ -8770,16 +8849,32 @@ extern "C" fn define_own_property(
 
 extern "C" fn new_array(activation: *mut Activation, function: *const Function) -> *const JsValue {
     // SAFETY: activation and function metadata stay live for the native call.
-    if unsafe { (*activation).objects_is_full() } {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
         return ptr::null();
     }
-    let array = unsafe { &*function }
+    let func = unsafe { &*function };
+    if let Some(ref arr_tpl) = func.array_alloc
+        && let Ok(slot) = unsafe {
+            try_alloc_array_fast_raw(
+                activation_ref,
+                arr_tpl,
+                0,
+                crate::object::DenseI32Vec::new(),
+                false,
+            )
+        }
+    {
+        let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+        return unsafe { activation_ref.push_object_bits_unrooted(obj_bits) };
+    }
+    let array = func
         .realm
         .intrinsics()
         .templates()
         .array()
         .create(Array, [JsValue::new(0)]);
-    unsafe { (&*activation).push_object(array) }
+    activation_ref.push_object(array)
 }
 
 extern "C" fn new_i32_array(
@@ -8789,12 +8884,27 @@ extern "C" fn new_i32_array(
     len: usize,
 ) -> *const JsValue {
     // SAFETY: activation, function metadata, and static i32 slice stay live.
-    if unsafe { (*activation).objects_is_full() } {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
         return ptr::null();
     }
+    let func = unsafe { &*function };
     let slice = unsafe { std::slice::from_raw_parts(values, len) };
     let dense = crate::object::DenseI32Vec::from_slice(slice);
-    let array = unsafe { &*function }
+    let dense = if let Some(ref arr_tpl) = func.array_alloc {
+        match unsafe {
+            try_alloc_array_fast_raw(activation_ref, arr_tpl, slice.len() as u32, dense, false)
+        } {
+            Ok(slot) => {
+                let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                return unsafe { activation_ref.push_object_bits_unrooted(obj_bits) };
+            }
+            Err(dense) => dense,
+        }
+    } else {
+        dense
+    };
+    let array = func
         .realm
         .intrinsics()
         .templates()
@@ -8804,7 +8914,7 @@ extern "C" fn new_i32_array(
             [JsValue::new(slice.len() as u32)],
             IndexedProperties::DenseI32(dense),
         );
-    unsafe { (&*activation).push_object(array) }
+    activation_ref.push_object(array)
 }
 
 extern "C" fn new_i32_array_into_slot(

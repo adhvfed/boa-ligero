@@ -15,7 +15,7 @@ use crate::{
 pub const MAX_BYTES: usize = arena::MAX_RAW_SIZE;
 
 /// The slots that a cache miss takes from the arena at once.
-const BATCH: usize = 64;
+const BATCH: usize = 256;
 
 /// The bytes of free slots of each class that the cache keeps after a forced collection.
 const KEEP_BYTES_FORCE: usize = 8 * 1024;
@@ -33,6 +33,8 @@ struct Cache {
     lists: [Cell<Option<Slot>>; CLASSES],
     /// The length of each list.
     counts: [Cell<usize>; CLASSES],
+    /// Total bytes currently held across all free lists in this cache.
+    cached_bytes: Cell<usize>,
     /// The bytes of the slots that owners hold, for [`crate::stats`].
     in_use: Cell<usize>,
     /// Box slots that lost their last lease after the collector dropped their heads.
@@ -46,6 +48,7 @@ thread_local! {
         Cache {
             lists: [const { Cell::new(None) }; CLASSES],
             counts: [const { Cell::new(0) }; CLASSES],
+            cached_bytes: Cell::new(0),
             in_use: Cell::new(0),
             deferred_boxes: Cell::new(None),
             gone: Cell::new(false),
@@ -162,14 +165,21 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
         "a raw slot holds 1 to {MAX_BYTES} bytes"
     );
     let class = Arena::raw_class(bytes);
+    let slot_bytes = class * arena::BOX_ALIGNMENT;
     with_cache(|cache| {
-        cache
-            .in_use
-            .set(cache.in_use.get() + class * arena::BOX_ALIGNMENT);
+        cache.in_use.set(cache.in_use.get() + slot_bytes);
         if let Some(slot) = cache.lists[class].get() {
             // SAFETY: A slot in the cache is free and holds its link.
-            cache.lists[class].set(unsafe { arena::next_free(slot) });
+            let next = unsafe { arena::next_free(slot) };
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if let Some(next_slot) = next {
+                crate::prefetch_read(next_slot.as_ptr());
+            }
+            cache.lists[class].set(next);
             cache.counts[class].set(cache.counts[class].get() - 1);
+            cache
+                .cached_bytes
+                .set(cache.cached_bytes.get() - slot_bytes);
             slot
         } else {
             refill(cache, class)
@@ -199,6 +209,9 @@ fn refill(cache: &Cache, class: usize) -> Slot {
         }
         cache.lists[class].set(head);
         cache.counts[class].set(cache.counts[class].get() + (BATCH - 1));
+        cache
+            .cached_bytes
+            .set(cache.cached_bytes.get() + (BATCH - 1) * class * arena::BOX_ALIGNMENT);
         slot
     })
 }
@@ -228,6 +241,9 @@ fn push(cache: &Cache, class: usize, slot: Slot) {
     unsafe { arena::set_next_free(slot, cache.lists[class].get()) };
     cache.lists[class].set(Some(slot));
     cache.counts[class].set(cache.counts[class].get() + 1);
+    cache
+        .cached_bytes
+        .set(cache.cached_bytes.get() + class * arena::BOX_ALIGNMENT);
 }
 
 /// Queues a box slot for release, including when called during sweep.
@@ -245,32 +261,51 @@ pub(crate) unsafe fn defer_box_release(slot: Slot) {
 /// calls it after each sweep with the arena it holds.
 pub(crate) fn trim(arena: &mut Arena, keep: usize) {
     with_cache(|cache| {
-        let mut batch = ReleaseBatch::new();
         let mut deferred = cache.deferred_boxes.take();
+        let total_cached = cache.cached_bytes.get();
+        if deferred.is_none() && total_cached <= keep {
+            return;
+        }
+        let mut batch = ReleaseBatch::new();
         while let Some(slot) = deferred {
             // SAFETY: The deferred queue contains unused box slots and owns their links.
             unsafe {
                 deferred = arena::next_free(slot);
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                if let Some(next_slot) = deferred {
+                    crate::prefetch_read(next_slot.as_ptr());
+                }
                 batch.release_deferred_box(arena, slot);
             }
         }
-        for class in 1..CLASSES {
-            let max_keep = keep / (class * arena::BOX_ALIGNMENT);
-            let mut count = cache.counts[class].get();
-            if count <= max_keep {
-                continue;
+        if total_cached > keep {
+            let mut released_bytes = 0usize;
+            for class in 1..CLASSES {
+                let slot_bytes = class * arena::BOX_ALIGNMENT;
+                let max_keep = keep / slot_bytes;
+                let mut count = cache.counts[class].get();
+                if count <= max_keep {
+                    continue;
+                }
+                let mut head = cache.lists[class].get();
+                let to_release = count - max_keep;
+                while count > max_keep {
+                    let slot = head.expect("the count matches the list");
+                    // SAFETY: A slot in the cache is free and holds its link.
+                    head = unsafe { arena::next_free(slot) };
+                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                    if let Some(next_slot) = head {
+                        crate::prefetch_read(next_slot.as_ptr());
+                    }
+                    count -= 1;
+                    // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
+                    unsafe { batch.release_raw(arena, slot) };
+                }
+                cache.lists[class].set(head);
+                cache.counts[class].set(count);
+                released_bytes += to_release * slot_bytes;
             }
-            let mut head = cache.lists[class].get();
-            while count > max_keep {
-                let slot = head.expect("the count matches the list");
-                // SAFETY: A slot in the cache is free and holds its link.
-                head = unsafe { arena::next_free(slot) };
-                count -= 1;
-                // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
-                unsafe { batch.release_raw(arena, slot) };
-            }
-            cache.lists[class].set(head);
-            cache.counts[class].set(count);
+            cache.cached_bytes.set(total_cached - released_bytes);
         }
         // SAFETY: All buffered slots belong to `arena`.
         unsafe { batch.flush(arena) };

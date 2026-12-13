@@ -349,3 +349,47 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
     }
     boa_gc::force_collect();
 }
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn jit_inline_array_template_matches_real_allocated_array_bytes() {
+    use crate::{
+        Context, JsValue,
+        builtins::Array,
+        object::{DenseI32Vec, IndexedProperties},
+    };
+    let context = &mut Context::default();
+    let arr_tpl = context.intrinsics().templates().array();
+    let tpl = JsObject::jit_inline_array_template(arr_tpl.shape()).expect("inline array template");
+    let obj = arr_tpl.create_with_indexed_properties(
+        Array,
+        [JsValue::new(0)],
+        IndexedProperties::DenseI32(DenseI32Vec::new()),
+    );
+    let raw = obj.into_raw();
+    let base = raw.as_ptr().cast::<u8>();
+    let live_words = unsafe { std::slice::from_raw_parts(base.cast::<u64>(), tpl.words.len()) };
+    for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
+        let off = idx * size_of::<u64>();
+        if off == 0 {
+            assert_eq!(tpl_word, 0);
+            assert_eq!(live_word, 1);
+        } else if off == size_of::<u64>() {
+            assert_ne!(tpl_word, 0);
+            assert_ne!(live_word, 0);
+        } else if off == tpl.storage_data_offset {
+            assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
+        } else {
+            assert_eq!(
+                tpl_word, live_word,
+                "array template mismatch at byte offset={off:#x}: tpl={tpl_word:#x} live={live_word:#x}"
+            );
+        }
+    }
+    drop(unsafe { JsObject::from_raw(raw) });
+    boa_gc::force_collect();
+}

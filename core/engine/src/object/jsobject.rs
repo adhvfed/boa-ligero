@@ -631,6 +631,72 @@ impl JsObject {
             words,
         })
     }
+
+    /// Pre-computes a raw header template for allocating an inline 1-property (`length`) `Array`
+    /// object in `shape` directly from the GC arena fast path.
+    pub(crate) fn jit_inline_array_template(shape: &SharedShape) -> Option<JitInlineArrayTemplate> {
+        #[repr(C, align(16))]
+        struct PrototypeBuf([u64; 32]);
+        const _: () = assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<PrototypeBuf>());
+
+        if !VTableObject::<crate::builtins::Array>::is_plain_zst() {
+            return None;
+        }
+        let shape = Shape::from(shape.clone());
+        let (shape_tag, shape_gc_ptr) = shape.jit_identity();
+        if shape_tag != Shape::JIT_SHARED_TAG || shape_gc_ptr == 0 {
+            return None;
+        }
+        let layout =
+            boa_gc::jit::extended_box_layout::<VTableObject<crate::builtins::Array>>(size_of::<
+                JsValue,
+            >(
+            ))?;
+        let storage_data_offset = Self::JIT_PROPERTIES_OFFSET
+            + std::mem::offset_of!(PropertyMap, storage)
+            + ObjectStorage::DATA_OFFSET;
+        let indexed_properties_offset =
+            Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, indexed_properties);
+        if layout.payload_offset > size_of::<PrototypeBuf>()
+            || !layout.payload_offset.is_multiple_of(size_of::<u64>())
+            || !storage_data_offset.is_multiple_of(size_of::<u64>())
+            || storage_data_offset >= layout.payload_offset
+            || indexed_properties_offset + size_of::<IndexedProperties>() > layout.payload_offset
+        {
+            return None;
+        }
+        let mut buf = PrototypeBuf([0u64; 32]);
+        let base = NonNull::from(&mut buf).cast::<u8>();
+        // SAFETY: `buf` is 16-byte aligned and holds at least `layout.payload_offset` bytes.
+        // `VTableObject<Array>` is a plain ZST with identical layout and GC semantics to
+        // `ErasedVTableObject`. `shape_copy` is bitwise-copied into the template buffer and never
+        // dropped; `IndexedProperties::default()` is an empty unallocated `DenseI32Vec`.
+        unsafe {
+            let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
+                VTableObject<crate::builtins::Array>,
+                ErasedVTableObject,
+            >(base);
+            let shape_copy = std::ptr::read(&raw const shape);
+            VTableObject::write_parts_in_place(
+                dst,
+                &ARRAY_EXOTIC_INTERNAL_METHODS,
+                shape_copy,
+                ObjectStorage::jit_inline_prototype(1),
+                IndexedProperties::default(),
+                true,
+                crate::builtins::Array,
+            );
+        }
+        let word_count = layout.payload_offset / size_of::<u64>();
+        let words = buf.0[..word_count].to_vec().into_boxed_slice();
+        Some(JitInlineArrayTemplate {
+            layout,
+            storage_data_offset,
+            indexed_properties_offset,
+            shape_gc_ptr,
+            words,
+        })
+    }
 }
 
 /// Pre-baked header words and GC arena metadata for JIT-inlined allocation of an ordinary
@@ -643,6 +709,21 @@ impl JsObject {
 pub(crate) struct JitInlineOrdinaryTemplate {
     pub(crate) layout: boa_gc::jit::ExtendedBoxLayout,
     pub(crate) storage_data_offset: usize,
+    pub(crate) shape_gc_ptr: usize,
+    pub(crate) words: Box<[u64]>,
+}
+
+/// Pre-baked header words and GC arena metadata for JIT-inlined allocation of an `Array`
+/// (`VTableObject<Array>`) with 1 inline property slot (`length`) and `DenseI32` indexed storage.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) struct JitInlineArrayTemplate {
+    pub(crate) layout: boa_gc::jit::ExtendedBoxLayout,
+    pub(crate) storage_data_offset: usize,
+    pub(crate) indexed_properties_offset: usize,
     pub(crate) shape_gc_ptr: usize,
     pub(crate) words: Box<[u64]>,
 }

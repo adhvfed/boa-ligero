@@ -665,6 +665,8 @@ struct Function {
     vtable: usize,
     realm: Realm,
     realm_raw: usize,
+    #[unsafe_ignore_trace]
+    array_alloc: Option<crate::object::JitInlineArrayTemplate>,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
     /// The string constants that the plan loads. Optimized code names them
@@ -704,6 +706,8 @@ impl Function {
         let vtable = OrdinaryFunction::jit_vtable(code.has_prototype_property()) as usize;
         let realm = ordinary.realm().clone();
         let realm_raw = realm.jit_identity();
+        let array_alloc =
+            JsObject::jit_inline_array_template(realm.intrinsics().templates().array().shape());
         Some(Self {
             key,
             code,
@@ -717,6 +721,7 @@ impl Function {
             literals,
             realm,
             realm_raw,
+            array_alloc,
             runnable: ordinary.script_or_module.clone(),
         })
     }
