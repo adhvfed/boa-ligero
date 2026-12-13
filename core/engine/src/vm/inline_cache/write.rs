@@ -107,7 +107,7 @@ impl WriteTransition {
     }
 
     pub(super) fn destination(&self, object: &ErasedObject) -> Option<Shape> {
-        if !object.extensible {
+        if !object.extensible() {
             return None;
         }
         self.destination_for_shape(object.shape())

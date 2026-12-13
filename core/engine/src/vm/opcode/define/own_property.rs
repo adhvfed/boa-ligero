@@ -28,7 +28,7 @@ impl DefineOwnPropertyByName {
             if ic.define_data(&mut target, value) {
                 return Ok(());
             }
-            if target.extensible {
+            if target.extensible() {
                 let name: PropertyKey = ic.name.clone().into();
                 let before = target.shape().is_shared().then(|| target.shape().clone());
                 if target

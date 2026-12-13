@@ -6,7 +6,7 @@ use std::{
     slice,
 };
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct Header {
     len: usize,
     cap: usize,
@@ -49,6 +49,12 @@ impl DenseI32Vec {
     #[must_use]
     pub fn is_empty_unallocated(&self) -> bool {
         ptr::eq(self.ptr.as_ptr(), &raw const EMPTY_HEADER)
+    }
+
+    /// Returns the address of the static empty header sentinel (8-byte aligned).
+    #[inline]
+    pub(crate) const fn empty_header_ptr() -> *const u8 {
+        (&raw const EMPTY_HEADER).cast()
     }
 
     /// Allocates a header + element buffer holding at least `min_cap` `i32` elements,

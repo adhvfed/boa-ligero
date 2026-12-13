@@ -1292,28 +1292,25 @@ impl Array {
         // slot-based dense property maps.
         if o.is_array() {
             let mut o_borrow = o.borrow_mut();
-            if let IndexedProperties::DenseI32(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0);
-                drop(o_borrow);
-                Self::set_length(&o, len - 1, context)?;
-                return Ok(v.into());
-            }
-            if let IndexedProperties::DenseF64(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0);
-                drop(o_borrow);
-                Self::set_length(&o, len - 1, context)?;
-                return Ok(v.into());
-            }
-            if let Some(dense) = o_borrow.properties_mut().dense_indexed_properties_mut()
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0);
+            let shifted = match o_borrow.properties_mut().indexed_properties.as_mut() {
+                crate::object::IndexedPropertiesMut::DenseI32(dense)
+                    if len <= dense.len() as u64 =>
+                {
+                    Some(JsValue::from(dense.remove(0)))
+                }
+                crate::object::IndexedPropertiesMut::DenseF64(mut dense)
+                    if len <= dense.len() as u64 =>
+                {
+                    Some(JsValue::from(dense.remove(0)))
+                }
+                crate::object::IndexedPropertiesMut::DenseElement(mut dense)
+                    if len <= dense.len() as u64 =>
+                {
+                    Some(dense.remove(0))
+                }
+                _ => None,
+            };
+            if let Some(v) = shifted {
                 drop(o_borrow);
                 Self::set_length(&o, len - 1, context)?;
                 return Ok(v);

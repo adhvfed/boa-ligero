@@ -17,7 +17,7 @@ use crate::{
         NativeFunctionObject, is_native_function_without_leaf, leaf_of, run_leaf,
         run_native_function,
     },
-    object::{CONSTRUCTOR, IndexedProperties, JsObject, PROTOTYPE, PrivateSlot},
+    object::{CONSTRUCTOR, IndexedPropertiesRef, JsObject, PROTOTYPE, PrivateSlot},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
@@ -1785,9 +1785,9 @@ impl JsValue {
             && let Ok(object) = obj.try_borrow()
         {
             let mut inline = [const { JsValue::undefined() }; INLINE_CAP];
-            let filled = match &object.properties().indexed_properties {
-                IndexedProperties::DenseElement(values)
-                | IndexedProperties::DenseReadOnlyElement(values) => {
+            let filled = match object.properties().indexed_properties.as_ref() {
+                IndexedPropertiesRef::DenseElement(values)
+                | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
                     if let Some(values) = values.get(..length) {
                         if obj.uses_ordinary_property_reads() {
                             inline[..length].clone_from_slice(values);
@@ -1802,7 +1802,7 @@ impl JsValue {
                         false
                     }
                 }
-                IndexedProperties::DenseI32(values) => {
+                IndexedPropertiesRef::DenseI32(values) => {
                     if obj.uses_ordinary_property_reads()
                         && let Some(values) = values.get(..length)
                     {
@@ -1814,7 +1814,7 @@ impl JsValue {
                         false
                     }
                 }
-                IndexedProperties::DenseF64(values) => {
+                IndexedPropertiesRef::DenseF64(values) => {
                     if obj.uses_ordinary_property_reads()
                         && let Some(values) = values.get(..length)
                     {
@@ -1862,9 +1862,9 @@ impl JsValue {
             && let Ok(length) = usize::try_from(len)
             && let Ok(object) = obj.try_borrow()
         {
-            let list = match &object.properties().indexed_properties {
-                IndexedProperties::DenseElement(values)
-                | IndexedProperties::DenseReadOnlyElement(values) => {
+            let list = match object.properties().indexed_properties.as_ref() {
+                IndexedPropertiesRef::DenseElement(values)
+                | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
                     values.get(..length).and_then(|values| {
                         if obj.uses_ordinary_property_reads() {
                             Some(values.to_vec())
@@ -1874,7 +1874,7 @@ impl JsValue {
                         }
                     })
                 }
-                IndexedProperties::DenseI32(values) => {
+                IndexedPropertiesRef::DenseI32(values) => {
                     if obj.uses_ordinary_property_reads() {
                         values
                             .get(..length)
@@ -1883,7 +1883,7 @@ impl JsValue {
                         None
                     }
                 }
-                IndexedProperties::DenseF64(values) => {
+                IndexedPropertiesRef::DenseF64(values) => {
                     if obj.uses_ordinary_property_reads() {
                         values
                             .get(..length)

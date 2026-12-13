@@ -561,13 +561,16 @@ pub(super) fn unique_own_slot(
         .ins()
         .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
     emitter.require_unborrowed(object);
-    let tag = emitter.load(types::I8, object, Emitter::SHAPE_OFFSET);
+    let actual_shape = emitter.shape_identity(object);
+    let tag = emitter
+        .builder
+        .ins()
+        .band_imm(actual_shape, Shape::JIT_TAG_MASK);
     emitter.require(tag, Shape::JIT_UNIQUE_TAG);
     let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
     emitter.ordinary_reads(vtable);
     let cached = emitter.builder.ins().iconst(types::I64, slot_ptr as i64);
     let expected_shape = emitter.load(types::I64, cached, shape_offset);
-    let actual_shape = emitter.shape_identity(object);
     emitter.require_shape(actual_shape, expected_shape);
     let version_ptr = emitter.load(types::I64, cached, version_ptr_offset);
     let expected_version = emitter.load(types::I64, cached, version_offset);
@@ -577,14 +580,14 @@ pub(super) fn unique_own_slot(
         .ins()
         .icmp(IntCC::Equal, actual_version, expected_version);
     emitter.guard(version_ok);
-    let length = emitter.storage(object, ObjectStorage::LENGTH_OFFSET);
+    let length = emitter.storage_len(object);
     let raw_index = emitter.load(types::I32, cached, index_offset);
-    let index = emitter.builder.ins().uextend(types::I64, raw_index);
     let initialized = emitter
         .builder
         .ins()
-        .icmp(IntCC::UnsignedLessThan, index, length);
+        .icmp(IntCC::UnsignedLessThan, raw_index, length);
     emitter.guard(initialized);
+    let index = emitter.builder.ins().uextend(types::I64, raw_index);
     let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
     emitter.data_slot(data, index)
 }
@@ -837,7 +840,8 @@ impl Emitter<'_, '_> {
         };
         self.require_unborrowed(object);
         if check_tag {
-            let tag = self.load(types::I8, object, Self::SHAPE_OFFSET);
+            let shape = self.shape_identity(object);
+            let tag = self.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
             self.require(tag, Shape::JIT_SHARED_TAG);
         }
         object
@@ -894,6 +898,11 @@ impl Emitter<'_, '_> {
     fn storage(&mut self, object: Value, field: usize) -> Value {
         let storage = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
         self.load(types::I64, object, storage + field)
+    }
+
+    fn storage_len(&mut self, object: Value) -> Value {
+        let storage = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
+        self.load(types::I32, object, storage + ObjectStorage::LENGTH_OFFSET)
     }
 
     fn cached_index(&mut self, cached: Value) -> Value {

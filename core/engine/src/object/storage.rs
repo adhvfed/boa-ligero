@@ -12,14 +12,17 @@ use crate::JsValue;
 /// Storage for named property values. Generated code can address slots using
 /// the data pointer and length without depending on Rust's `Vec` layout.
 ///
-/// The values live in one block, and `capacity` alone tells which kind:
+/// The values live in one block, and `capacity` holds both the storage kind/capacity and the
+/// object's `[[Extensible]]` bit:
 ///
-/// - 0: no block.
-/// - `INLINE_TAG | 1..=MAX_INLINE_VALUES`: the trailing slots of the object's own GC allocation,
-///   leased through [`RawTrailingStorage`]. The lease moves with the storage, so the slots stay
-///   valid when a caller swaps or takes the object, and they stay allocated until both are dropped.
-/// - 1 to `ARENA_VALUES`: a raw slot of the collector's arena (`boa_gc::raw`).
-/// - Larger: an allocation of `Vec<JsValue>`.
+/// - Bit 31 (`INLINE_TAG`): trailing slots of the object's own GC allocation, leased through
+///   [`RawTrailingStorage`].
+/// - Bit 30 (`NON_EXTENSIBLE_TAG`): set when the owning object is non-extensible.
+/// - Bits 0..30 (`CAPACITY_MASK`):
+///   - 0: no block.
+///   - With `INLINE_TAG` (`1..=MAX_INLINE_VALUES`): inline trailing slots.
+///   - Without `INLINE_TAG` (`1..=ARENA_VALUES`): a raw slot of the collector's arena (`boa_gc::raw`).
+///   - Larger: an allocation of `Vec<JsValue>`.
 ///
 /// Small blocks are common, and a freed `malloc` block of that size stays in the allocator's
 /// zone, which the system does not take back. The arena's pages go back with their chunks.
@@ -27,8 +30,8 @@ use crate::JsValue;
 #[repr(C)]
 pub(crate) struct ObjectStorage {
     data: NonNull<JsValue>,
-    length: usize,
-    capacity: usize,
+    length: u32,
+    capacity: u32,
 }
 
 impl ObjectStorage {
@@ -44,6 +47,18 @@ impl ObjectStorage {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) const LENGTH_OFFSET: usize = std::mem::offset_of!(Self, length);
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const CAPACITY_OFFSET: usize = std::mem::offset_of!(Self, capacity);
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_NON_EXTENSIBLE_TAG: u32 = Self::NON_EXTENSIBLE_TAG;
 
     /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates.
     #[cfg(all(
@@ -67,9 +82,11 @@ impl ObjectStorage {
         initial_len: usize,
         inline_capacity: usize,
     ) -> Self {
+        debug_assert!(initial_len <= Self::MAX_INLINE_VALUES);
+        debug_assert!(inline_capacity <= Self::MAX_INLINE_VALUES);
         Self {
             data: NonNull::dangling(),
-            length: initial_len,
+            length: initial_len as u32,
             capacity: Self::inline_capacity(inline_capacity),
         }
     }
@@ -84,22 +101,38 @@ impl ObjectStorage {
     /// Maximum number of values stored inline in an object's GC arena slot.
     pub(super) const MAX_INLINE_VALUES: usize = 8;
 
-    // Rust allocation sizes are bounded by isize::MAX, so external capacities never use this bit.
-    const INLINE_TAG: usize = 1 << (usize::BITS - 1);
+    const INLINE_TAG: u32 = 1 << 31;
+    const NON_EXTENSIBLE_TAG: u32 = 1 << 30;
+    const CAPACITY_MASK: u32 = !(Self::INLINE_TAG | Self::NON_EXTENSIBLE_TAG);
 
     #[inline]
-    const fn inline_capacity(cap: usize) -> usize {
-        Self::INLINE_TAG | cap
+    const fn inline_capacity(cap: usize) -> u32 {
+        debug_assert!(cap <= Self::CAPACITY_MASK as usize);
+        Self::INLINE_TAG | (cap as u32)
     }
 
     #[inline]
-    const fn is_inline_capacity(capacity: usize) -> bool {
-        (capacity as isize) < 0
+    const fn is_inline_capacity(capacity: u32) -> bool {
+        (capacity as i32) < 0
     }
 
     #[inline]
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity & !Self::INLINE_TAG
+    pub(crate) const fn extensible(&self) -> bool {
+        (self.capacity & Self::NON_EXTENSIBLE_TAG) == 0
+    }
+
+    #[inline]
+    pub(crate) const fn set_extensible(&mut self, extensible: bool) {
+        if extensible {
+            self.capacity &= !Self::NON_EXTENSIBLE_TAG;
+        } else {
+            self.capacity |= Self::NON_EXTENSIBLE_TAG;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn capacity(&self) -> usize {
+        (self.capacity & Self::CAPACITY_MASK) as usize
     }
 
     #[cfg(test)]
@@ -165,7 +198,7 @@ impl ObjectStorage {
             unsafe {
                 dst.add(len).write(value);
                 len += 1;
-                (*storage).length = len;
+                (*storage).length = len as u32;
             }
         }
         // Handle iterators that yield more values than their initial hint.
@@ -211,7 +244,7 @@ impl ObjectStorage {
             unsafe {
                 dst.add(len).write(value);
                 len += 1;
-                (*storage).length = len;
+                (*storage).length = len as u32;
             }
         }
     }
@@ -225,10 +258,11 @@ impl ObjectStorage {
         #[inline(never)]
         fn realloc_empty(storage: &mut ObjectStorage, len: usize) {
             let (data, capacity) = ObjectStorage::allocate(len);
+            let flags = storage.capacity & ObjectStorage::NON_EXTENSIBLE_TAG;
             // SAFETY: `storage.length == 0`, so no values need dropping before replacing the block.
             unsafe { ObjectStorage::deallocate(storage.data, storage.capacity) };
             storage.data = data;
-            storage.capacity = capacity;
+            storage.capacity = capacity | flags;
         }
 
         debug_assert_eq!(self.length, 0);
@@ -244,24 +278,28 @@ impl ObjectStorage {
             // SAFETY: `i < len <= self.capacity()`, and `JsValue::clone` cannot panic.
             unsafe { dst.add(i).write(value.clone()) };
         }
-        self.length = len;
+        self.length = len as u32;
     }
 
     /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
     /// capacity, which uses the whole raw slot.
     #[inline]
-    fn allocate(capacity: usize) -> (NonNull<JsValue>, usize) {
+    fn allocate(capacity: usize) -> (NonNull<JsValue>, u32) {
         debug_assert!(capacity > 0);
         if capacity <= Self::ARENA_VALUES {
             let bytes = capacity * size_of::<JsValue>();
             let capacity =
                 (boa_gc::raw::slot_size(bytes) / size_of::<JsValue>()).min(Self::ARENA_VALUES);
-            (boa_gc::raw::allocate(bytes).cast(), capacity)
+            (boa_gc::raw::allocate(bytes).cast(), capacity as u32)
         } else {
             let mut values = ManuallyDrop::new(Vec::<JsValue>::with_capacity(capacity));
+            assert!(
+                values.capacity() <= Self::CAPACITY_MASK as usize,
+                "ObjectStorage capacity exceeds maximum supported named property count"
+            );
             // SAFETY: A `Vec` with a nonzero capacity has a non-null pointer.
             let data = unsafe { NonNull::new_unchecked(values.as_mut_ptr()) };
-            (data, values.capacity())
+            (data, values.capacity() as u32)
         }
     }
 
@@ -300,14 +338,15 @@ impl ObjectStorage {
     /// `data` and `capacity` must describe an inline lease or an allocated block that nothing
     /// uses afterwards.
     #[inline]
-    unsafe fn deallocate(data: NonNull<JsValue>, capacity: usize) {
-        if capacity == 0 {
+    unsafe fn deallocate(data: NonNull<JsValue>, capacity: u32) {
+        let cap = (capacity & Self::CAPACITY_MASK) as usize;
+        if cap == 0 {
         } else if Self::is_inline_capacity(capacity) {
             // SAFETY: Only inline constructors set `INLINE_TAG`, with the pointer of a lease.
             unsafe { Self::release_inline(data) };
         } else {
             // SAFETY: Forwarded to caller's contract.
-            unsafe { Self::deallocate_non_inline(data, capacity) };
+            unsafe { Self::deallocate_non_inline(data, cap) };
         }
     }
 
@@ -333,7 +372,7 @@ impl ObjectStorage {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn drop_in_sweep(&mut self) {
-        let len = self.length;
+        let len = self.length as usize;
         if len > 0 {
             let data = self.data.as_ptr();
             for i in 0..len {
@@ -371,11 +410,11 @@ impl ObjectStorage {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) unsafe fn try_deallocate_fast(&self) -> Result<(), usize> {
-        let cap = self.capacity;
-        if cap == 0 {
+        let raw = self.capacity;
+        if (raw & Self::CAPACITY_MASK) == 0 {
             return Ok(());
         }
-        if !Self::is_inline_capacity(cap) {
+        if !Self::is_inline_capacity(raw) {
             return Err(0);
         }
         // SAFETY: Only inline constructors set `INLINE_TAG`, with the pointer of a lease.
@@ -393,7 +432,7 @@ impl ObjectStorage {
     pub(super) unsafe fn finish_deallocate_slow(&self, deferred_state: usize) {
         if deferred_state == 0 {
             // SAFETY: Non-inline block with nonzero capacity.
-            unsafe { Self::deallocate_non_inline(self.data, self.capacity) };
+            unsafe { Self::deallocate_non_inline(self.data, self.capacity()) };
         } else {
             // SAFETY: Inline lease whose box head already dropped.
             unsafe {
@@ -492,21 +531,22 @@ impl ObjectStorage {
     fn grow(&mut self, capacity: usize) {
         debug_assert!(capacity > self.capacity());
         let (data, capacity) = Self::allocate(capacity);
+        let flags = self.capacity & Self::NON_EXTENSIBLE_TAG;
         // SAFETY: Both blocks hold at least `length` values and do not overlap. The values move,
         // so the old block is freed without dropping them.
         unsafe {
-            ptr::copy_nonoverlapping(self.data.as_ptr(), data.as_ptr(), self.length);
+            ptr::copy_nonoverlapping(self.data.as_ptr(), data.as_ptr(), self.length as usize);
             Self::deallocate(self.data, self.capacity);
         }
         self.data = data;
-        self.capacity = capacity;
+        self.capacity = capacity | flags;
     }
 
     /// Makes room for one more value.
     #[inline]
     fn reserve_one(&mut self) {
         let capacity = self.capacity();
-        if self.length == capacity {
+        if self.length as usize == capacity {
             self.grow((capacity * 2).max(Self::DEFAULT_INLINE_VALUES));
         }
     }
@@ -516,19 +556,20 @@ impl ObjectStorage {
         self.reserve_one();
         // SAFETY: The block has a spare slot at length, beyond all initialized values, and is
         // uniquely borrowed.
-        unsafe { self.data.as_ptr().add(self.length).write(value) };
+        unsafe { self.data.as_ptr().add(self.length as usize).write(value) };
         self.length += 1;
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, index: usize, value: JsValue) {
-        assert!(index <= self.length, "insertion index is out of bounds");
+        let len = self.length as usize;
+        assert!(index <= len, "insertion index is out of bounds");
         self.reserve_one();
         // SAFETY: The block has room for `length + 1` values. The values from `index` move up by
         // one, and the slot at `index` is written before anything reads it.
         unsafe {
             let slot = self.data.as_ptr().add(index);
-            ptr::copy(slot, slot.add(1), self.length - index);
+            ptr::copy(slot, slot.add(1), len - index);
             slot.write(value);
         }
         self.length += 1;
@@ -536,13 +577,14 @@ impl ObjectStorage {
 
     #[inline]
     pub(crate) fn remove(&mut self, index: usize) -> JsValue {
-        assert!(index < self.length, "removal index is out of bounds");
+        let len = self.length as usize;
+        assert!(index < len, "removal index is out of bounds");
         // SAFETY: The value at `index` is initialized. It is moved out, and the values after it
         // move down by one, so each initialized value is held once.
         unsafe {
             let slot = self.data.as_ptr().add(index);
             let value = slot.read();
-            ptr::copy(slot.add(1), slot, self.length - index - 1);
+            ptr::copy(slot.add(1), slot, len - index - 1);
             self.length -= 1;
             value
         }
@@ -568,7 +610,13 @@ impl ObjectStorage {
         // Fast path for the hinted `low` values without per-element capacity/grow checks.
         for value in values.by_ref().take(low) {
             // SAFETY: `storage.length < low <= capacity`.
-            unsafe { storage.data.as_ptr().add(storage.length).write(value) };
+            unsafe {
+                storage
+                    .data
+                    .as_ptr()
+                    .add(storage.length as usize)
+                    .write(value);
+            }
             storage.length += 1;
         }
         // An iterator that yields more than it said grows the block.
@@ -586,13 +634,17 @@ impl From<Vec<JsValue>> for ObjectStorage {
             // A `Vec` of this capacity would read as a raw slot, so its values move to one.
             return Self::from_values(values);
         }
+        assert!(
+            values.capacity() <= Self::CAPACITY_MASK as usize,
+            "ObjectStorage capacity exceeds maximum supported named property count"
+        );
         let mut values = ManuallyDrop::new(values);
         // SAFETY: Vec's data pointer is non-null.
         let data = unsafe { NonNull::new_unchecked(values.as_mut_ptr()) };
         Self {
             data,
-            length: values.len(),
-            capacity: values.capacity(),
+            length: values.len() as u32,
+            capacity: values.capacity() as u32,
         }
     }
 }
@@ -613,7 +665,7 @@ impl Deref for ObjectStorage {
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: storage owns a block containing length initialized values.
-        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.length) }
+        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.length as usize) }
     }
 }
 
@@ -621,14 +673,14 @@ impl DerefMut for ObjectStorage {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: the unique borrow covers the owned, initialized values.
-        unsafe { slice::from_raw_parts_mut(self.data.as_ptr(), self.length) }
+        unsafe { slice::from_raw_parts_mut(self.data.as_ptr(), self.length as usize) }
     }
 }
 
 impl ObjectStorage {
     #[inline(never)]
     fn drop_non_empty(&mut self) {
-        let len = self.length;
+        let len = self.length as usize;
         if len > 0 {
             #[cfg(not(feature = "trace"))]
             {
@@ -675,7 +727,7 @@ impl ObjectStorage {
 impl Drop for ObjectStorage {
     #[inline]
     fn drop(&mut self) {
-        if self.capacity != 0 {
+        if (self.capacity & Self::CAPACITY_MASK) != 0 {
             self.drop_non_empty();
         }
     }

@@ -171,14 +171,14 @@ fn get_by_name<const LENGTH: bool>(
 /// Map the current indexed storage to the element-read IC's discriminant.
 #[inline]
 fn indexed_properties_read_kind(props: &IndexedProperties) -> IndexedKind {
-    match props {
-        IndexedProperties::DenseI32(_) => IndexedKind::DenseI32,
-        IndexedProperties::DenseF64(_) => IndexedKind::DenseF64,
-        IndexedProperties::DenseElement(_) => IndexedKind::DenseElement,
-        IndexedProperties::DenseReadOnlyElement(_)
-        | IndexedProperties::HoleyElement(_)
-        | IndexedProperties::SparseElement(_)
-        | IndexedProperties::SparseProperty(_) => IndexedKind::SparseData,
+    match props.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(_) => IndexedKind::DenseI32,
+        crate::object::IndexedPropertiesRef::DenseF64(_) => IndexedKind::DenseF64,
+        crate::object::IndexedPropertiesRef::DenseElement(_) => IndexedKind::DenseElement,
+        crate::object::IndexedPropertiesRef::DenseReadOnlyElement(_)
+        | crate::object::IndexedPropertiesRef::HoleyElement(_)
+        | crate::object::IndexedPropertiesRef::SparseElement(_)
+        | crate::object::IndexedPropertiesRef::SparseProperty(_) => IndexedKind::SparseData,
     }
 }
 

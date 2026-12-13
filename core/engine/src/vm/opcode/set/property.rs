@@ -160,14 +160,14 @@ pub(crate) struct SetPropertyByValue;
 /// or `None` if it has absent elements.
 #[inline]
 fn indexed_properties_write_kind(props: &IndexedProperties) -> Option<IndexedKind> {
-    match props {
-        IndexedProperties::DenseI32(_) => Some(IndexedKind::DenseI32),
-        IndexedProperties::DenseF64(_) => Some(IndexedKind::DenseF64),
-        IndexedProperties::DenseElement(_) => Some(IndexedKind::DenseElement),
-        IndexedProperties::DenseReadOnlyElement(_)
-        | IndexedProperties::HoleyElement(_)
-        | IndexedProperties::SparseElement(_)
-        | IndexedProperties::SparseProperty(_) => None,
+    match props.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(_) => Some(IndexedKind::DenseI32),
+        crate::object::IndexedPropertiesRef::DenseF64(_) => Some(IndexedKind::DenseF64),
+        crate::object::IndexedPropertiesRef::DenseElement(_) => Some(IndexedKind::DenseElement),
+        crate::object::IndexedPropertiesRef::DenseReadOnlyElement(_)
+        | crate::object::IndexedPropertiesRef::HoleyElement(_)
+        | crate::object::IndexedPropertiesRef::SparseElement(_)
+        | crate::object::IndexedPropertiesRef::SparseProperty(_) => None,
     }
 }
 

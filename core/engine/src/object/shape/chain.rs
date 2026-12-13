@@ -102,8 +102,8 @@ impl ChainCell {
             .try_borrow()
             .ok()?
             .shape()
-            .as_unique()
-            .and_then(super::UniqueShape::chain_cell)
+            .with_unique(super::UniqueShape::chain_cell)
+            .flatten()
         {
             return Some(cell);
         }
@@ -133,15 +133,13 @@ impl ChainCell {
         });
         for object in &objects {
             let object = object.try_borrow().ok()?;
-            let shape = object.shape().as_unique()?;
-            shape.watch(&cell);
+            object.shape().with_unique(|shape| shape.watch(&cell))?;
         }
         objects[0]
             .try_borrow()
             .ok()?
             .shape()
-            .as_unique()?
-            .set_chain_cell(cell.clone());
+            .with_unique(|shape| shape.set_chain_cell(cell.clone()))?;
         Some(cell)
     }
 }

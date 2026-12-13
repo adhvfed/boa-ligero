@@ -8146,7 +8146,7 @@ extern "C" fn write(
             if let Ok(inner) = cache.inner.try_borrow() {
                 for entry in &inner.transitions {
                     if entry.before_addr == before_addr
-                        && borrowed.extensible
+                        && borrowed.extensible()
                         && entry.chain_cell.as_ref().is_none_or(|c| c.is_valid())
                     {
                         let properties = borrowed.properties_mut();
@@ -8286,7 +8286,7 @@ extern "C" fn write(
         return 2;
     }
 
-    if !obj_ref.extensible {
+    if !obj_ref.extensible() {
         return 0;
     }
 
@@ -8642,7 +8642,7 @@ unsafe fn try_alloc_array_fast_raw(
     };
     // SAFETY: `slot` holds `payload_offset + size_of::<JsValue>()` bytes aligned to `BOX_ALIGNMENT`.
     // `tpl.words` encodes an unallocated `IndexedProperties::default()`, so overwriting
-    // `indexed_properties_offset` with `IndexedProperties::DenseI32(dense)` leaks nothing.
+    // `indexed_properties_offset` with `IndexedProperties::dense_i32(dense)` leaks nothing.
     unsafe {
         *shape_rc_ptr = shape_rc + 1;
         ptr::copy_nonoverlapping(
@@ -8665,7 +8665,7 @@ unsafe fn try_alloc_array_fast_raw(
         slot.as_ptr()
             .add(tpl.indexed_properties_offset)
             .cast::<IndexedProperties>()
-            .write(IndexedProperties::DenseI32(dense));
+            .write(IndexedProperties::dense_i32(dense));
     }
     Ok(slot)
 }
@@ -8716,7 +8716,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
                 .create_with_indexed_properties(
                     Array,
                     [JsValue::new(slice.len() as u32)],
-                    IndexedProperties::DenseI32(dense),
+                    IndexedProperties::dense_i32(dense),
                 ),
         }
     } else {
@@ -8727,7 +8727,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
             .create_with_indexed_properties(
                 Array,
                 [JsValue::new(slice.len() as u32)],
-                IndexedProperties::DenseI32(dense),
+                IndexedProperties::dense_i32(dense),
             )
     };
     let (v0, v1) = if meta.array_slot == 0 {
@@ -8816,7 +8816,7 @@ extern "C" fn define_own_property(
         return 1;
     }
 
-    if !obj_ref.extensible {
+    if !obj_ref.extensible() {
         return 0;
     }
 
@@ -8917,7 +8917,7 @@ extern "C" fn new_i32_array(
         .create_with_indexed_properties(
             Array,
             [JsValue::new(slice.len() as u32)],
-            IndexedProperties::DenseI32(dense),
+            IndexedProperties::dense_i32(dense),
         );
     activation_ref.push_object(array)
 }
@@ -8941,7 +8941,7 @@ extern "C" fn new_i32_array_into_slot(
         .create_with_indexed_properties(
             Array,
             [JsValue::new(slice.len() as u32)],
-            IndexedProperties::DenseI32(dense),
+            IndexedProperties::dense_i32(dense),
         );
     unsafe {
         debug_assert!((*slot).is_undefined());
@@ -10482,8 +10482,8 @@ extern "C" fn read_indexed(
         return 0;
     };
     let idx = index as usize;
-    match &array.properties().indexed_properties {
-        IndexedProperties::DenseI32(values) => {
+    match array.properties().indexed_properties.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(values) => {
             let Some(&value) = values.get(idx) else {
                 return 0;
             };
@@ -10496,7 +10496,7 @@ extern "C" fn read_indexed(
             }
             return 1;
         }
-        IndexedProperties::DenseF64(values) => {
+        crate::object::IndexedPropertiesRef::DenseF64(values) => {
             let Some(&value) = values.get(idx) else {
                 return 0;
             };
@@ -10555,7 +10555,7 @@ extern "C" fn write_indexed(
         return 0;
     };
     if bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG
-        && let IndexedProperties::DenseI32(values) = &mut array.properties_mut().indexed_properties
+        && let Some(values) = array.properties_mut().indexed_properties.as_dense_i32_mut()
         && let Some(slot) = values.get_mut(index as usize)
     {
         *slot = bits as i32;
@@ -10572,7 +10572,7 @@ extern "C" fn write_indexed(
         return 1;
     }
 
-    if !array.extensible {
+    if !array.extensible() {
         return 0;
     }
     let key = PropertyKey::from(index);
@@ -10854,7 +10854,7 @@ extern "C" fn array_push(
     else {
         return JsValue::null().jit_bits();
     };
-    if !array.extensible {
+    if !array.extensible() {
         return JsValue::null().jit_bits();
     }
     let no_elements = if let Some(chain) = &meta.fast_chain
@@ -10964,8 +10964,8 @@ extern "C" fn array_pop(
     // Check root capacity before mutating the array when the popped element may
     // require a root slot (non-primitive heap value in DenseElement).
     let needs_root = matches!(
-        array.properties().indexed_properties,
-        IndexedProperties::DenseElement(_)
+        array.properties().indexed_properties.as_ref(),
+        crate::object::IndexedPropertiesRef::DenseElement(_)
     );
     if needs_root && unsafe { (*activation).roots.is_full() } {
         return 0;

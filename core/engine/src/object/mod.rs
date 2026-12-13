@@ -176,10 +176,9 @@ impl dyn NativeObject {
 //         as it is used for casting between types.
 #[repr(C)]
 pub struct Object<T: ?Sized> {
-    /// The collection of properties contained in the object
+    /// The collection of properties contained in the object (also packs the `[[Extensible]]` bit
+    /// inside `properties.storage`).
     pub(crate) properties: PropertyMap,
-    /// Whether it can have new properties added to it.
-    pub(crate) extensible: bool,
     /// The `[[PrivateElements]]` internal slot: the object's private fields, and the brands of
     /// the classes whose private methods and accessors it has.
     ///
@@ -337,7 +336,6 @@ impl<T: Default> Default for Object<T> {
     fn default() -> Self {
         Self {
             properties: PropertyMap::default(),
-            extensible: true,
             private_elements: None,
             data: ObjectData::default(),
         }
@@ -379,18 +377,18 @@ impl<T> Object<T> {
     pub(super) unsafe fn write_in_place(
         dst: *mut Self,
         shape: Shape,
-        storage: ObjectStorage,
+        mut storage: ObjectStorage,
         indexed_properties: IndexedProperties,
         extensible: bool,
         data: T,
     ) {
+        storage.set_extensible(extensible);
         // SAFETY: Caller guarantees `dst` is valid for writes of `Object<T>`.
         unsafe {
             let props = &raw mut (*dst).properties;
             (&raw mut (*props).indexed_properties).write(indexed_properties);
             (&raw mut (*props).shape).write(shape);
             (&raw mut (*props).storage).write(storage);
-            (&raw mut (*dst).extensible).write(extensible);
             (&raw mut (*dst).private_elements).write(None);
             (&raw mut (*dst).data).write(ObjectData::new(data));
         }
@@ -508,7 +506,7 @@ impl<T: ?Sized> Object<T> {
         ) {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
-                if let IndexedProperties::DenseI32(vec) = indexed {
+                if let Some(vec) = indexed.as_dense_i32_mut() {
                     std::ptr::drop_in_place(vec);
                 } else {
                     indexed.finalize_and_drop_in_sweep_non_empty(cascade);
@@ -602,7 +600,7 @@ impl<T: ?Sized> Object<T> {
         ) -> boa_gc::DropStorage {
             // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
             unsafe {
-                if let IndexedProperties::DenseI32(vec) = indexed {
+                if let Some(vec) = indexed.as_dense_i32_mut() {
                     std::ptr::drop_in_place(vec);
                 } else {
                     indexed.finalize_and_drop_in_sweep_non_empty(cascade);
@@ -727,8 +725,8 @@ impl<T: ?Sized> Object<T> {
         if !self.properties.indexed_properties.is_empty_dense_i32()
             || self.private_elements.is_some()
         {
-            if let IndexedProperties::DenseI32(vec) = &mut self.properties.indexed_properties
-                && self.private_elements.is_none()
+            if self.private_elements.is_none()
+                && let Some(vec) = self.properties.indexed_properties.as_dense_i32_mut()
             {
                 // SAFETY: `DenseI32` holds no GC references and will not be dropped again.
                 unsafe { std::ptr::drop_in_place(vec) };
@@ -773,6 +771,19 @@ impl<T: ?Sized> Object<T> {
         self.properties.shape.prototype()
     }
 
+    /// Returns whether this object is extensible (`[[Extensible]]`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn extensible(&self) -> bool {
+        self.properties.storage.extensible()
+    }
+
+    /// Updates the object's `[[Extensible]]` internal slot.
+    #[inline]
+    pub(crate) const fn set_extensible(&mut self, extensible: bool) {
+        self.properties.storage.set_extensible(extensible);
+    }
+
     /// Sets the prototype instance of the object.
     ///
     /// [More information][spec]
@@ -781,7 +792,7 @@ impl<T: ?Sized> Object<T> {
     #[track_caller]
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
         let prototype = prototype.into();
-        if self.extensible {
+        if self.extensible() {
             self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
             true
         } else {
@@ -1124,13 +1135,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             constructor_object: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                extensible: true,
                 private_elements: None,
             },
             prototype: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                extensible: true,
                 private_elements: None,
             },
             length: 0,
@@ -1396,7 +1405,6 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             let internal_methods = data.internal_methods();
             let mut constructor = Object {
                 properties: self.constructor_object.properties,
-                extensible: self.constructor_object.extensible,
                 private_elements: self.constructor_object.private_elements,
                 data: ObjectData::new(data),
             };

@@ -20835,17 +20835,6 @@ impl Emitter<'_, '_> {
                     GcRefCell::<ErasedObject>::UNBORROWED as i64,
                 );
                 self.check(borrowed, miss);
-                let actual_tag = self.builder.ins().load(
-                    types::I8,
-                    MemFlags::trusted(),
-                    target_obj,
-                    shape_offset,
-                );
-                let wrong_tag =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, actual_tag, Shape::JIT_SHARED_TAG);
-                self.check(wrong_tag, miss);
                 let actual_shape = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
@@ -22705,10 +22694,7 @@ impl Emitter<'_, '_> {
         }
 
         self.builder.switch_to_block(slow_walk);
-        let slow_lhs_tag =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), lhs_obj, SHAPE_OFFSET);
+        let slow_lhs_tag = self.builder.ins().band_imm(lhs_shape, Shape::JIT_TAG_MASK);
         let slow_not_shared =
             self.builder
                 .ins()
@@ -22832,21 +22818,21 @@ impl Emitter<'_, '_> {
             ordinary_get_prototype_of as *const () as usize as i64,
         );
         self.check(non_ordinary_proto, fallback);
-        let cursor_shape_tag =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), cursor, SHAPE_OFFSET);
-        let cursor_not_shared =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, cursor_shape_tag, Shape::JIT_SHARED_TAG);
-        self.check(cursor_not_shared, fallback);
         let cursor_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             cursor,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let cursor_shape_tag = self
+            .builder
+            .ins()
+            .band_imm(cursor_shape, Shape::JIT_TAG_MASK);
+        let cursor_not_shared =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, cursor_shape_tag, Shape::JIT_SHARED_TAG);
+        self.check(cursor_not_shared, fallback);
         let parent = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -22976,7 +22962,7 @@ impl Emitter<'_, '_> {
         // Load both storage fields from the same unboxed address. Only
         // dereference the data pointer after checking the slot exists.
         let len = self.builder.ins().load(
-            WORD,
+            types::I32,
             MemFlags::trusted(),
             object,
             STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
@@ -23053,9 +23039,6 @@ impl Emitter<'_, '_> {
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
-        const EXTENSIBLE_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
-            + offset_of!(crate::object::Object<()>, extensible))
-            as i32;
         const THIN_VEC_CAP_OFFSET: i32 = size_of::<usize>() as i32;
 
         let Some((array_shape_addr, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) =
@@ -23091,15 +23074,6 @@ impl Emitter<'_, '_> {
             None,
             fallback,
         );
-        let shape_tag =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), obj_ptr, SHAPE_OFFSET);
-        let not_shared =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, shape_tag, Shape::JIT_SHARED_TAG);
-        self.check(not_shared, fallback);
         let shape_ptr = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -23111,11 +23085,20 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::NotEqual, shape_ptr, array_shape_addr as i64);
         self.check(wrong_shape, fallback);
-        let extensible =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), obj_ptr, EXTENSIBLE_OFFSET);
-        let not_extensible = self.builder.ins().icmp_imm(IntCC::Equal, extensible, 0);
+        let storage_cap = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            obj_ptr,
+            STORAGE_OFFSET + ObjectStorage::CAPACITY_OFFSET as i32,
+        );
+        let non_ext_bits = self.builder.ins().band_imm(
+            storage_cap,
+            i64::from(ObjectStorage::JIT_NON_EXTENSIBLE_TAG),
+        );
+        let not_extensible = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, non_ext_bits, 0);
         self.check(not_extensible, fallback);
 
         let cached_clean_var = self
@@ -23156,22 +23139,24 @@ impl Emitter<'_, '_> {
                 GcRefCell::<ErasedObject>::UNBORROWED as i64,
             );
             self.check(p_borrowed, fallback);
-            let p_tag =
-                self.builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), proto, INDEXED_OFFSET);
+            let p_raw = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
+            let p_tag = self
+                .builder
+                .ins()
+                .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
             let p_not_dense = self.builder.ins().icmp_imm(
                 IntCC::UnsignedGreaterThan,
                 p_tag,
                 IndexedProperties::JIT_DENSE_ELEMENT_TAG,
             );
             self.check(p_not_dense, fallback);
-            let p_hdr = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                proto,
-                INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-            );
+            let p_hdr = self
+                .builder
+                .ins()
+                .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
             let p_len = self.builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
@@ -23214,22 +23199,24 @@ impl Emitter<'_, '_> {
         self.check(len_invalid, fallback);
         let len64 = self.builder.ins().uextend(WORD, len32);
 
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
         let not_dense = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThan,
             tag,
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );
         self.check(not_dense, fallback);
-        let hdr = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-        );
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
         let vec_len = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -23451,15 +23438,6 @@ impl Emitter<'_, '_> {
             None,
             fallback,
         );
-        let shape_tag =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), obj_ptr, SHAPE_OFFSET);
-        let not_shared =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, shape_tag, Shape::JIT_SHARED_TAG);
-        self.check(not_shared, fallback);
         let shape_ptr = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -23494,22 +23472,24 @@ impl Emitter<'_, '_> {
         self.check(len_negative, fallback);
         let len64 = self.builder.ins().uextend(WORD, len32);
 
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
         let not_dense = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThan,
             tag,
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );
         self.check(not_dense, fallback);
-        let hdr = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-        );
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
         let vec_len = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -23684,22 +23664,24 @@ impl Emitter<'_, '_> {
 
         let obj_ptr =
             self.guard_array_object(object, known_object, known_array, record_var, fallback);
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
         let not_dense = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThan,
             tag,
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );
         self.check(not_dense, fallback);
-        let hdr = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-        );
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
         let len = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),

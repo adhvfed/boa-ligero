@@ -368,7 +368,7 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
     let obj = arr_tpl.create_with_indexed_properties(
         Array,
         [JsValue::new(0)],
-        IndexedProperties::DenseI32(DenseI32Vec::new()),
+        IndexedProperties::dense_i32(DenseI32Vec::new()),
     );
     let raw = obj.into_raw();
     let base = raw.as_ptr().cast::<u8>();
@@ -442,4 +442,69 @@ fn constructor_slack_tracking_reserves_observed_inline_capacity() {
         JsObject::jit_inline_ordinary_template_for_constructor(&shape, 2).expect("slack template");
     assert!(slack.layout.class > exact.layout.class);
     assert_eq!(slack.layout.payload_offset, exact.layout.payload_offset);
+}
+
+#[test]
+fn compact_object_layout_and_non_extensible_transitions() {
+    use crate::{
+        Context, JsValue,
+        builtins::OrdinaryObject,
+        object::{IndexedProperties, Object, ObjectStorage, PropertyMap, shape::Shape},
+    };
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<ObjectStorage>(), 16);
+        assert_eq!(size_of::<Shape>(), 8);
+        assert_eq!(size_of::<IndexedProperties>(), 8);
+        assert_eq!(size_of::<PropertyMap>(), 32);
+        assert_eq!(size_of::<Object<OrdinaryObject>>(), 40);
+    }
+
+    // Verify `extensible` bit packed in `ObjectStorage::capacity` survives empty drop,
+    // growth, and preventExtensions/freeze.
+    let mut storage = ObjectStorage::default();
+    assert!(storage.extensible());
+    assert_eq!(storage.capacity(), 0);
+    storage.set_extensible(false);
+    assert!(!storage.extensible());
+    assert_eq!(storage.capacity(), 0);
+    drop(storage);
+
+    let mut storage = ObjectStorage::default();
+    storage.set_extensible(false);
+    for i in 0..16 {
+        storage.push(JsValue::new(i));
+        assert!(!storage.extensible());
+    }
+    assert_eq!(storage.len(), 16);
+    storage.set_extensible(true);
+    assert!(storage.extensible());
+    assert_eq!(storage.len(), 16);
+
+    // End-to-end JS check: preventExtensions on empty, inline, and grown objects, plus arrays.
+    let mut context = Context::default();
+    let res = context
+        .eval(crate::Source::from_bytes(
+            r"
+            const empty = Object.preventExtensions({});
+            const inlineObj = { a: 1, b: 2 };
+            Object.preventExtensions(inlineObj);
+            inlineObj.c = 3;
+            const arr = [1, 2, 3];
+            Object.preventExtensions(arr);
+            let pushThrew = false;
+            try { arr.push(4); } catch (e) { pushThrew = e instanceof TypeError; }
+            !Object.isExtensible(empty)
+                && !Object.isExtensible(inlineObj)
+                && !('c' in inlineObj)
+                && inlineObj.a === 1
+                && inlineObj.b === 2
+                && !Object.isExtensible(arr)
+                && pushThrew
+                && arr.length === 3
+        ",
+        ))
+        .expect("eval succeeded");
+    assert_eq!(res, JsValue::new(true));
 }

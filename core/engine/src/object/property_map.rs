@@ -1,5 +1,5 @@
 use super::{
-    DenseElementVec, JsPrototype, ObjectStorage, PropertyDescriptor, PropertyKey,
+    DenseElementVec, DenseI32Vec, JsPrototype, ObjectStorage, PropertyDescriptor, PropertyKey,
     shape::{
         ChangeTransitionAction, RootShape, Shape, UniqueShape,
         property_table::PropertyTableInner,
@@ -14,7 +14,15 @@ use crate::{
 };
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
-use std::{collections::hash_map, iter::FusedIterator};
+use std::{
+    collections::hash_map,
+    fmt,
+    iter::FusedIterator,
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
+    ptr::{self, NonNull},
+    slice,
+};
 use thin_vec::ThinVec;
 
 mod holey;
@@ -46,124 +54,396 @@ pub use holey::{HoleyElements, HoleyIter};
 ///
 /// This method uses more space, since we also have to store the property descriptors, not just the value.
 /// It is also slower because we need to do a hash lookup.
-#[derive(Debug)]
-#[repr(C, u8)]
-pub enum IndexedProperties {
-    /// Dense [`i32`] storage.
-    DenseI32(crate::object::DenseI32Vec) = 0,
+#[repr(align(8))]
+struct AlignedBox<T>(T);
 
-    /// Dense [`f64`] storage.
-    DenseF64(ThinVec<f64>) = 1,
+const TAG_MASK: usize = 0b111;
+const TAG_DENSE_I32: usize = 0;
+const TAG_DENSE_F64: usize = 1;
+const TAG_DENSE_ELEMENT: usize = 2;
+const TAG_DENSE_READONLY_ELEMENT: usize = 3;
+const TAG_HOLEY_ELEMENT: usize = 4;
+const TAG_SPARSE_ELEMENT: usize = 5;
+const TAG_SPARSE_PROPERTY: usize = 6;
 
-    /// Dense [`JsValue`] storage.
-    DenseElement(DenseElementVec) = 2,
+const _: () = {
+    assert!(size_of::<DenseI32Vec>() == size_of::<NonNull<u8>>());
+    assert!(align_of::<DenseI32Vec>() == align_of::<NonNull<u8>>());
+    assert!(size_of::<ThinVec<f64>>() == size_of::<NonNull<u8>>());
+    assert!(align_of::<ThinVec<f64>>() == align_of::<NonNull<u8>>());
+    assert!(size_of::<DenseElementVec>() == size_of::<NonNull<u8>>());
+    assert!(align_of::<DenseElementVec>() == align_of::<NonNull<u8>>());
+    assert!(align_of::<AlignedBox<HoleyElements>>() >= 8);
+    assert!(align_of::<AlignedBox<FxHashMap<u32, JsValue>>>() >= 8);
+    assert!(align_of::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>() >= 8);
+};
 
-    /// Dense [`JsValue`] storage for readonly, enumerable, configurable data
-    /// properties. Web IDL snapshot collections commonly expose contiguous
-    /// indexed properties with exactly these attributes.
-    DenseReadOnlyElement(DenseElementVec) = 3,
+/// Mutable borrow guard for a pointer-tagged dense vector inside [`IndexedProperties`].
+///
+/// Untags the pointer on entry and writes the (possibly reallocated) pointer back with `TAG`
+/// on drop, including during unwind.
+pub(crate) struct TaggedMut<'a, T, const TAG: usize> {
+    slot: &'a mut NonNull<u8>,
+    value: ManuallyDrop<T>,
+}
 
-    /// Contiguous storage with absent indices.
-    HoleyElement(Box<HoleyElements>) = 4,
+impl<T, const TAG: usize> Deref for TaggedMut<'_, T, TAG> {
+    type Target = T;
 
-    /// Sparse storage that only keeps element values.
-    SparseElement(Box<FxHashMap<u32, JsValue>>) = 5,
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
 
-    /// Sparse storage that keeps full property descriptors.
-    SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>) = 6,
+impl<T, const TAG: usize> DerefMut for TaggedMut<'_, T, TAG> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T, const TAG: usize> Drop for TaggedMut<'_, T, TAG> {
+    #[inline]
+    fn drop(&mut self) {
+        debug_assert_eq!(size_of::<T>(), size_of::<NonNull<u8>>());
+        // SAFETY: `T` is a single non-null 8-byte-aligned pointer (`ThinVec<f64>` or `DenseElementVec`).
+        let ptr: NonNull<u8> = unsafe { std::mem::transmute_copy(&*self.value) };
+        debug_assert_eq!(ptr.addr().get() & TAG_MASK, 0);
+        // SAFETY: Re-applying `TAG` to an aligned non-null pointer keeps it non-null and preserves provenance.
+        *self.slot = unsafe { NonNull::new_unchecked(ptr.as_ptr().map_addr(|a| a | TAG)) };
+    }
+}
+
+/// Borrowed view of an [`IndexedProperties`] storage representation.
+pub(crate) enum IndexedPropertiesRef<'a> {
+    DenseI32(&'a DenseI32Vec),
+    DenseF64(&'a [f64]),
+    DenseElement(&'a [JsValue]),
+    DenseReadOnlyElement(&'a [JsValue]),
+    HoleyElement(&'a HoleyElements),
+    SparseElement(&'a FxHashMap<u32, JsValue>),
+    SparseProperty(&'a FxHashMap<u32, PropertyDescriptor>),
+}
+
+/// Mutably borrowed view of an [`IndexedProperties`] storage representation.
+pub(crate) enum IndexedPropertiesMut<'a> {
+    DenseI32(&'a mut DenseI32Vec),
+    DenseF64(TaggedMut<'a, ThinVec<f64>, TAG_DENSE_F64>),
+    DenseElement(TaggedMut<'a, DenseElementVec, TAG_DENSE_ELEMENT>),
+    DenseReadOnlyElement(TaggedMut<'a, DenseElementVec, TAG_DENSE_READONLY_ELEMENT>),
+    HoleyElement(&'a mut HoleyElements),
+    SparseElement(&'a mut FxHashMap<u32, JsValue>),
+    SparseProperty(&'a mut FxHashMap<u32, PropertyDescriptor>),
+}
+
+/// Compact 8-byte pointer-tagged representation of all indexed properties of an object.
+///
+/// Low 3 bits store the variant tag (`0..=6`); all backing allocations are at least 8-byte aligned:
+/// - `0`: `DenseI32(DenseI32Vec)` (untagged; default empty sentinel needs zero heap allocation).
+/// - `1`: `DenseF64(ThinVec<f64>)`
+/// - `2`: `DenseElement(DenseElementVec)`
+/// - `3`: `DenseReadOnlyElement(DenseElementVec)`
+/// - `4`: `HoleyElement(Box<AlignedBox<HoleyElements>>)`
+/// - `5`: `SparseElement(Box<AlignedBox<FxHashMap<u32, JsValue>>>)`
+/// - `6`: `SparseProperty(Box<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>)`
+#[repr(transparent)]
+pub struct IndexedProperties {
+    raw: NonNull<u8>,
 }
 
 impl IndexedProperties {
+    #[inline]
+    fn from_ptr_and_tag(ptr: NonNull<u8>, tag: usize) -> Self {
+        debug_assert_eq!(ptr.addr().get() & TAG_MASK, 0);
+        debug_assert!(tag <= TAG_SPARSE_PROPERTY);
+        // SAFETY: Tagging an aligned non-null pointer keeps it non-null and preserves provenance.
+        let raw = unsafe { NonNull::new_unchecked(ptr.as_ptr().map_addr(|a| a | tag)) };
+        Self { raw }
+    }
+
+    #[inline]
+    pub(crate) fn dense_i32(vec: DenseI32Vec) -> Self {
+        // SAFETY: `DenseI32Vec` is `#[repr(transparent)]` around an 8-byte-aligned `NonNull`.
+        let ptr: NonNull<u8> = unsafe { std::mem::transmute(vec) };
+        debug_assert_eq!(ptr.addr().get() & TAG_MASK, 0);
+        Self { raw: ptr }
+    }
+
+    #[inline]
+    pub(crate) fn dense_f64(vec: ThinVec<f64>) -> Self {
+        // SAFETY: `ThinVec<f64>` is a single 8-byte-aligned `NonNull` pointer.
+        let ptr: NonNull<u8> = unsafe { std::mem::transmute(vec) };
+        Self::from_ptr_and_tag(ptr, TAG_DENSE_F64)
+    }
+
+    #[inline]
+    pub(crate) fn dense_element(vec: DenseElementVec) -> Self {
+        // SAFETY: `DenseElementVec` is `#[repr(transparent)]` around an 8-byte-aligned `NonNull`.
+        let ptr: NonNull<u8> = unsafe { std::mem::transmute(vec) };
+        Self::from_ptr_and_tag(ptr, TAG_DENSE_ELEMENT)
+    }
+
+    #[inline]
+    pub(crate) fn dense_readonly_element(vec: DenseElementVec) -> Self {
+        // SAFETY: `DenseElementVec` is `#[repr(transparent)]` around an 8-byte-aligned `NonNull`.
+        let ptr: NonNull<u8> = unsafe { std::mem::transmute(vec) };
+        Self::from_ptr_and_tag(ptr, TAG_DENSE_READONLY_ELEMENT)
+    }
+
+    #[inline]
+    pub(crate) fn holey_element(elements: HoleyElements) -> Self {
+        let ptr = NonNull::from(Box::leak(Box::new(AlignedBox(elements)))).cast::<u8>();
+        Self::from_ptr_and_tag(ptr, TAG_HOLEY_ELEMENT)
+    }
+
+    #[inline]
+    pub(crate) fn sparse_element(map: FxHashMap<u32, JsValue>) -> Self {
+        let ptr = NonNull::from(Box::leak(Box::new(AlignedBox(map)))).cast::<u8>();
+        Self::from_ptr_and_tag(ptr, TAG_SPARSE_ELEMENT)
+    }
+
+    #[inline]
+    pub(crate) fn sparse_property(map: FxHashMap<u32, PropertyDescriptor>) -> Self {
+        let ptr = NonNull::from(Box::leak(Box::new(AlignedBox(map)))).cast::<u8>();
+        Self::from_ptr_and_tag(ptr, TAG_SPARSE_PROPERTY)
+    }
+
+    #[inline]
+    fn tag(&self) -> usize {
+        self.raw.addr().get() & TAG_MASK
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn untagged_ptr(&self) -> NonNull<u8> {
+        // SAFETY: Clearing the low 3 tag bits restores the original aligned non-null pointer.
+        unsafe { NonNull::new_unchecked(self.raw.as_ptr().map_addr(|a| a & !TAG_MASK)) }
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> IndexedPropertiesRef<'_> {
+        match self.tag() {
+            TAG_DENSE_I32 => {
+                // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec`.
+                IndexedPropertiesRef::DenseI32(unsafe {
+                    &*ptr::from_ref(self).cast::<DenseI32Vec>()
+                })
+            }
+            TAG_DENSE_F64 => {
+                // SAFETY: Tag 1 guarantees `untagged_ptr()` is a live `ThinVec<f64>` header whose
+                // slice remains immutably borrowed for the lifetime of `&self`.
+                let vec: ManuallyDrop<ThinVec<f64>> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                let s = unsafe { slice::from_raw_parts(vec.as_ptr(), vec.len()) };
+                IndexedPropertiesRef::DenseF64(s)
+            }
+            TAG_DENSE_ELEMENT => {
+                // SAFETY: Tag 2 guarantees `untagged_ptr()` is a live `DenseElementVec` header.
+                let vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                let s = unsafe { slice::from_raw_parts(vec.as_ptr(), vec.len()) };
+                IndexedPropertiesRef::DenseElement(s)
+            }
+            TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag 3 guarantees `untagged_ptr()` is a live `DenseElementVec` header.
+                let vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                let s = unsafe { slice::from_raw_parts(vec.as_ptr(), vec.len()) };
+                IndexedPropertiesRef::DenseReadOnlyElement(s)
+            }
+            TAG_HOLEY_ELEMENT => {
+                // SAFETY: Tag 4 guarantees `untagged_ptr()` points to a live `AlignedBox<HoleyElements>`.
+                let aligned = unsafe {
+                    self.untagged_ptr()
+                        .cast::<AlignedBox<HoleyElements>>()
+                        .as_ref()
+                };
+                IndexedPropertiesRef::HoleyElement(&aligned.0)
+            }
+            TAG_SPARSE_ELEMENT => {
+                // SAFETY: Tag 5 guarantees `untagged_ptr()` points to a live `AlignedBox<FxHashMap<u32, JsValue>>`.
+                let aligned = unsafe {
+                    self.untagged_ptr()
+                        .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
+                        .as_ref()
+                };
+                IndexedPropertiesRef::SparseElement(&aligned.0)
+            }
+            TAG_SPARSE_PROPERTY => {
+                // SAFETY: Tag 6 guarantees `untagged_ptr()` points to a live `AlignedBox<FxHashMap<u32, PropertyDescriptor>>`.
+                let aligned = unsafe {
+                    self.untagged_ptr()
+                        .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
+                        .as_ref()
+                };
+                IndexedPropertiesRef::SparseProperty(&aligned.0)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut(&mut self) -> IndexedPropertiesMut<'_> {
+        let untagged = self.untagged_ptr();
+        match self.tag() {
+            TAG_DENSE_I32 => {
+                // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec`.
+                IndexedPropertiesMut::DenseI32(unsafe {
+                    &mut *ptr::from_mut(self).cast::<DenseI32Vec>()
+                })
+            }
+            TAG_DENSE_F64 => {
+                // SAFETY: Tag 1 guarantees `untagged` is a live `ThinVec<f64>`.
+                // `TaggedMut::drop` writes the (possibly updated) tagged pointer back to `self.raw`.
+                let value: ManuallyDrop<ThinVec<f64>> = unsafe { std::mem::transmute(untagged) };
+                IndexedPropertiesMut::DenseF64(TaggedMut {
+                    slot: &mut self.raw,
+                    value,
+                })
+            }
+            TAG_DENSE_ELEMENT => {
+                // SAFETY: Tag 2 guarantees `untagged` is a live `DenseElementVec`.
+                let value: ManuallyDrop<DenseElementVec> = unsafe { std::mem::transmute(untagged) };
+                IndexedPropertiesMut::DenseElement(TaggedMut {
+                    slot: &mut self.raw,
+                    value,
+                })
+            }
+            TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag 3 guarantees `untagged` is a live `DenseElementVec`.
+                let value: ManuallyDrop<DenseElementVec> = unsafe { std::mem::transmute(untagged) };
+                IndexedPropertiesMut::DenseReadOnlyElement(TaggedMut {
+                    slot: &mut self.raw,
+                    value,
+                })
+            }
+            TAG_HOLEY_ELEMENT => {
+                // SAFETY: Tag 4 guarantees `untagged` points to a live `AlignedBox<HoleyElements>`.
+                let aligned = unsafe { untagged.cast::<AlignedBox<HoleyElements>>().as_mut() };
+                IndexedPropertiesMut::HoleyElement(&mut aligned.0)
+            }
+            TAG_SPARSE_ELEMENT => {
+                // SAFETY: Tag 5 guarantees `untagged` points to a live `AlignedBox<FxHashMap<u32, JsValue>>`.
+                let aligned = unsafe {
+                    untagged
+                        .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
+                        .as_mut()
+                };
+                IndexedPropertiesMut::SparseElement(&mut aligned.0)
+            }
+            TAG_SPARSE_PROPERTY => {
+                // SAFETY: Tag 6 guarantees `untagged` points to a live `AlignedBox<FxHashMap<u32, PropertyDescriptor>>`.
+                let aligned = unsafe {
+                    untagged
+                        .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
+                        .as_mut()
+                };
+                IndexedPropertiesMut::SparseProperty(&mut aligned.0)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_dense_i32_mut(&mut self) -> Option<&mut DenseI32Vec> {
+        if self.tag() == TAG_DENSE_I32 {
+            // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec`.
+            Some(unsafe { &mut *ptr::from_mut(self).cast::<DenseI32Vec>() })
+        } else {
+            None
+        }
+    }
+
     #[cold]
     #[inline(never)]
     unsafe fn trace_slow(&self, tracer: &mut boa_gc::Tracer) {
-        match self {
-            Self::HoleyElement(elements) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::HoleyElement(elements) => {
                 // SAFETY: Forwarding trace to holey storage.
-                unsafe { Trace::trace(&**elements, tracer) };
+                unsafe { Trace::trace(elements, tracer) };
             }
-            Self::SparseElement(map) => {
+            IndexedPropertiesRef::SparseElement(map) => {
                 for value in map.values() {
                     // SAFETY: Forwarding trace to each sparse value.
                     unsafe { Trace::trace(value, tracer) };
                 }
             }
-            Self::SparseProperty(map) => {
+            IndexedPropertiesRef::SparseProperty(map) => {
                 for descriptor in map.values() {
                     // SAFETY: Forwarding trace to each sparse descriptor.
                     unsafe { Trace::trace(descriptor, tracer) };
                 }
             }
-            Self::DenseI32(_)
-            | Self::DenseF64(_)
-            | Self::DenseElement(_)
-            | Self::DenseReadOnlyElement(_) => unreachable!(),
+            IndexedPropertiesRef::DenseI32(_)
+            | IndexedPropertiesRef::DenseF64(_)
+            | IndexedPropertiesRef::DenseElement(_)
+            | IndexedPropertiesRef::DenseReadOnlyElement(_) => unreachable!(),
         }
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn trace_non_roots_slow(&self) {
-        match self {
-            Self::HoleyElement(elements) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::HoleyElement(elements) => {
                 // SAFETY: Forwarding trace_non_roots to holey storage.
-                unsafe { Trace::trace_non_roots(&**elements) };
+                unsafe { Trace::trace_non_roots(elements) };
             }
-            Self::SparseElement(map) => {
+            IndexedPropertiesRef::SparseElement(map) => {
                 for value in map.values() {
                     // SAFETY: Forwarding trace_non_roots to each sparse value.
                     unsafe { Trace::trace_non_roots(value) };
                 }
             }
-            Self::SparseProperty(map) => {
+            IndexedPropertiesRef::SparseProperty(map) => {
                 for descriptor in map.values() {
                     // SAFETY: Forwarding trace_non_roots to each sparse descriptor.
                     unsafe { Trace::trace_non_roots(descriptor) };
                 }
             }
-            Self::DenseI32(_)
-            | Self::DenseF64(_)
-            | Self::DenseElement(_)
-            | Self::DenseReadOnlyElement(_) => unreachable!(),
+            IndexedPropertiesRef::DenseI32(_)
+            | IndexedPropertiesRef::DenseF64(_)
+            | IndexedPropertiesRef::DenseElement(_)
+            | IndexedPropertiesRef::DenseReadOnlyElement(_) => unreachable!(),
         }
     }
 
     #[cold]
     #[inline(never)]
     fn run_finalizer_slow(&self) {
-        match self {
-            Self::HoleyElement(elements) => {
-                Trace::run_finalizer(&**elements);
+        match self.as_ref() {
+            IndexedPropertiesRef::HoleyElement(elements) => {
+                Trace::run_finalizer(elements);
             }
-            Self::SparseElement(map) => {
+            IndexedPropertiesRef::SparseElement(map) => {
                 for value in map.values() {
                     Trace::run_finalizer(value);
                 }
             }
-            Self::SparseProperty(map) => {
+            IndexedPropertiesRef::SparseProperty(map) => {
                 for descriptor in map.values() {
                     Trace::run_finalizer(descriptor);
                 }
             }
-            Self::DenseI32(_)
-            | Self::DenseF64(_)
-            | Self::DenseElement(_)
-            | Self::DenseReadOnlyElement(_) => unreachable!(),
+            IndexedPropertiesRef::DenseI32(_)
+            | IndexedPropertiesRef::DenseF64(_)
+            | IndexedPropertiesRef::DenseElement(_)
+            | IndexedPropertiesRef::DenseReadOnlyElement(_) => unreachable!(),
         }
     }
 
     /// Whether this indexed property storage may contain GC-traced references.
     #[inline]
-    pub(super) const fn needs_trace(&self) -> bool {
-        !matches!(self, Self::DenseI32(_) | Self::DenseF64(_))
+    pub(super) fn needs_trace(&self) -> bool {
+        self.tag() >= TAG_DENSE_ELEMENT
     }
 
     /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
     /// ordinary objects without indexed properties).
     #[inline]
-    #[cfg(not(feature = "trace"))]
     pub(super) fn is_empty_dense_i32(&self) -> bool {
-        matches!(self, Self::DenseI32(vec) if vec.is_empty_unallocated())
+        ptr::eq(self.raw.as_ptr(), DenseI32Vec::empty_header_ptr())
     }
 
     /// Drops all non-GC-object resources owned by `self` during GC sweep
@@ -186,22 +466,25 @@ impl IndexedProperties {
     #[cfg(not(feature = "trace"))]
     #[inline(never)]
     unsafe fn drop_in_sweep_non_empty(&mut self) {
-        match self {
-            Self::DenseI32(vec) => {
+        let untagged = self.untagged_ptr();
+        match self.tag() {
+            TAG_DENSE_I32 => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(vec) };
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
             }
-            Self::DenseF64(vec) => {
+            TAG_DENSE_F64 => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(vec) };
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, ThinVec<f64>>(untagged) });
             }
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                #[allow(unused_mut, reason = "mutated when feature `trace` is disabled")]
+                let mut vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
                 let len = vec.len();
                 if len > 0 {
                     let data = vec.as_mut_ptr();
-                    // SAFETY: Setting length to 0 keeps the heap buffer owned by `vec` so
-                    // `ThinVec::drop` frees it without re-dropping elements. During GC sweep,
-                    // `Gc::drop` is a no-op, so only non-object heap pointers need dropping.
+                    // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so drop frees it
+                    // without re-dropping elements. During GC sweep, `Gc::drop` is a no-op, so
+                    // only non-object heap pointers need dropping.
                     unsafe { vec.set_len(0) };
                     for i in 0..len {
                         // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
@@ -210,32 +493,46 @@ impl IndexedProperties {
                         let value = unsafe { &*slot };
                         if value.has_pointer() && !value.is_object() {
                             // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                            unsafe { std::ptr::drop_in_place(slot) };
+                            unsafe { ptr::drop_in_place(slot) };
                         }
                     }
                 }
-                // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
-                unsafe { std::ptr::drop_in_place(vec) };
+                drop(vec);
             }
-            Self::HoleyElement(elements) => {
+            TAG_HOLEY_ELEMENT => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(elements) };
+                drop(unsafe {
+                    Box::from_raw(untagged.cast::<AlignedBox<HoleyElements>>().as_ptr())
+                });
             }
-            Self::SparseElement(map) => {
+            TAG_SPARSE_ELEMENT => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(map) };
+                drop(unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
+                            .as_ptr(),
+                    )
+                });
             }
-            Self::SparseProperty(map) => {
+            TAG_SPARSE_PROPERTY => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(map) };
+                drop(unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
+                            .as_ptr(),
+                    )
+                });
             }
+            _ => unreachable!(),
         }
     }
 
     #[cfg(not(feature = "trace"))]
     #[inline(never)]
     unsafe fn finalize_and_drop_dense_elements(
-        vec: &mut DenseElementVec,
+        mut vec: DenseElementVec,
         cascade: &boa_gc::CascadeSink,
     ) {
         #[cold]
@@ -248,7 +545,7 @@ impl IndexedProperties {
                 if value.is_string() {
                     value.drop_string_in_place();
                 } else {
-                    std::ptr::drop_in_place(value);
+                    ptr::drop_in_place(value);
                 }
             }
         }
@@ -257,7 +554,7 @@ impl IndexedProperties {
         if len > 0 {
             let data = vec.as_mut_ptr();
             // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
-            // `ThinVec::drop` frees it without re-dropping elements.
+            // `DenseElementVec::drop` frees it without re-dropping elements.
             unsafe { vec.set_len(0) };
             let mut cursor = cascade.cursor();
             let mut slot = data;
@@ -274,33 +571,49 @@ impl IndexedProperties {
             }
             cursor.finish();
         }
-        // SAFETY: `vec` has length 0; drop frees the backing buffer if allocated.
-        unsafe { std::ptr::drop_in_place(vec) };
+        drop(vec);
     }
 
     #[cfg(not(feature = "trace"))]
     #[cold]
     #[inline(never)]
     unsafe fn finalize_and_drop_sparse(&mut self) {
-        match self {
-            Self::HoleyElement(elements) => {
-                Trace::run_finalizer(&**elements);
+        let untagged = self.untagged_ptr();
+        match self.tag() {
+            TAG_HOLEY_ELEMENT => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(elements) };
+                let boxed =
+                    unsafe { Box::from_raw(untagged.cast::<AlignedBox<HoleyElements>>().as_ptr()) };
+                Trace::run_finalizer(&boxed.0);
+                drop(boxed);
             }
-            Self::SparseElement(map) => {
-                for value in map.values() {
+            TAG_SPARSE_ELEMENT => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                let boxed = unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
+                            .as_ptr(),
+                    )
+                };
+                for value in boxed.0.values() {
                     Trace::run_finalizer(value);
                 }
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(map) };
+                drop(boxed);
             }
-            Self::SparseProperty(map) => {
-                for descriptor in map.values() {
+            TAG_SPARSE_PROPERTY => {
+                // SAFETY: Caller guarantees `self` will not be dropped again.
+                let boxed = unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
+                            .as_ptr(),
+                    )
+                };
+                for descriptor in boxed.0.values() {
                     Trace::run_finalizer(descriptor);
                 }
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                unsafe { std::ptr::drop_in_place(map) };
+                drop(boxed);
             }
             _ => unreachable!("expected sparse indexed properties"),
         }
@@ -319,50 +632,122 @@ impl IndexedProperties {
         &mut self,
         cascade: &boa_gc::CascadeSink,
     ) {
-        match self {
-            Self::DenseI32(vec) => {
+        let untagged = self.untagged_ptr();
+        match self.tag() {
+            TAG_DENSE_I32 => {
                 // SAFETY: `DenseI32` holds no GC references; free buffer once.
-                unsafe { std::ptr::drop_in_place(vec) };
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
             }
-            Self::DenseF64(vec) => {
+            TAG_DENSE_F64 => {
                 // SAFETY: `DenseF64` holds no GC references; free buffer once.
-                unsafe { std::ptr::drop_in_place(vec) };
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, ThinVec<f64>>(untagged) });
             }
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
                 // SAFETY: Forwarded to caller's contract.
+                let vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
                 unsafe { Self::finalize_and_drop_dense_elements(vec, cascade) };
             }
-            Self::HoleyElement(_) | Self::SparseElement(_) | Self::SparseProperty(_) => {
+            TAG_HOLEY_ELEMENT | TAG_SPARSE_ELEMENT | TAG_SPARSE_PROPERTY => {
                 // SAFETY: Forwarded to caller's contract.
                 unsafe { self.finalize_and_drop_sparse() };
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn drop_non_empty(&mut self) {
+        let untagged = self.untagged_ptr();
+        match self.tag() {
+            TAG_DENSE_I32 => {
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
+            }
+            TAG_DENSE_F64 => {
+                drop(unsafe { std::mem::transmute::<NonNull<u8>, ThinVec<f64>>(untagged) });
+            }
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                #[allow(unused_mut, reason = "mutated when feature `trace` is disabled")]
+                let mut vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
+                #[cfg(not(feature = "trace"))]
+                {
+                    let len = vec.len();
+                    if len > 0 && !boa_gc::finalizer_safe() {
+                        let data = vec.as_mut_ptr();
+                        // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so drop
+                        // frees it without re-dropping elements. During GC sweep, `Gc::drop` is
+                        // a no-op, so only non-object heap pointers need dropping.
+                        unsafe { vec.set_len(0) };
+                        for i in 0..len {
+                            // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
+                            let slot = unsafe { data.add(i) };
+                            // SAFETY: Reading the value's tag bits only.
+                            let value = unsafe { &*slot };
+                            if value.has_pointer() && !value.is_object() {
+                                // SAFETY: Non-object heap pointer is dropped once before buffer free.
+                                unsafe { ptr::drop_in_place(slot) };
+                            }
+                        }
+                    }
+                }
+                drop(vec);
+            }
+            TAG_HOLEY_ELEMENT => {
+                drop(unsafe {
+                    Box::from_raw(untagged.cast::<AlignedBox<HoleyElements>>().as_ptr())
+                });
+            }
+            TAG_SPARSE_ELEMENT => {
+                drop(unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
+                            .as_ptr(),
+                    )
+                });
+            }
+            TAG_SPARSE_PROPERTY => {
+                drop(unsafe {
+                    Box::from_raw(
+                        untagged
+                            .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
+                            .as_ptr(),
+                    )
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl fmt::Debug for IndexedProperties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(v) => f.debug_tuple("DenseI32").field(v).finish(),
+            IndexedPropertiesRef::DenseF64(v) => f.debug_tuple("DenseF64").field(&v).finish(),
+            IndexedPropertiesRef::DenseElement(v) => {
+                f.debug_tuple("DenseElement").field(&v).finish()
+            }
+            IndexedPropertiesRef::DenseReadOnlyElement(v) => {
+                f.debug_tuple("DenseReadOnlyElement").field(&v).finish()
+            }
+            IndexedPropertiesRef::HoleyElement(v) => {
+                f.debug_tuple("HoleyElement").field(v).finish()
+            }
+            IndexedPropertiesRef::SparseElement(v) => {
+                f.debug_tuple("SparseElement").field(v).finish()
+            }
+            IndexedPropertiesRef::SparseProperty(v) => {
+                f.debug_tuple("SparseProperty").field(v).finish()
             }
         }
     }
 }
 
-#[cfg(not(feature = "trace"))]
 impl Drop for IndexedProperties {
     #[inline]
     fn drop(&mut self) {
-        if let Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) = self {
-            let len = vec.len();
-            if len > 0 && !boa_gc::finalizer_safe() {
-                let data = vec.as_mut_ptr();
-                // SAFETY: Setting length to 0 keeps the heap buffer allocated (owned by `vec`
-                // so `ThinVec::drop` frees it without re-dropping elements). During GC sweep,
-                // `Gc::drop` is a no-op, so only non-object heap pointers need dropping.
-                unsafe { vec.set_len(0) };
-                for i in 0..len {
-                    // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
-                    let slot = unsafe { data.add(i) };
-                    // SAFETY: Reading the value's tag bits only.
-                    let value = unsafe { &*slot };
-                    if value.has_pointer() && !value.is_object() {
-                        // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                        unsafe { std::ptr::drop_in_place(slot) };
-                    }
-                }
-            }
+        if !self.is_empty_dense_i32() {
+            self.drop_non_empty();
         }
     }
 }
@@ -379,9 +764,10 @@ unsafe impl Trace for IndexedProperties {
 
     #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        match self {
-            Self::DenseI32(_) | Self::DenseF64(_) => {}
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::DenseF64(_) => {}
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 let len = vec.len();
                 if len > 0 {
                     if tracer.remaining_capacity() < len {
@@ -406,9 +792,10 @@ unsafe impl Trace for IndexedProperties {
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        match self {
-            Self::DenseI32(_) | Self::DenseF64(_) => {}
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::DenseF64(_) => {}
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 for value in vec {
                     // SAFETY: Forwarding trace_non_roots to each element.
                     unsafe { Trace::trace_non_roots(value) };
@@ -423,9 +810,10 @@ unsafe impl Trace for IndexedProperties {
 
     #[inline]
     fn run_finalizer(&self) {
-        match self {
-            Self::DenseI32(_) | Self::DenseF64(_) => {}
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::DenseF64(_) => {}
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 for value in vec {
                     Trace::run_finalizer(value);
                 }
@@ -438,7 +826,7 @@ unsafe impl Trace for IndexedProperties {
 impl Default for IndexedProperties {
     #[inline]
     fn default() -> Self {
-        Self::DenseI32(crate::object::DenseI32Vec::new())
+        Self::dense_i32(DenseI32Vec::new())
     }
 }
 
@@ -448,15 +836,15 @@ impl Default for IndexedProperties {
     not(feature = "jsvalue-enum")
 ))]
 impl IndexedProperties {
-    pub(crate) const JIT_DENSE_I32_TAG: i64 = 0;
+    pub(crate) const JIT_TAG_MASK: i64 = TAG_MASK as i64;
+    pub(crate) const JIT_PTR_MASK: i64 = !(TAG_MASK as i64);
+    pub(crate) const JIT_DENSE_I32_TAG: i64 = TAG_DENSE_I32 as i64;
     #[allow(
         dead_code,
         reason = "used in layout assertions and DenseF64 tag documentation"
     )]
-    pub(crate) const JIT_DENSE_F64_TAG: i64 = 1;
-    pub(crate) const JIT_DENSE_ELEMENT_TAG: i64 = 2;
-    /// Byte offset of the dense vector header pointer inside `#[repr(C, u8)] IndexedProperties`.
-    pub(crate) const JIT_THIN_VEC_OFFSET: usize = align_of::<DenseElementVec>();
+    pub(crate) const JIT_DENSE_F64_TAG: i64 = TAG_DENSE_F64 as i64;
+    pub(crate) const JIT_DENSE_ELEMENT_TAG: i64 = TAG_DENSE_ELEMENT as i64;
     /// Byte offset of `_len: usize` inside `thin_vec::Header`.
     pub(crate) const JIT_THIN_VEC_LEN_OFFSET: usize = 0;
     /// Byte offset of the first element inside `thin_vec::Header` (`{ _len: usize, _cap: usize }`).
@@ -468,7 +856,7 @@ impl IndexedProperties {
         if elements.is_empty() {
             return Self::default();
         }
-        Self::DenseElement(elements)
+        Self::dense_element(elements)
     }
 
     #[inline]
@@ -498,11 +886,11 @@ impl IndexedProperties {
 
     /// Get a property descriptor if it exists.
     fn get(&self, key: u32) -> Option<PropertyDescriptor> {
-        let value = match self {
-            Self::DenseI32(vec) => vec.get(key as usize).copied()?.into(),
-            Self::DenseF64(vec) => vec.get(key as usize).copied()?.into(),
-            Self::DenseElement(vec) => vec.get(key as usize)?.clone(),
-            Self::DenseReadOnlyElement(vec) => {
+        let value = match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => vec.get(key as usize).copied()?.into(),
+            IndexedPropertiesRef::DenseF64(vec) => vec.get(key as usize).copied()?.into(),
+            IndexedPropertiesRef::DenseElement(vec) => vec.get(key as usize)?.clone(),
+            IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 return Some(
                     PropertyDescriptorBuilder::new()
                         .writable(false)
@@ -512,9 +900,9 @@ impl IndexedProperties {
                         .build(),
                 );
             }
-            Self::HoleyElement(elements) => elements.get(key)?,
-            Self::SparseElement(map) => map.get(&key)?.clone(),
-            Self::SparseProperty(map) => return map.get(&key).cloned(),
+            IndexedPropertiesRef::HoleyElement(elements) => elements.get(key)?,
+            IndexedPropertiesRef::SparseElement(map) => map.get(&key)?.clone(),
+            IndexedPropertiesRef::SparseProperty(map) => return map.get(&key).cloned(),
         };
 
         Some(
@@ -537,15 +925,18 @@ impl IndexedProperties {
         reason = "found, absent and unknown are the three answers of this read"
     )]
     pub(crate) fn get_simple_value(&self, key: u32) -> Option<Option<JsValue>> {
-        let value = match self {
-            Self::DenseI32(vec) => vec.get(key as usize).copied().map(JsValue::from),
-            Self::DenseF64(vec) => vec.get(key as usize).copied().map(JsValue::from),
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
-                vec.get(key as usize).cloned()
+        let value = match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => {
+                vec.get(key as usize).copied().map(JsValue::from)
             }
-            Self::HoleyElement(elements) => elements.get(key),
-            Self::SparseElement(map) => map.get(&key).cloned(),
-            Self::SparseProperty(_) => return None,
+            IndexedPropertiesRef::DenseF64(vec) => {
+                vec.get(key as usize).copied().map(JsValue::from)
+            }
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => vec.get(key as usize).cloned(),
+            IndexedPropertiesRef::HoleyElement(elements) => elements.get(key),
+            IndexedPropertiesRef::SparseElement(map) => map.get(&key).cloned(),
+            IndexedPropertiesRef::SparseProperty(_) => return None,
         };
         Some(value)
     }
@@ -608,41 +999,51 @@ impl IndexedProperties {
     }
 
     fn convert_to_sparse_and_insert(&mut self, key: u32, property: PropertyDescriptor) -> bool {
-        let mut descriptors = match self {
-            Self::DenseI32(vec) => Self::convert_dense_to_sparse(vec),
-            Self::DenseF64(vec) => Self::convert_dense_to_sparse(vec),
-            Self::DenseElement(vec) => Self::convert_dense_to_sparse(vec),
-            Self::DenseReadOnlyElement(vec) => Self::convert_readonly_dense_to_sparse(vec),
-            Self::HoleyElement(_) | Self::SparseElement(_) => self.iter().collect(),
-            Self::SparseProperty(map) => {
-                return map.insert(key, property).is_some();
-            }
+        let mut descriptors = match self.tag() {
+            TAG_HOLEY_ELEMENT | TAG_SPARSE_ELEMENT => self.iter().collect(),
+            _ => match self.as_mut() {
+                IndexedPropertiesMut::DenseI32(vec) => Self::convert_dense_to_sparse(vec),
+                IndexedPropertiesMut::DenseF64(mut vec) => Self::convert_dense_to_sparse(&mut *vec),
+                IndexedPropertiesMut::DenseElement(mut vec) => {
+                    Self::convert_dense_to_sparse(&mut *vec)
+                }
+                IndexedPropertiesMut::DenseReadOnlyElement(mut vec) => {
+                    Self::convert_readonly_dense_to_sparse(&mut vec)
+                }
+                IndexedPropertiesMut::SparseProperty(map) => {
+                    return map.insert(key, property).is_some();
+                }
+                IndexedPropertiesMut::HoleyElement(_) | IndexedPropertiesMut::SparseElement(_) => {
+                    unreachable!()
+                }
+            },
         };
 
         let replaced = descriptors.insert(key, property).is_some();
-        *self = Self::SparseProperty(Box::new(descriptors));
+        *self = Self::sparse_property(descriptors);
         replaced
     }
 
     /// Inserts a property descriptor with the specified key.
     fn insert(&mut self, key: u32, property: PropertyDescriptor) -> bool {
         if let Some(value) = Self::property_readonly_value(&property) {
-            return match self {
-                Self::DenseI32(vec) if vec.is_empty() && key == 0 => {
-                    *self = Self::DenseReadOnlyElement(DenseElementVec::from_iter([value.clone()]));
-                    false
-                }
-                Self::DenseReadOnlyElement(vec) if key <= vec.len() as u32 => {
+            let start_readonly = match self.as_mut() {
+                IndexedPropertiesMut::DenseI32(vec) if vec.is_empty() && key == 0 => true,
+                IndexedPropertiesMut::DenseReadOnlyElement(mut vec) if key <= vec.len() as u32 => {
                     if key == vec.len() as u32 {
                         vec.push(value.clone());
-                        false
-                    } else {
-                        vec[key as usize] = value.clone();
-                        true
+                        return false;
                     }
+                    vec[key as usize] = value.clone();
+                    return true;
                 }
-                _ => self.convert_to_sparse_and_insert(key, property),
+                _ => false,
             };
+            if start_readonly {
+                *self = Self::dense_readonly_element(DenseElementVec::from_iter([value.clone()]));
+                return false;
+            }
+            return self.convert_to_sparse_and_insert(key, property);
         }
 
         let Some(value) = Self::property_simple_value(&property) else {
@@ -653,37 +1054,49 @@ impl IndexedProperties {
             return replaced;
         }
 
-        match self {
+        match self.tag() {
             // Creating a hole.
-            Self::DenseI32(_) | Self::DenseF64(_) | Self::DenseElement(_) => {
+            TAG_DENSE_I32 | TAG_DENSE_F64 | TAG_DENSE_ELEMENT => {
                 let len = self.dense_len().expect("dense storage");
                 if HoleyElements::can_extend(len, len, key) {
                     let mut elements = HoleyElements::from_dense(std::mem::take(self));
                     elements.insert(key, value);
-                    *self = Self::HoleyElement(Box::new(elements));
+                    *self = Self::holey_element(elements);
                     return false;
                 }
                 let mut values = self.take_values();
                 let replaced = values.insert(key, value.clone()).is_some();
-                *self = Self::SparseElement(Box::new(values));
+                *self = Self::sparse_element(values);
                 replaced
             }
-            Self::HoleyElement(elements) => {
+            TAG_HOLEY_ELEMENT => {
+                let IndexedPropertiesMut::HoleyElement(elements) = self.as_mut() else {
+                    unreachable!()
+                };
                 if !HoleyElements::can_extend(elements.len(), elements.count(), key) {
                     let mut values = self.take_values();
                     let replaced = values.insert(key, value.clone()).is_some();
-                    *self = Self::SparseElement(Box::new(values));
+                    *self = Self::sparse_element(values);
                     return replaced;
                 }
                 let replaced = elements.insert(key, value);
                 if elements.is_full() {
-                    *self = elements.take_dense();
+                    let dense = elements.take_dense();
+                    *self = dense;
                 }
                 replaced
             }
-            Self::DenseReadOnlyElement(_) => self.convert_to_sparse_and_insert(key, property),
-            Self::SparseElement(map) => map.insert(key, value.clone()).is_some(),
-            Self::SparseProperty(map) => {
+            TAG_DENSE_READONLY_ELEMENT => self.convert_to_sparse_and_insert(key, property),
+            TAG_SPARSE_ELEMENT => {
+                let IndexedPropertiesMut::SparseElement(map) = self.as_mut() else {
+                    unreachable!()
+                };
+                map.insert(key, value.clone()).is_some()
+            }
+            TAG_SPARSE_PROPERTY => {
+                let IndexedPropertiesMut::SparseProperty(map) = self.as_mut() else {
+                    unreachable!()
+                };
                 let descriptor = PropertyDescriptorBuilder::new()
                     .value(value.clone())
                     .writable(true)
@@ -692,6 +1105,7 @@ impl IndexedProperties {
                     .build();
                 map.insert(key, descriptor).is_some()
             }
+            _ => unreachable!(),
         }
     }
 
@@ -700,9 +1114,14 @@ impl IndexedProperties {
     /// Returns whether the value replaced another one, or `None` if the
     /// insertion needs another storage method.
     fn insert_dense(&mut self, key: u32, value: &JsValue) -> Option<bool> {
-        match self {
+        enum Widen {
+            I32ToF64(f64),
+            I32ToElement,
+            F64ToElement,
+        }
+        let widen = match self.as_mut() {
             // Fast Path: contiguous array access without creating holes.
-            Self::DenseI32(vec) if key <= vec.len() as u32 => {
+            IndexedPropertiesMut::DenseI32(vec) if key <= vec.len() as u32 => {
                 let len = vec.len() as u32;
 
                 if let Some(val) = value.as_i32() {
@@ -720,12 +1139,12 @@ impl IndexedProperties {
                 }
 
                 if let Some(num) = value.as_number() {
-                    return Some(self.widen_i32_to_f64_insert(key, num));
+                    Widen::I32ToF64(num)
+                } else {
+                    Widen::I32ToElement
                 }
-
-                Some(self.widen_i32_to_element_insert(key, value))
             }
-            Self::DenseF64(vec) if key <= vec.len() as u32 => {
+            IndexedPropertiesMut::DenseF64(mut vec) if key <= vec.len() as u32 => {
                 let len = vec.len() as u32;
 
                 if let Some(num) = value.as_number() {
@@ -742,9 +1161,9 @@ impl IndexedProperties {
                     return Some(true);
                 }
 
-                Some(self.widen_f64_to_element_insert(key, value))
+                Widen::F64ToElement
             }
-            Self::DenseElement(vec) if key <= vec.len() as u32 => {
+            IndexedPropertiesMut::DenseElement(mut vec) if key <= vec.len() as u32 => {
                 let len = vec.len() as u32;
 
                 // If the key is pointing one past the last element, we push it!
@@ -757,18 +1176,23 @@ impl IndexedProperties {
 
                 // If the key points at an already taken index, set it.
                 vec[key as usize] = value.clone();
-                Some(true)
+                return Some(true);
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(match widen {
+            Widen::I32ToF64(num) => self.widen_i32_to_f64_insert(key, num),
+            Widen::I32ToElement => self.widen_i32_to_element_insert(key, value),
+            Widen::F64ToElement => self.widen_f64_to_element_insert(key, value),
+        })
     }
 
     /// The number of elements in writable dense storage.
     pub(crate) fn dense_len(&self) -> Option<usize> {
-        match self {
-            Self::DenseI32(vec) => Some(vec.len()),
-            Self::DenseF64(vec) => Some(vec.len()),
-            Self::DenseElement(vec) => Some(vec.len()),
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => Some(vec.len()),
+            IndexedPropertiesRef::DenseF64(vec) => Some(vec.len()),
+            IndexedPropertiesRef::DenseElement(vec) => Some(vec.len()),
             _ => None,
         }
     }
@@ -776,10 +1200,14 @@ impl IndexedProperties {
     /// Read an element of writable dense storage.
     #[inline]
     fn dense_value(&self, key: u32) -> Option<JsValue> {
-        match self {
-            Self::DenseI32(vec) => vec.get(key as usize).copied().map(JsValue::from),
-            Self::DenseF64(vec) => vec.get(key as usize).copied().map(JsValue::from),
-            Self::DenseElement(vec) => vec.get(key as usize).cloned(),
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => {
+                vec.get(key as usize).copied().map(JsValue::from)
+            }
+            IndexedPropertiesRef::DenseF64(vec) => {
+                vec.get(key as usize).copied().map(JsValue::from)
+            }
+            IndexedPropertiesRef::DenseElement(vec) => vec.get(key as usize).cloned(),
             _ => None,
         }
     }
@@ -787,11 +1215,11 @@ impl IndexedProperties {
     /// Read a data property from storage other than writable dense storage.
     #[inline(never)]
     fn other_data_value(&self, key: u32) -> Option<JsValue> {
-        match self {
-            Self::DenseReadOnlyElement(vec) => vec.get(key as usize).cloned(),
-            Self::HoleyElement(elements) => elements.get(key),
-            Self::SparseElement(map) => map.get(&key).cloned(),
-            Self::SparseProperty(map) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseReadOnlyElement(vec) => vec.get(key as usize).cloned(),
+            IndexedPropertiesRef::HoleyElement(elements) => elements.get(key),
+            IndexedPropertiesRef::SparseElement(map) => map.get(&key).cloned(),
+            IndexedPropertiesRef::SparseProperty(map) => {
                 let descriptor = map.get(&key)?;
                 if descriptor.is_accessor_descriptor() {
                     None
@@ -799,16 +1227,18 @@ impl IndexedProperties {
                     Some(descriptor.value().cloned().unwrap_or_default())
                 }
             }
-            Self::DenseI32(_) | Self::DenseF64(_) | Self::DenseElement(_) => None,
+            IndexedPropertiesRef::DenseI32(_)
+            | IndexedPropertiesRef::DenseF64(_)
+            | IndexedPropertiesRef::DenseElement(_) => None,
         }
     }
 
     /// Replace a value in holey storage or a sparse map of values.
     #[inline(never)]
     fn replace_other(&mut self, key: u32, value: &JsValue) -> bool {
-        match self {
-            Self::HoleyElement(elements) => elements.replace(key, value),
-            Self::SparseElement(map) => map
+        match self.as_mut() {
+            IndexedPropertiesMut::HoleyElement(elements) => elements.replace(key, value),
+            IndexedPropertiesMut::SparseElement(map) => map
                 .get_mut(&key)
                 .map(|element| *element = value.clone())
                 .is_some(),
@@ -818,19 +1248,19 @@ impl IndexedProperties {
 
     /// Extend writable dense storage to `len` elements with a primitive.
     fn fill_dense(&mut self, len: usize) {
-        match self {
-            Self::DenseI32(vec) => vec.resize(len, 0),
-            Self::DenseF64(vec) => vec.resize(len, 0.0),
-            Self::DenseElement(vec) => vec.resize(len, JsValue::new(0)),
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => vec.resize(len, 0),
+            IndexedPropertiesMut::DenseF64(mut vec) => vec.resize(len, 0.0),
+            IndexedPropertiesMut::DenseElement(mut vec) => vec.resize(len, JsValue::new(0)),
             _ => unreachable!("writable dense storage"),
         }
     }
 
     fn truncate_dense(&mut self, len: usize) {
-        match self {
-            Self::DenseI32(vec) => vec.truncate(len),
-            Self::DenseF64(vec) => vec.truncate(len),
-            Self::DenseElement(vec) => vec.truncate(len),
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => vec.truncate(len),
+            IndexedPropertiesMut::DenseF64(mut vec) => vec.truncate(len),
+            IndexedPropertiesMut::DenseElement(mut vec) => vec.truncate(len),
             _ => unreachable!("writable dense storage"),
         }
     }
@@ -840,8 +1270,8 @@ impl IndexedProperties {
     #[allow(clippy::inline_always)]
     fn replace_dense(&mut self, key: u32, value: &JsValue) -> bool {
         let index = key as usize;
-        match self {
-            Self::DenseI32(vec) => {
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => {
                 let Some(element) = vec.get_mut(index) else {
                     return false;
                 };
@@ -850,7 +1280,7 @@ impl IndexedProperties {
                     return true;
                 }
             }
-            Self::DenseF64(vec) => {
+            IndexedPropertiesMut::DenseF64(mut vec) => {
                 let Some(element) = vec.get_mut(index) else {
                     return false;
                 };
@@ -859,7 +1289,7 @@ impl IndexedProperties {
                     return true;
                 }
             }
-            Self::DenseElement(vec) => {
+            IndexedPropertiesMut::DenseElement(mut vec) => {
                 let Some(element) = vec.get_mut(index) else {
                     return false;
                 };
@@ -875,12 +1305,12 @@ impl IndexedProperties {
     /// Store an in-range element that requires a wider dense representation.
     #[cold]
     fn promote_dense(&mut self, index: usize, value: &JsValue) {
-        if let Self::DenseI32(vec) = self
+        if let IndexedPropertiesRef::DenseI32(vec) = self.as_ref()
             && let Some(value) = value.as_number()
         {
             let mut vec: ThinVec<_> = vec.iter().copied().map(f64::from).collect();
             vec[index] = value;
-            *self = Self::DenseF64(vec);
+            *self = Self::dense_f64(vec);
             return;
         }
 
@@ -888,104 +1318,131 @@ impl IndexedProperties {
             .to_dense_values()
             .expect("promotion requires writable dense elements");
         vec[index] = value.clone();
-        *self = Self::DenseElement(vec);
+        *self = Self::dense_element(vec);
     }
 
     /// Copy the elements of writable dense storage.
     fn to_dense_values(&self) -> Option<DenseElementVec> {
-        match self {
-            Self::DenseI32(vec) => Some(vec.iter().copied().map(JsValue::from).collect()),
-            Self::DenseF64(vec) => Some(vec.iter().copied().map(JsValue::from).collect()),
-            Self::DenseElement(vec) => Some(vec.clone()),
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => {
+                Some(vec.iter().copied().map(JsValue::from).collect())
+            }
+            IndexedPropertiesRef::DenseF64(vec) => {
+                Some(vec.iter().copied().map(JsValue::from).collect())
+            }
+            IndexedPropertiesRef::DenseElement(vec) => Some(DenseElementVec::from_slice(vec)),
             _ => None,
         }
     }
 
     /// Take the values of dense or holey storage with writable elements.
     fn take_values(&mut self) -> FxHashMap<u32, JsValue> {
-        match self {
-            Self::DenseI32(vec) => Self::convert_dense_to_sparse_values(vec),
-            Self::DenseF64(vec) => Self::convert_dense_to_sparse_values(vec),
-            Self::DenseElement(vec) => Self::convert_dense_to_sparse_values(vec),
-            Self::HoleyElement(elements) => elements.entries().collect(),
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => Self::convert_dense_to_sparse_values(vec),
+            IndexedPropertiesMut::DenseF64(mut vec) => {
+                Self::convert_dense_to_sparse_values(&mut *vec)
+            }
+            IndexedPropertiesMut::DenseElement(mut vec) => {
+                Self::convert_dense_to_sparse_values(&mut *vec)
+            }
+            IndexedPropertiesMut::HoleyElement(elements) => elements.entries().collect(),
             _ => unreachable!("writable contiguous storage"),
         }
     }
 
     /// Removes a property descriptor with the specified key.
     fn remove(&mut self, key: u32) -> bool {
-        match self {
+        let mut create_hole = false;
+        let mut holey_to_sparse = None;
+        let mut replacement = None;
+        match self.as_mut() {
             // Fast Paths: contiguous storage.
             //
             // If the key is pointing at the last element, then we pop it.
-            Self::DenseI32(vec) if (key + 1) == vec.len() as u32 => {
+            IndexedPropertiesMut::DenseI32(vec) if (key + 1) == vec.len() as u32 => {
                 vec.pop();
-                true
+                return true;
             }
             // If the key is out of range then don't do anything.
-            Self::DenseI32(vec) if key >= vec.len() as u32 => false,
-            Self::DenseF64(vec) if (key + 1) == vec.len() as u32 => {
+            IndexedPropertiesMut::DenseI32(vec) if key >= vec.len() as u32 => return false,
+            IndexedPropertiesMut::DenseF64(mut vec) if (key + 1) == vec.len() as u32 => {
                 vec.pop();
-                true
+                return true;
             }
-            Self::DenseF64(vec) if key >= vec.len() as u32 => false,
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec)
+            IndexedPropertiesMut::DenseF64(vec) if key >= vec.len() as u32 => return false,
+            IndexedPropertiesMut::DenseElement(mut vec) if (key + 1) == vec.len() as u32 => {
+                vec.pop();
+                return true;
+            }
+            IndexedPropertiesMut::DenseElement(vec) if key >= vec.len() as u32 => return false,
+            IndexedPropertiesMut::DenseReadOnlyElement(mut vec)
                 if (key + 1) == vec.len() as u32 =>
             {
                 vec.pop();
-                true
+                return true;
             }
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec)
-                if key >= vec.len() as u32 =>
-            {
-                false
+            IndexedPropertiesMut::DenseReadOnlyElement(vec) if key >= vec.len() as u32 => {
+                return false;
             }
-            Self::HoleyElement(elements) => {
+            IndexedPropertiesMut::HoleyElement(elements) => {
                 let removed = elements.remove(key);
                 if elements.is_full() {
-                    *self = elements.take_dense();
+                    replacement = Some((elements.take_dense(), removed));
                 } else if !elements.is_dense_enough() {
-                    *self = Self::SparseElement(Box::new(self.take_values()));
+                    holey_to_sparse = Some(removed);
+                } else {
+                    return removed;
                 }
-                removed
             }
             // Slow Paths: non-contiguous storage.
-            Self::SparseElement(map) => map.remove(&key).is_some(),
-            Self::SparseProperty(map) => map.remove(&key).is_some(),
-            Self::DenseReadOnlyElement(vec) => {
-                let mut descriptors = Self::convert_readonly_dense_to_sparse(vec);
+            IndexedPropertiesMut::SparseElement(map) => return map.remove(&key).is_some(),
+            IndexedPropertiesMut::SparseProperty(map) => return map.remove(&key).is_some(),
+            IndexedPropertiesMut::DenseReadOnlyElement(mut vec) => {
+                let mut descriptors = Self::convert_readonly_dense_to_sparse(&mut vec);
                 let removed = descriptors.remove(&key).is_some();
-                *self = Self::SparseProperty(Box::new(descriptors));
-                removed
+                replacement = Some((Self::sparse_property(descriptors), removed));
             }
             // Creating a hole.
-            Self::DenseI32(_) | Self::DenseF64(_) | Self::DenseElement(_) => {
-                let mut elements = HoleyElements::from_dense(std::mem::take(self));
-                let removed = elements.remove(key);
-                *self = Self::HoleyElement(Box::new(elements));
-                removed
-            }
+            IndexedPropertiesMut::DenseI32(_)
+            | IndexedPropertiesMut::DenseF64(_)
+            | IndexedPropertiesMut::DenseElement(_) => create_hole = true,
+        }
+        if create_hole {
+            let mut elements = HoleyElements::from_dense(std::mem::take(self));
+            let removed = elements.remove(key);
+            *self = Self::holey_element(elements);
+            removed
+        } else if let Some((next, removed)) = replacement {
+            *self = next;
+            removed
+        } else if let Some(removed) = holey_to_sparse {
+            let values = self.take_values();
+            *self = Self::sparse_element(values);
+            removed
+        } else {
+            unreachable!()
         }
     }
 
     /// Check if we contain the key to a property descriptor.
     fn contains_key(&self, key: u32) -> bool {
-        match self {
-            Self::DenseI32(vec) => (0..vec.len() as u32).contains(&key),
-            Self::DenseF64(vec) => (0..vec.len() as u32).contains(&key),
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => (0..vec.len() as u32).contains(&key),
+            IndexedPropertiesRef::DenseF64(vec) => (0..vec.len() as u32).contains(&key),
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 (0..vec.len() as u32).contains(&key)
             }
-            Self::HoleyElement(elements) => elements.contains(key),
-            Self::SparseElement(map) => map.contains_key(&key),
-            Self::SparseProperty(map) => map.contains_key(&key),
+            IndexedPropertiesRef::HoleyElement(elements) => elements.contains(key),
+            IndexedPropertiesRef::SparseElement(map) => map.contains_key(&key),
+            IndexedPropertiesRef::SparseProperty(map) => map.contains_key(&key),
         }
     }
 
     #[cold]
     #[inline(never)]
     fn widen_i32_to_f64_insert(&mut self, key: u32, num: f64) -> bool {
-        let Self::DenseI32(vec) = self else {
+        let Some(vec) = self.as_dense_i32_mut() else {
             unreachable!("expected DenseI32");
         };
         let len = vec.len();
@@ -1003,18 +1460,18 @@ impl IndexedProperties {
                 true
             }
         };
-        // SAFETY: `ThinVec<i32>::drop` cannot unwind; dropping `vec` directly and writing the
-        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
+        // SAFETY: `DenseI32Vec::drop` cannot unwind; dropping `vec` directly and writing the
+        // new tagged pointer avoids running the full `IndexedProperties::drop` match.
         unsafe {
-            std::ptr::drop_in_place(vec);
-            std::ptr::write(self, Self::DenseF64(new_vec));
+            ptr::drop_in_place(vec);
+            ptr::write(self, Self::dense_f64(new_vec));
         }
         replaced
     }
 
     #[inline(never)]
     fn widen_i32_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
-        let Self::DenseI32(vec) = self else {
+        let Some(vec) = self.as_dense_i32_mut() else {
             unreachable!("expected DenseI32");
         };
         let len = vec.len();
@@ -1033,10 +1490,10 @@ impl IndexedProperties {
             }
         };
         // SAFETY: `DenseI32Vec::drop` cannot unwind; dropping `vec` directly and writing the
-        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
+        // new tagged pointer avoids running the full `IndexedProperties::drop` match.
         unsafe {
-            std::ptr::drop_in_place(vec);
-            std::ptr::write(self, Self::DenseElement(new_vec));
+            ptr::drop_in_place(vec);
+            ptr::write(self, Self::dense_element(new_vec));
         }
         replaced
     }
@@ -1044,16 +1501,16 @@ impl IndexedProperties {
     #[cold]
     #[inline(never)]
     fn widen_f64_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
-        let Self::DenseF64(vec) = self else {
-            unreachable!("expected DenseF64");
-        };
-        let len = vec.len();
+        debug_assert_eq!(self.tag(), TAG_DENSE_F64);
+        // SAFETY: Tag confirmed `DenseF64`. We take ownership and overwrite `*self` below.
+        let old_vec: ThinVec<f64> = unsafe { std::mem::transmute(self.untagged_ptr()) };
+        let len = old_vec.len();
         let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
         let replaced = if len == 0 {
             new_vec.push(value.clone());
             false
         } else {
-            new_vec.extend(vec.iter().copied().map(JsValue::from));
+            new_vec.extend(old_vec.iter().copied().map(JsValue::from));
             if key as usize == len {
                 new_vec.push(value.clone());
                 false
@@ -1062,12 +1519,9 @@ impl IndexedProperties {
                 true
             }
         };
-        // SAFETY: `ThinVec<f64>::drop` cannot unwind; dropping `vec` directly and writing the
-        // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
-        unsafe {
-            std::ptr::drop_in_place(vec);
-            std::ptr::write(self, Self::DenseElement(new_vec));
-        }
+        drop(old_vec);
+        // SAFETY: `old_vec` was just dropped; write the new `DenseElement` directly into `self`.
+        unsafe { ptr::write(self, Self::dense_element(new_vec)) };
         replaced
     }
 
@@ -1078,37 +1532,50 @@ impl IndexedProperties {
     ///
     /// Handles type transitions: `DenseI32` → `DenseF64` → `DenseElement`.
     pub(crate) fn push_dense(&mut self, value: &JsValue) -> bool {
-        match self {
-            Self::DenseI32(vec) => {
+        enum Widen {
+            I32ToF64(u32, f64),
+            I32ToElement(u32),
+            F64ToElement(u32),
+        }
+        let widen = match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => {
                 if let Some(i) = value.as_i32() {
                     vec.push(i);
+                    return true;
                 } else if let Some(n) = value.as_number() {
-                    let len = vec.len() as u32;
-                    self.widen_i32_to_f64_insert(len, n);
+                    Widen::I32ToF64(vec.len() as u32, n)
                 } else {
-                    let len = vec.len() as u32;
-                    self.widen_i32_to_element_insert(len, value);
+                    Widen::I32ToElement(vec.len() as u32)
                 }
-                true
             }
-            Self::DenseF64(vec) => {
+            IndexedPropertiesMut::DenseF64(mut vec) => {
                 if let Some(n) = value.as_number() {
                     vec.push(n);
-                } else {
-                    let len = vec.len() as u32;
-                    self.widen_f64_to_element_insert(len, value);
+                    return true;
                 }
-                true
+                Widen::F64ToElement(vec.len() as u32)
             }
-            Self::DenseElement(vec) => {
+            IndexedPropertiesMut::DenseElement(mut vec) => {
                 vec.push(value.clone());
-                true
+                return true;
             }
-            Self::DenseReadOnlyElement(_)
-            | Self::HoleyElement(_)
-            | Self::SparseElement(_)
-            | Self::SparseProperty(_) => false,
+            IndexedPropertiesMut::DenseReadOnlyElement(_)
+            | IndexedPropertiesMut::HoleyElement(_)
+            | IndexedPropertiesMut::SparseElement(_)
+            | IndexedPropertiesMut::SparseProperty(_) => return false,
+        };
+        match widen {
+            Widen::I32ToF64(len, n) => {
+                self.widen_i32_to_f64_insert(len, n);
+            }
+            Widen::I32ToElement(len) => {
+                self.widen_i32_to_element_insert(len, value);
+            }
+            Widen::F64ToElement(len) => {
+                self.widen_f64_to_element_insert(len, value);
+            }
         }
+        true
     }
 
     /// Sets the elements `start..end` of writable dense storage to `value`, and
@@ -1127,34 +1594,40 @@ impl IndexedProperties {
             return true;
         }
         let kept = end.min(len);
-        match self {
-            Self::DenseI32(vec) if let Some(value) = value.as_i32() => {
+        let widened_f64 = match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) if let Some(value) = value.as_i32() => {
                 vec[start..kept].fill(value);
                 vec.resize(end.max(len), value);
+                return true;
             }
-            Self::DenseI32(vec) if let Some(value) = value.as_number() => {
+            IndexedPropertiesMut::DenseI32(vec) if let Some(value) = value.as_number() => {
                 let mut wide: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
                 wide[start..kept].fill(value);
                 wide.resize(end.max(len), value);
-                *self = Self::DenseF64(wide);
+                Some(wide)
             }
-            Self::DenseF64(vec) if let Some(value) = value.as_number() => {
+            IndexedPropertiesMut::DenseF64(mut vec) if let Some(value) = value.as_number() => {
                 vec[start..kept].fill(value);
                 vec.resize(end.max(len), value);
+                return true;
             }
-            Self::DenseElement(vec) => {
+            IndexedPropertiesMut::DenseElement(mut vec) => {
                 vec[start..kept].fill(value.clone());
                 vec.resize(end.max(len), value.clone());
+                return true;
             }
-            _ => {
-                let mut values = self
-                    .to_dense_values()
-                    .expect("writable dense storage has values");
-                values[start..kept].fill(value.clone());
-                values.resize(end.max(len), value.clone());
-                *self = Self::DenseElement(values);
-            }
+            _ => None,
+        };
+        if let Some(wide) = widened_f64 {
+            *self = Self::dense_f64(wide);
+            return true;
         }
+        let mut values = self
+            .to_dense_values()
+            .expect("writable dense storage has values");
+        values[start..kept].fill(value.clone());
+        values.resize(end.max(len), value.clone());
+        *self = Self::dense_element(values);
         true
     }
 
@@ -1168,110 +1641,132 @@ impl IndexedProperties {
     /// is not dense, or has no elements. The storage keeps its kind.
     #[inline]
     pub(crate) fn pop_dense(&mut self) -> Option<JsValue> {
-        match self {
-            Self::DenseI32(vec) => vec.pop().map(JsValue::from),
-            Self::DenseF64(vec) => vec.pop().map(JsValue::from),
-            Self::DenseElement(vec) => vec.pop(),
-            Self::DenseReadOnlyElement(_)
-            | Self::HoleyElement(_)
-            | Self::SparseElement(_)
-            | Self::SparseProperty(_) => None,
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => vec.pop().map(JsValue::from),
+            IndexedPropertiesMut::DenseF64(mut vec) => vec.pop().map(JsValue::from),
+            IndexedPropertiesMut::DenseElement(mut vec) => vec.pop(),
+            IndexedPropertiesMut::DenseReadOnlyElement(_)
+            | IndexedPropertiesMut::HoleyElement(_)
+            | IndexedPropertiesMut::SparseElement(_)
+            | IndexedPropertiesMut::SparseProperty(_) => None,
         }
     }
 
     /// Transform this array into a sparse array if it isn't so already.
     pub(crate) fn transform_to_sparse(&mut self) {
-        match &*self {
-            Self::DenseI32(v) => {
-                *self = Self::SparseElement(Box::new(
-                    v.into_iter()
-                        .copied()
-                        .enumerate()
-                        .map(|(i, v)| (i as u32, JsValue::from(v)))
-                        .collect(),
-                ));
+        let replacement = match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(v) => Some(Self::sparse_element(
+                v.iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, v)| (i as u32, JsValue::from(v)))
+                    .collect(),
+            )),
+            IndexedPropertiesRef::DenseF64(v) => Some(Self::sparse_element(
+                v.iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, v)| (i as u32, JsValue::from(v)))
+                    .collect(),
+            )),
+            IndexedPropertiesRef::DenseElement(v) => Some(Self::sparse_element(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, v)| (i as u32, v.clone()))
+                    .collect(),
+            )),
+            IndexedPropertiesRef::HoleyElement(elements) => {
+                Some(Self::sparse_element(elements.entries().collect()))
             }
-            Self::DenseF64(v) => {
-                *self = Self::SparseElement(Box::new(
-                    v.into_iter()
-                        .copied()
-                        .enumerate()
-                        .map(|(i, v)| (i as u32, JsValue::from(v)))
-                        .collect(),
-                ));
+            IndexedPropertiesRef::DenseReadOnlyElement(v) => Some(Self::sparse_property(
+                v.iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        (
+                            index as u32,
+                            PropertyDescriptorBuilder::new()
+                                .writable(false)
+                                .enumerable(true)
+                                .configurable(true)
+                                .value(value)
+                                .build(),
+                        )
+                    })
+                    .collect(),
+            )),
+            IndexedPropertiesRef::SparseElement(_) | IndexedPropertiesRef::SparseProperty(_) => {
+                None
             }
-            Self::DenseElement(v) => {
-                *self = Self::SparseElement(Box::new(
-                    v.into_iter()
-                        .enumerate()
-                        .map(|(i, v)| (i as u32, v.clone()))
-                        .collect(),
-                ));
-            }
-            Self::HoleyElement(elements) => {
-                *self = Self::SparseElement(Box::new(elements.entries().collect()));
-            }
-            Self::DenseReadOnlyElement(v) => {
-                *self = Self::SparseProperty(Box::new(
-                    v.into_iter()
-                        .cloned()
-                        .enumerate()
-                        .map(|(index, value)| {
-                            (
-                                index as u32,
-                                PropertyDescriptorBuilder::new()
-                                    .writable(false)
-                                    .enumerable(true)
-                                    .configurable(true)
-                                    .value(value)
-                                    .build(),
-                            )
-                        })
-                        .collect(),
-                ));
-            }
-            _ => {}
+        };
+        if let Some(replacement) = replacement {
+            *self = replacement;
         }
     }
 
     fn iter(&self) -> IndexProperties<'_> {
-        match self {
-            Self::DenseI32(vec) => IndexProperties::DenseI32(vec.iter().enumerate()),
-            Self::DenseF64(vec) => IndexProperties::DenseF64(vec.iter().enumerate()),
-            Self::DenseElement(vec) => IndexProperties::DenseElement(vec.iter().enumerate()),
-            Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => {
+                IndexProperties::DenseI32(vec.iter().enumerate())
+            }
+            IndexedPropertiesRef::DenseF64(vec) => {
+                IndexProperties::DenseF64(vec.iter().enumerate())
+            }
+            IndexedPropertiesRef::DenseElement(vec) => {
+                IndexProperties::DenseElement(vec.iter().enumerate())
+            }
+            IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 IndexProperties::DenseReadOnlyElement(vec.iter().enumerate())
             }
-            Self::HoleyElement(elements) => IndexProperties::HoleyElement(elements.entries()),
-            Self::SparseElement(map) => IndexProperties::SparseElement(map.iter()),
-            Self::SparseProperty(map) => IndexProperties::SparseProperty(map.iter()),
+            IndexedPropertiesRef::HoleyElement(elements) => {
+                IndexProperties::HoleyElement(elements.entries())
+            }
+            IndexedPropertiesRef::SparseElement(map) => IndexProperties::SparseElement(map.iter()),
+            IndexedPropertiesRef::SparseProperty(map) => {
+                IndexProperties::SparseProperty(map.iter())
+            }
         }
     }
 
     fn keys(&self) -> IndexPropertyKeys<'_> {
-        match self {
-            Self::DenseI32(vec) => IndexPropertyKeys::Dense(0..vec.len() as u32),
-            Self::DenseF64(vec) => IndexPropertyKeys::Dense(0..vec.len() as u32),
-            Self::DenseElement(vec) | Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => IndexPropertyKeys::Dense(0..vec.len() as u32),
+            IndexedPropertiesRef::DenseF64(vec) => IndexPropertyKeys::Dense(0..vec.len() as u32),
+            IndexedPropertiesRef::DenseElement(vec)
+            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 IndexPropertyKeys::Dense(0..vec.len() as u32)
             }
-            Self::HoleyElement(elements) => IndexPropertyKeys::HoleyElement(elements.entries()),
-            Self::SparseElement(map) => IndexPropertyKeys::SparseElement(map.keys()),
-            Self::SparseProperty(map) => IndexPropertyKeys::SparseProperty(map.keys()),
+            IndexedPropertiesRef::HoleyElement(elements) => {
+                IndexPropertyKeys::HoleyElement(elements.entries())
+            }
+            IndexedPropertiesRef::SparseElement(map) => {
+                IndexPropertyKeys::SparseElement(map.keys())
+            }
+            IndexedPropertiesRef::SparseProperty(map) => {
+                IndexPropertyKeys::SparseProperty(map.keys())
+            }
         }
     }
 
     fn values(&self) -> IndexPropertyValues<'_> {
-        match self {
-            Self::DenseI32(vec) => IndexPropertyValues::DenseI32(vec.iter()),
-            Self::DenseF64(vec) => IndexPropertyValues::DenseF64(vec.iter()),
-            Self::DenseElement(vec) => IndexPropertyValues::DenseElement(vec.iter()),
-            Self::DenseReadOnlyElement(vec) => {
+        match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(vec) => IndexPropertyValues::DenseI32(vec.iter()),
+            IndexedPropertiesRef::DenseF64(vec) => IndexPropertyValues::DenseF64(vec.iter()),
+            IndexedPropertiesRef::DenseElement(vec) => {
+                IndexPropertyValues::DenseElement(vec.iter())
+            }
+            IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
                 IndexPropertyValues::DenseReadOnlyElement(vec.iter())
             }
-            Self::HoleyElement(elements) => IndexPropertyValues::HoleyElement(elements.entries()),
-            Self::SparseElement(map) => IndexPropertyValues::SparseElement(map.values()),
-            Self::SparseProperty(map) => IndexPropertyValues::SparseProperty(map.values()),
+            IndexedPropertiesRef::HoleyElement(elements) => {
+                IndexPropertyValues::HoleyElement(elements.entries())
+            }
+            IndexedPropertiesRef::SparseElement(map) => {
+                IndexPropertyValues::SparseElement(map.values())
+            }
+            IndexedPropertiesRef::SparseProperty(map) => {
+                IndexPropertyValues::SparseProperty(map.values())
+            }
         }
     }
 }
@@ -1593,22 +2088,24 @@ impl PropertyMap {
 
     /// Overrides all the indexed properties, setting it to dense storage.
     pub(crate) fn override_indexed_properties(&mut self, properties: DenseElementVec) {
-        self.indexed_properties = IndexedProperties::DenseElement(properties);
+        self.indexed_properties = IndexedProperties::dense_element(properties);
     }
 
     /// Get an own indexed data property's value without materializing its full
     /// descriptor. Returns `None` for holes and accessor properties so callers
     /// can fall back to ordinary lookup and preserve observable behavior.
     pub(crate) fn get_indexed_data_property(&self, index: u32) -> Option<JsValue> {
-        match &self.indexed_properties {
-            IndexedProperties::DenseI32(properties) => {
+        match self.indexed_properties.as_ref() {
+            IndexedPropertiesRef::DenseI32(properties) => {
                 properties.get(index as usize).copied().map(JsValue::from)
             }
-            IndexedProperties::DenseF64(properties) => {
+            IndexedPropertiesRef::DenseF64(properties) => {
                 properties.get(index as usize).copied().map(JsValue::from)
             }
-            IndexedProperties::DenseElement(properties) => properties.get(index as usize).cloned(),
-            properties => properties.other_data_value(index),
+            IndexedPropertiesRef::DenseElement(properties) => {
+                properties.get(index as usize).cloned()
+            }
+            _ => self.indexed_properties.other_data_value(index),
         }
     }
 
@@ -1672,8 +2169,8 @@ impl PropertyMap {
             }
             Ok(end.min(len))
         };
-        let (limit, offset) = match &self.indexed_properties {
-            IndexedProperties::DenseI32(values) => {
+        let (limit, offset) = match self.indexed_properties.as_ref() {
+            IndexedPropertiesRef::DenseI32(values) => {
                 let limit = dense(values.len())?;
                 let offset = search.as_number().and_then(|number| {
                     let needle = number as i32;
@@ -1690,7 +2187,7 @@ impl PropertyMap {
                 });
                 (limit, offset)
             }
-            IndexedProperties::DenseF64(values) => {
+            IndexedPropertiesRef::DenseF64(values) => {
                 let limit = dense(values.len())?;
                 let offset = search.as_number().and_then(|number| {
                     let mut values = values[start as usize..limit as usize].iter();
@@ -1704,8 +2201,8 @@ impl PropertyMap {
                 });
                 (limit, offset)
             }
-            IndexedProperties::DenseElement(values)
-            | IndexedProperties::DenseReadOnlyElement(values) => {
+            IndexedPropertiesRef::DenseElement(values)
+            | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
                 let limit = dense(values.len())?;
                 let mut values = values[start as usize..limit as usize].iter();
                 // Strict equality and SameValueZero both use identity for objects.
@@ -1761,7 +2258,7 @@ impl PropertyMap {
         end: u32,
         initial: i32,
     ) -> Option<i32> {
-        let IndexedProperties::DenseI32(values) = &self.indexed_properties else {
+        let IndexedPropertiesRef::DenseI32(values) = self.indexed_properties.as_ref() else {
             return None;
         };
         let values = values.get(start as usize..end as usize)?;
@@ -1784,15 +2281,6 @@ impl PropertyMap {
     /// Returns the vec of dense indexed properties if they exist.
     pub(crate) fn to_dense_indexed_properties(&self) -> Option<DenseElementVec> {
         self.indexed_properties.to_dense_values()
-    }
-
-    /// Returns the vec of dense indexed properties if they exist.
-    pub(crate) fn dense_indexed_properties_mut(&mut self) -> Option<&mut DenseElementVec> {
-        if let IndexedProperties::DenseElement(properties) = &mut self.indexed_properties {
-            Some(properties)
-        } else {
-            None
-        }
     }
 
     /// An iterator visiting all indexed key-value pairs in arbitrary order. The iterator element type is `(&'a u32, &'a Property)`.
@@ -1837,16 +2325,16 @@ impl PropertyMap {
 #[derive(Debug, Clone)]
 pub enum IndexProperties<'a> {
     /// An iterator over dense i32, Vec backed indexed property entries of an `Object`.
-    DenseI32(std::iter::Enumerate<std::slice::Iter<'a, i32>>),
+    DenseI32(std::iter::Enumerate<slice::Iter<'a, i32>>),
 
     /// An iterator over dense f64, Vec backed indexed property entries of an `Object`.
-    DenseF64(std::iter::Enumerate<std::slice::Iter<'a, f64>>),
+    DenseF64(std::iter::Enumerate<slice::Iter<'a, f64>>),
 
     /// An iterator over dense, Vec backed indexed property entries of an `Object`.
-    DenseElement(std::iter::Enumerate<std::slice::Iter<'a, JsValue>>),
+    DenseElement(std::iter::Enumerate<slice::Iter<'a, JsValue>>),
 
     /// An iterator over dense readonly indexed property entries of an `Object`.
-    DenseReadOnlyElement(std::iter::Enumerate<std::slice::Iter<'a, JsValue>>),
+    DenseReadOnlyElement(std::iter::Enumerate<slice::Iter<'a, JsValue>>),
 
     /// An iterator over indexed property entries of contiguous storage with absent indices.
     HoleyElement(HoleyIter<'a>),
@@ -1992,16 +2480,16 @@ impl FusedIterator for IndexPropertyKeys<'_> {}
 #[allow(variant_size_differences)]
 pub enum IndexPropertyValues<'a> {
     /// An iterator over dense, Vec backed indexed property entries of an `Object`.
-    DenseI32(std::slice::Iter<'a, i32>),
+    DenseI32(slice::Iter<'a, i32>),
 
     /// An iterator over dense, Vec backed indexed property entries of an `Object`.
-    DenseF64(std::slice::Iter<'a, f64>),
+    DenseF64(slice::Iter<'a, f64>),
 
     /// An iterator over dense, Vec backed indexed property entries of an `Object`.
-    DenseElement(std::slice::Iter<'a, JsValue>),
+    DenseElement(slice::Iter<'a, JsValue>),
 
     /// An iterator over dense readonly indexed property entries of an `Object`.
-    DenseReadOnlyElement(std::slice::Iter<'a, JsValue>),
+    DenseReadOnlyElement(slice::Iter<'a, JsValue>),
 
     /// An iterator over indexed property values of contiguous storage with absent indices.
     HoleyElement(HoleyIter<'a>),
@@ -2075,7 +2563,7 @@ impl ExactSizeIterator for IndexPropertyValues<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexedProperties, PropertyDescriptorBuilder, PropertyMap};
+    use super::{IndexedProperties, IndexedPropertiesRef, PropertyDescriptorBuilder, PropertyMap};
     use crate::JsValue;
     #[cfg(all(
         feature = "jit",
@@ -2154,8 +2642,8 @@ mod tests {
             assert!(!properties.insert(index, readonly(index as i32)));
         }
         assert!(matches!(
-            properties,
-            IndexedProperties::DenseReadOnlyElement(_)
+            properties.as_ref(),
+            IndexedPropertiesRef::DenseReadOnlyElement(_)
         ));
     }
 
@@ -2183,14 +2671,14 @@ mod tests {
             let mut properties = IndexedProperties::default();
             for index in (0..len).rev() {
                 assert!(matches!(
-                    properties,
-                    IndexedProperties::DenseI32(_) | IndexedProperties::HoleyElement(_)
+                    properties.as_ref(),
+                    IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::HoleyElement(_)
                 ));
                 assert!(!properties.contains_key(index));
                 assert!(!properties.insert(index, writable(index)));
                 assert_eq!(keys(&properties), (index..len).collect::<Vec<_>>());
             }
-            let IndexedProperties::DenseI32(values) = &properties else {
+            let IndexedPropertiesRef::DenseI32(values) = properties.as_ref() else {
                 panic!("{properties:?}");
             };
             assert!(values.iter().copied().eq(0..len as i32));
@@ -2204,7 +2692,10 @@ mod tests {
         assert!(!properties.insert(3, writable(0.5)));
         assert!(!properties.insert(5, writable(crate::js_string!("text"))));
         assert!(properties.insert(3, writable(-0.0)));
-        assert!(matches!(properties, IndexedProperties::HoleyElement(_)));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::HoleyElement(_)
+        ));
         assert_eq!(keys(&properties), [3, 5, 70]);
         let value = properties.get(3).unwrap().value().unwrap().as_number();
         assert_eq!(value.unwrap().to_bits(), (-0.0_f64).to_bits());
@@ -2214,7 +2705,10 @@ mod tests {
         assert!(properties.remove(70));
         assert_eq!(keys(&properties), [3, 5]);
         assert!(!properties.insert(70, readonly(2)));
-        assert!(matches!(properties, IndexedProperties::SparseProperty(_)));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::SparseProperty(_)
+        ));
         assert_eq!(keys(&properties), [3, 5, 70]);
         assert_eq!(properties.get(5).unwrap().writable(), Some(true));
     }
@@ -2227,15 +2721,24 @@ mod tests {
         }
         assert!(properties.remove(64));
         assert!(!properties.remove(64));
-        assert!(matches!(properties, IndexedProperties::HoleyElement(_)));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::HoleyElement(_)
+        ));
         assert_eq!(keys(&properties).len(), 129);
         for index in (65..130).rev() {
             assert!(properties.remove(index));
         }
-        assert!(matches!(&properties, IndexedProperties::DenseI32(values) if values.len() == 64));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::DenseI32(values) if values.len() == 64
+        ));
         assert!(!properties.insert(65, writable(65)));
         assert!(!properties.insert(64, writable(64)));
-        assert!(matches!(&properties, IndexedProperties::DenseI32(values) if values.len() == 66));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::DenseI32(values) if values.len() == 66
+        ));
     }
 
     #[test]
@@ -2243,7 +2746,10 @@ mod tests {
         let mut properties = IndexedProperties::default();
         properties.insert(0, writable(0));
         properties.insert(u32::MAX - 1, writable(1));
-        assert!(matches!(properties, IndexedProperties::SparseElement(_)));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::SparseElement(_)
+        ));
         assert_eq!(keys(&properties), [0, u32::MAX - 1]);
 
         // Short gaps stay contiguous only while enough indices are present.
@@ -2251,7 +2757,10 @@ mod tests {
         for index in (0..4096).step_by(512) {
             properties.insert(index, writable(index));
         }
-        assert!(matches!(properties, IndexedProperties::SparseElement(_)));
+        assert!(matches!(
+            properties.as_ref(),
+            IndexedPropertiesRef::SparseElement(_)
+        ));
         assert_eq!(
             keys(&properties),
             (0..4096).step_by(512).collect::<Vec<_>>()
@@ -2270,7 +2779,7 @@ mod tests {
             values[first] = needle.clone();
             values[13] = needle.clone();
             let properties = PropertyMap {
-                indexed_properties: IndexedProperties::DenseElement(values),
+                indexed_properties: IndexedProperties::dense_element(values),
                 ..PropertyMap::default()
             };
             for start in 0..=14_u32 {
@@ -2292,7 +2801,7 @@ mod tests {
     #[test]
     fn contiguous_i32_sum_requires_an_exact_dense_range_and_wraps() {
         let properties = PropertyMap {
-            indexed_properties: IndexedProperties::DenseI32(
+            indexed_properties: IndexedProperties::dense_i32(
                 crate::object::DenseI32Vec::from_slice(&[i32::MAX, 1, 7, -2]),
             ),
             ..PropertyMap::default()
@@ -2313,16 +2822,15 @@ mod tests {
     ))]
     #[test]
     fn jit_indexed_properties_layout_matches_runtime() {
+        unsafe fn read_raw(props: &IndexedProperties) -> u64 {
+            unsafe { *std::ptr::from_ref(props).cast::<u64>() }
+        }
         unsafe fn read_tag(props: &IndexedProperties) -> i64 {
-            i64::from(unsafe { *std::ptr::from_ref(props).cast::<u8>() })
+            (unsafe { read_raw(props) } as i64) & IndexedProperties::JIT_TAG_MASK
         }
         unsafe fn read_hdr(props: &IndexedProperties) -> *const u8 {
-            unsafe {
-                *std::ptr::from_ref(props)
-                    .cast::<u8>()
-                    .add(IndexedProperties::JIT_THIN_VEC_OFFSET)
-                    .cast::<*const u8>()
-            }
+            ((unsafe { read_raw(props) } as i64) & IndexedProperties::JIT_PTR_MASK) as usize
+                as *const u8
         }
         unsafe fn read_len(hdr: *const u8) -> usize {
             unsafe {
@@ -2332,7 +2840,7 @@ mod tests {
         }
 
         // Empty DenseI32
-        let empty_i32 = IndexedProperties::DenseI32(crate::object::DenseI32Vec::new());
+        let empty_i32 = IndexedProperties::dense_i32(crate::object::DenseI32Vec::new());
         unsafe {
             assert_eq!(read_tag(&empty_i32), IndexedProperties::JIT_DENSE_I32_TAG);
             assert_eq!(read_len(read_hdr(&empty_i32)), 0);
@@ -2340,7 +2848,7 @@ mod tests {
 
         // Non-empty DenseI32
         let dense_i32 =
-            IndexedProperties::DenseI32(crate::object::DenseI32Vec::from_slice(&[11, -22, 33]));
+            IndexedProperties::dense_i32(crate::object::DenseI32Vec::from_slice(&[11, -22, 33]));
         unsafe {
             assert_eq!(read_tag(&dense_i32), IndexedProperties::JIT_DENSE_I32_TAG);
             let hdr = read_hdr(&dense_i32);
@@ -2354,12 +2862,12 @@ mod tests {
         }
 
         // Empty & non-empty DenseF64
-        let empty_f64 = IndexedProperties::DenseF64(super::ThinVec::new());
+        let empty_f64 = IndexedProperties::dense_f64(super::ThinVec::new());
         unsafe {
             assert_eq!(read_tag(&empty_f64), IndexedProperties::JIT_DENSE_F64_TAG);
             assert_eq!(read_len(read_hdr(&empty_f64)), 0);
         }
-        let dense_f64 = IndexedProperties::DenseF64(thin_vec![1.5, -2.25]);
+        let dense_f64 = IndexedProperties::dense_f64(thin_vec![1.5, -2.25]);
         unsafe {
             assert_eq!(read_tag(&dense_f64), IndexedProperties::JIT_DENSE_F64_TAG);
             let hdr = read_hdr(&dense_f64);
@@ -2372,7 +2880,7 @@ mod tests {
         }
 
         // Empty & non-empty DenseElement
-        let empty_el = IndexedProperties::DenseElement(super::DenseElementVec::new());
+        let empty_el = IndexedProperties::dense_element(super::DenseElementVec::new());
         unsafe {
             assert_eq!(
                 read_tag(&empty_el),
@@ -2380,7 +2888,7 @@ mod tests {
             );
             assert_eq!(read_len(read_hdr(&empty_el)), 0);
         }
-        let dense_el = IndexedProperties::DenseElement(super::DenseElementVec::from_slice(&[
+        let dense_el = IndexedProperties::dense_element(super::DenseElementVec::from_slice(&[
             JsValue::new(7),
             JsValue::from(true),
         ]));

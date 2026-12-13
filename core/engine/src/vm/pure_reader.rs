@@ -10,7 +10,7 @@
 
 use crate::{
     Context, JsObject, JsValue,
-    object::{IndexedProperties, shape::slot::SlotAttributes},
+    object::shape::slot::SlotAttributes,
     vm::{CodeBlock, Instruction, InstructionIterator, Opcode},
 };
 use boa_ast::scope::BindingLocatorScope;
@@ -2484,7 +2484,8 @@ impl PureIndexedReaderLoopPlan {
             // Direct array reads need not populate the element IC. Validate
             // the current storage and require own data for the entire cycle.
             let array = array.borrow();
-            let IndexedProperties::DenseElement(elements) = &array.properties().indexed_properties
+            let crate::object::IndexedPropertiesRef::DenseElement(elements) =
+                array.properties().indexed_properties.as_ref()
             else {
                 return self.suppress_for_frame(context);
             };

@@ -418,14 +418,16 @@ impl BuiltInConstructorWithPrototype<'_> {
             prototype
                 .properties_mut()
                 .shape
-                .as_unique()
-                .expect("The object should have a unique shape")
-                .override_internal(self.prototype_property_table, self.inherits);
+                .with_unique(|shape| {
+                    shape.override_internal(self.prototype_property_table, self.inherits);
+                })
+                .expect("The object should have a unique shape");
 
-            let prototype_old_storage = std::mem::replace(
-                &mut prototype.properties_mut().storage,
-                self.prototype_storage.into(),
-            );
+            let extensible = prototype.extensible();
+            let mut new_storage: crate::object::ObjectStorage = self.prototype_storage.into();
+            new_storage.set_extensible(extensible);
+            let prototype_old_storage =
+                std::mem::replace(&mut prototype.properties_mut().storage, new_storage);
 
             debug_assert_eq!(prototype_old_storage.len(), 0);
         }
@@ -445,14 +447,16 @@ impl BuiltInConstructorWithPrototype<'_> {
         object
             .properties_mut()
             .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
+            .with_unique(|shape| {
+                shape.override_internal(self.constructor_property_table, self.__proto__);
+            })
+            .expect("The object should have a unique shape");
 
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage.into(),
-        );
+        let extensible = object.extensible();
+        let mut new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        new_storage.set_extensible(extensible);
+        let object_old_storage =
+            std::mem::replace(&mut object.properties_mut().storage, new_storage);
 
         debug_assert_eq!(object_old_storage.len(), 0);
     }
@@ -478,14 +482,16 @@ impl BuiltInConstructorWithPrototype<'_> {
         object
             .properties_mut()
             .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
+            .with_unique(|shape| {
+                shape.override_internal(self.constructor_property_table, self.__proto__);
+            })
+            .expect("The object should have a unique shape");
 
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage.into(),
-        );
+        let extensible = object.extensible();
+        let mut new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        new_storage.set_extensible(extensible);
+        let object_old_storage =
+            std::mem::replace(&mut object.properties_mut().storage, new_storage);
 
         debug_assert_eq!(object_old_storage.len(), 0);
     }

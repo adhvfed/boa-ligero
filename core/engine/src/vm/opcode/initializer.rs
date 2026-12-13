@@ -397,7 +397,7 @@ impl Initializer {
         object: &mut ErasedObject,
         args: &[JsValue],
     ) -> Option<u8> {
-        if !object.extensible || !object.properties().storage.is_empty() {
+        if !object.extensible() || !object.properties().storage.is_empty() {
             return None;
         }
 

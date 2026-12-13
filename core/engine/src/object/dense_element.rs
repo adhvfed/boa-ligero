@@ -9,7 +9,7 @@ use std::{
 
 use crate::JsValue;
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct Header {
     len: usize,
     cap: usize,

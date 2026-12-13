@@ -6376,17 +6376,6 @@ impl<'a> Emitter<'a, '_> {
                         let (tag, identity) = field.shape.jit_identity();
                         let shape_offset =
                             JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
-                        let actual_tag = self.builder.ins().load(
-                            types::I8,
-                            MemFlags::trusted(),
-                            object,
-                            shape_offset as i32,
-                        );
-                        let wrong_tag =
-                            self.builder
-                                .ins()
-                                .icmp_imm(IntCC::NotEqual, actual_tag, tag);
-                        self.guard_fast(wrong_tag, miss);
                         let actual_shape = self.builder.ins().load(
                             types::I64,
                             MemFlags::trusted(),
@@ -6420,7 +6409,7 @@ impl<'a> Emitter<'a, '_> {
                         let storage =
                             JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage);
                         let length = self.builder.ins().load(
-                            types::I64,
+                            types::I32,
                             MemFlags::trusted(),
                             object,
                             (storage + ObjectStorage::LENGTH_OFFSET) as i32,
@@ -6471,24 +6460,20 @@ impl<'a> Emitter<'a, '_> {
                                 self.guard_fast(borrowed, miss);
                                 let shape_offset = JsObject::JIT_PROPERTIES_OFFSET
                                     + offset_of!(PropertyMap, shape);
-                                let shape_tag = self.builder.ins().load(
-                                    types::I8,
-                                    MemFlags::trusted(),
-                                    object,
-                                    shape_offset as i32,
-                                );
-                                let not_shared = self.builder.ins().icmp_imm(
-                                    IntCC::NotEqual,
-                                    shape_tag,
-                                    Shape::JIT_SHARED_TAG,
-                                );
-                                self.guard_fast(not_shared, miss);
                                 let shape = self.builder.ins().load(
                                     types::I64,
                                     MemFlags::trusted(),
                                     object,
                                     (shape_offset + Shape::JIT_SHARED_POINTER_OFFSET) as i32,
                                 );
+                                let shape_tag =
+                                    self.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
+                                let not_shared = self.builder.ins().icmp_imm(
+                                    IntCC::NotEqual,
+                                    shape_tag,
+                                    Shape::JIT_SHARED_TAG,
+                                );
+                                self.guard_fast(not_shared, miss);
                                 let vtable = self.builder.ins().load(
                                     types::I64,
                                     MemFlags::trusted(),
@@ -7490,12 +7475,16 @@ impl<'a> Emitter<'a, '_> {
                         JsObject::jit_array_vtable() as usize as i64,
                     );
                     self.guard_fast(not_array, miss);
-                    let tag = self.builder.ins().load(
-                        types::I8,
+                    let raw = self.builder.ins().load(
+                        types::I64,
                         MemFlags::trusted(),
                         obj_ptr,
                         INDEXED_OFFSET,
                     );
+                    let tag = self
+                        .builder
+                        .ins()
+                        .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
                     let expected_tag = if array.element == Kind::Double {
                         IndexedProperties::JIT_DENSE_F64_TAG
                     } else {
@@ -7506,12 +7495,10 @@ impl<'a> Emitter<'a, '_> {
                         .ins()
                         .icmp_imm(IntCC::NotEqual, tag, expected_tag);
                     self.guard_fast(wrong_tag, miss);
-                    let hdr = self.builder.ins().load(
-                        types::I64,
-                        MemFlags::trusted(),
-                        obj_ptr,
-                        INDEXED_OFFSET + IndexedProperties::JIT_THIN_VEC_OFFSET as i32,
-                    );
+                    let hdr = self
+                        .builder
+                        .ins()
+                        .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
                     let len = self.builder.ins().load(
                         types::I64,
                         MemFlags::trusted(),

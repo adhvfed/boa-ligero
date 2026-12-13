@@ -1252,8 +1252,6 @@ fn read_dense_array_string(
     context: &Context,
     f: impl FnOnce(&boa_string::JsString) -> bool,
 ) -> bool {
-    use crate::object::IndexedProperties;
-
     if !arr.is_array() {
         return false;
     }
@@ -1266,9 +1264,11 @@ fn read_dense_array_string(
         let Some(erased) = (unsafe { arr.try_borrow_unguarded() }) else {
             return false;
         };
-        let elem = match &erased.properties().indexed_properties {
-            IndexedProperties::DenseElement(elements)
-            | IndexedProperties::DenseReadOnlyElement(elements) => elements.get(index as usize),
+        let elem = match erased.properties().indexed_properties.as_ref() {
+            crate::object::IndexedPropertiesRef::DenseElement(elements)
+            | crate::object::IndexedPropertiesRef::DenseReadOnlyElement(elements) => {
+                elements.get(index as usize)
+            }
             _ => None,
         };
         elem.and_then(JsValue::as_string_borrowed)
@@ -1521,7 +1521,6 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
 
     use crate::JsObject;
     use crate::builtins::regexp::RegExp;
-    use crate::object::IndexedProperties;
     use crate::vm::Constant;
 
     // SAFETY: generated code supplies its exclusively borrowed context and a
@@ -1720,9 +1719,9 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                         // SAFETY: `arr` is rooted in a live environment or register;
                         // no JS, GC, or mutable borrows run inside this block.
                         let erased = unsafe { arr.try_borrow_unguarded() }?;
-                        match &erased.properties().indexed_properties {
-                            IndexedProperties::DenseElement(elems)
-                            | IndexedProperties::DenseReadOnlyElement(elems) => {
+                        match erased.properties().indexed_properties.as_ref() {
+                            crate::object::IndexedPropertiesRef::DenseElement(elems)
+                            | crate::object::IndexedPropertiesRef::DenseReadOnlyElement(elems) => {
                                 Some((elems.as_ptr(), elems.len()))
                             }
                             _ => None,

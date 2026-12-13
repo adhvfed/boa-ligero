@@ -36,10 +36,7 @@ use crate::{
     environments::Environment,
     jit::{compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
-    object::{
-        IndexedProperties,
-        shape::{Shape, slot::SlotAttributes},
-    },
+    object::shape::{Shape, slot::SlotAttributes},
     property::PropertyKey,
     realm::Realm,
     string::{JsStrVariant, StaticJsStrings},
@@ -1740,9 +1737,15 @@ impl Array {
         if !object.is_array() {
             return None;
         }
-        match object.try_borrow().ok()?.properties().indexed_properties {
-            IndexedProperties::DenseI32(_) => Some(Kind::Int),
-            IndexedProperties::DenseF64(_) => Some(Kind::Double),
+        match object
+            .try_borrow()
+            .ok()?
+            .properties()
+            .indexed_properties
+            .as_ref()
+        {
+            crate::object::IndexedPropertiesRef::DenseI32(_) => Some(Kind::Int),
+            crate::object::IndexedPropertiesRef::DenseF64(_) => Some(Kind::Double),
             _ => None,
         }
     }
@@ -1755,8 +1758,9 @@ impl Array {
             return false;
         };
         matches!(
-            borrowed.properties().indexed_properties,
-            IndexedProperties::HoleyElement(_) | IndexedProperties::DenseElement(_)
+            borrowed.properties().indexed_properties.as_ref(),
+            crate::object::IndexedPropertiesRef::HoleyElement(_)
+                | crate::object::IndexedPropertiesRef::DenseElement(_)
         )
     }
 }
@@ -3434,9 +3438,9 @@ extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value
     };
     let (start, end) = (start as usize, end as usize);
     let properties = array.properties();
-    let len = match &properties.indexed_properties {
-        IndexedProperties::DenseI32(values) => values.len(),
-        IndexedProperties::DenseF64(values) => values.len(),
+    let len = match properties.indexed_properties.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(values) => values.len(),
+        crate::object::IndexedPropertiesRef::DenseF64(values) => values.len(),
         _ => return 0,
     };
     if start > len {
@@ -3444,7 +3448,7 @@ extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value
     }
     let mut new_length = None;
     if end > len {
-        if !array.extensible
+        if !array.extensible()
             || !ordinary_prototypes_without(&properties.shape, 4, &|map| {
                 map.index_property_keys().len() != 0
             })
@@ -3542,12 +3546,12 @@ extern "C" fn fill_fast_dense_view(
     if let Some(slot) = new_length {
         properties.storage[slot] = JsValue::new(end as i32);
     }
-    let view = match &mut properties.indexed_properties {
-        IndexedProperties::DenseI32(values) => View {
+    let view = match properties.indexed_properties.as_mut() {
+        crate::object::IndexedPropertiesMut::DenseI32(values) => View {
             data: values.as_mut_ptr().cast(),
             len: values.len() as u64,
         },
-        IndexedProperties::DenseF64(values) => View {
+        crate::object::IndexedPropertiesMut::DenseF64(mut values) => View {
             data: values.as_mut_ptr().cast(),
             len: values.len() as u64,
         },
@@ -3570,9 +3574,9 @@ fn check_dense_grow<T: ?Sized>(
     end: usize,
 ) -> DenseGrow {
     let properties = array.properties();
-    let len = match &properties.indexed_properties {
-        IndexedProperties::DenseI32(values) => values.len(),
-        IndexedProperties::DenseF64(values) => values.len(),
+    let len = match properties.indexed_properties.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(values) => values.len(),
+        crate::object::IndexedPropertiesRef::DenseF64(values) => values.len(),
         _ => return DenseGrow::Denied,
     };
     if start > len {
@@ -3581,7 +3585,7 @@ fn check_dense_grow<T: ?Sized>(
     if end <= len {
         return DenseGrow::SameLength;
     }
-    if !array.extensible
+    if !array.extensible()
         || !ordinary_prototypes_without(&properties.shape, 4, &|map| {
             map.index_property_keys().len() != 0
         })
@@ -3660,9 +3664,9 @@ extern "C" fn copy_fast_dense(
         let Ok(mut array) = dst_obj.try_borrow_mut() else {
             return 0;
         };
-        let cur_len = match &array.properties().indexed_properties {
-            IndexedProperties::DenseI32(values) => values.len(),
-            IndexedProperties::DenseF64(values) => values.len(),
+        let cur_len = match array.properties().indexed_properties.as_ref() {
+            crate::object::IndexedPropertiesRef::DenseI32(values) => values.len(),
+            crate::object::IndexedPropertiesRef::DenseF64(values) => values.len(),
             _ => return 0,
         };
         if src_end > cur_len {
@@ -3673,8 +3677,8 @@ extern "C" fn copy_fast_dense(
             return 0;
         }
         let properties = array.properties_mut();
-        match &mut properties.indexed_properties {
-            IndexedProperties::DenseI32(values) => {
+        match properties.indexed_properties.as_mut() {
+            crate::object::IndexedPropertiesMut::DenseI32(values) => {
                 if dst_end > values.len() {
                     values.resize(dst_end, 0);
                 }
@@ -3682,7 +3686,7 @@ extern "C" fn copy_fast_dense(
                     values.copy_within(src_start..src_end, dst_start);
                 }
             }
-            IndexedProperties::DenseF64(values) => {
+            crate::object::IndexedPropertiesMut::DenseF64(mut values) => {
                 if dst_end > values.len() {
                     values.resize(dst_end, 0.0);
                 }
@@ -3704,9 +3708,9 @@ extern "C" fn copy_fast_dense(
     let Ok(mut dst_arr) = dst_obj.try_borrow_mut() else {
         return 0;
     };
-    let src_len = match &src_arr.properties().indexed_properties {
-        IndexedProperties::DenseI32(values) => values.len(),
-        IndexedProperties::DenseF64(values) => values.len(),
+    let src_len = match src_arr.properties().indexed_properties.as_ref() {
+        crate::object::IndexedPropertiesRef::DenseI32(values) => values.len(),
+        crate::object::IndexedPropertiesRef::DenseF64(values) => values.len(),
         _ => return 0,
     };
     if src_end > src_len {
@@ -3718,10 +3722,13 @@ extern "C" fn copy_fast_dense(
     }
     let dst_props = dst_arr.properties_mut();
     match (
-        &src_arr.properties().indexed_properties,
-        &mut dst_props.indexed_properties,
+        src_arr.properties().indexed_properties.as_ref(),
+        dst_props.indexed_properties.as_mut(),
     ) {
-        (IndexedProperties::DenseI32(src), IndexedProperties::DenseI32(dst)) => {
+        (
+            crate::object::IndexedPropertiesRef::DenseI32(src),
+            crate::object::IndexedPropertiesMut::DenseI32(dst),
+        ) => {
             if dst_end > dst.len() {
                 if dst_start < dst.len() {
                     let mid = dst.len() - dst_start;
@@ -3734,7 +3741,10 @@ extern "C" fn copy_fast_dense(
                 dst[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
             }
         }
-        (IndexedProperties::DenseF64(src), IndexedProperties::DenseF64(dst)) => {
+        (
+            crate::object::IndexedPropertiesRef::DenseF64(src),
+            crate::object::IndexedPropertiesMut::DenseF64(mut dst),
+        ) => {
             if dst_end > dst.len() {
                 if dst_start < dst.len() {
                     let mid = dst.len() - dst_start;
@@ -3747,7 +3757,10 @@ extern "C" fn copy_fast_dense(
                 dst[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
             }
         }
-        (IndexedProperties::DenseI32(src), IndexedProperties::DenseF64(dst)) => {
+        (
+            crate::object::IndexedPropertiesRef::DenseI32(src),
+            crate::object::IndexedPropertiesMut::DenseF64(mut dst),
+        ) => {
             if dst_end > dst.len() {
                 dst.resize(dst_end, 0.0);
             }
@@ -3834,7 +3847,7 @@ extern "C" fn append_fast_dense(
     let Ok(mut array) = object.try_borrow_mut() else {
         return 0;
     };
-    if !array.extensible {
+    if !array.extensible() {
         return 0;
     }
     let key = PropertyKey::from(index as u32);
@@ -3862,8 +3875,8 @@ extern "C" fn append_fast_dense(
         (length_slot.index as usize, grows)
     };
     let properties = array.properties_mut();
-    let view = match (&mut properties.indexed_properties, is_double) {
-        (IndexedProperties::DenseI32(values), 0)
+    let view = match (properties.indexed_properties.as_mut(), is_double) {
+        (crate::object::IndexedPropertiesMut::DenseI32(values), 0)
             if values.len() == index as usize && values.len() < i32::MAX as usize =>
         {
             values.push(value_bits as i32);
@@ -3872,7 +3885,7 @@ extern "C" fn append_fast_dense(
                 len: values.len() as u64,
             }
         }
-        (IndexedProperties::DenseF64(values), 1)
+        (crate::object::IndexedPropertiesMut::DenseF64(mut values), 1)
             if values.len() == index as usize && values.len() < i32::MAX as usize =>
         {
             values.push(f64::from_bits(value_bits));
@@ -4742,17 +4755,19 @@ impl Kernel {
                 }
                 let mut object = objects[index].try_borrow_mut().ok()?;
                 let view = match (
-                    &mut object.properties_mut().indexed_properties,
+                    object.properties_mut().indexed_properties.as_mut(),
                     array.element,
                 ) {
-                    (IndexedProperties::DenseI32(values), Kind::Int) => View {
+                    (crate::object::IndexedPropertiesMut::DenseI32(values), Kind::Int) => View {
                         data: values.as_mut_ptr().cast(),
                         len: values.len() as u64,
                     },
-                    (IndexedProperties::DenseF64(values), Kind::Double) => View {
-                        data: values.as_mut_ptr().cast(),
-                        len: values.len() as u64,
-                    },
+                    (crate::object::IndexedPropertiesMut::DenseF64(mut values), Kind::Double) => {
+                        View {
+                            data: values.as_mut_ptr().cast(),
+                            len: values.len() as u64,
+                        }
+                    }
                     _ => return None,
                 };
                 // Generated code relies on this to reject negative indices.
@@ -4872,17 +4887,19 @@ impl Kernel {
                 }
                 let mut borrowed = objects[index].try_borrow_mut().ok()?;
                 let view = match (
-                    &mut borrowed.properties_mut().indexed_properties,
+                    borrowed.properties_mut().indexed_properties.as_mut(),
                     array.element,
                 ) {
-                    (IndexedProperties::DenseI32(values), Kind::Int) => View {
+                    (crate::object::IndexedPropertiesMut::DenseI32(values), Kind::Int) => View {
                         data: values.as_mut_ptr().cast(),
                         len: values.len() as u64,
                     },
-                    (IndexedProperties::DenseF64(values), Kind::Double) => View {
-                        data: values.as_mut_ptr().cast(),
-                        len: values.len() as u64,
-                    },
+                    (crate::object::IndexedPropertiesMut::DenseF64(mut values), Kind::Double) => {
+                        View {
+                            data: values.as_mut_ptr().cast(),
+                            len: values.len() as u64,
+                        }
+                    }
                     _ => return None,
                 };
                 if view.len > i32::MAX as u64 {

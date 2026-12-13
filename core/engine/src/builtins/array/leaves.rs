@@ -65,7 +65,7 @@ fn push(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> 
     let length = plain_dense_length(&array, context)?;
     // The new length must stay a valid `i32`.
     let new_length = i32::try_from(length.checked_add(args.len())?).ok()?;
-    if !array.extensible || !chain_has_no_elements(&array) {
+    if !array.extensible() || !chain_has_no_elements(&array) {
         return None;
     }
     let properties = array.properties_mut();
