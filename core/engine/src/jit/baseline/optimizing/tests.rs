@@ -5955,3 +5955,199 @@ fn wave3_per_load_no_gc_object_loads_and_slot_cache_across_allocations() {
     assert!(stats.compiled >= 2, "{stats:?}");
     assert!(stats.entries >= 80, "{stats:?}");
 }
+
+#[test]
+fn peeled_for_loop_preserves_zero_trip_mutations_getters_and_shape_changes() {
+    const SOURCE: &str = r#"
+        function List(elms) {
+            this.elms = elms;
+        }
+        List.prototype.size = function () {
+            return this.elms.length;
+        };
+        List.prototype.at = function (i) {
+            return this.elms[i];
+        };
+        function Plan(list) {
+            this.v = list;
+        }
+        Plan.prototype.size = function () {
+            return this.v.size();
+        };
+        Plan.prototype.at = function (i) {
+            return this.v.at(i);
+        };
+        Plan.prototype.run = function () {
+            let sum = 0;
+            for (let i = 0; i < this.size(); i++) {
+                const item = this.at(i);
+                sum += item.execute();
+            }
+            return sum;
+        };
+        function MutatingPlan(list) {
+            this.v = list;
+        }
+        MutatingPlan.prototype.runMutateLen = function (limit) {
+            let sum = 0;
+            for (let i = 0; i < this.v.elms.length; i++) {
+                sum += this.v.elms[i];
+                if (this.v.elms.length < limit) {
+                    this.v.elms.push(i + 10);
+                }
+            }
+            return sum;
+        };
+        function A(v) { this.value = v; }
+        A.prototype.execute = function () { return this.value; };
+        function B(v) { this.value = v; }
+        B.prototype.execute = function () { return this.value * 2; };
+
+        const plan = new Plan(new List([new A(1), new B(2), new A(3), new B(4)]));
+        const emptyPlan = new Plan(new List([]));
+        let total = 0;
+        for (let i = 0; i < 90; i++) {
+            total += plan.run();
+            total += emptyPlan.run();
+        }
+        // Replace property with a getter that mutates `this.v` mid-loop.
+        let getterCalls = 0;
+        const dynamicList = new List([new A(5), new B(6)]);
+        const getterPlan = new Plan(dynamicList);
+        Object.defineProperty(getterPlan, "v", {
+            get() {
+                getterCalls++;
+                return dynamicList;
+            },
+            configurable: true,
+        });
+        const getterSum = getterPlan.run();
+        // Shape transition on an existing warmed-up plan.
+        plan.extra = 99;
+        const afterShape = plan.run();
+        // Loop that grows the array whose length is checked in the condition.
+        let mutTotal = 0;
+        for (let i = 0; i < 90; i++) {
+            const mp = new MutatingPlan(new List([1, 2]));
+            mutTotal += mp.runMutateLen(5);
+        }
+        [total, getterCalls, getterSum, afterShape, mutTotal].join(",");
+    "#;
+
+    let mut interp = Context::default();
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 80, "{stats:?}");
+}
+
+#[test]
+fn loop_preguards_handle_polymorphic_method_const_global_and_eval_poison_mutations() {
+    const SOURCE: &str = r#"
+        var Dir = { FORWARD: 1, BACKWARD: 2 };
+        function Base(dir, v1, v2) {
+            this.direction = dir;
+            this.v1 = v1;
+            this.v2 = v2;
+        }
+        Base.prototype.output = function () {
+            return this.direction == Dir.FORWARD ? this.v2 : this.v1;
+        };
+        Base.prototype.input = function () {
+            return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+        };
+        function CopyC(dir, v1, v2) {
+            Base.call(this, dir, v1, v2);
+        }
+        CopyC.prototype = Object.create(Base.prototype);
+        CopyC.prototype.execute = function () {
+            this.output().value = this.input().value + 1;
+        };
+        function DoubleC(dir, v1, v2) {
+            Base.call(this, dir, v1, v2);
+        }
+        DoubleC.prototype = Object.create(Base.prototype);
+        DoubleC.prototype.execute = function () {
+            this.output().value = this.input().value * 2;
+        };
+        function NoopC() {}
+        NoopC.prototype.execute = function () {};
+        function Runner(items) {
+            this.items = items;
+        }
+        Runner.prototype.run = function () {
+            for (var i = 0; i < this.items.length; i++) {
+                this.items[i].execute();
+            }
+        };
+
+        var v0 = { value: 1 }, v1 = { value: 0 }, v2 = { value: 0 };
+        var r = new Runner([
+            new NoopC(),
+            new CopyC(Dir.FORWARD, v0, v1),
+            new DoubleC(Dir.FORWARD, v1, v2),
+        ]);
+        for (var i = 0; i < 90; i++) {
+            v0.value = i;
+            r.run();
+        }
+        var phase1 = [v0.value, v1.value, v2.value].join(":");
+
+        // 1. Mutate a nested inherited method inside a polymorphic inline arm.
+        Base.prototype.output = function () {
+            return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+        };
+        v0.value = 10; v1.value = 20; v2.value = 30;
+        r.run();
+        var phase2 = [v0.value, v1.value, v2.value].join(":");
+
+        // Restore and re-warm.
+        Base.prototype.output = function () {
+            return this.direction == Dir.FORWARD ? this.v2 : this.v1;
+        };
+        for (var i = 0; i < 90; i++) {
+            v0.value = i;
+            r.run();
+        }
+
+        // 2. Mutate a guarded constant-object property (Dir.FORWARD).
+        Dir.FORWARD = 2;
+        v0.value = 5; v1.value = 7; v2.value = 9;
+        r.run();
+        var phase3 = [v0.value, v1.value, v2.value].join(":");
+
+        // 3. Mutate a guarded polymorphic arm while running a subset of shapes.
+        DoubleC.prototype.execute = function () {
+            this.output().value = this.input().value + 100;
+        };
+        var rSub = new Runner([new NoopC(), new CopyC(2, v0, v1)]);
+        v0.value = 3; v1.value = 4; v2.value = 5;
+        rSub.run();
+        r.run();
+        var phase4 = [v0.value, v1.value, v2.value].join(":");
+
+        // 4. Replace global Dir object and trigger direct eval poisoning in a helper.
+        Dir = { FORWARD: 1, BACKWARD: 2 };
+        v0.value = 2; v1.value = 3; v2.value = 4;
+        r.run();
+        var phase5 = [v0.value, v1.value, v2.value].join(":");
+
+        [phase1, phase2, phase3, phase4, phase5].join("|");
+    "#;
+
+    let mut interp = Context::default();
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2, "{stats:?}");
+    assert!(stats.entries >= 80, "{stats:?}");
+}

@@ -1951,25 +1951,32 @@ struct MethodDispatch<'a> {
     verified_ordinary_writes: Cell<bool>,
 }
 
-/// Follow only single-target inlined calls. A polymorphic child can have
-/// mutually exclusive targets, so it keeps its normal per-arm guards.
+/// Follow single-target and small polymorphic inlined calls inside a loop so
+/// entry guards can hoist prototype checks for nested method lookups too.
 fn visit_inline_methods<'a>(
     function: &'a Gc<Function>,
     selected: &'a Selected,
     range: std::ops::RangeInclusive<u32>,
-    visit: &mut impl FnMut(&'a Gc<Function>, super::MethodLoad, &Function),
+    visit: &mut impl FnMut(&'a Gc<Function>, super::MethodLoad, &[Call]),
 ) {
     for (&pc, site) in &selected.calls {
         if !range.contains(&pc) || site.boundary || site.fn_call.is_some() {
             continue;
         }
-        let [Call::Inline(callee, child)] = site.targets.as_slice() else {
+        if site.targets.is_empty()
+            || site.targets.len() > 4
+            || !site.targets.iter().all(|t| matches!(t, Call::Inline(..)))
+        {
             continue;
-        };
-        if let Some(method) = site.method {
-            visit(function, method, callee);
         }
-        visit_inline_methods(callee, child, 0..=u32::MAX, visit);
+        if let Some(method) = site.method {
+            visit(function, method, &site.targets);
+        }
+        for target in &site.targets {
+            if let Call::Inline(callee, child) = target {
+                visit_inline_methods(callee, child, 0..=u32::MAX, visit);
+            }
+        }
     }
 }
 
@@ -2509,6 +2516,22 @@ impl WriteSrcKind {
             Self::Any
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ForLoopPeel {
+    header_pc: u32,
+    cond_idx: usize,
+    branch_idx: usize,
+    body_pc: u32,
+    exit_pc: u32,
+}
+
+struct PeeledLoopState {
+    slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
+    known_arrays: FxHashMap<u32, KnownArray>,
+    known_valid_masks: KnownValidMasks,
+    peel_emitted_roots: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -7091,30 +7114,34 @@ impl Emitter<'_, '_> {
         let ops = &frame.function.plan.operations;
         let mut guards = Vec::new();
         let mut bits = 0;
-        let mut visit = |function: &'a Gc<Function>,
-                         method: super::MethodLoad,
-                         target: &Function| {
-            let ic = &function.code().ic[method.index];
-            if ic.megamorphic.get()
-                || self
-                    .ic_fallback_sites
-                    .contains(&(function.code().debug_id, method.pc))
-            {
-                return;
-            }
-            let mut slots = ic.native_inherited_slots();
-            if slots.len() != 1 || !ic.native_own_snapshots().is_empty() {
-                return;
-            }
-            let entry = slots.pop().expect("one inherited slot");
-            if let Some(&bit) = self.inherited_values.get(&inherited_value_key(&entry))
-                && bit & (clobbered | bits) == 0
-                && runtime::Key::from_value(&entry.value, target.key.arguments) == Some(target.key)
-            {
-                bits |= bit;
-                guards.push((function, method.pc, entry));
-            }
-        };
+        let mut visit =
+            |function: &'a Gc<Function>, method: super::MethodLoad, targets: &[Call]| {
+                let ic = &function.code().ic[method.index];
+                if ic.megamorphic.get()
+                    || self
+                        .ic_fallback_sites
+                        .contains(&(function.code().debug_id, method.pc))
+                    || !ic.native_own_snapshots().is_empty()
+                {
+                    return;
+                }
+                let slots = ic.native_inherited_slots();
+                if slots.is_empty() || slots.len() > 4 {
+                    return;
+                }
+                for entry in slots {
+                    if let Some(&bit) = self.inherited_values.get(&inherited_value_key(&entry))
+                        && bit & (clobbered | bits) == 0
+                        && targets.iter().any(|target| {
+                            runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                                == Some(target.function().key)
+                        })
+                    {
+                        bits |= bit;
+                        guards.push((function, method.pc, entry));
+                    }
+                }
+            };
         for op in ops {
             if let Some(header) = op.target
                 && header <= op.pc
@@ -7152,6 +7179,270 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(fail);
             // Record the offending IC, but resume before any frame effects.
             self.emit_ic_deopt(function, pc, true, frame.misses[&0]);
+        }
+        self.builder.switch_to_block(ready);
+        bits
+    }
+
+    fn guard_loop_const_globals(
+        &mut self,
+        frame: &Frame<'_>,
+        mask_var: Variable,
+        clobbered: u64,
+    ) -> u64 {
+        struct Guard {
+            access: GlobalSlot,
+            expected_bits: u64,
+            pin_object: Option<JsObject>,
+            snapshot: Option<Box<JsValue>>,
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn collect(
+            emitter: &Emitter<'_, '_>,
+            function: &Gc<Function>,
+            selected: &Selected,
+            range: std::ops::RangeInclusive<u32>,
+            clobbered: u64,
+            bits: &mut u64,
+            guards: &mut Vec<Guard>,
+        ) {
+            let empty_opaque = FxHashSet::default();
+            let classes = function
+                .plan
+                .value_classes(function.key.arguments + 2, &empty_opaque);
+            let mut const_objs: FxHashMap<u32, JsObject> = FxHashMap::default();
+            let is_self_written = |obj: usize, idx: u32| {
+                matches!(
+                    &emitter.self_written_globals,
+                    WrittenGlobals::Slots(slots) if slots.contains(&(obj, idx))
+                )
+            };
+            for (op_index, op) in function.plan.operations.iter().enumerate() {
+                if !range.contains(&op.pc) {
+                    continue;
+                }
+                match op.step {
+                    Step::Global(_, _, Some(cache)) => {
+                        if emitter
+                            .ic_fallback_sites
+                            .contains(&(function.code().debug_id, op.pc))
+                        {
+                            continue;
+                        }
+                        if let Some((access, expected_bits)) =
+                            function.global_primitive_const(cache)
+                            && !emitter
+                                .skip_const_globals
+                                .contains(&(access.object, access.field.index))
+                            && !is_self_written(access.object, access.field.index)
+                        {
+                            let hkey = holder_key(access.object, &access.field, 0);
+                            if let Some((_, bit)) =
+                                emitter.const_global_bit(hkey, access.field.index)
+                                && bit & (clobbered | *bits) == 0
+                            {
+                                *bits |= bit;
+                                guards.push(Guard {
+                                    access,
+                                    expected_bits,
+                                    pin_object: None,
+                                    snapshot: None,
+                                });
+                            }
+                        } else if let Some((access, Some(snapshot))) =
+                            function.global_slot_with_snapshot(cache)
+                            && !emitter
+                                .skip_const_globals
+                                .contains(&(access.object, access.field.index))
+                            && !is_self_written(access.object, access.field.index)
+                        {
+                            if let Some(obj) = snapshot.as_object() {
+                                let dst_class = classes.result(op_index, 0);
+                                if dst_class != 0 {
+                                    const_objs.insert(dst_class, obj);
+                                }
+                            }
+                            let hkey = holder_key(access.object, &access.field, 0);
+                            if let Some((_, bit)) =
+                                emitter.const_global_bit(hkey, access.field.index)
+                                && bit & (clobbered | *bits) == 0
+                            {
+                                let expected_bits = snapshot.jit_bits();
+                                *bits |= bit;
+                                guards.push(Guard {
+                                    access,
+                                    expected_bits,
+                                    pin_object: None,
+                                    snapshot: Some(snapshot),
+                                });
+                            }
+                        }
+                    }
+                    Step::Load(_, src, index) => {
+                        if emitter
+                            .ic_fallback_sites
+                            .contains(&(function.code().debug_id, op.pc))
+                        {
+                            continue;
+                        }
+                        let src_class = classes.register(op_index, src);
+                        let Some(recv_obj) = const_objs.get(&src_class).cloned() else {
+                            continue;
+                        };
+                        let name = &function.code().ic[index].name;
+                        if emitter.self_stored_names.contains(name) {
+                            continue;
+                        }
+                        let prop_key: PropertyKey = name.clone().into();
+                        if let Some((access, const_val)) =
+                            function.const_object_slot(&recv_obj, &prop_key)
+                            && !emitter
+                                .skip_const_globals
+                                .contains(&(access.object, access.field.index))
+                            && !is_self_written(access.object, access.field.index)
+                        {
+                            let (expected_bits, snapshot) = match const_val {
+                                ConstSlotValue::Primitive(b) => (b, None),
+                                ConstSlotValue::Snapshot(s) => {
+                                    if let Some(val_obj) = s.as_object() {
+                                        let dst_class = classes.result(op_index, 0);
+                                        if dst_class != 0 {
+                                            const_objs.insert(dst_class, val_obj);
+                                        }
+                                    }
+                                    (s.jit_bits(), Some(s))
+                                }
+                            };
+                            let hkey = holder_key(access.object, &access.field, 0);
+                            if let Some((_, bit)) =
+                                emitter.const_global_bit(hkey, access.field.index)
+                                && bit & (clobbered | *bits) == 0
+                            {
+                                *bits |= bit;
+                                guards.push(Guard {
+                                    access,
+                                    expected_bits,
+                                    pin_object: Some(recv_obj),
+                                    snapshot,
+                                });
+                            }
+                        }
+                    }
+                    Step::Call(_) => {
+                        if let Some(site) = selected.calls.get(&op.pc)
+                            && !site.boundary
+                            && site.fn_call.is_none()
+                            && !site.targets.is_empty()
+                            && site.targets.len() <= 4
+                            && site.targets.iter().all(|t| matches!(t, Call::Inline(..)))
+                        {
+                            for target in &site.targets {
+                                if let Call::Inline(callee, child) = target {
+                                    collect(
+                                        emitter,
+                                        callee,
+                                        child,
+                                        0..=u32::MAX,
+                                        clobbered,
+                                        bits,
+                                        guards,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.allow_speculate_ic {
+            return 0;
+        }
+        let ops = &frame.function.plan.operations;
+        let mut guards = Vec::new();
+        let mut bits = 0;
+        for op in ops {
+            if let Some(header) = op.target
+                && header <= op.pc
+            {
+                collect(
+                    self,
+                    frame.function,
+                    frame.selected,
+                    header..=op.pc,
+                    clobbered,
+                    &mut bits,
+                    &mut guards,
+                );
+            }
+        }
+        if guards.is_empty() {
+            return 0;
+        }
+
+        let ready = self.create_block();
+        let verify = self.builder.create_block();
+        self.builder.set_cold_block(verify);
+        let mask = self.builder.use_var(mask_var);
+        let valid = self.builder.ins().band_imm(mask, bits as i64);
+        let all = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, valid, bits as i64);
+        self.builder.ins().brif(all, ready, &[], verify, &[]);
+
+        self.builder.switch_to_block(verify);
+        let mut failures = Vec::with_capacity(guards.len());
+        for guard in guards {
+            if let Some(pin_obj) = guard.pin_object
+                && self.pinned_const_objects.insert(guard.access.object)
+            {
+                self.dependencies
+                    .global_values
+                    .push(Box::new(JsValue::from(pin_obj)));
+            }
+            if let Some(snapshot) = guard.snapshot {
+                self.dependencies.global_values.push(snapshot);
+            }
+            let fail = self.builder.create_block();
+            self.builder.set_cold_block(fail);
+            let slot =
+                fixed_named_slot_cold(self.builder, fail, guard.access.object, &guard.access.field);
+            let cur_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            let changed =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, cur_bits, guard.expected_bits as i64);
+            self.check(changed, fail);
+            let obj_addr = guard.access.object;
+            let slot_idx = guard.access.field.index;
+            self.dependencies.global_slots.push(guard.access.field);
+            self.dependencies.const_globals.push((obj_addr, slot_idx));
+            failures.push((obj_addr, slot_idx, fail));
+        }
+        let cur_mask = self.builder.use_var(mask_var);
+        let next_mask = self.builder.ins().bor_imm(cur_mask, bits as i64);
+        self.builder.def_var(mask_var, next_mask);
+        self.mark_const_mask_dirty();
+        self.builder.ins().jump(ready, &[]);
+
+        for (obj_addr, slot_idx, fail) in failures {
+            self.builder.switch_to_block(fail);
+            let obj_val = self.word(obj_addr);
+            let idx_val = self.word(slot_idx as usize);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                obj_val,
+                self.activation,
+                offset_of!(Activation, mutated_global_object) as i32,
+            );
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                idx_val,
+                self.activation,
+                offset_of!(Activation, mutated_global_index) as i32,
+            );
+            self.builder.ins().jump(frame.misses[&0], &[]);
         }
         self.builder.switch_to_block(ready);
         bits
@@ -8257,6 +8548,79 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn step_may_allocate_gc(
+        selected: &Selected,
+        op: &Operation,
+        loop_sites: &FxHashMap<u32, &super::super::loops::Site>,
+    ) -> bool {
+        if loop_sites.contains_key(&op.pc) {
+            return true;
+        }
+        match op.step {
+            Step::VirtualArguments(..)
+            | Step::Primitive(Primitive::Binary(_, _, _, Binary::Add))
+            | Step::StoreIndexed(..)
+            | Step::StoreGlobal(..)
+            | Step::StoreCapturedGlobal(..)
+            | Step::EmptyObject(..)
+            | Step::NewArray(..)
+            | Step::NewI32Array(..)
+            | Step::Concat3(..)
+            | Step::GetFunction(..)
+            | Step::Construct(..)
+            | Step::DefineOwnProperty(..)
+            | Step::PushArray(..)
+            | Step::PutLexical(..)
+            | Step::DefInitVar(..)
+            | Step::DefVar(..)
+            | Step::Interpret => true,
+            Step::This(..)
+            | Step::Argument(..)
+            | Step::Push(..)
+            | Step::Pop(..)
+            | Step::Accumulator(..)
+            | Step::FromAccumulator(..)
+            | Step::Load(..)
+            | Step::Length(..)
+            | Step::LoadIndexed(..)
+            | Step::Global(..)
+            | Step::CaptureGlobalLocator(..)
+            | Step::Captured(..)
+            | Step::CaptureCapturedLocator(..)
+            | Step::StoreCaptured(..)
+            | Step::PopBinding
+            | Step::InstanceOf(..)
+            | Step::TypeOf(..)
+            | Step::Equal(..)
+            | Step::Not(..)
+            | Step::Negate(..)
+            | Step::Int32(..)
+            | Step::Remainder(..)
+            | Step::CaseBranch(..)
+            | Step::Jump
+            | Step::LoopIteration
+            | Step::CheckReturn
+            | Step::Return
+            | Step::Literal(..)
+            | Step::Primitive(_)
+            | Step::Store(..) => false,
+            Step::Call(_) => {
+                if let Some(site) = selected.calls.get(&op.pc) {
+                    site.boundary
+                        || site.targets.is_empty()
+                        || site.targets.iter().any(|target| match target {
+                            Call::Inline(_, callee_sel) => callee_sel.may_allocate_gc,
+                            _ => true,
+                        })
+                } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                    matches!(kind, Intrinsic::String | Intrinsic::ArrayPush)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn compute_loop_effects(
         &self,
@@ -8267,16 +8631,29 @@ impl Emitter<'_, '_> {
         loop_sites: &FxHashMap<u32, &super::super::loops::Site>,
         has_self_tail_call: bool,
         has_vclosure_tail: bool,
+        can_return: &[bool],
+        virtual_edges: &FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
+        allow_peel: bool,
     ) -> (
         FxHashMap<u32, KnownValidMasks>,
-        FxHashMap<u32, (SlotCacheMutation, bool)>,
+        FxHashMap<u32, (SlotCacheMutation, bool, bool)>,
         FxHashMap<u32, u32>,
+        FxHashMap<u32, u32>,
+        FxHashMap<usize, ForLoopPeel>,
     ) {
         let mut masks_result = FxHashMap::default();
         let mut slots_result = FxHashMap::default();
         let mut max_pc_result = FxHashMap::default();
+        let mut for_loop_entries = FxHashMap::default();
+        let mut for_loop_peels = FxHashMap::default();
         if backward_targets.is_empty() {
-            return (masks_result, slots_result, max_pc_result);
+            return (
+                masks_result,
+                slots_result,
+                max_pc_result,
+                for_loop_entries,
+                for_loop_peels,
+            );
         }
         let ops = &function.plan.operations;
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); ops.len()];
@@ -8310,9 +8687,19 @@ impl Emitter<'_, '_> {
                     c
                 };
                 masks_result.insert(header_pc, clobbered);
-                slots_result.insert(header_pc, (SlotCacheMutation::All, true));
+                slots_result.insert(header_pc, (SlotCacheMutation::All, true, true));
                 continue;
             }
+            // Recognize canonical Boa `for (init; cond; update)` loops: an unconditional
+            // `Jump -> cond_pc` immediately before `header_pc` skips `update` on the first
+            // trip. When that jump is the sole edge entering the loop from `pc < header_pc`
+            // and `header_pc` itself is only reached from backedges, the loop is single-entry
+            // with `cond_pc` as its dominating entry.
+            let for_entry_idx = header_idx.checked_sub(1).filter(|&prev_idx| {
+                matches!(ops[prev_idx].step, Step::Jump)
+                    && ops[prev_idx].target.is_some_and(|t| t > header_pc)
+                    && preds[header_idx].iter().all(|&p| ops[p].pc >= header_pc)
+            });
             let mut visited = vec![false; ops.len()];
             let mut work = Vec::new();
             visited[header_idx] = true;
@@ -8323,12 +8710,21 @@ impl Emitter<'_, '_> {
                 }
             }
             let mut irreducible = false;
+            let mut saw_for_entry = false;
             while let Some(idx) = work.pop() {
+                if Some(idx) == for_entry_idx {
+                    saw_for_entry = true;
+                    continue;
+                }
                 if ops[idx].pc < header_pc {
                     irreducible = true;
                     break;
                 }
                 for &pred in &preds[idx] {
+                    if Some(pred) == for_entry_idx {
+                        saw_for_entry = true;
+                        continue;
+                    }
                     if !visited[pred] {
                         visited[pred] = true;
                         work.push(pred);
@@ -8337,12 +8733,24 @@ impl Emitter<'_, '_> {
             }
             if irreducible {
                 masks_result.insert(header_pc, KnownValidMasks::ALL);
-                slots_result.insert(header_pc, (SlotCacheMutation::All, true));
+                slots_result.insert(header_pc, (SlotCacheMutation::All, true, true));
                 continue;
             }
+            let cond_idx_opt = if saw_for_entry
+                && let Some(cond_pc) = for_entry_idx.and_then(|idx| ops[idx].target)
+                && !opaque.contains(&cond_pc)
+                && let Ok(cidx) = ops.binary_search_by_key(&cond_pc, |o| o.pc)
+                && visited[cidx]
+            {
+                for_loop_entries.insert(header_pc, cond_pc);
+                Some(cidx)
+            } else {
+                None
+            };
             let mut clobbered = KnownValidMasks::default();
             let mut slot_mutated = SlotCacheMutation::None;
             let mut clobbers_shapes = false;
+            let mut loop_may_allocate_gc = false;
             let mut max_pc = header_pc;
             for (idx, &in_loop) in visited.iter().enumerate() {
                 if in_loop {
@@ -8358,13 +8766,133 @@ impl Emitter<'_, '_> {
                         &mut slot_mutated,
                         &mut clobbers_shapes,
                     );
+                    loop_may_allocate_gc |=
+                        Self::step_may_allocate_gc(selected, &ops[idx], loop_sites);
+                }
+            }
+            if allow_peel
+                && !clobbers_shapes
+                && !matches!(slot_mutated, SlotCacheMutation::All)
+                && let (Some(entry_idx), Some(cond_idx)) = (for_entry_idx, cond_idx_opt)
+                && !backward_targets.contains(&ops[entry_idx].pc)
+                && !loop_sites.contains_key(&ops[entry_idx].pc)
+                && !virtual_edges.contains_key(&(entry_idx, ops[cond_idx].pc))
+                && can_return[entry_idx]
+            {
+                // Scan a straight-line pure condition prefix starting at `cond_idx`
+                // ending at a loop-exit conditional branch.
+                let mut has_cacheable_read = false;
+                let mut branch_idx = None;
+                let limit = (cond_idx + 16).min(ops.len());
+                for k in cond_idx..limit {
+                    let op = &ops[k];
+                    if !can_return[k]
+                        || opaque.contains(&op.pc)
+                        || backward_targets.contains(&op.pc)
+                        || loop_sites.contains_key(&op.pc)
+                        || (k > cond_idx && preds[k].len() != 1)
+                        || (k > cond_idx && ops[k - 1].next != op.pc)
+                    {
+                        break;
+                    }
+                    if matches!(
+                        op.step,
+                        Step::Primitive(
+                            Primitive::BooleanBranch(..)
+                                | Primitive::NullishBranch(..)
+                                | Primitive::IntegerBranch(..)
+                        )
+                    ) && let Some(exit_pc) = op.target
+                        && !virtual_edges.contains_key(&(k, exit_pc))
+                        && !virtual_edges.contains_key(&(k, op.next))
+                        && let Ok(exit_idx) = ops.binary_search_by_key(&exit_pc, |o| o.pc)
+                        && !visited[exit_idx]
+                        && let Ok(body_idx) = ops.binary_search_by_key(&op.next, |o| o.pc)
+                        && visited[body_idx]
+                    {
+                        branch_idx = Some((k, op.next, exit_pc));
+                        break;
+                    }
+                    if op.target.is_some()
+                        || !op.step.falls_through()
+                        || virtual_edges.contains_key(&(k, op.next))
+                    {
+                        break;
+                    }
+                    let pure_cond_step = match op.step {
+                        Step::Load(..) | Step::Length(..) => {
+                            has_cacheable_read = true;
+                            true
+                        }
+                        Step::Call(_) => {
+                            if let Some(site) = selected.calls.get(&op.pc)
+                                && !site.boundary
+                                && !site.targets.is_empty()
+                                && site.targets.iter().all(|t| {
+                                    matches!(
+                                        t,
+                                        Call::Inline(_, sub)
+                                            if !sub.materializes
+                                                && !sub.may_allocate_gc
+                                                && sub.preserves_shapes
+                                                && sub.written_properties.is_empty()
+                                                && sub.written_globals.is_empty()
+                                    )
+                                })
+                            {
+                                has_cacheable_read = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Step::This(..)
+                        | Step::Argument(..)
+                        | Step::Push(..)
+                        | Step::Pop(..)
+                        | Step::Accumulator(..)
+                        | Step::FromAccumulator(..)
+                        | Step::Global(..)
+                        | Step::Equal(..)
+                        | Step::Not(..)
+                        | Step::Negate(..)
+                        | Step::Int32(..)
+                        | Step::Primitive(
+                            Primitive::Constant(..) | Primitive::Move(..) | Primitive::Binary(..),
+                        ) => !Self::step_may_allocate_gc(selected, op, loop_sites),
+                        _ => false,
+                    };
+                    if !pure_cond_step {
+                        break;
+                    }
+                }
+                if has_cacheable_read && let Some((b_idx, body_pc, exit_pc)) = branch_idx {
+                    for_loop_peels.insert(
+                        entry_idx,
+                        ForLoopPeel {
+                            header_pc,
+                            cond_idx,
+                            branch_idx: b_idx,
+                            body_pc,
+                            exit_pc,
+                        },
+                    );
                 }
             }
             masks_result.insert(header_pc, clobbered);
-            slots_result.insert(header_pc, (slot_mutated, clobbers_shapes));
+            slots_result.insert(
+                header_pc,
+                (slot_mutated, clobbers_shapes, loop_may_allocate_gc),
+            );
             max_pc_result.insert(header_pc, max_pc);
         }
-        (masks_result, slots_result, max_pc_result)
+        (
+            masks_result,
+            slots_result,
+            max_pc_result,
+            for_loop_entries,
+            for_loop_peels,
+        )
     }
 
     fn copy_receiver_facts(&mut self, src: ReceiverFacts, dst: ReceiverFacts) {
@@ -10675,7 +11203,13 @@ impl Emitter<'_, '_> {
             saved_caches.insert(0, std::mem::take(&mut self.slot_cache));
             saved_known_arrays.insert(0, std::mem::take(&mut self.known_arrays));
         }
-        let (loop_clobbered_masks, loop_slot_effects, loop_max_pc) = self.compute_loop_effects(
+        let (
+            loop_clobbered_masks,
+            loop_slot_effects,
+            loop_max_pc,
+            for_loop_entries,
+            for_loop_peels,
+        ) = self.compute_loop_effects(
             function,
             selected,
             &backward_targets,
@@ -10683,32 +11217,64 @@ impl Emitter<'_, '_> {
             &loop_sites,
             frame.self_tail_call.is_some(),
             has_vclosure_tail,
+            frame.can_return,
+            &frame.virtual_edges,
+            construct_miss.is_none(),
         );
         frame.loop_max_pc = loop_max_pc;
+        let mut peeled_loop_state: FxHashMap<u32, PeeledLoopState> = FxHashMap::default();
         // An entry guard can reach every backedge, even a for-loop update
         // skipped by the first trip. Require stability across the entire frame,
         // including nested calls and writes through aliases.
-        let stable_methods = if !backward_targets.is_empty()
-            && let Some(mask) = self.inherited_valid_mask
+        let frame_loop_stable = !backward_targets.is_empty()
             && loop_sites.is_empty()
             && opaque.is_empty()
             && !selected.recursive
             && selected.preserves_shapes
             && selected.written_globals.is_empty()
             && !has_vclosure_tail
-            && construct_miss.is_none()
-        {
-            let clobbered = self
-                .clobbered_masks_for_written(
-                    &selected.written_globals,
-                    &selected.written_properties,
-                )
-                .inherited;
-            self.guard_loop_methods(&frame, mask, clobbered)
+            && construct_miss.is_none();
+        let frame_clobbered = if frame_loop_stable {
+            self.clobbered_masks_for_written(
+                &selected.written_globals,
+                &selected.written_properties,
+            )
+        } else {
+            KnownValidMasks::ALL
+        };
+        let stable_methods = if frame_loop_stable && let Some(mask) = self.inherited_valid_mask {
+            self.guard_loop_methods(&frame, mask, frame_clobbered.inherited)
         } else {
             0
         };
+        let stable_const_globals =
+            if frame_loop_stable && let Some(mask) = self.const_global_valid_mask {
+                self.guard_loop_const_globals(&frame, mask, frame_clobbered.const_global)
+            } else {
+                0
+            };
+        let stable_realm_poison = if frame_loop_stable
+            && !frame_clobbered.realm_poison_clear
+            && self.realm_global_poison_addr != 0
+            && function.realm.environment().jit_poison_flag() as usize
+                == self.realm_global_poison_addr
+            && needs_binding_env_guard_recursive(function, selected)
+        {
+            if !self.known_valid_masks.realm_poison_clear {
+                let flag = self.word(self.realm_global_poison_addr);
+                let poisoned = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), flag, 0);
+                self.check(poisoned, frame.misses[&0]);
+                self.known_valid_masks.realm_poison_clear = true;
+            }
+            true
+        } else {
+            false
+        };
         self.known_valid_masks.inherited |= stable_methods;
+        self.known_valid_masks.const_global |= stable_const_globals;
         let mut saved_masks: FxHashMap<u32, KnownValidMasks> = FxHashMap::default();
         if !opaque.contains(&0) {
             saved_masks.insert(0, self.known_valid_masks);
@@ -10793,21 +11359,52 @@ impl Emitter<'_, '_> {
                 }
             }
             self.forget(frame.merge_resets.get(&operation.pc));
+            let peeled_incoming = if backward_targets.contains(&operation.pc) {
+                peeled_loop_state.remove(&operation.pc)
+            } else {
+                None
+            };
             self.slot_cache = if opaque.contains(&operation.pc) {
                 FxHashMap::default()
             } else if backward_targets.contains(&operation.pc) {
-                let mut incoming = saved_caches.remove(&operation.pc).unwrap_or_default();
+                let (mut incoming, peel_emitted_roots) = if let Some(ref peeled) = peeled_incoming {
+                    (peeled.slot_cache.clone(), peeled.peel_emitted_roots)
+                } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
+                    (
+                        saved_caches.get(&cond_pc).cloned().unwrap_or_default(),
+                        true,
+                    )
+                } else {
+                    (saved_caches.remove(&operation.pc).unwrap_or_default(), true)
+                };
                 if !incoming.is_empty() {
-                    if let Some((mutated, clobbers_shapes)) = loop_slot_effects.get(&operation.pc) {
-                        mutated.apply_to(&mut incoming, true);
-                        if frame.root_bases.is_some() {
-                            incoming.retain(|_, entry| entry.non_owning);
-                            for entry in incoming.values_mut() {
-                                entry.source_facts = None;
+                    if let Some((mutated, clobbers_shapes, loop_alloc)) =
+                        loop_slot_effects.get(&operation.pc)
+                    {
+                        mutated.apply_to(&mut incoming, *loop_alloc);
+                        let drop_owning =
+                            frame.root_bases.is_some() && (*loop_alloc || peel_emitted_roots);
+                        if drop_owning {
+                            let keep_transient_shared = !*loop_alloc && !*clobbers_shapes;
+                            incoming.retain(|_, entry| {
+                                entry.non_owning
+                                    || (keep_transient_shared
+                                        && entry.kind == SlotCacheKind::TransientShared)
+                            });
+                            if !keep_transient_shared {
+                                for entry in incoming.values_mut() {
+                                    entry.source_facts = None;
+                                }
                             }
                         } else if *clobbers_shapes {
                             for entry in incoming.values_mut() {
                                 entry.source_facts = None;
+                            }
+                        } else if !*loop_alloc {
+                            for entry in incoming.values_mut() {
+                                if !entry.non_owning && entry.kind == SlotCacheKind::Rooted {
+                                    entry.kind = SlotCacheKind::NoGcObject;
+                                }
                             }
                         }
                     } else {
@@ -10827,6 +11424,13 @@ impl Emitter<'_, '_> {
                     .unwrap_or(KnownValidMasks::ALL);
                 if clobbered.realm_poison_clear {
                     FxHashMap::default()
+                } else if let Some(ref peeled) = peeled_incoming {
+                    peeled.known_arrays.clone()
+                } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
+                    saved_known_arrays
+                        .get(&cond_pc)
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
                     saved_known_arrays.remove(&operation.pc).unwrap_or_default()
                 }
@@ -10836,7 +11440,13 @@ impl Emitter<'_, '_> {
             self.known_valid_masks = if opaque.contains(&operation.pc) {
                 KnownValidMasks::default()
             } else if backward_targets.contains(&operation.pc) {
-                let incoming = saved_masks.remove(&operation.pc).unwrap_or_default();
+                let incoming = if let Some(ref peeled) = peeled_incoming {
+                    peeled.known_valid_masks
+                } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
+                    saved_masks.get(&cond_pc).copied().unwrap_or_default()
+                } else {
+                    saved_masks.remove(&operation.pc).unwrap_or_default()
+                };
                 let clobbered = loop_clobbered_masks
                     .get(&operation.pc)
                     .copied()
@@ -10847,6 +11457,10 @@ impl Emitter<'_, '_> {
             };
             if backward_targets.contains(&operation.pc) {
                 self.known_valid_masks.inherited |= stable_methods;
+                self.known_valid_masks.const_global |= stable_const_globals;
+                if stable_realm_poison {
+                    self.known_valid_masks.realm_poison_clear = true;
+                }
             }
             let check_preemption =
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
@@ -11041,6 +11655,59 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (call_index, &ops[call_index], false, fell)
+            } else if let Some(&peel) = for_loop_peels.get(&op_index) {
+                let pre_peel_roots = self.roots_emitted;
+                let mut ok = true;
+                for (k, peel_op) in ops
+                    .iter()
+                    .enumerate()
+                    .take(peel.branch_idx)
+                    .skip(peel.cond_idx)
+                {
+                    let peel_next = self.builder.create_block();
+                    let (_, fell) = self.operation_with_next(
+                        &frame,
+                        k,
+                        peel_op,
+                        callers,
+                        check_preemption && k == peel.cond_idx,
+                        None,
+                        Some(peel_next),
+                    );
+                    if !fell {
+                        ok = false;
+                        break;
+                    }
+                    self.builder.switch_to_block(peel_next);
+                }
+                if ok {
+                    let peel_body_entry = self.builder.create_block();
+                    let (jt, ft) = self.operation_with_next(
+                        &frame,
+                        peel.branch_idx,
+                        &ops[peel.branch_idx],
+                        callers,
+                        false,
+                        None,
+                        Some(peel_body_entry),
+                    );
+                    let peel_emitted_roots = self.roots_emitted != pre_peel_roots;
+                    self.builder.switch_to_block(peel_body_entry);
+                    peeled_loop_state.insert(
+                        peel.header_pc,
+                        PeeledLoopState {
+                            slot_cache: self.slot_cache.clone(),
+                            known_arrays: self.known_arrays.clone(),
+                            known_valid_masks: self.known_valid_masks,
+                            peel_emitted_roots,
+                        },
+                    );
+                    self.builder.ins().jump(frame.blocks[&peel.body_pc], &[]);
+                    let _ = peel.exit_pc;
+                    (peel.branch_idx, &ops[peel.branch_idx], jt, ft)
+                } else {
+                    (op_index, operation, false, false)
+                }
             } else {
                 let (jt, ft) = self.operation(
                     &frame,
@@ -13255,6 +13922,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(interpret);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn operation(
         &mut self,
         frame: &Frame<'_>,
@@ -13263,6 +13931,28 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
+    ) -> (bool, bool) {
+        self.operation_with_next(
+            frame,
+            op_index,
+            op,
+            callers,
+            check_preemption,
+            loop_site,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn operation_with_next(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        op: &Operation,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+        next_override: Option<Block>,
     ) -> (bool, bool) {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
@@ -13287,7 +13977,7 @@ impl Emitter<'_, '_> {
             |operand: crate::vm::opcode::RegisterOperand| frame.registers[usize::from(operand)];
         let reg_ty =
             |operand: crate::vm::opcode::RegisterOperand| frame.reg_type(op_index, operand);
-        let mut next = frame.blocks.get(&op.next).copied();
+        let mut next = next_override.or_else(|| frame.blocks.get(&op.next).copied());
         let mut skip_result_reset = false;
         match op.step {
             S::This(dst) => {
@@ -14657,12 +15347,26 @@ impl Emitter<'_, '_> {
                     self.primitive(frame, op_index, primitive, miss)
                 {
                     let target_pc = op.target.expect("branch target");
-                    let (then_pc, else_pc) = if jump_if_true {
-                        (target_pc, op.next)
+                    if let Some(fallthrough_block) = next_override {
+                        let target_block = frame.blocks[&target_pc];
+                        let (then_block, else_block) = if jump_if_true {
+                            (target_block, fallthrough_block)
+                        } else {
+                            (fallthrough_block, target_block)
+                        };
+                        self.builder
+                            .ins()
+                            .brif(condition, then_block, &[], else_block, &[]);
                     } else {
-                        (op.next, target_pc)
-                    };
-                    self.emit_branch_with_edges(frame, op_index, condition, then_pc, else_pc, miss);
+                        let (then_pc, else_pc) = if jump_if_true {
+                            (target_pc, op.next)
+                        } else {
+                            (op.next, target_pc)
+                        };
+                        self.emit_branch_with_edges(
+                            frame, op_index, condition, then_pc, else_pc, miss,
+                        );
+                    }
                     next = None;
                 }
             }
