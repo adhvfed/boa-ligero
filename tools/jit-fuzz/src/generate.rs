@@ -1252,6 +1252,120 @@ impl Generator {
         }
     }
 
+    /// Generates targeted stress tests for recent optimizing JIT and GC paths:
+    /// peeled canonical `for` loops with polymorphic method mutations,
+    /// `DenseI32Vec` slab-to-heap transitions and adversarial indices,
+    /// fast-path template object/array literals, and strict-mode proper tail calls.
+    fn modern_jit_stress(&mut self) {
+        let mut_at = self.random.pick(&["12", "48", "96", "140"]);
+        let variant = self.random.below(4);
+        match variant {
+            0 => {
+                // Peeled canonical for-loop + polymorphic prototype dispatch + mid-loop mutation.
+                let mutation = match self.random.below(4) {
+                    0 => "PolyB.prototype.step = function (x) { return (x + this.v * 3) | 0; };",
+                    1 => "Object.setPrototypeOf(items[1], PolyC.prototype);",
+                    2 => {
+                        "Object.defineProperty(items[0], \"v\", { get() { return 77; }, configurable: true });"
+                    }
+                    _ => {
+                        "items[2] = new Proxy(items[2], { get(t, k, r) { return k === \"v\" ? 55 : Reflect.get(t, k, r); } });"
+                    }
+                };
+                self.line("function PolyA(v) { this.v = v; }");
+                self.line("PolyA.prototype.step = function (x) { return (x + this.v) | 0; };");
+                self.line("function PolyB(v) { this.v = v; }");
+                self.line("PolyB.prototype.step = function (x) { return (x + this.v * 2) | 0; };");
+                self.line("function PolyC(v) { this.v = v; }");
+                self.line("PolyC.prototype.step = function (x) { return (x - this.v) | 0; };");
+                self.line("function runPoly(list, limit, mutateAt) {");
+                self.line("  let s = 0;");
+                self.line("  for (let i = 0; i < limit; i++) {");
+                self.line("    if (i === mutateAt) {");
+                self.line(&format!("      {mutation}"));
+                self.line("    }");
+                self.line("    const item = list[i & 3];");
+                self.line("    s = mix(s, item.step(i));");
+                self.line("  }");
+                self.line("  return s;");
+                self.line("}");
+                self.line(
+                    "const items = [new PolyA(3), new PolyB(5), new PolyC(7), new PolyA(11)];",
+                );
+                self.line("log(runPoly(items, 0, -1));");
+                self.line(&format!("log(runPoly(items, 180, {mut_at}));"));
+                self.line("log(runPoly(items, 120, -1));");
+            }
+            1 => {
+                // DenseI32Vec slab boundary (<= 124 -> heap) + truncation + adversarial indices.
+                let widen_val = self.random.pick(&["1.5", "undefined", "null", "\"x\""]);
+                let start_len = self.random.pick(&["8", "64", "120", "124"]);
+                self.line("function runDenseArena(n, widenAt) {");
+                self.line("  const arr = [];");
+                self.line("  let s = 0;");
+                self.line("  for (let i = 0; i < n; i++) {");
+                self.line("    arr.push((i * 3 - 7) | 0);");
+                self.line("    if (i === widenAt) arr.push(arr.length);");
+                self.line("    s = (s + (arr[i] | 0)) | 0;");
+                self.line("  }");
+                self.line("  s = mix(s, arr[-1]);");
+                self.line("  s = mix(s, arr[-0]);");
+                self.line("  s = mix(s, arr[2147483647]);");
+                self.line("  s = mix(s, arr[4294967295]);");
+                self.line("  s = mix(s, arr[NaN]);");
+                self.line("  arr.length = 40;");
+                self.line(&format!("  arr[10] = {widen_val};"));
+                self.line("  for (let i = 0; i < arr.length; i++) s = mix(s, arr[i]);");
+                self.line("  return s;");
+                self.line("}");
+                self.line(&format!("log(runDenseArena({start_len}, 20));"));
+                self.line(&format!("log(runDenseArena(140, {mut_at}));"));
+                self.line("log(runDenseArena(130, 124));");
+            }
+            2 => {
+                // Fast-path template object + dense i32 array + concat3 literals & conditional escape.
+                self.line("function makeLeaf(tag, keep) {");
+                self.line("  const obj = { array: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], string: \"k:\" + tag + \":v\" };");
+                self.line("  const pair = { left: obj.array[tag & 7], right: obj.string.length };");
+                self.line("  if (keep) return obj;");
+                self.line("  return pair.left + pair.right;");
+                self.line("}");
+                self.line("function runTemplates(n) {");
+                self.line("  let s = 0, escaped = [];");
+                self.line("  for (let i = 0; i < n; i++) {");
+                self.line("    const keep = (i & 15) === 0;");
+                self.line("    const v = makeLeaf(String(i), keep);");
+                self.line("    if (keep) { escaped.push(v); s = mix(s, v.array[9]); } else { s = mix(s, v); }");
+                self.line("  }");
+                self.line("  if (escaped.length > 0) { delete escaped[0].string; s = mix(s, escaped[0].string); }");
+                self.line("  return s;");
+                self.line("}");
+                self.line("log(runTemplates(220));");
+            }
+            _ => {
+                // Strict-mode ES6 proper tail calls (mutual recursion + non-tail try/finally).
+                let depth = self.random.pick(&["120", "400", "900"]);
+                self.line("const ptcA = (function () {");
+                self.line("  \"use strict\";");
+                self.line("  function even(n, acc) {");
+                self.line("    if (n <= 0) return acc;");
+                self.line("    return odd(n - 1, (acc + n) | 0);");
+                self.line("  }");
+                self.line("  function odd(n, acc) {");
+                self.line("    if (n <= 0) return (acc ^ 1) | 0;");
+                self.line("    return even(n - 1, (acc - n) | 0);");
+                self.line("  }");
+                self.line("  function withFinally(n, acc) {");
+                self.line("    try { return even(n, acc); } finally { acc = (acc + 1) | 0; }");
+                self.line("  }");
+                self.line("  return { even, withFinally };");
+                self.line("})();");
+                self.line(&format!("log(ptcA.even({depth}, 7));"));
+                self.line("log(ptcA.withFinally(25, 3));");
+            }
+        }
+    }
+
     pub(crate) fn program(mut self) -> String {
         self.text.push_str(PRELUDE);
         let helpers = 2 + self.random.below(4);
@@ -1271,6 +1385,7 @@ impl Generator {
         self.line("let acc = 0;");
         self.kernel_calls(kernels);
         self.straight_kernel_calls(straight_kernels);
+        self.modern_jit_stress();
         let mut scope = Scope {
             numbers: Vec::new(),
             objects: Vec::new(),
