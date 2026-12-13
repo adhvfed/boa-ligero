@@ -143,11 +143,66 @@ icu_provider::data_struct!(
     #[cfg(feature = "datagen")]
 );
 
+icu_provider::data_marker!(
+    /// Supplemental calendar and dateTimeField display names for `Intl.DisplayNames`.
+    BoaDisplayNamesSupplementalV1,
+    "boa/displaynames/supplemental/v1",
+    DisplayNamesSupplemental<'static>,
+);
+
+/// Locale-specific calendar and dateTimeField display names for `Intl.DisplayNames`.
+///
+/// Entries are packed as `<code>\t<name>\n` lines so postcard deserialization stays zero-copy.
+#[derive(Debug, Clone, PartialEq, Default, Yokeable, ZeroFrom)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "datagen", derive(serde::Serialize, databake::Bake))]
+#[cfg_attr(feature = "datagen", databake(path = boa_icu_data))]
+pub struct DisplayNamesSupplemental<'data> {
+    /// Newline-separated `<calendar_code>\t<display_name>` entries.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub calendars: Cow<'data, str>,
+
+    /// Newline-separated `<style>/<field>\t<display_name>` entries.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub date_time_fields: Cow<'data, str>,
+}
+
+impl DisplayNamesSupplemental<'_> {
+    /// Looks up a calendar display name by canonical calendar identifier (e.g. `"gregory"`).
+    #[must_use]
+    pub fn calendar(&self, code: &str) -> Option<&str> {
+        lookup_packed(&self.calendars, code)
+    }
+
+    /// Looks up a dateTimeField display name by `"<style>/<field>"` key (e.g. `"short/year"`).
+    #[must_use]
+    pub fn date_time_field(&self, key: &str) -> Option<&str> {
+        lookup_packed(&self.date_time_fields, key)
+    }
+}
+
+fn lookup_packed<'a>(packed: &'a str, key: &str) -> Option<&'a str> {
+    for line in packed.lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+icu_provider::data_struct!(
+    DisplayNamesSupplemental<'_>,
+    #[cfg(feature = "datagen")]
+);
+
 /// All supplemental markers currently defined by this crate.
 pub const MARKERS: &[DataMarkerInfo] = &[
     BoaNumberSpecialSymbolsV2::INFO,
     BoaCurrencyAccountingPatternsV1::INFO,
     BoaUnitsDisplayNamesV1::INFO,
+    BoaDisplayNamesSupplementalV1::INFO,
 ];
 
 /// Unit patterns for every ECMA-402 sanctioned unit, including categories not
@@ -164,11 +219,17 @@ icu_provider::data_marker!(
 
 /// ICU experimental markers shared by data generation and runtime routing.
 pub const EXPERIMENTAL_MARKERS: &[DataMarkerInfo] = &[
+    icu_experimental::dimension::provider::currency::displayname::CurrencyDisplaynameV1::INFO,
     icu_experimental::dimension::provider::currency::essentials::CurrencyEssentialsV1::INFO,
     icu_experimental::dimension::provider::currency::fractions::CurrencyFractionsV1::INFO,
     icu_experimental::dimension::provider::currency::symbols::CurrencySymbolsV1::INFO,
     icu_experimental::dimension::provider::percent::DecimalPercentV1::INFO,
     icu_experimental::dimension::provider::units::essentials::UnitsEssentialsV1::INFO,
+    icu_experimental::displaynames::provider::LocaleNamesLanguageV0::INFO,
+    icu_experimental::displaynames::provider::LocaleNamesLocaleV0::INFO,
+    icu_experimental::displaynames::provider::LocaleNamesRegionV0::INFO,
+    icu_experimental::displaynames::provider::LocaleNamesScriptV0::INFO,
+    icu_experimental::displaynames::provider::LocaleNamesVariantV0::INFO,
     icu_experimental::relativetime::provider::DatetimeRelativeDayLongV1::INFO,
     icu_experimental::relativetime::provider::DatetimeRelativeHourLongV1::INFO,
     icu_experimental::relativetime::provider::DatetimeRelativeMinuteLongV1::INFO,

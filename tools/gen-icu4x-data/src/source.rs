@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use boa_icu_data::{
-    BoaCurrencyAccountingPatternsV1, BoaNumberSpecialSymbolsV2, BoaUnitsDisplayNamesV1,
+    BoaCurrencyAccountingPatternsV1, BoaDisplayNamesSupplementalV1, BoaNumberSpecialSymbolsV2,
+    BoaUnitsDisplayNamesV1,
 };
 use icu_decimal::provider::DecimalDigitsV1;
 use icu_provider::{
@@ -170,6 +171,22 @@ impl DynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                 ),
             });
         }
+        if marker.id == BoaDisplayNamesSupplementalV1::INFO.id {
+            let Some(names) = self
+                .supplemental_numbers
+                .display_names()
+                .get(request.id.locale)
+            else {
+                return Err(DataErrorKind::IdentifierNotFound.with_req(marker, request));
+            };
+            let payload = DataPayload::<BoaDisplayNamesSupplementalV1>::from_owned(names.clone());
+            return Ok(DataResponse {
+                metadata: DataResponseMetadata::default(),
+                payload: <ExportMarker as UpcastDataPayload<BoaDisplayNamesSupplementalV1>>::upcast(
+                    payload,
+                ),
+            });
+        }
         if marker.id == BoaCurrencyAccountingPatternsV1::INFO.id {
             let Some(patterns) = self
                 .supplemental_numbers
@@ -229,6 +246,15 @@ impl IterableDynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                 .cloned()
                 .collect());
         }
+        if marker.id == BoaDisplayNamesSupplementalV1::INFO.id {
+            return Ok(self
+                .supplemental_numbers
+                .display_names()
+                .keys()
+                .copied()
+                .map(DataIdentifierCow::from_locale)
+                .collect());
+        }
         if marker.id == BoaCurrencyAccountingPatternsV1::INFO.id {
             return Ok(self
                 .supplemental_numbers
@@ -265,6 +291,7 @@ impl ExportableProvider for Ecma402SourceProvider<'_> {
         markers.insert(BoaNumberSpecialSymbolsV2::INFO);
         markers.insert(BoaUnitsDisplayNamesV1::INFO);
         markers.insert(BoaCurrencyAccountingPatternsV1::INFO);
+        markers.insert(BoaDisplayNamesSupplementalV1::INFO);
         markers
     }
 }

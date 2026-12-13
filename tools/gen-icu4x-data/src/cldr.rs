@@ -11,7 +11,7 @@ use std::{
 
 use boa_icu_data::{
     CurrencyAccountingPattern, CurrencyAccountingPatterns, CurrencyAccountingPlaceholderOrder,
-    NumberSpecialSymbols,
+    DisplayNamesSupplemental, NumberSpecialSymbols,
 };
 use icu_provider::{DataIdentifierCow, DataLocale, DataMarkerAttributes};
 use icu_provider_source::SourceDataProvider;
@@ -20,6 +20,25 @@ use zip::ZipArchive;
 
 const CLDR_NUMBERS_PREFIX: &str = "cldr-numbers-full/main/";
 const NUMBERS_SUFFIX: &str = "/numbers.json";
+const CLDR_LOCALENAMES_PREFIX: &str = "cldr-localenames-full/main/";
+const LOCALENAMES_SUFFIX: &str = "/localeDisplayNames.json";
+const CLDR_DATES_PREFIX: &str = "cldr-dates-full/main/";
+const DATE_FIELDS_SUFFIX: &str = "/dateFields.json";
+
+const DATE_TIME_FIELD_CLDR_MAP: &[(&str, &str)] = &[
+    ("era", "era"),
+    ("year", "year"),
+    ("quarter", "quarter"),
+    ("month", "month"),
+    ("weekOfYear", "week"),
+    ("weekday", "weekday"),
+    ("day", "day"),
+    ("dayPeriod", "dayperiod"),
+    ("hour", "hour"),
+    ("minute", "minute"),
+    ("second", "second"),
+    ("timeZoneName", "zone"),
+];
 
 #[derive(Deserialize)]
 struct NumbersResource {
@@ -67,6 +86,7 @@ pub(crate) struct SupplementalNumberData {
     unit_patterns: HashMap<DataIdentifierCow<'static>, boa_icu_data::UnitsDisplayNames<'static>>,
     special_symbols: HashMap<DataIdentifierCow<'static>, NumberSpecialSymbols<'static>>,
     accounting_patterns: HashMap<DataLocale, CurrencyAccountingPatterns<'static>>,
+    display_names: HashMap<DataLocale, DisplayNamesSupplemental<'static>>,
 }
 
 impl SupplementalNumberData {
@@ -74,6 +94,7 @@ impl SupplementalNumberData {
         let archive_path = cldr_archive_path()?;
         let mut archive = ZipArchive::new(File::open(archive_path)?)?;
         let unit_patterns = load_unit_patterns(&mut archive)?;
+        let display_names = load_display_names_supplemental(&mut archive)?;
         let mut special_symbols = HashMap::new();
         let mut accounting_patterns = HashMap::new();
 
@@ -158,7 +179,14 @@ impl SupplementalNumberData {
             unit_patterns,
             special_symbols,
             accounting_patterns,
+            display_names,
         })
+    }
+
+    pub(crate) const fn display_names(
+        &self,
+    ) -> &HashMap<DataLocale, DisplayNamesSupplemental<'static>> {
+        &self.display_names
     }
 
     pub(crate) const fn unit_patterns(
@@ -500,6 +528,131 @@ fn parse_unit_patterns(
         .with_explicit_zero_value(explicit_zero.as_deref())
         .with_explicit_one_value(explicit_one.as_deref())
         .into())
+}
+
+#[allow(clippy::too_many_lines)]
+fn load_display_names_supplemental(
+    archive: &mut ZipArchive<File>,
+) -> Result<HashMap<DataLocale, DisplayNamesSupplemental<'static>>, Box<dyn Error>> {
+    let mut calendars_by_locale: HashMap<DataLocale, BTreeMap<String, String>> = HashMap::new();
+    let mut fields_by_locale: HashMap<DataLocale, BTreeMap<String, String>> = HashMap::new();
+
+    for index in 0..archive.len() {
+        let file_name = archive.by_index_raw(index)?.name()?.into_owned();
+        if let Some(locale_name) = file_name
+            .strip_prefix(CLDR_LOCALENAMES_PREFIX)
+            .and_then(|name| name.strip_suffix(LOCALENAMES_SUFFIX))
+        {
+            let locale = if locale_name == "root" {
+                DataLocale::default()
+            } else {
+                DataLocale::try_from_str(locale_name)?
+            };
+            let json: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+            if let Some(cals) = json
+                .get("main")
+                .and_then(|m| m.get(locale_name))
+                .and_then(|l| l.get("localeDisplayNames"))
+                .and_then(|d| d.get("types"))
+                .and_then(|t| t.get("calendar"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let map = calendars_by_locale.entry(locale).or_default();
+                for (k, v) in cals {
+                    if k.contains("-alt-") {
+                        continue;
+                    }
+                    let Some(name) = v.as_str() else {
+                        continue;
+                    };
+                    let canonical = match k.as_str() {
+                        "gregorian" => "gregory",
+                        "ethiopic-amete-alem" => "ethioaa",
+                        other => other,
+                    };
+                    map.insert(canonical.to_owned(), name.to_owned());
+                }
+            }
+        } else if let Some(locale_name) = file_name
+            .strip_prefix(CLDR_DATES_PREFIX)
+            .and_then(|name| name.strip_suffix(DATE_FIELDS_SUFFIX))
+        {
+            let locale = if locale_name == "root" {
+                DataLocale::default()
+            } else {
+                DataLocale::try_from_str(locale_name)?
+            };
+            let json: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+            if let Some(fields) = json
+                .get("main")
+                .and_then(|m| m.get(locale_name))
+                .and_then(|l| l.get("dates"))
+                .and_then(|d| d.get("fields"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let map = fields_by_locale.entry(locale).or_default();
+                for &(ecma_name, cldr_key) in DATE_TIME_FIELD_CLDR_MAP {
+                    let long_val = fields
+                        .get(cldr_key)
+                        .and_then(|f| f.get("displayName"))
+                        .and_then(serde_json::Value::as_str);
+                    let short_key = format!("{cldr_key}-short");
+                    let short_val = fields
+                        .get(&short_key)
+                        .and_then(|f| f.get("displayName"))
+                        .and_then(serde_json::Value::as_str)
+                        .or(long_val);
+                    let narrow_key = format!("{cldr_key}-narrow");
+                    let narrow_val = fields
+                        .get(&narrow_key)
+                        .and_then(|f| f.get("displayName"))
+                        .and_then(serde_json::Value::as_str)
+                        .or(short_val)
+                        .or(long_val);
+                    if let Some(v) = long_val {
+                        map.insert(format!("long/{ecma_name}"), v.to_owned());
+                    }
+                    if let Some(v) = short_val {
+                        map.insert(format!("short/{ecma_name}"), v.to_owned());
+                    }
+                    if let Some(v) = narrow_val {
+                        map.insert(format!("narrow/{ecma_name}"), v.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_locales: std::collections::HashSet<DataLocale> =
+        calendars_by_locale.keys().copied().collect();
+    all_locales.extend(fields_by_locale.keys().copied());
+
+    let mut result = HashMap::with_capacity(all_locales.len());
+    for locale in all_locales {
+        let mut calendars = String::new();
+        for (code, name) in calendars_by_locale.remove(&locale).unwrap_or_default() {
+            calendars.push_str(&code);
+            calendars.push('\t');
+            calendars.push_str(&name);
+            calendars.push('\n');
+        }
+        let mut date_time_fields = String::new();
+        for (code, name) in fields_by_locale.remove(&locale).unwrap_or_default() {
+            date_time_fields.push_str(&code);
+            date_time_fields.push('\t');
+            date_time_fields.push_str(&name);
+            date_time_fields.push('\n');
+        }
+        result.insert(
+            locale,
+            DisplayNamesSupplemental {
+                calendars: Cow::Owned(calendars),
+                date_time_fields: Cow::Owned(date_time_fields),
+            },
+        );
+    }
+
+    Ok(result)
 }
 
 #[cfg(test)]
