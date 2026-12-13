@@ -587,7 +587,7 @@ impl JsObject {
             .map_or(initial_slots, |shared| {
                 shared.max_observed_inline_slots(ObjectStorage::MAX_INLINE_VALUES)
             })
-            .clamp(initial_slots, ObjectStorage::MAX_INLINE_VALUES);
+            .max(initial_slots);
         Self::jit_inline_ordinary_template_with_capacity(shape, initial_slots, inline_capacity)
     }
 
@@ -632,7 +632,7 @@ impl JsObject {
         // `VTableObject<OrdinaryObject>` is a plain ZST with identical layout and GC semantics
         // to `ErasedVTableObject`. `shape_copy` is bitwise-copied into the raw byte template and
         // never dropped, leaving `shape`'s reference count unchanged; `IndexedProperties::default()`
-        // is an empty static `ThinVec` with no heap allocation.
+        // is an empty static `DenseI32Vec` with no heap allocation.
         unsafe {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
                 VTableObject<OrdinaryObject>,

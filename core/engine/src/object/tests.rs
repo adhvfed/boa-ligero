@@ -440,6 +440,13 @@ fn constructor_slack_tracking_reserves_observed_inline_capacity() {
     let exact = JsObject::jit_inline_ordinary_template(&shape, 2).expect("exact template");
     let slack =
         JsObject::jit_inline_ordinary_template_for_constructor(&shape, 2).expect("slack template");
+    assert!(
+        JsObject::jit_inline_ordinary_template_for_constructor(
+            &shape,
+            super::storage::ObjectStorage::MAX_INLINE_VALUES + 1
+        )
+        .is_none()
+    );
     assert!(slack.layout.class > exact.layout.class);
     assert_eq!(slack.layout.payload_offset, exact.layout.payload_offset);
 }
