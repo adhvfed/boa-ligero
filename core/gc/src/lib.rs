@@ -1160,6 +1160,8 @@ pub fn finalizer_safe() -> bool {
 }
 
 #[cfg_attr(target_vendor = "apple", cold, inline(never))]
+#[cfg_attr(not(target_vendor = "apple"), inline(always))]
+#[allow(clippy::inline_always)]
 fn finalizer_safe_during_collection() -> bool {
     GC_DROPPING.with(|dropping| !dropping.get())
 }

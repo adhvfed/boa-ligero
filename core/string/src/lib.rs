@@ -651,7 +651,7 @@ impl JsString {
             JsString::concat_array_slow(&[x, y])
         }
 
-        #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+        #[cfg(not(miri))]
         #[cold]
         #[inline(never)]
         fn concat_latin1_slow(a: &[u8], b: &[u8]) -> JsString {
@@ -710,7 +710,7 @@ impl JsString {
         }
 
         if let (JsStrVariant::Latin1(a), JsStrVariant::Latin1(b)) = (x.variant(), y.variant()) {
-            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            #[cfg(not(miri))]
             {
                 const { assert!(64 > common::MAX_STATIC_LENGTH) };
                 if (a.len() | b.len()) <= 64 {
@@ -722,7 +722,7 @@ impl JsString {
                 }
                 return concat_latin1_slow(a, b);
             }
-            #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+            #[cfg(miri)]
             {
                 let Some(len) = a.len().checked_add(b.len()) else {
                     alloc_overflow();

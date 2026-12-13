@@ -13,7 +13,7 @@ const CLASS_STEP: usize = 8;
 const NUM_CLASSES: usize = (MAX_CACHED_SIZE - MIN_CACHED_SIZE) / CLASS_STEP + 1;
 const MAX_CACHED_BYTES: usize = 24 * 1024 * 1024;
 
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+#[cfg(not(miri))]
 const CONCAT_ENTRIES: usize = 4;
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
@@ -92,7 +92,7 @@ mod fast_cache {
 struct SequenceCache {
     heads: [*mut u8; NUM_CLASSES],
     cached_bytes: usize,
-    #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+    #[cfg(not(miri))]
     concat: [Option<crate::JsString>; CONCAT_ENTRIES],
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
     registered: bool,
@@ -103,7 +103,7 @@ impl SequenceCache {
         Self {
             heads: [ptr::null_mut(); NUM_CLASSES],
             cached_bytes: 0,
-            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+            #[cfg(not(miri))]
             concat: [const { None }; CONCAT_ENTRIES],
             #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
             registered: false,
@@ -522,7 +522,7 @@ impl<T: InternalStringType> SequenceString<T> {
 ///
 /// # Safety
 /// `len <= 64`, and both `a` and `b` must be valid for reads of `len` bytes.
-#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
+#[cfg(any(test, not(miri)))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub(crate) unsafe fn eq_short_bytes_le64(a: *const u8, b: *const u8, len: usize) -> bool {
@@ -566,7 +566,7 @@ pub(crate) unsafe fn eq_short_bytes_le64(a: *const u8, b: *const u8, len: usize)
     }
 }
 
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
+#[cfg(not(miri))]
 impl SequenceString<crate::Latin1> {
     /// Concatenates two short Latin1 slices (`a.len() <= 64`, `b.len() <= 64`,
     /// `a.len() + b.len() > MAX_STATIC_LENGTH`), reusing recently concatenated results on the
@@ -633,7 +633,20 @@ impl SequenceString<crate::Latin1> {
 
         let len = a.len() + b.len();
         debug_assert!(a.len() <= 64 && b.len() <= 64);
-        let Some(cell_ptr) = fast_cache::try_get_fast() else {
+        #[cfg(target_vendor = "apple")]
+        let cell_ptr_opt = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                fast_cache::try_get_fast()
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                SEQ_CACHE.try_with(ptr::from_ref).ok()
+            }
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let cell_ptr_opt = SEQ_CACHE.try_with(ptr::from_ref).ok();
+        let Some(cell_ptr) = cell_ptr_opt else {
             return concat_short_unclaimed(a, b);
         };
         let entry = len % CONCAT_ENTRIES;
