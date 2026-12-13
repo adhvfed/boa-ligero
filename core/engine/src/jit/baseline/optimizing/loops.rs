@@ -3046,6 +3046,7 @@ impl Site {
             (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
             (&raw mut (*ptr).loop_exits).write(Cell::new(0));
             (&raw mut (*ptr).preempted).write(false);
+            (&raw mut (*ptr).tail_call_bounced).write(false);
             #[cfg(test)]
             (&raw mut (*ptr).collect).write(false);
             (&raw mut (*ptr).exit_frames).write(Vec::new());

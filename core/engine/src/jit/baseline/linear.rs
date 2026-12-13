@@ -800,7 +800,7 @@ extern "C" fn call_optimizing(
             ..
         } = unsafe { &*site };
         if *tail {
-            let tail_cap = (context.runtime_limits().recursion_limit() / 4).min(32);
+            let tail_cap = (context.runtime_limits().recursion_limit() / 2).min(256);
             if context.vm.frames.len() >= tail_cap {
                 return 0;
             }

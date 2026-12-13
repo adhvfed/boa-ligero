@@ -6221,3 +6221,79 @@ fn captured_slots_cache_does_not_retain_ephemeral_closures_or_this() {
         .expect("verify collection and post-GC ABA safety");
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn strict_tail_call_depth_bounce_preserves_ptc_and_does_not_disable_artifacts() {
+    let mut context = Context::default();
+    context.enable_jit();
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    context.runtime_limits_mut().set_recursion_limit(64);
+
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+            "use strict";
+            function leaf(x) {
+                return x + 1;
+            }
+            function deepWithTailLeaf(d, x) {
+                if (d === 0) {
+                    return leaf(x);
+                }
+                return deepWithTailLeaf(d - 1, x) + 1;
+            }
+            function even(n) {
+                if (n === 0) return true;
+                return odd(n - 1);
+            }
+            function odd(n) {
+                if (n === 0) return false;
+                return even(n - 1);
+            }
+            // Warm both functions and exercise repeated tail-call depth bounces
+            // well past the recursion limit (64).
+            let ok = true;
+            for (let i = 0; i < 20; i++) {
+                ok = ok && even(400) === true && odd(401) === true;
+            }
+            // After repeated tail bounces, shallow calls and recursive tail calls
+            // must still run cleanly in the optimizing JIT.
+            let sum = 0;
+            for (let i = 0; i < 50; i++) {
+                sum += deepWithTailLeaf(20, i);
+                if (even(10)) sum += 1;
+            }
+            ok && sum === 2325;
+            "#,
+        ))
+        .expect("strict PTC mutual recursion and leaf tail calls");
+    assert_eq!(result.as_boolean(), Some(true));
+
+    let before = context.jit_stats().expect("JIT counters").optimizing;
+    let after_eval = context
+        .eval(Source::from_bytes(
+            r#"
+            "use strict";
+            let total = 0;
+            for (let i = 0; i < 20; i++) {
+                if (even(10)) total += 1;
+                total += deepWithTailLeaf(20, 1);
+            }
+            total;
+            "#,
+        ))
+        .expect("post-bounce native execution");
+    assert_eq!(after_eval.as_number(), Some(460.0));
+    let after = context.jit_stats().expect("JIT counters").optimizing;
+    assert!(
+        after.entries > before.entries,
+        "expected optimizing entries after tail-call depth bounces, before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.exits, before.exits,
+        "expected zero speculation exits after tail-call depth bounces, before={before:?}, after={after:?}"
+    );
+}

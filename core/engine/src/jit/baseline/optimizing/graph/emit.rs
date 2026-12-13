@@ -15406,17 +15406,7 @@ impl Emitter<'_, '_> {
                     if op.is_tail_call {
                         let cur_depth = frame.current_depth(self.builder);
                         let depth = self.builder.ins().iadd_imm(cur_depth, 1);
-                        let tail_limit = self.builder.ins().load(
-                            WORD,
-                            MemFlags::trusted(),
-                            self.activation,
-                            offset_of!(Activation, tail_call_depth_limit) as i32,
-                        );
-                        let overflow =
-                            self.builder
-                                .ins()
-                                .icmp(IntCC::UnsignedGreaterThan, depth, tail_limit);
-                        self.check(overflow, miss);
+                        self.emit_tail_call_depth_check(depth, miss);
                     }
                     self.runtime_call(
                         frame,
@@ -17177,17 +17167,7 @@ impl Emitter<'_, '_> {
             if op.is_tail_call {
                 let cur_depth = frame.current_depth(self.builder);
                 let depth = self.builder.ins().iadd_imm(cur_depth, 1);
-                let tail_limit = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    self.activation,
-                    offset_of!(Activation, tail_call_depth_limit) as i32,
-                );
-                let overflow =
-                    self.builder
-                        .ins()
-                        .icmp(IntCC::UnsignedGreaterThan, depth, tail_limit);
-                self.check(overflow, miss);
+                self.emit_tail_call_depth_check(depth, miss);
             }
             self.runtime_call(
                 frame,
@@ -19239,20 +19219,21 @@ impl Emitter<'_, '_> {
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         if !matches!(target, Call::Inline(..)) {
-            let limit_offset = if is_tail_call {
-                offset_of!(Activation, tail_call_depth_limit) as i32
+            if is_tail_call {
+                self.emit_tail_call_depth_check(depth, miss);
             } else {
-                offset_of!(Activation, max_depth) as i32
-            };
-            let max_depth =
-                self.builder
-                    .ins()
-                    .load(WORD, MemFlags::trusted(), self.activation, limit_offset);
-            let overflow = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
-            self.check(overflow, miss);
+                let max_depth = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    self.activation,
+                    offset_of!(Activation, max_depth) as i32,
+                );
+                let overflow =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+                self.check(overflow, miss);
+            }
         }
         #[cfg(test)]
         if !self.no_gc && !matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc) {
@@ -19565,6 +19546,33 @@ impl Emitter<'_, '_> {
             offset_of!(Activation, active_frame) as i32,
         );
         (prev, prev_env)
+    }
+
+    fn emit_tail_call_depth_check(&mut self, depth: Value, miss: Block) {
+        let tail_limit = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, tail_call_depth_limit) as i32,
+        );
+        let overflow = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, depth, tail_limit);
+        let bounce = self.builder.create_block();
+        let ok = self.builder.create_block();
+        self.builder.set_cold_block(bounce);
+        self.builder.ins().brif(overflow, bounce, &[], ok, &[]);
+        self.builder.switch_to_block(bounce);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            one,
+            self.activation,
+            offset_of!(Activation, tail_call_bounced) as i32,
+        );
+        self.builder.ins().jump(miss, &[]);
+        self.builder.switch_to_block(ok);
     }
 
     fn subtract_remaining_stack(&mut self, amount: usize) -> Value {

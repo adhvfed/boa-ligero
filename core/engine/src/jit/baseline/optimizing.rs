@@ -129,6 +129,7 @@ struct Activation {
     loop_iterations: Cell<u64>,
     loop_exits: Cell<u64>,
     preempted: bool,
+    tail_call_bounced: bool,
     #[cfg(test)]
     collect: bool,
     exit_frames: Vec<Snapshot>,
@@ -1341,7 +1342,7 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     let frame = unsafe { &*frame };
     let function = unsafe { &*frame.function };
     let snapshot = unsafe { Snapshot::capture(frame) };
-    if !activation.preempted && activation.exit_frames.is_empty() {
+    if !activation.preempted && !activation.tail_call_bounced && activation.exit_frames.is_empty() {
         let site = function
             .plan
             .call_argument_count(snapshot.pc)
@@ -1665,6 +1666,7 @@ struct RunResult {
     loop_exits: u64,
     mutated_global: Option<(usize, u32)>,
     deopted_ic: Option<(u64, u32, bool)>,
+    tail_call_bounced: bool,
 }
 
 impl Execution {
@@ -2145,6 +2147,8 @@ fn try_fast_construct(
     let samples = ctor_artifact.samples.get().saturating_add(1);
     ctor_artifact.samples.set(samples);
     if completed == 0 {
+        let tail_call_bounced =
+            unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
         unsafe {
             (*(*activation).objects).len.set(object_base);
             (*activation).roots.truncate(root_base);
@@ -2157,12 +2161,14 @@ fn try_fast_construct(
                 .retain(|(idx, _)| *idx < exit_base);
             (*activation).call_exit = saved_call_exit;
         }
-        let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
-        ctor_artifact.sampled_exits.set(exits);
-        let misses = ctor_artifact.misses.get().saturating_add(1);
-        ctor_artifact.misses.set(misses);
-        if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
-            ctor_artifact.disable();
+        if !tail_call_bounced {
+            let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
+            ctor_artifact.sampled_exits.set(exits);
+            let misses = ctor_artifact.misses.get().saturating_add(1);
+            ctor_artifact.misses.set(misses);
+            if misses >= 8 || (exits >= 8 && exits.saturating_mul(16) > samples) {
+                ctor_artifact.disable();
+            }
         }
         return None;
     }
@@ -2399,8 +2405,9 @@ extern "C" fn call_native_vm_frame(
     let unwound = unsafe { (*activation).boundary.as_ref() }
         .is_some_and(|boundary| boundary.outcome.is_some());
     let preempted = unsafe { (*activation).preempted };
+    let tail_call_bounced = unsafe { (*activation).tail_call_bounced };
     let captured = unsafe { (*activation).exit_frames.len() > exit_before };
-    if captured || unwound || preempted {
+    if captured || unwound || preempted || tail_call_bounced {
         0
     } else {
         2
@@ -2667,17 +2674,21 @@ fn try_fast_call(
         let construct_indices =
             std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
         let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
-        with_native_backend(ctx, |_, backend| {
-            if let Some(tier) = &mut backend.optimizing {
-                tier.record_fast_exit(
-                    key,
-                    &callee_artifact,
-                    call_exit.as_ref(),
-                    mutated_global,
-                    deopted_ic,
-                );
-            }
-        });
+        let tail_call_bounced =
+            unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
+        if !tail_call_bounced {
+            with_native_backend(ctx, |_, backend| {
+                if let Some(tier) = &mut backend.optimizing {
+                    tier.record_fast_exit(
+                        key,
+                        &callee_artifact,
+                        call_exit.as_ref(),
+                        mutated_global,
+                        deopted_ic,
+                    );
+                }
+            });
+        }
         if exit_frames.is_empty() {
             unsafe {
                 (*(*activation).objects).len.set(object_base);
@@ -5182,7 +5193,7 @@ impl Tier {
             .loop_iterations
             .saturating_add(run.loop_iterations);
         self.stats.loop_exits = self.stats.loop_exits.saturating_add(run.loop_exits);
-        if matches!(run.execution, Execution::Preempted) {
+        if matches!(run.execution, Execution::Preempted) || run.tail_call_bounced {
             return;
         }
         let artifact = &entry.artifact;
@@ -5481,7 +5492,9 @@ impl PreparedEntry {
         let entry_has_dynamic = artifact.dependencies.has_dynamic_target();
         let entry_per_frame = artifact_per_frame(artifact, self.max_frame_stack.get());
         let max_depth = recursion_budget;
-        let tail_call_depth_limit = (limits.recursion_limit() / 4).min(32).saturating_sub(depth);
+        let tail_call_depth_limit = (limits.recursion_limit() / 2)
+            .min(256)
+            .saturating_sub(depth);
         if max_depth == 0
             || (!artifact.recursive && artifact.depth > max_depth)
             || remaining_stack < artifact.inline_stack
@@ -5541,6 +5554,7 @@ impl PreparedEntry {
             (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
             (&raw mut (*ptr).loop_exits).write(Cell::new(0));
             (&raw mut (*ptr).preempted).write(false);
+            (&raw mut (*ptr).tail_call_bounced).write(false);
             #[cfg(test)]
             (&raw mut (*ptr).collect).write(self.collect);
             (&raw mut (*ptr).exit_frames).write(Vec::new());
@@ -5618,6 +5632,7 @@ impl PreparedEntry {
                 activation.deopted_ic_pc as u32,
                 activation.deopted_ic_allow_retry != 0,
             )),
+            tail_call_bounced: activation.tail_call_bounced,
         };
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
@@ -6044,6 +6059,7 @@ fn try_function_prototype_call(
                         loop_exits: 0,
                         mutated_global: None,
                         deopted_ic: None,
+                        tail_call_bounced: false,
                     }),
             )
         } else {
@@ -6167,6 +6183,7 @@ fn try_ordinary_call(
                         loop_exits: 0,
                         mutated_global: None,
                         deopted_ic: None,
+                        tail_call_bounced: false,
                     })
             } else {
                 entry.run::<true, false>(ctx, argc, next, ptr::null_mut())?
