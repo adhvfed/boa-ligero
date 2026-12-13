@@ -3309,7 +3309,11 @@ fn compare_typed_array_elements(
             // 10. Return +0𝔽.
             Ok(x.cmp(&y))
         }
-        (JsVariant::Float64(x), JsVariant::Float64(y)) => {
+        _ => {
+            // A `Uint32Array` can hold an integer and a float, so compare by numeric value.
+            let (Some(x), Some(y)) = (x.as_number(), y.as_number()) else {
+                unreachable!("x and y must be both Numbers or BigInts");
+            };
             // 3. If x and y are both NaN, return +0𝔽.
             if x.is_nan() && y.is_nan() {
                 return Ok(cmp::Ordering::Equal);
@@ -3348,7 +3352,6 @@ fn compare_typed_array_elements(
             // 10. Return +0𝔽.
             Ok(cmp::Ordering::Equal)
         }
-        _ => unreachable!("x and y must be both Numbers or BigInts"),
     }
 }
 

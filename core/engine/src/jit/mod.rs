@@ -9000,6 +9000,23 @@ mod tests {
     }
 
     #[test]
+    fn context_owned_jit_loads_typed_array_elements_without_leaving() {
+        let mut context = Context::default();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        let result = context
+            .eval(crate::Source::from_bytes(
+                "function sum(values, n) { let total = 0; for (let i = 0; i < n; i++) { total = total + values[i]; } return total; } let values = new Int32Array([1, 2, 3]); let answer = 0; for (let j = 0; j < 80; j++) { answer = sum(values, 3); } answer",
+            ))
+            .expect("evaluate");
+        assert_eq!(result.as_i32(), Some(6));
+
+        let diagnostics = context.jit_diagnostic_snapshot().expect("JIT was enabled");
+        let storage = diagnostics.native_storage;
+        assert!(storage.dense_loads > 0, "{diagnostics:?}");
+        assert_eq!(storage.dense_guard_misses, 0, "{diagnostics:?}");
+    }
+
+    #[test]
     fn context_owned_jit_runs_native_dense_integer_array_load() {
         let mut context = Context::default();
         context.enable_jit();

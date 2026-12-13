@@ -11,6 +11,7 @@ use boa_ast::scope::BindingLocatorScope;
 use crate::builtins::array::ArraySearch;
 use crate::builtins::function::OrdinaryFunction;
 use crate::builtins::number::f64_to_int32;
+use crate::builtins::typed_array::typed_array_get_index;
 use crate::object::internal_methods::InternalMethodCallContext;
 use crate::object::shape::slot::SlotAttributes;
 use crate::vm::{CodeBlock, IndexedKind, Instruction, InstructionIterator};
@@ -6501,16 +6502,34 @@ fn dense_array_value_at(
     ic_index: u32,
 ) -> Option<(IndexedKind, JsValue)> {
     let value = context.vm.get_register(register as usize);
-    let object = value.as_object_borrowed()?;
-    let object = object.borrow();
+    let receiver = value.as_object_borrowed()?;
+    let object = receiver.borrow();
     let ic = context
         .vm
         .frame()
         .code_block()
         .element_ic
         .get(ic_index as usize)?;
-    let kind = ic.matches(object.shape())?;
+    let Some(kind) = ic.matches(object.shape()) else {
+        // A typed array never seeds an element cache, and needs no guard beyond its type.
+        return typed_array_value_at(&receiver, index);
+    };
     let value = object.properties().get_indexed_data_property(index)?;
+    Some((kind, value))
+}
+
+/// An element of a typed array, with the kind of dense storage that holds the same values.
+/// `None` if `object` is not a typed array or the index is out of bounds, so that compiled code
+/// leaves and the interpreter reads `undefined`.
+fn typed_array_value_at(object: &JsObject, index: u32) -> Option<(IndexedKind, JsValue)> {
+    let value = typed_array_get_index(object, index).filter(|value| !value.is_undefined())?;
+    let kind = if value.as_i32().is_some() {
+        IndexedKind::DenseI32
+    } else if value.is_number() {
+        IndexedKind::DenseF64
+    } else {
+        IndexedKind::DenseElement
+    };
     Some((kind, value))
 }
 

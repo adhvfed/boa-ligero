@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(not(feature = "trace"))]
 use crate::builtins::function::BuiltInFunctionObject;
+use crate::builtins::typed_array::typed_array_get_index;
 #[cfg(not(feature = "trace"))]
 use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
 use crate::{
@@ -10475,8 +10476,24 @@ extern "C" fn read_indexed(
     else {
         return 0;
     };
-    if index < 0 || !array.is_array() {
+    if index < 0 {
         return 0;
+    }
+    if !array.is_array() {
+        // Only values that need no root for the activation.
+        let Some(value) = typed_array_get_index(&array, index as u32)
+            .filter(|value| value.is_number() || value.is_undefined())
+        else {
+            return 0;
+        };
+        // SAFETY: caller provides a valid writable Value slot.
+        unsafe {
+            out.write(Value {
+                bits: value.jit_bits(),
+                owner: ptr::null(),
+            });
+        }
+        return 1;
     }
     let Ok(array) = array.try_borrow() else {
         return 0;

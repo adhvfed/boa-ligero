@@ -56,6 +56,16 @@
       "headline": false,
       "reason": "historical rope-flattening/dead-code-elimination concern; retain as a diagnostic"
     },
+    "typed-array-numeric-sum": {
+      "category": "typed-arrays",
+      "headline": false,
+      "reason": "diagnostic for Int32Array element loads in compiled loops"
+    },
+    "typed-array-run-length": {
+      "category": "typed-arrays",
+      "headline": false,
+      "reason": "diagnostic for Int32Array reads through computed cursors in an allocating loop"
+    },
     "jit-resource-saturation": {
       "category": "jit-resources",
       "headline": false,

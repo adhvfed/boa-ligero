@@ -1,7 +1,9 @@
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsResult, JsValue, js_string,
+    Context, JsResult, JsValue,
+    builtins::typed_array::typed_array_get_index,
+    js_string,
     object::{IndexedProperties, internal_methods::InternalMethodPropertyContext},
     property::PropertyKey,
     vm::{
@@ -216,6 +218,11 @@ fn get_by_value<const PUSH_KEY: bool>(
                     // the key back. The register already holds the
                     // correct integer value, so nothing extra is needed
                     // (the caller placed the key there).
+                    context.vm.set_register(dst.into(), element);
+                    return Ok(());
+                }
+                drop(obj_borrow);
+                if let Some(element) = typed_array_get_index(&obj_ref, raw_key as u32) {
                     context.vm.set_register(dst.into(), element);
                     return Ok(());
                 }

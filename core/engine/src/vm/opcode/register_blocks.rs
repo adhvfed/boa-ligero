@@ -7,6 +7,7 @@
 use std::{cell::Cell, ptr::NonNull, rc::Rc};
 
 use super::{Bytecode, Instruction, InstructionIterator, Opcode, RegisterOperand, read};
+use crate::builtins::typed_array::typed_array_get_index;
 use crate::{
     Context, JsValue,
     vm::{CodeBlock, CompletionRecord},
@@ -175,13 +176,14 @@ impl Step {
             Action::ReadIndexed(object, key) => {
                 let index = u32::try_from(registers[key].as_integer32()?).ok()?;
                 let object = registers[object].as_object_borrowed()?;
-                if !object.is_array() {
-                    return None;
+                if object.is_array() {
+                    object
+                        .borrow()
+                        .properties()
+                        .get_indexed_data_property(index)?
+                } else {
+                    typed_array_get_index(&object, index)?
                 }
-                object
-                    .borrow()
-                    .properties()
-                    .get_indexed_data_property(index)?
             }
         };
         registers[self.dst].overwrite(value);

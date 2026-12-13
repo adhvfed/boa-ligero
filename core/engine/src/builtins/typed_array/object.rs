@@ -19,7 +19,7 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 use boa_macros::js_str;
 
-use super::{AccessMode, TypedArrayKind, is_valid_integer_index};
+use super::{AccessMode, ContentType, TypedArrayElement, TypedArrayKind, is_valid_integer_index};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -238,6 +238,52 @@ impl TypedArray {
         Ok((obj, len))
     }
 
+    /// The element at `index`, or `None` if the buffer is detached or the index is out of bounds.
+    fn element(&self, index: u64) -> Option<TypedArrayElement> {
+        let buffer = self.viewed_array_buffer.as_buffer();
+        let buffer = buffer.bytes(Ordering::Relaxed)?;
+        let index = self.validate_index_u64(index, buffer.len())?;
+        let byte_index = (index * self.kind.element_size() + self.byte_offset) as usize;
+
+        // SAFETY: The TypedArray object guarantees that the buffer is aligned, and
+        // `validate_index_u64` that the whole element is inside the buffer.
+        Some(unsafe {
+            buffer
+                .subslice(byte_index..)
+                .get_value(self.kind, Ordering::Relaxed)
+        })
+    }
+
+    /// Writes a Number at `index`. Returns `false`, having written nothing, if the value is not a
+    /// Number, the array holds `BigInt`s, the buffer is immutable or detached, or the index is out
+    /// of bounds.
+    fn set_number(&self, index: u64, value: &JsValue, context: &mut Context) -> bool {
+        if !value.is_number() || self.kind.content_type() != ContentType::Number {
+            return false;
+        }
+        // Converting a Number runs no JavaScript, so it cannot detach or resize the buffer.
+        let Ok(element) = self.kind.get_element(value, context) else {
+            return false;
+        };
+
+        let mut buffer = self.viewed_array_buffer.as_buffer_mut();
+        let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
+            return false;
+        };
+        let Some(index) = self.validate_index_u64(index, buffer.len()) else {
+            return false;
+        };
+        let byte_index = (index * self.kind.element_size() + self.byte_offset) as usize;
+
+        // SAFETY: As in `element`.
+        unsafe {
+            buffer
+                .subslice_mut(byte_index..)
+                .set_value(element, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Validates `index` to be in bounds for the inner buffer of this `TypedArray`.
     ///
     /// Note: if this is only used for bounds checking, it is recommended to use
@@ -370,6 +416,33 @@ fn has_immutable_buffer(obj: &JsObject) -> JsResult<bool> {
         .downcast_ref::<TypedArray>()
         .js_expect("typed array internal methods require a typed array")?;
     Ok(array.viewed_array_buffer().as_buffer().is_immutable())
+}
+
+/// `object[index]` without the generic property lookup, or `None` if `object` is not a typed array.
+///
+/// A typed array answers every integer key itself and never asks its prototype or the receiver, so
+/// this is the whole of `[[Get]]` for an array index.
+pub(crate) fn typed_array_get_index(object: &JsObject, index: u32) -> Option<JsValue> {
+    let array = object.downcast_ref::<TypedArray>()?;
+    Some(
+        array
+            .element(index.into())
+            .map_or_else(JsValue::undefined, JsValue::from),
+    )
+}
+
+/// `object[index] = value`, for the writes that need no conversion and cannot throw. Returns
+/// `false`, having written nothing, for every other write, which the caller must do through
+/// `[[Set]]`. The receiver of the write must be `object`.
+pub(crate) fn typed_array_set_index(
+    object: &JsObject,
+    index: u32,
+    value: &JsValue,
+    context: &mut Context,
+) -> bool {
+    object
+        .downcast_ref::<TypedArray>()
+        .is_some_and(|array| array.set_number(index.into(), value, context))
 }
 
 /// `[[GetOwnProperty]]` internal method for `TypedArray` exotic objects.

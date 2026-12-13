@@ -1,5 +1,6 @@
 //! Guarded interpreter execution of short method bodies.
 
+use crate::builtins::typed_array::typed_array_get_index;
 use crate::{
     Context, JsValue,
     builtins::function::{OrdinaryFunction, ThisMode},
@@ -398,13 +399,14 @@ impl ShortMethod {
                         let index =
                             u32::try_from(locals[index].value(&undefined).as_integer32()?).ok()?;
                         let object = locals[src].value(&undefined).as_object_borrowed()?;
-                        if !object.is_array() {
-                            return None;
-                        }
-                        let loaded = object
-                            .borrow()
-                            .properties()
-                            .get_indexed_data_property(index)?;
+                        let loaded = if object.is_array() {
+                            object
+                                .borrow()
+                                .properties()
+                                .get_indexed_data_property(index)?
+                        } else {
+                            typed_array_get_index(&object, index)?
+                        };
                         (dst, Local::Owned(loaded))
                     }
                     Step::Global(dst, ic) => {

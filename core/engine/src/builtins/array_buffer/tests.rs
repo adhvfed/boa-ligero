@@ -401,7 +401,7 @@ fn immutable_slice_rechecks_original_bounds_after_coercion() {
             "ArrayBuffer shrank below the end of the requested slice",
         ),
         TestAction::assert_native_error(
-            "source.sliceToImmutable(0, { valueOf() { source.transfer(); return 1; } })",
+            "source.sliceToImmutable(0, { valueOf() { source.transferToImmutable(); return 1; } })",
             JsNativeErrorKind::Type,
             "ArrayBuffer detached while ArrayBuffer.sliceToImmutable was running",
         ),

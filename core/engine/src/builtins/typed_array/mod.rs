@@ -40,6 +40,7 @@ pub(crate) use builtin_uint8::BuiltinUint8Array;
 pub(crate) use element::Float16;
 pub(crate) use element::{Atomic, ClampedU8, Element};
 pub use object::TypedArray;
+pub(crate) use object::{typed_array_get_index, typed_array_set_index};
 
 /// Access requested by the operation validating a typed array.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -764,22 +765,23 @@ impl From<f64> for TypedArrayElement {
 
 impl From<TypedArrayElement> for JsValue {
     fn from(value: TypedArrayElement) -> Self {
+        // Integers that fit in an `i32` keep the engine's integer representation. Cursors and
+        // indices computed from them then stay on the integer paths.
         match value {
-            TypedArrayElement::Int8(value) => Numeric::from(value),
-            TypedArrayElement::Uint8(value) => Numeric::from(value),
-            TypedArrayElement::Uint8Clamped(value) => Numeric::from(value),
-            TypedArrayElement::Int16(value) => Numeric::from(value),
-            TypedArrayElement::Uint16(value) => Numeric::from(value),
-            TypedArrayElement::Int32(value) => Numeric::from(value),
-            TypedArrayElement::Uint32(value) => Numeric::from(value),
-            TypedArrayElement::BigInt64(value) => Numeric::from(value),
-            TypedArrayElement::BigUint64(value) => Numeric::from(value),
+            TypedArrayElement::Int8(value) => Self::new(value),
+            TypedArrayElement::Uint8(value) => Self::new(value),
+            TypedArrayElement::Uint8Clamped(value) => Self::new(value.0),
+            TypedArrayElement::Int16(value) => Self::new(value),
+            TypedArrayElement::Uint16(value) => Self::new(value),
+            TypedArrayElement::Int32(value) => Self::new(value),
+            TypedArrayElement::Uint32(value) => Self::new(value),
+            TypedArrayElement::BigInt64(value) => Numeric::from(value).into(),
+            TypedArrayElement::BigUint64(value) => Numeric::from(value).into(),
             #[cfg(feature = "float16")]
-            TypedArrayElement::Float16(value) => Numeric::from(value),
-            TypedArrayElement::Float32(value) => Numeric::from(value),
-            TypedArrayElement::Float64(value) => Numeric::from(value),
+            TypedArrayElement::Float16(value) => Numeric::from(value).into(),
+            TypedArrayElement::Float32(value) => Numeric::from(value).into(),
+            TypedArrayElement::Float64(value) => Numeric::from(value).into(),
         }
-        .into()
     }
 }
 

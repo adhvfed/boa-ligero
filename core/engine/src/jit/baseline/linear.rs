@@ -8,6 +8,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
+use crate::builtins::typed_array::{typed_array_get_index, typed_array_set_index};
 use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direct_call};
 use crate::vm::opcode::{
     Call, CallTail, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
@@ -1109,7 +1110,7 @@ extern "C" fn read_indexed_data(context: *mut Context, dst: u32, object: u32, ke
         let index = vm.get_register(key as usize).as_index()?;
         let object = vm.get_register(object as usize).as_object_borrowed()?;
         if !object.is_array() {
-            return None;
+            return typed_array_get_index(&object, index);
         }
         object
             .borrow()
@@ -1132,7 +1133,9 @@ extern "C" fn write_indexed_data(context: *mut Context, value: u32, object: u32,
         return 0;
     };
     if !array.is_array() {
-        return 0;
+        let array = array.clone();
+        let value = vm.get_register(value as usize).clone();
+        return u8::from(typed_array_set_index(&array, index, &value, context));
     }
     let Ok(mut array) = array.try_borrow_mut() else {
         return 0;

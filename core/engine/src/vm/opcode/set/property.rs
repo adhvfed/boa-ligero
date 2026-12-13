@@ -5,6 +5,7 @@ use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use crate::{
     Context, JsNativeError, JsResult,
     builtins::function::set_function_name,
+    builtins::typed_array::typed_array_set_index,
     object::{
         IndexedProperties, internal_methods::InternalMethodPropertyContext,
         shape::slot::SlotAttributes,
@@ -199,6 +200,17 @@ impl SetPropertyByValue {
                 .replace_element(index as u32, context.vm.get_register(value.into()))
         {
             return Ok(());
+        }
+        if same_receiver
+            && let Some(index) = context.vm.get_register(key.into()).as_integer32()
+            && index >= 0
+            && context.vm.get_register(value.into()).is_number()
+            && let Some(array) = context.vm.get_register(object.into()).as_object()
+        {
+            let value = context.vm.get_register(value.into()).clone();
+            if typed_array_set_index(&array, index as u32, &value, context) {
+                return Ok(());
+            }
         }
 
         let value = context.vm.get_register(value.into()).clone();

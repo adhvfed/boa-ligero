@@ -1,5 +1,7 @@
 use crate::{JsNativeErrorKind, TestAction, error::RuntimeLimitError, run_test_actions};
 
+mod element_access;
+
 #[test]
 fn uint8array_constructor_length() {
     run_test_actions([
